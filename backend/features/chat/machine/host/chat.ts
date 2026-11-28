@@ -183,6 +183,13 @@ function fits(v: unknown): boolean {
   return l !== null && Buffer.byteLength(l) <= STATE_BYTES;
 }
 
+/** Whether a member an adapter states of the chat is taken: one that fits,
+ * or none, which takes the last one away (the last task ended, the
+ * commands or the usage gone). */
+function takes(v: unknown): boolean {
+  return v === undefined || fits(v);
+}
+
 /** The ways of history. */
 export const Way = {
   /** The session's whole conversation (a new chat's import). */
@@ -2103,7 +2110,8 @@ export class Chat {
    * agent's own title of the session, unless the user named the chat),
    * session id, configuration options, slash commands, usage, capabilities
    * and agent version; the other members are the host's. A member whose
-   * JSON is longer than STATE_BYTES is left as it was. The clients are told
+   * JSON is longer than STATE_BYTES is left as it was; one the adapter took
+   * away is gone. The clients are told
    * soon, the changes of a moment together.
    *
    * A mode the agent changes to by itself after the first one it stated is
@@ -2123,7 +2131,7 @@ export class Chat {
     if (title !== '' && !this.r.renamed) this.r.chat.title = title;
     if (cp.sessionId !== this.r.chat.sessionId && typeof cp.sessionId === 'string' && SESSION_ID.test(cp.sessionId))
       this.r.chat.sessionId = cp.sessionId;
-    if (fits(cp.config)) {
+    if (takes(cp.config)) {
       if (cp.config) this.r.chat.config = cp.config;
       else delete this.r.chat.config;
       const o = modeOption(this.r.chat.config);
@@ -2144,15 +2152,15 @@ export class Chat {
         }
       }
     }
-    if (fits(cp.commands)) {
+    if (takes(cp.commands)) {
       if (cp.commands) this.r.chat.commands = cp.commands;
       else delete this.r.chat.commands;
     }
-    if (fits(cp.usage)) {
+    if (takes(cp.usage)) {
       if (cp.usage) this.r.chat.usage = cp.usage;
       else delete this.r.chat.usage;
     }
-    if (fits(cp.tasks)) {
+    if (takes(cp.tasks)) {
       if (cp.tasks && cp.tasks.length > 0) this.r.chat.tasks = cp.tasks;
       else delete this.r.chat.tasks;
     }

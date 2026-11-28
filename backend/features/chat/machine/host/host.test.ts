@@ -881,6 +881,38 @@ describe('the chat host', () => {
 
   // #4 & #9 & #10: delivery modes, steer_queued, compact wake-up + instructions,
   // and background tasks + stop_task.
+  // What the adapter takes away is gone: the last background task that
+  // ended (no tasks left), the commands, the usage; the pages are told.
+  test('members the adapter takes away are gone', async () => {
+    const h = await host();
+    const { chat: c, s } = await h.newChat();
+    const a = await h.attach(c.id, 0);
+    await a.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    const task: chat.BackgroundTask = {
+      id: 'bg-1',
+      kind: chat.TaskKind.Shell,
+      status: chat.TaskStatus.Running,
+      description: 'npm test',
+      stoppable: true,
+      backgrounded: false,
+    };
+    s.sink.update((c) => {
+      c.tasks = [task];
+      c.commands = [{ name: 'review', description: 'Review' }];
+      c.usage = { used: 10, size: 100 };
+    });
+    await a.until((e) => e.t === chat.EventType.Info && e.chat?.tasks?.length === 1 && !!e.chat.commands && !!e.chat.usage);
+    s.sink.update((c) => {
+      delete c.tasks;
+      delete c.commands;
+      delete c.usage;
+    });
+    const info = await a.until((e) => e.t === chat.EventType.Info && !e.chat?.tasks);
+    expect([info.chat!.tasks, info.chat!.commands, info.chat!.usage]).toEqual([undefined, undefined, undefined]);
+    const r = h.host.chats.get(c.id)!.r.chat;
+    expect([r.tasks, r.commands, r.usage]).toEqual([undefined, undefined, undefined]);
+  });
+
   test('delivery modes, steer_queued, compact wake-up, and background tasks stop_task', async () => {
     const h = await host((t) => {
       t.fake.caps.steer = true;
