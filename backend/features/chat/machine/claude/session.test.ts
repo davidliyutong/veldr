@@ -844,17 +844,22 @@ describe('FIFO queue, withdraw, steer & interrupt (#4)', () => {
     await s.prompt({ content: text('steered'), message: 'm2', clientId: 'c2', recorded: false }, sig());
     await s.prompt({ content: text('urgent'), message: 'm3', clientId: 'c3', recorded: false }, sig());
     await s.prompt({ content: text('later'), message: 'm4', clientId: 'c4', recorded: false }, sig());
-    // Promote m2 as mid-turn steer.
+    // Promote m2 as mid-turn steer: still waiting, now in Claude Code's
+    // hands, so steering it again (another window, a second click) does
+    // nothing.
+    await s.steerQueued('m2', 'steer', sig());
     await s.steerQueued('m2', 'steer', sig());
     await r.until(s, 6);
     // Promote m3 as interrupt — must keep m4 queued and drain m4 after m3 finishes!
     await s.steerQueued('m3', 'interrupt', sig());
     await r.until(s, -1);
 
-    const queued = r.eventsOf(EventType.Queued).map((e) => `${e.message}:${e.state}`);
-    expect(queued).toEqual(['m2:queued', 'm3:queued', 'm4:queued', 'm2:taken', 'm3:taken', 'm4:taken']);
+    const queued = r.eventsOf(EventType.Queued).map((e) => `${e.message}:${e.state}${e.steered ? ':steered' : ''}`);
+    expect(queued).toEqual(['m2:queued', 'm3:queued', 'm4:queued', 'm2:queued:steered', 'm2:taken', 'm3:taken', 'm4:taken']);
     const turns = r.eventsOf(EventType.Turn).map((e) => `${e.state}:${e.stopReason ?? ''}`);
     expect(turns).toEqual(['start:', 'end:cancelled', 'start:', 'end:end_turn', 'start:', 'end:end_turn']);
+    // Once taken it is gone.
+    await expect(s.steerQueued('m2', 'steer', sig())).rejects.toThrow();
   }, 30_000);
 
   test('Delivery.Interrupt interrupts active turn without dropping unrelated pendingQueue messages', async () => {

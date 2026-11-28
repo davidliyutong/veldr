@@ -62,7 +62,8 @@
      "text": "Also say the word EXTRA."
     }
    ],
-   "clientId": "c2"
+   "clientId": "c2",
+   "steered": true
   },
   {
    "t": "update",

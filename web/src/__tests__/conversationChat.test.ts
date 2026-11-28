@@ -1102,6 +1102,20 @@ describe('usage for people', () => {
 });
 
 describe('the reducer with the chat’s events', () => {
+  // A queued message steered into the running turn waits still, in the
+  // agent's hands: marked steered, with its content, until it is taken.
+  it('marks a queued message the agent has as steered', () => {
+    let c = run([{ seq: 1, t: 'queued', message: 'q', state: 'queued', content: [text('x')], clientId: 'c1' }]);
+    expect(c.queued).toEqual([{ message: 'q', clientId: 'c1', content: [text('x')] }]);
+    c = run([
+      { seq: 1, t: 'queued', message: 'q', state: 'queued', content: [text('x')], clientId: 'c1' },
+      { seq: 2, t: 'queued', message: 'q', state: 'queued', clientId: 'c1', steered: true },
+    ]);
+    expect(c.queued).toEqual([{ message: 'q', clientId: 'c1', content: [text('x')], steered: true }]);
+    c = reduceAll(c, [{ seq: 3, t: 'queued', message: 'q', state: 'taken' }]);
+    expect(c.queued).toEqual([]);
+  });
+
   it('leaves the states it was given as they were', () => {
     const a = run([ask(1, 'p1'), { seq: 2, t: 'queued', message: 'q', state: 'queued', content: [text('x')] }, liveSay('m:0', 'a')]);
     // The index is shared with the states reduced from it (entries beyond

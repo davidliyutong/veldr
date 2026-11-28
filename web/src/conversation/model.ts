@@ -338,6 +338,9 @@ export interface ChatEvent {
   clientId?: string;
   /** queued: the host's id of the message. */
   message?: string;
+  /** queued (waiting): the agent has the message already, steered into
+   * the running turn. */
+  steered?: boolean;
   /** turn: start, end or error; state: the chat's; queued: the message's
    * (QueuedState). */
   state?: string;
@@ -583,6 +586,9 @@ export interface QueuedMessage {
   clientId?: string;
   content: ContentBlock[];
   at?: string;
+  /** It went to the agent already, which takes it into the running turn
+   * at its next step: it cannot be steered again (ChatEvent.steered). */
+  steered?: boolean;
 }
 
 /** What the chat states (an info event's chat), each member checked. */
@@ -1466,6 +1472,7 @@ function queued(w: Work, ev: ChatEvent) {
     const q: QueuedMessage = { message, content: content.length || at < 0 ? content : list[at].content };
     if (client) q.clientId = client;
     if (typeof ev.at === 'string' && ev.at) q.at = ev.at;
+    if (ev.steered === true || (at >= 0 && list[at].steered)) q.steered = true;
     c.queued = at >= 0 ? list.map((x, k) => (k === at ? q : x)) : [...list, q].slice(-MAX_LIST.queued);
     return;
   }

@@ -1519,9 +1519,10 @@ export class ClaudeSession implements Session {
 
   // ---- the user's messages ----
 
-  private queuedEvent(state: string, m: Pick<Sent, 'uuid' | 'message' | 'clientId' | 'content'>, content: boolean): Event {
+  private queuedEvent(state: string, m: Pick<Sent, 'uuid' | 'message' | 'clientId' | 'content'>, content: boolean, steered = false): Event {
     const ev: Event = { t: EventType.Queued, state };
     if (m.message) ev.message = m.message;
+    if (steered) ev.steered = true;
     if (content) ev.content = m.content;
     if (m.clientId) ev.clientId = m.clientId;
     if (state === QueuedState.Taken && m.uuid) {
@@ -1629,7 +1630,7 @@ export class ClaudeSession implements Session {
       const m: Sent = { uuid, message: p.message, clientId: p.clientId, content: p.content, queued: true, taken: false };
       this.sent.set(m.uuid, m);
       if (p.message) this.byMessage.set(p.message, m.uuid);
-      this.emit(this.queuedEvent(QueuedState.Waiting, m, true));
+      this.emit(this.queuedEvent(QueuedState.Waiting, m, true, true));
       try {
         await orAbort(run.prompts.send(this.userLine(m.uuid, content)), signal);
       } catch (e) {
@@ -1710,12 +1711,18 @@ export class ClaudeSession implements Session {
   }
 
   /** Promotes an already-queued message from pendingQueue to steer into the
-   * active turn or interrupt the active turn and run immediately. */
+   * active turn or interrupt the active turn and run immediately. Steering a
+   * message already steered (Claude Code holds it until the turn's next
+   * step: Event.steered) does nothing. */
   async steerQueued(message: string, delivery: 'steer' | 'interrupt', signal: AbortSignal): Promise<void> {
     const run = this.current();
     signal.throwIfAborted();
     const idx = this.pendingQueue.findIndex((q) => q.message === message);
-    if (idx < 0) throw perr(Code.NotFound, 'claude: no such queued message');
+    if (idx < 0) {
+      const m = this.sent.get(this.byMessage.get(message) ?? '');
+      if (delivery === 'steer' && m?.queued && !m.taken) return;
+      throw perr(Code.NotFound, 'claude: no such queued message');
+    }
     if (delivery === 'interrupt' && this.interrupting) throw busy();
     const [q] = this.pendingQueue.splice(idx, 1);
     const item = q!;
@@ -1750,6 +1757,8 @@ export class ClaudeSession implements Session {
       };
       this.sent.set(m.uuid, m);
       if (m.message) this.byMessage.set(m.message, m.uuid);
+      // Still waiting, now in Claude Code's hands: the page offers no second steer.
+      this.emit(this.queuedEvent(QueuedState.Waiting, m, false, true));
       try {
         await orAbort(run.prompts.send(this.userLine(m.uuid, item.sdkContent)), signal);
       } catch (e) {

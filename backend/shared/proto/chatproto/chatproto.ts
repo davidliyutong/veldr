@@ -993,6 +993,11 @@ export interface Event {
   /** The host's id of a queued message (EventType.Queued), which
    * CommandOp.CancelQueued names. */
   message?: string;
+  /** A message waiting (EventType.Queued, QueuedState.Waiting) that already
+   * went to the agent, which takes it into the running turn at its next
+   * step (Delivery.Steer, CommandOp.SteerQueued): steering it again does
+   * nothing, CommandOp.CancelQueued may still withdraw it. */
+  steered?: boolean;
   /** The turn's (EventType.Turn), the chat's (EventType.State) or the queued
    * message's (EventType.Queued). */
   state?: string;

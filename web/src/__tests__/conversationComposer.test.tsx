@@ -927,6 +927,29 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     ]);
   });
 
+  // A message steered already waits in the agent's hands: it says so and
+  // offers no second steer (which the agent would refuse), still editing and
+  // withdrawing.
+  it('#4 shows a steered queued message without its steer button', async () => {
+    const s = new FakeSource();
+    s.steerQueued = vi.fn(async () => {});
+    await renderComposer({
+      source: s,
+      working: true,
+      queued: [
+        { message: 'q1', content: [{ type: 'text' as const, text: 'steered' }], steered: true },
+        { message: 'q2', content: [{ type: 'text' as const, text: 'waiting' }] },
+      ],
+      chat: { config: [], commands: [], capabilities: caps({ queue: true, cancelQueued: true, steer: true }) },
+    });
+    const item = (m: string) => q(`.conv-queued-item[data-message="${m}"]`)!;
+    expect(item('q1').querySelector('.conv-queued-tag')?.textContent).toBe(t('conversation.queued.steered'));
+    expect(item('q1').querySelector('button[data-action="steer"]')).toBeNull();
+    expect(item('q1').querySelector('button[data-action="edit"]')).not.toBeNull();
+    expect(item('q2').querySelector('.conv-queued-tag')?.textContent).toBe(t('conversation.queued.tag'));
+    expect(item('q2').querySelector('button[data-action="steer"]')).not.toBeNull();
+  });
+
   it('#4 falls back to interrupt delivery when steer is unsupported', async () => {
     const s = new FakeSource();
     await renderComposer({

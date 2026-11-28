@@ -62,6 +62,7 @@ export const composerZhCN: Record<keyof typeof composerEn, string> = {
   'conversation.queued.clearAll': '全部撤回',
   'conversation.queued.tag': '排队中',
   'conversation.queued.steering': '正在插入…',
+  'conversation.queued.steered': '已插入',
   'conversation.queued.images': '{n} 张图片',
   'conversation.queued.files': '{n} 个文件',
   'conversation.queued.edit': '编辑排队中的消息 {text}',

@@ -1215,6 +1215,7 @@ export function Composer({
             const images = q.content.filter((b) => b.type === 'image').length;
             const fileLinks = q.content.filter((b) => b.type === 'resource_link');
             const isSteering = steeringId === q.message;
+            const steered = !!q.steered;
             return (
               <div key={q.message} className="conv-queued-item" role="listitem" data-message={q.message}>
                 <div className="conv-queued-body">
@@ -1242,12 +1243,16 @@ export function Composer({
                   )}
                 </div>
                 <div className="conv-queued-aside">
-                  <span className="conv-queued-tag" data-steering={isSteering || undefined}>
-                    {isSteering ? t('conversation.queued.steering') : t('conversation.queued.tag')}
+                  <span className="conv-queued-tag" data-steering={isSteering || steered || undefined}>
+                    {steered
+                      ? t('conversation.queued.steered')
+                      : isSteering
+                        ? t('conversation.queued.steering')
+                        : t('conversation.queued.tag')}
                   </span>
                   {(canCancelQueued || canSteerQueued) && (
                     <div className="conv-queued-actions">
-                      {canSteerQueued && (
+                      {canSteerQueued && !steered && (
                         <button
                           type="button"
                           className="ghost sm icon"

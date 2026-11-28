@@ -67,6 +67,7 @@ export const composerEn = {
   'conversation.queued.clearAll': 'Clear all',
   'conversation.queued.tag': 'Queued',
   'conversation.queued.steering': 'Steering…',
+  'conversation.queued.steered': 'Steered',
   'conversation.queued.images': '{n} images',
   'conversation.queued.files': '{n} files',
   'conversation.queued.edit': 'Edit the queued message {text}',

@@ -46,7 +46,8 @@
      "text": "When you are done, reply with the word NEXT."
     }
    ],
-   "clientId": "c2"
+   "clientId": "c2",
+   "steered": true
   },
   {
    "t": "queued",
@@ -58,7 +59,8 @@
      "text": "Then reply with the word PLAIN."
     }
    ],
-   "clientId": "c3"
+   "clientId": "c3",
+   "steered": true
   },
   {
    "t": "queued",
@@ -70,7 +72,8 @@
      "text": "Reply with the word CANCELLED."
     }
    ],
-   "clientId": "c4"
+   "clientId": "c4",
+   "steered": true
   },
   {
    "t": "queued",
