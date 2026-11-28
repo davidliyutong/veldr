@@ -75,6 +75,9 @@ export interface ConversationExtras {
   branch?: string;
   /** Model visibility allowlist (#3). */
   modelPicker?: ModelPickerConfig;
+  /** Show focus-instructions input and confirmation before compacting from the
+   * context ring popover (chat.compactOptions; off by default). */
+  compactOptions?: boolean;
   /** Fork the conversation up to `upToSeq` (or its end when omitted) (#6). */
   onFork?(upToSeq?: number): void | Promise<void>;
   /** Open a referenced chat (e.g. the source chat of a cross-agent handoff). */
@@ -95,6 +98,9 @@ export interface ComposerExtras {
   activity?: 'compacting';
   /** Model visibility allowlist (#3). */
   modelPicker?: ModelPickerConfig;
+  /** Show focus-instructions input and confirmation before compacting from the
+   * context ring popover (chat.compactOptions; off by default). */
+  compactOptions?: boolean;
 }
 
 /** Directory entry shape consumed by FilePicker (compatible with lib/files RemoteStat). */

@@ -230,6 +230,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `chat.maxTotalMB` | integer, 64–2048 | `512` | – | per machine |
 | `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine |
 | `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – |
+| `chat.compactOptions` | `true`, `false` | `false` | – | – |
 | `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
 | `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
 | `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |

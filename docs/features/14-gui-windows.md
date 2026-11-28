@@ -82,7 +82,7 @@ The node keeps the display (`machine/display.ts`), the GPUs (`gpu.ts`), gpupick 
 ## Failure modes
 
 - **No Xvfb and no apt** → phase `unavailable`; panes behave as over plain ssh.
-- **Preparation or attach error** → the status bar shows it with a link to the settings; logs on the machine: `xvfb.log`, `xwayland.log`, `gui-keep.log` in the host's directory.
+- **Preparation or attach error** → the status bar shows it with a link to the settings; an unsafe `/tmp/.X11-unix` (such as another user's `Xvfb` having created it first, or a missing sticky bit) reports the actual owner, mode and fix command; logs on the machine: `xvfb.log`, `xwayland.log`, `gui-keep.log` in the host's directory.
 - **Network interruption** → browser windows show "Reconnecting"; programs and windows stay and are adopted again.
 - **Display number taken by another user** after the display idled out → a new number; terminals created earlier point at the old one.
 - **Vulkan on another GPU than the driver's first, gpupick off** → the swapchain fails; the settings name the GPU that works.

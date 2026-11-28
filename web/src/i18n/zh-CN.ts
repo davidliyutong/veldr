@@ -148,6 +148,15 @@ export const zhCN: Messages = {
   'gui.errorShow': '查看错误',
   'gui.errorNoDetail': '没有报告更多信息。',
   'gui.errorRetry': '会自动重试，间隔逐渐延长至 5 分钟；重新连接这台机器会立即重试。',
+  'gui.errorHint.x11DirOwner':
+    '{path} 当前属主为 {owner}（权限 {mode}），不是 root 或当前用户 {user}。在 Linux 上，目录属主仍可替换其中其他用户的 X11 socket（即使设置了 sticky bit），存在安全风险，因此拒绝使用。在远端机器上执行以下命令即可修复（不会影响其他用户正在运行的 X11 程序）：',
+  'gui.errorHint.x11DirMode':
+    '{path} 当前权限为 {mode}，允许同组或其他用户写入但缺少 sticky bit，其他用户可替换其中的 X11 socket。在远端机器上执行以下命令即可修复：',
+  'gui.errorHint.x11DirSymlink':
+    '{path} 是符号链接而非真实目录，存在重定向 X11 socket 的风险，因此拒绝使用。请在远端机器上检查并将其替换为属主为 root、权限为 1777 的真实目录。',
+  'gui.errorHint.x11DirNotDir': '{path} 不是目录，无法存放 X11 socket。请在远端机器上检查并将其替换为属主为 root、权限为 1777 的目录。',
+  'gui.errorHint.x11DirLegacy':
+    '{path} 必须是属主为 root 或当前用户且带 sticky bit（1777）的真实目录。可用 ls -ld {path} 查看；如果它被其他用户的 Xvfb 先行创建，在远端机器上执行以下命令修正属主即可（不影响正在运行的 X11 程序）：',
   'gui.copyError': '复制错误',
   'gui.dismiss': '忽略',
   'gui.state.off': '已关闭',
@@ -483,6 +492,8 @@ export const zhCN: Messages = {
   'sidebar.noPending': '没有等待你处理的智能体',
   'sidebar.dropFolders': '松开即可在 {machine} 上为每个文件夹新建工作区',
   'sidebar.workspaceSwitcher': '第 {n}/{total} 个工作区',
+  'sidebar.agentSwitcher': '第 {n}/{total} 个智能体',
+  'sidebar.agentSwipeHint': '松开 {key} 切换并标为已读 · Esc 取消',
   'sidebar.dropFoldersOnly': '只有文件夹能新建工作区，已跳过 {n} 个其他项目。',
   'sidebar.openFoldersFailed': '随应用打开的 {n} 个文件夹未能打开：本机未连接。',
   'sidebar.authenticate': '登录…',

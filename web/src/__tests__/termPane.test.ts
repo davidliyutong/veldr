@@ -5,7 +5,7 @@
 // neither attaches nor draws (no renderer, so no WebGL context). A terminal's
 // prelude (state/preludes.ts) is replayed into each new emulator before
 // the stream's first paint, which leaves it in the scrollback; first
-// paints here are built as herdr-core 0.1.21 sends them (their pieces
+// paints here are built as herdr-core 0.1.22 sends them (their pieces
 // copied from captured paints). Renderers and the cell's measure are
 // stand-ins (jsdom has neither WebGL nor fonts); the emulator module is
 // the real one, loaded when a test lets it.

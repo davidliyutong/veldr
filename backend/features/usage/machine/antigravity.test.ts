@@ -253,10 +253,12 @@ const agyOut =
   '{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Weekly","window":"weekly","remaining_fraction":0.5}]}]}}}';
 
 /** A home with agy on its PATH printing out (or failing), counting its
- * runs and keeping its environment. */
-function agyHome(out: string | null) {
+ * runs and keeping its environment. Seeds an Antigravity state file by
+ * default so agyUsage knows the home has been initialized. */
+function agyHome(out: string | null, { state = true }: { state?: boolean } = {}) {
   const home = tempHome();
   const runs = join(home, 'runs');
+  if (state) write(join(home, '.gemini/antigravity-cli/jetski_state.pbtxt'), 'installation_uuid: "test"\n');
   script(
     join(home, 'agybin/agy'),
     `echo run >> ${runs}\n/usr/bin/env > ${home}/env\n[ "$*" = "-p /usage --output-format json" ] || exit 9\n${out === null ? 'exit 1' : `echo 'Loading…'\necho '${out}'`}`,
@@ -267,6 +269,16 @@ function agyHome(out: string | null) {
 }
 
 describe('agy', () => {
+  test('does not launch agy when no Antigravity state exists in HOME, avoiding browser OAuth prompts', async () => {
+    const h = agyHome(agyOut, { state: false });
+    expect(await one(h.e)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(h.runs()).toBe(0);
+    // Once local Antigravity state appears (e.g. after the user signs in), the next poll runs agy.
+    write(join(h.home, '.gemini/antigravity-cli/cache/onboarding.json'), '{"onboardingComplete":true}\n');
+    expect(await one(h.e)).toMatchObject({ status: 'ok', source: 'cli' });
+    expect(h.runs()).toBe(1);
+  });
+
   test('without a language server: agy’s numbers, with automatic updates off', async () => {
     const h = agyHome(
       '{"email":"ag@example.com","models":[{"model":"Gemini 3 Flash","remainingFraction":0.9,"resetTime":"2026-11-16T17:00:00Z"}]}',
@@ -394,6 +406,7 @@ describe('agy', () => {
     const runs = join(home, 'runs');
     const agyDir = join(home, '.gemini/antigravity-cli');
     mkdirSync(join(agyDir, 'log'), { recursive: true });
+    write(join(agyDir, 'jetski_state.pbtxt'), 'installation_uuid: "test"\n');
     script(
       join(home, 'agybin/agy'),
       `echo run >> ${runs}

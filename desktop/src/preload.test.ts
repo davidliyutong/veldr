@@ -374,6 +374,17 @@ test('browser.onOpen delivers http(s) addresses only, while it listens', () => {
   assert.deepEqual(got, ['https://example.com/a', 'http://localhost:3000']);
 });
 
+test('browser.onKeyUp delivers Cmd or Alt let go in a webview, nothing else, while it listens', () => {
+  const got: string[] = [];
+  const off = shell.browser!.onKeyUp!((key) => got.push(key));
+  receive(channels.browserKeyUp, 'Meta');
+  receive(channels.browserKeyUp, 'Alt');
+  for (const bad of ['a', 'Shift', 'Control', '', 5, null, { key: 'Meta' }]) receive(channels.browserKeyUp, bad);
+  off();
+  receive(channels.browserKeyUp, 'Meta');
+  assert.deepEqual(got, ['Meta', 'Alt']);
+});
+
 test('notifications validates options and targets in both directions', async () => {
   const notifications = shell.notifications!;
   assert.deepEqual(Object.keys(notifications).sort(), ['close', 'onClick', 'setBadgeCount', 'show', 'supported']);

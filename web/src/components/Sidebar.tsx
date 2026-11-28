@@ -40,7 +40,7 @@ import {
 } from '../state/multiSelect';
 import { navigationKey, TypeAhead, type NavRow } from './tree';
 import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW } from '../rowKeys';
-import { useSwipe, workspaceKey } from '../swipe';
+import { agentKey, agentOfKey, useSwipe, workspaceKey } from '../swipe';
 import { isMac } from '../keys';
 
 const MACHINES: MultiScope = { kind: 'machine' };
@@ -154,6 +154,7 @@ export function Sidebar() {
   // (desktop app only): dropping them creates workspaces there.
   const [dropOn, setDropOn] = useState<string>();
   const scroll = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLElement>(null);
   // Where the list was scrolled stays across reloads of the page, once its
   // machines are back.
   const restored = useRef(false);
@@ -165,6 +166,7 @@ export function Sidebar() {
   }, [order.length]);
   return (
     <aside
+      ref={root}
       className="sidebar"
       onDragOver={(e) => {
         const local = carriesFiles(e.dataTransfer) ? folderDropTarget() : undefined;
@@ -233,31 +235,46 @@ export function Sidebar() {
       >
         {order.map((id) => machines[id] && <MachineItem key={id} m={machines[id]} />)}
       </div>
-      <WorkspaceSwitcher list={scroll} />
+      <SidebarSwitcher root={root} />
       {dropOn && <div className="sidebar-drop">{t('sidebar.dropFolders', { machine: dropOn })}</div>}
       <SidebarResizer />
     </aside>
   );
 }
 
-/** The note a swipe through the workspaces shows under the list (swipe.ts),
- * while the list marks the row picked and scrolls it into view: which
- * workspace of how many, and how the pick is taken. */
-function WorkspaceSwitcher({ list }: { list: React.RefObject<HTMLDivElement | null> }) {
-  const { target, ids, index, open } = useSwipe();
-  const picked = target === 'workspace' && open ? ids[index] : undefined;
+/** The row a swipe through the left sidebar picked (swipe.ts), marked until
+ * it is shown. */
+const useSidebarPick = () => useSwipe((s) => (s.target === 'workspace' && s.open ? s.ids[s.index] : undefined));
+
+/** The note a swipe through the left sidebar shows under the list
+ * (swipe.ts), while the agent or workspace row picked is marked and
+ * scrolled into view: which agent or workspace of how many, and how the
+ * pick is taken (an agent's finished turn is marked read then). */
+function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }) {
+  const { target, ids, index } = useSwipe();
+  const picked = useSidebarPick();
   useEffect(() => {
     if (!picked) return;
+    const agent = agentOfKey(picked);
     const [m, ws] = picked.split('\n');
-    list.current
-      ?.querySelector<HTMLElement>(`.ws-item[data-m="${CSS.escape(m)}"][data-ws-id="${CSS.escape(ws)}"]`)
-      ?.scrollIntoView?.({ block: 'nearest' });
-  }, [picked, list]);
+    const row = agent
+      ? `.inbox-item[data-m="${CSS.escape(agent.m)}"][data-pane="${CSS.escape(agent.pane)}"]`
+      : `.ws-item[data-m="${CSS.escape(m)}"][data-ws-id="${CSS.escape(ws)}"]`;
+    root.current?.querySelector<HTMLElement>(row)?.scrollIntoView?.({ block: 'nearest' });
+  }, [picked, root]);
   if (target !== 'workspace') return null;
+  const agents = ids.filter((id) => agentOfKey(id)).length;
+  const agent = agentOfKey(ids[index]);
+  const key = isMac ? '⌘' : 'Alt';
+  const done = agent && attentionList().find((i) => i.m === agent.m && i.terminal === agent.pane)?.status === 'done';
   return (
     <div className="sidebar-switcher" role="status">
-      <span className="sidebar-switcher-at">{t('sidebar.workspaceSwitcher', { n: index + 1, total: ids.length })}</span>
-      <span className="sidebar-switcher-hint">{t('app.swipeHint', { key: isMac ? '⌘' : 'Alt' })}</span>
+      <span className="sidebar-switcher-at">
+        {agent
+          ? t('sidebar.agentSwitcher', { n: index + 1, total: agents })
+          : t('sidebar.workspaceSwitcher', { n: index - agents + 1, total: ids.length - agents })}
+      </span>
+      <span className="sidebar-switcher-hint">{done ? t('sidebar.agentSwipeHint', { key }) : t('app.swipeHint', { key })}</span>
     </div>
   );
 }
@@ -349,6 +366,7 @@ function Inbox() {
   const all = attentionList();
   const items = all.filter((i) => i.status === 'blocked' || i.status === 'done');
   const working = all.filter((i) => i.status === 'working').length;
+  const swipePick = useSidebarPick();
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => ensureTabStop(box.current, `.inbox-item${ROW}`));
   return (
@@ -384,10 +402,13 @@ function Inbox() {
         return (
           <div
             key={`${m} ${terminal}`}
-            className={`inbox-item st-${status}`}
+            className={`inbox-item st-${status} ${swipePick === agentKey(m, terminal) ? 'swipe-pick' : ''}`}
             role="button"
             tabIndex={-1}
             data-nav={`${m} ${terminal}`}
+            // A swipe over the sidebar goes through these rows too (swipe.ts).
+            data-m={m}
+            data-pane={terminal}
             onMouseDown={keepFocus}
             onKeyDown={(e) => {
               if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -445,8 +466,7 @@ function MachineItem({ m }: { m: MachineState }) {
   const sel = useMulti((s) => s.sel);
   const machinePicked = selectedIds(MACHINES, sel).includes(m.id);
   const picked = new Set(selectedIds(workspacesOf(m.id), sel));
-  // The workspace a swipe under way picked (swipe.ts), marked until it is shown.
-  const swipePick = useSwipe((s) => (s.target === 'workspace' && s.open ? s.ids[s.index] : undefined));
+  const swipePick = useSidebarPick();
   const box = useRef<HTMLDivElement>(null);
   // One row of the list is its tab stop: the one the keyboard was on last,
   // else the workspace shown (of the machine shown).

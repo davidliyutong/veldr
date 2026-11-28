@@ -1,7 +1,7 @@
 // A terminal core on a unix socket that speaks enough of herdr-core's API
 // for captures: the hello, terminal.list, terminal.read and observing
 // attaches whose output it sends against credit, in frames of chunk bytes,
-// as herdr-core 0.1.21 does (viewers.rs, wire.rs): the terminal's grid
+// as herdr-core 0.1.22 does (viewers.rs, wire.rs): the terminal's grid
 // first, then the first paint, then the program's output; a paint the core
 // replaces starts a frame of its own.
 import { createServer, type Server, type Socket } from 'node:net';
@@ -142,7 +142,7 @@ export class FakeCore {
     const r = new Reader(c);
     await r.line(1 << 20);
     c.write(
-      '{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.21","framed":true,"core":{"id":"c1","name":"box"},"methods":[],"features":[]}}\n',
+      '{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.22","framed":true,"core":{"id":"c1","name":"box"},"methods":[],"features":[]}}\n',
     );
     const write = (b: Buffer) => {
       if (!c.destroyed) c.write(b);

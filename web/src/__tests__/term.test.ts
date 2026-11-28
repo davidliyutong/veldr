@@ -96,8 +96,8 @@ describe('terminal store', () => {
   it('applies snapshots and events', () => {
     const store = new TerminalStore();
     expect(store.apply({ t: 'pong' })).toBe(false);
-    store.apply({ t: 'backend', m: 'x', state: 'ready', code: '', version: '0.1.21' });
-    expect(store.backends.get('x')).toEqual({ phase: 'ready', code: '', version: '0.1.21' });
+    store.apply({ t: 'backend', m: 'x', state: 'ready', code: '', version: '0.1.22' });
+    expect(store.backends.get('x')).toEqual({ phase: 'ready', code: '', version: '0.1.22' });
     store.apply({
       t: 'snapshot',
       m: 'x',

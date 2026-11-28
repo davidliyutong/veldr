@@ -63,6 +63,9 @@ export const settings = defineModule({
     'chat.maxChatMB': number(chat.MAX_CHAT_MB_DEFAULT, chat.MAX_CHAT_MB_MIN, chat.MAX_CHAT_MB_MAX, 8, 70),
     /** Default UTF-8 byte budget (in KiB) for Markdown exports and cross-agent handoff digests. */
     'chat.handoffMaxKB': int({ default: 96, min: 16, max: 512, step: 16, scope: 'app', section, order: 75 }),
+    /** Show the focus-instructions input and confirmation before compacting
+     * from the context ring popover (off: clicking compacts immediately). */
+    'chat.compactOptions': bool({ default: false, scope: 'app', section, order: 78 }),
     /** Per-provider permission mode overrides for new chats (`inherit` follows `chat.permissionMode`). */
     ...Object.fromEntries(
       CHAT_PROVIDERS.map((k, i): [string, Setting] => [
@@ -108,8 +111,8 @@ export const settings = defineModule({
 const MIB = 1 << 20;
 
 /** Keys that affect hostSettings() and require Op.Configure on live chat hosts.
- * Hub/UI-only keys (chat.handoffMaxKB, chat.providers.*, chat.visibleModels.*,
- * chat.model.*, chat.lastModel.*)
+ * Hub/UI-only keys (chat.handoffMaxKB, chat.compactOptions, chat.providers.*,
+ * chat.visibleModels.*, chat.model.*, chat.lastModel.*)
  * do not affect the host process and should not trigger Op.Configure churn. */
 const HOST_SETTING_KEYS = new Set<string>([
   'chat.permissionMode',

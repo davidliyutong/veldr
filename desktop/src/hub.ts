@@ -10,7 +10,7 @@
 // the hub in its start message only.
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
   channelClient,
@@ -69,6 +69,15 @@ export function nodeInstance(instance: string): string {
  * environment variable, an argument or a log. */
 export function verifyKey(random: (n: number) => Buffer = randomBytes): string {
   return random(32).toString('hex');
+}
+
+/** The user's home directory, honoring $HOME (%USERPROFILE% on Windows) when
+ * set to an absolute path so isolated instances never inherit the OS account's
+ * real home (macOS app.getPath('home') ignores $HOME). */
+export function userHome(env: NodeJS.ProcessEnv, fallback: string, platform: Platform): string {
+  const h = platform === 'win32' ? env.USERPROFILE : env.HOME;
+  if (h && (platform === 'win32' ? win32.isAbsolute(h) : posix.isAbsolute(h))) return h;
+  return fallback;
 }
 
 export function hubEnv(env: NodeJS.ProcessEnv, home: string, platform: Platform): NodeJS.ProcessEnv {

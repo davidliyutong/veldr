@@ -54,6 +54,7 @@ import {
   isChannelId,
   nodeInstance,
   stdioChild,
+  userHome,
   verifyKey,
   type HubSpawner,
 } from './hub';
@@ -294,6 +295,13 @@ app.on('web-contents-created', (_event, contents) => {
     });
     contents.on('will-redirect', (event, url) => {
       if (!guestMayNavigate(url, origin)) event.preventDefault();
+    });
+    // The page gets none of the guest's keys: Cmd or Alt let go is passed on,
+    // the release a swipe over the page waits for.
+    contents.on('before-input-event', (_event, input) => {
+      if (input.type !== 'keyUp' || (input.key !== 'Meta' && input.key !== 'Alt')) return;
+      const host = contents.hostWebContents;
+      if (host && !host.isDestroyed() && host.mainFrame) host.mainFrame.send(channels.browserKeyUp, input.key);
     });
     const mayPopup = popupGate();
     contents.setWindowOpenHandler(({ url }) => {
@@ -548,7 +556,10 @@ const privacy = privacyActions(
     platform,
     // Looked up at each request: the agent installs it after the app started.
     get executable() {
-      return terminalCoreExecutable(app.getPath('home'), typeof instance === 'string' ? nodeInstance(instance) : '');
+      return terminalCoreExecutable(
+        userHome(process.env, app.getPath('home'), platform),
+        typeof instance === 'string' ? nodeInstance(instance) : '',
+      );
     },
     bundle: app.isPackaged ? bundleOf(process.execPath) : '',
     pid: process.pid,
@@ -995,7 +1006,7 @@ if (!app.requestSingleInstanceLock()) {
       // The key of the system's prompts: to the hub in its start
       // message, and to nothing else.
       const key = verifyKey();
-      const home = app.getPath('home');
+      const home = userHome(process.env, app.getPath('home'), platform);
       const resources = hubResources(
         app.isPackaged ? process.resourcesPath : undefined,
         join(app.getAppPath(), '..'),

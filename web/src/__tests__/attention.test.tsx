@@ -2,8 +2,8 @@
 //
 // The agents that need the user, with plugins' panes that have a status (a
 // chat's; plugins/api.ts ViewStatusDef) among the terminals' agents: their
-// order, Go to Agent Needing Attention, the sidebar's Agents section and
-// the palette's agents.
+// order, Go to Agent Needing Attention, the sidebar's Agents section (and
+// a swipe up over the sidebar into it) and the palette's agents.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -20,6 +20,8 @@ import { Palette } from '../components/Palette';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { t } from '../i18n';
+import { isMac } from '../keys';
+import { agentKey, followSwipe, useSwipe, workspaceKey } from '../swipe';
 import { FakeHub, settle } from './fakeTerms';
 import { dummyPlugin, resetViewStatuses, setUnopenedAgents, setViewStatus, thing } from './viewStatusPlugin';
 
@@ -177,6 +179,50 @@ describe('views', () => {
     expect(item).toBeTruthy();
     await act(async () => item.click());
     expect(open).toHaveBeenCalledTimes(3);
+  });
+
+  it("a swipe up over the sidebar goes from the workspace shown into the Agents section; the key's release shows the agent picked", async () => {
+    useSettings.setState({ values: { 'layout.swipeTools': { value: 'standard', source: 'global' } } });
+    const off = followSwipe();
+    try {
+      await act(async () => root.render(createElement(Sidebar)));
+      const mod = isMac ? { metaKey: true } : { altKey: true };
+      // A notch of a wheel up, with the key held.
+      const notch = () =>
+        act(async () => {
+          host
+            .querySelector('.ws-item')!
+            .dispatchEvent(new WheelEvent('wheel', { deltaY: -1, deltaMode: 1, bubbles: true, cancelable: true, ...mod }));
+        });
+      await notch();
+      expect(useSwipe.getState()).toMatchObject({
+        ids: [
+          agentKey('m', 'view:v1'),
+          agentKey('m', 'd'),
+          agentKey('m', 'view:v2'),
+          workspaceKey('m', 'aaaaaaaa'),
+          workspaceKey('m', 'bbbbbbbb'),
+        ],
+        index: 2,
+      });
+      const picked = () => host.querySelector('.inbox-item.swipe-pick .inbox-title')?.textContent;
+      expect(picked()).toBe(`thing two · ${t('status.done')}`);
+      const note = host.querySelector('.sidebar-switcher')?.textContent;
+      expect(note).toContain(t('sidebar.agentSwitcher', { n: 3, total: 3 }));
+      expect(note).toContain(t('sidebar.agentSwipeHint', { key: isMac ? '⌘' : 'Alt' }));
+      await notch();
+      await notch();
+      expect(picked()).toBe(`thing one · ${t('status.blocked')}`);
+      expect(host.querySelector('.sidebar-switcher')?.textContent).toContain(t('app.swipeHint', { key: isMac ? '⌘' : 'Alt' }));
+      // Only a preview until then: the workspace's tab shown keeps its focus.
+      expect(L.selectedTab(hub.layout('m')!)?.focused).toBe('d');
+      await act(async () => window.dispatchEvent(new KeyboardEvent('keyup', { key: isMac ? 'Meta' : 'Alt' })));
+      await act(settle);
+      expect(L.selectedTab(hub.layout('m')!)?.focused).toBe('view:v1');
+      expect(host.querySelector('.swipe-pick, .sidebar-switcher')).toBeNull();
+    } finally {
+      off();
+    }
   });
 
   it("names plugins' panes in the palette's agents", async () => {

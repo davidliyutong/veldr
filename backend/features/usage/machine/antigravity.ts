@@ -1,12 +1,14 @@
 // Antigravity's model quotas: from its local language server
 // (GetUserStatus on 127.0.0.1, with the CSRF token of its command line),
-// else from `agy -p /usage --output-format json`. The language server is
-// looked for among the agent's own user's processes only (ps), and asked
-// only on the loopback ports that process listens on (/proc on Linux, lsof
-// elsewhere). agy takes seconds and a few hundred MB, so it runs at most
-// every agyEveryMs (the polls in between get its last answer), not again
-// for agyBackoffMs after it failed, in a process group of its own killed
-// after agyMs and once it exited (run.ts).
+// else from `agy -p /usage --output-format json` when local Antigravity
+// state already exists under e.home (otherwise `agy` opens a browser OAuth
+// login flow). The language server is looked for among the agent's own
+// user's processes only (ps), and asked only on the loopback ports that
+// process listens on (/proc on Linux, lsof elsewhere). agy takes seconds
+// and a few hundred MB, so it runs at most every agyEveryMs (the polls in
+// between get its last answer), not again for agyBackoffMs after it failed,
+// in a process group of its own killed after agyMs and once it exited
+// (run.ts).
 import { lstat, readdir, readFile, readlink, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import {
@@ -49,15 +51,18 @@ export interface LSProcess {
   csrf: string;
 }
 
-/** The auth and state files that change when Antigravity switches accounts. */
+/** The auth and state files that change when Antigravity signs in or switches accounts. */
 const ANTIGRAVITY_STATE_FILES = [
   '.gemini/antigravity-cli/cli.log',
   '.gemini/antigravity/cli.log',
   '.gemini/antigravity-ide/cli.log',
   '.gemini/antigravity/antigravity_state.pbtxt',
+  '.gemini/antigravity-cli/antigravity_state.pbtxt',
   '.gemini/antigravity-ide/antigravity_state.pbtxt',
+  '.gemini/antigravity/jetski_state.pbtxt',
   '.gemini/antigravity-cli/jetski_state.pbtxt',
   '.gemini/antigravity-ide/jetski_state.pbtxt',
+  '.gemini/antigravity-cli/cache/onboarding.json',
 ];
 
 /** A cheap fingerprint of Antigravity's auth/state files so account
@@ -342,8 +347,11 @@ async function lookPath(e: UsageEnv, name: string): Promise<string | null> {
 
 /** agy's answer: within agyEveryMs of a run that answered, or agyBackoffMs
  * of one that failed, that run's answer again instead of running agy
- * unless forced or auth state changed; null when there is no agy. */
+ * unless forced or auth state changed; null when there is no agy or no
+ * Antigravity state under e.home (running agy in an uninitialized home
+ * triggers an interactive browser OAuth flow). */
 async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<Account | null> {
+  if (!stamp) return null;
   const bin = await lookPath(e, 'agy');
   if (!bin) return null;
   const now = e.now();

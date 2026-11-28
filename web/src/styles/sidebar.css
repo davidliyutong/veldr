@@ -207,7 +207,8 @@ body.resizing .sidebar-resizer::after {
 .ws-item.add {
   color: var(--fg-mute);
 }
-/* The workspace a swipe under way picked (swipe.ts), and the note under the list. */
+/* The agent or workspace a swipe under way picked (swipe.ts), and the note under the list. */
+.inbox-item.swipe-pick,
 .ws-item.swipe-pick {
   color: var(--fg);
   background: var(--accent-soft);

@@ -9,8 +9,9 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { api: () => Promise.resolve({}), setTheme: () => {} } }));
 
-import { GuiTray } from '../gui/GuiMenus';
+import { describeGuiError, GuiMachineStatus, GuiTray } from '../gui/GuiMenus';
 import { useGui } from '../gui/state';
+import { setLocale } from '../i18n';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 
@@ -21,6 +22,7 @@ afterEach(() => {
   act(() => root?.unmount());
   document.body.innerHTML = '';
   useGui.setState({ machines: {}, dismissed: {} });
+  setLocale('en');
 });
 
 const machine = (status: string) =>
@@ -88,6 +90,108 @@ describe('display error', () => {
     machine('ready');
     act(() => useGui.getState().setState({ m: 'ws2', phase: 'disconnected', windows: [] }));
     expect(host.querySelector('.gui-note')).toBeNull();
+  });
+
+  it('explains /tmp/.X11-unix ownership errors with a copyable fix command', () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    machine('ready');
+    useGui.setState({
+      machines: {
+        ws2: {
+          m: 'ws2',
+          phase: 'error',
+          error: '/tmp/.X11-unix is owned by openbot (uid 999)',
+          error_detail: {
+            code: 'x11_dir_owner',
+            path: '/tmp/.X11-unix',
+            owner: 'openbot (uid 999)',
+            user: 'ubuntu (uid 1000)',
+            mode: '1777',
+          },
+          windows: [],
+        },
+      },
+    });
+    const host = renderTray();
+    act(() => host.querySelector<HTMLButtonElement>('button.gui-note.error')!.click());
+    const hint = host.querySelector('.gui-error-hint')?.textContent ?? '';
+    expect(hint).toContain('openbot (uid 999)');
+    expect(hint).toContain('ubuntu (uid 1000)');
+    expect(hint).toContain('1777');
+    const cmd = 'sudo chown root:root /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix';
+    expect(host.querySelector('.gui-error-text')?.textContent).toBe(cmd);
+    const copy = host.querySelector<HTMLButtonElement>('.gui-error-actions button')!;
+    expect(copy.textContent).toBe('Copy command');
+    act(() => copy.click());
+    expect(writeText).toHaveBeenCalledWith(cmd);
+  });
+
+  it('localizes X11 directory hints, supports legacy nodes, and never builds commands for non-standard paths', () => {
+    setLocale('zh-CN');
+    const owner = describeGuiError(undefined, {
+      code: 'x11_dir_owner',
+      path: '/tmp/.X11-unix',
+      owner: 'openbot (uid 999)',
+      user: 'ubuntu (uid 1000)',
+      mode: '1777',
+    });
+    expect(owner.hint).toContain('openbot (uid 999)');
+    expect(owner.hint).toContain('sticky bit');
+    expect(owner.command).toBe('sudo chown root:root /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix');
+
+    // Non-standard path: never construct a sudo command from wire input.
+    const unsafe = describeGuiError(undefined, {
+      code: 'x11_dir_owner',
+      path: '/tmp/.X11-unix; rm -rf /',
+      owner: 'openbot (uid 999)',
+      user: 'ubuntu (uid 1000)',
+      mode: '1777',
+    });
+    expect(unsafe.command).toBeUndefined();
+
+    // Missing sticky bit: omits sudo when owned by the current user.
+    expect(describeGuiError(undefined, { code: 'x11_dir_mode', path: '/tmp/.X11-unix', mode: '0777', owned_by_self: true }).command).toBe(
+      'chmod 1777 /tmp/.X11-unix',
+    );
+    expect(describeGuiError(undefined, { code: 'x11_dir_mode', path: '/tmp/.X11-unix', mode: '0777' }).command).toBe(
+      'sudo chmod 1777 /tmp/.X11-unix',
+    );
+
+    // Symlink: explains without suggesting a destructive command.
+    const sym = describeGuiError(undefined, { code: 'x11_dir_symlink', path: '/tmp/.X11-unix' });
+    expect(sym.hint).toContain('符号链接');
+    expect(sym.command).toBeUndefined();
+
+    // Older nodes that only send the legacy error string still get a hint.
+    const legacy = describeGuiError('agent gui: /tmp/.X11-unix is not a directory owned by root or the user with the sticky bit');
+    expect(legacy.hint).toContain('ls -ld /tmp/.X11-unix');
+    expect(legacy.command).toBe('sudo chown root:root /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix');
+
+    // Settings status tooltip also uses the localized explanation.
+    useGui.setState({
+      machines: {
+        ws2: {
+          m: 'ws2',
+          phase: 'error',
+          error: 'raw',
+          error_detail: {
+            code: 'x11_dir_owner',
+            path: '/tmp/.X11-unix',
+            owner: 'openbot (uid 999)',
+            user: 'ubuntu (uid 1000)',
+            mode: '1777',
+          },
+          windows: [],
+        },
+      },
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(createElement(GuiMachineStatus, { m: 'ws2' })));
+    expect(host.querySelector<HTMLElement>('.gui-state')?.title).toContain('openbot (uid 999)');
+    expect(host.querySelector<HTMLElement>('.gui-state')?.title).toContain('sudo chown root:root /tmp/.X11-unix');
   });
 });
 

@@ -24,7 +24,7 @@ Coding agents run on several machines, signed in (often to the same account) to 
 | Claude      | `~/.claude/.credentials.json` (`$CLAUDE_CONFIG_DIR`); on macOS the keychain item when the file has none (`usage.claudeKeychain`) | `api.anthropic.com/api/oauth/usage`                                                     |
 | Codex       | `auth.json` of `$CODEX_HOME` or `~/.codex`, plus `usage.codexHomes`                                                              | `chatgpt.com/backend-api/wham/usage`, else the newest session log (`stale`)             |
 | Grok        | `$GROK_HOME` or `~/.grok/auth.json`                                                                                              | `cli-chat-proxy.grok.com` billing and settings; the credit period named by its length   |
-| Antigravity | none: the user's running `language_server` processes                                                                             | `GetUserStatus` on their loopback port, else `agy -p /usage` (`machine/antigravity.ts`) |
+| Antigravity | none: the user's running `language_server` processes; local state under `~/.gemini/antigravity*` for the CLI fallback            | `GetUserStatus` on their loopback port, else `agy -p /usage` when local state exists (`machine/antigravity.ts`) |
 | Kimi Code   | `$KIMI_CODE_HOME` or `~/.kimi-code/credentials/`                                                                                 | `api.kimi.com/coding/v1/usages` (`machine/kimi.ts`)                                     |
 | DeepSeek    | the panel's key file, `DEEPSEEK_API_KEY`, or Claude Code's settings pointing at `deepseek.com`                                   | `api.deepseek.com/user/balance` (balances only)                                         |
 

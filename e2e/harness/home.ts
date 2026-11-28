@@ -33,8 +33,12 @@ const LINGER = 15_000;
 /** A proxy nothing listens on (the discard port). */
 const DEAD_PROXY = 'http://127.0.0.1:9';
 /** Settings every instance starts with: nothing of the user's outside the
- * home directory is read (Claude's credentials in the macOS keychain). */
-export const BASE_SETTINGS: Readonly<Record<string, unknown>> = { 'usage.claudeKeychain': false };
+ * home directory is read (Claude's credentials in the macOS keychain), and
+ * the AI usage scheduler stays manual so tests do not fire background probes. */
+export const BASE_SETTINGS: Readonly<Record<string, unknown>> = {
+  'usage.claudeKeychain': false,
+  'usage.refresh': 'manual',
+};
 
 export class TestHome {
   /** The instance's name (e2e-<random>). */

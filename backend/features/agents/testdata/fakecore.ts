@@ -41,7 +41,7 @@ export class DetectCore {
   private async serve(c: Socket): Promise<void> {
     const r = new Reader(c);
     await r.line(1 << 20);
-    c.write('{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.21","framed":true,"core":{"id":"c1","name":"box"}}}\n');
+    c.write('{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.22","framed":true,"core":{"id":"c1","name":"box"}}}\n');
     const write = (b: Buffer) => c.destroyed || c.write(b);
     let sub: ((line: string) => void) | undefined;
     c.on('close', () => sub && this.subs.delete(sub));

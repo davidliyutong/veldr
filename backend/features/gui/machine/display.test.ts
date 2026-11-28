@@ -119,21 +119,66 @@ test('the display number', async () => {
   expect(await d.running(n)).toBe(true);
 });
 
-// The socket directory must not be a link or an unprotected directory.
+// The socket directory must not be a link, another user's directory or an
+// unprotected directory; each problem reports its specific cause and detail.
 test('the socket directory', async () => {
   const { d, xTmp } = display();
   const dir = `${xTmp}/.X11-unix`;
   expect(await d.x11DirSafe()).toBe(true);
+  // Missing sticky bit on group/world-writable directory.
   chmodSync(dir, 0o777);
   expect(await d.x11DirSafe()).toBe(false);
+  const modeErr = await d.checkX11Dir();
+  expect(modeErr?.message).toContain('mode 0777');
+  expect(modeErr?.message).toContain('without the sticky bit');
+  expect(modeErr?.detail).toEqual({
+    code: 'x11_dir_mode',
+    path: dir,
+    mode: '0777',
+    ...(process.getuid?.() !== 0 ? { owned_by_self: true } : {}),
+  });
   chmodSync(dir, 0o770);
   expect(await d.x11DirSafe()).toBe(false);
   chmodSync(dir, 0o755);
   expect(await d.x11DirSafe()).toBe(true);
+  // Symbolic link.
   rmSync(dir, { recursive: true });
   symlinkSync(tmp(), dir);
   expect(await d.x11DirSafe()).toBe(false);
-  await expect(d.locked(() => d.display())).rejects.toThrow('sticky bit');
+  await expect(d.locked(() => d.display())).rejects.toThrow('symbolic link');
+  const symSt = await d.status();
+  expect(symSt.error_detail).toEqual({ code: 'x11_dir_symlink', path: dir });
+  // Regular file instead of directory.
+  rmSync(dir);
+  writeFileSync(dir, '');
+  const fileErr = await d.checkX11Dir();
+  expect(fileErr?.detail).toEqual({ code: 'x11_dir_not_dir', path: dir });
+  expect(fileErr?.message).toContain('is not a directory');
+  // Owned by another user (e.g. another service's Xvfb created it first).
+  rmSync(dir);
+  mkdirSync(dir, { mode: 0o1777 });
+  chmodSync(dir, 0o1777);
+  const actualUid = statSync(dir).uid;
+  const me = actualUid === 1000 ? 1001 : 1000;
+  const passwd = posix.join(tmp(), 'passwd');
+  writeFileSync(
+    passwd,
+    `root:x:0:0:root:/root:/bin/sh\nopenbot:x:${actualUid}:988::/:/bin/sh\nubuntu:x:${me}:${me}::/home/ubuntu:/bin/sh\n`,
+  );
+  const { d: other } = display({ xTmp, uid: me, passwd });
+  const ownerErr = await other.checkX11Dir();
+  expect(ownerErr?.message).toContain(`owned by openbot (uid ${actualUid}) (mode 1777), not root or ubuntu (uid ${me})`);
+  expect(ownerErr?.message).toContain(`sudo chown root:root ${dir} && sudo chmod 1777 ${dir}`);
+  expect(ownerErr?.detail).toEqual({
+    code: 'x11_dir_owner',
+    path: dir,
+    owner: `openbot (uid ${actualUid})`,
+    user: `ubuntu (uid ${me})`,
+    mode: '1777',
+  });
+  const ownerSt = await other.status();
+  expect(ownerSt.error).toBe(ownerErr?.message);
+  expect(ownerSt.error_detail).toEqual(ownerErr?.detail);
 });
 
 test('unpacked packages are found, the old ones pruned', async () => {

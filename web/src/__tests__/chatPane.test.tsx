@@ -279,6 +279,42 @@ describe('the chat pane', () => {
     expect(q('.conv-notice-text')!.textContent).toBe(t('conversation.notice.untrustedFolder'));
   });
 
+  it('compacts immediately by default and shows focus instructions when chat.compactOptions is enabled', async () => {
+    chats.chat(A, {
+      kind: 'claude',
+      title: 'T',
+      cwd: '/home/u/proj',
+      state: 'idle',
+      capabilities: { compact: true },
+      usage: { used: 50_000, size: 200_000 },
+    });
+    await pane(view(A));
+    const ring = () => q<HTMLButtonElement>('.conv-compact-btn')!;
+    await vi.waitFor(() => expect(ring()).toBeTruthy());
+
+    // Default (chat.compactOptions off): clicking ring pins details + link; clicking link sends compact directly.
+    await act(async () => ring().click());
+    expect(document.body.querySelector('.conv-compact-input')).toBeNull();
+    await act(async () => document.body.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!.click());
+    await tick();
+    expect(chats.ops('command').map((c) => c.cmd)).toEqual([{ op: 'compact' }]);
+
+    // Enabling chat.compactOptions restores the focus-instructions input and confirmation.
+    await act(async () => {
+      useSettings.setState({ values: { 'chat.compactOptions': { value: true, source: 'global' } } });
+    });
+    await act(async () => ring().click());
+    const input = document.body.querySelector<HTMLInputElement>('.conv-compact-input')!;
+    expect(input).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'keep decisions');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => document.body.querySelector<HTMLButtonElement>('.conv-compact-actions .primary')!.click());
+    await tick();
+    expect(chats.ops('command').map((c) => c.cmd)).toEqual([{ op: 'compact' }, { op: 'compact', instructions: 'keep decisions' }]);
+  });
+
   it('is read-only on a read-only page', async () => {
     useStore.getState().setReadOnly(true);
     chats.chat(A, { kind: 'claude', title: 'T', state: 'idle' });

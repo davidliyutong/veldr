@@ -205,6 +205,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.chat.handoffMaxKB': '交接与 Markdown 导出预算',
   'settings.chat.handoffMaxKB.desc': '导出 Markdown 或跨智能体交接上下文时生成的摘要大小上限。',
   'settings.chat.handoffMaxKB.unit': 'KB',
+  'settings.chat.compactOptions': '压缩上下文前显示选项',
+  'settings.chat.compactOptions.desc':
+    '从上下文用量弹窗触发压缩时，先展开重点保留内容输入框与确认按钮。关闭时，点击“点击压缩上下文”会直接开始压缩。',
   'settings.group.chatModels': '提供商',
   'settings.chat.permissionMode.claude': 'Claude Code 权限模式',
   'settings.chat.permissionMode.claude.desc': '为新建 Claude Code 对话单独指定默认权限模式。',

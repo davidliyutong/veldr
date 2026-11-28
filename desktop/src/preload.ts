@@ -5,7 +5,7 @@
 // where a file the user dropped is on disk, which folders were opened with
 // the app, (from the page) which commands' menu items to disable, how many
 // panes have unsaved changes and its answer when the window closes with
-// some (the shell asks it), the addresses the browser panes' webviews open as popups, the window materials the shell draws (material.ts), and on macOS three requests without arguments
+// some (the shell asks it), the addresses the browser panes' webviews open as popups and Cmd or Alt let go in them, the window materials the shell draws (material.ts), and on macOS three requests without arguments
 // for Full Disk Access and one for a tick of the trackpad. verifyUser takes a nonce to the main process, which
 // asks the hub what it is for and shows that in the system's prompt; for
 // the vault's unlock key it answers a relay sealed for the hub, which the
@@ -35,6 +35,7 @@ function listen<T>(channel: string, valid: (value: unknown) => value is T, fn: (
 }
 
 const isString = (v: unknown): v is string => typeof v === 'string';
+const isSwipeKey = (v: unknown): v is 'Meta' | 'Alt' => v === 'Meta' || v === 'Alt';
 const isBoolean = (v: unknown): v is boolean => typeof v === 'boolean';
 
 function isOpened(v: unknown): v is OpenedFolders {
@@ -150,7 +151,10 @@ const shell: DesktopShell = {
       }
     },
   },
-  browser: { onOpen: (fn) => listen(channels.browserOpen, isWebURL, fn) },
+  browser: {
+    onOpen: (fn) => listen(channels.browserOpen, isWebURL, fn),
+    onKeyUp: (fn) => listen(channels.browserKeyUp, isSwipeKey, fn),
+  },
   async metrics() {
     try {
       const v: unknown = await ipcRenderer.invoke(channels.metrics);

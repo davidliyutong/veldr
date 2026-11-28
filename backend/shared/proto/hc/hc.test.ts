@@ -5,7 +5,7 @@ import { Conn, ERR_CLOSED, HCError, hasFeature, isolatedRun, probe, type Hello }
 import { HEADER_LEN, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, type Frame } from './wire.ts';
 
 const helloOK =
-  '{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.21","framed":true,"core":{"id":"c1","name":"box"},"methods":["hello"],"features":["automatic_input"]}}';
+  '{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.22","framed":true,"core":{"id":"c1","name":"box"},"methods":["hello"],"features":["automatic_input"]}}';
 
 /** The core's end of a connection: answers the hello, then hands the test
  * every frame the client sends. */
@@ -109,7 +109,7 @@ test('frames', async () => {
 
 test('hello', async () => {
   const { h, c } = await dial(helloOK);
-  expect([h.version, h.core.name, hasFeature(h, 'automatic_input'), hasFeature(h, 'other')]).toEqual(['0.1.21', 'box', true, false]);
+  expect([h.version, h.core.name, hasFeature(h, 'automatic_input'), hasFeature(h, 'other')]).toEqual(['0.1.22', 'box', true, false]);
   c.close();
   const bad: Record<string, string> = {
     generation: '{"jsonrpc":"2.0","id":0,"result":{"generation":2,"framed":true}}',
@@ -131,10 +131,10 @@ test('hello', async () => {
 test('probe asks and closes', async () => {
   const [a, b] = duplexPair();
   const f = new FakeCore(b);
-  f.start('{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.21","framed":false,"core":{"id":"c1","name":"box"}}}');
+  f.start('{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.22","framed":false,"core":{"id":"c1","name":"box"}}}');
   const h = await probe(a, AbortSignal.timeout(5000));
   expect(JSON.parse(await f.helloRequest).params.framed).toBe(false);
-  expect(h.version).toBe('0.1.21');
+  expect(h.version).toBe('0.1.22');
   expect(a.destroyed).toBe(true);
 });
 

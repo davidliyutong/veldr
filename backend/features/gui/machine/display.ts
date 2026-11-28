@@ -29,7 +29,7 @@ import { posix } from 'node:path';
 import { HUB_BIN, DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
-import { GUIDisplay, type GUIProc, type GUIStatus } from '#shared/proto/agentproto/index.ts';
+import { GUIDisplay, type GUIErrorDetail, type GUIProc, type GUIStatus } from '#shared/proto/agentproto/index.ts';
 import { tryLock, unlock } from '#machine/sys/fs.ts';
 import { peerCred, socketFd, socketPair } from '#machine/sys/proc.ts';
 import { GPU_PATHS, findXwayland, gpuNode, isExecutable, lookPath, nvidiaGPUs, type GPUPaths } from './gpu.ts';
@@ -85,6 +85,44 @@ export interface DisplayOptions {
   path?: string;
   /** Whether the machine is Linux (tests on other systems). */
   linux?: boolean;
+  /** Current user's uid and passwd file (tests give their own). */
+  uid?: number;
+  passwd?: string;
+}
+
+/** A problem with the X11 socket directory (/tmp/.X11-unix) carrying both a
+ * self-contained English message and structured details for localized UI hints. */
+export class X11DirError extends Error {
+  readonly detail: GUIErrorDetail;
+
+  constructor(message: string, detail: GUIErrorDetail) {
+    super(message);
+    this.detail = detail;
+  }
+}
+
+/** Reads uid -> username entries from a passwd file; empty on failure. */
+async function passwdNames(path: string): Promise<Map<number, string>> {
+  let raw: string;
+  try {
+    raw = await readFile(path, 'utf8');
+  } catch {
+    return new Map();
+  }
+  const out = new Map<number, string>();
+  for (const line of raw.split('\n')) {
+    if (!line || line.startsWith('#')) continue;
+    const f = line.split(':');
+    if (f.length < 3 || !f[0] || !/^\d+$/.test(f[2])) continue;
+    const uid = Number(f[2]);
+    if (!out.has(uid)) out.set(uid, f[0]);
+  }
+  return out;
+}
+
+function formatUid(uid: number, names: ReadonlyMap<number, string>): string {
+  const name = names.get(uid);
+  return name ? `${name} (uid ${uid})` : `uid ${uid}`;
 }
 
 /** The GPU display a machine could run: Xwayland, the render node, whether
@@ -212,7 +250,7 @@ export async function ownClient(pid: number): Promise<boolean> {
 
 export class Display {
   private readonly xTmp: string;
-  private readonly me = process.getuid?.() ?? -1;
+  private readonly me: number;
   /** Why the GPU display did not start, since when this agent starts the
    * plain one (the next agent tries again). */
   accelErr = '';
@@ -226,6 +264,7 @@ export class Display {
   constructor(o: DisplayOptions) {
     this.o = o;
     this.xTmp = o.xTmp ?? '/tmp';
+    this.me = o.uid ?? process.getuid?.() ?? -1;
   }
 
   /** Unpacked Xvfb packages, shared by the instances of this host (the
@@ -312,19 +351,56 @@ export class Display {
     }
   }
 
-  /** Whether the socket directory cannot be used to mislead us: a real
+  /** Checks whether the socket directory cannot be used to mislead us: a real
    * directory owned by root or us, sticky if group or others may write it.
-   * The X server creates it when it is missing. */
-  async x11DirSafe(): Promise<boolean> {
+   * The X server creates it when it is missing. Returns an X11DirError
+   * describing the specific problem, or null when safe. */
+  async checkX11Dir(): Promise<X11DirError | null> {
+    const dir = `${this.xTmp}/.X11-unix`;
     let st;
     try {
-      st = await lstat(`${this.xTmp}/.X11-unix`);
+      st = await lstat(dir);
     } catch (e) {
-      return (e as NodeJS.ErrnoException).code === 'ENOENT';
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      return new X11DirError(`cannot inspect ${dir}: ${(e as Error).message}`, { code: 'x11_dir_stat', path: dir });
     }
-    if (!st.isDirectory()) return false;
-    if (st.uid !== 0 && st.uid !== this.me) return false;
-    return (st.mode & 0o022) === 0 || (st.mode & 0o1000) !== 0;
+    if (!st.isDirectory()) {
+      if (st.isSymbolicLink()) {
+        return new X11DirError(`${dir} is a symbolic link, not a directory; replace it with a real directory owned by root (mode 1777)`, {
+          code: 'x11_dir_symlink',
+          path: dir,
+        });
+      }
+      return new X11DirError(`${dir} is not a directory; replace it with a real directory owned by root (mode 1777)`, {
+        code: 'x11_dir_not_dir',
+        path: dir,
+      });
+    }
+    const mode = (st.mode & 0o7777).toString(8).padStart(4, '0');
+    if (st.uid !== 0 && st.uid !== this.me) {
+      const names = await passwdNames(this.o.passwd ?? '/etc/passwd');
+      const owner = formatUid(st.uid, names);
+      const user = formatUid(this.me, names);
+      const fix = `sudo chown root:root ${dir} && sudo chmod 1777 ${dir}`;
+      return new X11DirError(
+        `${dir} is owned by ${owner} (mode ${mode}), not root or ${user}: the directory owner can replace other users' X11 sockets even with the sticky bit. Fix on the machine: ${fix}`,
+        { code: 'x11_dir_owner', path: dir, owner, user, mode },
+      );
+    }
+    if ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0) {
+      const ownedBySelf = st.uid === this.me && this.me !== 0;
+      const fix = ownedBySelf ? `chmod 1777 ${dir}` : `sudo chmod 1777 ${dir}`;
+      return new X11DirError(
+        `${dir} has mode ${mode} (writable by group or others without the sticky bit): other users could replace X11 sockets in it. Fix on the machine: ${fix}`,
+        { code: 'x11_dir_mode', path: dir, mode, ...(ownedBySelf ? { owned_by_self: true } : {}) },
+      );
+    }
+    return null;
+  }
+
+  /** Whether the socket directory passes the safety checks above. */
+  async x11DirSafe(): Promise<boolean> {
+    return (await this.checkX11Dir()) === null;
   }
 
   /** Whether display n can serve this instance: no lock file, socket or
@@ -350,8 +426,8 @@ export class Display {
   /** The reserved display number, reserving another one when the previous
    * one is in someone else's hands. Call while locked. */
   async display(): Promise<number> {
-    if (!(await this.x11DirSafe()))
-      throw new Error(`${this.xTmp}/.X11-unix is not a directory owned by root or the user with the sticky bit`);
+    const err = await this.checkX11Dir();
+    if (err) throw err;
     const st = await this.readState();
     if (st.display > 0 && (await this.usable(st.display, st))) return st.display;
     for (let n = FIRST_DISPLAY; n < FIRST_DISPLAY + 500; n++) {
@@ -806,6 +882,7 @@ export class Display {
       out.running = false;
       await this.gpuFields(out);
       out.error = (e as Error).message;
+      if (e instanceof X11DirError) out.error_detail = e.detail;
       return out;
     }
     out.display = `:${n}`;

@@ -8,7 +8,7 @@ import { auditText, MAX_AUDIT } from './audit.ts';
 import { statusOf } from './errors.ts';
 import { NOT_RUNNING } from './protocol.ts';
 import { validCwd } from './routes.ts';
-import { hostSettings, settings } from './settings.ts';
+import { hostSettings, isHostSettingKey, settings } from './settings.ts';
 import {
   ack,
   attached,
@@ -195,9 +195,13 @@ describe('settings', () => {
     expect(hostSettings(st, 'm')).toEqual(chat.defaultHostSettings());
     for (const d of st.defs()) {
       const wantScope =
-        /^chat\.(visibleModels|providers|model|lastModel)\./.test(d.key) || d.key === 'chat.handoffMaxKB' ? 'app' : 'machine';
+        /^chat\.(visibleModels|providers|model|lastModel)\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions'
+          ? 'app'
+          : 'machine';
       expect([d.key, d.scope, d.section]).toEqual([d.key, wantScope, 'chat']);
     }
+    expect(st.get('chat.compactOptions', '')).toBe(false);
+    expect(isHostSettingKey('chat.compactOptions')).toBe(false);
     // Per-provider visible model allowlists default to empty (= show all),
     // and per-provider permission modes default to 'inherit'.
     for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {

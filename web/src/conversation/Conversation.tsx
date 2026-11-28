@@ -194,6 +194,18 @@ export function holdsEnd(wasAtEnd: boolean, movedUp: boolean, scrollTop: number,
   return stickToEnd(scrollTop, scrollHeight, clientHeight);
 }
 
+/** Whether a list the user moved up off its end (leftByUser) is back at it
+ * after a scroll: only when the user brought it back down within END_SLACK
+ * of the end (down: the user's last wheel or swipe went down, or the scroll
+ * went down by the user's move, the scrollbar or a key). Neither the slack
+ * alone nor the scroll's direction does: the move's own scroll is within the
+ * slack at first, and output followed to the end in the frame of the move
+ * takes the list further down than a slow move takes it up, so that scroll
+ * goes down. */
+export function backAtEnd(down: boolean, scrollTop: number, scrollHeight: number, clientHeight: number): boolean {
+  return down && stickToEnd(scrollTop, scrollHeight, clientHeight);
+}
+
 const sourceKeys = new WeakMap<ChatSource, number>();
 let nextKey = 0;
 function sourceKey(s: ChatSource): number {
@@ -301,6 +313,7 @@ export function Conversation({
   onOpenChat,
   agentIcon,
   modelPicker,
+  compactOptions,
   onFork,
   ref,
 }: ConversationProps) {
@@ -330,6 +343,17 @@ export function Conversation({
   const lastTop = useRef<number | undefined>(undefined);
   /** Where a touch was, to tell a swipe that moves the list up. */
   const touchY = useRef<number | undefined>(undefined);
+  /** Whether the user moved the list up off its end (backAtEnd), and
+   * whether the user's last move (a wheel, a swipe) went down. */
+  const leftByUser = useRef(false);
+  const goingDown = useRef(false);
+  /** Whether the view followed the output to the end since the last scroll
+   * event, whose direction then is not the user's alone. */
+  const followed = useRef(false);
+  const follow = (el: HTMLElement) => {
+    el.scrollTop = el.scrollHeight;
+    followed.current = true;
+  };
   /** While the user reads away from the end, the first item shown then: the
    * items that come do not push it out of the window of items drawn. */
   const [pinned, setPinned] = useState<string | undefined>(undefined);
@@ -400,6 +424,7 @@ export function Conversation({
       setLimit(SHOWN_ITEMS);
       setEarlier('idle');
       atEnd.current = true;
+      leftByUser.current = false;
       setAway(false);
       setRewindTarget(undefined);
       return;
@@ -424,6 +449,7 @@ export function Conversation({
     if (prev !== source) {
       const nextSaved = getSavedScroll(source.id);
       atEnd.current = nextSaved ? nextSaved.atEnd : true;
+      leftByUser.current = false;
       restoreRef.current = nextSaved && !nextSaved.atEnd ? nextSaved : undefined;
       lastKnownScroll.current = nextSaved;
       lastRestoredTop.current = undefined;
@@ -586,11 +612,12 @@ export function Conversation({
 
   const toEnd = useCallback(() => {
     clearRestore();
+    leftByUser.current = false;
     atEnd.current = true;
     setAway(false);
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = el.scrollHeight;
+      follow(el);
       recordScroll(el, true);
     }
   }, [clearRestore, recordScroll]);
@@ -599,14 +626,23 @@ export function Conversation({
     const el = scrollRef.current;
     if (!el || !shownRef.current || el.clientHeight === 0 || el.scrollHeight === 0) return;
     const movedUp = lastTop.current !== undefined && el.scrollTop < lastTop.current - 0.5;
+    // Down by the user's move: not when the view followed the output since.
+    const movedDown = lastTop.current !== undefined && el.scrollTop > lastTop.current + 0.5 && !followed.current;
     lastTop.current = el.scrollTop;
+    followed.current = false;
     if (restoreRef.current) {
       // Ignore the browser's async scroll notification from our own restore assignment;
       // any other scrollTop change means the user scrolled manually.
       if (lastRestoredTop.current !== undefined && Math.abs(el.scrollTop - lastRestoredTop.current) <= 2) return;
       clearRestore();
     }
-    const end = holdsEnd(atEnd.current, movedUp, el.scrollTop, el.scrollHeight, el.clientHeight);
+    const end = leftByUser.current
+      ? backAtEnd(goingDown.current || movedDown, el.scrollTop, el.scrollHeight, el.clientHeight)
+      : holdsEnd(atEnd.current, movedUp, el.scrollTop, el.scrollHeight, el.clientHeight);
+    // A move up leaves the end as the user's, also when its scroll is told
+    // before its wheel event (a passive listener's).
+    if (end) leftByUser.current = false;
+    else if (movedUp) leftByUser.current = true;
     atEnd.current = end;
     setAway(!end);
     recordScroll(el, end);
@@ -616,14 +652,19 @@ export function Conversation({
    * once, before output that comes before the scroll event pulls it back.
    * Nothing when there is nothing above to go to. */
   const leaveEnd = () => {
+    goingDown.current = false;
     const el = scrollRef.current;
-    if (!el || !atEnd.current || el.scrollTop <= 0) return;
+    if (!el || el.scrollTop <= 0) return;
+    leftByUser.current = true;
+    if (!atEnd.current) return;
     atEnd.current = false;
     setAway(true);
   };
   const onWheel = (e: React.WheelEvent) => {
     clearRestore();
-    if (e.deltaY < 0 && !e.ctrlKey) leaveEnd();
+    if (e.ctrlKey || !e.deltaY) return;
+    if (e.deltaY < 0) leaveEnd();
+    else goingDown.current = true;
   };
   const onTouchStart = (e: React.TouchEvent) => {
     clearRestore();
@@ -633,6 +674,7 @@ export function Conversation({
     const y = e.touches[0]?.clientY;
     // A finger moving down moves the list up.
     if (y !== undefined && touchY.current !== undefined && y > touchY.current) leaveEnd();
+    else if (y !== undefined && touchY.current !== undefined && y < touchY.current) goingDown.current = true;
     touchY.current = y;
   };
 
@@ -704,7 +746,7 @@ export function Conversation({
     const el = scrollRef.current;
     if (el) {
       if (atEnd.current) {
-        el.scrollTop = el.scrollHeight;
+        follow(el);
       } else if (lastKnownScroll.current) {
         restoreRef.current = lastKnownScroll.current;
         applyRestore();
@@ -727,7 +769,7 @@ export function Conversation({
       applyRestore();
       armSettle();
     } else if (atEnd.current) {
-      el.scrollTop = el.scrollHeight;
+      follow(el);
     }
     focusReveal();
   }, [conv, limit, applyRestore, armSettle, focusReveal]);
@@ -745,7 +787,7 @@ export function Conversation({
         applyRestore();
         armSettle();
       } else if (atEnd.current) {
-        el.scrollTop = el.scrollHeight;
+        follow(el);
       }
     });
     ro.observe(list);
@@ -875,6 +917,7 @@ export function Conversation({
         branch={branch}
         activity={conv.activity}
         modelPicker={modelPicker}
+        compactOptions={compactOptions}
         chat={conv.chat}
         usage={conv.usage}
         queued={conv.queued ?? []}

@@ -42,12 +42,14 @@ describe('the chat plugin', () => {
     expect(defaults['plugins.chat.enabled']).toBe(true);
     expect(defaults['chat.permissionMode']).toBe('default');
     expect(defaults['chat.allowFullAccess']).toBe(false);
+    expect(defaults['chat.compactOptions']).toBe(false);
     expect(
       Object.keys(defaults)
         .filter((k) => k.startsWith('chat.'))
         .sort(),
     ).toEqual([
       'chat.allowFullAccess',
+      'chat.compactOptions',
       'chat.handoffMaxKB',
       'chat.idleStopMinutes',
       'chat.lastModel.agy',

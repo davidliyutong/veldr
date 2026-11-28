@@ -83,6 +83,9 @@ button.gui-note:hover {
 .gui-error-title {
   font-weight: 600;
 }
+.gui-error-hint {
+  line-height: 1.45;
+}
 .gui-error-text {
   margin: 0;
   max-height: 30vh;

@@ -4,7 +4,7 @@
 // Downloads are verified at build time only (fetch-hc.ts); each executable
 // of the TypeScript build then carries its platform's.
 
-export const VERSION = '0.1.21';
+export const VERSION = '0.1.22';
 
 /** The archive members the build uses; they sit at the archive's root. */
 export const EXECUTABLE = 'herdr-core';
@@ -25,10 +25,10 @@ export interface Artifact {
 }
 
 const ARTIFACTS: Readonly<Record<string, Artifact>> = {
-  'linux/amd64': { name: 'herdr-core-linux-x86_64.tar.gz', sha256: '78424755c10a40dde38a0bdb55c20ac19706e9ae05ed68fc2acf1fcff0d941c1' },
-  'linux/arm64': { name: 'herdr-core-linux-aarch64.tar.gz', sha256: 'e844a2bfab48a226097679d076bc83042fe57fccef5387ef802e5b24e78b529a' },
-  'darwin/amd64': { name: 'herdr-core-macos-x86_64.tar.gz', sha256: 'e377e1d342cddce0346da5b2f3c281b9701e4731c00024c7c5028265e77a217f' },
-  'darwin/arm64': { name: 'herdr-core-macos-aarch64.tar.gz', sha256: '1ab38dd9270f63a8f794d6d60e8702eb0d1c85a72bda85d735e5eea43f05ffed' },
+  'linux/amd64': { name: 'herdr-core-linux-x86_64.tar.gz', sha256: '3054ec3992ce80c5715d721caa9dcefa6056721d15dc113f4750afce763ba5df' },
+  'linux/arm64': { name: 'herdr-core-linux-aarch64.tar.gz', sha256: '98757985245d45f8d73dd85e68b139b7f167c28488bb89edd9834c3f5a5cf4cf' },
+  'darwin/amd64': { name: 'herdr-core-macos-x86_64.tar.gz', sha256: '35144041969e870ddb4edcd2fd08fd26dfe5cee7d18e6b48adb276f90a48aa19' },
+  'darwin/arm64': { name: 'herdr-core-macos-aarch64.tar.gz', sha256: '90798daadefa8d126b90ef0bcdbe9c7dda9c6cfbf011a247065ab5da348f350e' },
 };
 
 /** The platforms the release has (os/arch). */

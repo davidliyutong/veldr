@@ -3,7 +3,7 @@ import { AppWindow, MonitorUp, MonitorX } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
-import { guiKey, openGuiWindow, terminalWindows, useGui, type GuiWindow } from './state';
+import { guiKey, openGuiWindow, terminalWindows, useGui, type GuiErrorDetail, type GuiWindow } from './state';
 import { enableGui } from './enable';
 import { useDismiss } from '../components/useDismiss';
 import { pick } from '../components/Picker';
@@ -66,16 +66,63 @@ export function PaneGuiButton({ m, terminal }: { m: string; terminal: string }) 
   return <WindowsButton entries={entries} />;
 }
 
+const X11_UNIX_DIR = '/tmp/.X11-unix';
+
+export interface GuiErrorView {
+  hint?: string;
+  command?: string;
+}
+
+/** Localized explanation and safe remediation command for known display errors.
+ * Commands are only constructed for the standard /tmp/.X11-unix path, never
+ * trusted from arbitrary wire strings. */
+export function describeGuiError(error?: string, detail?: GuiErrorDetail): GuiErrorView {
+  const path = detail?.path || X11_UNIX_DIR;
+  const standardPath = path === X11_UNIX_DIR;
+  switch (detail?.code) {
+    case 'x11_dir_owner':
+      return {
+        hint: t('gui.errorHint.x11DirOwner', {
+          path,
+          owner: detail.owner || '?',
+          user: detail.user || '?',
+          mode: detail.mode || '?',
+        }),
+        ...(standardPath ? { command: `sudo chown root:root ${X11_UNIX_DIR} && sudo chmod 1777 ${X11_UNIX_DIR}` } : {}),
+      };
+    case 'x11_dir_mode':
+      return {
+        hint: t('gui.errorHint.x11DirMode', { path, mode: detail.mode || '?' }),
+        ...(standardPath ? { command: `${detail.owned_by_self ? '' : 'sudo '}chmod 1777 ${X11_UNIX_DIR}` } : {}),
+      };
+    case 'x11_dir_symlink':
+      return { hint: t('gui.errorHint.x11DirSymlink', { path }) };
+    case 'x11_dir_not_dir':
+      return { hint: t('gui.errorHint.x11DirNotDir', { path }) };
+  }
+  if (!detail && error?.includes(`${X11_UNIX_DIR} is not a directory owned by root or the user with the sticky bit`)) {
+    return {
+      hint: t('gui.errorHint.x11DirLegacy', { path: X11_UNIX_DIR }),
+      command: `sudo chown root:root ${X11_UNIX_DIR} && sudo chmod 1777 ${X11_UNIX_DIR}`,
+    };
+  }
+  return {};
+}
+
 /** A machine's failed display in the status bar: clicking shows the error
  * the hub reported (the agent's or Xvfb's message); the hub retries on
  * its own. Dismissing hides it until the display fails again after
  * recovering. */
-export function GuiErrorNote({ m, label, error }: { m: string; label: string; error?: string }) {
+export function GuiErrorNote({ m, label, error, detail }: { m: string; label: string; error?: string; detail?: GuiErrorDetail }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(open, ref, close);
   const title = t('gui.phase.error', { m: label });
+  const view = describeGuiError(error, detail);
+  const preText = view.command ?? (view.hint ? error : error || t('gui.errorNoDetail'));
+  const copyText = view.command ?? error;
+  const copyLabel = view.command ? t('gui.copyCommand') : t('gui.copyError');
   return (
     <span className="gui-menu-anchor" ref={ref}>
       <button className="gui-note error" aria-expanded={open} title={t('gui.errorShow')} onClick={() => setOpen(!open)}>
@@ -85,17 +132,18 @@ export function GuiErrorNote({ m, label, error }: { m: string; label: string; er
       {open && (
         <div className="gui-menu gui-error" role="dialog" aria-label={title}>
           <div className="gui-error-title">{title}</div>
-          <pre className="gui-error-text">{error || t('gui.errorNoDetail')}</pre>
+          {view.hint && <div className="gui-error-hint">{view.hint}</div>}
+          {preText && <pre className="gui-error-text">{preText}</pre>}
           <div className="muted small">{t('gui.errorRetry')}</div>
           <div className="gui-error-actions">
-            {error && (
+            {copyText && (
               <button
                 onClick={() => {
-                  void navigator.clipboard?.writeText(error).catch(() => {});
+                  void navigator.clipboard?.writeText(copyText).catch(() => {});
                   setOpen(false);
                 }}
               >
-                {t('gui.copyError')}
+                {copyLabel}
               </button>
             )}
             <button
@@ -148,7 +196,7 @@ export function GuiTray() {
     <>
       {notes.map((n) =>
         n.phase === 'error' ? (
-          <GuiErrorNote key={n.m} m={n.m} label={labels[n.m] ?? n.m} error={n.error} />
+          <GuiErrorNote key={n.m} m={n.m} label={labels[n.m] ?? n.m} error={n.error} detail={n.error_detail} />
         ) : (
           <span key={n.m} className={`gui-note ${n.phase}`}>
             {t(`gui.phase.${n.phase}` as 'gui.phase.installing', { m: labels[n.m] ?? n.m })}
@@ -164,8 +212,10 @@ export function GuiTray() {
 export function GuiMachineStatus({ m }: { m: string }) {
   const st = useGui((g) => g.machines[m]);
   if (!st) return null;
+  const view = st.phase === 'error' ? describeGuiError(st.error, st.error_detail) : undefined;
+  const errTitle = view?.hint ? (view.command ? `${view.hint} ${view.command}` : view.hint) : st.error;
   return (
-    <span className={`gui-state ${st.phase}`} title={st.error}>
+    <span className={`gui-state ${st.phase}`} title={errTitle}>
       {t(`gui.state.${st.phase}` as 'gui.state.ready')}
       {st.phase === 'ready' && st.display === 'xwayland' && ` · ${t('gui.state.gpuDisplay')}`}
       {st.phase === 'ready' && st.view_only && ` · ${t('gui.state.viewOnly')}`}

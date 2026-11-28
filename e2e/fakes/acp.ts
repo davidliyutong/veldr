@@ -193,6 +193,14 @@ async function turn(id: Json | undefined, s: Session, text: string, cancel: Sign
         content: [{ type: 'content', content: { type: 'text', text: 'Wrote ' + name } }],
       });
       say('Permission granted, wrote ' + name + '.');
+    } else if (text === 'stream') {
+      // A long answer that keeps coming a word every 20 ms, so the list grows
+      // a line at a time, a paragraph every 40 words, until cancelled.
+      for (let i = 1; i <= 3000 && !cancel.fired; i++) {
+        say(i % 40 === 0 ? `word${i}.\n\n` : `word${i} `);
+        await Promise.race([cancel.wait, new Promise((r) => setTimeout(r, 20))]);
+      }
+      if (cancel.fired) stop = 'cancelled';
     } else if (text === 'hold') {
       say('Holding until cancelled.');
       await cancel.wait;

@@ -512,6 +512,7 @@ export function Composer({
   branch,
   activity,
   modelPicker,
+  compactOptions,
   chat,
   usage,
   queued,
@@ -1586,6 +1587,7 @@ export function Composer({
                 compactReady={canCompactNow}
                 compactDisabledReason={compactDisabledReason}
                 compacting={compacting}
+                compactOptions={compactOptions}
                 onCompact={(instructions) => {
                   void runCompact(instructions);
                 }}

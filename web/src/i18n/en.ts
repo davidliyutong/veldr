@@ -154,6 +154,16 @@ export const en = {
   'gui.errorShow': 'Show the error',
   'gui.errorNoDetail': 'No details were reported.',
   'gui.errorRetry': 'Retried automatically, at growing intervals up to 5 minutes; reconnecting the machine retries at once.',
+  'gui.errorHint.x11DirOwner':
+    '{path} is owned by {owner} (mode {mode}), not root or {user}. On Linux, the directory owner can replace other users’ X11 sockets inside it (even with the sticky bit), so it is refused for security. Run on the machine to fix (other users’ running X11 programs are unaffected):',
+  'gui.errorHint.x11DirMode':
+    '{path} has mode {mode} (writable by group or others without the sticky bit), so other users could replace X11 sockets inside it. Run on the machine to fix:',
+  'gui.errorHint.x11DirSymlink':
+    '{path} is a symbolic link rather than a real directory, so it is refused for security. Inspect it on the machine and replace it with a real directory owned by root (mode 1777).',
+  'gui.errorHint.x11DirNotDir':
+    '{path} is not a directory, so X11 sockets cannot be placed in it. Inspect it on the machine and replace it with a directory owned by root (mode 1777).',
+  'gui.errorHint.x11DirLegacy':
+    '{path} must be a real directory owned by root or your user with the sticky bit (1777). Check it with ls -ld {path}; if another user’s Xvfb created it first, run on the machine to fix (running X11 programs are unaffected):',
   'gui.copyError': 'Copy error',
   'gui.dismiss': 'Dismiss',
   'gui.state.off': 'Off',
@@ -491,6 +501,8 @@ export const en = {
   'sidebar.noPending': 'No agent is waiting for you',
   'sidebar.dropFolders': 'Drop folders to create a workspace for each on {machine}',
   'sidebar.workspaceSwitcher': 'Workspace {n} of {total}',
+  'sidebar.agentSwitcher': 'Agent {n} of {total}',
+  'sidebar.agentSwipeHint': 'Release {key} to show it and mark it read · Esc to cancel',
   'sidebar.dropFoldersOnly': 'Only folders become workspaces; {n} other dropped item(s) skipped.',
   'sidebar.openFoldersFailed': '{n} folder(s) opened with the app not opened: the local machine is not connected.',
   'sidebar.authenticate': 'Sign in…',

@@ -6,13 +6,26 @@
 // - ConfigSelect: permission mode (or standalone config) selector with
 //   full-access gating and upward-preferred popover placement.
 // - ContextRing (exported as UsageLine too): circular SVG context-window ring
-//   with hover details card (session tokens, percentage, cost) and click-to-
-//   compact confirmation.
+//   with hover/pinned details card (session tokens, percentage, cost) and
+//   manual compaction (immediate by default, or with focus instructions and
+//   confirmation when compactOptions is enabled).
 
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ChevronRight, Eye, ImagePlus, LoaderCircle, Paperclip, Pencil, Plus } from 'lucide-react';
 import { useDismiss } from '../components/useDismiss';
+import { HOVER_CLOSE_MS } from '../components/useHoverOpen';
 import { locale, t } from '../i18n';
 import { formatBytes } from './attach';
 import { contextPercent, formatCost, formatTokens } from './format';
@@ -985,18 +998,108 @@ export interface UsageLineProps {
   compactDisabledReason?: string;
   /** True while compaction is running. */
   compacting?: boolean;
+  /** Show focus-instructions input and confirmation before compacting
+   * (chat.compactOptions; off by default so clicking compacts immediately). */
+  compactOptions?: boolean;
   /** Runs manual compaction, optionally with user focus instructions. */
   onCompact?(instructions?: string): Promise<void> | void;
 }
 
 const RING_RADIUS = 6.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+/** Close grace delay when leaving the popover itself or moving away outside the corridor. */
+const POPOVER_LEAVE_CLOSE_MS = 200;
+
+export interface HoverPoint {
+  x: number;
+  y: number;
+}
+
+export interface HoverRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+function pointInTriangle(p: HoverPoint, a: HoverPoint, b: HoverPoint, c: HoverPoint): boolean {
+  const sign = (p1: HoverPoint, p2: HoverPoint, p3: HoverPoint) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+  const d1 = sign(p, a, b);
+  const d2 = sign(p, b, c);
+  const d3 = sign(p, c, a);
+  return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
+}
+
+function distToRect(pt: HoverPoint, r: HoverRect): number {
+  const dx = pt.x < r.left ? r.left - pt.x : pt.x > r.right ? pt.x - r.right : 0;
+  const dy = pt.y < r.top ? r.top - pt.y : pt.y > r.bottom ? pt.y - r.bottom : 0;
+  return Math.hypot(dx, dy);
+}
+
+/** Returns true while `pt` is inside the padded popover area or inside the
+ * aiming triangle from `origin` (last pointer position on the trigger) toward
+ * the facing edge of `popover`. Protects diagonal mouse travel from the small
+ * context ring at the bottom-right toward the compact button at the bottom-left
+ * of the popover. */
+export function inPopoverCorridor(pt: HoverPoint, origin: HoverPoint, popover: HoverRect, pad = 12): boolean {
+  if (popover.right <= popover.left || popover.bottom <= popover.top) return false;
+  if (pt.x >= popover.left - pad && pt.x <= popover.right + pad && pt.y >= popover.top - pad && pt.y <= popover.bottom + pad) {
+    return true;
+  }
+  const apexPad = 8;
+  let apex: HoverPoint;
+  let a: HoverPoint;
+  let b: HoverPoint;
+  if (origin.y >= popover.bottom) {
+    // Popover placed above the trigger.
+    apex = { x: origin.x, y: origin.y + apexPad };
+    a = { x: popover.left - pad, y: popover.bottom };
+    b = { x: popover.right + pad, y: popover.bottom };
+  } else if (origin.y <= popover.top) {
+    // Popover placed below the trigger.
+    apex = { x: origin.x, y: origin.y - apexPad };
+    a = { x: popover.left - pad, y: popover.top };
+    b = { x: popover.right + pad, y: popover.top };
+  } else if (origin.x <= popover.left) {
+    apex = { x: origin.x - apexPad, y: origin.y };
+    a = { x: popover.left, y: popover.top - pad };
+    b = { x: popover.left, y: popover.bottom + pad };
+  } else if (origin.x >= popover.right) {
+    apex = { x: origin.x + apexPad, y: origin.y };
+    a = { x: popover.right, y: popover.top - pad };
+    b = { x: popover.right, y: popover.bottom + pad };
+  } else {
+    return false;
+  }
+  return pointInTriangle(pt, apex, a, b);
+}
+
+const isMousePointer = (e: { pointerType?: string }): boolean => !e.pointerType || e.pointerType === 'mouse';
+
+function triggerPoint(e: { clientX: number; clientY: number }, el: HTMLElement | null): HoverPoint | null {
+  if (e.clientX !== 0 || e.clientY !== 0) return { x: e.clientX, y: e.clientY };
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 || r.height > 0 ? { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 } : null;
+}
 
 /** Current-session context usage ring indicator: circular progress ring that
- * shows session context details (percentage, tokens, session cost) on hover
- * and expands manual compaction controls on click when supported. Quota/rate-
- * limit windows belong to the AI Usage plugin's status bar item rather than here. */
-export function UsageLine({ usage, canCompact, compactReady, compactDisabledReason, compacting, onCompact }: UsageLineProps) {
+ * shows session context details (percentage, tokens, session cost) on hover or
+ * click and triggers manual compaction when supported (immediately by default,
+ * or after expanding focus instructions and confirmation when compactOptions is
+ * enabled). Protects mouse travel from the ring into the popover with an
+ * invisible gap bridge, an aiming-triangle corridor and close grace timers.
+ * Quota/rate-limit windows belong to the AI Usage plugin's status bar item
+ * rather than here. */
+export function UsageLine({
+  usage,
+  canCompact,
+  compactReady,
+  compactDisabledReason,
+  compacting,
+  compactOptions = false,
+  onCompact,
+}: UsageLineProps) {
   const pct = contextPercent(usage);
   const level = (p: number) => (p >= 90 ? 'high' : p >= 75 ? 'mid' : undefined);
   const [hoverOpen, setHoverOpen] = useState(false);
@@ -1007,45 +1110,113 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
   const popRef = useRef<HTMLDivElement>(null);
   const instrRef = useRef<HTMLInputElement>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const originRef = useRef<HoverPoint | null>(null);
+  const lastPtRef = useRef<HoverPoint | null>(null);
 
   const open = hoverOpen || pinned;
   const interactive = !!(canCompact && onCompact);
   const stale = usage.stale === true;
   const hasAny = pct !== undefined || usage.used > 0 || !!usage.cost || stale || (interactive && !!compacting);
 
-  const clearHoverTimer = () => {
+  const clearHoverTimer = useCallback(() => {
     if (hoverTimer.current !== undefined) {
       clearTimeout(hoverTimer.current);
       hoverTimer.current = undefined;
     }
-  };
-
-  const closeAll = useCallback((returnFocus = false) => {
-    clearHoverTimer();
-    setHoverOpen(false);
-    setPinned(false);
-    setInstructions('');
-    if (returnFocus) triggerRef.current?.focus({ preventScroll: true });
   }, []);
 
-  useDismiss(pinned, popRef, () => closeAll(false), triggerRef);
+  const scheduleHoverClose = useCallback(
+    (ms: number) => {
+      clearHoverTimer();
+      hoverTimer.current = setTimeout(() => {
+        hoverTimer.current = undefined;
+        originRef.current = null;
+        lastPtRef.current = null;
+        setHoverOpen(false);
+      }, ms);
+    },
+    [clearHoverTimer],
+  );
 
-  useEffect(() => () => clearHoverTimer(), []);
+  const closeAll = useCallback(
+    (returnFocus = false) => {
+      clearHoverTimer();
+      originRef.current = null;
+      lastPtRef.current = null;
+      setHoverOpen(false);
+      setPinned(false);
+      setInstructions('');
+      if (returnFocus) triggerRef.current?.focus({ preventScroll: true });
+    },
+    [clearHoverTimer],
+  );
+
+  useDismiss(open, popRef, () => closeAll(false), triggerRef);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  // While open by hover alone, protect diagonal pointer movement from the ring
+  // toward the popover (aiming triangle + grace timer) and close cleanly once
+  // the pointer moves away or the window loses focus.
+  useEffect(() => {
+    if (!hoverOpen || pinned) return;
+    const onPointerMove = (e: globalThis.PointerEvent) => {
+      if (!isMousePointer(e)) return;
+      const prevPt = lastPtRef.current;
+      const curPt: HoverPoint = { x: e.clientX, y: e.clientY };
+      lastPtRef.current = curPt;
+
+      const target = e.target instanceof Node ? e.target : null;
+      if (target && triggerRef.current?.contains(target)) {
+        originRef.current = curPt;
+        clearHoverTimer();
+        return;
+      }
+      if (target && popRef.current?.contains(target)) {
+        originRef.current = null;
+        clearHoverTimer();
+        return;
+      }
+
+      const pop = popRef.current;
+      const origin = originRef.current;
+      if (pop && origin) {
+        const rect = pop.getBoundingClientRect();
+        if (inPopoverCorridor(curPt, origin, rect)) {
+          const approaching = !prevPt || distToRect(curPt, rect) <= distToRect(prevPt, rect) + 2;
+          if (approaching) {
+            scheduleHoverClose(HOVER_CLOSE_MS);
+            return;
+          }
+        }
+      }
+      if (hoverTimer.current === undefined) {
+        scheduleHoverClose(POPOVER_LEAVE_CLOSE_MS);
+      }
+    };
+    const onBlur = () => closeAll(false);
+    document.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [hoverOpen, pinned, clearHoverTimer, scheduleHoverClose, closeAll]);
 
   useEffect(() => {
-    if ((!compactReady || compacting) && pinned && interactive) {
+    if ((!compactOptions || !compactReady || compacting) && pinned && interactive) {
       setInstructions('');
     }
-  }, [compactReady, compacting, pinned, interactive]);
+  }, [compactOptions, compactReady, compacting, pinned, interactive]);
 
   const updatePlace = useCallback(() => {
     const btn = triggerRef.current;
     if (!btn) return;
-    const estimated = pinned && interactive && compactReady ? 190 : 120;
+    const estimated = compactOptions && pinned && interactive && compactReady ? 190 : 120;
     setPlace(
       placeConfigMenu(btn.getBoundingClientRect(), estimated, { width: window.innerWidth, height: window.innerHeight }, 290, 240, 'right'),
     );
-  }, [pinned, interactive, compactReady]);
+  }, [compactOptions, pinned, interactive, compactReady]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -1053,14 +1224,14 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
       return;
     }
     updatePlace();
-    if (pinned && interactive && compactReady && !compacting) instrRef.current?.focus({ preventScroll: true });
+    if (compactOptions && pinned && interactive && compactReady && !compacting) instrRef.current?.focus({ preventScroll: true });
     window.addEventListener('resize', updatePlace);
     window.addEventListener('scroll', updatePlace, true);
     return () => {
       window.removeEventListener('resize', updatePlace);
       window.removeEventListener('scroll', updatePlace, true);
     };
-  }, [open, pinned, interactive, compactReady, compacting, updatePlace]);
+  }, [open, compactOptions, pinned, interactive, compactReady, compacting, updatePlace]);
 
   if (!hasAny) return null;
 
@@ -1085,18 +1256,40 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
     : baseCtxTitle;
 
   const runCompact = () => {
-    const note = instructions.trim() || undefined;
+    const note = compactOptions ? instructions.trim() || undefined : undefined;
     closeAll(false);
     void onCompact?.(note);
   };
 
-  const onEnter = () => {
+  const onTriggerEnter = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (!isMousePointer(e)) return;
     clearHoverTimer();
+    const pt = triggerPoint(e, triggerRef.current);
+    originRef.current = pt;
+    lastPtRef.current = pt;
     setHoverOpen(true);
   };
-  const onLeave = () => {
+  const onTriggerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (!isMousePointer(e)) return;
+    const pt = triggerPoint(e, triggerRef.current);
+    originRef.current = pt;
+    lastPtRef.current = pt;
+  };
+  const onTriggerLeave = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (!isMousePointer(e)) return;
+    if (e.relatedTarget instanceof Node && popRef.current?.contains(e.relatedTarget)) return;
+    if (!originRef.current) originRef.current = triggerPoint(e, triggerRef.current);
+    if (!pinned) scheduleHoverClose(HOVER_CLOSE_MS);
+  };
+  const onPopEnter = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isMousePointer(e)) return;
     clearHoverTimer();
-    hoverTimer.current = setTimeout(() => setHoverOpen(false), 140);
+    originRef.current = null;
+  };
+  const onPopLeave = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isMousePointer(e)) return;
+    if (e.relatedTarget instanceof Node && triggerRef.current?.contains(e.relatedTarget)) return;
+    if (!pinned) scheduleHoverClose(POPOVER_LEAVE_CLOSE_MS);
   };
 
   return (
@@ -1116,11 +1309,18 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
         data-level={lvl}
         data-stale={stale ? 'true' : undefined}
         title={ctxTitle}
-        onMouseEnter={onEnter}
-        onMouseLeave={onLeave}
+        onPointerEnter={onTriggerEnter}
+        onPointerMove={onTriggerMove}
+        onPointerLeave={onTriggerLeave}
         onClick={() => {
           clearHoverTimer();
-          setPinned((p) => !p);
+          originRef.current = null;
+          if (pinned) {
+            setPinned(false);
+            setHoverOpen(false);
+          } else {
+            setPinned(true);
+          }
         }}
       >
         {compacting ? (
@@ -1145,6 +1345,7 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
             ref={popRef}
             className="conv-compact-popover conv-ctx-popover"
             role="dialog"
+            data-placement={place?.placement}
             aria-label={t('conversation.usage.sessionTitle')}
             style={
               place
@@ -1154,8 +1355,8 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
                   }
                 : { visibility: 'hidden' }
             }
-            onMouseEnter={onEnter}
-            onMouseLeave={onLeave}
+            onPointerEnter={onPopEnter}
+            onPointerLeave={onPopLeave}
             onMouseDown={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               if (e.key === 'Escape') {
@@ -1213,7 +1414,7 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
                   compactDisabledReason ? (
                     <div className="conv-ctx-note">{compactDisabledReason}</div>
                   ) : null
-                ) : pinned ? (
+                ) : compactOptions && pinned ? (
                   <>
                     <div className="conv-compact-desc">{t('conversation.compact.desc')}</div>
                     <input
@@ -1242,7 +1443,7 @@ export function UsageLine({ usage, canCompact, compactReady, compactDisabledReas
                     </div>
                   </>
                 ) : (
-                  <button type="button" className="conv-ctx-compact-link" onClick={() => setPinned(true)}>
+                  <button type="button" className="conv-ctx-compact-link" onClick={() => (compactOptions ? setPinned(true) : runCompact())}>
                     {t('conversation.compact.clickHint')}
                   </button>
                 )}

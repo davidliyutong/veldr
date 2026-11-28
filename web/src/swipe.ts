@@ -2,27 +2,38 @@
 // tabs with a swipe: with Cmd held (Alt on Windows and Linux, whose Ctrl
 // with the wheel zooms), two fingers moved up or down on a trackpad, or the
 // wheel turned, pick a tool of the sidebar in the rail's order, or, with the
-// pointer over the left sidebar, a workspace of its list in its order; moved
-// left or right, a tab of the workspace shown. A swipe keeps to the
-// direction of its first event; which way it goes through the items is a
-// setting of each direction (layout.swipeTools up and down, layout.swipeTabs
-// left and right; swipeSign), since the same move of the fingers scrolls
-// the other way on Windows than on macOS.
+// pointer over the left sidebar, a row of its: the agents its Agents section
+// lists, above them the workspaces of its list, in its order; moved left or
+// right, a tab of the workspace shown. A swipe keeps to the direction of its
+// first event; which way it goes through the items is a setting of each
+// direction (layout.swipeTools up and down, layout.swipeTabs left and right;
+// swipeSign), since the same move of the fingers scrolls the other way on
+// Windows than on macOS.
 // swipeSteps.ts turns the events into steps either way, so the fingers may
 // go back and forth while the key is held; the list stops at its ends. The
 // pick shows at once, in a list beside the rail (components/PanelSwitcher.tsx)
 // and on the rail, on the left sidebar's row with a note under the list
 // (components/Sidebar.tsx), or on the tab bar with a note under it
 // (Workspace.tsx), and is felt as a tick of the trackpad in the desktop app
-// on macOS (DesktopShell.haptic). The sidebar, the workspace or the tab is
-// shown when the key is released, or IDLE_MS after the last swipe when the
-// page does not see the release (the focus in a frame); Escape leaves them
-// as they were. A hidden sidebar's first step opens it on the tool it showed
-// last, as view.panel.next does. What is left of a stroke after the pick
-// (its momentum) scrolls nothing. Anywhere in the main window but a VS Code
-// pane, whose frame keeps its events; nothing while a dialog is open.
+// on macOS (DesktopShell.haptic). Nothing else changes until the key is seen
+// released (a keyup, or a pointer move, a key or a wheel event without it;
+// in the frames of the page's origin the keyboard is in, a VS Code pane's,
+// the keys are followed as the page's, and the desktop app's shell passes on
+// the key's release in a browser pane's webview): then the sidebar, the
+// workspace or the tab is shown, or the agent's pane, which marks its turn
+// read. When the page cannot see the release (the keyboard in a frame of
+// another origin, or the page without it), IDLE_MS after the last swipe
+// takes the pick too,
+// and so does the window losing the focus, but an agent's: it waits for the
+// release, or is dropped. Escape leaves all as it was. A hidden sidebar's
+// first step opens it on the tool it showed last, as view.panel.next does.
+// What is left of a stroke after the pick (its momentum) scrolls nothing,
+// and picks nothing while the key is held on; once the key was let go, a
+// wheel event with it held again starts the next swipe at once.
+// Anywhere in the main window but a VS Code pane, whose frame keeps its
+// events; nothing while a dialog is open.
 import { create } from 'zustand';
-import { actions, current } from './actions';
+import { actions, attentionList, current, focusAttention } from './actions';
 import { shownTabs } from './detachedWindow';
 import { keyContext } from './keymap';
 import { isMac } from './keys';
@@ -36,16 +47,16 @@ import { STREAM_GAP_MS, STROKE_GAP_MS, SwipeSteps, type Step } from './swipeStep
 /** Without a swipe or a release seen for this long, the pick is taken. */
 export const IDLE_MS = 1200;
 
-/** What a swipe picks: a tool of the sidebar or, over the left sidebar, a
- * workspace (up and down), or a tab (left and right). */
+/** What a swipe picks: a tool of the sidebar or, over the left sidebar, an
+ * agent or a workspace of its (up and down), or a tab (left and right). */
 export type SwipeTarget = 'panel' | 'workspace' | 'tab';
 
 /** The swipe under way, as the UI shows it. */
 export interface SwipePick {
   /** What it picks; undefined while no swipe is under way. */
   target?: SwipeTarget;
-  /** The items in order, by id: tools, workspaces (workspaceKey) or tabs
-   * by their first pane. */
+  /** The items in order, by id: tools, the left sidebar's agents
+   * (agentKey) and workspaces (workspaceKey), or tabs by their first pane. */
   ids: string[];
   /** The item picked. */
   index: number;
@@ -68,10 +79,26 @@ interface Target {
 /** A workspace's id among a swipe's items: its machine's and its own. */
 export const workspaceKey = (m: string, ws: string): string => `${m}\n${ws}`;
 
-/** The rows of the left sidebar's list that a swipe goes through: the
- * workspaces it shows (of machines unfolded), in its order. */
-const workspaceRows = (): HTMLElement[] =>
-  typeof document === 'undefined' ? [] : [...document.querySelectorAll<HTMLElement>('.sidebar .ws-item[data-ws-id][data-m]')];
+/** An agent's id among a swipe's items: its machine's and its pane's (the
+ * key of its attention item). */
+export const agentKey = (m: string, pane: string): string => `agent\n${m}\n${pane}`;
+
+/** The agent an item's id is, if it is one. */
+export function agentOfKey(id: string | undefined): { m: string; pane: string } | undefined {
+  const [kind, m, pane, ...rest] = id?.split('\n') ?? [];
+  return kind === 'agent' && m && pane && !rest.length ? { m, pane } : undefined;
+}
+
+/** The rows of the left sidebar that a swipe goes through: the agents its
+ * Agents section lists, then the workspaces its list shows (of machines
+ * unfolded), in its order. */
+const sidebarRows = (): HTMLElement[] =>
+  typeof document === 'undefined'
+    ? []
+    : [...document.querySelectorAll<HTMLElement>('.sidebar .inbox-item[data-m][data-pane], .sidebar .ws-item[data-ws-id][data-m]')];
+
+const rowKey = (r: HTMLElement) => (r.dataset.pane ? agentKey(r.dataset.m!, r.dataset.pane) : workspaceKey(r.dataset.m!, r.dataset.wsId!));
+const isWorkspaceRow = (r: HTMLElement) => r.dataset.wsId !== undefined;
 
 const targets: Record<SwipeTarget, Target> = {
   panel: {
@@ -88,14 +115,24 @@ const targets: Record<SwipeTarget, Target> = {
   },
   workspace: {
     list() {
-      const rows = workspaceRows();
+      const rows = sidebarRows();
       if (rows.length < 2) return undefined;
-      const ids = rows.map((r) => workspaceKey(r.dataset.m!, r.dataset.wsId!));
-      return { ids, shown: rows.findIndex((r) => r.classList.contains('selected')), opens: 0 };
+      return {
+        ids: rows.map(rowKey),
+        shown: rows.findIndex((r) => isWorkspaceRow(r) && r.classList.contains('selected')),
+        opens: Math.max(0, rows.findIndex(isWorkspaceRow)),
+      };
     },
     show(id) {
+      const agent = agentOfKey(id);
+      if (agent) {
+        // Its pane gets the focus, which marks a finished turn read.
+        const item = attentionList().find((i) => i.m === agent.m && i.terminal === agent.pane);
+        if (item) focusAttention(item);
+        return;
+      }
       const [m, ws] = id.split('\n');
-      const row = workspaceRows().find((r) => r.dataset.m === m && r.dataset.wsId === ws);
+      const row = sidebarRows().find((r) => r.dataset.m === m && r.dataset.wsId === ws);
       if (row && !row.classList.contains('selected')) actions.selectWorkspace(m, ws);
     },
   },
@@ -127,10 +164,100 @@ let sign: 1 | -1 = 1;
 let moved = false;
 /** When the swipe last took a wheel event: the rest of its stroke is its own. */
 let lastTaken = -Infinity;
+/** Whether the key was seen up since the last swipe began: a wheel event
+ * with it held again is then the next swipe, not the last one's momentum. */
+let upSince = false;
 let idle: ReturnType<typeof setTimeout> | undefined;
 let held: ReturnType<typeof setTimeout> | undefined;
 
 const active = () => useSwipe.getState().target !== undefined;
+
+/** Whether the swipe under way picked an agent, which is gone to only once
+ * the key is seen released. */
+function agentPicked(): boolean {
+  const { ids, index, open } = useSwipe.getState();
+  return open && !!agentOfKey(ids[index]);
+}
+
+/** Where the keyboard is, as far as the page reaches: the windows of the
+ * frames of its origin it is in (a VS Code pane's, and frames in that),
+ * from the page's down, and whether the last of them has it (not a frame
+ * of another origin, a plugin's content, or a browser pane's webview,
+ * whose keys only the desktop app's shell sees: DesktopBrowser.onKeyUp). */
+export function keyboardFrames(doc: Document | undefined = typeof document === 'undefined' ? undefined : document): {
+  windows: Window[];
+  reached: boolean;
+} {
+  const windows: Window[] = [];
+  while (doc) {
+    const el = doc.activeElement;
+    const tag = el?.tagName;
+    if (tag === 'WEBVIEW') return { windows, reached: !!desktopShell?.browser?.onKeyUp };
+    if (tag === 'OBJECT' || tag === 'EMBED') return { windows, reached: false };
+    if (tag !== 'IFRAME' && tag !== 'FRAME') return { windows, reached: true };
+    let inner: Document | undefined;
+    try {
+      const w = (el as HTMLIFrameElement).contentWindow;
+      // Another origin's document throws.
+      inner = w?.document;
+      if (w && inner) windows.push(w);
+    } catch {
+      inner = undefined;
+    }
+    if (!inner) return { windows, reached: false };
+    doc = inner;
+  }
+  return { windows, reached: false };
+}
+
+/** Whether the swipe under way sees the key released (the page has the
+ * focus, in itself or a frame it listens in), and how it stops listening
+ * in the frames. */
+let seen = true;
+let unframe: Array<() => void> = [];
+
+/** Listens in the frames the keyboard is in for the key's release and
+ * Escape, as in the page, while a swipe is under way. */
+function followFrames() {
+  const { windows, reached } = keyboardFrames();
+  seen = reached && typeof document !== 'undefined' && document.hasFocus();
+  for (const w of windows) {
+    try {
+      w.addEventListener('keyup', onRelease, true);
+      w.addEventListener('keydown', onKeyDown, true);
+      unframe.push(() => {
+        try {
+          w.removeEventListener('keyup', onRelease, true);
+          w.removeEventListener('keydown', onKeyDown, true);
+        } catch {
+          // The frame went.
+        }
+      });
+    } catch {
+      seen = false;
+    }
+  }
+}
+
+function unfollowFrames() {
+  for (const off of unframe) off();
+  unframe = [];
+}
+
+/** Escape drops the swipe under way, and goes no further. */
+function onKeyDown(ev: KeyboardEvent) {
+  if (!active() || ev.key !== 'Escape') return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  endSwipe(false);
+}
+
+/** The key released (keyup), or seen up with a move of the pointer. */
+function onRelease(ev: KeyboardEvent | PointerEvent) {
+  if (holds(ev)) return;
+  upSince = true;
+  if (active()) endSwipe(true);
+}
 
 type Modifiers = Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>;
 
@@ -159,11 +286,13 @@ function begin(target: SwipeTarget): boolean {
   const list = targets[target].list();
   if (!list) return false;
   moved = false;
+  upSince = false;
   steps.reset();
   const p = getPrefs();
   sign = swipeSign(target === 'tab' ? p.swipeTabs : p.swipeTools);
   const index = list.shown >= 0 ? list.shown : Math.max(0, list.opens);
   useSwipe.setState({ target, ids: list.ids, index, open: list.shown >= 0 });
+  followFrames();
   return true;
 }
 
@@ -187,6 +316,7 @@ export function endSwipe(take: boolean) {
   if (!active()) return;
   clearTimeout(idle);
   clearTimeout(held);
+  unfollowFrames();
   if (take) step(steps.flush());
   const { target, ids, index, open } = useSwipe.getState();
   useSwipe.setState({ target: undefined, ids: [], index: -1, open: false });
@@ -205,9 +335,14 @@ function take(ev: WheelEvent, now: number): true {
  * further), moving the pick. */
 export function onSwipeWheel(ev: WheelEvent, now = performance.now()): boolean {
   // The key released, seen with the wheel: the pick is taken.
-  if (active() && !holds(ev)) endSwipe(true);
+  if (!holds(ev)) {
+    upSince = true;
+    if (active()) endSwipe(true);
+  }
   if (!active()) {
-    if (now - lastTaken <= STROKE_GAP_MS) return take(ev, now);
+    // The rest of the last stroke scrolls nothing, unless the key was let go
+    // and is held again: a new swipe.
+    if (now - lastTaken <= STROKE_GAP_MS && !(upSince && holds(ev))) return take(ev, now);
     if (!holds(ev) || keyContext() === 'dialog') return false;
     const dy = Math.abs(along('panel', ev));
     const dx = Math.abs(along('tab', ev));
@@ -219,7 +354,7 @@ export function onSwipeWheel(ev: WheelEvent, now = performance.now()): boolean {
   // A step held while the stroke slowed down is taken when no momentum follows.
   if (steps.holding) held = setTimeout(() => step(steps.flush()), STREAM_GAP_MS);
   clearTimeout(idle);
-  idle = setTimeout(() => endSwipe(true), IDLE_MS);
+  idle = setTimeout(() => !seen && !agentPicked() && endSwipe(true), IDLE_MS);
   return true;
 }
 
@@ -227,17 +362,14 @@ export function onSwipeWheel(ev: WheelEvent, now = performance.now()): boolean {
  * and the keys and moves that end a swipe. */
 export function followSwipe(): () => void {
   const onWheel = (ev: WheelEvent) => void onSwipeWheel(ev);
-  const onKeyDown = (ev: KeyboardEvent) => {
-    if (!active() || ev.key !== 'Escape') return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    endSwipe(false);
-  };
-  // The key released (keyup), or seen up with a move of the pointer.
-  const onRelease = (ev: KeyboardEvent | PointerEvent) => {
-    if (active() && !holds(ev)) endSwipe(true);
-  };
-  const onBlur = () => endSwipe(true);
+  // The window left with the key held: the pick is taken, an agent's dropped.
+  const onBlur = () => endSwipe(!agentPicked());
+  // The key released in a browser pane's webview (the desktop app's shell).
+  const offShell = desktopShell?.browser?.onKeyUp?.((key) => {
+    if (key !== (isMac ? 'Meta' : 'Alt')) return;
+    upSince = true;
+    if (active()) endSwipe(true);
+  });
   window.addEventListener('wheel', onWheel, { capture: true, passive: false });
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onRelease, true);
@@ -250,6 +382,7 @@ export function followSwipe(): () => void {
     window.removeEventListener('keyup', onRelease, true);
     window.removeEventListener('pointermove', onRelease, { capture: true });
     window.removeEventListener('blur', onBlur);
+    offShell?.();
   };
 }
 
@@ -258,4 +391,5 @@ export function resetSwipe() {
   endSwipe(false);
   steps.reset();
   lastTaken = -Infinity;
+  upSince = false;
 }

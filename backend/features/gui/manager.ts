@@ -6,7 +6,7 @@
 // machine disabled, reconnecting, failing or removed is shown as
 // disconnected without windows. Read-only mode attaches only to a display
 // that runs: nothing is installed or started.
-import type { GUICommand, GUIStatus } from '#shared/proto/agentproto/index.ts';
+import type { GUICommand, GUIErrorDetail, GUIStatus } from '#shared/proto/agentproto/index.ts';
 import { GUIMessage } from '#shared/proto/agentproto/index.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { Audit } from '#kernel/audit.ts';
@@ -113,10 +113,11 @@ export class Manager {
     this.o.publish(this.stateOf(d));
   }
 
-  private setPhase(d: Display, phase: PhaseName, err?: unknown): void {
+  private setPhase(d: Display, phase: PhaseName, err?: unknown, detail?: GUIErrorDetail): void {
     if (d.gone || this.closed) return;
     d.phase = phase;
     d.err = err === undefined ? '' : errorText(err);
+    d.errorDetail = phase === Phase.Error ? detail : undefined;
     this.publish(d);
   }
 
@@ -167,10 +168,10 @@ export class Manager {
    * retries later. A machine that lost that connection meanwhile shows no
    * error: the failure is most likely the connection's, and the next one
    * prepares the display again. */
-  private fail(d: Display, sess: Session, err: unknown): void {
+  private fail(d: Display, sess: Session, err: unknown, detail?: GUIErrorDetail): void {
     if (this.closed) return;
     if (!this.onSession(d.machine, sess)) return this.setPhase(d, Phase.Disconnected);
-    this.setPhase(d, Phase.Error, err);
+    this.setPhase(d, Phase.Error, err, detail);
     this.retryLater(d, sess);
   }
 
@@ -203,6 +204,7 @@ export class Manager {
     const asked = this.displayKind(m.id);
     const { actions, stop } = plan(st, this.readOnly, asked);
     if (stop) return this.setPhase(d, stop as PhaseName);
+    if (st.error) return this.fail(d, sess, st.error, st.error_detail);
     for (const a of actions) {
       this.setPhase(d, a === 'install' ? Phase.Installing : Phase.Starting);
       this.o.audit.log(null, `gui.${a}`, { machine: m.id });
@@ -327,6 +329,7 @@ export class Manager {
     d.gone = true;
     d.phase = Phase.Disconnected;
     d.err = '';
+    d.errorDetail = undefined;
     if (!this.closed) this.publish(d);
   }
 

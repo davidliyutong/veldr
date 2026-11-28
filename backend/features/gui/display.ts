@@ -1,7 +1,7 @@
 // The hub's record of one machine's display: its phase, the agent's
 // status, the attach stream and its windows, and the bookkeeping that
 // prepares the display once per connection of the machine.
-import type { GUIStatus, GUIWindow } from '#shared/proto/agentproto/index.ts';
+import type { GUIErrorDetail, GUIStatus, GUIWindow } from '#shared/proto/agentproto/index.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
 import { Router, type RouterDeps } from './router.ts';
@@ -15,6 +15,7 @@ export class Display implements StateSource {
   machine: Machine;
   phase: PhaseName = '';
   err = '';
+  errorDetail?: GUIErrorDetail;
   status: GUIStatus | null = null;
   /** The machine's terminal core was reachable at the last change seen
    * while the display was attached. */

@@ -211,6 +211,9 @@ export const en = {
   'settings.chat.handoffMaxKB.desc':
     'Maximum size of the Markdown digest generated when exporting a chat or handing off context to another agent.',
   'settings.chat.handoffMaxKB.unit': 'KB',
+  'settings.chat.compactOptions': 'Show options before compacting',
+  'settings.chat.compactOptions.desc':
+    'When compacting from the context ring, open the focus instructions input and confirmation first. Off, clicking “Click to compact context” compacts immediately.',
   'settings.group.chatModels': 'Providers',
   'settings.chat.permissionMode.claude': 'Claude Code permission mode',
   'settings.chat.permissionMode.claude.desc': 'Override the default permission mode for new Claude Code chats.',

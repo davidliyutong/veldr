@@ -4,8 +4,9 @@
 // momentum that steps no further, a mouse's notches a step each; up and
 // down the sidebar's tools in a list beside the rail, left and right the
 // tabs marked on the bar, from the first event; with the pointer over the
-// left sidebar, up and down its workspaces; the pick taken on release
-// (or after a pause) and dropped with Escape, nothing selected before then,
+// left sidebar, up and down its agents and workspaces; the pick taken on
+// release (or after a pause when the page cannot see the release, never an
+// agent's) and dropped with Escape, nothing selected before then,
 // the ends where it stops, a tick of the desktop app's trackpad per step;
 // each direction's way through the items set by layout.swipeTools and
 // layout.swipeTabs.
@@ -33,7 +34,19 @@ import { allPlugins, definePlugins } from '../plugins/registry';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import { useSettings } from '../settings';
-import { endSwipe, followSwipe, IDLE_MS, onSwipeWheel, resetSwipe, swipeSign, useSwipe } from '../swipe';
+import {
+  agentKey,
+  agentOfKey,
+  endSwipe,
+  followSwipe,
+  IDLE_MS,
+  keyboardFrames,
+  onSwipeWheel,
+  resetSwipe,
+  swipeSign,
+  useSwipe,
+  workspaceKey,
+} from '../swipe';
 import * as L from '../term/layout';
 import { FIRST_STEP_PX, STEP_PX, STREAM_GAP_MS, SwipeSteps, type Step } from '../swipeSteps';
 
@@ -252,6 +265,28 @@ describe('the swipe', () => {
       expect(wheel(3, {}).taken).toBe(false);
     });
 
+    it("the key held again once it was let go starts the next swipe at once, within the last stroke's momentum too", () => {
+      move(7);
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(useStore.getState().panel).toBe('files');
+      // Its momentum, the key released: taken, picking nothing.
+      expect(wheel(4, {}).taken).toBe(true);
+      expect(useSwipe.getState().target).toBeUndefined();
+      // The key held again, while the events still follow each other.
+      move(7);
+      expect(useSwipe.getState().target).toBe('panel');
+      expect(pick()).toBe('search');
+      // Dropped with the key held on: what follows is the momentum.
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      move(7);
+      expect(useSwipe.getState().target).toBeUndefined();
+      expect(useStore.getState().panel).toBe('files');
+      // Let go and held again: the next swipe.
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      move(7);
+      expect(pick()).toBe('search');
+    });
+
     it("a hidden sidebar's first step opens it on the tool shown last; a swipe that picks nothing leaves it hidden", () => {
       useStore.setState({ panel: undefined, lastPanel: 'files' });
       wheel(4);
@@ -270,8 +305,9 @@ describe('the swipe', () => {
       expect(useStore.getState().panel).toBe('search');
     });
 
-    it('the release is also seen in a wheel event without the key, and the pick is taken after IDLE_MS', () => {
+    it('the release is also seen in a wheel event without the key; a pause takes the pick only when the page cannot see it', () => {
       vi.useFakeTimers();
+      const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
       move(7);
       pause();
       expect(wheel(4, {}).taken).toBe(false);
@@ -279,9 +315,88 @@ describe('the swipe', () => {
       pause();
       move(7, -1);
       expect(pick()).toBe('git');
+      // The page sees the key: held through a pause, nothing is taken.
+      vi.advanceTimersByTime(IDLE_MS * 3);
+      expect(useSwipe.getState().target).toBe('panel');
+      expect(useStore.getState().panel).toBe('files');
+      endSwipe(false);
+      pause();
+      // The focus elsewhere (or in a frame), the pause takes it.
+      focused.mockReturnValue(false);
+      move(7, -1);
+      expect(pick()).toBe('git');
       vi.advanceTimersByTime(IDLE_MS);
       expect(useStore.getState().panel).toBe('git');
       expect(useSwipe.getState().target).toBeUndefined();
+    });
+  });
+
+  describe('with the keyboard in a frame', () => {
+    it("of the page's origin (a VS Code pane's), listens there while a swipe is under way: its keyup takes the pick, its Escape drops it", () => {
+      vi.useFakeTimers();
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      const frame = document.createElement('iframe');
+      document.body.append(frame);
+      try {
+        frame.focus();
+        expect(document.activeElement).toBe(frame);
+        const w = frame.contentWindow as Window & typeof globalThis;
+        expect(keyboardFrames()).toEqual({ windows: [w], reached: true });
+        move(7);
+        expect(pick()).toBe('files');
+        // The release is seen there: a pause with the key held takes nothing.
+        vi.advanceTimersByTime(IDLE_MS * 3);
+        expect(useStore.getState().panel).toBe('git');
+        w.dispatchEvent(new w.KeyboardEvent('keyup', { key }));
+        expect(useStore.getState().panel).toBe('files');
+        expect(useSwipe.getState().target).toBeUndefined();
+        pause();
+        move(7);
+        const esc = new w.KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+        w.dispatchEvent(esc);
+        expect(esc.defaultPrevented).toBe(true);
+        expect(useSwipe.getState().target).toBeUndefined();
+        expect(useStore.getState().panel).toBe('files');
+        // No longer listened to once the swipe is over.
+        const later = new w.KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+        w.dispatchEvent(later);
+        expect(later.defaultPrevented).toBe(false);
+      } finally {
+        frame.remove();
+      }
+    });
+
+    it("of another origin, or a plugin's content, hides the release; a webview's the desktop app's shell passes on", () => {
+      const denied = {
+        activeElement: {
+          tagName: 'IFRAME',
+          contentWindow: {
+            get document(): Document {
+              throw new DOMException('Blocked a frame', 'SecurityError');
+            },
+          },
+        },
+      } as unknown as Document;
+      expect(keyboardFrames(denied)).toEqual({ windows: [], reached: false });
+      expect(keyboardFrames({ activeElement: { tagName: 'EMBED' } } as unknown as Document).reached).toBe(false);
+      const webview = { activeElement: { tagName: 'WEBVIEW' } } as unknown as Document;
+      expect(keyboardFrames(webview).reached).toBe(false);
+
+      let up: ((key: 'Meta' | 'Alt') => void) | undefined;
+      bridge.shell = { haptic, browser: { onOpen: () => () => {}, onKeyUp: (fn) => ((up = fn), () => (up = undefined)) } };
+      off();
+      off = followSwipe();
+      expect(keyboardFrames(webview).reached).toBe(true);
+      move(7);
+      expect(pick()).toBe('files');
+      // Another key let go there ends nothing.
+      up!(isMac ? 'Alt' : 'Meta');
+      expect(useSwipe.getState().target).toBe('panel');
+      up!(key as 'Meta' | 'Alt');
+      expect(useStore.getState().panel).toBe('files');
+      off();
+      expect(up).toBeUndefined();
+      off = followSwipe();
     });
   });
 
@@ -354,9 +469,18 @@ describe('the swipe', () => {
         ['b', 'w3'],
       ],
       shown = 'w2',
+      agents: [string, string][] = [],
     ) {
       const side = document.createElement('aside');
       side.className = 'sidebar';
+      // The Agents section's rows, above the list.
+      for (const [m, pane] of agents) {
+        const r = document.createElement('div');
+        r.className = 'inbox-item st-done';
+        r.dataset.m = m;
+        r.dataset.pane = pane;
+        side.append(r);
+      }
       for (const [m, ws] of rows) {
         const r = document.createElement('div');
         r.className = `ws-item${ws === shown ? ' selected' : ''}`;
@@ -419,6 +543,61 @@ describe('the swipe', () => {
       const one = sidebar([['a', 'w1']], 'w1').side;
       expect(over(one, 40).taken).toBe(false);
       expect(useSwipe.getState().target).toBeUndefined();
+    });
+
+    it("goes up from the workspaces into the Agents section's agents, and only the key's release goes to one", () => {
+      vi.useFakeTimers();
+      const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      const focusPane = vi.spyOn(actions, 'focusPane').mockImplementation(() => {});
+      const agents: [string, string][] = [
+        ['a', 'd1'],
+        ['b', 'view:v2'],
+      ];
+      const { side, picks } = sidebar(undefined, 'w1', agents);
+      over(side, -2);
+      expect(useSwipe.getState()).toMatchObject({
+        target: 'workspace',
+        ids: [agentKey('a', 'd1'), agentKey('b', 'view:v2'), workspaceKey('a', 'w1'), workspaceKey('a', 'w2'), workspaceKey('b', 'w3')],
+        index: 2,
+        open: true,
+      });
+      scroll(side, 6, -1);
+      expect(pick()).toBe(agentKey('b', 'view:v2'));
+      scroll(side, 10, -1);
+      expect(pick()).toBe(agentKey('a', 'd1'));
+      expect(agentOfKey(pick())).toEqual({ m: 'a', pane: 'd1' });
+      // A pause while the key is held, even where the page cannot see the
+      // key, goes nowhere: the agent stays picked.
+      focused.mockReturnValue(false);
+      vi.advanceTimersByTime(IDLE_MS * 3);
+      expect(pick()).toBe(agentKey('a', 'd1'));
+      // Nor does the window losing the focus: the pick is dropped.
+      window.dispatchEvent(new Event('blur'));
+      expect(useSwipe.getState().target).toBeUndefined();
+      expect(picks).toEqual([]);
+      // The release goes to the agent picked, when its row is an agent's
+      // still (attentionList: nothing here), and selects no workspace.
+      pause();
+      scroll(side, 7, -1);
+      expect(pick()).toBe(agentKey('b', 'view:v2'));
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(useSwipe.getState().target).toBeUndefined();
+      expect(picks).toEqual([]);
+      expect(focusPane).not.toHaveBeenCalled();
+      // Down again from an agent to a workspace, which the blur takes.
+      pause();
+      scroll(side, 7, -1);
+      scroll(side, 16, 1);
+      expect(pick()).toBe(workspaceKey('a', 'w2'));
+      window.dispatchEvent(new Event('blur'));
+      expect(picks).toEqual(['a/w2']);
+      // Agents and one workspace are a list to go through too.
+      side.remove();
+      pause();
+      const one = sidebar([['a', 'w1']], 'w1', [['a', 'd1']]).side;
+      expect(over(one, -40).taken).toBe(true);
+      expect(pick()).toBe(agentKey('a', 'd1'));
+      endSwipe(false);
     });
 
     it('goes the way of layout.swipeTools', () => {

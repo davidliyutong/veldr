@@ -19,6 +19,15 @@ const gpu = z.object({
 
 const proc = z.object({ pid: int, comm: z.string(), display: z.boolean().optional() });
 
+const errorDetail = z.object({
+  code: z.string().max(64),
+  path: z.string().max(256).optional(),
+  owner: z.string().max(128).optional(),
+  user: z.string().max(128).optional(),
+  mode: z.string().max(16).optional(),
+  owned_by_self: z.boolean().optional(),
+});
+
 /** A machine's display as the agent describes it (Reply.gui). */
 export const guiStatus = z.object({
   supported: z.boolean().default(false),
@@ -36,6 +45,7 @@ export const guiStatus = z.object({
   gpu: z.boolean().optional(),
   vgl_preload: z.string().optional(),
   error: z.string().optional(),
+  error_detail: errorDetail.optional(),
   procs: z.array(proc).optional(),
   video: z.boolean().optional(),
   video_encoders: z.array(z.string()).optional(),

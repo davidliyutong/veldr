@@ -998,6 +998,76 @@ describe('the conversation view’s list', () => {
     expect(top).toBe(1890);
   });
 
+  it('a wheel up that moves the list a few pixels stays away: neither its scroll within the slack nor output drawn in the frame of the move pulls it back', async () => {
+    const s = new FakeSource();
+    s.emit(prompt('a'), say('b'));
+    await show(s);
+    const log = q('[role="log"]')!;
+    let height = 2000;
+    let top = 1500;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = Math.min(v, height - 500)) });
+    const scrolled = () => act(async () => void log.dispatchEvent(new Event('scroll')));
+    const wheel = (deltaY: number) => act(async () => void log.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true })));
+    await scrolled();
+    // The wheel, then the scroll it makes: 4 px up, within the slack.
+    await wheel(-4);
+    top = 1496;
+    await scrolled();
+    expect(q('.conv-jump')).not.toBeNull();
+    height = 2400;
+    await emit(s, say('c'));
+    expect(top).toBe(1496);
+
+    // At the end again, output comes and is followed, before the scroll
+    // event that tells of it; the wheel up in that frame moves the list up
+    // less than the output moved it down.
+    await click(q('.conv-jump'));
+    await scrolled();
+    expect(top).toBe(1900);
+    height = 2500;
+    await emit(s, say('d'));
+    expect(top).toBe(2000);
+    await wheel(-4);
+    top = 1996;
+    await scrolled();
+    expect(q('.conv-jump')).not.toBeNull();
+    height = 2600;
+    await emit(s, say('e'));
+    expect(top).toBe(1996);
+    // A move up within a pixel of the end (a trackpad's slowest) leaves it too.
+    await click(q('.conv-jump'));
+    await scrolled();
+    await wheel(-0.5);
+    top = 2099.5;
+    await scrolled();
+    expect(q('.conv-jump')).not.toBeNull();
+
+    // The scroll told before its wheel event: the move up is the user's still.
+    await click(q('.conv-jump'));
+    await scrolled();
+    top = 2096;
+    await scrolled();
+    await wheel(-4);
+    top = 2092;
+    await scrolled();
+    expect(q('.conv-jump')).not.toBeNull();
+    height = 2650;
+    await emit(s, say('e2'));
+    expect(top).toBe(2092);
+    height = 2600;
+
+    // Brought back down near the end by the user: it holds there again.
+    await wheel(4);
+    top = 2090;
+    await scrolled();
+    expect(q('.conv-jump')).toBeNull();
+    height = 2700;
+    await emit(s, say('f'));
+    expect(top).toBe(2200);
+  });
+
   it('keeps the item read away from the end drawn while items come past the window', async () => {
     const s = new FakeSource();
     for (let i = 0; i < SHOWN_ITEMS; i++) s.emit(prompt(`p${i}`));

@@ -556,6 +556,11 @@ export async function rememberModel(kind: string, model: string): Promise<void> 
   await setSetting(key, model);
 }
 
+/** Whether compacting from the context ring popover expands the focus-instructions
+ * input and confirmation first (chat.compactOptions, off by default). */
+export const compactOptionsEnabled = (values: Values): boolean =>
+  (values['chat.compactOptions']?.value ?? builtinDefaults['chat.compactOptions']) === true;
+
 /** Whether machine m's chats may give an agent full access: its setting
  * chat.allowFullAccess (off by default). */
 export const fullAccessAllowed = (values: Values, m: string): boolean => valueFor(values, 'chat.allowFullAccess', m) === true;
