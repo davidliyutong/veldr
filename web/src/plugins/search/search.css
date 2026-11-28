@@ -29,7 +29,7 @@
 }
 .search-field {
   padding-right: 2px;
-  background: var(--bg);
+  background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
 }
@@ -50,7 +50,7 @@
   padding: 0 6px;
   font: inherit;
   color: var(--fg);
-  background: var(--bg);
+  background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
   outline: none;

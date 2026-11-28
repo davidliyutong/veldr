@@ -56,6 +56,7 @@
 - **AI 用量**：显示各机器上已登录的 AI 订阅还剩多少（Claude、Codex、Grok、Antigravity、Kimi Code、DeepSeek），支持按价值加权的多账号合并与提醒，按 API 价格折算本地日志的费用，并显示当前窗格里各编程智能体会话到目前为止的费用（[29](docs/features/29-ai-usage.md)）。
 - **设置**：界面语言（中文、英文）、主题、终端字体和配色、通知以及所有快捷键，集中在一个与 VS Code 布局相同、可搜索的对话框里。
   保存在 hub 所在主机上的两个 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
+  macOS 和 Windows 11 上的桌面应用可以把窗口设为玻璃材质，模糊地透出后面的桌面。
 
 ## 截图
 

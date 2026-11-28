@@ -1,0 +1,114 @@
+/* ---------- see-through window materials ---------- */
+/* While the desktop app draws a material of the system behind the page
+   (<html data-material>, materials.ts; docs/features/24-design-tokens.md),
+   the page lets it through wherever the window shows itself: the page paints
+   no background of its own; the chrome (the sidebars, the tab bar, the
+   panes' headers, the status bar) is its color at the material's share of
+   the opacity (--ds-material-chrome of --window-opacity); every pane is
+   tinted once at the opacity, terminals by their renderer (vt/renderer.ts),
+   the others (chats, the browser, the plugins' views such as the task
+   manager, previews, editors) by their body; what lay between panes is drawn
+   as lines. What floats (menus, popovers, switchers, dialogs, drawers) keeps
+   its opaque background, and so do what paints itself (web pages, VS Code,
+   program windows, PDFs), so text over them reads as ever. */
+:root[data-material] {
+  --chrome-alpha: calc(var(--window-opacity, 1) * var(--ds-material-chrome, 1) * 100%);
+  --content-alpha: calc(var(--window-opacity, 1) * 100%);
+}
+:root[data-material],
+:root[data-material] body,
+:root[data-material] #root {
+  background: transparent;
+}
+:root[data-material] :is(.sidebar, .panel-rail, .panel, .statusbar, .pane-header) {
+  background: color-mix(in srgb, var(--ds-color-sidebar) var(--chrome-alpha), transparent);
+}
+:root[data-material] .tabbar {
+  background: color-mix(in srgb, var(--ds-color-tab-bar) var(--chrome-alpha), transparent);
+}
+/* A workspace without panes (none yet, a machine starting) is as opaque as
+   a terminal would be. */
+:root[data-material] .workspace-body:not(:has(> .tab-panes)) {
+  background: color-mix(in srgb, var(--bg) var(--content-alpha), transparent);
+}
+/* The panes' lines: each pane's right and bottom edge rather than the
+   background they were gaps in, which would lie under every terminal. */
+:root[data-material] .tab-panes {
+  background: transparent;
+}
+:root[data-material] .tab-panes:not(.alone) > .pane {
+  padding: 0;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+:root[data-material] .term-host {
+  background: transparent;
+}
+/* Inside the window's regions (the chrome, panes of other kinds, the right
+   sidebar's panels) the page's surfaces are frosted: what filled a region
+   (--bg) has no background but the region's one tint, so tints do not
+   pile up; fields, cards, code and boxes (--field, --card, --bg-1) are a
+   light film of the text's color; rows under the pointer or selected
+   (--bg-2, --bg-3) a stronger one. In the dark theme the films lighten, in
+   the light one they darken, as the opaque theme's surfaces do. */
+:root[data-material] :is(.sidebar, .panel-rail, .panel, .statusbar, .tabbar, .pane-header, .plugin-pane, .preview) {
+  --bg: transparent;
+  --bg-1: color-mix(in srgb, var(--fg) 5%, transparent);
+  --card: color-mix(in srgb, var(--fg) 5%, transparent);
+  --field: color-mix(in srgb, var(--fg) 7%, transparent);
+  --bg-2: color-mix(in srgb, var(--fg) 8%, transparent);
+  --bg-3: color-mix(in srgb, var(--fg) 13%, transparent);
+}
+:root[data-material] :is(.plugin-pane, .preview):not(:is(.plugin-pane, .preview) *) {
+  background: color-mix(in srgb, var(--ds-color-background) var(--content-alpha), transparent);
+}
+/* An image or a video keeps the checkerboard its transparency shows on. */
+:root[data-material] .preview-body:not(:has(> img, > video)) {
+  background: none;
+}
+/* Every surface placed over others with the page's backgrounds (a float, a
+   sticky head, a frame what paints itself lies in) keeps them opaque, and
+   so does what is inside it; theme.test.ts checks that each is here. */
+:root[data-material]
+  :is(
+    .browser-frame,
+    .browser-popover,
+    .code-frame,
+    .context-menu,
+    .conv-attachment-remove,
+    .conv-compact-popover,
+    .conv-file-picker-popover,
+    .conv-select-menu,
+    .drag-ghost,
+    .find-bar,
+    .font-list,
+    .git-graph-detail,
+    .gui-menu,
+    .gui-page,
+    .keys-head,
+    .math-popover,
+    .monitor-proc-actions,
+    .panel-switcher,
+    .pdf-frame,
+    .picker,
+    .tab-switcher,
+    .transfers-head,
+    .usage-bar-ticks
+  ) {
+  --bg: var(--ds-color-background);
+  --bg-1: var(--ds-color-sidebar);
+  --bg-2: var(--ds-color-hover);
+  --bg-3: var(--ds-color-accent);
+  --field: var(--ds-color-background);
+  --card: var(--ds-color-background);
+}
+/* Text in the background's color stays readable on its badge. */
+:root[data-material] .git-ref.current {
+  color: var(--ds-color-background);
+}
+/* On a narrow window the sidebars are drawers over the workspace. */
+@media (max-width: 760px) {
+  :root[data-material] :is(.sidebar, .panel) {
+    background: var(--ds-color-sidebar);
+  }
+}

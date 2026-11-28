@@ -645,6 +645,10 @@ export const en = {
   'settings.appearance.uiCjkFontFamily.desc':
     'Fallback font for Chinese and CJK characters in the interface, kept separate from the Latin font above.',
   'settings.window.zoom': 'Zoom',
+  'settings.window.material': 'Window material',
+  'settings.window.material.opaque': 'Opaque',
+  'settings.window.material.glass': 'Glass',
+  'settings.window.opacity': 'Window opacity',
   'settings.terminal.fontSize': 'Font size',
   'settings.terminal.fontWeight': 'Font weight',
   'settings.terminal.fontWeight.regular': 'Regular',
@@ -800,6 +804,9 @@ export const en = {
   'settings.appearance.language.zh-CN': '简体中文',
   'settings.appearance.uiFontSize.desc': 'Text in the sidebar, tabs, menus and dialogs; the interface scales with it.',
   'settings.window.zoom.desc': 'Everything in the app’s windows larger or smaller, terminals included. The desktop app only.',
+  'settings.window.material.desc':
+    'Glass lets the desktop behind the window show through, blurred: the panes (terminals, chats, the browser, the task manager…) as much as Window opacity says, the sidebars, tab bar and status bar more. Menus, dialogs, web pages, VS Code and program windows stay opaque. The desktop app on macOS and Windows 11.',
+  'settings.window.opacity.desc': 'How opaque the panes are with the Glass material; the sidebars and bars are clearer.',
   'settings.terminal.fontFamily': 'Font (Latin)',
   'settings.terminal.fontFamily.desc':
     'Monospace font for English/Latin glyphs and terminal cell metrics. Chinese/CJK glyphs use the CJK font below.',
@@ -872,6 +879,7 @@ export const en = {
   'keys.error.length': 'Too many keys',
   'settings.appearance.uiFontSize.unit': 'px',
   'settings.window.zoom.unit': '%',
+  'settings.window.opacity.unit': '%',
   'settings.terminal.fontSize.unit': 'px',
   'settings.terminal.lineHeight.unit': '×',
   'settings.terminal.cursorBlink.desc': 'The cursor blinks while its terminal has the keyboard, and stays lit while it moves.',

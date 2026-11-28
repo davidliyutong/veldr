@@ -713,7 +713,7 @@
   overflow: auto;
   padding: 4px 6px;
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--card);
   border: 1px solid var(--line);
   font-family: var(--mono);
   font-size: var(--fs-xs);

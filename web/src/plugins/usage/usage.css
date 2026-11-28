@@ -139,7 +139,7 @@
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--bg);
+  background: var(--card);
 }
 .usage-card.collapsed {
   padding: 8px 10px;
@@ -158,7 +158,7 @@
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--bg);
+  background: var(--card);
 }
 .usage-summary-head {
   display: flex;
@@ -434,7 +434,7 @@
   flex-direction: column;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--bg);
+  background: var(--card);
   overflow: hidden;
 }
 .usage-row {

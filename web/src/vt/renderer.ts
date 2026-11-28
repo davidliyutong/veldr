@@ -8,6 +8,11 @@
 // and one instanced quad per glyph from the atlas, tinted in the shader
 // (emoji keep their colors). Canvas 2D paints the rows that changed with
 // glyphs the atlas keeps per color.
+//
+// Under a see-through window material (materials.ts) the terminal's own
+// background (cells without a color of their own, and the margins) is drawn
+// at the opacity the look says, on a canvas with an alpha channel; colors
+// programs gave cells, the selection, matches and the cursor stay opaque.
 
 import { Atlas, type GlyphSpec, isShape, type Metrics, textPad } from './atlas';
 import {
@@ -33,6 +38,9 @@ export interface Look {
   matchCurrent: number;
   /** The bar and underline cursors' thickness, CSS pixels. */
   cursorWidth: number;
+  /** How opaque the terminal's own background is drawn, 0 to 1 (1 when
+   * absent); below 1 only on a translucent renderer. */
+  backgroundAlpha?: number;
 }
 
 /** A range of cells in a row: columns [from, to). */
@@ -63,10 +71,15 @@ export interface GlyphDraw {
 }
 
 export interface RowDraw {
-  /** Background of each cell, 0xRRGGBB. */
+  /** Background of each cell, 0xRRGGBB; CLEAR for the terminal's own
+   * background drawn see-through. */
   bg: Int32Array;
   glyphs: GlyphDraw[];
 }
+
+/** A cell of the terminal's own background while it is drawn see-through
+ * (Look.backgroundAlpha below 1). */
+export const CLEAR = -1;
 
 export function hexColor(css: string): number {
   const m = /^#?([0-9a-f]{6})/i.exec(css);
@@ -83,14 +96,21 @@ function luminance(n: number): number {
 
 /** The renderer's colors for a theme: the selection setting, amber matches
  * (dimmer on dark backgrounds so text keeps its contrast). */
-export function lookOf(selection: string, background: string, cursorWidth = 1): Look {
+export function lookOf(selection: string, background: string, cursorWidth = 1, backgroundAlpha = 1): Look {
   const dark = luminance(hexColor(background)) < 0.5;
   return {
     selection: hexColor(selection),
     match: dark ? 0x5c4813 : 0xfff2b3,
     matchCurrent: dark ? 0x9a6a00 : 0xffc94d,
     cursorWidth,
+    backgroundAlpha,
   };
+}
+
+/** The terminal's own background as a CSS color at the look's opacity. */
+export function backgroundStyle(bg: number, look: Look): string {
+  const a = look.backgroundAlpha ?? 1;
+  return a >= 1 ? cssColor(bg) : `rgba(${(bg >> 16) & 0xff}, ${(bg >> 8) & 0xff}, ${bg & 0xff}, ${a})`;
 }
 
 const inside = (cells: Cells[] | undefined, y: number, x: number) => !!cells?.some((c) => c.y === y && x >= c.from && x < c.to);
@@ -106,11 +126,17 @@ export function drawRow(row: Row, y: number, frame: Frame, look: Look, ov: Overl
   const cursorColor = frame.colors.cursor >= 0 ? frame.colors.cursor : dfg;
   const matches = ov.matches.filter((m) => m.y === y);
   const sel = row.sel;
+  const clear = (look.backgroundAlpha ?? 1) < 1;
   for (let x = 0; x < cols; x++) {
     const flags = row.flags[x];
     let fg = row.fg[x] >= 0 ? row.fg[x] : dfg;
     let bg = row.bg[x] >= 0 ? row.bg[x] : dbg;
-    if (flags & F_INVERSE) [fg, bg] = [bg, fg];
+    // Whether the cell shows the terminal's own background.
+    let own = row.bg[x] < 0;
+    if (flags & F_INVERSE) {
+      [fg, bg] = [bg, fg];
+      own = false;
+    }
     // The selection over the current match over other matches.
     let rank = 0;
     for (const m of matches) {
@@ -119,10 +145,14 @@ export function drawRow(row: Row, y: number, frame: Frame, look: Look, ov: Overl
       if (r > rank) {
         rank = r;
         bg = m.current ? look.matchCurrent : look.match;
+        own = false;
       }
     }
-    if (sel && x >= sel[0] && x <= sel[1]) bg = look.selection;
-    bgs[x] = bg;
+    if (sel && x >= sel[0] && x <= sel[1]) {
+      bg = look.selection;
+      own = false;
+    }
+    bgs[x] = clear && own ? CLEAR : bg;
     const wide = row.wide[x];
     if (wide === WIDE_TAIL || wide === WIDE_HEAD) continue;
     const span = wide === WIDE_WIDE ? Math.min(2, cols - x) : 1;
@@ -171,6 +201,9 @@ export function drawRow(row: Row, y: number, frame: Frame, look: Look, ov: Overl
 
 export interface Renderer {
   readonly kind: 'webgl' | 'canvas';
+  /** Whether the canvas has an alpha channel, which a look's
+   * backgroundAlpha below 1 needs; fixed when the canvas's context is made. */
+  readonly translucent: boolean;
   /** Draws the frame; rows not in frame.dirty are drawn as before unless
    * invalidate() was called. Clears frame.dirty. */
   render(frame: Frame, look: Look, ov: Overlay): void;
@@ -182,16 +215,17 @@ export interface Renderer {
   dispose(): void;
 }
 
-/** A renderer for the canvas: WebGL2 unless it is unavailable or refused. */
-export function createRenderer(canvas: HTMLCanvasElement, prefer: 'webgl' | 'canvas' = 'webgl'): Renderer {
+/** A renderer for the canvas: WebGL2 unless it is unavailable or refused;
+ * translucent, its canvas has an alpha channel. */
+export function createRenderer(canvas: HTMLCanvasElement, prefer: 'webgl' | 'canvas' = 'webgl', translucent = false): Renderer {
   if (prefer === 'webgl') {
     try {
-      return new GLRenderer(canvas);
+      return new GLRenderer(canvas, translucent);
     } catch {
       /* no WebGL2: Canvas 2D */
     }
   }
-  return new CanvasRenderer(canvas);
+  return new CanvasRenderer(canvas, translucent);
 }
 
 /** Rows' drawings, worked out again for the rows that changed. */
@@ -204,7 +238,10 @@ abstract class Base implements Renderer {
   protected height = 0;
   protected readonly atlas = new Atlas();
 
-  constructor(protected readonly canvas: HTMLCanvasElement) {}
+  constructor(
+    protected readonly canvas: HTMLCanvasElement,
+    readonly translucent: boolean,
+  ) {}
 
   invalidate() {
     this.all = true;
@@ -245,9 +282,9 @@ class CanvasRenderer extends Base {
   readonly kind = 'canvas' as const;
   private readonly ctx: CanvasRenderingContext2D;
 
-  constructor(canvas: HTMLCanvasElement) {
-    super(canvas);
-    const ctx = canvas.getContext('2d', { alpha: false });
+  constructor(canvas: HTMLCanvasElement, translucent: boolean) {
+    super(canvas, translucent);
+    const ctx = canvas.getContext('2d', { alpha: translucent });
     if (!ctx) throw new Error('no canvas');
     this.ctx = ctx;
   }
@@ -259,10 +296,14 @@ class CanvasRenderer extends Base {
     this.all = false;
     const { cw, ch } = this.m;
     const ctx = this.ctx;
-    if (all) {
-      ctx.fillStyle = cssColor(frame.colors.bg);
-      ctx.fillRect(0, 0, this.width, this.height);
-    }
+    const own = backgroundStyle(frame.colors.bg, look);
+    // What is painted see-through goes over nothing, not over what was there.
+    const fill = (style: string, x: number, y: number, w: number, h: number) => {
+      if (this.translucent) ctx.clearRect(x, y, w, h);
+      ctx.fillStyle = style;
+      ctx.fillRect(x, y, w, h);
+    };
+    if (all) fill(own, 0, 0, this.width, this.height);
     for (const y of ys) {
       const r = this.rows[y];
       if (!r) continue;
@@ -272,12 +313,10 @@ class CanvasRenderer extends Base {
       while (x < r.bg.length) {
         let e = x + 1;
         while (e < r.bg.length && r.bg[e] === r.bg[x]) e++;
-        ctx.fillStyle = cssColor(r.bg[x]);
-        ctx.fillRect(x * cw, top, (e - x) * cw, ch);
+        fill(r.bg[x] === CLEAR ? own : cssColor(r.bg[x]), x * cw, top, (e - x) * cw, ch);
         x = e;
       }
-      ctx.fillStyle = cssColor(frame.colors.bg);
-      ctx.fillRect(r.bg.length * cw, top, this.width - r.bg.length * cw, ch);
+      fill(own, r.bg.length * cw, top, this.width - r.bg.length * cw, ch);
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, top, this.width, ch);
@@ -289,11 +328,8 @@ class CanvasRenderer extends Base {
       }
       ctx.restore();
     }
-    if (!all) {
-      // The bottom margin below the grid.
-      ctx.fillStyle = cssColor(frame.colors.bg);
-      ctx.fillRect(0, frame.rows * ch, this.width, this.height - frame.rows * ch);
-    }
+    // The bottom margin below the grid.
+    if (!all) fill(own, 0, frame.rows * ch, this.width, this.height - frame.rows * ch);
     // The atlas started over while drawing: draw everything again from it.
     if (this.atlas.generation !== gen) this.all = true;
   }
@@ -381,9 +417,17 @@ class GLRenderer extends Base {
   private readonly glyphU: Record<'u_tex' | 'u_size' | 'u_atlas', WebGLUniformLocation | null>;
   private lost = false;
 
-  constructor(canvas: HTMLCanvasElement) {
-    super(canvas);
-    const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false });
+  constructor(canvas: HTMLCanvasElement, translucent: boolean) {
+    super(canvas, translucent);
+    // A translucent canvas takes colors premultiplied by their alpha.
+    const gl = canvas.getContext('webgl2', {
+      alpha: translucent,
+      premultipliedAlpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+    });
     if (!gl) throw new Error('no webgl2');
     this.gl = gl;
     canvas.addEventListener('webglcontextlost', this.onLost);
@@ -521,10 +565,21 @@ class GLRenderer extends Base {
     const stride = frame.cols * 4;
     if (this.bgPixels.length !== stride * frame.rows) this.bgPixels = new Uint8Array(stride * frame.rows);
     const px = this.bgPixels;
+    // The terminal's own background, premultiplied by its opacity.
+    const d = frame.colors.bg;
+    const alpha = Math.min(1, Math.max(0, look.backgroundAlpha ?? 1));
+    const own = [((d >> 16) & 0xff) * alpha, ((d >> 8) & 0xff) * alpha, (d & 0xff) * alpha, 255 * alpha].map(Math.round);
     for (const y of ys) {
       const r = this.rows[y];
       for (let x = 0, o = y * stride; x < frame.cols; x++, o += 4) {
         const c = r.bg[x];
+        if (c === CLEAR) {
+          px[o] = own[0];
+          px[o + 1] = own[1];
+          px[o + 2] = own[2];
+          px[o + 3] = own[3];
+          continue;
+        }
         px[o] = (c >> 16) & 0xff;
         px[o + 1] = (c >> 8) & 0xff;
         px[o + 2] = c & 0xff;
@@ -567,13 +622,14 @@ class GLRenderer extends Base {
     gl.uniform2f(this.bgU.u_cell, this.m.cw, this.m.ch);
     gl.uniform2f(this.bgU.u_grid, frame.cols, frame.rows);
     gl.uniform1f(this.bgU.u_height, this.height);
-    const d = frame.colors.bg;
-    gl.uniform4f(this.bgU.u_default, ((d >> 16) & 0xff) / 255, ((d >> 8) & 0xff) / 255, (d & 0xff) / 255, 1);
+    gl.uniform4f(this.bgU.u_default, own[0] / 255, own[1] / 255, own[2] / 255, own[3] / 255);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     const count = total / STRIDE;
     if (count) {
+      // Glyphs over the background, premultiplied as it is: their color by
+      // their alpha, the alpha added to what is below.
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(this.glyphProg);
       gl.bindVertexArray(this.vaoGlyph);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);

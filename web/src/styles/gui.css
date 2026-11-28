@@ -89,7 +89,7 @@ button.gui-note:hover {
   overflow: auto;
   padding: 6px 8px;
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
   font-family: var(--mono);
   font-size: var(--fs-sm);
   white-space: pre-wrap;

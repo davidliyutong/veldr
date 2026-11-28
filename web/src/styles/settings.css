@@ -31,7 +31,7 @@
   padding: 1px 2px 1px 8px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--field);
   color: var(--fg-mute);
 }
 .settings-search:focus-within {
@@ -292,7 +292,7 @@
   padding: 0 2px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   cursor: pointer;
 }
 .settings-problems {
@@ -415,7 +415,7 @@ button.disclosure:hover {
   padding: 0 8px;
   border: 1px solid var(--line-2);
   border-radius: 999px;
-  background: var(--bg);
+  background: var(--card);
 }
 .list-chip .icon {
   min-width: var(--ctl-sm);
@@ -444,7 +444,7 @@ button.disclosure:hover {
   gap: 8px;
   height: 2rem;
   padding: 0 8px 0 10px;
-  background: var(--bg);
+  background: var(--field);
   text-align: left;
   font-size: var(--fs-lg);
 }
@@ -500,7 +500,7 @@ button.disclosure:hover {
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
   white-space: pre-wrap;
   line-height: 1.4;
 }
@@ -643,7 +643,7 @@ button.danger-text:not(:disabled) {
   padding: 0 1px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   cursor: pointer;
 }
 .swatch-name {
@@ -761,7 +761,7 @@ button.danger-text:not(:disabled) {
   border: 1px solid var(--line-2);
   border-bottom-width: 2px;
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   white-space: nowrap;
 }
 .key-remove {

@@ -10,6 +10,7 @@ const shell = exposed.desktopShell as DesktopShell;
 const common = [
   'answerClose',
   'browser',
+  'materials',
   'metrics',
   'notifications',
   'onCloseRequest',
@@ -27,6 +28,18 @@ test('the page gets its channels and the desktopShell bridge, with these functio
   assert.deepEqual(Object.keys(shell).sort(), process.platform === 'darwin' ? [...common, 'haptic', 'privacy', 'titlebar'].sort() : common);
   assert.deepEqual(Object.keys(desktopShellFor('darwin')).sort(), [...common, 'haptic', 'privacy', 'titlebar'].sort());
   for (const platform of ['win32', 'linux']) assert.deepEqual(Object.keys(desktopShellFor(platform)).sort(), common);
+});
+
+// The materials the page may let through are those the shell draws on the
+// system: macOS's vibrancy, Windows 11 22H2's backdrops, none elsewhere; a
+// detached window gets the same.
+test('window materials follow the system', () => {
+  assert.deepEqual(desktopShellFor('darwin', false, '15.5.0').materials, ['glass']);
+  assert.deepEqual(desktopShellFor('win32', false, '10.0.22621').materials, ['glass']);
+  assert.deepEqual(desktopShellFor('win32', true, '10.0.26100').materials, ['glass']);
+  assert.deepEqual(desktopShellFor('win32', false, '10.0.19045').materials, []);
+  assert.deepEqual(desktopShellFor('linux', false, '6.8.0').materials, []);
+  assert.ok(Object.isFrozen(desktopShellFor('darwin').materials));
 });
 
 test("integrated title bar is macOS's: reports geometry and boolean full-screen updates", () => {
@@ -153,7 +166,17 @@ test('closing with unsaved changes: a count and an answer from the page, a reque
 });
 
 test('detached tab windows bridge exposes only per-window methods and validates requests', async () => {
-  const expectedDetached = ['answerClose', 'browser', 'detached', 'onCloseRequest', 'onCommand', 'pathForFile', 'setUnsaved', 'windows'];
+  const expectedDetached = [
+    'answerClose',
+    'browser',
+    'detached',
+    'materials',
+    'onCloseRequest',
+    'onCommand',
+    'pathForFile',
+    'setUnsaved',
+    'windows',
+  ];
   for (const platform of ['darwin', 'linux', 'win32']) {
     const det = desktopShellFor(platform, true);
     assert.equal(det.detached, true);

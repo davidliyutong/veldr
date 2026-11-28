@@ -396,7 +396,7 @@ export class TermPane {
 
   setAppearance(a: Appearance) {
     this.appearance = a;
-    this.look = lookOf(a.colors.selection, a.colors.background, a.cursorWidth);
+    this.look = lookOf(a.colors.selection, a.colors.background, a.cursorWidth, a.backgroundAlpha);
     if (!this.vt) return;
     // Not shown: the emulator takes the colors; cells are measured and a
     // renderer made when it is shown again.
@@ -410,8 +410,16 @@ export class TermPane {
       this.watchDpr();
     }
     this.metrics = measureCell(this.measureCtx, a, dpr);
+    // A see-through background needs a canvas with an alpha channel, which
+    // is fixed when its context is made: another canvas, another renderer.
+    const translucent = a.backgroundAlpha < 1;
+    if (this.renderer && this.renderer.translucent !== translucent) {
+      this.renderer.dispose();
+      this.renderer = undefined;
+      this.canvas = replaceCanvas(this.canvas);
+    }
     if (!this.renderer) {
-      this.renderer = createRenderer(this.canvas, this.preferCanvas ? 'canvas' : 'webgl');
+      this.renderer = createRenderer(this.canvas, this.preferCanvas ? 'canvas' : 'webgl', translucent);
       this.o.onRenderer?.(this.renderer.kind);
     }
     this.renderer.setMetrics(this.metrics);

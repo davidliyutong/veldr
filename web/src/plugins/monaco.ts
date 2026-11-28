@@ -174,6 +174,10 @@ const THEME = { dark: 'app-dark', light: 'app-light' } as const;
 function defineThemes(monaco: Monaco) {
   const style = getComputedStyle(document.documentElement);
   const v = (name: string, fallback: string) => hexColor(style.getPropertyValue(name), fallback);
+  // Over a see-through window material (styles/material.css) the editor
+  // lets its pane's tint through, and the current line is a tint of the
+  // text; the sticky lines of scopes stay opaque over the code they cover.
+  const glass = !!document.documentElement.dataset.material;
   for (const kind of ['dark', 'light'] as const) {
     const dark = kind === 'dark';
     // The tokens are those of the theme in use; the other theme gets
@@ -198,10 +202,14 @@ function defineThemes(monaco: Monaco) {
       rules,
       colors: own
         ? {
-            'editor.background': v('--ds-color-background', dark ? '#0a0a0a' : '#ffffff'),
+            'editor.background': glass ? '#00000000' : v('--ds-color-background', dark ? '#0a0a0a' : '#ffffff'),
             'editor.foreground': v('--ds-color-foreground', dark ? '#f0f0f0' : '#0a0a0a'),
-            'editorGutter.background': v('--ds-color-background', dark ? '#0a0a0a' : '#ffffff'),
-            'editor.lineHighlightBackground': v('--ds-color-hover', dark ? '#262626' : '#f0f0f0'),
+            'editorGutter.background': glass ? '#00000000' : v('--ds-color-background', dark ? '#0a0a0a' : '#ffffff'),
+            'minimap.background': glass ? '#00000000' : v('--ds-color-background', dark ? '#0a0a0a' : '#ffffff'),
+            'editorStickyScroll.background': v('--ds-color-background', dark ? '#0a0a0a' : '#ffffff'),
+            'editor.lineHighlightBackground': glass
+              ? v('--ds-color-foreground', dark ? '#f0f0f0' : '#0a0a0a').slice(0, 7) + '14'
+              : v('--ds-color-hover', dark ? '#262626' : '#f0f0f0'),
             'editor.selectionBackground': v('--ds-terminal-selection', dark ? '#3b4a6b' : '#b4d5fe'),
             'editorLineNumber.foreground': v('--ds-color-faint', '#7a7a7a'),
             'editorLineNumber.activeForeground': v('--ds-color-muted', '#acacac'),

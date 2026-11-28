@@ -52,7 +52,7 @@ Non-goals: per-user settings on a shared hub (the hub has no users); settings pe
 - The page reads `/api/settings` before rendering (the language must be known) and after each reconnect; until the hub answers, `registry.json`'s defaults apply. Per-browser state (sidebar, selected machine) stays in `localStorage`.
 - The Settings dialog, laid out like VS Code's, has a **User** and a **Machine** scope (only the settings a machine can differ in), search and a control per type; the Keyboard Shortcuts page turns rebinding into user rules (`rulesFor`).
 - `keymap.ts` matches every keydown of the app, terminals included, against the effective bindings. A key no binding takes goes to the terminal's key encoder, as does the second press of a chord's first stroke (`ctrl+k ctrl+k` types `ctrl+k`); while a dialog is open only `dialog` and `always` bindings run.
-- The desktop shell (`desktop/src/follow.ts`) follows both endpoints: its menu shows the commands' keys, and `appearance.theme`, `appearance.language` and `window.zoom` drive its native theme, menu language and zoom ([16](16-desktop-packaging.md)).
+- The desktop shell (`desktop/src/follow.ts`) follows both endpoints: its menu shows the commands' keys, and `appearance.theme`, `appearance.language`, `window.zoom` and `window.material` drive its native theme, menu language, zoom and the material behind its windows ([16](16-desktop-packaging.md)).
 - The **Performance** page (`web/src/perf.ts`) shows what the app and the hub process (`GET /api/perf`) use below `performance.keptTerminals` ([26](26-web-terminals.md)), so the cost of that number is read where it is set.
 
 ### Appearance
@@ -63,6 +63,7 @@ Non-goals: per-user settings on a shared hub (the hub has no users); settings pe
 - **Terminal colors**: a scheme per theme (`web/src/terminal/schemes.ts`; Default is the tokens' palette) with the user's colors over it, for what programs leave to the terminal. Programs that query the colors (OSC 10/11/4, `CSI ?996n`) get the current theme's.
 - **Fonts**: Latin and CJK families are set apart for the UI and the terminals. The bundled JetBrains Mono is the terminals' default; faces load without blocking the first render (`web/src/terminal/fonts.ts`) and terminals re-measure when they arrive.
 - `appearance.uiFontSize` sets the root font size (the chrome is sized in `rem`); `window.zoom` scales the desktop app's window.
+- **Window material** (`window.material`, `window.opacity`): in the desktop app on macOS and Windows 11, Glass lets the desktop behind the window show through, blurred, the panes as much as the opacity says and the chrome more; elsewhere the window stays opaque ([24](24-design-tokens.md#materials)).
 
 ## Alternatives considered
 

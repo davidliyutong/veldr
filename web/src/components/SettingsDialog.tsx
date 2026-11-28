@@ -40,6 +40,7 @@ import { notificationPermission, onPermissionChange, requestNotifyPermission } f
 import { ZOOM_KEY } from '../zoom';
 import { colorKeys, ThemeColors, schemeLabel } from './settings/Colors';
 import { ThemePicker } from './settings/ThemePicker';
+import { materialsAvailable } from '../materials';
 import { FullDiskAccess, fullDiskAccessMatches } from './settings/FullDiskAccess';
 import { fullDiskAccessAvailable, localMachine } from '../fullDiskAccess';
 import { PluginHeader, PluginsPage } from './settings/PluginsPage';
@@ -99,11 +100,13 @@ export function problemText(p: SettingProblem): string {
 
 /** Settings the generic rows leave out: the theme colors are the colors
  * page's swatches; Option as Meta exists on macOS only, the zoom in the
- * desktop app only (browsers zoom pages themselves). */
+ * desktop app only (browsers zoom pages themselves), the window's material
+ * and opacity where the desktop app can draw a material (materials.ts). */
 function shownInRows(d: SettingDef): boolean {
   if (d.key.startsWith('terminal.colors.')) return false;
   if (d.key === 'terminal.optionIsMeta' && !isMac) return false;
   if (d.key === ZOOM_KEY && !desktopShell) return false;
+  if ((d.key === 'window.material' || d.key === 'window.opacity') && !materialsAvailable()) return false;
   return true;
 }
 

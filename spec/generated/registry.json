@@ -937,6 +937,10 @@
     "settings.vault.runTimeout",
     "settings.vault.sessionIdle",
     "settings.vault.sessionMax",
+    "settings.window.material",
+    "settings.window.material.glass",
+    "settings.window.material.opaque",
+    "settings.window.opacity",
     "settings.window.zoom"
   ],
   "keybindings": {
@@ -1869,6 +1873,8 @@
     "vault.runTimeout": 120,
     "vault.sessionIdle": 30,
     "vault.sessionMax": 12,
+    "window.material": "opaque",
+    "window.opacity": 80,
     "window.zoom": 100
   }
 }

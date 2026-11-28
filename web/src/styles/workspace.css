@@ -384,7 +384,7 @@
   align-items: center;
   min-width: 3rem;
   padding-right: 2px;
-  background: var(--bg);
+  background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
 }
@@ -486,7 +486,7 @@
 .pane-drop span {
   padding: 4px 10px;
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
 }
 .split-ghost {
   position: absolute;

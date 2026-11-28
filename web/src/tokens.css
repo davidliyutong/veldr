@@ -225,3 +225,6 @@
   --ds-accent: #171717;
   --ds-on-accent: #fafafa;
 }
+:root[data-material='glass'] {
+  --ds-material-chrome: 0.55;
+}

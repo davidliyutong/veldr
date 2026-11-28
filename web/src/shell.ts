@@ -89,6 +89,11 @@ export interface DesktopShell {
   notifications?: DesktopNotifications;
   /** Standalone secondary tab windows (tear-off multi-window support). */
   windows?: DesktopWindows;
+  /** The see-through materials of spec/tokens.json this shell can draw
+   * behind its windows' pages on this system (macOS; Windows 11 22H2 and
+   * later): the page lets one through only when it is among them
+   * (materials.ts). Absent or empty, the windows stay opaque. */
+  materials?: readonly string[];
   /** macOS only: one tick of the trackpad's haptic feedback, for each step
    * of a swipe through the sidebar's tools or the tabs (swipe.ts); nothing is
    * passed, and nothing is felt without a finger on a Force Touch trackpad. */

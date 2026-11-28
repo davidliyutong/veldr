@@ -20,6 +20,10 @@ const sample = `{
     { "id": "first", "accent": { "light": "#3a63c8", "dark": "#7aa2f7" }, "onAccent": { "light": "#ffffff", "dark": "#0a0a0a" } },
     { "id": "second", "accent": { "light": "#005fb8", "dark": "#0078d4" }, "onAccent": { "light": "#fffffe", "dark": "#fffffd" } }
   ],
+  "materials": [
+    { "id": "solid" },
+    { "id": "frost", "mac": "under-window", "windows": "acrylic", "chrome": 0.5 }
+  ],
   "terminal": {
     "light": { "background": "#ffffff", "foreground": "#0a0a0a", "cursor": "#0a0a0a", "selection": "#b6d4fe", "palette": [
       "#000001", "#000002", "#000003", "#000004", "#000005", "#000006", "#000007", "#000008",
@@ -42,6 +46,7 @@ test('parse', () => {
   expect(t.color.borderStrong!.dark).toEqual({ rgb: 0xffffff, alpha: 0.14 });
   expect([t.metric.rowHeight, t.font.size.base, t.size.toolbar]).toEqual([26, 13, 28]);
   expect(t.terminal.dark.palette[15]!.rgb).toBe(0x100010);
+  expect(t.materials).toEqual([{ id: 'solid' }, { id: 'frost', mac: 'under-window', windows: 'acrylic', chrome: 0.5 }]);
 });
 
 test('generate', () => {
@@ -72,6 +77,10 @@ test('generate', () => {
   for (const v of ['--ds-metric-radius', '--ds-size-toolbar', '--ds-font-size-base']) expect(css.split(v).length - 1).toBe(1);
   // The first theme is the default: it has no selector of its own.
   expect(css).not.toContain("data-accent='first'");
+  // So is the first material, the window's own background; another gives
+  // its chrome's share.
+  expect(css).toContain(":root[data-material='frost'] {\n  --ds-material-chrome: 0.5;\n}\n");
+  expect(css).not.toContain("data-material='solid'");
 });
 
 test('refuses', () => {
@@ -91,6 +100,13 @@ test('refuses', () => {
     'theme twice': ['"id": "second"', '"id": "first"'],
     'theme no accent': ['"id": "second", "accent"', '"id": "second", "other"'],
     'no font root': ['"root": 13, ', ''],
+    'no materials': ['"materials": [', '"materials": [], "x": ['],
+    'material twice': ['"id": "frost"', '"id": "solid"'],
+    'opaque material with a backdrop': ['{ "id": "solid" }', '{ "id": "solid", "windows": "mica" }'],
+    'material without chrome': [', "chrome": 0.5', ''],
+    'chrome out of range': ['"chrome": 0.5', '"chrome": 1.5'],
+    'unknown vibrancy': ['"mac": "under-window"', '"mac": "liquid"'],
+    'unknown backdrop': ['"windows": "acrylic"', '"windows": "glass"'],
     'negative size': ['"toolbar": 28', '"toolbar": -28'],
   };
   for (const [name, [from, to]] of Object.entries(edits)) {

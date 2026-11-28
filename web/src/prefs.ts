@@ -27,6 +27,8 @@ export const prefKeys = {
   locale: 'appearance.language',
   theme: 'appearance.theme',
   colorTheme: 'appearance.colorTheme',
+  material: 'window.material',
+  windowOpacity: 'window.opacity',
   uiFontSize: 'appearance.uiFontSize',
   uiFontFamily: 'appearance.uiFontFamily',
   uiCjkFontFamily: 'appearance.uiCjkFontFamily',
@@ -61,6 +63,11 @@ export interface Prefs {
   locale: 'auto' | 'en' | 'zh-CN';
   theme: 'system' | 'dark' | 'light';
   colorTheme: string;
+  /** window.material: the desktop app's windows' material (materials.ts). */
+  material: string;
+  /** window.opacity: how opaque, in percent, a see-through material leaves
+   * the terminals' background. */
+  windowOpacity: number;
   uiFontSize: number;
   uiFontFamily: string;
   uiCjkFontFamily: string;

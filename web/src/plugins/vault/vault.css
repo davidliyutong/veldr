@@ -37,7 +37,7 @@
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--bg);
+  background: var(--card);
 }
 .vault-gate-head {
   display: flex;
@@ -160,7 +160,7 @@
   padding: 0 8px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   color: var(--fg-mute);
 }
 .vault-search:focus-within {
@@ -183,7 +183,7 @@
   padding: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--bg);
+  background: var(--card);
   overflow: hidden;
 }
 .vault-row {
@@ -420,7 +420,7 @@
   padding: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--bg);
+  background: var(--card);
   overflow: hidden;
 }
 .vault-log .section-head {
@@ -509,7 +509,7 @@
 .vault-snippet {
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
   overflow: hidden;
 }
 .vault-snippet-head {
@@ -733,7 +733,7 @@
   padding: 2px 8px;
   border: 1px solid var(--line-2);
   border-radius: 999px;
-  background: var(--bg);
+  background: var(--card);
   color: var(--fg-dim);
   font-size: var(--fs-sm);
   cursor: pointer;

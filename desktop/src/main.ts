@@ -14,6 +14,7 @@ import {
   shell,
   systemPreferences,
   type BaseWindow,
+  type BrowserWindowConstructorOptions,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   type WebContents,
@@ -59,6 +60,7 @@ import {
 import { enclaveFor, helperPath, helperRunner, runBounded } from './enclave';
 import { FolderQueue } from './folders';
 import { followHub, type ShellSettings } from './follow';
+import { DEFAULT_MATERIAL, materialsFor, TRANSPARENT, windowMaterial } from './material';
 import { hapticPath, hapticsFor, loadHaptic } from './haptics';
 import { menuCommands, menuTemplate, parseDisabled, type Binding } from './menu';
 import { createNotifications } from './notifications';
@@ -183,6 +185,8 @@ let zoomFactor = 1;
 // appearance.uiFontSize in CSS pixels: paired with zoomFactor to keep the
 // macOS traffic lights vertically centered in the integrated header row.
 let uiFontSize = tokens.font.root;
+// window.material: what the windows show behind their pages (material.ts).
+let material = DEFAULT_MATERIAL;
 // The commands whose menu items are disabled, as the main page last said.
 let mainDisabled = new Set<string>();
 
@@ -411,13 +415,18 @@ function applyWindowButtons() {
 
 // The hub's settings and keybindings: the theme becomes the title bar's and
 // native controls' (also when it differs from the system's appearance), the
-// language the menu's, the zoom the windows'.
+// language the menu's, the zoom and the material the windows'.
 function applySettings(s: ShellSettings) {
   nativeTheme.themeSource = s.theme;
   zoomFactor = s.zoom;
   uiFontSize = s.uiFontSize;
   applyZoom();
   applyWindowButtons();
+  if (s.material !== material) {
+    material = s.material;
+    if (mainWindow) applyMaterial(mainWindow);
+    for (const entry of detachedWindows.values()) applyMaterial(entry.win);
+  }
   if (s.language === language) return;
   language = s.language;
   buildMenu();
@@ -628,9 +637,33 @@ ipcMain.on(channels.openChannel, (event, id: unknown, path: unknown, protocols: 
   frame.postMessage(channels.channelPort, id, [port2]);
 });
 
-/** The page's background (color.background in spec/tokens.json), shown before it paints. */
+/** What the shell draws behind a window's page for the material setting;
+ * undefined when it is opaque or this system has no such material. */
+function drawnMaterial() {
+  return windowMaterial(platform, process.getSystemVersion(), material);
+}
+
+/** The page's background (color.background in spec/tokens.json), shown
+ * before it paints; transparent over a material. */
 function windowBackground(): string {
+  if (drawnMaterial()) return TRANSPARENT;
   return tokens.color.background[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'];
+}
+
+/** Draws the material behind a window's page, or takes it away, and the
+ * page's background with it. */
+function applyMaterial(win: BrowserWindow) {
+  if (win.isDestroyed()) return;
+  const m = drawnMaterial();
+  if (platform === 'darwin') win.setVibrancy(m?.vibrancy ?? null);
+  else if (materialsFor(platform, process.getSystemVersion()).length > 0) win.setBackgroundMaterial(m?.backdrop ?? 'none');
+  win.setBackgroundColor(windowBackground());
+}
+
+/** The options of a window for its material: on macOS the vibrancy stays
+ * vivid while another app is in front, as a terminal's background does. */
+function materialOptions(): Pick<BrowserWindowConstructorOptions, 'visualEffectState'> {
+  return platform === 'darwin' ? { visualEffectState: 'active' } : {};
 }
 
 function createWindow() {
@@ -642,6 +675,7 @@ function createWindow() {
     minHeight: 500,
     show: false,
     backgroundColor: windowBackground(),
+    ...materialOptions(),
     ...windowFrameOptions(platform, uiFontSize, zoomFactor),
     // Linux takes the window's icon from the window (macOS and Windows from
     // the application).
@@ -649,6 +683,7 @@ function createWindow() {
     webPreferences: mainWindowPreferences(join(__dirname, 'preload.cjs')),
   });
   mainWindow = win;
+  if (drawnMaterial()) applyMaterial(win);
   const g = closeGuard({
     ask: () => {
       // The question shows in the window: in front, also from the Dock's Quit.
@@ -783,9 +818,11 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
     minHeight: DETACHED_MIN_HEIGHT,
     show: false,
     backgroundColor: windowBackground(),
+    ...materialOptions(),
     ...(platform === 'linux' && { icon: join(app.getAppPath(), 'assets', 'icon.png') }),
     webPreferences: detachedWindowPreferences(join(__dirname, 'preload.cjs')),
   });
+  if (drawnMaterial()) applyMaterial(win);
   const g = closeGuard({
     ask: () => {
       // Only bring the detached window in front when it actually has unsaved

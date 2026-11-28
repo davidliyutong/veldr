@@ -557,7 +557,7 @@
   padding: 0 8px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   color: var(--fg);
   font: inherit;
 }

@@ -1,5 +1,6 @@
 // Applies the appearance settings: light/dark theme (also sent to the hub,
-// which switches VS Code windows to match) and the UI font. Terminals follow
+// which switches VS Code windows to match), the color theme, the desktop
+// app's window material and the UI font. Terminals follow
 // the terminal settings themselves (components/TerminalView.tsx); the
 // desktop app's shell reads the theme from the hub itself.
 
@@ -9,6 +10,7 @@ import { conn } from './lib/conn';
 import { monoCssFontFamily, uiCssFontFamily, type TermFontWeight } from './terminal/fonts';
 import type { Display } from './term/connection';
 import { accentAttribute } from './themes';
+import { backgroundAlpha, materialAttribute } from './materials';
 
 export type ThemeKind = 'dark' | 'light';
 
@@ -29,6 +31,9 @@ export interface Appearance {
   /** The bar's and underline's thickness, CSS pixels. */
   cursorWidth: number;
   cursorBlink: boolean;
+  /** How opaque the terminal's own background is drawn: below 1 while the
+   * desktop app draws a see-through material behind the page. */
+  backgroundAlpha: number;
 }
 
 const darkQuery = typeof matchMedia === 'undefined' ? undefined : matchMedia('(prefers-color-scheme: dark)');
@@ -94,6 +99,7 @@ export function appearanceOf(p: Prefs): Appearance {
     cursorStyle: p.cursorStyle,
     cursorWidth: p.cursorWidth,
     cursorBlink: p.cursorBlink,
+    backgroundAlpha: backgroundAlpha(p.material, p.windowOpacity),
   };
 }
 
@@ -109,6 +115,17 @@ function apply(p: Prefs) {
   const accent = accentAttribute(p.colorTheme);
   if (accent) root.dataset.accent = accent;
   else delete root.dataset.accent;
+  // A material the desktop app draws behind the page: the page's window
+  // surfaces let it through (styles/material.css), the terminals as much as
+  // the opacity says (backgroundAlpha).
+  const material = materialAttribute(p.material);
+  if (material) {
+    root.dataset.material = material;
+    root.style.setProperty('--window-opacity', String(backgroundAlpha(p.material, p.windowOpacity)));
+  } else {
+    delete root.dataset.material;
+    root.style.removeProperty('--window-opacity');
+  }
   root.style.fontSize = `${p.uiFontSize}px`;
   const uiFont = uiCssFontFamily(p.uiFontFamily, p.uiCjkFontFamily);
   if (uiFont) root.style.fontFamily = uiFont;

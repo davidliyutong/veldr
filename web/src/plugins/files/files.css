@@ -55,7 +55,7 @@
   margin: 0 8px 4px;
   padding: 0 2px 0 6px;
   height: var(--ctl);
-  background: var(--bg);
+  background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
 }

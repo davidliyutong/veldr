@@ -46,6 +46,26 @@ export interface Theme {
   onAccent: Themed;
 }
 
+/** A material of the desktop app's windows the user chooses
+ * (window.material): the first is the window's own opaque background; any
+ * other is the system's material the shell draws behind the page (macOS
+ * vibrancy, Windows 11 system backdrops), which the page's surfaces let
+ * through: the terminals' background as much as the opacity setting says,
+ * the chrome's (sidebars, tab bar, headers, status bar) by chrome more. */
+export interface Material {
+  id: string;
+  /** The vibrancy of macOS (Electron's BrowserWindow vibrancy). */
+  mac?: string;
+  /** The system backdrop of Windows 11 (BrowserWindow backgroundMaterial). */
+  windows?: string;
+  /** The chrome's opacity as a share of the terminals'. */
+  chrome?: number;
+}
+
+/** The vibrancies of macOS and the backdrops of Windows Electron draws. */
+export const MAC_VIBRANCIES = ['under-window', 'window', 'sidebar', 'hud', 'fullscreen-ui', 'content', 'under-page', 'header', 'titlebar'];
+export const WINDOWS_BACKDROPS = ['acrylic', 'mica', 'tabbed'];
+
 /** spec/tokens.json. */
 export interface Tokens {
   color: Record<string, Themed>;
@@ -60,6 +80,8 @@ export interface Tokens {
   syntax: Record<string, Themed>;
   /** The first is the default. */
   themes: Theme[];
+  /** The first is the default, opaque. */
+  materials: Material[];
   terminal: { light: Terminal; dark: Terminal };
   /** Lengths that stay in CSS pixels. */
   metric: Record<string, number>;
@@ -142,6 +164,7 @@ export function parse(text: string): Tokens {
     'fileIcon',
     'syntax',
     'themes',
+    'materials',
     'terminal',
     'metric',
     'size',
@@ -150,6 +173,7 @@ export function parse(text: string): Tokens {
   const font = object(raw.font ?? {}, 'font', ['root', 'size']);
   const term = object(raw.terminal ?? {}, 'terminal', ['light', 'dark']);
   if (!Array.isArray(raw.themes ?? [])) throw new Error('themes is not a list');
+  if (!Array.isArray(raw.materials ?? [])) throw new Error('materials is not a list');
   const t: Tokens = {
     color: group(raw.color, 'color', themed),
     status: group(raw.status, 'status', themed),
@@ -163,6 +187,7 @@ export function parse(text: string): Tokens {
       if (o.accent === undefined || o.onAccent === undefined) throw new Error(`theme ${o.id} needs accent and onAccent`);
       return { id: o.id, accent: themed(o.accent, `theme ${o.id}`), onAccent: themed(o.onAccent, `theme ${o.id}`) };
     }),
+    materials: ((raw.materials ?? []) as unknown[]).map((v, i) => material(v, i)),
     terminal: { light: terminal(term.light, 'terminal.light'), dark: terminal(term.dark, 'terminal.dark') },
     metric: group(raw.metric, 'metric', number),
     size: group(raw.size, 'size', number),
@@ -195,7 +220,42 @@ export function parse(text: string): Tokens {
     if (seen.has(th.id)) throw new Error(`theme "${th.id}": each id once`);
     seen.add(th.id);
   }
+  if (t.materials.length === 0) throw new Error('materials has no materials');
+  const [opaque, ...seeThrough] = t.materials;
+  if (Object.keys(opaque!).length !== 1) throw new Error(`material "${opaque!.id}": the first is the window's own background, an id alone`);
+  const ids = new Set<string>();
+  for (const m of t.materials) {
+    if (ids.has(m.id)) throw new Error(`material "${m.id}": each id once`);
+    ids.add(m.id);
+  }
+  for (const m of seeThrough)
+    if (m.mac === undefined || m.windows === undefined || m.chrome === undefined)
+      throw new Error(`material "${m.id}" needs mac, windows and chrome`);
   return t;
+}
+
+/** One of materials: its id, and unless it is the first the system's
+ * materials and the chrome's share. */
+function material(v: unknown, i: number): Material {
+  const o = object(v, `materials[${i}]`, ['id', 'mac', 'windows', 'chrome']);
+  if (typeof o.id !== 'string' || !TOKEN_NAME.test(o.id)) throw new Error(`material ${show(o.id)}: ids are camelCase letters and digits`);
+  const m: Material = { id: o.id };
+  if (o.mac !== undefined) {
+    if (typeof o.mac !== 'string' || !MAC_VIBRANCIES.includes(o.mac))
+      throw new Error(`material ${o.id}: mac is one of ${MAC_VIBRANCIES.join(', ')}`);
+    m.mac = o.mac;
+  }
+  if (o.windows !== undefined) {
+    if (typeof o.windows !== 'string' || !WINDOWS_BACKDROPS.includes(o.windows))
+      throw new Error(`material ${o.id}: windows is one of ${WINDOWS_BACKDROPS.join(', ')}`);
+    m.windows = o.windows;
+  }
+  if (o.chrome !== undefined) {
+    const c = number(o.chrome, `material ${o.id}: chrome`);
+    if (c <= 0 || c > 1) throw new Error(`material ${o.id}: chrome is above 0 and at most 1`);
+    m.chrome = c;
+  }
+  return m;
 }
 
 /** A number without a trailing ".0" or exponent. */
@@ -218,7 +278,7 @@ const rem = (px: number, root: number) => num(Math.round((px / root) * 10000) / 
 /** web/src/tokens.css in the form Prettier keeps. The dark theme is the
  * default and <html data-theme="light"> selects the light one, as in
  * web/src/styles/base.css; <html data-accent="id"> selects a color theme
- * other than the first. */
+ * other than the first, <html data-material="id"> a material. */
 export function renderCSS(t: Tokens): string {
   let b = `/* ${HEADER} */\n`;
   const pick = (c: Themed, light: boolean) => (light ? c.light : c.dark);
@@ -264,6 +324,9 @@ export function renderCSS(t: Tokens): string {
     accent(th, true);
     b += '}\n';
   }
+  // The see-through materials: <html data-material="id"> while the
+  // desktop app draws one (web/src/styles/material.css).
+  for (const m of t.materials.slice(1)) b += `:root[data-material='${m.id}'] {\n  --ds-material-chrome: ${num(m.chrome!)};\n}\n`;
   return b;
 }
 

@@ -112,6 +112,8 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `appearance.uiFontFamily` | string | `""` | – | – |
 | `appearance.uiCjkFontFamily` | string | `""` | – | – |
 | `window.zoom` | integer, 50–300 | `100` | – | – |
+| `window.material` | `opaque`, `glass` | `"opaque"` | – | – |
+| `window.opacity` | integer, 30–100 | `80` | – | – |
 | `layout.undoClose` | integer, 3–120 | `5` | – | – |
 | `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – |
 | `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – |

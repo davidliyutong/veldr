@@ -7,7 +7,7 @@ import keyTable from './testdata/vt-keys.json';
 import { describe, expect, it } from 'vitest';
 import { trampolines, vtFromBytes } from '../vt/module';
 import { keyInput, type KeyOptions } from '../vt/input';
-import { drawRow, type Overlay } from '../vt/renderer';
+import { CLEAR, createRenderer, drawRow, type Overlay } from '../vt/renderer';
 import {
   F_BOLD,
   F_FAINT,
@@ -403,6 +403,21 @@ describe('drawRow', () => {
     t.dispose();
   });
 
+  // Under a see-through material the terminal's own background is CLEAR,
+  // drawn at the look's opacity; a color of the cell's own, an inverse cell,
+  // the selection, matches and a block cursor stay opaque.
+  it('leaves the terminal’s own background see-through', () => {
+    const { t, f } = frameWith('\x1b[44ma\x1b[0m\x1b[7mb\x1b[0mcdefgh');
+    f.lines[0].sel = [3, 3];
+    const matches = [{ y: 0, from: 4, to: 5, current: false }];
+    const clear = { ...look, backgroundAlpha: 0.7 };
+    const d = drawRow(f.lines[0], 0, f, clear, ov({ matches }));
+    expect([...d.bg.slice(0, 10)]).toEqual([ansi[4], 0xf0f0f0, CLEAR, look.selection, look.match, CLEAR, CLEAR, CLEAR, 0xf0f0f0, CLEAR]);
+    // Opaque, it is the background's color as ever.
+    expect(drawRow(f.lines[0], 0, f, { ...look, backgroundAlpha: 1 }, ov({ matches })).bg[2]).toBe(0x0a0a0a);
+    t.dispose();
+  });
+
   it('draws the cursor as the terminal and the focus want it', () => {
     const { t, f } = frameWith('ab');
     // A focused block: the cell in the cursor color, its text in the background color.
@@ -430,5 +445,103 @@ describe('drawRow', () => {
       { col: 10, span: 1, kind: 'line', style: 4, color: 0xf0f0f0, alpha: 1 },
     ]);
     t.dispose();
+  });
+});
+
+// Canvas 2D paints the terminal's own background at the look's opacity on a
+// canvas with an alpha channel, clearing what it paints over first; opaque,
+// it paints as ever on a canvas without one.
+describe('Canvas 2D renderer', () => {
+  type Op = [string, ...unknown[]];
+  /** A 2D context that records what is painted, and the canvas it belongs to. */
+  const recorder = () => {
+    const ops: Op[] = [];
+    const ctx = {
+      fillStyle: '',
+      globalAlpha: 1,
+      font: '',
+      textBaseline: '',
+      clearRect: (...a: unknown[]) => ops.push(['clear', ...a]),
+      fillRect: (...a: unknown[]) => ops.push(['fill', ctx.fillStyle, ...a]),
+      drawImage: () => {},
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      rect: () => {},
+      clip: () => {},
+      fillText: () => {},
+      measureText: () => ({ width: 8, fontBoundingBoxAscent: 11, fontBoundingBoxDescent: 3 }),
+      getImageData: () => ({ data: new Uint8ClampedArray(16) }),
+    };
+    const options: unknown[] = [];
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: (_kind: string, o: unknown) => (options.push(o), ctx),
+    } as unknown as HTMLCanvasElement;
+    return { ops, options, canvas, ctx };
+  };
+  const metrics = { cw: 8, ch: 16, fontPx: 13, family: 'monospace', weight: 400 as const, baseline: 12, dpr: 1 };
+  const look = { selection: 0x334455, match: 0x5c4813, matchCurrent: 0x9a6a00, cursorWidth: 1 };
+  const ov: Overlay = { focused: false, blinkOn: true, matches: [] };
+
+  const draw = (translucent: boolean, backgroundAlpha: number) => {
+    const atlasCtx = recorder().ctx;
+    const g = globalThis as { OffscreenCanvas?: unknown };
+    const orig = g.OffscreenCanvas;
+    g.OffscreenCanvas = class {
+      constructor(
+        public width: number,
+        public height: number,
+      ) {}
+      getContext() {
+        return atlasCtx;
+      }
+    };
+    try {
+      const r = recorder();
+      const renderer = createRenderer(r.canvas, 'canvas', translucent);
+      renderer.setMetrics(metrics);
+      renderer.resize(4 * 8 + 3, 2 * 16 + 5);
+      const t = term(4, 2);
+      t.writeText('\x1b[44ma\x1b[0mb');
+      const f = newFrame(4, 2);
+      t.update(f);
+      renderer.render(f, { ...look, backgroundAlpha }, ov);
+      t.dispose();
+      return { renderer, ...r };
+    } finally {
+      g.OffscreenCanvas = orig;
+    }
+  };
+
+  it('paints the terminal’s own background see-through', () => {
+    const { renderer, ops, options } = draw(true, 0.5);
+    expect([renderer.kind, renderer.translucent, options]).toEqual(['canvas', true, [{ alpha: true }]]);
+    const own = 'rgba(10, 10, 10, 0.5)';
+    const blue = `#${ansi[4].toString(16).padStart(6, '0')}`;
+    // Everything, then row 0: its blue cell, its own background, the margin.
+    expect(ops.slice(0, 10)).toEqual([
+      ['clear', 0, 0, 35, 37],
+      ['fill', own, 0, 0, 35, 37],
+      ['clear', 0, 0, 8, 16],
+      ['fill', blue, 0, 0, 8, 16],
+      ['clear', 8, 0, 24, 16],
+      ['fill', own, 8, 0, 24, 16],
+      ['clear', 32, 0, 3, 16],
+      ['fill', own, 32, 0, 3, 16],
+      ['clear', 0, 16, 32, 16],
+      ['fill', own, 0, 16, 32, 16],
+    ]);
+  });
+
+  it('paints as ever when opaque', () => {
+    const { renderer, ops, options } = draw(false, 1);
+    expect([renderer.translucent, options]).toEqual([false, [{ alpha: false }]]);
+    expect(ops.some(([op]) => op === 'clear')).toBe(false);
+    expect(ops.slice(0, 2)).toEqual([
+      ['fill', '#0a0a0a', 0, 0, 35, 37],
+      ['fill', `#${ansi[4].toString(16).padStart(6, '0')}`, 0, 0, 8, 16],
+    ]);
   });
 });

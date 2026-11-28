@@ -4,7 +4,7 @@
 // reinstalls. See docs/features/13-settings-and-appearance.md.
 import * as agentkinds from '#shared/agents/kinds.ts';
 import { bool, color, colorList, defineModule, enumOf, int, number, stringList, text, type Setting } from '../settings/index.ts';
-import { TOKEN_COLORS, TOKEN_THEMES } from './tokens.ts';
+import { TOKEN_COLORS, TOKEN_MATERIALS, TOKEN_THEMES } from './tokens.ts';
 
 /** Read by the hub: whether the new terminals of an ssh machine get the
  * variables of its ssh session (SSH_CONNECTION, SSH_CLIENT). */
@@ -20,6 +20,11 @@ export const MAX_SCROLLBACK = 100_000;
 /** Bound the desktop app's zoom, in percent. */
 export const MIN_ZOOM = 50;
 export const MAX_ZOOM = 300;
+
+/** Bound how opaque, in percent, the desktop app's windows are with a
+ * see-through material. */
+export const MIN_WINDOW_OPACITY = 30;
+export const MAX_WINDOW_OPACITY = 100;
 
 /** Bound the time, in seconds, a closed pane, tab or workspace can be
  * brought back. */
@@ -52,6 +57,7 @@ export const SCHEMES = [
 ] as const;
 
 const [firstTheme, ...otherThemes] = TOKEN_THEMES;
+const [firstMaterial, ...otherMaterials] = TOKEN_MATERIALS;
 
 /** The colors of a theme that replace its scheme's, defaulting to the
  * design tokens (the default scheme). */
@@ -93,6 +99,21 @@ export const UI = defineModule({
     // The desktop app's windows, terminals included, in percent: its shell
     // applies it; browsers zoom pages themselves.
     'window.zoom': int({ default: 100, min: MIN_ZOOM, max: MAX_ZOOM, step: 10, section: 'appearance', order: 35 }),
+    // The desktop app's windows: their own opaque background, or a material
+    // of the system the shell draws behind the page (spec/tokens.json
+    // materials: macOS vibrancy, Windows 11 acrylic), which the terminals'
+    // background lets through as much as the opacity, in percent, says and
+    // the chrome more. Browsers, Linux and older Windows show the opaque
+    // background.
+    'window.material': enumOf([firstMaterial!, ...otherMaterials], { default: firstMaterial!, section: 'appearance', order: 36 }),
+    'window.opacity': int({
+      default: 80,
+      min: MIN_WINDOW_OPACITY,
+      max: MAX_WINDOW_OPACITY,
+      step: 5,
+      section: 'appearance',
+      order: 37,
+    }),
 
     // How long a close of a pane, tab or workspace can be undone, in
     // seconds (the web UI's Undo Close).

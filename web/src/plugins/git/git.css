@@ -165,7 +165,7 @@
 .git-message {
   font: inherit;
   color: var(--fg);
-  background: var(--bg);
+  background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
   padding: 4px 6px;

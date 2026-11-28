@@ -16,7 +16,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 const { gate, renderers } = vi.hoisted(() => {
   const gate: { vt?: Promise<unknown>; open?: () => void } = {};
-  const renderers: Array<{ kind: 'webgl'; disposed: boolean; size?: [number, number] }> = [];
+  const renderers: Array<{ kind: 'webgl'; disposed: boolean; translucent: boolean; size?: [number, number] }> = [];
   return { gate, renderers };
 });
 
@@ -30,11 +30,12 @@ vi.mock('../vt/renderer', async (actual) => {
   const real = await actual<typeof import('../vt/renderer')>();
   return {
     ...real,
-    createRenderer: () => {
-      const r = { kind: 'webgl' as const, disposed: false, size: undefined as [number, number] | undefined };
+    createRenderer: (_canvas: unknown, _prefer: unknown, translucent = false) => {
+      const r = { kind: 'webgl' as const, disposed: false, translucent, size: undefined as [number, number] | undefined };
       renderers.push(r);
       return {
         kind: r.kind,
+        translucent,
         setMetrics() {},
         invalidate() {},
         render() {},
@@ -276,6 +277,29 @@ describe('a terminal’s pane', () => {
     p.setShown(true);
     expect(renderers).toHaveLength(2);
     expect(link.attaches).toHaveLength(1);
+  });
+
+  // A see-through background needs a canvas with an alpha channel: the pane
+  // makes another renderer, on another canvas, when it starts or stops being
+  // see-through, and keeps it while only the opacity changes.
+  it('draws on a translucent canvas while its background is see-through', async () => {
+    const { p } = pane();
+    await loadEmulator();
+    expect(renderers.map((r) => r.translucent)).toEqual([false]);
+    const opaque = appearanceOf(getPrefs());
+    p.setAppearance({ ...opaque, backgroundAlpha: 0.8 });
+    expect(renderers.map((r) => [r.translucent, r.disposed])).toEqual([
+      [false, true],
+      [true, false],
+    ]);
+    p.setAppearance({ ...opaque, backgroundAlpha: 0.6 });
+    expect(renderers).toHaveLength(2);
+    p.setAppearance(opaque);
+    expect(renderers.map((r) => [r.translucent, r.disposed])).toEqual([
+      [false, true],
+      [true, true],
+      [false, false],
+    ]);
   });
 
   describe('with a prelude', () => {
