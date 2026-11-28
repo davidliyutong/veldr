@@ -113,6 +113,8 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `appearance.uiCjkFontFamily` | string | `""` | – | – |
 | `window.zoom` | integer, 50–300 | `100` | – | – |
 | `layout.undoClose` | integer, 3–120 | `5` | – | – |
+| `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – |
+| `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – |
 | `terminal.fontFamily` | string | `""` | – | – |
 | `terminal.cjkFontFamily` | string | `""` | – | – |
 | `terminal.fontSize` | number, 6–40 | `13` | – | – |

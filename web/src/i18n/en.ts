@@ -822,6 +822,18 @@ export const en = {
   'settings.layout.undoClose': 'Undo close for',
   'settings.layout.undoClose.desc':
     'How long, in seconds, closed panes, tabs and workspaces can be brought back with Undo Close; their terminals end when it is over.',
+  'settings.layout.swipeTools': 'Sidebar tool swipe direction',
+  'settings.layout.swipeTools.desc':
+    'Which way swiping up or down with ⌘ held (Alt on Windows and Linux) goes through the sidebar tools. Standard: where a page would scroll down picks the tool below. Automatic: standard on macOS, reversed on Windows and Linux.',
+  'settings.layout.swipeTools.auto': 'Automatic',
+  'settings.layout.swipeTools.standard': 'Standard',
+  'settings.layout.swipeTools.reversed': 'Reversed',
+  'settings.layout.swipeTabs': 'Tab swipe direction',
+  'settings.layout.swipeTabs.desc':
+    'Which way swiping left or right with ⌘ held (Alt on Windows and Linux) goes through the tabs. Standard: where a page would scroll right picks the tab to the right. Automatic: standard on macOS, reversed on Windows and Linux.',
+  'settings.layout.swipeTabs.auto': 'Automatic',
+  'settings.layout.swipeTabs.standard': 'Standard',
+  'settings.layout.swipeTabs.reversed': 'Reversed',
   'settings.terminal.copyOnSelect': 'Copy on select',
   'settings.terminal.copyOnSelect.desc': 'Selected text goes to the clipboard at once.',
   'settings.terminal.bell': 'Bell',

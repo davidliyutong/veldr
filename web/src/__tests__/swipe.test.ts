@@ -5,7 +5,9 @@
 // down the sidebar's tools in a list beside the rail, left and right the
 // tabs marked on the bar, from the first event; the pick taken on release
 // (or after a pause) and dropped with Escape, nothing selected before then,
-// the ends where it stops, a tick of the desktop app's trackpad per step.
+// the ends where it stops, a tick of the desktop app's trackpad per step;
+// each direction's way through the items set by layout.swipeTools and
+// layout.swipeTabs.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DesktopShell } from '../shell';
 
@@ -29,7 +31,8 @@ import type { PluginDef } from '../plugins/api';
 import { allPlugins, definePlugins } from '../plugins/registry';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
-import { endSwipe, followSwipe, IDLE_MS, onSwipeWheel, resetSwipe, useSwipe } from '../swipe';
+import { useSettings } from '../settings';
+import { endSwipe, followSwipe, IDLE_MS, onSwipeWheel, resetSwipe, swipeSign, useSwipe } from '../swipe';
 import * as L from '../term/layout';
 import { FIRST_STEP_PX, STEP_PX, STREAM_GAP_MS, SwipeSteps, type Step } from '../swipeSteps';
 
@@ -114,6 +117,12 @@ function layoutOf(n: number): L.Layout {
   return { version: 2, selected: 0, workspaces: [{ id: 'ws1', name: 'demo', cwd: '/tmp', selected: 0, tabs }] };
 }
 
+/** Sets the swipe's direction of the sidebar's tools and of the tabs. */
+function directions(tools: string, tabs: string) {
+  const v = (value: string) => ({ value, source: 'global' as const });
+  useSettings.setState((s) => ({ values: { ...s.values, 'layout.swipeTools': v(tools), 'layout.swipeTabs': v(tabs) } }));
+}
+
 const shownTab = () => {
   const ws = useTerms.getState().machines.local?.layout?.workspaces[0];
   return ws?.tabs[ws.selected]?.focused;
@@ -165,6 +174,7 @@ describe('the swipe', () => {
     bridge.shell = { haptic };
     haptic.mockClear();
     selected.length = 0;
+    directions('standard', 'standard');
     resetSwipe();
     now = 1000;
     off = followSwipe();
@@ -176,6 +186,7 @@ describe('the swipe', () => {
     document.querySelector('.modal-backdrop')?.remove();
     useStore.setState({ railOrder: [], hiddenRailPanels: [], panel: undefined, lastPanel: undefined, machineId: undefined });
     useTerms.setState({ machines: {} });
+    useSettings.setState({ values: {} });
     definePlugins(saved);
     bridge.shell = undefined;
   });
@@ -329,6 +340,49 @@ describe('the swipe', () => {
       tabs(1);
       expect(sideways(40).taken).toBe(false);
       expect(useSwipe.getState().target).toBeUndefined();
+    });
+  });
+  describe('its direction', () => {
+    it('is standard or reversed as set, and automatic is standard on macOS only', () => {
+      expect([swipeSign('standard'), swipeSign('reversed')]).toEqual([1, -1]);
+      expect([swipeSign('auto', true), swipeSign('auto', false)]).toEqual([1, -1]);
+      expect(swipeSign('auto')).toBe(isMac ? 1 : -1);
+    });
+
+    it('reversed, down picks the tool above and right the tab to the left; each direction by its own setting', () => {
+      useStore.setState({ panel: 'files', lastPanel: 'files' });
+      directions('reversed', 'standard');
+      move(7);
+      expect(pick()).toBe('git');
+      move(6 + 10 + 10 + 10, -1);
+      expect(pick()).toBe('search');
+      endSwipe(true);
+      expect(useStore.getState().panel).toBe('search');
+      pause();
+      tabs(3);
+      slide(7);
+      expect(pick()).toBe('t2');
+      endSwipe(true);
+      pause();
+      directions('reversed', 'reversed');
+      slide(7);
+      expect(pick()).toBe('t1');
+      slide(6 + 10 + 10, -1);
+      expect(pick()).toBe('t3');
+      endSwipe(true);
+      expect(shownTab()).toBe('t3');
+    });
+
+    it('is read when a swipe starts: a change during one applies to the next', () => {
+      move(7);
+      expect(pick()).toBe('files');
+      directions('reversed', 'reversed');
+      move(6 + 10);
+      expect(pick()).toBe('search');
+      endSwipe(true);
+      pause();
+      move(7);
+      expect(pick()).toBe('files');
     });
   });
 });

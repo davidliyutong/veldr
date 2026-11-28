@@ -2,7 +2,10 @@
 // swipe: with Cmd held (Alt on Windows and Linux, whose Ctrl with the wheel
 // zooms), two fingers moved up or down on a trackpad, or the wheel turned,
 // pick a tool of the sidebar in the rail's order; moved left or right, a tab
-// of the workspace shown. A swipe keeps to the direction of its first event.
+// of the workspace shown. A swipe keeps to the direction of its first event;
+// which way it goes through the items is a setting of each direction
+// (layout.swipeTools, layout.swipeTabs; swipeSign), since the same move of
+// the fingers scrolls the other way on Windows than on macOS.
 // swipeSteps.ts turns the events into steps either way, so the fingers may
 // go back and forth while the key is held; the list stops at its ends. The
 // pick shows at once, in a list beside the rail (components/PanelSwitcher.tsx)
@@ -20,6 +23,7 @@ import { actions, current } from './actions';
 import { shownTabs } from './detachedWindow';
 import { keyContext } from './keymap';
 import { isMac } from './keys';
+import { getPrefs, type SwipeDirection } from './prefs';
 import { railPool, sidebarPanel } from './railPool';
 import { desktopShell } from './shell';
 import { tabId } from './state/multiSelect';
@@ -84,7 +88,15 @@ const targets: Record<SwipeTarget, Target> = {
   },
 };
 
+/** 1 when scrolling down or right picks the next item, -1 when the one
+ * before: the setting's direction, "auto" standard on macOS (mac) only. */
+export function swipeSign(direction: SwipeDirection, mac = isMac): 1 | -1 {
+  return (direction === 'auto' ? mac : direction === 'standard') ? 1 : -1;
+}
+
 const steps = new SwipeSteps();
+/** The swipe's direction (swipeSign), read when it starts. */
+let sign: 1 | -1 = 1;
 /** Whether the pick moved from the item shown. */
 let moved = false;
 /** When the swipe last took a wheel event: the rest of its stroke is its own. */
@@ -118,6 +130,8 @@ function begin(target: SwipeTarget): boolean {
   if (!list) return false;
   moved = false;
   steps.reset();
+  const p = getPrefs();
+  sign = swipeSign(target === 'panel' ? p.swipeTools : p.swipeTabs);
   const index = list.shown >= 0 ? list.shown : Math.max(0, list.opens);
   useSwipe.setState({ target, ids: list.ids, index, open: list.shown >= 0 });
   return true;
@@ -170,7 +184,7 @@ export function onSwipeWheel(ev: WheelEvent, now = performance.now()): boolean {
     if (dx === dy || !begin(dy > dx ? 'panel' : 'tab')) return false;
   }
   take(ev, now);
-  step(steps.feed(along(useSwipe.getState().target!, ev), now, ev.deltaMode !== 0));
+  step(steps.feed(sign * along(useSwipe.getState().target!, ev), now, ev.deltaMode !== 0));
   clearTimeout(held);
   // A step held while the stroke slowed down is taken when no momentum follows.
   if (steps.holding) held = setTimeout(() => step(steps.flush()), STREAM_GAP_MS);

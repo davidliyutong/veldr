@@ -795,6 +795,18 @@ export const zhCN: Messages = {
   'settings.terminal.scrollback.desc': '屏幕上方保留、可以向上滚动查看的行数。',
   'settings.layout.undoClose': '撤销关闭的时限',
   'settings.layout.undoClose.desc': '关闭的窗格、标签页和工作区在多少秒内可以用“撤销关闭”恢复；超时后其中的终端结束。',
+  'settings.layout.swipeTools': '滑动切换侧栏工具的方向',
+  'settings.layout.swipeTools.desc':
+    '按住 ⌘（Windows 和 Linux 上是 Alt）上下滑动时，在侧栏工具间移动的方向。标准：页面向下滚动的方向选中下面的工具。自动：macOS 上为标准，Windows 和 Linux 上为反向。',
+  'settings.layout.swipeTools.auto': '自动',
+  'settings.layout.swipeTools.standard': '标准',
+  'settings.layout.swipeTools.reversed': '反向',
+  'settings.layout.swipeTabs': '滑动切换标签页的方向',
+  'settings.layout.swipeTabs.desc':
+    '按住 ⌘（Windows 和 Linux 上是 Alt）左右滑动时，在标签页间移动的方向。标准：页面向右滚动的方向选中右边的标签页。自动：macOS 上为标准，Windows 和 Linux 上为反向。',
+  'settings.layout.swipeTabs.auto': '自动',
+  'settings.layout.swipeTabs.standard': '标准',
+  'settings.layout.swipeTabs.reversed': '反向',
   'settings.terminal.copyOnSelect': '选中即复制',
   'settings.terminal.copyOnSelect.desc': '选中的文字立即复制到剪贴板。',
   'settings.terminal.bell': '响铃',

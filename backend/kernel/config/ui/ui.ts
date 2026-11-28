@@ -97,6 +97,14 @@ export const UI = defineModule({
     // How long a close of a pane, tab or workspace can be undone, in
     // seconds (the web UI's Undo Close).
     'layout.undoClose': int({ default: 5, min: MIN_UNDO_CLOSE, max: MAX_UNDO_CLOSE, step: 1, section: 'layout', order: 10 }),
+    // Which way a swipe with Cmd held (Alt on Windows and Linux) goes
+    // through the sidebar's tools (up and down) and the tabs (left and
+    // right), the web UI's swipe.ts: "standard" picks the next one where a
+    // page would scroll down or right, "reversed" the one before; "auto" is
+    // standard on macOS and reversed on Windows and Linux, a value every
+    // client of the hub can share.
+    'layout.swipeTools': enumOf(['auto', 'standard', 'reversed'], { default: 'auto', section: 'layout', order: 20 }),
+    'layout.swipeTabs': enumOf(['auto', 'standard', 'reversed'], { default: 'auto', section: 'layout', order: 30 }),
 
     'terminal.fontFamily': text({ default: '', section: 'terminal', group: 'text', order: 10 }),
     'terminal.cjkFontFamily': text({ default: '', section: 'terminal', group: 'text', order: 15 }),
