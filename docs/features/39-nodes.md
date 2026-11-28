@@ -34,6 +34,8 @@ A node's namespace is the data directory and terminal core session (`~/.veldr`, 
 
 A client compares builds (`newer` of agentproto). A node of its build or newer serves it, since the protocol only grows (AGENTS.md rule 7). An older node is taken over: the client starts `node --takeover`, the old node gives up socket, lock and code-server, tells its hubs to move (op `node.drain`) and ends once they left or the longest bounded request passed. A moved hub's streams reopen on the new session as after any lost stream, while the machine stays ready. Nodes of earlier releases are taken over the same way.
 
+A hub whose build a machine does not have yet does not wait for it: it connects through the newest build the machine has (`node dial` of that build, which an older node serves or a node of it starts), so the machine is ready at once, installs its own build behind that session without showing progress, and then dials again (`Dialed.upgraded` of `backend/kernel/machines/machine.ts`, the same move as a drain): its build's `node dial` takes over from the older node. An install that fails leaves the machine on the build it has until it connects again; an older build whose node does not answer is passed over, and the build installed first, as on a machine without one.
+
 ## Alternatives considered
 
 | Alternative | Why not |
@@ -50,6 +52,7 @@ A client compares builds (`newer` of agentproto). A node of its build or newer s
 - **Node crash**: clients reconnect; terminals and chats keep running; the next node adopts or reaps its code-server.
 - **No node starts**: the client points at `node.log`; a stale lock is taken.
 - **Takeover fails**: the client uses whichever node serves, or the next client starts one.
+- **Install behind an older build fails** (no route to the release, the upload breaks off): the machine stays on the older node, logged, and tries again at its next connection.
 - **Login session ended by the system** (`KillUserProcesses`): the node ends, the terminal core and chat host do not.
 
 ## Security

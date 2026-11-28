@@ -239,6 +239,11 @@ export interface Info {
   data_dir: string;
   run_dir: string;
   upload_dir: string;
+  /** The program a terminal of the core runs when it is given none, as the
+   * core chooses it (herdr-core's config.toml shell, else $SHELL, a login
+   * shell on macOS); the hub starts it itself (isolatedRun of the hc
+   * protocol). Nodes of earlier releases leave it out. */
+  shell?: string[];
 }
 
 export interface Stat {

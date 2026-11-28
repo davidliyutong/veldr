@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { duplexPair, type Duplex } from 'node:stream';
 import { EOFError, Reader } from '#shared/lib/streamio.ts';
-import { Conn, ERR_CLOSED, HCError, hasFeature, probe, type Hello } from './index.ts';
+import { Conn, ERR_CLOSED, HCError, hasFeature, isolatedRun, probe, type Hello } from './index.ts';
 import { HEADER_LEN, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, type Frame } from './wire.ts';
 
 const helloOK =
@@ -332,4 +332,15 @@ test('a dial given up closes the connection', async () => {
   expect(Conn.dial(a, AbortSignal.timeout(30))).rejects.toThrow();
   await Bun.sleep(60);
   expect(a.destroyed).toBe(true);
+});
+
+test("isolatedRun starts the program without the core's session and socket; what the core would refuse stays", () => {
+  const env = ['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET'];
+  expect(isolatedRun({ argv: ['vim', 'a b'], cwd: '/' }, ['/bin/bash'])).toEqual({ argv: [...env, 'vim', 'a b'], cwd: '/' });
+  expect(isolatedRun({ line: 'echo $HOME' }, undefined)).toEqual({ argv: [...env, 'sh', '-c', 'echo $HOME'] });
+  expect(isolatedRun({ argv: [] }, ['/bin/zsh', '-l'])).toEqual({ argv: [...env, '/bin/zsh', '-l'] });
+  // A node of an earlier release names no shell: the core picks it, as before.
+  expect(isolatedRun({ keep: true }, undefined)).toEqual({ keep: true });
+  for (const p of [{ argv: ['sh'], line: 'x' }, { argv: 'sh' }, { argv: [''] }, { argv: [1] }, { line: 5 }])
+    expect(isolatedRun(p, ['/bin/sh'])).toBe(p);
 });

@@ -47,6 +47,7 @@ import { PluginHeader, PluginsPage } from './settings/PluginsPage';
 import { Performance } from './settings/Performance';
 import { Picker, type PickerItem } from './Picker';
 import { useReturnFocus } from './useDismiss';
+import { useClosable } from '../dialogClose';
 import { acceptRisk, ensurePluginLoaded, pluginSwitch, sectionPlugin, usePluginList } from '../plugins/registry';
 import type { PluginDef, PluginSettingsDef } from '../plugins/api';
 
@@ -184,6 +185,8 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
   const search = useRef<HTMLInputElement>(null);
   // Closed, the keyboard goes back where it was (a terminal, the sidebar).
   useReturnFocus(true);
+  // Cmd+W closes it, as it closes a Mac's settings window.
+  useClosable(close);
 
   // Opened again while open (a machine's menu, a key): show what was asked.
   useEffect(() => {

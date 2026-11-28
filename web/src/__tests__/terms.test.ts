@@ -159,13 +159,22 @@ describe('TermModel', () => {
 
   it('lists agents by how much they need the user', async () => {
     const hub = new FakeHub();
-    hub.machine('m', [
-      FakeHub.term('w', { agent: 'codex', agent_status: 'working' }),
-      FakeHub.term('d', { agent: 'claude', agent_status: 'done' }),
-      FakeHub.term('b', { agent: 'claude', agent_status: 'blocked' }),
-      FakeHub.term('s'),
-      FakeHub.term('r', { status: { state: 'working' } }),
-    ]);
+    const tab = (t: string) => ({ root: { terminal: t }, focused: t });
+    hub.machine(
+      'm',
+      [
+        FakeHub.term('w', { agent: 'codex', agent_status: 'working' }),
+        FakeHub.term('d', { agent: 'claude', agent_status: 'done' }),
+        FakeHub.term('b', { agent: 'claude', agent_status: 'blocked' }),
+        FakeHub.term('s'),
+        FakeHub.term('r', { status: { state: 'working' } }),
+      ],
+      {
+        version: 2,
+        selected: 0,
+        workspaces: [{ id: 'wwwwwwww', name: 'w', cwd: '', selected: 0, tabs: ['w', 'd', 'b', 's', 'r'].map(tab) }],
+      },
+    );
     const model = hub.install();
     useStore.getState().setMachines([{ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState]);
     model.subscribe('m');

@@ -135,7 +135,7 @@ describe('FilePicker', () => {
 
   it('navigates up and back to workspace root while keeping pre-selected files', async () => {
     const { onSelect } = await mount({ selected: ['/work/repo/README.md'] });
-    await click(q(`[aria-label="${t('conversation.filePicker.up')}"]`));
+    await click(q(`[aria-label="${t('path.up')}"]`));
     await settle();
     expect(qa('.file-picker-row .tree-label').map((e) => e.textContent)).toEqual(['repo']);
     // Home button appears when away from rootDir.
@@ -183,7 +183,7 @@ describe('FilePicker', () => {
     await settle();
     expect(listDir).toHaveBeenCalledTimes(2);
     // Navigate up to /work and back home to /work/repo -> /work/repo stays cached.
-    await click(q(`[aria-label="${t('conversation.filePicker.up')}"]`));
+    await click(q(`[aria-label="${t('path.up')}"]`));
     await settle();
     expect(listDir).toHaveBeenCalledTimes(3);
     await click(q(`[aria-label="${t('conversation.filePicker.home')}"]`));

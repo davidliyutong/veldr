@@ -1,0 +1,95 @@
+/* ---------- folders of machines ---------- */
+/* The folder shown (components/PathBar.tsx) and a folder typed
+   (components/PathInput.tsx), the same in the file explorer, the chat's file
+   picker, the workspace, download and save dialogs, the search's scope and a
+   folder's preview. */
+.path-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+.path-bar-up {
+  flex: none;
+}
+/* A long path scrolls its start away (PathBar keeps its end in view), as
+   VS Code's breadcrumbs do, rather than squeezing every name. */
+.path-bar-crumbs {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  font-size: var(--fs-md);
+}
+.path-bar-crumbs::-webkit-scrollbar {
+  display: none;
+}
+.path-bar-sep {
+  flex: none;
+  color: var(--fg-mute);
+}
+.path-bar-crumb {
+  flex: none;
+  max-width: 14rem;
+  min-height: 0;
+  height: 22px;
+  padding: 0 4px;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg-dim);
+  font: inherit;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.path-bar-crumb:hover,
+.path-bar-crumb[aria-current='location'] {
+  color: var(--fg);
+}
+.path-bar-crumb:hover {
+  background: var(--bg-2);
+}
+.path-bar-crumb[aria-current='location'] {
+  font-weight: 600;
+}
+/* The folders that complete what is typed, under the field. */
+.path-input {
+  position: relative;
+  min-width: 0;
+}
+.path-input-field {
+  width: 100%;
+}
+.path-input-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  left: 0;
+  z-index: 60;
+  max-height: 14rem;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+.path-input-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.path-input-option .lucide {
+  flex: none;
+  color: var(--fg-mute);
+}
+.path-input-option:hover,
+.path-input-option.sel {
+  background: var(--bg-3);
+}

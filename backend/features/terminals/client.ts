@@ -14,7 +14,7 @@ import {
   type Header,
   type TermEnvStageParams,
 } from '#shared/proto/agentproto/index.ts';
-import { HCError, type AttachParams, type Conn, type Output, type Stream } from '#shared/proto/hc/index.ts';
+import { HCError, isolatedRun, type AttachParams, type Conn, type Output, type Stream } from '#shared/proto/hc/index.ts';
 import type { Audit, AuditFields, Who } from '#kernel/audit.ts';
 import { CloseCode, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
@@ -545,6 +545,10 @@ export class TermClient implements Subscriber {
           }
         }
         if (!staged && !plain()) return this.fail(m.rid, 'usage');
+        // The program does not see the core's session and socket, so that a
+        // herdr-core run in the terminal (an app of its own, `hc`) uses its
+        // own core (isolatedRun); a staged one's trampoline drops them.
+        if (!staged) params = isolatedRun(params ?? {}, mc.state().info?.shell);
       }
     }
     if (AUDITED_METHODS.has(m.method)) this.audit(m.method, ev);

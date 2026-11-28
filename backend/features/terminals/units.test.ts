@@ -48,7 +48,9 @@ test('the local machine gets no ssh session', async () => {
     const c = await TestClient.open(tc);
     await c.ready('local');
     await c.call(1, 'terminal.run', { argv: ['sh'] }, 'local');
-    expect(sim.core!.calls.find((x) => x.method === 'terminal.run')!.params).toEqual({ argv: ['sh'] });
+    expect(sim.core!.calls.find((x) => x.method === 'terminal.run')!.params).toEqual({
+      argv: ['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET', 'sh'],
+    });
     c.close();
   } finally {
     await stop();
@@ -212,4 +214,37 @@ describe('terminal.read', () => {
       expect(r.sim.core!.calls.filter((x) => x.method === 'terminal.read').at(-1)!.params).toEqual({ terminal, lines: JSON.parse(lines) });
     }
   });
+});
+
+// A herdr-core run in a terminal (an app with a core of its own, `hc`)
+// must not take the instance's core for its own: every program the hub
+// starts runs without HC_SESSION and HC_SOCKET, the one given, a line as
+// the core runs one, or the machine's shell as its node names it.
+test("programs start without the core's session and socket, the shell as the node names it", async () => {
+  const { terminalsFeature } = await import('./hub.ts');
+  const { testHub, testMachines, localSpec, agentDialer, running, waitFor, TEST_INFO } = await import('#kernel/testing.ts');
+  const { AgentSim, TestClient } = await import('./testing.ts');
+  const sim = new AgentSim();
+  const info = { ...TEST_INFO, shell: ['/bin/zsh', '-l'] };
+  const machines = testMachines([localSpec()], { dial: agentDialer({ info, serve: (h, c) => sim.serve(h, c) }) });
+  const tc = testHub({ features: [terminalsFeature()], machines });
+  const stop = running(tc.hub);
+  try {
+    await waitFor('ready', () => machines.get('local')!.ready);
+    const c = await TestClient.open(tc);
+    await c.ready('local');
+    const env = ['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET'];
+    const sent = () => sim.core!.calls.filter((x) => x.method === 'terminal.run').map((x) => x.params);
+    await c.call(1, 'terminal.run', { cwd: '/tmp' }, 'local');
+    await c.call(2, 'terminal.run', { line: 'make test' }, 'local');
+    await c.call(3, 'terminal.run', { argv: ['claude'] }, 'local');
+    expect(sent()).toEqual([
+      { cwd: '/tmp', argv: [...env, '/bin/zsh', '-l'] },
+      { argv: [...env, 'sh', '-c', 'make test'] },
+      { argv: [...env, 'claude'] },
+    ]);
+    c.close();
+  } finally {
+    await stop();
+  }
 });

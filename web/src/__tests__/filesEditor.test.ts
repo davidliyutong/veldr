@@ -111,11 +111,14 @@ const editor = {
   getValue() {
     return this.model!.getValue();
   },
-  /** The key listeners of this editor: the save chord runs `save`. */
+  /** The key listeners of this editor: the save chord runs `save`, any
+   * chord `press`. */
+  press: undefined as ((chord: number) => void) | undefined,
   onKeyDown(
     l: (e: { equals(k: number): boolean; browserEvent: { repeat: boolean }; preventDefault(): void; stopPropagation(): void }) => void,
   ) {
-    this.save = () => l({ equals: (k) => k === (2048 | 49), browserEvent: { repeat: false }, preventDefault() {}, stopPropagation() {} });
+    this.press = (chord) => l({ equals: (k) => k === chord, browserEvent: { repeat: false }, preventDefault() {}, stopPropagation() {} });
+    this.save = () => this.press!(2048 | 49);
     return { dispose() {} };
   },
   updateOptions(o: { readOnly?: boolean }) {
@@ -173,8 +176,8 @@ let separate = false;
 const models = new Map<string, FakeModel>();
 const monaco = {
   Uri: { from: (o: unknown) => o },
-  KeyMod: { CtrlCmd: 2048 },
-  KeyCode: { KeyS: 49 },
+  KeyMod: { CtrlCmd: 2048, Shift: 1024 },
+  KeyCode: { KeyS: 49, KeyV: 52 },
   Range: class {
     constructor(
       public start: number,
@@ -210,9 +213,12 @@ import { useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
 import type { Layout } from '../term/layout';
 import { t } from '../i18n';
+import { keyLabel } from '../keys';
 import {
   CHECK_MS,
   EditorPane,
+  PREVIEW_KEY,
+  isPreviewChord,
   eolOf,
   keepViewState,
   keptViewState,
@@ -305,8 +311,11 @@ describe('EditorPane', () => {
     await flush();
     await flush();
   };
-  const button = (label: string) =>
-    [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === label || b.title === label);
+  /** The button named label: by its text or title, else its accessible name (a title with its key). */
+  const button = (label: string) => {
+    const all = [...host.querySelectorAll<HTMLButtonElement>('button')];
+    return all.find((b) => b.textContent?.trim() === label || b.title === label) ?? all.find((b) => b.getAttribute('aria-label') === label);
+  };
 
   beforeEach(() => {
     file = { text: 'hello', size: 5, mtime: 7000 };
@@ -967,6 +976,59 @@ describe('EditorPane', () => {
       await flush();
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Live Updated'), { timeout: 5000 });
       expect(createEditor).toHaveBeenCalledTimes(1);
+    });
+
+    it('takes Cmd+Shift+V on macOS and Ctrl+Shift+V elsewhere as the preview key', () => {
+      const v = { key: 'V', metaKey: false, ctrlKey: false, altKey: false, shiftKey: true };
+      expect(isPreviewChord({ ...v, metaKey: true }, true)).toBe(true);
+      expect(isPreviewChord({ ...v, ctrlKey: true }, true)).toBe(false);
+      expect(isPreviewChord({ ...v, ctrlKey: true }, false)).toBe(true);
+      expect(isPreviewChord({ ...v, metaKey: true, shiftKey: false, key: 'v' }, true)).toBe(false);
+      expect(isPreviewChord({ ...v, metaKey: true, altKey: true }, true)).toBe(false);
+    });
+
+    it('turns the preview on and off with Cmd+Shift+V (Ctrl+Shift+V off macOS), back to the source as it was shown', async () => {
+      const md = '# Toggle\n\nBody';
+      file = { text: md, size: md.length, mtime: 7000 };
+      await render('/home/u/TOGGLE.md');
+      await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Toggle'), { timeout: 5000 });
+      const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+      const mode = () =>
+        ['preview', 'split', 'source'].find((m) => button(t(`files.markdown.${m}` as never))?.getAttribute('aria-pressed') === 'true');
+      const root = host.querySelector<HTMLElement>('.files-editor')!;
+      const key = (init: KeyboardEventInit = {}) => {
+        const ev = new KeyboardEvent('keydown', {
+          key: 'V',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+          ...(mac ? { metaKey: true } : { ctrlKey: true }),
+          ...init,
+        });
+        root.dispatchEvent(ev);
+        return ev;
+      };
+      expect(button(t('files.markdown.preview'))?.title).toContain(keyLabel(PREVIEW_KEY));
+      // From the preview, outside Monaco: the source, never shown before.
+      await act(async () => void expect(key().defaultPrevented).toBe(true));
+      await flush();
+      await flush();
+      expect(mode()).toBe('source');
+      // In Monaco, which takes it before the pane: the preview again.
+      await act(async () => editor.press!(2048 | 1024 | 52));
+      await flush();
+      expect(mode()).toBe('preview');
+      // Back to split when split was shown last; a held key or another chord does nothing.
+      await act(async () => button(t('files.markdown.split'))!.click());
+      await act(async () => editor.press!(2048 | 1024 | 52));
+      await flush();
+      expect(mode()).toBe('preview');
+      await act(async () => void key({ repeat: true }));
+      await act(async () => void expect(key({ altKey: true }).defaultPrevented).toBe(false));
+      expect(mode()).toBe('preview');
+      await act(async () => void key());
+      await flush();
+      expect(mode()).toBe('split');
     });
 
     it('hides HTML comments, renders safe HTML and relative <img>, and strips XSS in File Preview', async () => {

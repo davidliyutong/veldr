@@ -22,6 +22,7 @@ import {
 } from './api';
 import { StrengthBar, chars, noManager } from './fields';
 import { MAX_FILE, MIN_FILE_PASSPHRASE, closeVaultDialog, exportFileName, saveFile, useVaultDialog } from './dialogs';
+import { useClosable } from '../../dialogClose';
 import './vault.css';
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -35,6 +36,7 @@ function namedError(e: unknown): string {
 /** The open dialog, drawn over the page (a status item of the plugin). */
 export function VaultDialogs() {
   const dialog = useVaultDialog((s) => s.dialog);
+  useClosable(closeVaultDialog, !!dialog);
   if (!dialog) return null;
   return dialog.kind === 'export' ? <ExportDialog names={dialog.names} /> : <ImportDialog />;
 }

@@ -484,7 +484,7 @@ describe('FilesPanel', () => {
     expect(followedDir()).toBe('/home/u/src');
     expect(useTree.getState().root).toBe('/home/u/src');
     expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/main.go']);
-    expect([...host.querySelectorAll('.files-crumb button')].map((b) => b.textContent)).toEqual(['~', 'src']);
+    expect([...host.querySelectorAll('.path-bar-crumb')].map((b) => b.textContent)).toEqual(['~', 'src']);
     await act(async () => row('/home/u/src/lib').click());
     await flush();
     expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/lib/a.go', '/home/u/src/lib/b.go', '/home/u/src/main.go']);
@@ -492,7 +492,7 @@ describe('FilesPanel', () => {
     await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('files.showHidden')}"]`)!.click());
     expect(rows()).toContain('/home/u/src/.hidden');
     // A crumb roots the tree there and stops following.
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.files-crumb button')[0].click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.path-bar-crumb')[0].click());
     await flush();
     expect(useTree.getState()).toMatchObject({ root: '/home/u', follow: false });
     expect(rows()[0]).toBe('/home/u/src');
@@ -736,7 +736,7 @@ describe('FilesPanel', () => {
     await key('End');
     expect(useTree.getState().selection).toEqual(['/home/u/src/main.go']);
     // The root moves (a crumb): what was selected is no longer acted on.
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.files-crumb button')[0].click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.path-bar-crumb')[0].click());
     await flush();
     const s = useTree.getState();
     expect(s).toMatchObject({ root: '/home/u', selection: [], cursor: undefined });

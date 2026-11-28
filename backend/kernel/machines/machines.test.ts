@@ -644,6 +644,45 @@ describe('machines', () => {
     await done;
   });
 
+  // A dial that reached the machine through an older build: once this one
+  // is in place behind it, the machine dials again and moves to the new
+  // session, ready all along, and moves only once; a new build that does not
+  // answer leaves it on the old session.
+  test('a build installed behind the older one moves the machine to it', async () => {
+    const dial = agentDialer();
+    const logs: string[] = [];
+    let installed!: () => void;
+    let upgraded: Promise<void> | undefined = new Promise((r) => (installed = r));
+    const states: string[] = [];
+    const m = new Machine(sshSpec('x'), {
+      dial: async (s, signal, progress) => {
+        const d = await dial(s, signal, progress);
+        const u = upgraded;
+        upgraded = undefined;
+        return u ? { ...d, upgraded: u } : d;
+      },
+      logger: (l) => void logs.push(l),
+      publish: (st) => void states.push(st.status),
+      streams: () => undefined,
+      localSupported: true,
+      timing: { drainGraceMs: 50 },
+    });
+    const ac = new AbortController();
+    const done = m.run(ac.signal);
+    await waitFor('ready', () => m.ready);
+    states.length = 0;
+    installed();
+    await waitFor('the new session', () => dial.agents.length === 2 && m.live() === dial.agents[1].session);
+    await dial.agents[0].session.done();
+    expect(m.ready).toBe(true);
+    expect(states.every((s) => s === 'ready')).toBe(true);
+    expect(logs).toEqual(['machine x: moved to the node of its new build']);
+    await sleep(50);
+    expect(dial.agents).toHaveLength(2);
+    ac.abort();
+    await done;
+  });
+
   test('drain without a node to move to keeps the session', async () => {
     const dial = agentDialer();
     let fail = false;

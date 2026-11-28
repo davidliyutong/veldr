@@ -40,6 +40,8 @@ import {
 } from '../state/multiSelect';
 import { navigationKey, TypeAhead, type NavRow } from './tree';
 import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW } from '../rowKeys';
+import { useSwipe, workspaceKey } from '../swipe';
+import { isMac } from '../keys';
 
 const MACHINES: MultiScope = { kind: 'machine' };
 const workspacesOf = (m: string): MultiScope => ({ kind: 'workspace', m });
@@ -231,9 +233,32 @@ export function Sidebar() {
       >
         {order.map((id) => machines[id] && <MachineItem key={id} m={machines[id]} />)}
       </div>
+      <WorkspaceSwitcher list={scroll} />
       {dropOn && <div className="sidebar-drop">{t('sidebar.dropFolders', { machine: dropOn })}</div>}
       <SidebarResizer />
     </aside>
+  );
+}
+
+/** The note a swipe through the workspaces shows under the list (swipe.ts),
+ * while the list marks the row picked and scrolls it into view: which
+ * workspace of how many, and how the pick is taken. */
+function WorkspaceSwitcher({ list }: { list: React.RefObject<HTMLDivElement | null> }) {
+  const { target, ids, index, open } = useSwipe();
+  const picked = target === 'workspace' && open ? ids[index] : undefined;
+  useEffect(() => {
+    if (!picked) return;
+    const [m, ws] = picked.split('\n');
+    list.current
+      ?.querySelector<HTMLElement>(`.ws-item[data-m="${CSS.escape(m)}"][data-ws-id="${CSS.escape(ws)}"]`)
+      ?.scrollIntoView?.({ block: 'nearest' });
+  }, [picked, list]);
+  if (target !== 'workspace') return null;
+  return (
+    <div className="sidebar-switcher" role="status">
+      <span className="sidebar-switcher-at">{t('sidebar.workspaceSwitcher', { n: index + 1, total: ids.length })}</span>
+      <span className="sidebar-switcher-hint">{t('app.swipeHint', { key: isMac ? '⌘' : 'Alt' })}</span>
+    </div>
   );
 }
 
@@ -420,6 +445,8 @@ function MachineItem({ m }: { m: MachineState }) {
   const sel = useMulti((s) => s.sel);
   const machinePicked = selectedIds(MACHINES, sel).includes(m.id);
   const picked = new Set(selectedIds(workspacesOf(m.id), sel));
+  // The workspace a swipe under way picked (swipe.ts), marked until it is shown.
+  const swipePick = useSwipe((s) => (s.target === 'workspace' && s.open ? s.ids[s.index] : undefined));
   const box = useRef<HTMLDivElement>(null);
   // One row of the list is its tab stop: the one the keyboard was on last,
   // else the workspace shown (of the machine shown).
@@ -574,7 +601,7 @@ function MachineItem({ m }: { m: MachineState }) {
             return (
               <div
                 key={w.id}
-                className={`ws-item ${selected ? 'selected' : ''} ${picked.has(w.id) ? 'multi' : ''}`}
+                className={`ws-item ${selected ? 'selected' : ''} ${picked.has(w.id) ? 'multi' : ''} ${swipePick === workspaceKey(m.id, w.id) ? 'swipe-pick' : ''}`}
                 role="treeitem"
                 aria-level={2}
                 aria-selected={picked.has(w.id) || selected}

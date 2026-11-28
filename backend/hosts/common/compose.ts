@@ -27,7 +27,7 @@ import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, validTarget, type Spec } from '#kernel/machines/spec.ts';
 import { dialNode } from '#kernel/machines/transport/local.ts';
-import { DownloadFailures, dialSSH } from '#kernel/machines/transport/ssh.ts';
+import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { DOWNLOAD } from '#features/machines/settings.ts';
 import { machinesFeature } from '#features/machines/hub.ts';
 import { terminalsFeature } from '#features/terminals/hub.ts';
@@ -214,6 +214,7 @@ export function composeHub(o: ComposeOptions): Composed {
 
   const builds = payloads.machine.bind(payloads);
   const downloadFailures = new DownloadFailures();
+  const installs: Installs = new Map();
   const machines = new Machines({
     specs,
     select,
@@ -224,7 +225,7 @@ export function composeHub(o: ComposeOptions): Composed {
         const session = await dialNode({ instance: nodeInstance, builds, sshConnection: process.env.SSH_CONNECTION, logger, signal });
         return { session, platform: `${process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}` };
       }
-      const { session, platform } = await dialSSH(
+      const { session, platform, upgraded } = await dialSSH(
         {
           target: spec.target ?? '',
           controlDir,
@@ -233,11 +234,12 @@ export function composeHub(o: ComposeOptions): Composed {
           instance: nodeInstance,
           machineDownload: settings.bool(DOWNLOAD, spec.id),
           downloadFailures,
+          installs,
           progress,
         },
         signal,
       );
-      return { session, platform: `${platform.os}/${platform.arch}` };
+      return { session, platform: `${platform.os}/${platform.arch}`, ...(upgraded ? { upgraded } : {}) };
     },
   });
 

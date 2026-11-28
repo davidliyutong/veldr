@@ -30,6 +30,8 @@ Non-goals: emulating terminals ([26](26-web-terminals.md)); the client protocol 
 
 **Environment** (`backend/machine/env.ts`). The core starts without `HC_*`, `HERDR_*`, multiplexers' variables and coding agents' session markers (`cleanEnv`), so shells do not take themselves for nested sessions and Claude Code saves its transcripts ([35](35-agent-native-view.md)). Terminals of ssh machines get `SSH_CONNECTION` and `SSH_CLIENT` (`terminal.sshEnv`): programs then know the clipboard and browser are elsewhere.
 
+**The core stays the instance's** (`backend/shared/proto/hc/isolate.ts`). herdr-core gives every program of its terminals `HC_SESSION` (and `HC_SOCKET`, inherited from the node that started it), by which a herdr-core client run there (an app with a core of its own, such as herdr's, or `hc`) would take this core for its own: its terminals would be started in it, outside every layout, and a newer herdr-core would take the session over with its own executable (`server restart`, `update`). The hub therefore starts each terminal's program through `/usr/bin/env -u HC_SESSION -u HC_SOCKET` (`isolatedRun`): the argv given, a line as the core runs one (`sh -c`), or the shell the core would choose, which the node names in its hello (`Info.shell`: herdr-core's `config.toml` shell, else `$SHELL`, a login shell on macOS); the `term-env` trampoline drops them for terminals with vault presets. `HC_SCOPE`, `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` stay: the core's sweep finds programs by the first, and a client uses the others only for the core it targets. A replacement shell the core starts for a kept terminal after a restart gets `HC_SESSION` again, and so does a terminal of a node of an earlier release, which names no shell.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -45,6 +47,7 @@ Non-goals: emulating terminals ([26](26-web-terminals.md)); the client protocol 
 - **No herdr-core in the machine build and none installed** → `not_bundled`; another one than the release recorded → `install_failed`; an executable changed after install → `bad_digest`.
 - **Core does not start** → `start_failed` with herdr-core's output.
 - **Connection lost** → clients resubscribe and take the new snapshot; after a reboot kept terminals come back as shells ([33](33-workspace-restore.md)).
+- **A herdr-core of another release took the session over** (a herdr app run in a terminal started before the core's variables were dropped, or in a kept terminal's replacement shell) → the core runs on with that executable, its programs kept; the node does not move it back on its own, since a core of an earlier release adopting a newer one's programs is not something herdr-core promises. Its terminals of that app are in none of the layouts, and the UI asks nothing of them ([07](07-agent-native-workflow.md)).
 
 ## Security
 

@@ -1,6 +1,8 @@
 // One machine: keeps a session with its agent while it is enabled, dialing
 // again with backoff when it fails, and serves the streams the agent opens
-// towards the hub.
+// towards the hub. It moves to another session of the machine, staying
+// ready, when its node drains (another took over) or when the dial reached
+// it through an older build and this one is in place (Dialed.upgraded).
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
@@ -11,10 +13,20 @@ import { deployCode } from './transport/errors.ts';
 import { closeStream, type AgentStream, type Session } from './transport/session.ts';
 import { Unusable, validTarget, type Deploy, type HCState, type Spec, type State, type Status } from './spec.ts';
 
-/** Connects to the agent of a spec: the session and the platform
- * ("os/arch", "" when the dial does not know it); progress reports what it
- * is doing (State.deploy). */
-export type Dialer = (spec: Spec, signal: AbortSignal, progress: (d: Deploy) => void) => Promise<{ session: Session; platform: string }>;
+/** A session with a machine's agent, as a dial made it. */
+export interface Dialed {
+  session: Session;
+  /** "os/arch", "" when the dial does not know it. */
+  platform: string;
+  /** Resolves when the dial reached the machine through an older build and
+   * this build is in place behind it: the machine dials again to move to
+   * it. */
+  upgraded?: Promise<void>;
+}
+
+/** Connects to the agent of a spec; progress reports what it is doing
+ * (State.deploy). */
+export type Dialer = (spec: Spec, signal: AbortSignal, progress: (d: Deploy) => void) => Promise<Dialed>;
 
 /** Serves a stream the agent opened towards the hub, after its header. */
 export type StreamHandler = (m: Machine, conn: AgentStream, h: Header) => void;
@@ -349,7 +361,7 @@ export class Machine {
       this.retry.clear();
       this.readyAt = undefined;
       this.setStatus('connecting');
-      let dialed: { session: Session; platform: string };
+      let dialed: Dialed;
       const progress = this.deployProgress();
       try {
         dialed = await this.deps.dial(this.spec(), signal, progress.report);
@@ -382,7 +394,7 @@ export class Machine {
       }
       let err: unknown;
       try {
-        await this.serve(dialed.session, dialed.platform, signal);
+        await this.serve(dialed, signal);
       } catch (e) {
         err = e;
       }
@@ -406,28 +418,38 @@ export class Machine {
     }
   }
 
-  /** Serves sess until it ends; when the node drains (another took over),
-   * moves to the node that serves the machine now. */
-  private async serve(sess: Session, platform: string, signal: AbortSignal): Promise<void> {
-    await this.hello(sess, platform, signal);
+  /** Serves the dialed session until it ends; when the node drains
+   * (another took over), or the build the dial installed behind an older
+   * one is in place (Dialed.upgraded), moves to the node that serves the
+   * machine now: the dial then reaches this build's node, which takes over
+   * from the older one. */
+  private async serve(dialed: Dialed, signal: AbortSignal): Promise<void> {
+    const never = new Promise<void>(() => {});
+    let sess = dialed.session;
+    await this.hello(sess, dialed.platform, signal);
     let drained = this.accept(sess);
+    let upgraded = dialed.upgraded ?? never;
     for (;;) {
       const why = await Promise.race([
         sess.done().then(() => 'ended' as const),
         drained.then(() => 'drain' as const),
+        upgraded.then(() => 'upgrade' as const),
         new Promise<'aborted'>((r) =>
           signal.aborted ? r('aborted') : signal.addEventListener('abort', () => r('aborted'), { once: true }),
         ),
       ]);
       if (why === 'aborted') throw signal.reason;
       if (why === 'ended') throw sess.err ?? new Error('session ended');
-      let next: { session: Session; platform: string };
+      // Each is taken once: a failed move waits for the next session.
+      if (why === 'drain') drained = never;
+      else upgraded = never;
+      const what = why === 'drain' ? 'its node drains' : 'its new build is in place';
+      let next: Dialed;
       try {
         // The machine stays ready meanwhile: no progress to show.
         next = await this.deps.dial(this.spec(), signal, () => {});
       } catch (e) {
-        this.deps.logger(`machine ${this.label}: its node drains; connecting again failed: ${errorText(e)}`);
-        drained = new Promise(() => {});
+        this.deps.logger(`machine ${this.label}: ${what}; connecting again failed: ${errorText(e)}`);
         continue;
       }
       try {
@@ -435,15 +457,17 @@ export class Machine {
       } catch (e) {
         if (!signal.aborted && e instanceof SSHTimeoutError) void next.session.finish(e);
         else next.session.close();
-        this.deps.logger(`machine ${this.label}: its node drains; the new one did not answer: ${errorText(e)}`);
-        drained = new Promise(() => {});
+        this.deps.logger(`machine ${this.label}: ${what}; the new node did not answer: ${errorText(e)}`);
         continue;
       }
-      this.deps.logger(`machine ${this.label}: moved to the node that took over`);
+      this.deps.logger(
+        `machine ${this.label}: ${why === 'drain' ? 'moved to the node that took over' : 'moved to the node of its new build'}`,
+      );
       const old = sess;
       setTimeout(() => old.close(), this.timing.drainGraceMs).unref?.();
       sess = next.session;
       drained = this.accept(sess);
+      upgraded = next.upgraded ?? never;
     }
   }
 

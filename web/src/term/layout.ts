@@ -216,6 +216,16 @@ export function focusedTerminal(layout: Layout): string | undefined {
 }
 
 /** Where a pane is: the indexes of its workspace and tab. */
+/** Whether a terminal of the machine is none of its panes, as far as its
+ * layout tells (an unknown layout tells nothing): a program in the terminal
+ * core started it outside this UI (`hc run`, another app of the core's
+ * clients), or a closed pane's terminal lives on for Undo Close. Such a
+ * terminal asks the user for nothing here: it is not in the agents' list,
+ * notifications or badge, since none of its panes can be shown. */
+export function unplaced(layout: Layout | undefined, address: string): boolean {
+  return !!layout && !locate(layout, address);
+}
+
 export function locate(layout: Layout, key: string): { workspace: number; tab: number } | null {
   for (const [w, ws] of layout.workspaces.entries()) {
     const t = ws.tabs.findIndex((tab) => tabPanes(tab).includes(key));
@@ -891,7 +901,19 @@ export function setPreviewPath(layout: Layout, key: string, path: string): Layou
 export function setViewFields(layout: Layout, key: string, fields: Extra): Layout {
   const leaf = findLeaf(layout, key);
   if (!leaf || !isPluginLeaf(leaf)) return layout;
-  const view = { ...leaf.view, ...fields, id: leaf.view.id, plugin: leaf.view.plugin, kind: leaf.view.kind };
+  return replaceView(layout, key, leaf, { ...leaf.view, ...fields, id: leaf.view.id, plugin: leaf.view.plugin, kind: leaf.view.kind });
+}
+
+/** Makes a plugin's pane another view in its place (a scratchpad saved as
+ * a file becomes its editor): its id stays, so does its place, focus and
+ * history; its other fields are view's. */
+export function setViewKind(layout: Layout, key: string, view: Extra & { plugin: string; kind: string }): Layout {
+  const leaf = findLeaf(layout, key);
+  if (!leaf || !isPluginLeaf(leaf)) return layout;
+  return replaceView(layout, key, leaf, { ...view, id: leaf.view.id });
+}
+
+function replaceView(layout: Layout, key: string, leaf: PluginLeaf, view: PluginView): Layout {
   if (jsonEqual(view, leaf.view)) return layout;
   const next: PluginLeaf = { ...leaf, view };
   const swap = (node: Node): Node => {

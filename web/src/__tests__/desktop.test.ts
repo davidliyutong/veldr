@@ -6,7 +6,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import registry from '../../../spec/generated/registry.json';
 import { keyName } from '../keys';
 import { disabledCommands, runMenuCommand } from '../desktop';
-import { closeWindowPane, handleKey, leaveWindowPane } from '../keymap';
+import { closeWindowPane, handleDialogKey, handleKey, leaveWindowPane } from '../keymap';
 import { useKeys, type Binding } from '../keybindings';
 import '../commands';
 import { noteFocus, resetHistory } from '../paneHistory';
@@ -20,6 +20,11 @@ import { resetClosed } from '../closedPanes';
 import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { useClosable } from '../dialogClose';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 // VS Code is a plugin, off by default: these tests have it on.
 definePlugins([vscodePlugin]);
@@ -225,6 +230,53 @@ describe('runMenuCommand', () => {
     await settle();
     expect(useDialog.getState().current).toBeUndefined();
     expect(hub.calls.filter((c) => c.method.startsWith('terminal.'))).toEqual([]);
+  });
+
+  it('closes the dialog on top with Close Pane or Close Tab, from the menu or a key the page sees, and no pane', async () => {
+    const keysBefore = useKeys.getState().effective;
+    useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
+    const closed: string[] = [];
+    // Settings, and a confirmation over it.
+    function Dialog({ name }: { name: string }) {
+      useClosable(() => void closed.push(name));
+      return createElement('div', { className: 'modal-backdrop' });
+    }
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () =>
+        root.render(createElement('div', null, createElement(Dialog, { name: 'settings' }), createElement(Dialog, { name: 'confirm' }))),
+      );
+      useStore.getState().openSettings({});
+      expect(disabledCommands()).not.toContain('pane.close');
+      expect(disabledCommands()).not.toContain('tab.close');
+      expect(disabledCommands()).toContain('tab.new');
+      runMenuCommand('pane.close');
+      expect(closed).toEqual(['confirm']);
+      await act(async () => root.render(createElement('div', null, createElement(Dialog, { name: 'settings' }))));
+      runMenuCommand('tab.close');
+      expect(closed).toEqual(['confirm', 'settings']);
+      // From the page, a field of the dialog included (the menu of Windows
+      // and Linux takes no keys).
+      const field = document.createElement('input');
+      host.append(field);
+      const ev = new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', metaKey: true, cancelable: true, bubbles: true });
+      Object.defineProperty(ev, 'target', { value: field });
+      expect(handleDialogKey(ev)).toBe(true);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(closed).toEqual(['confirm', 'settings', 'settings']);
+      // Other keys are the dialog's.
+      const other = new KeyboardEvent('keydown', { key: 't', code: 'KeyT', metaKey: true, cancelable: true });
+      expect(handleDialogKey(other)).toBe(false);
+      await settle();
+      expect(hub.layout('m')!.workspaces[0].tabs[0].root).toMatchObject({ children: [{ terminal: 't1' }, { terminal: 't2' }] });
+      expect(killed()).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      useStore.getState().openSettings(false);
+      useKeys.setState({ effective: keysBefore });
+    }
   });
 
   it("runs the main UI's commands for the VS Code pane that has the keyboard: cmd+w closes it", async () => {

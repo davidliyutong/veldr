@@ -1,7 +1,9 @@
 // Remote machines: ssh probes the platform, uploads the matching machine
 // build when it is missing and reaches the machine's node of that build over
-// stdio (`node dial`, which starts the node when none answers). ssh is the
-// system's own, with a ControlMaster per instance (controldir.ts).
+// stdio (`node dial`, which starts the node when none answers). A machine
+// that has an older build is reached through it at once while this one is
+// installed behind it (upgrade), and moves to it once it is in place. ssh is
+// the system's own, with a ControlMaster per instance (controldir.ts).
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { Duplex, PassThrough, Readable } from 'node:stream';
@@ -10,6 +12,7 @@ import { AGENT_DIR, HUB_BIN, NAME } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { UNSET_FOREIGN_RUNTIME_VARS } from '#shared/lib/bunenv.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
+import { Op } from '#shared/proto/agentproto/index.ts';
 import {
   archiveMember,
   tsVersion,
@@ -17,6 +20,7 @@ import {
   type MachineBuild,
   type MachineTarget,
   type TSBuild,
+  type TSDigests,
   type TSPayload,
 } from './builds.ts';
 import { MAX_ARCHIVE, MAX_EXECUTABLE } from './release.ts';
@@ -58,7 +62,15 @@ export interface SSHOptions {
   downloadFailures?: DownloadFailures;
   /** What the dial is doing (State.deploy). */
   progress?: (d: Deploy) => void;
+  /** The installs under way behind a machine's older build (shared by a
+   * hub's connections): a machine dialed again meanwhile waits for the
+   * same one rather than starting another. */
+  installs?: Installs;
 }
+
+/** The installs of builds under way in the background, by target and
+ * version. */
+export type Installs = Map<string, Promise<string>>;
 
 /** The machines (by target) whose own download of a build failed (no curl
  * or wget, no route to the release, a timeout, not the build), for a while:
@@ -468,6 +480,42 @@ export function sshTunnel(o: Pick<SSHOptions, 'controlDir' | 'target'>): OpenStr
  * nodes touch their directories). */
 const PRUNE = `find "$HOME/${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null; true`;
 
+/** The builds a machine has, newest first by the time their directory last
+ * changed (an install, a running node's housekeeping): the names of the
+ * directories of AGENT_DIR with an executable. */
+export const BUILDS_SCRIPT = `cd "$HOME/${AGENT_DIR}" 2>/dev/null && ls -t | while IFS= read -r v; do [ -x "$v/${HUB_BIN}" ] && echo "@build=$v"; done; true`;
+
+/** BUILDS_SCRIPT's answer; a name that is not a build's is left out, since
+ * it goes into the commands that follow. */
+export function parseBuilds(out: string): string[] {
+  return out
+    .split('\n')
+    .map((l) => /^@build=([A-Za-z0-9._-]{1,64})$/.exec(l.trim())?.[1])
+    .filter((v): v is string => !!v && v !== '.' && v !== '..');
+}
+
+/** Where a TypeScript build stands on a machine: its digests (which the
+ * hub verified), its directory, whether it is there, and the newest other
+ * build there, which the machine can be reached through meanwhile. */
+interface Placement {
+  d: TSDigests;
+  version: string;
+  there: boolean;
+  older?: string;
+}
+
+/** The path of a build's executable on a machine. */
+const buildExe = (version: string) => `$HOME/${AGENT_DIR}/${version}/${HUB_BIN}`;
+
+async function placeTS(o: SSHOptions, b: TSBuild, signal?: AbortSignal): Promise<Placement> {
+  const allowed = o.machineDownload !== false;
+  const d = await b.digests({ ...(signal ? { signal } : {}), ...(allowed ? { tunnel: sshTunnel(o) } : {}) });
+  const version = tsVersion(d.exe);
+  const builds = parseBuilds(await run(o, BUILDS_SCRIPT, { timeoutMs: 30_000, signal }));
+  const older = builds.find((v) => v !== version);
+  return { d, version, there: builds.includes(version), ...(older ? { older } : {}) };
+}
+
 /** What a TypeScript build's install does when the machine lacks it: the
  * digests from the release's manifest, which the hub verified itself
  * (release.ts; through the machine with its own TLS when the release is
@@ -478,13 +526,10 @@ const PRUNE = `find "$HOME/${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type d -mtime 
  * the upload first, and is asked to download again only when the hub has
  * nothing to upload. Each is checked on the machine before it is put in
  * place (installScript). */
-async function installTS(o: SSHOptions, b: TSBuild, platform: Platform, signal?: AbortSignal): Promise<string> {
+async function installTS(o: SSHOptions, b: TSBuild, platform: Platform, placed: Placement, signal?: AbortSignal): Promise<string> {
+  const { d, version } = placed;
   const allowed = o.machineDownload !== false;
-  const d = await b.digests({ ...(signal ? { signal } : {}), ...(allowed ? { tunnel: sshTunnel(o) } : {}) });
-  const version = tsVersion(d.exe);
   const dir = `$HOME/${AGENT_DIR}/${version}`;
-  const there = await run(o, `[ -x "${dir}/${HUB_BIN}" ] && echo @build; true`, { timeoutMs: 30_000, signal });
-  if (/^@build$/m.test(there)) return `${dir}/${HUB_BIN}`;
   const confirmed = (out: string) => out.split('\n').includes(`@sha256=${d.exe}`);
   const archive = d.archive ? { digest: d.archive, member: archiveMember(b.key) } : undefined;
   const canDownload = !!(b.url && archive && allowed);
@@ -552,29 +597,9 @@ async function installTS(o: SSHOptions, b: TSBuild, platform: Platform, signal?:
   return `${dir}/${HUB_BIN}`;
 }
 
-/** Probes the remote platform, uploads the matching machine build if
- * missing and reaches the machine's node of that build over ssh stdio. */
-export async function dialSSH(o: SSHOptions, signal?: AbortSignal): Promise<{ session: Session; platform: Platform }> {
-  o.progress?.({ step: 'probe' });
-  const out = await run(o, PROBE_SCRIPT, { timeoutMs: 30_000, signal });
-  const probe = parseProbe(out);
-  const platform: Platform = { os: probe.os, arch: probe.arch, home: probe.home };
-  const target: MachineTarget = { os: probe.os, arch: probe.arch, ...(probe.libc ? { libc: probe.libc } : {}) };
-  let build: MachineBuild;
-  try {
-    build = await o.builds(target, signal);
-    checkRuntimeRuns(probe);
-  } catch (e) {
-    // The failure's code stays with it (State.failure).
-    const code = deployCode(e);
-    throw Object.assign(new Error(`no agent for ${platform.os}/${platform.arch}: ${(e as Error).message}`), {
-      platform,
-      ...(code ? { code } : {}),
-    });
-  }
-  const remotePath = await installTS(o, build, platform, signal);
-  o.progress?.({ step: 'start' });
-
+/** The machine's node through the executable at remotePath, over ssh
+ * stdio (`node dial`). */
+function nodeDial(o: SSHOptions, remotePath: string): Session {
   const p = execa(
     'ssh',
     runArgs(o, `${UNSET_FOREIGN_RUNTIME_VARS}; exec "${remotePath}" node dial --instance '${o.instance}' --client ${CLIENT_ID}`),
@@ -610,5 +635,90 @@ export async function dialSSH(o: SSHOptions, signal?: AbortSignal): Promise<{ se
   );
   session = new Session(conn, closer, lost);
   void exited.then((code) => session.finish(classifySSHError(stderr.tail(), new Error(`exit status ${code}`))));
-  return { session, platform };
+  return session;
+}
+
+/** How long the node an older build reaches may take to answer. */
+const OLDER_HELLO_MS = 30_000;
+
+/** Probes the remote platform, uploads the matching machine build if
+ * missing and reaches the machine's node of that build over ssh stdio. A
+ * machine that has another build is reached through the newest of them at
+ * once, when its node answers: the build is installed behind that session,
+ * and upgraded resolves once it is in place, for the machine to move to it
+ * (Machine.serve), its node taking over from the one serving; it never
+ * resolves when the install fails, and the machine stays on the build it
+ * has until it is dialed again. */
+export async function dialSSH(
+  o: SSHOptions,
+  signal?: AbortSignal,
+): Promise<{ session: Session; platform: Platform; upgraded?: Promise<void> }> {
+  o.progress?.({ step: 'probe' });
+  const out = await run(o, PROBE_SCRIPT, { timeoutMs: 30_000, signal });
+  const probe = parseProbe(out);
+  const platform: Platform = { os: probe.os, arch: probe.arch, home: probe.home };
+  const target: MachineTarget = { os: probe.os, arch: probe.arch, ...(probe.libc ? { libc: probe.libc } : {}) };
+  let build: MachineBuild;
+  try {
+    build = await o.builds(target, signal);
+    checkRuntimeRuns(probe);
+  } catch (e) {
+    // The failure's code stays with it (State.failure).
+    const code = deployCode(e);
+    throw Object.assign(new Error(`no agent for ${platform.os}/${platform.arch}: ${(e as Error).message}`), {
+      platform,
+      ...(code ? { code } : {}),
+    });
+  }
+  const placed = await placeTS(o, build, signal);
+  const key = `${o.target}\n${placed.version}`;
+  if (!placed.there && placed.older) {
+    o.progress?.({ step: 'start' });
+    const session = nodeDial(o, buildExe(placed.older));
+    try {
+      await session.request({ op: Op.Hello }, { ...(signal ? { signal } : {}), timeoutMs: OLDER_HELLO_MS });
+      return { session, platform, upgraded: upgrade(o, build, platform, placed, key, signal) };
+    } catch (e) {
+      session.close();
+      if (signal?.aborted) throw e;
+      o.logger(`ssh ${o.target}: its build ${placed.older} did not answer (${(e as Error).message}); installing ${placed.version} first`);
+    }
+  }
+  const remotePath = placed.there
+    ? buildExe(placed.version)
+    : await (o.installs?.get(key) ?? installTS(o, build, platform, placed, signal));
+  o.progress?.({ step: 'start' });
+  return { session: nodeDial(o, remotePath), platform };
+}
+
+/** Installs a build behind the session of the older one a machine has, once
+ * per target and version at a time (installs), without progress: the
+ * machine is ready meanwhile. Resolves once it is in place, never when the
+ * install fails. */
+function upgrade(o: SSHOptions, b: TSBuild, platform: Platform, placed: Placement, key: string, signal?: AbortSignal): Promise<void> {
+  let running = o.installs?.get(key);
+  if (!running) {
+    o.logger(`ssh ${o.target}: reached through its build ${placed.older}; installing ${placed.version} behind it`);
+    running = installTS({ ...o, progress: undefined }, b, platform, placed, signal);
+    const installs = o.installs;
+    if (installs) {
+      installs.set(key, running);
+      const forget = () => void (installs.get(key) === running && installs.delete(key));
+      running.then(forget, forget);
+    }
+  }
+  return new Promise((resolve) =>
+    running.then(
+      () => {
+        o.logger(`ssh ${o.target}: its build ${placed.version} is in place; the machine moves to it`);
+        resolve();
+      },
+      (e) => {
+        if (!signal?.aborted)
+          o.logger(
+            `ssh ${o.target}: installing ${placed.version} behind ${placed.older} failed (${(e as Error).message}); it stays on ${placed.older} until it connects again`,
+          );
+      },
+    ),
+  );
 }

@@ -10,8 +10,11 @@ import {
   expandPath,
   folderProblem,
   newWorkspaceDialog,
+  saveAsDialog,
   useDialog,
 } from '../dialog';
+import { useStore } from '../state/store';
+import type { MachineState } from '../lib/machine';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -170,6 +173,99 @@ describe('workspace dialog', () => {
     await type(host, '');
     await act(async () => create().click());
     expect(await edit).toEqual({ cwd: '', label: 'w' });
+    await unmount(root);
+  });
+});
+
+describe('save as dialog', () => {
+  const stat = (name: string, is_dir: boolean) => ({ name, is_dir, size: 3, mode: 0, mtime: 0 });
+  const folders: Record<string, { path: string; entries: ReturnType<typeof stat>[] }> = {
+    '/home/u': { path: '/home/u', entries: [stat('a.md', false), stat('notes', true), stat('.hidden', true)] },
+    '~': { path: '/home/u', entries: [stat('a.md', false), stat('notes', true), stat('.hidden', true)] },
+    '/home/u/notes': { path: '/home/u/notes', entries: [] },
+    '~/notes': { path: '/home/u/notes', entries: [] },
+  };
+  const mount = async () => {
+    vi.useFakeTimers();
+    useStore
+      .getState()
+      .setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const path = new URLSearchParams(url.split('?')[1]).get('path')!;
+        const f = folders[path];
+        return f
+          ? { ok: true, json: async () => ({ dir: { ...stat('x', true), path: f.path }, entries: f.entries }) }
+          : { ok: false, statusText: 'x', json: async () => ({ error: `open ${path}: no such file or directory` }) };
+      }),
+    );
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(Dialogs)));
+    return { host, root };
+  };
+  const settle = () => act(async () => void (await vi.advanceTimersByTimeAsync(300)));
+  const click = (el: Element | null) => act(async () => (el as HTMLElement).click());
+  const nameField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.save-as-body > label input')!;
+  const folderField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.path-input-field')!;
+  const rows = (host: HTMLElement) => [...host.querySelectorAll('.save-as-row')].map((r) => r.textContent);
+  const shown = (host: HTMLElement) => [...host.querySelectorAll('.path-bar-crumb')].at(-1)?.getAttribute('title');
+  const save = () => document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!;
+  const unmount = async (root: ReturnType<typeof createRoot>) => {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  };
+
+  it('offers the name, its stem selected; browses the folder with the bar and its rows; takes a file’s name; resolves with the path', async () => {
+    const { host, root } = await mount();
+    const res = saveAsDialog('m', '/home/u', 'My notes.md');
+    await settle();
+    const name = nameField(host);
+    expect(name.value).toBe('My notes.md');
+    expect([name.selectionStart, name.selectionEnd]).toEqual([0, 8]);
+    expect(folderField(host).value).toBe('~');
+    // Folders first, hidden ones left out.
+    expect(rows(host)).toEqual(['notes', 'a.md']);
+    await click(host.querySelectorAll('.save-as-row')[1]);
+    expect(name.value).toBe('a.md');
+    expect(host.textContent).toContain('a.md is in this folder already');
+    await click(host.querySelector('.save-as-row'));
+    await settle();
+    expect(shown(host)).toBe('/home/u/notes');
+    expect(folderField(host).value).toBe('~/notes');
+    expect(host.textContent).not.toContain('already');
+    await click(host.querySelector('.path-bar-up'));
+    await settle();
+    expect(shown(host)).toBe('/home/u');
+    await click(save());
+    expect(await res).toBe('/home/u/a.md');
+    await unmount(root);
+  });
+
+  it('refuses a name with a slash and a folder that is not there; Cancel resolves with nothing', async () => {
+    const { host, root } = await mount();
+    const res = saveAsDialog('m', '/home/u', 'x.md');
+    await settle();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(nameField(host), 'a/b');
+      nameField(host).dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(host.querySelector('.error')?.textContent).toContain('Not a file name');
+    expect(save().disabled).toBe(true);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(nameField(host), 'b.md');
+      nameField(host).dispatchEvent(new Event('input', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(folderField(host), '/nope');
+      folderField(host).dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle();
+    expect(host.querySelector('.error')?.textContent).toBe('No such folder on the machine.');
+    expect(save().disabled).toBe(true);
+    await click([...document.querySelectorAll<HTMLButtonElement>('.dialog-actions button')].find((b) => b.textContent === 'Cancel')!);
+    expect(await res).toBeUndefined();
     await unmount(root);
   });
 });

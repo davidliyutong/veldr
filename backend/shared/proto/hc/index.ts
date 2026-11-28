@@ -3,3 +3,4 @@
 export * from './types.ts';
 export * from './conn.ts';
 export { GENERATION, MAX_PAYLOAD, WINDOW } from './wire.ts';
+export { CORE_VARS, ENV_BIN, isolatedRun } from './isolate.ts';

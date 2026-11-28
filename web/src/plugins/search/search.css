@@ -59,6 +59,10 @@
 .search-details .search-input:focus {
   border-color: var(--accent);
 }
+.search-dir-field {
+  display: flex;
+  flex: 1 1 auto;
+}
 .search-dir {
   font-family: var(--mono);
   font-size: var(--fs-sm);

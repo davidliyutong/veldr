@@ -1,22 +1,25 @@
-// Switching the right sidebar's tools and the workspace's tabs with a
-// swipe: with Cmd held (Alt on Windows and Linux, whose Ctrl with the wheel
-// zooms), two fingers moved up or down on a trackpad, or the wheel turned,
-// pick a tool of the sidebar in the rail's order; moved left or right, a tab
-// of the workspace shown. A swipe keeps to the direction of its first event;
-// which way it goes through the items is a setting of each direction
-// (layout.swipeTools, layout.swipeTabs; swipeSign), since the same move of
-// the fingers scrolls the other way on Windows than on macOS.
+// Switching the right sidebar's tools, the workspaces and the workspace's
+// tabs with a swipe: with Cmd held (Alt on Windows and Linux, whose Ctrl
+// with the wheel zooms), two fingers moved up or down on a trackpad, or the
+// wheel turned, pick a tool of the sidebar in the rail's order, or, with the
+// pointer over the left sidebar, a workspace of its list in its order; moved
+// left or right, a tab of the workspace shown. A swipe keeps to the
+// direction of its first event; which way it goes through the items is a
+// setting of each direction (layout.swipeTools up and down, layout.swipeTabs
+// left and right; swipeSign), since the same move of the fingers scrolls
+// the other way on Windows than on macOS.
 // swipeSteps.ts turns the events into steps either way, so the fingers may
 // go back and forth while the key is held; the list stops at its ends. The
 // pick shows at once, in a list beside the rail (components/PanelSwitcher.tsx)
-// and on the rail, or on the tab bar with a note under it (Workspace.tsx),
-// and is felt as a tick of the trackpad in the desktop app on macOS
-// (DesktopShell.haptic). The sidebar or the workspace shows it when the key
-// is released, or IDLE_MS after the last swipe when the page does not see
-// the release (the focus in a frame); Escape leaves them as they were. A
-// hidden sidebar's first step opens it on the tool it showed last, as
-// view.panel.next does. What is left of a stroke after the pick (its
-// momentum) scrolls nothing. Anywhere in the main window but a VS Code
+// and on the rail, on the left sidebar's row with a note under the list
+// (components/Sidebar.tsx), or on the tab bar with a note under it
+// (Workspace.tsx), and is felt as a tick of the trackpad in the desktop app
+// on macOS (DesktopShell.haptic). The sidebar, the workspace or the tab is
+// shown when the key is released, or IDLE_MS after the last swipe when the
+// page does not see the release (the focus in a frame); Escape leaves them
+// as they were. A hidden sidebar's first step opens it on the tool it showed
+// last, as view.panel.next does. What is left of a stroke after the pick
+// (its momentum) scrolls nothing. Anywhere in the main window but a VS Code
 // pane, whose frame keeps its events; nothing while a dialog is open.
 import { create } from 'zustand';
 import { actions, current } from './actions';
@@ -33,14 +36,16 @@ import { STREAM_GAP_MS, STROKE_GAP_MS, SwipeSteps, type Step } from './swipeStep
 /** Without a swipe or a release seen for this long, the pick is taken. */
 export const IDLE_MS = 1200;
 
-/** What a swipe picks: a tool of the sidebar (up and down) or a tab (left and right). */
-export type SwipeTarget = 'panel' | 'tab';
+/** What a swipe picks: a tool of the sidebar or, over the left sidebar, a
+ * workspace (up and down), or a tab (left and right). */
+export type SwipeTarget = 'panel' | 'workspace' | 'tab';
 
 /** The swipe under way, as the UI shows it. */
 export interface SwipePick {
   /** What it picks; undefined while no swipe is under way. */
   target?: SwipeTarget;
-  /** The items in order, by id: tools, or tabs by their first pane. */
+  /** The items in order, by id: tools, workspaces (workspaceKey) or tabs
+   * by their first pane. */
   ids: string[];
   /** The item picked. */
   index: number;
@@ -60,6 +65,14 @@ interface Target {
   show(id: string): void;
 }
 
+/** A workspace's id among a swipe's items: its machine's and its own. */
+export const workspaceKey = (m: string, ws: string): string => `${m}\n${ws}`;
+
+/** The rows of the left sidebar's list that a swipe goes through: the
+ * workspaces it shows (of machines unfolded), in its order. */
+const workspaceRows = (): HTMLElement[] =>
+  typeof document === 'undefined' ? [] : [...document.querySelectorAll<HTMLElement>('.sidebar .ws-item[data-ws-id][data-m]')];
+
 const targets: Record<SwipeTarget, Target> = {
   panel: {
     list() {
@@ -71,6 +84,19 @@ const targets: Record<SwipeTarget, Target> = {
     show(id) {
       const s = useStore.getState();
       if (id !== s.panel && railPool().some((p) => p.id === id)) s.setPanel(id);
+    },
+  },
+  workspace: {
+    list() {
+      const rows = workspaceRows();
+      if (rows.length < 2) return undefined;
+      const ids = rows.map((r) => workspaceKey(r.dataset.m!, r.dataset.wsId!));
+      return { ids, shown: rows.findIndex((r) => r.classList.contains('selected')), opens: 0 };
+    },
+    show(id) {
+      const [m, ws] = id.split('\n');
+      const row = workspaceRows().find((r) => r.dataset.m === m && r.dataset.wsId === ws);
+      if (row && !row.classList.contains('selected')) actions.selectWorkspace(m, ws);
     },
   },
   tab: {
@@ -121,7 +147,11 @@ function px(delta: number, mode: number): number {
 }
 
 /** The delta of ev along the target's direction. */
-const along = (target: SwipeTarget, ev: WheelEvent) => px(target === 'panel' ? ev.deltaY : ev.deltaX, ev.deltaMode);
+const along = (target: SwipeTarget, ev: WheelEvent) => px(target === 'tab' ? ev.deltaX : ev.deltaY, ev.deltaMode);
+
+/** What a swipe up or down picks where ev is: over the left sidebar its
+ * workspaces, elsewhere the right sidebar's tools. */
+const vertical = (ev: WheelEvent): SwipeTarget => (ev.target instanceof Element && ev.target.closest('.sidebar') ? 'workspace' : 'panel');
 
 /** Starts a swipe through target's items on the one shown; false with
  * nothing to pick from. */
@@ -131,7 +161,7 @@ function begin(target: SwipeTarget): boolean {
   moved = false;
   steps.reset();
   const p = getPrefs();
-  sign = swipeSign(target === 'panel' ? p.swipeTools : p.swipeTabs);
+  sign = swipeSign(target === 'tab' ? p.swipeTabs : p.swipeTools);
   const index = list.shown >= 0 ? list.shown : Math.max(0, list.opens);
   useSwipe.setState({ target, ids: list.ids, index, open: list.shown >= 0 });
   return true;
@@ -181,7 +211,7 @@ export function onSwipeWheel(ev: WheelEvent, now = performance.now()): boolean {
     if (!holds(ev) || keyContext() === 'dialog') return false;
     const dy = Math.abs(along('panel', ev));
     const dx = Math.abs(along('tab', ev));
-    if (dx === dy || !begin(dy > dx ? 'panel' : 'tab')) return false;
+    if (dx === dy || !begin(dy > dx ? vertical(ev) : 'tab')) return false;
   }
   take(ev, now);
   step(steps.feed(sign * along(useSwipe.getState().target!, ev), now, ev.deltaMode !== 0));

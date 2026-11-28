@@ -1,40 +1,23 @@
 // The internal `term-env` trampoline invoked by herdr-core for a terminal
 // with staged vault environment variables: fetches and consumes the one-time
 // payload over <run>/env.sock (in the directory of HC_TERMINAL_SOCKET), merges
-// it over the inherited environment and execve's the target shell or command
+// it over the inherited environment, less the core's session and socket
+// (CORE_VARS of the hc protocol), and execve's the target shell or command
 // in place without leaving a wrapper process or writing secrets to disk.
-import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { posix } from 'node:path';
-import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { SysError } from '#machine/sys/libc.ts';
 import { execReplace } from '#machine/sys/exec.ts';
 import { TERM_ENV_SOCK, type TermEnvReply } from '#machine/termenv.ts';
+import { defaultShell } from '#machine/shell.ts';
+import { CORE_VARS } from '#shared/proto/hc/index.ts';
 
 const DIAL_TIMEOUT_MS = 5000;
 
 /** Default shell matching herdr-core's config.toml `shell` and platform fallback. */
-export function defaultShell(env: NodeJS.ProcessEnv = process.env): string[] {
-  try {
-    const cfgBase = env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME !== '' ? env.XDG_CONFIG_HOME : posix.join(userHomeDir(), '.config');
-    const raw = readFileSync(posix.join(cfgBase, 'herdr-core', 'config.toml'), 'utf8');
-    const parsed = Bun.TOML.parse(raw) as { shell?: unknown };
-    if (
-      Array.isArray(parsed.shell) &&
-      parsed.shell.length > 0 &&
-      parsed.shell.every((s): s is string => typeof s === 'string') &&
-      parsed.shell[0] !== ''
-    ) {
-      return parsed.shell;
-    }
-  } catch {
-    // no config.toml or no valid shell override
-  }
-  const sh = env.SHELL && env.SHELL !== '' ? env.SHELL : '/bin/sh';
-  return process.platform === 'darwin' ? [sh, '-l'] : [sh];
-}
+export { defaultShell };
 
 export function resolveTargetCommand(reply: TermEnvReply, env: NodeJS.ProcessEnv = process.env): string[] {
   if (reply.argv && reply.argv.length > 0) return reply.argv;
@@ -85,6 +68,8 @@ export async function termEnvCommand(argv: string[]): Promise<number> {
     merged[k] = v;
     reply.env[k] = '';
   }
+  // The program does not see the core's session and socket (CORE_VARS).
+  for (const k of CORE_VARS) delete merged[k];
   try {
     execReplace(cmd, merged);
   } catch (e) {

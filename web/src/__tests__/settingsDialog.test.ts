@@ -16,6 +16,7 @@ import { schemeColors, schemes } from '../terminal/schemes';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { matchScore } from '../components/Palette';
+import { closeTopDialog } from '../dialogClose';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -157,6 +158,14 @@ describe('settings dialog', () => {
     await pickRow('Keyboard Shortcuts');
     expect(q('.settings-nav button.on')?.textContent).toBe('Keyboard Shortcuts');
     expect(q('.settings-nav-pick .picker-button')?.textContent).toBe('Keyboard Shortcuts');
+  });
+
+  it('closes with Close (cmd+w in the desktop app), as with Escape', async () => {
+    await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+    let closed = false;
+    await act(async () => void (closed = closeTopDialog()));
+    expect(closed).toBe(true);
+    expect(useStore.getState().settings).toBeUndefined();
   });
 
   it('lists sections, the advanced ones last, and one scope per machine', async () => {

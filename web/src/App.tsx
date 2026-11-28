@@ -5,6 +5,7 @@ import { terms, useTerms } from './state/terms';
 import { rememberFollowed } from './state/followed';
 import { paneHandle } from './state/panes';
 import { conn } from './lib/conn';
+import { storage } from './brand';
 import { Sidebar } from './components/Sidebar';
 import { Workspace } from './components/Workspace';
 import { CodeLayer } from './components/CodeLayer';
@@ -19,6 +20,7 @@ import {
   leaveWindowPane,
   commandLabel,
   handleKey,
+  handleDialogKey,
   handleEditorKey,
   keyHint,
   onChordChange,
@@ -191,12 +193,23 @@ export function App() {
     const offWorkers = followVSCodeSwitch();
     const offWindows = initMainWindowSync({ onDock: (dm, dpane) => actions.focusPane(dm, dpane) });
     const offSwipe = followSwipe();
+    // Scratchpads' texts kept by an earlier page are asked about when their
+    // panes close and go with them, before the file explorer's plugin loads
+    // (plugins/files/scratch.ts, its storage key SCRATCH_STORAGE).
+    let offScratch: (() => void) | undefined;
+    let gone = false;
+    if (storage.get('scratch'))
+      void import('./plugins/files/scratch').then((sc) => {
+        if (!gone) offScratch = sc.followScratches();
+      });
     const off = onChordChange(setChord);
     // Ctrl+B (leave), Go Back/Forward and Go to Tab 1…9 reach the app from
     // editors and pane inputs before they consume the keys (keymap.ts
     // EDITOR_COMMANDS); terminals route their own keys through TermPane ->
     // appKey -> handleKey.
     const onCaptureKey = (ev: KeyboardEvent) => {
+      // Close Pane's and Close Tab's keys close a dialog, from its fields too.
+      if (handleDialogKey(ev)) return;
       const el = ev.target as HTMLElement | null;
       if (!el || el.closest('.term-host') || el.closest('.pane-header') || el.closest('.inline-edit')) return;
       if (el.closest('.pane, .monaco-editor') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
@@ -222,6 +235,8 @@ export function App() {
       offWorkers();
       offWindows();
       offSwipe();
+      gone = true;
+      offScratch?.();
       window.removeEventListener('keydown', onCaptureKey, true);
       window.removeEventListener('keydown', onKey);
     };

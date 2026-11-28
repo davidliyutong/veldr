@@ -602,43 +602,6 @@
   border-bottom: 1px solid var(--line);
   background: var(--bg-1);
 }
-.file-picker-crumbs {
-  display: flex;
-  align-items: center;
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  gap: 2px;
-}
-.file-picker-crumb-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  flex: none;
-}
-.file-picker-sep {
-  color: var(--fg-mute);
-}
-.file-picker-crumb {
-  height: 22px;
-  min-height: 0;
-  max-width: 9rem;
-  padding: 0 4px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  font-family: var(--mono);
-  cursor: pointer;
-}
-.file-picker-crumb:hover,
-.file-picker-crumb[aria-current='location'] {
-  background: var(--bg-3);
-  color: var(--fg);
-}
 .file-picker-search {
   display: flex;
   align-items: center;

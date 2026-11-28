@@ -1,0 +1,120 @@
+// The folder shown, the same wherever a folder of a machine is browsed (the
+// file explorer, the chat's file picker, the download and save dialogs, a
+// folder's preview): Up, then the folders from the root, or from the home
+// ("~"), to it, each a button that goes there, the last one the folder
+// shown. A long path loses its start, not the folder shown. useFolder lists
+// a folder for the controls that show its entries; folderKey goes up and
+// into folders from a list's keys.
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { ArrowUp } from 'lucide-react';
+import { t } from '../i18n';
+import { isMac } from '../keys';
+import { listDir, type RemoteStat } from '../lib/files';
+import { crumbs, normalizeDir, parentOf } from '../lib/paths';
+
+export interface PathBarProps {
+  /** The folder shown (absolute). */
+  path: string;
+  /** The machine's home, shown as "~". */
+  home?: string;
+  onGo(path: string): void;
+  /** Whether Up is offered (default true). */
+  up?: boolean;
+  /** The crumbs' name for assistive technologies. */
+  label?: string;
+  /** More of each crumb's button (a drop target). */
+  crumb?(path: string): ButtonHTMLAttributes<HTMLButtonElement>;
+  /** Buttons after the crumbs. */
+  children?: ReactNode;
+  className?: string;
+}
+
+export function PathBar({ path, home, onGo, up = true, label, crumb, children, className }: PathBarProps) {
+  const list = crumbs(path, home);
+  const nav = useRef<HTMLElement>(null);
+  // The folder shown stays in view: the crumbs scroll to their end.
+  useLayoutEffect(() => {
+    const el = nav.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [path, home]);
+  const top = normalizeDir(path) === '/';
+  return (
+    <div className={`path-bar${className ? ` ${className}` : ''}`}>
+      {up && (
+        <button
+          type="button"
+          className="icon path-bar-up"
+          title={`${t('path.up')} (${isMac ? '⌘↑' : 'Alt+↑'})`}
+          aria-label={t('path.up')}
+          disabled={top}
+          onClick={() => onGo(parentOf(path))}
+        >
+          <ArrowUp />
+        </button>
+      )}
+      <nav ref={nav} className="path-bar-crumbs" title={path} aria-label={label ?? t('path.crumbs')}>
+        {list.map(([p, name], i) => (
+          <Fragment key={p}>
+            {i > 0 && list[i - 1][1] !== '/' && <span className="path-bar-sep">/</span>}
+            <button
+              type="button"
+              className="path-bar-crumb"
+              title={p}
+              aria-current={i === list.length - 1 ? 'location' : undefined}
+              onClick={() => onGo(p)}
+              {...crumb?.(p)}
+            >
+              {name}
+            </button>
+          </Fragment>
+        ))}
+      </nav>
+      {children}
+    </div>
+  );
+}
+
+/** What a list of a folder's entries does with a key: up to the parent
+ * (⌘↑ on macOS, Alt+↑ elsewhere, as file managers go up; Backspace outside
+ * a field), into the folder of the row (⌘↓, Alt+↓); nothing for the
+ * others. */
+export function folderKey(
+  e: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'target'>,
+): 'up' | 'into' | undefined {
+  const mod = isMac ? e.metaKey && !e.altKey : e.altKey && !e.metaKey;
+  if (mod && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowUp') return 'up';
+  if (mod && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowDown') return 'into';
+  const field = e.target instanceof Element && !!e.target.closest('input, textarea, [contenteditable]');
+  if (e.key === 'Backspace' && !field && !e.metaKey && !e.ctrlKey && !e.altKey) return 'up';
+  return undefined;
+}
+
+/** A folder of a machine as listed: its path as the machine resolved it,
+ * its entries (folders first, then by name), or why it could not be
+ * listed; nothing while it is listed. */
+export interface Folder {
+  path: string;
+  entries?: RemoteStat[];
+  error?: string;
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+/** Lists dir on machine m whenever it changes (again when reload changes). */
+export function useFolder(m: string, dir: string, reload = 0): Folder {
+  const [folder, setFolder] = useState<Folder>({ path: dir });
+  useEffect(() => {
+    if (!dir) return setFolder({ path: dir, entries: [] });
+    const ac = new AbortController();
+    setFolder({ path: dir });
+    listDir(m, dir, ac.signal)
+      .then((d) => {
+        if (ac.signal.aborted) return;
+        const entries = [...d.entries].sort((a, b) => (a.is_dir !== b.is_dir ? (a.is_dir ? -1 : 1) : collator.compare(a.name, b.name)));
+        setFolder({ path: d.dir.path || dir, entries });
+      })
+      .catch((e: Error) => !ac.signal.aborted && setFolder({ path: dir, error: e.message }));
+    return () => ac.abort();
+  }, [m, dir, reload]);
+  return folder;
+}

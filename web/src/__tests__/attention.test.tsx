@@ -36,7 +36,13 @@ beforeEach(async () => {
   hub = new FakeHub();
   hub.machine(
     'm',
-    [FakeHub.term('d', { agent: 'claude', agent_status: 'done' }), FakeHub.term('w', { agent: 'codex', agent_status: 'working' })],
+    [
+      FakeHub.term('d', { agent: 'claude', agent_status: 'done' }),
+      FakeHub.term('w', { agent: 'codex', agent_status: 'working' }),
+      // A terminal of the core in none of the panes: another app's (an
+      // herdr app run in a terminal) or one `hc run` started.
+      FakeHub.term('elsewhere', { agent: 'claude', agent_status: 'done' }),
+    ],
     {
       version: 2,
       workspaces: [
@@ -80,7 +86,7 @@ afterEach(() => {
 });
 
 describe('the attention list', () => {
-  it("orders plugins' panes among the terminals' agents, terminals first within a status", () => {
+  it("orders plugins' panes among the terminals' agents, terminals first within a status, the terminals of none of the panes left out", () => {
     const list = attentionList();
     expect(list.map((i) => [i.terminal, i.status])).toEqual([
       ['view:v1', 'blocked'],

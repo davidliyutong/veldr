@@ -50,6 +50,7 @@ Non-goals: arbitrary docking of panes; floating panes.
 - Everything named is renamed in place (a double click, its menu or a binding); a single click only focuses. Pane names are the terminal's `name` label, tab and workspace names are in the layout document.
 - Tabs, workspaces or machines are selected together with ⌘/Ctrl-click and Shift-click (`web/src/state/multiSelect.ts`). Read-only mode and zoomed panes offer no drag, rename or mutating buttons.
 - With Cmd held (Alt on Windows and Linux), two fingers moved left or right on a trackpad pick a tab of the workspace shown, in the bar's order, as a swipe up and down picks a sidebar tool, with the same steps, ends and release, its direction set by **Tab swipe direction** (`layout.swipeTabs`; [27](27-plugins.md), `web/src/swipe.ts`). The bar marks the tab picked, with a note under it (`web/src/components/TabSwitcher.tsx`); the tab is selected once, when the key is released, so the tabs gone through are neither shown nor visited by **Go Back**, and Escape leaves the tab shown as it was. A workspace of one tab takes no swipe.
+- With the pointer over the left sidebar, the same swipe up and down picks a workspace of its list instead, in the list's order across machines (those folded left out), its direction set by **Up and down swipe direction** (`layout.swipeTools`). The list marks the row picked and scrolls it into view, with a note under it (`web/src/components/Sidebar.tsx`); the workspace is selected once, when the key is released, and Escape leaves the one shown as it was. A list of one workspace takes no swipe.
 
 ### Pane history
 
@@ -76,6 +77,7 @@ The model, files and API are in [13](13-settings-and-appearance.md); key syntax,
 `desktop/src/menu.ts`, `web/src/desktop.ts`; the menu in [16](16-desktop-packaging.md).
 
 - The desktop app owns its keys, so it has direct shortcuts: on macOS those of Terminal.app, iTerm, Chrome and VS Code; on Windows and Linux `ctrl+shift` keys as terminal emulators use, since `ctrl+w` deletes a word in shells. `cmd+w` closes the focused pane, not the tab, as Ghostty and iTerm close the focused split.
+- While a dialog or the palette is open, Close Pane and Close Tab (`cmd+w`, `cmd+shift+w`, or the keys they are bound to) close the dialog on top instead, as a Mac closes its settings window, also from its fields (the page takes the key before the dialog, `handleDialogKey` in `keymap.ts`) and from the menu; no pane closes (`web/src/dialogClose.ts`: each dialog closes as its Cancel or Escape does).
 - The page matches every key itself and cancels the keys it runs, so a key runs once; the menu acts only on keys the page left (on macOS; on Windows and Linux it registers none). Keys editors use (`cmd+z`, `cmd+f`…) stay theirs, and VS Code keeps its own ([05](05-vscode-panes.md)).
 
 ## Alternatives considered

@@ -76,7 +76,7 @@ The adapters implement `features/chat/machine/adapter.ts` and are given to the h
 
 ### Wire compatibility
 
-agentproto, herdr-core's protocol, the chat host's protocol and yamux (hashicorp/yamux's semantics) stay wire-compatible across releases. A machine running a node of an earlier release gets this build when a hub connects, and its node takes over on the same node protocol, socket and lock ([39](39-nodes.md)); databases and files of earlier releases (the terminal history's and chat host's databases, AI usage's cost cache, the vault's link) are read as they are.
+agentproto, herdr-core's protocol, the chat host's protocol and yamux (hashicorp/yamux's semantics) stay wire-compatible across releases. A machine running a node of an earlier release gets this build when a hub connects, installed while the hub works through the earlier build, and its node takes over on the same node protocol, socket and lock ([39](39-nodes.md#upgrades-without-interruption)); databases and files of earlier releases (the terminal history's and chat host's databases, AI usage's cost cache, the vault's link) are read as they are.
 
 ### HTTP and file conventions
 

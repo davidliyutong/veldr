@@ -90,7 +90,6 @@ export const composerZhCN: Record<keyof typeof composerEn, string> = {
   'conversation.attach.tooManyFiles': '一条消息最多附加 {n} 个文件。',
   'conversation.attach.promptTooLarge': '一条消息连同图片最多 {max}。',
   'conversation.filePicker.title': '附加文件',
-  'conversation.filePicker.up': '上一级文件夹',
   'conversation.filePicker.home': '工作区文件夹',
   'conversation.filePicker.hidden': '显示或隐藏隐藏文件',
   'conversation.filePicker.filter': '筛选文件…',

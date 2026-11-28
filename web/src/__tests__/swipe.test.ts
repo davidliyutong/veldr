@@ -3,7 +3,8 @@
 // swipeSteps.ts): steps by distance either way while the modifier is held,
 // momentum that steps no further, a mouse's notches a step each; up and
 // down the sidebar's tools in a list beside the rail, left and right the
-// tabs marked on the bar, from the first event; the pick taken on release
+// tabs marked on the bar, from the first event; with the pointer over the
+// left sidebar, up and down its workspaces; the pick taken on release
 // (or after a pause) and dropped with Escape, nothing selected before then,
 // the ends where it stops, a tick of the desktop app's trackpad per step;
 // each direction's way through the items set by layout.swipeTools and
@@ -184,6 +185,7 @@ describe('the swipe', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     document.querySelector('.modal-backdrop')?.remove();
+    document.querySelector('.sidebar')?.remove();
     useStore.setState({ railOrder: [], hiddenRailPanels: [], panel: undefined, lastPanel: undefined, machineId: undefined });
     useTerms.setState({ machines: {} });
     useSettings.setState({ values: {} });
@@ -342,6 +344,93 @@ describe('the swipe', () => {
       expect(useSwipe.getState().target).toBeUndefined();
     });
   });
+  describe('through the workspaces, up and down over the left sidebar', () => {
+    /** The left sidebar's list: rows of the workspaces of machines a and b,
+     * a's second shown; selectWorkspace is recorded. */
+    function sidebar(
+      rows: [string, string][] = [
+        ['a', 'w1'],
+        ['a', 'w2'],
+        ['b', 'w3'],
+      ],
+      shown = 'w2',
+    ) {
+      const side = document.createElement('aside');
+      side.className = 'sidebar';
+      for (const [m, ws] of rows) {
+        const r = document.createElement('div');
+        r.className = `ws-item${ws === shown ? ' selected' : ''}`;
+        r.dataset.m = m;
+        r.dataset.wsId = ws;
+        side.append(r);
+      }
+      document.body.append(side);
+      const picks: string[] = [];
+      vi.spyOn(actions, 'selectWorkspace').mockImplementation((m, ws) => void picks.push(`${m}/${ws}`));
+      return { side, picks };
+    }
+    /** A wheel event over el with the modifier held, 16 ms after the last. */
+    const over = (el: Element, deltaY: number) => {
+      const ev = new WheelEvent('wheel', { deltaY, cancelable: true, ...mod });
+      Object.defineProperty(ev, 'target', { value: el });
+      return { ev, taken: onSwipeWheel(ev, (now += 16)) };
+    };
+    const scroll = (el: Element, n: number, dir = 1) => {
+      for (let i = 0; i < n; i++) over(el, 4 * dir);
+    };
+
+    it('picks the workspaces of the list across machines from the one shown, and selects the last one on release', () => {
+      const { side, picks } = sidebar();
+      const row = side.firstElementChild!;
+      const first = over(row, 2);
+      expect(first.taken).toBe(true);
+      expect(first.ev.defaultPrevented).toBe(true);
+      expect(useSwipe.getState()).toMatchObject({ target: 'workspace', ids: ['a\nw1', 'a\nw2', 'b\nw3'], index: 1, open: true });
+      scroll(row, 6);
+      expect(pick()).toBe('b\nw3');
+      expect(haptic).toHaveBeenCalledTimes(1);
+      scroll(row, 10);
+      expect(pick()).toBe('b\nw3');
+      scroll(row, 6 + 10, -1);
+      expect(pick()).toBe('a\nw1');
+      expect(picks).toEqual([]);
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(picks).toEqual(['a/w1']);
+      // The right sidebar's tool stays as it was.
+      expect(useStore.getState().panel).toBe('git');
+    });
+
+    it('back to the one shown, or Escape, selects nothing; elsewhere the swipe picks a tool, and a list of one is no swipe', () => {
+      const { side, picks } = sidebar();
+      scroll(side, 7);
+      scroll(side, 7, -1);
+      expect(pick()).toBe('a\nw2');
+      endSwipe(true);
+      pause();
+      scroll(side, 7);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      expect(picks).toEqual([]);
+      pause();
+      move(7);
+      expect(useSwipe.getState().target).toBe('panel');
+      endSwipe(false);
+      pause();
+      side.remove();
+      const one = sidebar([['a', 'w1']], 'w1').side;
+      expect(over(one, 40).taken).toBe(false);
+      expect(useSwipe.getState().target).toBeUndefined();
+    });
+
+    it('goes the way of layout.swipeTools', () => {
+      const { side, picks } = sidebar();
+      directions('reversed', 'standard');
+      scroll(side, 7);
+      expect(pick()).toBe('a\nw1');
+      endSwipe(true);
+      expect(picks).toEqual(['a/w1']);
+    });
+  });
+
   describe('its direction', () => {
     it('is standard or reversed as set, and automatic is standard on macOS only', () => {
       expect([swipeSign('standard'), swipeSign('reversed')]).toEqual([1, -1]);

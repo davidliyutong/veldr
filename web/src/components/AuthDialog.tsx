@@ -6,6 +6,7 @@ import { TermPane, type TermLink } from '../vt/pane';
 import type { AttachOptions, StreamHandler } from '../term/connection';
 import { t } from '../i18n';
 import { openChannel } from '../lib/transport';
+import { useClosable } from '../dialogClose';
 
 /** A PTY on the hub host behind a WebSocket, as a terminal's stream: the
  * output in messages, input sent as it is. The PTY gets its size when it
@@ -47,6 +48,7 @@ export function AuthDialog() {
   const label = useStore((s) => (s.auth ? s.machines[s.auth]?.label : undefined));
   const status = useStore((s) => (s.auth ? s.machines[s.auth]?.status : undefined));
   const close = () => useStore.getState().openAuth(undefined);
+  useClosable(close, !!m);
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);

@@ -18,6 +18,7 @@ import type { CommandDef } from './plugins/api';
 import { commandOfOffPlugin, pluginCommand } from './plugins/registry';
 import { useFrames, windowFocused } from './codeFrames';
 import { terms } from './state/terms';
+import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 
 /** Where a key is pressed: the main UI (terminal), a terminal of it
  * (shell), a VS Code pane, or a dialog. */
@@ -162,6 +163,19 @@ export function handleKey(ev: KeyboardEvent, ctx: KeyContext = keyContext()): bo
       runCommand(step.result.command);
       return true;
   }
+}
+
+/** While a dialog is open, closes it on a key of Close Pane or Close Tab
+ * (dialogClose.ts), wherever in the dialog it is pressed, a field
+ * included: used in the capture phase, before the dialog's own handlers. */
+export function handleDialogKey(ev: KeyboardEvent): boolean {
+  if (ev.type !== 'keydown' || pending || modifierKeys.has(ev.key) || keyContext() !== 'dialog') return false;
+  const stroke = strokeOf(ev);
+  if (!stroke || !bindings().some((b) => b.key === stroke && CLOSE_COMMANDS.has(b.command) && applies(b.when, 'terminal'))) return false;
+  if (!closeTopDialog()) return false;
+  ev.preventDefault();
+  ev.stopPropagation();
+  return true;
 }
 
 /** The commands whose keys the app takes before Monaco editors and pane

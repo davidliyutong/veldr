@@ -96,7 +96,6 @@ export const composerEn = {
   'conversation.attach.tooManyFiles': 'A message takes at most {n} attached files.',
   'conversation.attach.promptTooLarge': 'A message takes at most {max} with its images.',
   'conversation.filePicker.title': 'Attach Files',
-  'conversation.filePicker.up': 'Parent folder',
   'conversation.filePicker.home': 'Workspace folder',
   'conversation.filePicker.hidden': 'Toggle hidden files',
   'conversation.filePicker.filter': 'Filter files…',

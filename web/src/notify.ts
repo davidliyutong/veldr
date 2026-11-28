@@ -267,9 +267,11 @@ export function notifyAgent(m: string, ev: AgentStatusEvent, sound: boolean) {
   const pane = notifiedPane(m, ev);
   const chatId = !ev.terminal && typeof ev.chat === 'string' && ev.chat ? ev.chat : undefined;
   const key = pane ? `${m}|${pane}` : chatId ? `${m}|chat:${chatId}` : undefined;
-  // A muted tab or workspace makes no sound and no notification.
+  // A muted tab or workspace makes no sound and no notification, nor does a
+  // terminal that is none of the machine's panes.
   const layout = useTerms.getState().machines[m]?.layout;
   if (pane && layout && L.paneMuted(layout, pane)) return;
+  if (ev.terminal && L.unplaced(layout, ev.terminal)) return;
   if (ev.agent_status === 'blocked' && key && !firstBlocked(key, Date.now())) return;
   // Where the agent is: its machine, workspace and tab.
   const label = [s.machines[m]?.label ?? m, pane && terminalPlace(m, pane)].filter(Boolean).join(' · ');
@@ -378,7 +380,7 @@ export function updateBadge(force = false) {
   for (const id of s.order) {
     const layout = tm[id]?.layout;
     for (const r of Object.values(tm[id]?.terminals ?? {})) {
-      if (agentStatus(r) === 'blocked' && !(layout && L.paneMuted(layout, r.address))) blocked++;
+      if (agentStatus(r) === 'blocked' && !L.unplaced(layout, r.address) && !(layout && L.paneMuted(layout, r.address))) blocked++;
     }
     for (const { key, view } of layout ? L.layoutViews(layout) : []) {
       if (viewStatus(id, view) === 'blocked' && !(layout && L.paneMuted(layout, key))) blocked++;

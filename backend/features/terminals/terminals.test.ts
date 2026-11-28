@@ -741,7 +741,7 @@ test('a node of an earlier release, which cannot stage vault env, starts the ter
   const res = await c.call(1, 'terminal.run', { workspace: 'ws-42', argv: ['/bin/sh'], env: { CLIENT_X: '1' } });
   expect(res.error).toBeUndefined();
   const params = r.sim.core!.calls.find((x) => x.method === 'terminal.run')!.params as Record<string, unknown>;
-  expect(params.argv).toEqual(['/bin/sh']);
+  expect(params.argv).toEqual(['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET', '/bin/sh']);
   expect(params.env).toEqual({
     CLIENT_X: '1',
     DISPLAY: ':99',

@@ -43,6 +43,15 @@ export type DialogRequest =
     }
   | { kind: 'download'; m: string; dir: string; resolve(v: undefined): void }
   | {
+      kind: 'saveAs';
+      m: string;
+      /** The folder it starts in, and the name it offers. */
+      dir: string;
+      name: string;
+      /** The new file's path, or undefined when cancelled. */
+      resolve(path: string | undefined): void;
+    }
+  | {
       kind: 'unsaved';
       /** The files with unsaved changes, and where each is. */
       files: { name: string; place: string }[];
@@ -173,34 +182,12 @@ export function downloadDialog(m: string, dir: string): Promise<undefined> {
   return new Promise((resolve) => show({ kind: 'download', m, dir, resolve }));
 }
 
-/** Splits a typed path into the directory to list and the name prefix to
- * match: "~/src/we" → ["~/src", "we"], "/opt/" → ["/opt", ""]. */
-export function completionParts(value: string): [dir: string, prefix: string] {
-  const i = value.lastIndexOf('/');
-  if (i < 0) return [value === '~' ? '~' : '', value === '~' ? '' : value];
-  return [value.slice(0, i) || '/', value.slice(i + 1)];
+/** Asks where on machine m a new file goes: a folder (starting at dir) and
+ * a name (offering name); resolves with its path, undefined when
+ * cancelled. Whether a file is there already is the caller's to ask. */
+export function saveAsDialog(m: string, dir: string, name: string): Promise<string | undefined> {
+  return new Promise((resolve) => show({ kind: 'saveAs', m, dir, name, resolve }));
 }
 
-/** A path the way the machine's agent reads it: "~" and "~/x" from home,
- * a relative path below home, an absolute one as it is (without trailing
- * slashes). Used when the machine's answer carries no path. */
-export function expandPath(path: string, home: string): string {
-  const p = path.length > 1 ? path.replace(/\/+$/, '') || '/' : path;
-  if (p.startsWith('/')) return p;
-  const h = home.length > 1 ? home.replace(/\/+$/, '') : home;
-  if (p === '~') return h;
-  return `${h === '/' ? '' : h}/${p.startsWith('~/') ? p.slice(2) : p}`;
-}
-
-/** What a failed listing of a typed folder says: the path is not there, it
- * is not a folder, the user may not read it, or the failure tells nothing
- * about the path (a lost connection). */
-export function folderProblem(err: unknown): FolderProblem | undefined {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/not a directory/i.test(msg)) return 'file';
-  if (/permission denied/i.test(msg)) return 'denied';
-  if (/no such file|not exist/i.test(msg)) return 'missing';
-  return undefined;
-}
-
-export type FolderProblem = 'missing' | 'file' | 'denied';
+// The typed folders' helpers, shared by every folder control (lib/paths.ts).
+export { completionParts, expandPath, folderProblem, type FolderProblem } from './lib/paths';

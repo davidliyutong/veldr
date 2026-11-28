@@ -4,7 +4,7 @@
 // synchronously without pulling Monaco, charts, syntax highlighters or feature
 // panels into the initial JS entry bundle.
 import { createElement, lazy } from 'react';
-import { Activity, FileDiff, FilePen, Files, GitBranch, GitGraph, Globe, History, KeyRound, TextSearch } from 'lucide-react';
+import { Activity, FileDiff, FilePen, Files, GitBranch, GitGraph, Globe, History, KeyRound, StickyNote, TextSearch } from 'lucide-react';
 import { actions, current } from '../actions';
 import { t } from '../i18n';
 import { useStore } from '../state/store';
@@ -106,7 +106,10 @@ const filesPlugin = lazyPlugin(
         directory: (_m, v) => (typeof v.path === 'string' && v.path ? parentOf(v.path) : undefined),
         preview: (_m, v) => v.preview === true,
       },
+      // A scratchpad (files/scratch.ts).
+      scratch: { icon: StickyNote, title: () => t('files.scratch.title') },
     },
+    newTabItems: [{ id: 'scratch', title: 'files.scratch.title', icon: StickyNote }],
   },
   // Load git in parallel before files resolves so file-tree decorations,
   // useShownDirs listeners and editor quick-diff providers are registered

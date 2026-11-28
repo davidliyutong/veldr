@@ -67,6 +67,9 @@ export function withView(m: string, pane: string, fn: (h: ViewHandle) => void, m
 export interface UnsavedGuard {
   name: string;
   save(): Promise<boolean>;
+  /** Its text outlives the page (a scratchpad's, in the browser's storage):
+   * closing its pane asks, leaving the page or quitting does not. */
+  kept?: boolean;
 }
 
 const guards = new Map<string, UnsavedGuard>();
@@ -87,12 +90,15 @@ export function onUnsavedChange(fn: () => void): () => void {
   return () => unsavedListeners.delete(fn);
 }
 
-/** Every pane of the page with unsaved changes: its machine and key. */
+/** Every pane of the page with unsaved changes that leaving the page would
+ * lose (not kept): its machine and key. */
 export function allUnsaved(): (UnsavedGuard & { m: string; pane: string })[] {
-  return [...guards].map(([k, g]) => {
-    const [m, pane] = k.split('\n');
-    return { ...g, m, pane };
-  });
+  return [...guards]
+    .filter(([, g]) => !g.kept)
+    .map(([k, g]) => {
+      const [m, pane] = k.split('\n');
+      return { ...g, m, pane };
+    });
 }
 
 /** The panes of m among panes with unsaved changes. */
@@ -100,5 +106,6 @@ export function unsavedPanes(m: string, panes: readonly string[]): UnsavedGuard[
   return panes.flatMap((p) => guards.get(key(m, p)) ?? []);
 }
 
-/** Whether any pane on the page has unsaved changes. */
-export const anyUnsaved = () => guards.size > 0;
+/** Whether any pane on the page has unsaved changes that leaving the page
+ * would lose. */
+export const anyUnsaved = () => [...guards.values()].some((g) => !g.kept);

@@ -12,6 +12,7 @@ import { match, matchScore } from '../lib/match';
 import { Highlight } from './Highlight';
 import { titleIfCut } from './ContextMenu';
 import { useReturnFocus } from './useDismiss';
+import { useClosable } from '../dialogClose';
 import { revealTop, visibleRange } from '../lib/windowed';
 import { useSize } from '../lib/sizes';
 import { AGENT_KINDS, startArgv } from '../conversation/kinds';
@@ -153,6 +154,8 @@ export function Palette() {
     if (listRef.current) listRef.current.scrollTop = 0;
     setScrollTop(0);
   }, [q, mode]);
+  // Close (Cmd+W) closes it, as Escape does.
+  useClosable(() => setPalette(undefined), !!mode);
   if (!mode) return null;
 
   const close = () => setPalette(undefined);

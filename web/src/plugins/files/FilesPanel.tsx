@@ -26,12 +26,12 @@ import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
 import { TypeAhead, clickSelection, navigationKey, stepId } from '../../components/tree/selection';
 import { FileIcon } from '../../fileIcons';
+import { PathBar } from '../../components/PathBar';
 import { decorationsOf, useDecorationVersion, useShownDirs } from './decorations';
 import {
   baseName,
   collapseAll,
   compileFilter,
-  crumbs,
   filterHighlight,
   filterSearchKey,
   getLastAutoRevealed,
@@ -338,14 +338,6 @@ export function FilesPanel() {
     }
   }, [s.cursor, revealTick, revealTarget, rows, ROW_HEIGHT]);
 
-  // The path's end stays in view: a narrow panel scrolls its start away
-  // (as VS Code's breadcrumbs do) rather than squeezing every name.
-  const crumbsRef = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    const el = crumbsRef.current;
-    if (el) el.scrollLeft = el.scrollWidth;
-  }, [s.root]);
-
   if (!m || !s.root || s.m !== m) return <div className="files-empty muted small">{t('files.noMachine')}</div>;
   const root = s.root;
   const rootDir = s.dirs[root];
@@ -621,25 +613,20 @@ export function FilesPanel() {
   return (
     <div className="files-panel">
       <div className="files-toolbar">
-        <nav ref={crumbsRef} className="files-crumbs" title={root} aria-label={t('files.breadcrumb')}>
-          {crumbs(root, home).map(([p, name], i, all) => (
-            <span key={p} className="files-crumb">
-              <button
-                className="link"
-                title={p}
-                onClick={() => {
-                  setFollow(false);
-                  showRoot(m, p);
-                }}
-                onDragOver={(ev) => onDragOver(ev, { path: p, name, depth: 0, dir: true, expanded: false })}
-                onDrop={(ev) => onDrop(ev, { path: p, name, depth: 0, dir: true, expanded: false })}
-              >
-                {name}
-              </button>
-              {i < all.length - 1 && name !== '/' && <span className="muted">/</span>}
-            </span>
-          ))}
-        </nav>
+        <PathBar
+          className="files-crumbs"
+          path={root}
+          home={home}
+          label={t('files.breadcrumb')}
+          onGo={(p) => {
+            setFollow(false);
+            showRoot(m, p);
+          }}
+          crumb={(p) => ({
+            onDragOver: (ev) => onDragOver(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+            onDrop: (ev) => onDrop(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+          })}
+        />
         <span className="spacer" />
         {!readOnly && (
           <>

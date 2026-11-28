@@ -53,7 +53,8 @@ export interface AttentionItem {
  * (suppressed when a tab or workspace is muted). */
 const isAttentionStatus = (s: AgentStatus | undefined): boolean => s === 'blocked' || s === 'done';
 
-/** Terminals with an agent (or a status their program reports), the
+/** Terminals with an agent (or a status their program reports) that are
+ * panes of their machine's layout (L.unplaced), the
  * plugins' panes with a status, and active/attention-needing plugin
  * conversations without an open pane on every machine followed, by how
  * much they need the user; terminals before panes, panes before unopened
@@ -68,6 +69,7 @@ export function attentionList(): AttentionItem[] {
     for (const r of Object.values(tm[m]?.terminals ?? {})) {
       const status = agentStatus(r);
       if (!isLive(r) || !status || (!agentOf(r) && status === 'idle')) continue;
+      if (L.unplaced(layout, r.address)) continue;
       if (isAttentionStatus(status) && layout && L.paneMuted(layout, r.address)) continue;
       out.push({ m, terminal: r.address, record: r, status });
     }
@@ -665,8 +667,8 @@ export const actions = {
 
   /** Enables or disables a machine (stored by the hub). Disabling a
    * connected machine asks first (and offers to stop its terminal service):
-   * its agent disconnects and VS Code there stops; its programs keep running
-   * there. Already-offline machines disable directly without asking. */
+   * its agent disconnects, while its terminals keep running there.
+   * Already-offline machines disable directly without asking. */
   async setMachineEnabled(m: string, enabled: boolean) {
     const st = useStore.getState().machines[m];
     const machine = st?.label ?? m;
