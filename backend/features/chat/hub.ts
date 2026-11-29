@@ -17,7 +17,11 @@ import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { open } from '#kernel/agent.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
-import { offline } from '#kernel/fail.ts';
+import { failOf, offline } from '#kernel/fail.ts';
+import { LOCAL_ID } from '#kernel/machines/spec.ts';
+import * as chat from '#shared/proto/chatproto/index.ts';
+import * as agentkinds from '#shared/agents/kinds.ts';
+import type { Registry } from '#features/providers/registry.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { Opener } from './hostconn.ts';
 import { ChatSwitchboard } from './switchboard.ts';
@@ -29,6 +33,9 @@ import { settings } from './settings.ts';
 import { DEFAULT_LIMITS, DEFAULT_TIMING, type Limits, type Timing } from './timing.ts';
 
 export interface ChatOptions {
+  /** The AI provider registry (compose.ts): the chat plugin serves its
+   * agent entries' chats and lists their models from the chat hosts. */
+  registry?: () => Registry;
   /** Opens a connection to a machine's chat host; the machine side's open
    * action by default. */
   open?: Opener;
@@ -74,7 +81,6 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       const h = new ChatSwitchboard({
         machines: ctx.machines,
         settings: ctx.settings,
-        readOnly: ctx.readOnly,
         audit: ctx.audit,
         logger: ctx.logger,
         enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
@@ -100,6 +106,37 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       });
       board = h;
       routes(ctx, h, timing, o.workspaceEnv);
+      const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('browser');
+      const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
+      o.registry?.().extend('agent', {
+        caps: (e) => (e.type === 'agent' && kinds.has(e.kind) ? [`chat:${e.kind}`] : []),
+        // The models a machine's chat host lists for the agent (the hub's
+        // own machine unless another is named); refresh starts the host.
+        models: async (e, x) => {
+          if (e.type !== 'agent' || !kinds.has(e.kind) || !on()) return undefined;
+          const m = x.machine ?? LOCAL_ID;
+          if (ctx.machines.get(m)?.state().status !== 'ready') return x.refresh ? Promise.reject(offline()) : { models: [] };
+          try {
+            if (x.refresh) await h.ensureSdk(m, e.kind, x.signal, { retry: true });
+            const res = await h.request(
+              m,
+              { op: chat.Op.Models, kind: e.kind, refresh: x.refresh },
+              { start: x.refresh, agent: x.refresh, signal: x.signal },
+            );
+            return {
+              models: ((res.models ?? []) as unknown as chat.ModelOption[]).map((v) => ({
+                id: v.value,
+                ...(v.name && v.name !== v.value ? { name: v.name } : {}),
+                ...(v.description ? { description: v.description } : {}),
+              })),
+              ...(typeof res.fetchedAt === 'string' ? { fetchedAt: res.fetchedAt } : {}),
+            };
+          } catch (err) {
+            if (!x.refresh) return { models: [] };
+            throw failOf(err);
+          }
+        },
+      });
       ctx.service('watch', (signal) => h.run(signal));
       ctx.onForget((m) => {
         h.forget(m);

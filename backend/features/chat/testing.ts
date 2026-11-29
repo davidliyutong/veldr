@@ -12,6 +12,7 @@ import { write, type Reader } from '#shared/lib/streamio.ts';
 import { Op, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Stream } from '#shared/proto/yamux.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
 import { channelPair, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { toggles } from '#kernel/config/toggles.ts';
@@ -493,7 +494,8 @@ export class TestPage {
 }
 
 export interface RigOptions {
-  readOnly?: boolean;
+  /** Every user's level (admin by default). */
+  level?: Level;
   /** How the hub gets the machines the Agent SDK: offline by default,
    * with a cache of its own. */
   sdk?: Partial<SdkProvisionOptions>;
@@ -559,7 +561,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    readOnly: o.readOnly ?? false,
+    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: discard,
     machines,
     settings: store,
@@ -578,7 +580,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       buffered: 0,
       close: () => {},
     },
-    { client: 'browser', readOnly: false, who: {} },
+    { client: 'browser', level: o.level ?? 'admin', who: {} },
   );
   const stopMachines = running(machines);
   await waitFor('machine gpu', () => machines.get('gpu')!.ready);

@@ -14,8 +14,8 @@
 // sends a chat's commands with command under an id of its own (id), on a
 // subscription of that chat it has, answered by ack with that id, exactly
 // once, also when the subscription ends first; a chatproto Command's own id
-// is the hub's. A read-only hub refuses every command (read_only) and
-// takes attaches.
+// is the hub's. A viewer's page (a user below operate) gets every command
+// refused (forbidden) and takes attaches.
 //
 // The chats' states reach every page through the hub's event channel
 // (/ws) as {t: "plugin", plugin: "chat", m, data: StatesData}; a page that
@@ -27,8 +27,8 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 
 /** The hub's error codes, besides chatproto's and the machine's. */
 export const HubCode = {
-  /** The hub is read-only; commands are refused. */
-  ReadOnly: 'read_only',
+  /** The page's user is below operate; commands are refused. */
+  Forbidden: 'forbidden',
   /** The chat's machine is not connected. */
   Offline: 'offline',
   /** detach of a subscription the page does not have. */

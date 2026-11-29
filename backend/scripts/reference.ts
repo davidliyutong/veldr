@@ -18,6 +18,7 @@ import { Guard } from '#kernel/http/guard.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { FETCH_ASSETS_OPTIONS } from '#features/vscode/fetchassets.ts';
+import { Access } from '#kernel/access/index.ts';
 import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
 import { OPTIONS } from '#hosts/bun/serve.ts';
 
@@ -27,7 +28,7 @@ const settings = new Settings('', { modules });
 const hub = createHub({
   guard: new Guard({ allowedOrigins: [], proxySecret: '', logger: discard }),
   audit: noAudit,
-  readOnly: false,
+  access: new Access(),
   logger: discard,
   machines: new Machines({
     specs: [],
@@ -38,7 +39,7 @@ const hub = createHub({
   settings,
   features,
 });
-hostRoutes(hub, { settings, keybindings: new Keybindings(''), readOnly: false, sshLogin: true, web: null })();
+hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true, web: null })();
 
 const flags = [...new Set([...Object.keys(OPTIONS), ...settingFlags(modules).map((f) => f.name), ...Object.keys(FETCH_ASSETS_OPTIONS)])]
   .filter((f) => f !== 'help')

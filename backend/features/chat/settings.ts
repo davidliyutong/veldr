@@ -2,8 +2,10 @@
 // what the machine's chat host runs and keeps (chatproto's host settings,
 // whose bounds these are), and reach each machine's host with Op.Configure
 // (hostSettings).
-import { bool, defineModule, enumOf, int, stringList, text, type Setting, type Store } from '#kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf, int, text, type Setting, type Store } from '#kernel/config/settings/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { PURPOSES_SECTION, purposeSettings } from '#features/providers/purpose.ts';
+import type { PurposeDecl } from '#features/providers/types.ts';
 
 const section = 'chat';
 
@@ -21,28 +23,33 @@ export const PROVIDER_PERMISSION_MODES: Readonly<Record<ChatProvider, readonly [
   grok: ['inherit', chat.Mode.Default, chat.Mode.AcceptEdits, chat.Mode.Full],
 };
 
-function validModelList(list: string[]): string | undefined {
-  for (const s of list) {
-    if (s.trim() === '' || Buffer.byteLength(s) > 256) return 'model ids must be non-empty strings of at most 256 bytes';
-  }
-  return undefined;
-}
-
-/** chat.model.<kind>'s value for the model chosen last in a chat of the kind
+/** The model a new chat starts with when it is the one chosen last
  * (chat.lastModel.<kind>); no model id begins with "@". */
 export const LAST_MODEL = '@last';
 
+/** Chats with each agent are a purpose of the AI provider registry
+ * (purpose.chat.<kind> = "<kind>/<model>"): '' hides the agent in chats,
+ * an empty model starts with the agent's default, LAST_MODEL with the one
+ * chosen last. Which of the agent's models are shown is the registry
+ * entry's (shared with every other purpose). */
+export const CHAT_PURPOSES: readonly PurposeDecl[] = CHAT_PROVIDERS.map((k, i): PurposeDecl => ({
+  id: `chat.${k}`,
+  plugin: 'chat',
+  needs: `chat:${k}`,
+  order: 10 + i,
+  allowDefault: true,
+  allowLast: true,
+  default: `${k}/`,
+}));
+
 const validModel = (s: string): string | undefined =>
   s === '' || (s.trim() !== '' && Buffer.byteLength(s) <= 256) ? undefined : 'a model id of at most 256 bytes';
-
-const validStartModel = (s: string): string | undefined =>
-  s === LAST_MODEL || !s.startsWith('@') ? validModel(s) : `a model id, or ${LAST_MODEL} for the one chosen last`;
 
 const number = (def: number, min: number, max: number, step: number, order: number) =>
   int({ default: def, min, max, step, scope: 'machine', section, order });
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 72, plugin: 'chat' }],
+  sections: [{ id: section, order: 72, plugin: 'chat' }, PURPOSES_SECTION],
   settings: {
     /** The permission mode a new chat starts in; full only with
      * chat.allowFullAccess. */
@@ -73,32 +80,10 @@ export const settings = defineModule({
         enumOf(PROVIDER_PERMISSION_MODES[k], { default: 'inherit', scope: 'machine', section, group: 'chatModels', order: 80 + i }),
       ]),
     ),
-    /** Per-provider enable switches for Agent Chats (default on). */
-    ...Object.fromEntries(
-      CHAT_PROVIDERS.map((k, i): [string, Setting] => [
-        `chat.providers.${k}`,
-        bool({ default: true, scope: 'app', section, group: 'chatModels', order: 90 + i }),
-      ]),
-    ),
-    /** Per-provider model allowlists for the composer picker (empty = show all). */
-    ...Object.fromEntries(
-      CHAT_PROVIDERS.map((k, i): [string, Setting] => [
-        `chat.visibleModels.${k}`,
-        stringList({ default: [], scope: 'app', section, group: 'chatModels', order: 100 + i, check: validModelList }),
-      ]),
-    ),
-    /** Per-provider model a new chat starts with: '' the agent's default,
-     * LAST_MODEL the one chosen last (chat.lastModel.<kind>), else a model
-     * id. One hidden by chat.visibleModels.<kind> or no longer offered is
-     * passed over for the first shown model the agent offers. */
-    ...Object.fromEntries(
-      CHAT_PROVIDERS.map((k, i): [string, Setting] => [
-        `chat.model.${k}`,
-        text({ default: '', scope: 'app', section, group: 'chatModels', order: 110 + i, check: validStartModel }),
-      ]),
-    ),
+    /** Each agent's chats: on, and the model they start with. */
+    ...purposeSettings(CHAT_PURPOSES),
     /** Per-provider model chosen last in a chat's model picker, kept while
-     * chat.model.<kind> is LAST_MODEL. */
+     * purpose.chat.<kind> is <kind>/@last. */
     ...Object.fromEntries(
       CHAT_PROVIDERS.map((k, i): [string, Setting] => [
         `chat.lastModel.${k}`,
@@ -111,8 +96,8 @@ export const settings = defineModule({
 const MIB = 1 << 20;
 
 /** Keys that affect hostSettings() and require Op.Configure on live chat hosts.
- * Hub/UI-only keys (chat.handoffMaxKB, chat.compactOptions, chat.providers.*,
- * chat.visibleModels.*, chat.model.*, chat.lastModel.*)
+ * Hub/UI-only keys (chat.handoffMaxKB, chat.compactOptions, purpose.chat.*,
+ * chat.lastModel.*)
  * do not affect the host process and should not trigger Op.Configure churn. */
 const HOST_SETTING_KEYS = new Set<string>([
   'chat.permissionMode',

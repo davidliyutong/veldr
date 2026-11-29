@@ -40,7 +40,7 @@ describe('wire', () => {
       '{"t":"detached","sub":"s1","error":{"code":"offline","message":"m"}}',
     );
     expect(ack('k1')).toBe('{"t":"ack","id":"k1"}');
-    expect(ack('k1', { code: HubCode.ReadOnly, message: 'm' })).toBe('{"t":"ack","id":"k1","error":{"code":"read_only","message":"m"}}');
+    expect(ack('k1', { code: HubCode.Forbidden, message: 'm' })).toBe('{"t":"ack","id":"k1","error":{"code":"forbidden","message":"m"}}');
     const st = stateOf({
       id: 'c1',
       kind: 'claude',
@@ -124,7 +124,7 @@ describe('wire', () => {
       upgrading: 503,
       no_terminal_core: 503,
       [chat.Code.UnsafeFolder]: 403,
-      read_only: 403,
+      forbidden: 403,
       offline: 409,
       timeout: 504,
       transport: 502,
@@ -178,7 +178,7 @@ describe('wire', () => {
     ]);
     expect(list('MACHINE_CODES')).toEqual([NOT_RUNNING, 'upgrading', 'no_terminal_core', 'start_failed', 'transport']);
     expect(list('HUB_CODES')).toEqual([
-      HubCode.ReadOnly,
+      HubCode.Forbidden,
       HubCode.Offline,
       HubCode.UnknownSub,
       HubCode.TooMany,
@@ -207,10 +207,13 @@ describe('settings', () => {
     const st = new Settings('', { modules: [settings] });
     expect(hostSettings(st, 'm')).toEqual(chat.defaultHostSettings());
     for (const d of st.defs()) {
+      // Chats with each agent are purposes of the AI provider registry (its section, the hub's scope).
+      if (d.key.startsWith('purpose.chat.')) {
+        expect([d.key, d.scope, d.section]).toEqual([d.key, 'app', 'aiproviders']);
+        continue;
+      }
       const wantScope =
-        /^chat\.(visibleModels|providers|model|lastModel)\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions'
-          ? 'app'
-          : 'machine';
+        /^chat\.lastModel\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions' ? 'app' : 'machine';
       expect([d.key, d.scope, d.section]).toEqual([d.key, wantScope, 'chat']);
     }
     expect(st.get('chat.compactOptions', '')).toBe(false);
@@ -218,22 +221,16 @@ describe('settings', () => {
     // Per-provider visible model allowlists default to empty (= show all),
     // and per-provider permission modes default to 'inherit'.
     for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {
-      expect(st.get(`chat.visibleModels.${k}`, '')).toEqual([]);
       expect(st.get(`chat.permissionMode.${k}`, 'm')).toBe('inherit');
+      // On, with the agent's own default model; '' hides the agent in chats.
+      expect([st.get(`purpose.chat.${k}` as never, ''), st.get(`chat.lastModel.${k}`, '')]).toEqual([`${k}/`, '']);
     }
-    st.set('chat.visibleModels.claude', '', ['claude-sonnet-4-6', 'claude-opus-4-6']);
-    expect(st.get('chat.visibleModels.claude', '')).toEqual(['claude-sonnet-4-6', 'claude-opus-4-6']);
-    expect(() => st.set('chat.visibleModels.claude', '', [''])).toThrow();
-    // The model a new chat starts with: the agent's default (''), the one
-    // chosen last ('@last'), else a model id; no other '@' value.
-    for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {
-      expect([st.get(`chat.model.${k}`, ''), st.get(`chat.lastModel.${k}`, '')]).toEqual(['', '']);
-    }
-    st.set('chat.model.claude', '', '@last');
-    st.set('chat.model.codex', '', 'gpt-6-luna');
+    st.set('purpose.chat.claude', '', 'claude/@last');
+    st.set('purpose.chat.codex', '', 'codex/gpt-6-luna');
+    st.set('purpose.chat.agy', '', '');
     st.set('chat.lastModel.claude', '', 'opus');
-    expect(() => st.set('chat.model.claude', '', '@first')).toThrow();
-    expect(() => st.set('chat.model.claude', '', ' ')).toThrow();
+    expect(() => st.set('purpose.chat.claude', '', 'claude/@first')).toThrow();
+    expect(() => st.set('purpose.chat.claude', '', 'no slash')).toThrow();
     expect(() => st.set('chat.lastModel.claude', '', 'x'.repeat(257))).toThrow();
     expect(hostSettings(st, 'm')).toEqual(chat.defaultHostSettings());
     st.set('chat.permissionMode', 'gpu', chat.Mode.Full);

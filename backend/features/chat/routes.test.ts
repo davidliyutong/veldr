@@ -52,7 +52,7 @@ describe('routes', () => {
       'GET /api/m/:id/p/chat/export',
       'GET /api/m/:id/p/chat/events',
     ]);
-    const ro = await start({ readOnly: true });
+    const ro = await start({ level: 'view' });
     const { problems, checked } = await checkGuarded(r as unknown as TestHub, ro as unknown as TestHub, { machine: 'gpu' });
     expect(problems).toEqual([]);
     expect(checked.length).toBe(16);
@@ -208,8 +208,8 @@ describe('routes', () => {
   });
 
   // A GET route (which a browser sends without Origin from any page) never
-  // starts the machine's chat host, nor does a read-only hub: they answer
-  // not_running; a read-only hub asks no agent's program.
+  // starts the machine's chat host: it answers not_running; a viewer's asks
+  // no agent's program.
   test('a GET starts no host', async () => {
     const r = await start();
     r.host.running = false;
@@ -220,14 +220,14 @@ describe('routes', () => {
     expect(r.host.running).toBe(false);
     expect(r.host.requests).toEqual([]);
 
-    const ro = await start({ readOnly: true });
-    expect(await ro.call('GET', m('agents'))).toMatchObject([403, { error: 'read_only' }]);
+    const ro = await start({ level: 'view' });
+    expect(await ro.call('GET', m('agents'))).toMatchObject([403, { error: 'forbidden' }]);
     expect(ro.host.opens).toEqual([]);
   });
 
-  // A read-only hub leaves out the agents' standard error, which may tell
+  // A viewer gets chats without the agents' standard error, which may tell
   // what their environment holds, and starts no host.
-  test('read-only redacts', async () => {
+  test('a viewer gets chats redacted', async () => {
     const id = chat.newChatID();
     const failed = testChat({
       id,
@@ -237,7 +237,7 @@ describe('routes', () => {
     });
     const rw = await start({ host: (h) => h.chats.set(id, failed) });
     expect(JSON.stringify((await rw.call('GET', m('chats')))[1])).toContain('TOKEN=secret');
-    const ro = await start({ readOnly: true, host: (h) => h.chats.set(id, failed) });
+    const ro = await start({ level: 'view', host: (h) => h.chats.set(id, failed) });
     const text = JSON.stringify((await ro.call('GET', m('chats')))[1]);
     expect(text).not.toContain('TOKEN');
     expect(text).toContain('start_failed');
@@ -642,7 +642,7 @@ describe('routes', () => {
     expect(f.count(chat.Op.Sessions)).toBe(beforeSess + 2);
   });
 
-  test('events route validates bounds, pages before/after, redacts in read-only, and never starts host', async () => {
+  test('events route validates bounds, pages before/after, redacts for a viewer, and never starts host', async () => {
     const id = chat.newChatID();
     const evs: chat.Event[] = [
       { seq: 1, t: chat.EventType.User, content: [{ type: 'text', text: 'one' }] },
@@ -692,9 +692,9 @@ describe('routes', () => {
     expect(await r.call('GET', m(`events?chat=${id}&before=4`))).toMatchObject([409, { error: 'not_running' }]);
     expect(r.host.running).toBe(false);
 
-    // Read-only hub redacts stderr from paged events.
+    // A viewer gets paged events without stderr.
     const ro = await start({
-      readOnly: true,
+      level: 'view',
       host: (h) => {
         h.chats.set(id, testChat({ id, kind: 'claude', seq: 4 }));
         h.events.set(id, evs);

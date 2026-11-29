@@ -46,6 +46,9 @@ const pageID = (s: string) => s !== '' && bytes(s) <= MAX_PAGE_ID;
 
 export interface PageDeps {
   board: ChatSwitchboard;
+  /** The page's user is below operate (kernel/access): it reads, redacted,
+   * starts nothing on the machine and sends no command. */
+  viewOnly: boolean;
   /** Writes an audit record of the page's user. */
   audit: (event: string, fields: AuditFields) => void;
   now: () => number;
@@ -293,8 +296,8 @@ export class ChatPage {
       // Nothing of it is audited: it names no chat.
       return this.ack(m.id, { code: chat.Code.BadRequest, message: 'a command names a machine and a chat' });
     let rec = auditOf(m.m, m.chat, cmd);
-    if (this.d.board.readOnly) {
-      const e = { code: HubCode.ReadOnly, message: 'read-only mode' };
+    if (this.d.viewOnly) {
+      const e = { code: HubCode.Forbidden, message: 'not allowed' };
       rec ??= { event: `chat.${cmd.op}`, fields: { plugin: 'chat', machine: m.m, chat: m.chat } };
       this.audit(rec, e);
       return this.ack(m.id, e);
@@ -469,18 +472,18 @@ export class Sub {
     const board = pg.d.board;
     const signal = this.ac.signal;
     // The connection lives with the subscription. A prompt on it may start
-    // the chat's agent: the host takes the machine's settings first.
+    // the chat's agent: the host takes the machine's settings first. A
+    // viewer who may not change the chat starts nothing on the machine: no
+    // host, no catch-up of what its session did in a terminal.
+    const viewOnly = pg.d.viewOnly;
     let c: HostConn;
     try {
-      c = await board.connect(this.m, { start: true, agent: true, signal });
+      c = await board.connect(this.m, { start: !viewOnly, agent: !viewOnly, signal });
     } catch (e) {
       return signal.aborted ? undefined : asChatError(e);
     }
     this.conn = c;
     try {
-      // A reader who may not change the chat starts nothing on the machine:
-      // no catch-up of what its session did in a terminal.
-      const readOnly = board.readOnly;
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -494,7 +497,7 @@ export class Sub {
           ...(this.from ? { from: this.from } : {}),
           ...(!this.from && this.tail ? { tail: this.tail } : {}),
           ...(!this.from && this.around ? { around: this.around } : {}),
-          ...(readOnly ? { noCatchUp: true } : {}),
+          ...(viewOnly ? { noCatchUp: true } : {}),
         });
       } catch (e) {
         if (signal.aborted) return undefined;
@@ -507,13 +510,13 @@ export class Sub {
       // it (a chat of another build's host, a version gone unused), unless
       // it failed to lately.
       const kind = (res.chat as { kind?: unknown } | undefined)?.kind;
-      if (typeof kind === 'string')
+      if (typeof kind === 'string' && !viewOnly)
         board
           .ensureSdk(this.m, kind, AbortSignal.any([signal, AbortSignal.timeout(pg.d.timing.sdkMs)]), { audit: pg.d.audit })
           .catch((e: unknown) => {
             if (!signal.aborted) pg.d.board.o.logger(`chat: the Agent SDK on ${this.m}: ${asChatError(e).message}`);
           });
-      const it = res.chat && readOnly ? chat.redactedChat(res.chat as unknown as chat.Chat) : (res.chat ?? undefined);
+      const it = res.chat && viewOnly ? chat.redactedChat(res.chat as unknown as chat.Chat) : (res.chat ?? undefined);
       const win =
         res.replayFrom || res.replayTo || res.hasLater
           ? {
@@ -544,7 +547,7 @@ export class Sub {
           this.acked(typeof head.id === 'string' ? head.id : '', readError(head.error));
           continue;
         }
-        if (readOnly && text.includes('"stderr"')) text = chat.line(chat.redactedEvent(head as unknown as chat.Event)).slice(0, -1);
+        if (viewOnly && text.includes('"stderr"')) text = chat.line(chat.redactedEvent(head as unknown as chat.Event)).slice(0, -1);
         if (this.gone) continue;
         pg.enqueue(prefix + text + '}', this);
         const [n, b] = pg.share();

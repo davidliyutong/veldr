@@ -135,6 +135,8 @@ export interface HubStart {
   agentDir?: string;
   /** Directories with code-server releases and extensions (offline). */
   seedDirs?: string[];
+  /** Optional directory containing Hub-only native AI runtime executables. */
+  aiRuntimeDir?: string;
 }
 
 /** The main process's messages to the hub; request and channel carry a

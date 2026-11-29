@@ -1,0 +1,1262 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, test } from 'bun:test';
+import { Op, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { openShared } from '#shared/store/index.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
+import { Fail } from '#kernel/fail.ts';
+import { closeStream } from '#kernel/machines/transport/session.ts';
+import { createHub } from '#kernel/hub.ts';
+import { Guard } from '#kernel/http/guard.ts';
+import { hubModules } from '#kernel/config/registry.ts';
+import { Settings } from '#kernel/config/settings/index.ts';
+import { agentDialer, checkGuarded, localSpec, memoryAudit, running, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import { discard } from '#shared/lib/log.ts';
+import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
+import { aiFeature, type AiOptions } from './hub.ts';
+import { RUNTIME_ABI_VERSION, type CatalogModel } from './models/catalog.ts';
+import type { RuntimeInstallStatus } from './native/runtime-manager.ts';
+import type { SubscriptionRunner } from './providers/subscription.ts';
+import { fimSessionKey } from './routes.ts';
+import { AiStore, MemoryAiStore, type AiPersistence } from './store.ts';
+import { WorkerAiStore } from './store-worker.ts';
+import { AI_PURPOSES } from './settings.ts';
+import { providersFeature } from '#features/providers/hub.ts';
+import { MemoryModelCache } from '#features/providers/modelcache.ts';
+import type { Registry } from '#features/providers/registry.ts';
+
+/** The model each kind of provider a test names runs by default. */
+const DEFAULT_MODELS: Record<string, string> = {
+  openai: 'gpt-4.1-mini',
+  anthropic: 'claude-haiku-4-5',
+  local_llama: 'qwen2.5-1.5b-instruct',
+};
+
+/** A test's providers as the registry's entries and the tasks' purposes:
+ * ai.<task>.provider (openai, anthropic, sub_<kind>, local_llama) and
+ * ai.<task>.model name what purpose.ai.<task> holds; keys names each API
+ * provider's key; ai.complete.enabled and ai.speech.enabled choose the
+ * local engine's models. */
+function applyProviders(reg: Registry, st: Settings, settings: Record<string, string | boolean>, keys: Record<string, string>) {
+  for (const type of ['openai', 'anthropic'] as const) {
+    const used = Object.values(settings).includes(type) || keys[type];
+    if (!used || reg.get(type)) continue;
+    const e = reg.create({ type, name: type, ...(keys[type] ? { apiKey: keys[type] } : {}) });
+    if (e.id !== type) throw new Error(`test provider ${type} got id ${e.id}`);
+  }
+  for (const [k, v] of Object.entries(settings)) {
+    const m = /^ai\.(commit|review|explain|translate|polish)\.provider$/.exec(k);
+    if (m) {
+      const task = m[1]!;
+      const model = String(settings[`ai.${task}.model`] ?? '');
+      const p = String(v);
+      const value =
+        p === 'none'
+          ? ''
+          : p.startsWith('sub_')
+            ? `${p.slice(4)}/${model}`
+            : p === 'local_llama'
+              ? `local/${model || DEFAULT_MODELS.local_llama}`
+              : `${p}/${model || DEFAULT_MODELS[p]}`;
+      st.set(`purpose.ai.${task}`, '', value);
+    } else if (k === 'ai.complete.enabled') {
+      st.set('purpose.ai.complete', '', v ? 'local/qwen2.5-coder-1.5b-fim' : '');
+    } else if (k === 'ai.speech.enabled') {
+      st.set('purpose.ai.speech', '', v ? 'local/sensevoice-int8' : '');
+    } else if (!/^ai\.(commit|review|explain|translate|polish)\.model$/.test(k)) {
+      st.set(k, '', v);
+    }
+  }
+}
+
+function makeStubRuntime(initial: RuntimeInstallStatus['state'] = 'not_installed'): NonNullable<AiOptions['runtime']> {
+  let state: RuntimeInstallStatus['state'] = initial;
+  const view = (): RuntimeInstallStatus => ({
+    platform: 'darwin-arm64',
+    supported: true,
+    version: 'v0.0.0-test',
+    state,
+    sizeBytes: 1024,
+    ...(state === 'downloading' ? { received: 0, total: 1024 } : {}),
+    canInstall: state === 'not_installed',
+    canRemove: state === 'installed',
+  });
+  return {
+    status: view,
+    startInstall() {
+      if (state === 'bundled') throw new Fail('conflict', 409, 'AI runtime is already bundled with this installation');
+      if (state === 'downloading') throw new Fail('already_downloading', 409, 'AI runtime is already downloading');
+      state = 'downloading';
+      return view();
+    },
+    cancelInstall() {
+      const was = state === 'downloading';
+      if (was) state = 'not_installed';
+      return { cancelled: was };
+    },
+    async remove() {
+      if (state === 'bundled') throw new Fail('conflict', 409, 'bundled AI runtime cannot be removed');
+      const was = state === 'installed';
+      state = 'not_installed';
+      return { removed: was };
+    },
+    resolvedDir: () => undefined,
+    close() {},
+  };
+}
+
+function makeAiHub(o: {
+  enabled?: boolean;
+  /** Every user's level (admin by default). */
+  level?: Level;
+  /** Proxy header identifying the authenticated user (defaults to X-Forwarded-User for tests). */
+  userHeader?: string;
+  settings?: Record<string, string | boolean>;
+  /** API providers' keys, by type (openai, anthropic). */
+  keys?: Record<string, string>;
+  ai?: AiOptions;
+  dial?: ReturnType<typeof agentDialer>;
+}): TestHub & { settingsStore: Settings; registry: Registry; close: () => Promise<void> } {
+  const providers = providersFeature({ purposes: AI_PURPOSES, fetch: o.ai?.fetch, cache: new MemoryModelCache() });
+  const useStubRuntime = !o.ai?.runtime && !o.ai?.runtimeCacheDir && o.ai?.runtimeDir === undefined;
+  const feature = aiFeature({
+    store: new MemoryAiStore(),
+    ...(useStubRuntime ? { runtime: makeStubRuntime() } : {}),
+    ...o.ai,
+    registry: providers.registry,
+  });
+  const modules = hubModules([providers, feature]);
+  const settingsStore = new Settings('', { modules });
+  settingsStore.set('plugins.ai.enabled', '', o.enabled ?? true);
+  const audit = memoryAudit();
+  const machines = testMachines([localSpec()], { dial: o.dial });
+  const hub = createHub({
+    guard: new Guard(),
+    audit: audit.audit,
+    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    userHeader: o.userHeader ?? 'X-Forwarded-User',
+    logger: discard,
+    machines,
+    settings: settingsStore,
+    features: [providers, feature],
+  });
+  const registry = providers.registry();
+  applyProviders(registry, settingsStore, o.settings ?? {}, o.keys ?? {});
+  const stop = running(hub);
+  return {
+    hub,
+    settings: {},
+    settingsStore,
+    registry,
+    audit,
+    close: stop,
+    request(method, path, r = {}) {
+      const host = r.host ?? '127.0.0.1:7780';
+      const headers = new Headers(r.headers);
+      headers.set('Host', host);
+      if (r.origin) headers.set('Origin', r.origin);
+      const req = new Request(`http://${host}${path}`, { method, headers, body: r.body });
+      return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, upgrade: r.upgrade });
+    },
+  };
+}
+
+const H1 = '1'.repeat(64);
+const C1 = '2'.repeat(64);
+const sampleReviewBody = (extra: Record<string, unknown> = {}) => ({
+  task: 'review',
+  machine: 'local',
+  repo: '/repo/demo',
+  language: 'en',
+  scope: 'hunk',
+  files: [
+    {
+      path: 'src/a.ts',
+      hunks: [
+        {
+          hunkId: 'h1',
+          contentHash: H1,
+          contextHash: C1,
+          oldStart: 1,
+          oldLines: 1,
+          newStart: 1,
+          newLines: 1,
+          diffText: '-old()\n+new()',
+        },
+      ],
+    },
+  ],
+  ...extra,
+});
+
+describe('AI feature routes & security guardrails', () => {
+  test('is default-off and answers 404 plugin_disabled on every route while off', async () => {
+    const h = makeAiHub({ enabled: false });
+    try {
+      for (const [method, path, body] of [
+        ['GET', '/api/p/ai/status'],
+        ['POST', '/api/p/ai/run', JSON.stringify({ task: 'explain', text: 'x' })],
+        ['GET', '/api/p/ai/usage?range=30d'],
+        ['GET', '/api/p/ai/cache'],
+        ['DELETE', '/api/p/ai/cache', JSON.stringify({ scope: 'all' })],
+        ['GET', '/api/p/ai/models'],
+        ['POST', '/api/p/ai/models/silero-vad/install'],
+        ['POST', '/api/p/ai/runtime/install'],
+        ['DELETE', '/api/p/ai/runtime/install'],
+        ['DELETE', '/api/p/ai/runtime'],
+        ['GET', '/api/p/ai/speech/ws'],
+      ] as const) {
+        const res = await h.request(method, path, body ? { body } : undefined);
+        expect(res.status).toBe(404);
+        expect(await res.json()).toMatchObject({ error: 'plugin_disabled' });
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('passes checkGuarded and enforces the conditional viewer policy per task (including zero-mutation SQLite review)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-routes-ro-'));
+    const dbPath = join(dir, 'hub-ro.db');
+    const fakeFetch = async (_url: string, init?: RequestInit) => {
+      const reqBody = String(init?.body ?? '');
+      const text = reqBody.includes('p0_h1') ? JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Reviewed hunk.' }] }) : 'ok';
+      return new Response(JSON.stringify({ output_text: text, usage: { input_tokens: 10, output_tokens: 5 } }), { status: 200 });
+    };
+    const rw = makeAiHub({
+      keys: { openai: 'sk-test' },
+      ai: { fetch: fakeFetch, store: new AiStore(dbPath, () => {}), now: () => 1000 },
+      settings: {
+        'ai.commit.provider': 'openai',
+        'ai.review.provider': 'openai',
+        'ai.explain.provider': 'openai',
+        'ai.translate.provider': 'openai',
+        'ai.polish.provider': 'openai',
+      },
+    });
+    const ro = makeAiHub({
+      level: 'view',
+      keys: { openai: 'sk-test' },
+      ai: {
+        fetch: fakeFetch,
+        store: new AiStore(dbPath, () => {}, { readOnly: true }),
+        now: () => 9999,
+      },
+      settings: {
+        'ai.commit.provider': 'openai',
+        'ai.review.provider': 'openai',
+        'ai.explain.provider': 'openai',
+        'ai.translate.provider': 'openai',
+        'ai.polish.provider': 'openai',
+      },
+    });
+    try {
+      const { problems } = await checkGuarded(rw, ro, {
+        machine: 'local',
+        viewAllowed: ['POST /api/p/ai/run'],
+        writableGET: ['GET /api/p/ai/speech/ws'],
+      });
+      expect(problems).toEqual([]);
+
+      // Seed one cached review entry in writable hub.
+      const seed = await rw.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody()) });
+      expect(seed.status).toBe(200);
+
+      // Model mutations, cache clear & speech WebSocket are refused to a viewer.
+      for (const [method, path, body] of [
+        ['POST', '/api/p/ai/models/silero-vad/install', undefined],
+        ['DELETE', '/api/p/ai/models/silero-vad/install', undefined],
+        ['DELETE', '/api/p/ai/models/silero-vad', undefined],
+        ['POST', '/api/p/ai/runtime/install', undefined],
+        ['DELETE', '/api/p/ai/runtime/install', undefined],
+        ['DELETE', '/api/p/ai/runtime', undefined],
+        ['DELETE', '/api/p/ai/cache', JSON.stringify({ scope: 'all' })],
+        ['DELETE', '/api/p/ai/dictation/habits', undefined],
+        ['GET', '/api/p/ai/speech/ws', undefined],
+      ] as const) {
+        const res = await ro.request(method, path, body ? { body } : undefined);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: 'forbidden' });
+      }
+
+      // Write/edit-adjacent tasks are refused to a viewer.
+      for (const body of [
+        { task: 'commit', machine: 'local', repo: '/r' },
+        { task: 'polish', text: 'um fix the bug' },
+        { task: 'complete', prefix: 'const x = ' },
+      ]) {
+        const res = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify(body) });
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: 'forbidden' });
+      }
+
+      // A viewer's explain, translate, and review (both cached hit and live miss) succeed without mutating SQLite.
+      const exp = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'const x = 1;' }) });
+      expect(exp.status).toBe(200);
+      const tr = await ro.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'translate', text: 'hello', targetLanguage: 'zh-CN' }),
+      });
+      expect(tr.status).toBe(200);
+      const revHit = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody()) });
+      expect(revHit.status).toBe(200);
+      expect(await revHit.json()).toMatchObject({ items: [{ status: 'cached', summary: 'Reviewed hunk.' }] });
+      const revMiss = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody({ language: 'zh-CN' })) });
+      expect(revMiss.status).toBe(200);
+      expect(await revMiss.json()).toMatchObject({ items: [{ status: 'ok', summary: 'Reviewed hunk.' }] });
+
+      // SQLite DB still has only the 1 seeded row with untouched last_accessed_at === 1000.
+      const db = openShared(dbPath);
+      try {
+        const rows = db.all<{ last_accessed_at: number }>('SELECT last_accessed_at FROM ai_review_cache');
+        expect(rows).toHaveLength(1);
+        expect(rows[0]!.last_accessed_at).toBe(1000);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await rw.close();
+      await ro.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("dictation habits: each user's own, changed only by those who operate, and carried into that user's polish", async () => {
+    const sent: string[] = [];
+    const h = makeAiHub({
+      keys: { openai: 'sk-test' },
+      ai: {
+        fetch: async (_url, init) => {
+          sent.push(String(init?.body ?? ''));
+          return new Response(JSON.stringify({ output_text: 'Polished.' }), { status: 200 });
+        },
+      },
+      settings: { 'ai.polish.provider': 'openai' },
+    });
+    const as = (user: string) => ({ headers: { 'X-Forwarded-User': user, 'Content-Type': 'application/json' } });
+    type Habits = { habits: { surface: string; raw: string; final: string; at: number }[]; limit: number; days: number };
+    try {
+      const add = await h.request('POST', '/api/p/ai/dictation/habits', {
+        ...as('ann'),
+        body: JSON.stringify({ surface: 'chat', raw: 'use bun not node', final: 'Use Bun, not Node.' }),
+      });
+      expect(add.status).toBe(200);
+      await h.request('POST', '/api/p/ai/dictation/habits', {
+        ...as('bob'),
+        body: JSON.stringify({ surface: 'chat', raw: 'bob said', final: 'Bob said.' }),
+      });
+      const ann = (await (await h.request('GET', '/api/p/ai/dictation/habits', as('ann'))).json()) as Habits;
+      expect(ann.habits.map((x) => x.final)).toEqual(['Use Bun, not Node.']);
+      expect([ann.limit, ann.days]).toEqual([20, 30]);
+      // An empty or oversized one is refused.
+      for (const body of [
+        { surface: 'chat', raw: ' ', final: 'x' },
+        { surface: 'chat', raw: 'x'.repeat(9000), final: 'x' },
+      ]) {
+        const r = await h.request('POST', '/api/p/ai/dictation/habits', { ...as('ann'), body: JSON.stringify(body) });
+        expect(r.status).toBeGreaterThanOrEqual(400);
+      }
+
+      // ann's polish carries ann's dictations only, and the text before.
+      const run = await h.request('POST', '/api/p/ai/run', {
+        ...as('ann'),
+        body: JSON.stringify({ task: 'polish', text: 'then run the tests', surface: 'chat', context: 'Build it first.' }),
+      });
+      expect(run.status).toBe(200);
+      const prompt = sent.at(-1)!;
+      expect(prompt).toContain('use bun not node');
+      expect(prompt).toContain('Use Bun, not Node.');
+      expect(prompt).toContain('Build it first.');
+      expect(prompt).not.toContain('Bob said.');
+
+      const cleared = await h.request('DELETE', '/api/p/ai/dictation/habits', as('ann'));
+      expect(await cleared.json()).toEqual({ removed: 1 });
+      expect(h.audit.records().some((r) => r.event === 'ai.habits_clear' && r.removed === 1)).toBe(true);
+      expect(h.audit.text()).not.toContain('Use Bun');
+      expect(((await (await h.request('GET', '/api/p/ai/dictation/habits', as('bob'))).json()) as Habits).habits).toHaveLength(1);
+    } finally {
+      await h.close();
+    }
+
+    // A viewer reads their list but neither adds to it nor clears it.
+    const ro = makeAiHub({ level: 'view' });
+    try {
+      expect((await ro.request('GET', '/api/p/ai/dictation/habits')).status).toBe(200);
+      const body = JSON.stringify({ surface: 'chat', raw: 'a', final: 'b' });
+      expect(
+        (await ro.request('POST', '/api/p/ai/dictation/habits', { body, headers: { 'Content-Type': 'application/json' } })).status,
+      ).toBe(403);
+      expect((await ro.request('DELETE', '/api/p/ai/dictation/habits')).status).toBe(403);
+    } finally {
+      await ro.close();
+    }
+  });
+
+  test('enforces 413 too_large for body and per-field caps, and 400 bad_request for invalid inputs', async () => {
+    const h = makeAiHub({
+      keys: { openai: 'sk-test' },
+      ai: { fetch: async () => new Response(JSON.stringify({ output_text: 'ok' }), { status: 200 }) },
+      settings: {
+        'ai.explain.provider': 'openai',
+        'ai.translate.provider': 'openai',
+        'ai.polish.provider': 'openai',
+        'ai.complete.enabled': true,
+      },
+    });
+    try {
+      // Total JSON body > 512 KiB -> 413 too_large
+      const hugeBody = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'explain', text: 'x'.repeat(520 << 10) }),
+      });
+      expect(hugeBody.status).toBe(413);
+      expect(await hugeBody.json()).toMatchObject({ error: 'too_large' });
+
+      // Per-field UTF-8 byte caps -> 413 too_large
+      for (const payload of [
+        { task: 'explain', text: 'a'.repeat((32 << 10) + 1) },
+        { task: 'explain', text: 'ok', surrounding: { before: 'a'.repeat((4 << 10) + 1) } },
+        { task: 'translate', text: 'a'.repeat((32 << 10) + 1), targetLanguage: 'en' },
+        { task: 'polish', text: 'a'.repeat((32 << 10) + 1) },
+        { task: 'complete', prefix: 'a'.repeat((8 << 10) + 1) },
+        { task: 'complete', prefix: 'x', suffix: 'a'.repeat((4 << 10) + 1) },
+      ]) {
+        const res = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify(payload) });
+        expect(res.status).toBe(413);
+        expect(await res.json()).toMatchObject({ error: 'too_large' });
+      }
+
+      // Invalid task / BCP-47 language / empty text -> 400 bad_request
+      for (const payload of [
+        { task: 'unknown', text: 'hi' },
+        { task: 'explain', text: '   ' },
+        { task: 'translate', text: 'hi', targetLanguage: 'not a valid lang tag!' },
+        { task: 'translate', text: 'hi' },
+      ]) {
+        const res = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify(payload) });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ error: 'bad_request' });
+      }
+
+      // Invalid /usage range -> 400 bad_request
+      const badUsage = await h.request('GET', '/api/p/ai/usage?range=2d');
+      expect(badUsage.status).toBe(400);
+      expect(await badUsage.json()).toMatchObject({ error: 'bad_request' });
+
+      // Invalid per-file cache listing: machine without repo, path without both, too many paths -> 400 bad_request
+      for (const query of ['machine=local', 'repo=%2Fr', 'path=a.ts', `machine=local&repo=%2Fr&${'path=a.ts&'.repeat(65)}`]) {
+        const res = await h.request('GET', `/api/p/ai/cache?${query}`);
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ error: 'bad_request' });
+      }
+
+      // Invalid DELETE /cache missing required scope fields -> 400 bad_request
+      for (const badClear of [
+        { scope: 'machine' },
+        { scope: 'repo', machine: 'local' },
+        { scope: 'file', machine: 'local', repo: '/r' },
+        { scope: 'hunk', machine: 'local', repo: '/r', path: 'a.ts' },
+      ]) {
+        const res = await h.request('DELETE', '/api/p/ai/cache', { body: JSON.stringify(badClear) });
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ error: 'bad_request' });
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('executes explain/review/cache routes, records non-zero cost, skips usage/audit for cacheOnly, and logs metadata-only audit', async () => {
+    const secretPrompt = 'UNIQUE_SENSITIVE_CODE_SNIPPET_99123';
+    const secretOutput = 'UNIQUE_RESPONSE_TEXT_88412';
+    const h = makeAiHub({
+      keys: { openai: 'sk-super-secret-key-value' },
+      ai: {
+        fetch: async (_url, init) => {
+          const reqBody = String(init?.body ?? '');
+          const text = reqBody.includes('p0_h1') ? JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: secretOutput }] }) : secretOutput;
+          return new Response(
+            JSON.stringify({
+              model: 'gpt-4.1-mini',
+              output_text: text,
+              usage: { input_tokens: 1000, output_tokens: 500 },
+            }),
+            { status: 200 },
+          );
+        },
+      },
+      settings: {
+        'ai.explain.provider': 'openai',
+        'ai.explain.model': 'gpt-4.1-mini',
+        'ai.review.provider': 'openai',
+        'ai.translate.provider': 'openai',
+        'ai.polish.provider': 'openai',
+      },
+    });
+    try {
+      const stRes = await h.request('GET', '/api/p/ai/status');
+      expect(stRes.status).toBe(200);
+      const status = (await stRes.json()) as {
+        tasks: Record<string, { ready: boolean; cloud: boolean }>;
+        runtime: RuntimeInstallStatus;
+      };
+      expect(status.tasks.explain!.ready).toBe(true);
+      expect(status.tasks.explain!.cloud).toBe(true);
+      expect(status.tasks.commit!.ready).toBe(false);
+      expect(status.runtime).toMatchObject({ state: 'not_installed', version: 'v0.0.0-test', canInstall: true, canRemove: false });
+
+      const res = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'explain', text: secretPrompt, language: 'zh-CN' }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { text: string; usage: { inputTokens: number; outputTokens: number } };
+      expect(body.text).toBe(secretOutput);
+      expect(body.usage).toEqual({ inputTokens: 1000, outputTokens: 500 });
+
+      // Live review caches hunk, then cacheOnly works even when API key is removed without logging ai.run or inflating usage.
+      const rev1 = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody()) });
+      expect(rev1.status).toBe(200);
+      const rev2 = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody()) });
+      expect(rev2.status).toBe(200);
+
+      h.registry.deleteKey('openai');
+      const cacheOnlyRes = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody({ cacheOnly: true })) });
+      expect(cacheOnlyRes.status).toBe(200);
+      expect(await cacheOnlyRes.json()).toMatchObject({ items: [{ status: 'cached', summary: secretOutput }] });
+
+      // GET /cache and DELETE /cache work.
+      const cacheGet = await h.request('GET', '/api/p/ai/cache');
+      expect(cacheGet.status).toBe(200);
+      const plain = (await cacheGet.json()) as Record<string, unknown>;
+      expect(plain).toMatchObject({ totalEntries: 1 });
+      expect(plain.files).toBeUndefined();
+      // A repository's per-file listing, narrowed to paths when given.
+      const repoGet = await h.request('GET', `/api/p/ai/cache?machine=local&repo=${encodeURIComponent('/repo/demo')}`);
+      expect(repoGet.status).toBe(200);
+      expect(await repoGet.json()).toMatchObject({
+        totalEntries: 1,
+        files: [{ path: 'src/a.ts', entries: 1, bytes: expect.any(Number), lastAccessedAt: expect.any(Number) }],
+        filesTruncated: false,
+      });
+      const fileGet = await h.request('GET', `/api/p/ai/cache?machine=local&repo=${encodeURIComponent('/repo/demo')}&path=src%2Fb.ts`);
+      expect(await fileGet.json()).toMatchObject({ files: [], filesTruncated: false });
+      const cacheDel = await h.request('DELETE', '/api/p/ai/cache', {
+        body: JSON.stringify({ scope: 'hunk', machine: 'local', repo: '/repo/demo', path: 'src/a.ts', hunkDigest: H1 }),
+      });
+      expect(cacheDel.status).toBe(200);
+      expect(await cacheDel.json()).toEqual({ ok: true, removed: 1 });
+
+      // Audit log contains metadata only — zero prompt/response/key content, and cacheOnly did not add an ai.run record.
+      const auditText = h.audit.text();
+      expect(auditText).not.toContain(secretPrompt);
+      expect(auditText).not.toContain(secretOutput);
+      expect(auditText).not.toContain('sk-super-secret');
+      const runRecs = h.audit.records().filter((r) => r.event === 'ai.run');
+      expect(runRecs).toHaveLength(3); // explain + rev1 + rev2 (NOT cacheOnly)
+      expect(runRecs[0]).toMatchObject({ task: 'explain', provider: 'openai', model: 'gpt-4.1-mini', outcome: 'ok' });
+      expect(runRecs[2]).toMatchObject({ task: 'review', cached: 1, outcome: 'ok' });
+
+      // Usage stats recorded with non-zero costUsdMicros and all valid ranges accepted.
+      for (const range of ['7d', '30d', '90d', '365d', 'all']) {
+        const uRes = await h.request('GET', `/api/p/ai/usage?range=${range}`);
+        expect(uRes.status).toBe(200);
+        const usage = (await uRes.json()) as {
+          totals: { requests: number; ok: number; cacheHits: number; inputTokens: number; outputTokens: number; costUsdMicros: number };
+        };
+        expect(usage.totals.requests).toBe(3);
+        expect(usage.totals.ok).toBe(3);
+        expect(usage.totals.cacheHits).toBe(1);
+        expect(usage.totals.costUsdMicros).toBe(2400); // 2 live calls * (1000*0.4 + 500*1.6)
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('executes commit task using staged git blobs and enforces cloud and subscription concurrency caps', async () => {
+    const dial = agentDialer({
+      serve: async (header, conn) => {
+        if (header.op !== Op.Plugin || header.plugin !== 'git') {
+          await writeLine(conn.stream, { ok: false, error: 'unexpected' } satisfies Reply);
+          conn.reader.release();
+          closeStream(conn.stream);
+          return;
+        }
+        const p = (header.params ?? {}) as Record<string, string>;
+        let result: unknown = {};
+        if (header.action === 'status') {
+          result = { branch: 'feat/ai', ahead: 0, behind: 0, files: [{ path: 'a.ts', x: 'M', y: '.', kind: 'changed' }] };
+        } else if (header.action === 'diffStat') {
+          result = { worktree: null, staged: { 'a.ts': [1, 1] } };
+        } else if (header.action === 'blob') {
+          result = { exists: true, text: p.source === 'head' ? 'old()\n' : 'new()\n', size: 6 };
+        }
+        await writeLine(conn.stream, { ok: true, plugin: result } satisfies Reply);
+        conn.reader.release();
+        closeStream(conn.stream);
+      },
+    });
+    let releaseFirst!: () => void;
+    let releaseSub!: () => void;
+    let calls = 0;
+    let subCalls = 0;
+    const fakeSubs: SubscriptionRunner = {
+      verified: (kind) => kind === 'claude',
+      probe: async () => [
+        { kind: 'claude', supportedPlatform: true, verified: true, available: true },
+        { kind: 'codex', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
+        { kind: 'agy', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
+        { kind: 'kimi', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
+        { kind: 'grok', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
+      ],
+      run: async () => {
+        subCalls++;
+        if (subCalls === 1) await new Promise<void>((r) => (releaseSub = r));
+        return { text: 'sub answer', model: 'claude-sonnet-4-5' };
+      },
+      close: async () => {},
+    };
+    const h = makeAiHub({
+      dial,
+      keys: { anthropic: 'sk-ant-test' },
+      ai: {
+        subscriptions: fakeSubs,
+        limits: { maxCloudConcurrent: 1, maxSubscriptionConcurrent: 1 },
+        fetch: async () => {
+          calls++;
+          if (calls === 1) {
+            await new Promise<void>((r) => (releaseFirst = r));
+          }
+          return new Response(
+            JSON.stringify({ model: 'claude-haiku-4-5', content: [{ type: 'text', text: 'refactor: replace old with new' }] }),
+            { status: 200 },
+          );
+        },
+      },
+      settings: {
+        'ai.commit.provider': 'anthropic',
+        'ai.explain.provider': 'anthropic',
+        'ai.translate.provider': 'sub_claude',
+        'ai.polish.provider': 'sub_codex',
+      },
+    });
+    try {
+      await waitFor('local machine ready', () => h.hub.machines.get('local')?.state().status === 'ready');
+      const first = h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'commit', machine: 'local', repo: '/repo' }) });
+      await waitFor('provider started', () => calls === 1);
+      const second = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'x' }) });
+      expect(second.status).toBe(429);
+      expect(await second.json()).toMatchObject({ error: 'busy' });
+      releaseFirst();
+      const firstRes = await first;
+      expect(firstRes.status).toBe(200);
+      expect(await firstRes.json()).toMatchObject({ task: 'commit', text: 'refactor: replace old with new', stagedFiles: 1 });
+
+      // Subscription lane concurrency cap (429 busy) and unverified kind (503 isolation_unverified).
+      const sub1 = h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'translate', text: 'hello', targetLanguage: 'ja' }),
+      });
+      await waitFor('sub started', () => subCalls === 1);
+      const sub2 = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'translate', text: 'world', targetLanguage: 'ja' }),
+      });
+      expect(sub2.status).toBe(429);
+      expect(await sub2.json()).toMatchObject({ error: 'busy' });
+      releaseSub();
+      expect((await sub1).status).toBe(200);
+
+      const unverified = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'polish', text: 'um hi' }) });
+      expect(unverified.status).toBe(503);
+      expect(await unverified.json()).toMatchObject({ error: 'isolation_unverified' });
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("an agent's models are read by its CLI on the hub's host when chats are off, and kept", async () => {
+    let asked = 0;
+    const subs: SubscriptionRunner = {
+      verified: (kind) => kind === 'claude',
+      probe: async () => [],
+      listModels: async (kind) => {
+        asked++;
+        expect(kind).toBe('claude');
+        return [{ id: 'default', name: 'Default' }, { id: 'opus' }];
+      },
+      run: async () => ({ text: '', model: '' }),
+      close: async () => {},
+    };
+    const h = makeAiHub({ ai: { subscriptions: subs } });
+    try {
+      type List = { models: { id: string }[]; fetchedAt?: string };
+      const before = await h.request('GET', '/api/p/providers/claude/models');
+      expect(((await before.json()) as List).models).toEqual([]);
+      expect(asked).toBe(0);
+      const read = await h.request('POST', '/api/p/providers/claude/models', { body: '{}' });
+      expect(read.status).toBe(200);
+      const j = (await read.json()) as List;
+      expect(j.models.map((m) => m.id)).toEqual(['default', 'opus']);
+      expect(typeof j.fetchedAt).toBe('string');
+      // Read again from the registry's cache, without asking the CLI.
+      const kept = await h.request('GET', '/api/p/providers/claude/models');
+      expect(((await kept.json()) as List).models.map((m) => m.id)).toEqual(['default', 'opus']);
+      expect(asked).toBe(1);
+      // A kind that has not passed the isolation acceptance is not asked.
+      await h.request('POST', '/api/p/providers/codex/models', { body: '{}' });
+      expect(asked).toBe(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('returns 504 timeout on slow cloud provider and slow git commit RPC, and 499 cancelled on client disconnect', async () => {
+    let upstreamAborted = false;
+    let started!: () => void;
+    const waitStarted = new Promise<void>((r) => (started = r));
+    const slowGitDial = agentDialer({
+      serve: async () => {
+        // Deliberately hang until stream closes on timeout.
+        await new Promise<void>(() => {});
+      },
+    });
+    const h = makeAiHub({
+      dial: slowGitDial,
+      keys: { openai: 'sk-test' },
+      ai: {
+        limits: { timeoutMs: { commit: 60, review: 60, explain: 60, translate: 5_000, polish: 60, complete: 60 } },
+        fetch: async (_url, init) => {
+          started();
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              upstreamAborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        },
+      },
+      settings: { 'ai.explain.provider': 'openai', 'ai.translate.provider': 'openai', 'ai.commit.provider': 'openai' },
+    });
+    try {
+      await waitFor('local machine ready', () => h.hub.machines.get('local')?.state().status === 'ready');
+
+      // Client disconnect -> 499 cancelled & upstream aborted.
+      const ac = new AbortController();
+      const req = new Request('http://127.0.0.1:7780/api/p/ai/run', {
+        method: 'POST',
+        headers: { Host: '127.0.0.1:7780' },
+        body: JSON.stringify({ task: 'translate', text: 'hello', targetLanguage: 'zh-CN' }),
+        signal: ac.signal,
+      });
+      const pending = h.hub.fetch(req, { remote: '127.0.0.1', desktop: false });
+      await waitStarted;
+      ac.abort();
+      const res = await pending;
+      expect(upstreamAborted).toBe(true);
+      expect(res.status).toBe(499);
+      expect(await res.json()).toMatchObject({ error: 'cancelled' });
+
+      // Cloud timeout -> 504 timeout.
+      const timedOut = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'const x = 1;' }) });
+      expect(timedOut.status).toBe(504);
+      expect(await timedOut.json()).toMatchObject({ error: 'timeout' });
+
+      // Git RPC timeout during commit -> 504 timeout (NOT 502 transport).
+      const gitTimedOut = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'commit', machine: 'local', repo: '/repo' }),
+      });
+      expect(gitTimedOut.status).toBe(504);
+      expect(await gitTimedOut.json()).toMatchObject({ error: 'timeout' });
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('serves /models, local FIM /run complete (including 504 timeout), and /speech/ws with usage & metadata-only audit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-routes-b3-'));
+    const fimBytes = Buffer.from('fim-weights');
+    const vadBytes = Buffer.from('vad-weights');
+    const asrBytes = Buffer.from('asr-weights');
+    const tokBytes = Buffer.from('0 <blk>\n');
+    const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+    const catalog: CatalogModel[] = [
+      {
+        id: 'qwen2.5-coder-1.5b-fim',
+        role: 'fim',
+        title: 'FIM',
+        version: 'v1',
+        abi: RUNTIME_ABI_VERSION,
+        sizeBytes: fimBytes.length,
+        license: 'Apache-2.0',
+        fimTokens: { prefix: '<|fim_prefix|>', suffix: '<|fim_suffix|>', middle: '<|fim_middle|>' },
+        files: [{ key: 'main', filename: 'fim.gguf', url: 'https://example.test/fim', sizeBytes: fimBytes.length, sha256: sha(fimBytes) }],
+      },
+      {
+        id: 'silero-vad',
+        role: 'vad',
+        title: 'VAD',
+        version: 'v1',
+        abi: RUNTIME_ABI_VERSION,
+        sizeBytes: vadBytes.length,
+        license: 'MIT',
+        files: [{ key: 'main', filename: 'vad.onnx', url: 'https://example.test/vad', sizeBytes: vadBytes.length, sha256: sha(vadBytes) }],
+      },
+      {
+        id: 'sensevoice-int8',
+        role: 'asr',
+        title: 'ASR',
+        version: 'v1',
+        abi: RUNTIME_ABI_VERSION,
+        sizeBytes: asrBytes.length + tokBytes.length,
+        license: 'Apache-2.0',
+        files: [
+          { key: 'main', filename: 'asr.onnx', url: 'https://example.test/asr', sizeBytes: asrBytes.length, sha256: sha(asrBytes) },
+          { key: 'tokens', filename: 'tokens.txt', url: 'https://example.test/tok', sizeBytes: tokBytes.length, sha256: sha(tokBytes) },
+        ],
+      },
+    ];
+    const llamaScript = join(dir, 'llama.ts');
+    writeFileSync(
+      llamaScript,
+      `import { createInterface } from 'node:readline';
+       const rl = createInterface({ input: process.stdin });
+       rl.on('line', (l) => {
+         const m = JSON.parse(l);
+         if (m.op === 'hello') process.stdout.write(JSON.stringify({ id: m.id, ok: true, activeBackend: 'metal' }) + '\\n');
+         else if (m.op === 'load') process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + '\\n');
+         else if (m.op === 'fim' && !m.prefix.includes('HANG')) process.stdout.write(JSON.stringify({ id: m.id, ok: true, text: '42;' }) + '\\n');
+       });`,
+    );
+    const speechScript = join(dir, 'speech.ts');
+    writeFileSync(
+      speechScript,
+      `function send(o){const p=Buffer.from(JSON.stringify(o));const h=Buffer.allocUnsafe(5);h.writeUInt32BE(p.length,0);h.writeUInt8(0,4);process.stdout.write(Buffer.concat([h,p]));}
+       let b=Buffer.alloc(0);
+       process.stdin.on('data',(c)=>{b=Buffer.concat([b,c]);while(b.length>=5){const n=b.readUInt32BE(0);const k=b.readUInt8(4);if(b.length<5+n)break;const p=b.subarray(5,5+n);b=b.subarray(5+n);if(k===0){const m=JSON.parse(p.toString());if(m.op==='init')send({t:'init',ok:true,activeBackend:'cpu'});else if(m.op==='session.flush')send({t:'final',sid:m.sid,text:'hello dictation'});}}});`,
+    );
+
+    const h = makeAiHub({
+      ai: {
+        modelsDir: join(dir, 'models'),
+        modelCatalog: catalog,
+        llamaBin: process.execPath,
+        llamaArgs: ['run', llamaScript],
+        speechBin: process.execPath,
+        speechArgs: ['run', speechScript],
+        limits: { timeoutMs: { commit: 45_000, review: 60_000, explain: 30_000, translate: 30_000, polish: 25_000, complete: 1500 } },
+        fetch: async (url) => {
+          const map: Record<string, Buffer> = {
+            'https://example.test/fim': fimBytes,
+            'https://example.test/vad': vadBytes,
+            'https://example.test/asr': asrBytes,
+            'https://example.test/tok': tokBytes,
+          };
+          return new Response(map[url] ?? '', { status: 200 });
+        },
+      },
+      settings: { 'ai.complete.enabled': true, 'ai.speech.enabled': true },
+    });
+    try {
+      for (const id of ['qwen2.5-coder-1.5b-fim', 'silero-vad', 'sensevoice-int8']) {
+        const r = await h.request('POST', `/api/p/ai/models/${id}/install`);
+        expect(r.status).toBe(202);
+      }
+      for (let i = 0; i < 100; i++) {
+        const r = await h.request('GET', '/api/p/ai/models');
+        const j = (await r.json()) as { models: Array<{ state: string }> };
+        if (j.models.every((m) => m.state === 'installed')) break;
+        await new Promise((res) => setTimeout(res, 10));
+      }
+
+      // The model is not loaded yet: the first request starts loading it
+      // and answers at once (warming); once loaded, completions run.
+      const cold = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'complete', prefix: 'const answer = ', suffix: '' }),
+      });
+      expect(cold.status).toBe(503);
+      expect(await cold.json()).toMatchObject({ error: 'warming' });
+      let comp: Response | undefined;
+      for (let i = 0; i < 100; i++) {
+        comp = await h.request('POST', '/api/p/ai/run', {
+          body: JSON.stringify({ task: 'complete', prefix: 'const answer = ', suffix: '', multiline: false }),
+        });
+        if (comp.status !== 503) break;
+        await new Promise((res) => setTimeout(res, 20));
+      }
+      expect(comp!.status).toBe(200);
+      const compBody = (await comp!.json()) as { completionId?: string };
+      expect(compBody).toMatchObject({ task: 'complete', text: '42;', modelVersion: 'qwen2.5-coder-1.5b-fim@v1', provider: 'local' });
+      expect(compBody.completionId).toBeString();
+
+      // What the client saw of it counts for that model, once.
+      const ev = { type: 'complete.accepted', id: compBody.completionId, chars: 3 };
+      expect(
+        (
+          await h.request('POST', '/api/p/ai/events', {
+            body: JSON.stringify({ events: [ev, ev, { type: 'complete.shown', id: compBody.completionId }] }),
+          })
+        ).status,
+      ).toBe(200);
+      const stats = (await (await h.request('GET', '/api/p/ai/stats?range=30d')).json()) as {
+        complete: { totals: { ok: number; accepted: number; shown: number; acceptedChars: number; p50Ms?: number } };
+      };
+      expect(stats.complete.totals).toMatchObject({ ok: 1, accepted: 1, shown: 1, acceptedChars: 3 });
+      expect(stats.complete.totals.p50Ms).toBeNumber();
+
+      // Timeout on FIM worker must return 504 timeout (NOT 499 cancelled).
+      const fimTimeout = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'complete', prefix: 'HANG', suffix: '' }),
+      });
+      expect(fimTimeout.status).toBe(504);
+      expect(await fimTimeout.json()).toMatchObject({ error: 'timeout' });
+
+      const wsMessages: Array<Record<string, unknown>> = [];
+      let wsHandlers: ChannelHandlers | undefined;
+      const wsRes = await h.request('GET', '/api/p/ai/speech/ws', {
+        upgrade: (open) => {
+          const ch: Channel = {
+            send: (d) => wsMessages.push(JSON.parse(String(d)) as Record<string, unknown>),
+            buffered: 0,
+            close() {},
+          };
+          wsHandlers = open(ch);
+          return new Response(null, { status: 200 });
+        },
+      });
+      expect(wsRes.status).toBe(200);
+      wsHandlers!.message(new Uint8Array(3200)); // 100ms
+      wsHandlers!.message(JSON.stringify({ t: 'stop' }));
+      await waitFor('speech final', () => wsMessages.some((m) => m.t === 'final'));
+      expect(wsMessages.at(-1)).toEqual({ t: 'final', text: 'hello dictation' });
+
+      const auditRec = h.audit.records().find((r) => r.event === 'ai.speech');
+      expect(auditRec).toMatchObject({ provider: 'local_speech', outcome: 'ok', audio_ms: 100 });
+      expect(h.audit.text()).not.toContain('hello dictation');
+
+      const uRes = await h.request('GET', '/api/p/ai/usage?range=30d');
+      const usage = (await uRes.json()) as { totals: { audioMs: number } };
+      expect(usage.totals.audioMs).toBe(100);
+      await waitFor('speech stats', () => true);
+      const sStats = (await (await h.request('GET', '/api/p/ai/stats?range=30d')).json()) as {
+        speech: { sessions: number; chars: number; audioMs: number; p50Ms?: number };
+      };
+      expect(sStats.speech).toMatchObject({ sessions: 1, chars: 15, audioMs: 100 });
+      expect(sStats.speech.p50Ms).toBeNumber();
+    } finally {
+      await h.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('serves Hub-managed AI runtime install, cancel, remove and status routes with audit & viewer guards', async () => {
+    const h = makeAiHub({ ai: { runtime: makeStubRuntime('not_installed') } });
+    const installedHub = makeAiHub({ ai: { runtime: makeStubRuntime('installed') } });
+    const bundledHub = makeAiHub({ ai: { runtime: makeStubRuntime('bundled') } });
+    const viewerHub = makeAiHub({ level: 'view', ai: { runtime: makeStubRuntime('not_installed') } });
+    const dir = mkdtempSync(join(tmpdir(), 'ai-rt-offline-'));
+    const realOfflineHub = makeAiHub({
+      ai: { runtimeDir: '', runtimeCacheDir: join(dir, 'rt-cache'), offline: true },
+    });
+    try {
+      // Status reflects runtime state.
+      const st0 = (await (await h.request('GET', '/api/p/ai/status')).json()) as { runtime: RuntimeInstallStatus };
+      expect(st0.runtime).toMatchObject({ state: 'not_installed', version: 'v0.0.0-test', canInstall: true, canRemove: false });
+
+      // POST /runtime/install -> 202 + RuntimeInstallStatus + audited.
+      const inst = await h.request('POST', '/api/p/ai/runtime/install');
+      expect(inst.status).toBe(202);
+      expect(await inst.json()).toMatchObject({ state: 'downloading', version: 'v0.0.0-test', canInstall: false });
+      expect(h.audit.records().some((r) => r.event === 'ai.runtime_install' && r.version === 'v0.0.0-test' && r.status === 202)).toBe(true);
+
+      // Duplicate install while downloading -> 409 already_downloading.
+      const dup = await h.request('POST', '/api/p/ai/runtime/install');
+      expect(dup.status).toBe(409);
+      expect(await dup.json()).toMatchObject({ error: 'already_downloading' });
+
+      // DELETE /runtime/install cancels active download, then reports cancelled: false when idle.
+      const cancel1 = await h.request('DELETE', '/api/p/ai/runtime/install');
+      expect(cancel1.status).toBe(200);
+      expect(await cancel1.json()).toEqual({ ok: true, cancelled: true });
+      expect(h.audit.records().some((r) => r.event === 'ai.runtime_cancel' && r.cancelled === true)).toBe(true);
+      const cancel2 = await h.request('DELETE', '/api/p/ai/runtime/install');
+      expect(cancel2.status).toBe(200);
+      expect(await cancel2.json()).toEqual({ ok: true, cancelled: false });
+
+      // DELETE /runtime removes an installed runtime and audits removed: true.
+      const rem = await installedHub.request('DELETE', '/api/p/ai/runtime');
+      expect(rem.status).toBe(200);
+      expect(await rem.json()).toEqual({ ok: true, removed: true });
+      expect(installedHub.audit.records().some((r) => r.event === 'ai.runtime_remove' && r.removed === true)).toBe(true);
+
+      // Bundled runtime refuses install and removal with 409 conflict.
+      expect((await bundledHub.request('POST', '/api/p/ai/runtime/install')).status).toBe(409);
+      expect((await bundledHub.request('DELETE', '/api/p/ai/runtime')).status).toBe(409);
+
+      // Viewers are refused all runtime mutations with 403 forbidden.
+      for (const [method, path] of [
+        ['POST', '/api/p/ai/runtime/install'],
+        ['DELETE', '/api/p/ai/runtime/install'],
+        ['DELETE', '/api/p/ai/runtime'],
+      ] as const) {
+        const res = await viewerHub.request(method, path);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: 'forbidden' });
+      }
+
+      // Real RuntimeManager wired into aiFeature exposes status and refuses offline install without seeds.
+      const realStatus = (await (await realOfflineHub.request('GET', '/api/p/ai/status')).json()) as {
+        runtime: RuntimeInstallStatus;
+      };
+      expect(realStatus.runtime.version.length).toBeGreaterThan(0);
+      const offlineInst = await realOfflineHub.request('POST', '/api/p/ai/runtime/install');
+      expect([400, 503]).toContain(offlineInst.status);
+    } finally {
+      await h.close();
+      await installedHub.close();
+      await bundledHub.close();
+      await viewerHub.close();
+      await realOfflineHub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('isolates FIM completion sessions per user and editor sessionId', async () => {
+    // Direct unit checks on fimSessionKey collision freedom.
+    expect(fimSessionKey({ user: 'ann', remote: '10.0.0.1' }, 'browser', 'tab-1')).toBe('u:ann:tab-1');
+    expect(fimSessionKey({ user: 'bob', remote: '10.0.0.1' }, 'browser', 'tab-1')).toBe('u:bob:tab-1');
+    expect(fimSessionKey({ user: 'ann' }, 'browser', 'tab-1')).not.toBe(fimSessionKey({ user: 'bob' }, 'browser', 'tab-1'));
+    expect(fimSessionKey({ user: 'ann:tab' }, 'browser', '1')).not.toBe(fimSessionKey({ user: 'ann' }, 'browser', 'tab:1'));
+    expect(fimSessionKey({ user: 'ann' }, 'browser')).toBe('u:ann:default');
+    expect(fimSessionKey({ remote: '127.0.0.1' }, 'browser', 'tab-1')).not.toBe(fimSessionKey({ remote: '10.0.0.2' }, 'browser', 'tab-1'));
+    expect(fimSessionKey({ remote: '::1' }, 'browser', 'tab-1')).toBe('c:browser:%3A%3A1:tab-1');
+    expect(fimSessionKey({}, 'desktop', 'tab-1')).not.toBe(fimSessionKey({}, 'browser', 'tab-1'));
+
+    const dir = mkdtempSync(join(tmpdir(), 'ai-fim-sessions-'));
+    const fimBytes = Buffer.from('fim-weights');
+    const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+    const catalog: CatalogModel[] = [
+      {
+        id: 'qwen2.5-coder-1.5b-fim',
+        role: 'fim',
+        title: 'FIM',
+        version: 'v1',
+        abi: RUNTIME_ABI_VERSION,
+        sizeBytes: fimBytes.length,
+        license: 'Apache-2.0',
+        fimTokens: { prefix: '<|fim_prefix|>', suffix: '<|fim_suffix|>', middle: '<|fim_middle|>' },
+        files: [{ key: 'main', filename: 'fim.gguf', url: 'https://example.test/fim', sizeBytes: fimBytes.length, sha256: sha(fimBytes) }],
+      },
+    ];
+    // Deterministic fake worker: HOLD:<tag> writes <dir>/<tag>.started and waits until
+    // <dir>/<tag>.release exists (or cancel arrives); other prefixes reply immediately.
+    const llamaScript = join(dir, 'llama-sess.ts');
+    writeFileSync(
+      llamaScript,
+      `import { existsSync, writeFileSync } from 'node:fs';
+       import { join } from 'node:path';
+       import { createInterface } from 'node:readline';
+       const dir = ${JSON.stringify(dir)};
+       const timers = new Map<number, ReturnType<typeof setInterval>>();
+       const rl = createInterface({ input: process.stdin });
+       rl.on('line', (l) => {
+         const m = JSON.parse(l);
+         if (m.op === 'hello') process.stdout.write(JSON.stringify({ id: m.id, ok: true, activeBackend: 'cpu' }) + '\\n');
+         else if (m.op === 'load') process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + '\\n');
+         else if (m.op === 'cancel') {
+           const t = timers.get(m.target);
+           if (t) { clearInterval(t); timers.delete(m.target); }
+         } else if (m.op === 'fim') {
+           const prefix = String(m.prefix ?? '');
+           if (prefix.startsWith('HOLD:')) {
+             const tag = prefix.slice(5);
+             writeFileSync(join(dir, tag + '.started'), '1');
+             const t = setInterval(() => {
+               if (!existsSync(join(dir, tag + '.release'))) return;
+               clearInterval(t);
+               timers.delete(m.id);
+               process.stdout.write(JSON.stringify({ id: m.id, ok: true, text: 'done:' + tag }) + '\\n');
+             }, 10);
+             timers.set(m.id, t);
+           } else {
+             process.stdout.write(JSON.stringify({ id: m.id, ok: true, text: 'fast:' + prefix }) + '\\n');
+           }
+         }
+       });`,
+    );
+
+    const h = makeAiHub({
+      ai: {
+        modelsDir: join(dir, 'models'),
+        modelCatalog: catalog,
+        llamaBin: process.execPath,
+        llamaArgs: ['run', llamaScript],
+        fetch: async () => new Response(fimBytes, { status: 200 }),
+      },
+      settings: { 'ai.complete.enabled': true },
+    });
+    const as = (user: string) => ({ headers: { 'X-Forwarded-User': user } });
+    try {
+      // Install and warm the FIM model.
+      expect((await h.request('POST', '/api/p/ai/models/qwen2.5-coder-1.5b-fim/install')).status).toBe(202);
+      for (let i = 0; i < 200; i++) {
+        const j = (await (await h.request('GET', '/api/p/ai/models')).json()) as { models: Array<{ state: string }> };
+        if (j.models.every((m) => m.state === 'installed')) break;
+        await new Promise((res) => setTimeout(res, 10));
+      }
+      await h.request('POST', '/api/p/ai/complete/warm');
+      let warmed = false;
+      for (let i = 0; i < 200; i++) {
+        const r = await h.request('POST', '/api/p/ai/complete/warm');
+        if (((await r.json()) as { state: string }).state === 'ready') {
+          warmed = true;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 15));
+      }
+      expect(warmed).toBe(true);
+
+      // Invalid sessionId (empty/whitespace or >128 chars) -> 400 bad_request.
+      for (const badId of ['   ', 'x'.repeat(129)]) {
+        const bad = await h.request('POST', '/api/p/ai/run', {
+          ...as('ann'),
+          body: JSON.stringify({ task: 'complete', prefix: 'a', suffix: '', sessionId: badId }),
+        });
+        expect(bad.status).toBe(400);
+        expect(await bad.json()).toMatchObject({ error: 'bad_request' });
+      }
+
+      // 1) Cross-user isolation: ann and bob using the SAME sessionId do not cancel each other.
+      const annReq = h.request('POST', '/api/p/ai/run', {
+        ...as('ann'),
+        body: JSON.stringify({ task: 'complete', prefix: 'HOLD:u1', suffix: '', sessionId: 'shared-tab' }),
+      });
+      await waitFor('u1 started', () => existsSync(join(dir, 'u1.started')));
+      const bobReq = h.request('POST', '/api/p/ai/run', {
+        ...as('bob'),
+        body: JSON.stringify({ task: 'complete', prefix: 'bob-ok', suffix: '', sessionId: 'shared-tab' }),
+      });
+      writeFileSync(join(dir, 'u1.release'), '1');
+      const [annRes, bobRes] = await Promise.all([annReq, bobReq]);
+      expect(annRes.status).toBe(200);
+      expect(await annRes.json()).toMatchObject({ text: 'done:u1' });
+      expect(bobRes.status).toBe(200);
+      expect(await bobRes.json()).toMatchObject({ text: 'fast:bob-ok' });
+
+      // 2) Same-user same-sessionId superseding: ann's newer request cancels ann's older in-flight FIM.
+      const annOld = h.request('POST', '/api/p/ai/run', {
+        ...as('ann'),
+        body: JSON.stringify({ task: 'complete', prefix: 'HOLD:u2', suffix: '', sessionId: 'editor-1' }),
+      });
+      await waitFor('u2 started', () => existsSync(join(dir, 'u2.started')));
+      const annNew = h.request('POST', '/api/p/ai/run', {
+        ...as('ann'),
+        body: JSON.stringify({ task: 'complete', prefix: 'ann-newer', suffix: '', sessionId: 'editor-1' }),
+      });
+      const [oldRes, newRes] = await Promise.all([annOld, annNew]);
+      expect(oldRes.status).toBe(499);
+      expect(await oldRes.json()).toMatchObject({ error: 'cancelled' });
+      expect(newRes.status).toBe(200);
+      expect(await newRes.json()).toMatchObject({ text: 'fast:ann-newer' });
+
+      // 3) Same-user distinct sessionIds do not cancel each other.
+      const tab1 = h.request('POST', '/api/p/ai/run', {
+        ...as('ann'),
+        body: JSON.stringify({ task: 'complete', prefix: 'HOLD:u3', suffix: '', sessionId: 'editor-1' }),
+      });
+      await waitFor('u3 started', () => existsSync(join(dir, 'u3.started')));
+      const tab2 = h.request('POST', '/api/p/ai/run', {
+        ...as('ann'),
+        body: JSON.stringify({ task: 'complete', prefix: 'tab2-ok', suffix: '', sessionId: 'editor-2' }),
+      });
+      writeFileSync(join(dir, 'u3.release'), '1');
+      const [tab1Res, tab2Res] = await Promise.all([tab1, tab2]);
+      expect(tab1Res.status).toBe(200);
+      expect(await tab1Res.json()).toMatchObject({ text: 'done:u3' });
+      expect(tab2Res.status).toBe(200);
+      expect(await tab2Res.json()).toMatchObject({ text: 'fast:tab2-ok' });
+    } finally {
+      await h.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('propagates non-2xx errors when clearing dictation habits or review cache fails or times out', async () => {
+    // 1) Worker timeout -> 504 timeout on both DELETE /dictation/habits and DELETE /cache (never 200 removed: 0).
+    const hangingWorker = {
+      request: (_op: string, signal: AbortSignal) =>
+        new Promise<never>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason ?? new DOMException('Timed out', 'TimeoutError')), { once: true });
+        }),
+      close: async () => {},
+    };
+    const timedStore = new WorkerAiStore('/unused.db', () => {}, false, {
+      timeoutMs: 25,
+      worker: hangingWorker as unknown as NonNullable<ConstructorParameters<typeof WorkerAiStore>[3]>['worker'],
+    });
+    const hTimeout = makeAiHub({ ai: { store: timedStore } });
+
+    // 2) DB write failure -> 500 io, existing habits stay intact and audit records error.
+    const backing = new MemoryAiStore();
+    backing.addHabit('ann', { surface: 'chat', raw: 'hello world', final: 'Hello, world.' }, 1000);
+    const failingStore: AiPersistence = {
+      file: backing.file,
+      recordUsage: (d) => backing.recordUsage(d),
+      addCounters: (d) => backing.addCounters(d),
+      queryCounters: (r, n) => backing.queryCounters(r, n),
+      queryUsage: (r, n) => backing.queryUsage(r, n),
+      getReviewBatch: (k, n, ro) => backing.getReviewBatch(k, n, ro),
+      putReviewBatch: (e, n) => backing.putReviewBatch(e, n),
+      cacheSummary: (n) => backing.cacheSummary(n),
+      cacheFiles: (m, r, p, n) => backing.cacheFiles(m, r, p, n),
+      clearCache: () => {
+        throw new Fail('io', 500, 'AI database write failed');
+      },
+      forgetMachine: (m) => backing.forgetMachine(m),
+      addHabit: (u, h, n) => backing.addHabit(u, h, n),
+      listHabits: (u, n) => backing.listHabits(u, n),
+      clearHabits: () => {
+        throw new Fail('io', 500, 'AI database write failed');
+      },
+    };
+    const hFail = makeAiHub({ ai: { store: failingStore, now: () => 2000 } });
+
+    // 3) Real SQLite AiStore pointing at an unusable path -> 500 io.
+    const dir = mkdtempSync(join(tmpdir(), 'ai-clear-fail-'));
+    const dirAsDb = join(dir, 'not-a-db');
+    mkdirSync(dirAsDb);
+    const hSqlite = makeAiHub({ ai: { store: new AiStore(dirAsDb, () => {}) } });
+
+    try {
+      const th = await hTimeout.request('DELETE', '/api/p/ai/dictation/habits');
+      expect(th.status).toBe(504);
+      expect(await th.json()).toMatchObject({ error: 'timeout' });
+      const tc = await hTimeout.request('DELETE', '/api/p/ai/cache', { body: JSON.stringify({ scope: 'all' }) });
+      expect(tc.status).toBe(504);
+      expect(await tc.json()).toMatchObject({ error: 'timeout' });
+      expect(hTimeout.audit.records().some((r) => r.event === 'ai.habits_clear' && r.error === 'timeout')).toBe(true);
+      expect(hTimeout.audit.records().some((r) => r.event === 'ai.cache_clear' && r.error === 'timeout')).toBe(true);
+
+      const fh = await hFail.request('DELETE', '/api/p/ai/dictation/habits', { headers: { 'X-Forwarded-User': 'ann' } });
+      expect(fh.status).toBe(500);
+      expect(await fh.json()).toMatchObject({ error: 'io' });
+      const stillThere = (await (
+        await hFail.request('GET', '/api/p/ai/dictation/habits', { headers: { 'X-Forwarded-User': 'ann' } })
+      ).json()) as { habits: Array<{ final: string }> };
+      expect(stillThere.habits.map((x) => x.final)).toEqual(['Hello, world.']);
+      const fc = await hFail.request('DELETE', '/api/p/ai/cache', { body: JSON.stringify({ scope: 'all' }) });
+      expect(fc.status).toBe(500);
+      expect(await fc.json()).toMatchObject({ error: 'io' });
+
+      const sh = await hSqlite.request('DELETE', '/api/p/ai/dictation/habits');
+      expect(sh.status).toBe(500);
+      expect(await sh.json()).toMatchObject({ error: 'io' });
+      const sc = await hSqlite.request('DELETE', '/api/p/ai/cache', { body: JSON.stringify({ scope: 'all' }) });
+      expect(sc.status).toBe(500);
+      expect(await sc.json()).toMatchObject({ error: 'io' });
+    } finally {
+      await hTimeout.close();
+      await hFail.close();
+      await hSqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

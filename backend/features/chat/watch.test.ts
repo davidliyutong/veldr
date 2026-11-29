@@ -172,7 +172,7 @@ describe('watch', () => {
   });
 
   // The host gets the machine's settings when they change, the machine's
-  // own or everyone's; a read-only hub configures nothing.
+  // own or everyone's.
   test('configures', async () => {
     const r = await start();
     r.start();
@@ -185,12 +185,6 @@ describe('watch', () => {
     r.settings.set('chat.maxLive', 'box', 4);
     await sleep(30);
     expect(r.host.count('configure')).toBe(3);
-
-    const ro = await start({ readOnly: true });
-    ro.start();
-    await waitFor('the watch', () => ro.host.watchers.size === 1);
-    await sleep(30);
-    expect(ro.host.count('configure')).toBe(0);
   });
 
   // The watch ends with the machine's connection and with the feature; a

@@ -2,8 +2,8 @@
 //
 //   - GET    /api/m/{id}/p/chat/agents: which agent kinds with a chat the
 //     machine can start ({agents}), from a chat host that serves
-//     (not_running otherwise); refused on a read-only hub (read_only), as
-//     the host asks the agents' programs;
+//     (not_running otherwise); refused below operate (forbidden), as the
+//     host asks the agents' programs;
 //   - POST   /api/m/{id}/p/chat/agents: the same, starting the host when
 //     none serves, audited as chat.agents;
 //   - GET    /api/m/{id}/p/chat/chats: its chats, closed ones included
@@ -42,12 +42,14 @@
 //     hub last read them (StatesSnapshot);
 //   - GET    /api/p/chat/ws: the page's WebSocket (wire.ts).
 //
-// Errors are {error: code, message} (errors.ts). A read-only hub refuses
-// every change, and leaves out of a chat what only a reader who may change
-// it sees (its agent's standard error), here and on the WebSocket.
+// Errors are {error: code, message} (errors.ts). A viewer (a user below
+// operate) gets every change refused, and a chat without what only a user
+// who may change it sees (its agent's standard error), here and on the
+// WebSocket.
 import { z } from 'zod';
 import * as agentkinds from '#shared/agents/kinds.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { atLeast } from '#kernel/access/index.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { FeatureContext } from '#kernel/feature.ts';
 import { readBody } from '#kernel/http/app.ts';
@@ -169,6 +171,9 @@ const OK = {};
 /** The request's own signal, bounded by ms. */
 const bounded = (c: Ctx, ms: number) => AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(ms)]);
 
+/** The request's user is below operate (kernel/access). */
+const viewer = (c: Ctx): boolean => !atLeast(c.var.level, 'operate');
+
 export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timing, workspaceEnv?: WorkspaceEnvLookup): void {
   const api = ctx.machineApi;
   const query = (c: Ctx, name: string) => c.req.query(name) ?? '';
@@ -246,7 +251,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
   };
   api.get('/agents', async (c) => {
     // The host asks the agents' programs: nothing a reader starts.
-    if (ctx.readOnly) throw new Fail(HubCode.ReadOnly, 403, 'read-only mode');
+    if (viewer(c)) throw new Fail(HubCode.Forbidden, 403, 'not allowed');
     return agents(c, false);
   });
   api.post('/agents', ctx.mutating('agents'), (c) => agents(c, true));
@@ -254,7 +259,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
   api.get('/chats', async (c) => {
     const res = await ask(c, { op: chat.Op.Chats }, { start: false });
     let chats = (res.chats ?? []) as unknown as chat.Chat[];
-    if (ctx.readOnly) chats = chats.map(chat.redactedChat);
+    if (viewer(c)) chats = chats.map(chat.redactedChat);
     return c.json({ chats });
   });
 
@@ -594,7 +599,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
     );
     if (format === 'json') {
       let data = res.data as chat.ChatExport | undefined;
-      if (data && ctx.readOnly && Array.isArray(data.events)) {
+      if (data && viewer(c) && Array.isArray(data.events)) {
         data = { ...data, events: data.events.map(chat.redactedEvent) };
       }
       return c.json({ format: 'json', data: data ?? null });
@@ -644,7 +649,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
       { start: false },
     );
     let events = (res.events ?? []) as unknown as chat.Event[];
-    if (ctx.readOnly) events = events.map(chat.redactedEvent);
+    if (viewer(c)) events = events.map(chat.redactedEvent);
     return c.json({
       events,
       first: res.first ?? 0,
@@ -661,6 +666,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
   ctx.api.get('/ws', (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const who = c.var.who;
-    return c.env.upgrade((ch) => board.connectPage(ch, who), { compress: true });
+    const viewOnly = viewer(c);
+    return c.env.upgrade((ch) => board.connectPage(ch, who, viewOnly), { compress: true });
   });
 }

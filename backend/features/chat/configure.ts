@@ -3,7 +3,7 @@
 // start an agent (a new chat, a prompt, a listing that runs the agent) the
 // host the hub reaches takes the machine's settings unless that host
 // process took them as they are (prepare, ensure), and a watched host takes
-// them when they change (configure). A read-only hub configures nothing.
+// them when they change (configure).
 import type { Logger } from '#shared/lib/log.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { asChatError } from './errors.ts';
@@ -12,7 +12,6 @@ import { sameSettings } from './settings.ts';
 
 export interface ConfigurerOptions {
   link: HostLink;
-  readOnly: boolean;
   /** Machine m's settings for its host. */
   settings: (m: string) => chat.ClampedHostSettings;
   logger: Logger;
@@ -69,7 +68,6 @@ export class Configurer {
    * ends: one configure at a time per machine, again when they changed
    * meanwhile. */
   configure(m: string, signal: AbortSignal): void {
-    if (this.o.readOnly) return;
     const r = this.record(m);
     if (r.configuring) {
       r.again = true;
@@ -99,7 +97,7 @@ export class Configurer {
    * settings as they are since the hub started. A failure is left to the
    * request that follows. */
   async prepare(m: string, start: boolean, signal: AbortSignal): Promise<void> {
-    if (this.o.readOnly || this.configured(m)) return;
+    if (this.configured(m)) return;
     await this.once(m, this.o.settings(m), start, bounded(signal, this.o.shortMs)).catch(() => {});
   }
 
@@ -107,7 +105,7 @@ export class Configurer {
    * the machine's settings (a host started again since, another build's),
    * before c's request. A failure is left to the request. */
   async ensure(m: string, c: HostConn, signal: AbortSignal): Promise<void> {
-    if (this.o.readOnly || this.configured(m) === c.id) return;
+    if (this.configured(m) === c.id) return;
     await this.once(m, this.o.settings(m), false, bounded(signal, this.o.shortMs)).catch(() => {});
   }
 
