@@ -181,7 +181,7 @@ export function checkRuntimeRuns(p: Probe): void {
 export function sshArgs(controlDir: string, batch: boolean): string[] {
   const args: string[] = [];
   if (controlDir) args.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${join(controlDir, '%C')}`, '-o', 'ControlPersist=600');
-  args.push('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=10');
+  args.push('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=5');
   if (batch) args.push('-o', 'BatchMode=yes', '-o', 'NumberOfPasswordPrompts=0');
   else args.push('-o', 'BatchMode=no');
   return args;
@@ -654,7 +654,7 @@ export async function dialSSH(
   signal?: AbortSignal,
 ): Promise<{ session: Session; platform: Platform; upgraded?: Promise<void> }> {
   o.progress?.({ step: 'probe' });
-  const out = await run(o, PROBE_SCRIPT, { timeoutMs: 30_000, signal });
+  const out = await run(o, PROBE_SCRIPT, { timeoutMs: 10_000, signal });
   const probe = parseProbe(out);
   const platform: Platform = { os: probe.os, arch: probe.arch, home: probe.home };
   const target: MachineTarget = { os: probe.os, arch: probe.arch, ...(probe.libc ? { libc: probe.libc } : {}) };

@@ -106,6 +106,14 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         if (p.readOnly) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
         mc.wake();
       });
+      // Interrupts an in-flight connection attempt or automatic retry wait,
+      // parking the machine for manual Retry or Disable.
+      pages.on('stop', (p, m) => {
+        const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
+        if (!mc) return;
+        if (p.readOnly) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
+        mc.stop();
+      });
 
       const api = ctx.route('/api');
       api.get('/machines', (c) => c.json(machines.states()));
@@ -185,6 +193,29 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         saving(() => machines.setLabel(m.id, label));
         return c.json(m.state());
       });
+
+      // Replaces an SSH machine's target by removing it (forgetting its old id
+      // in every feature, including vault grants) and adding a fresh machine at
+      // the same position in the order.
+      one.put(
+        '/target',
+        ctx.mutating('replace'),
+        jsonBody(z.object({ target: z.string() }), { limit: 4 << 10, code: 'invalid' }),
+        async (c) => {
+          const m = c.var.machine;
+          const target = c.req.valid('json').target.trim();
+          Object.assign(c.var.audit, { from: m.target, target });
+          if (!validTarget(target)) throw new Fail('invalid_target', 400);
+          const id = newMachineID();
+          const { machine: next, replaced } = await saving(() => machines.replaceTarget(m.id, { id, target }));
+          if (replaced) {
+            c.var.audit.next = next.id;
+            ctx.forget(m.id);
+            broadcastList();
+          }
+          return c.json(next.state());
+        },
+      );
 
       const enabled = z.object({ enabled: z.boolean() });
       one.put('/enabled', ctx.mutating('enable'), jsonBody(enabled, { limit: 1 << 10, code: 'invalid' }), (c) => {

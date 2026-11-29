@@ -94,6 +94,7 @@ export interface UIState {
   setConnected(c: boolean): void;
   setMachines(list: MachineState[]): void;
   upsertMachine(st: MachineState): void;
+  replaceMachine(oldId: string, next: MachineState): void;
   selectMachine(m: string): void;
   setWorkspace(ws: string | undefined): void;
   setZoomed(z: PaneRef | undefined): void;
@@ -180,6 +181,26 @@ export const useStore = create<UIState>((set, get) => ({
   },
   upsertMachine: (st) => {
     set((s) => ({ machines: { ...s.machines, [st.id]: st }, order: s.order.includes(st.id) ? s.order : [...s.order, st.id] }));
+    ensureSelection(set, get);
+  },
+  replaceMachine: (oldId, next) => {
+    set((s) => {
+      const machines = { ...s.machines };
+      delete machines[oldId];
+      machines[next.id] = next;
+      const order = s.order.includes(oldId)
+        ? s.order.map((id) => (id === oldId ? next.id : id))
+        : s.order.includes(next.id)
+          ? s.order
+          : [...s.order, next.id];
+      const patch: Partial<UIState> = { machines, order };
+      if (s.machineId === oldId) {
+        savePref('machine', next.id);
+        patch.machineId = next.id;
+        patch.workspaceId = undefined;
+      }
+      return patch;
+    });
     ensureSelection(set, get);
   },
   selectMachine: (m) => {

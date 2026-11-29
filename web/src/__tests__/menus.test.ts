@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 
-vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
+const connMock = vi.hoisted(() => ({ setTheme: () => {}, retry: vi.fn(), stop: vi.fn() }));
+vi.mock('../lib/conn', () => ({ conn: connMock }));
 
 import { useStore } from '../state/store';
 import { insertSlot, near } from '../reorderDrag';
@@ -685,6 +686,23 @@ describe('machineMenu', () => {
         expect(fetchMock.mock.calls[0][0]).toBe('/api/m/gpu/enabled');
         expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ enabled: false }) });
       }
+
+      // Connecting / auto-retrying machines offer Stop (not Retry); parked/stopped machines offer Retry (not Stop).
+      connMock.stop.mockClear();
+      connMock.retry.mockClear();
+      useStore.getState().setMachines([{ ...ssh('error'), retrying: true }]);
+      const retryingLabels = labels(tidy(machineMenu('gpu')));
+      expect(retryingLabels).toContain('Stop');
+      expect(retryingLabels).not.toContain('Retry');
+      find(machineMenu('gpu'), 'Stop').run!();
+      expect(connMock.stop).toHaveBeenCalledWith('gpu');
+
+      useStore.getState().setMachines([{ ...ssh('error'), stopped: true }]);
+      const stoppedLabels = labels(tidy(machineMenu('gpu')));
+      expect(stoppedLabels).toContain('Retry');
+      expect(stoppedLabels).not.toContain('Stop');
+      find(machineMenu('gpu'), 'Retry').run!();
+      expect(connMock.retry).toHaveBeenCalledWith('gpu');
 
       // Enabling does not ask.
       fetchMock.mockClear();

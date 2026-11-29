@@ -12,7 +12,7 @@ import { FileTitle, LeafIcon, PluginPane, ViewTitle } from './PluginPane';
 const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
 import { describeView, newTabGroups, useActivePlugins, useViewStatusOf, viewActive } from '../plugins/registry';
 import { StatusDot } from './StatusDot';
-import { codeText, shortPath, terminalTitle } from '../lib/machine';
+import { codeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
 import { t, type MessageKey } from '../i18n';
 import { withKey } from '../keymap';
 import { InlineEdit } from './InlineEdit';
@@ -192,7 +192,7 @@ export function Workspace() {
     const status = !machine
       ? t('workspace.waiting')
       : machine.status !== 'ready'
-        ? t('workspace.machineStatus', { machine: machine.label, status: t(`machine.${machine.status}` as MessageKey) })
+        ? t('workspace.machineStatus', { machine: machine.label, status: machineStatusLabel(machine) })
         : backend?.phase === 'error'
           ? t('workspace.hcError', { machine: machine.label, error: t(`backend.${backend.code}` as MessageKey) })
           : t('workspace.hcStarting', { machine: machine.label });

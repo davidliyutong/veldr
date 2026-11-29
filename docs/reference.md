@@ -400,12 +400,13 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
-| `GET /api/machines` | – | Every machine's state, agent info and terminal core state; never-connected machines carry `code` `invalid_target` or `local_unsupported`, machines whose build could not be deployed `failure` (`platform_unsupported`, `cpu_unsupported`, `libs_missing`, `build_unavailable`) with `error`; a connecting machine `deploy`, what its dial is doing (`step`: `probe`, `download`, `upload` with `sent` and `total` bytes, `install`, `start`). |
+| `GET /api/machines` | – | Every machine's state, agent info and terminal core state; never-connected machines carry `code` `invalid_target` or `local_unsupported`, machines whose build could not be deployed `failure` (`platform_unsupported`, `cpu_unsupported`, `libs_missing`, `build_unavailable`) with `error`; a connecting machine `deploy`, what its dial is doing (`step`: `probe`, `download`, `upload` with `sent` and `total` bytes, `install`, `start`); an auto-retrying error `retrying: true`; a user-interrupted machine `stopped: true`. |
 | `POST /api/machines` | writes | Adds and stores an SSH machine (`{"target", "label"}`). |
 | `PUT /api/machines/order` | writes | Stores the machines' order (`{"order": [ids]}`, each once). |
 | `GET /api/ssh/hosts` | writes | Host aliases of the hub host's ssh configuration not yet machines (`[{"alias", "hostname"?, "user"?}]`) ([02](features/02-multi-machine-transport.md)). |
 | `DELETE /api/m/{id}` | writes | Removes a stored machine. |
 | `PUT /api/m/{id}/label` | writes | Renames a machine. |
+| `PUT /api/m/{id}/target` | writes | Replaces an SSH machine's target atomically with a new id at the same position in the order (keeping a custom label; forgets the old id in every feature including vault grants). |
 | `PUT /api/m/{id}/enabled` | writes | Enables or disables a machine. |
 | `GET /api/m/{id}/auth` | writes | Interactive ssh login (WebSocket, `?cols=&rows=`); `501 ssh_login_unsupported` on Windows. |
 | `GET /api/m/{id}/hc` | – | Terminal core: installed, running, version. |

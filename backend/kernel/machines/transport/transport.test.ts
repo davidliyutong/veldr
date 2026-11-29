@@ -148,8 +148,8 @@ describe('ssh', () => {
   // Control option is passed; the other options stay.
   test('args without a control directory', () => {
     expect(sshArgs('', true).filter((a) => a.startsWith('Control'))).toEqual([]);
-    expect(sshArgs('', true)).toEqual(expect.arrayContaining(['BatchMode=yes', 'ServerAliveInterval=15']));
-    expect(sshArgs('/tmp/c', false)).toEqual(expect.arrayContaining(['ControlMaster=auto', 'BatchMode=no']));
+    expect(sshArgs('', true)).toEqual(expect.arrayContaining(['BatchMode=yes', 'ServerAliveInterval=15', 'ConnectTimeout=5']));
+    expect(sshArgs('/tmp/c', false)).toEqual(expect.arrayContaining(['ControlMaster=auto', 'BatchMode=no', 'ConnectTimeout=5']));
   });
 
   // The control master is told to take no new sessions (not to exit, which

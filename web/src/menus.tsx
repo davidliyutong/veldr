@@ -58,6 +58,7 @@ import { keyHint } from './keymap';
 import { mediaExt, resolvePath, safeUrl, type LinkContext } from './terminal/links';
 import { openLink } from './terminal/openLink';
 import { useStore } from './state/store';
+import { isMachineAttempting, isMachineStoppedOrFailed } from './lib/machine';
 import { conn } from './lib/conn';
 import { terms } from './state/terms';
 import * as L from './term/layout';
@@ -340,9 +341,8 @@ export function machineMenu(m: string): MenuEntry[] {
     ...(usable && st.status === 'auth_required' && ssh && s.sshLogin
       ? [{ label: t('sidebar.authenticate'), icon: <KeyRound />, run: () => s.openAuth(m) }]
       : []),
-    ...(usable && (st.status === 'auth_required' || st.status === 'error')
-      ? [{ label: t('sidebar.retry'), icon: <RotateCw />, run: () => conn.retry(m) }]
-      : []),
+    ...(usable && isMachineAttempting(st) ? [{ label: t('sidebar.stop'), icon: <Square />, run: () => conn.stop(m) }] : []),
+    ...(usable && isMachineStoppedOrFailed(st) ? [{ label: t('sidebar.retry'), icon: <RotateCw />, run: () => conn.retry(m) }] : []),
     ...(usable && st.status === 'disabled'
       ? [{ label: t('menu.enableMachine'), icon: <Power />, run: () => void actions.setMachineEnabled(m, true) }]
       : []),
@@ -410,10 +410,20 @@ export function machinesMenu(ids: string[]): MenuEntry[] {
   const list = ids.map((id) => s.machines[id]).filter((st) => st && !st.code);
   const off = list.filter((st) => st.status === 'disabled').map((st) => st.id);
   const on = list.filter((st) => st.status !== 'disabled').map((st) => st.id);
-  const failed = list.filter((st) => st.status === 'error' || st.status === 'auth_required').map((st) => st.id);
+  const active = list.filter(isMachineAttempting).map((st) => st.id);
+  const failed = list.filter(isMachineStoppedOrFailed).map((st) => st.id);
   const ssh = ids.filter((id) => s.machines[id]?.kind === 'ssh');
   const count = (n: number, one: MessageKey, many: MessageKey) => (n === 1 ? t(one) : t(many, { n }));
   return [
+    ...(active.length
+      ? [
+          {
+            label: count(active.length, 'sidebar.stop', 'menu.stopMachines'),
+            icon: <Square />,
+            run: () => active.forEach((id) => conn.stop(id)),
+          },
+        ]
+      : []),
     ...(failed.length
       ? [{ label: count(failed.length, 'sidebar.retry', 'menu.retryMachines'), icon: <RotateCw />, run: () => failed.forEach(conn.retry) }]
       : []),

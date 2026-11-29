@@ -226,6 +226,25 @@ export class Registry {
     });
   }
 
+  /** Replaces the stored record of oldId with next (a new id) and swaps oldId
+   * for next.id in the stored order, atomically in one write. Does nothing and
+   * returns false when oldId is not stored (e.g. an --ssh machine). */
+  replace(oldId: string, next: Spec): boolean {
+    const spec = normalize({ ...next, target: next.target });
+    if (!spec) throw new Error('machine record without an id');
+    if (spec.kind === 'ssh' && !validTarget(spec.target ?? '')) throw new Fail('invalid_target', 400, 'invalid ssh target');
+    let replaced = false;
+    this.change(() => {
+      const i = this.index(oldId);
+      if (i < 0) return false;
+      replaced = true;
+      this.entries.splice(i, 1, { spec, extra: {} });
+      const oi = this.order.indexOf(oldId);
+      if (oi >= 0) this.order[oi] = spec.id;
+    });
+    return replaced;
+  }
+
   delete(id: string): void {
     this.change(() => {
       const i = this.index(id);
@@ -238,18 +257,21 @@ export class Registry {
   }
 
   setOrder(ids: readonly string[]): void {
-    this.change(() => (this.order = [...ids]));
+    this.change(() => {
+      this.order = [...ids];
+    });
   }
 
   /** Applies a change to the file as it is now and writes it; a change
-   * that throws or a failed write leaves the list as it was. */
-  private change(fn: () => void): void {
+   * that returns false skips writing, and one that throws or a failed write
+   * leaves the list as it was. */
+  private change(fn: () => boolean | void): void {
     if (this.reload()) this.unseen = true;
     if (this.broken) throw new Error(this.broken);
     const entries = [...this.entries];
-    const order = this.order;
+    const order = [...this.order];
     try {
-      fn();
+      if (fn() === false) return;
       this.save();
     } catch (e) {
       this.entries = entries;

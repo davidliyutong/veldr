@@ -23,7 +23,7 @@ import { useStore } from './state/store';
 import { saveWorkspacePresets } from './state/workspacePresets';
 import { withView, unsavedPanes } from './state/panes';
 import { settingValue } from './settings';
-import { aggregate, agentOf, agentStatus, statusRank, terminalTitle, type AgentStatus } from './lib/machine';
+import { aggregate, agentOf, agentStatus, statusRank, terminalTitle, type AgentStatus, type MachineState } from './lib/machine';
 import { mediaExt } from './terminal/links';
 import { bridge, hasFrame, type BridgeCommand } from './lib/bridge';
 import { reloadFrame, setStopped } from './codeFrames';
@@ -784,6 +784,43 @@ export const actions = {
       if (!res.ok) throw new Error(t('machine.renameFailed', { machine: st.label, detail: await machineError(res) }));
     } catch (e) {
       report(e);
+    }
+  },
+
+  /** Replaces an SSH machine's target atomically (new id, old id forgotten in
+   * every feature including vault grants; keeps custom label and sidebar
+   * position). Returns the new machine state, or undefined if cancelled/failed. */
+  async replaceMachineTarget(m: string, target: string): Promise<MachineState | undefined> {
+    const st = useStore.getState().machines[m];
+    const next = target.trim();
+    if (!st || st.kind !== 'ssh' || !next) return undefined;
+    if (next === st.target) return st;
+    const machine = st.label;
+    if (
+      !(await confirmDialog({
+        title: t('confirm.replaceTargetTitle', { machine }),
+        message: t('confirm.replaceTarget', { target: next }),
+        confirm: t('confirm.replaceTargetConfirm'),
+      }))
+    )
+      return undefined;
+    try {
+      const res = await fetch(`/api/m/${encodeURIComponent(m)}/target`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: next }),
+      });
+      if (!res.ok) throw new Error(t('machine.replaceFailed', { machine, detail: await machineError(res) }));
+      const created = (await res.json()) as MachineState;
+      if (created.id !== m) {
+        useStore.getState().replaceMachine(m, created);
+        useStore.getState().toast(t('machine.targetUpdated', { machine: created.label }));
+        awaitLogin(created.id);
+      }
+      return created;
+    } catch (e) {
+      report(e);
+      return undefined;
     }
   },
 

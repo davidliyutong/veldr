@@ -282,6 +282,11 @@
   width: 22rem;
   max-width: 100%;
 }
+.settings-ssh-hosts {
+  margin-top: 6px;
+  width: 22rem;
+  max-width: 100%;
+}
 .setting-control select {
   min-width: 12rem;
   height: 1.9rem;

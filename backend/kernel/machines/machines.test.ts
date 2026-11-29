@@ -7,7 +7,7 @@ import { extended } from '#shared/testdata/extended.ts';
 import { Fail } from '../fail.ts';
 import { agentDialer, localSpec, running, sleep, sshSpec, testMachines, waitFor, TEST_INFO } from '../testing.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
-import { Machine, type Dialer, type StreamHandler } from './machine.ts';
+import { DEFAULT_TIMING, Machine, type Dialer, type StreamHandler } from './machine.ts';
 import { SSHTimeoutError } from './transport/ssh.ts';
 import { Registry } from './registry.ts';
 import { LOCAL_ID, loadSpecs, sortByOrder, validTarget, type Deploy, type Spec, type State } from './spec.ts';
@@ -327,8 +327,9 @@ describe('machines', () => {
   });
 
   // A failed dial is shown with what failed and tried again after a wait
-  // that grows; wake ends the wait.
+  // that grows; wake ends the wait, and retrying is true while auto-retrying.
   test('a failed dial is retried', async () => {
+    expect([DEFAULT_TIMING.backoffMinMs, DEFAULT_TIMING.sessionRetryMs]).toEqual([1000, 1000]);
     const { dial, dials } = failingDialer();
     const states: State[] = [];
     const m = new Machine(sshSpec('x'), {
@@ -343,9 +344,78 @@ describe('machines', () => {
     const done = m.run(ac.signal);
     await waitFor('the first dial', () => dials.get('x') === 1);
     await waitFor('the error', () => m.state().status === 'error');
-    expect(m.state().error).toBe('no');
+    expect([m.state().error, m.state().retrying, m.state().stopped]).toEqual(['no', true, undefined]);
     m.wake();
     await waitFor('the second dial', () => dials.get('x') === 2);
+    ac.abort();
+    await done;
+  });
+
+  // stop() interrupts an in-flight dial or automatic retry wait and parks the
+  // machine in error (stopped: true, retrying cleared) until wake() or disable;
+  // stop() while connected is a no-op.
+  test('stop interrupts an in-flight dial and automatic retry wait, then wake resumes', async () => {
+    const agent = agentDialer();
+    let mode: 'hang' | 'fail' | 'ok' = 'hang';
+    let dials = 0;
+    let dialAborted = false;
+    const m = new Machine(sshSpec('x'), {
+      dial: async (spec, signal, progress) => {
+        dials++;
+        if (mode === 'hang') {
+          await new Promise<void>((_, reject) => {
+            if (signal.aborted) {
+              dialAborted = true;
+              return reject(signal.reason);
+            }
+            signal.addEventListener(
+              'abort',
+              () => {
+                dialAborted = true;
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          });
+        }
+        if (mode === 'fail') throw new Error('connection refused');
+        return agent(spec, signal, progress);
+      },
+      logger: () => {},
+      publish: () => {},
+      streams: () => undefined,
+      localSupported: true,
+      timing: { backoffMinMs: 20, backoffMaxMs: 40, sessionRetryMs: 20 },
+    });
+    const ac = new AbortController();
+    const done = m.run(ac.signal);
+    // (1) Stop interrupts an in-flight dial and parks without auto-retrying.
+    await waitFor('first hanging dial', () => dials === 1 && m.state().status === 'connecting');
+    m.stop();
+    await waitFor('parked stopped', () => m.state().status === 'error' && m.state().stopped === true);
+    expect([dialAborted, m.state().enabled, m.state().retrying, m.state().error]).toEqual([true, true, undefined, undefined]);
+    await sleep(60);
+    expect(dials).toBe(1);
+
+    // (2) Wake resumes, then stop interrupts an automatic retry wait keeping the last error.
+    mode = 'fail';
+    m.wake();
+    await waitFor('auto-retrying error', () => dials >= 2 && m.state().status === 'error' && m.state().retrying === true);
+    m.stop();
+    await waitFor('stopped after error', () => m.state().stopped === true && m.state().retrying === undefined);
+    const stoppedCount = dials;
+    expect(m.state().error).toBe('connection refused');
+    await sleep(80);
+    expect(dials).toBe(stoppedCount);
+
+    // (3) Wake connects, and stop while ready is a no-op.
+    mode = 'ok';
+    m.wake();
+    await waitFor('ready', () => m.ready);
+    expect([m.state().stopped, m.state().retrying]).toEqual([undefined, undefined]);
+    m.stop();
+    await sleep(40);
+    expect(m.ready).toBe(true);
     ac.abort();
     await done;
   });
@@ -376,6 +446,7 @@ describe('machines', () => {
     await sleep(80);
     expect(dials).toBe(1);
     expect(m.state().status).toBe('error');
+    expect(m.state().retrying).toBeUndefined();
     // Manual retry wakes it immediately, and a second timeout stops again.
     m.wake();
     await waitFor('the manual retry', () => dials === 2 && m.state().status === 'error');
@@ -464,6 +535,7 @@ describe('machines', () => {
     await sleep(80);
     expect(timeoutDials).toBe(parkedCount);
     expect(m.state().status).toBe('error');
+    expect(m.state().retrying).toBeUndefined();
 
     // Manual Retry wakes it immediately.
     mode = 'ok';
@@ -938,6 +1010,53 @@ describe('machines', () => {
     expect(lists[1]).toEqual(['a']);
     expect(mg.get('a')).not.toBe(a);
     expect(mg.get('a')!.target).toBe('u@a2');
+    await stop();
+  });
+
+  // Replacing an SSH machine's target creates a fresh machine with a new id at
+  // the same position in the order, preserves a custom label (or updates a
+  // default target label), writes the machines file atomically, and leaves the
+  // old machine untouched on validation or conflict errors.
+  test('replaceTarget swaps id and target at the same position in order', async () => {
+    const dial = agentDialer();
+    const path = tempFile();
+    const reg = Registry.open(path);
+    const a = sshSpec('a', 'u@a', 'GPU box');
+    const b = sshSpec('b', 'u@b', 'u@b');
+    reg.put(a);
+    reg.put(b);
+    reg.setOrder([LOCAL_ID, 'a', 'b']);
+    const mg = testMachines([localSpec(), a, b], { registry: reg, dial });
+    const stop = running(mg);
+    await waitFor('a ready', () => mg.get('a')!.ready);
+    const oldSess = mg.get('a')!.live();
+
+    // Validation & conflicts leave existing machines intact.
+    expect(await asyncFailCode(mg.replaceTarget(LOCAL_ID, { id: 'n1', target: 'u@x' }))).toBe('local');
+    expect(await asyncFailCode(mg.replaceTarget('a', { id: 'n1', target: '-oProxyCommand=x' }))).toBe('invalid_target');
+    expect(await asyncFailCode(mg.replaceTarget('a', { id: 'n1', target: 'u@b' }))).toBe('machine_exists');
+    // Unchanged target is a no-op.
+    const same = await mg.replaceTarget('a', { id: 'n1', target: 'u@a' });
+    expect([same.replaced, same.machine.id, oldSess.closed]).toEqual([false, 'a', false]);
+
+    // Custom label kept, position kept, old session closed, new id connected.
+    const r1 = await mg.replaceTarget('a', { id: 'a2', target: 'u@a-new' });
+    expect([r1.replaced, r1.machine.id, r1.machine.label, r1.machine.target]).toEqual([true, 'a2', 'GPU box', 'u@a-new']);
+    expect(mg.get('a')).toBeUndefined();
+    await oldSess.done();
+    await waitFor('a2 ready', () => mg.get('a2')!.ready);
+    expect(mg.list().map((m) => m.id)).toEqual([LOCAL_ID, 'a2', 'b']);
+    const saved1 = Registry.open(path);
+    expect(saved1.getOrder()).toEqual([LOCAL_ID, 'a2', 'b']);
+    expect(saved1.specs().map((s) => [s.id, s.label, s.target])).toEqual([
+      ['a2', 'GPU box', 'u@a-new'],
+      ['b', 'u@b', 'u@b'],
+    ]);
+
+    // Default label (label === oldTarget) updates to the new target.
+    const r2 = await mg.replaceTarget('b', { id: 'b2', target: 'u@b-new' });
+    expect([r2.replaced, r2.machine.id, r2.machine.label, r2.machine.target]).toEqual([true, 'b2', 'u@b-new', 'u@b-new']);
+    expect(mg.list().map((m) => m.id)).toEqual([LOCAL_ID, 'a2', 'b2']);
     await stop();
   });
 

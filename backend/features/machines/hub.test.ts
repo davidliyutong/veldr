@@ -151,6 +151,47 @@ describe('machines API', () => {
     for (const want of ['"event":"machine.rename"', '"from":"gpu"', '"label":"-GPU box"']) expect(f.audited()).toContain(want);
   });
 
+  // Replacing a target generates a fresh id at the same position in order,
+  // forgets the old id in every feature (vault grants, caches), keeps custom
+  // labels (and updates default ones), stores stored machines atomically and
+  // leaves --ssh machines out of the file; unchanged targets are no-ops.
+  test('replace target', async () => {
+    const f = fixture();
+    await run(f, [
+      [false, 'PUT', '/api/m/gpu/target', '{"target":"-oProxyCommand=x"}', 400, '"error":"invalid_target"'],
+      [false, 'PUT', '/api/m/gpu/target', '{"target":""}', 400, '"error":"invalid_target"'],
+      [false, 'PUT', '/api/m/gpu/target', '{}', 400, 'invalid'],
+      [false, 'PUT', '/api/m/gpu/target', '{"target":"extra"}', 409, 'machine_exists'],
+      [false, 'PUT', '/api/m/local/target', '{"target":"u@box"}', 400, '"error":"local"'],
+      [false, 'PUT', '/api/m/nope/target', '{"target":"u@box"}', 404, '"error":"unknown"'],
+      [true, 'PUT', '/api/m/gpu/target', '{"target":"u@box"}', 403, READ_ONLY],
+    ]);
+
+    // Same target: returns the existing machine without replacing or forgetting.
+    let res = await f.rw.request('PUT', '/api/m/gpu/target', { body: '{"target":" u@gpu "}' });
+    let st = (await res.json()) as State;
+    expect([res.status, st.id, st.target, f.forgotten.length]).toEqual([200, 'gpu', 'u@gpu', 0]);
+
+    // Rename gpu first to verify a custom label is kept, then replace its target.
+    await f.rw.request('PUT', '/api/m/gpu/label', { body: '{"label":"My GPU"}' });
+    res = await f.rw.request('PUT', '/api/m/gpu/target', { body: '{"target":" u@gpu2 "}' });
+    st = (await res.json()) as State;
+    expect([res.status, st.label, st.target, st.kind, st.enabled, st.id.length]).toEqual([200, 'My GPU', 'u@gpu2', 'ssh', true, 16]);
+    expect(st.id).not.toBe('gpu');
+    expect(f.machines.get('gpu')).toBeUndefined();
+    expect(f.machines.states().map((s) => s.id)).toEqual([LOCAL_ID, st.id, 'extra']);
+    expect(f.forgotten).toEqual(['gpu']);
+    expect(f.stored()).toEqual([{ id: st.id, label: 'My GPU', kind: 'ssh', target: 'u@gpu2', enabled: true }]);
+    for (const want of ['"event":"machine.replace"', '"from":"u@gpu"', '"target":"u@gpu2"', `"next":"${st.id}"`])
+      expect(f.audited()).toContain(want);
+
+    // An --ssh machine (not stored) replaces in memory without writing to the file.
+    res = await f.rw.request('PUT', '/api/m/extra/target', { body: '{"target":"u@extra2"}' });
+    const extra2 = (await res.json()) as State;
+    expect([res.status, extra2.label, extra2.target, f.stored().length]).toEqual([200, 'u@extra2', 'u@extra2', 1]);
+    expect(f.forgotten).toEqual(['gpu', 'extra']);
+  });
+
   // Ordering names every machine once; the order is stored, and a hub
   // that starts over the machines file lists them in it.
   test('order', async () => {
@@ -264,6 +305,7 @@ describe('machines API', () => {
     for (const [method, path, body] of [
       ['POST', '/api/machines', '{"target":"new"}'],
       ['PUT', '/api/m/gpu/label', '{"label":"G"}'],
+      ['PUT', '/api/m/gpu/target', '{"target":"u@gpu2"}'],
       ['PUT', '/api/m/gpu/enabled', '{"enabled":false}'],
       ['PUT', '/api/machines/order', '{"order":["gpu","extra","local"]}'],
       ['DELETE', '/api/m/gpu', undefined],
@@ -328,6 +370,7 @@ test('mutating routes are guarded', async () => {
     'POST /api/machines',
     'PUT /api/m/:id/enabled',
     'PUT /api/m/:id/label',
+    'PUT /api/m/:id/target',
     'PUT /api/machines/order',
   ]);
 });
@@ -573,5 +616,40 @@ describe('pages', () => {
     send({ t: 'retry', m: 'x' });
     await sleep(20);
     expect([wakes, m.live() === first]).toEqual([1, true]);
+  });
+
+  // A read-only page cannot interrupt a machine's retries: its stop is refused
+  // and audited. A writable page stops automatic retries and parks the machine.
+  test('stop', async () => {
+    let dials = 0;
+    const machines = testMachines([sshSpec('x')], {
+      dial: async () => {
+        dials++;
+        throw new Error('connection refused');
+      },
+    });
+    const t = testHub({ features: [machinesFeature({ home: () => '', controlDir: '' })], machines });
+    stops.push(running(machines));
+    const m = machines.get('x')!;
+    await waitFor('auto-retrying', () => dials >= 1 && m.state().status === 'error' && m.state().retrying === true);
+    const page = (readOnly: boolean) => {
+      const { a, b } = channelPair();
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', readOnly, who: { remote: '10.0.0.1' } }));
+      b.adopt(() => ({ message: () => {} }));
+      return (msg: object) => b.send(JSON.stringify(msg));
+    };
+    page(true)({ t: 'stop', m: 'x' });
+    await sleep(50);
+    expect(m.state().stopped).toBeUndefined();
+    expect(t.audit.records().find((r) => r.event === 'denied.stop')).toMatchObject({ machine: 'x', remote: '10.0.0.1' });
+
+    const send = page(false);
+    send({ t: 'stop', m: 'nope' });
+    send({ t: 'stop' });
+    send({ t: 'stop', m: 'x' });
+    await waitFor('stopped', () => m.state().status === 'error' && m.state().stopped === true && m.state().retrying === undefined);
+    const count = dials;
+    await sleep(70);
+    expect([dials, m.state().enabled]).toEqual([count, true]);
   });
 });

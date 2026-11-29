@@ -15,7 +15,15 @@ import {
   workspaceStatus,
   workspaceTitle,
 } from '../actions';
-import { codeText, failureText, shortPath, type MachineState } from '../lib/machine';
+import {
+  codeText,
+  failureText,
+  isMachineAttempting,
+  isMachineStoppedOrFailed,
+  machineStatusLabel,
+  shortPath,
+  type MachineState,
+} from '../lib/machine';
 import { useViewStatusOf } from '../plugins/registry';
 import { StatusDot, statusLabel } from './StatusDot';
 import { t, type MessageKey } from '../i18n';
@@ -514,7 +522,7 @@ function MachineItem({ m }: { m: MachineState }) {
           .join('\n')}
       >
         <span className="caret">{open ? <ChevronDown /> : <ChevronRight />}</span>
-        <span className={`mstatus ms-${m.status}`} title={t(`machine.${m.status}` as MessageKey)} />
+        <span className={`mstatus ms-${m.status}`} title={machineStatusLabel(m)} />
         {renamingMachine ? (
           <InlineEdit
             value={m.label}
@@ -548,8 +556,9 @@ function MachineItem({ m }: { m: MachineState }) {
         <div className="machine-body" data-m={m.id}>
           {m.status !== 'ready' && (
             <div className={`machine-status ms-${m.status}`}>
-              {t(`machine.${m.status}` as MessageKey)}
+              {machineStatusLabel(m)}
               {m.status === 'connecting' && m.deploy && <DeployProgress deploy={m.deploy} />}
+              {m.status === 'error' && m.retrying && <div className="small">{t('machine.retrying')}</div>}
               {m.code && <div className="small">{codeText(m.code)}</div>}
               {m.failure && <div className="small">{failureText(m.failure)}</div>}
               {m.error && <div className="small ellipsis2">{m.error}</div>}
@@ -558,8 +567,13 @@ function MachineItem({ m }: { m: MachineState }) {
                   <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
                 </div>
               )}
+              {isMachineAttempting(m) && !readOnly && (
+                <div className="row">
+                  <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>
+                </div>
+              )}
               {m.status === 'auth_required' && m.kind === 'ssh' && !sshLogin && <div className="small">{t('sidebar.signInElsewhere')}</div>}
-              {(m.status === 'auth_required' || m.status === 'error') && !m.code && (
+              {isMachineStoppedOrFailed(m) && (
                 <div className="row">
                   {m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
                     <button onClick={() => useStore.getState().openAuth?.(m.id)}>{t('sidebar.authenticate')}</button>

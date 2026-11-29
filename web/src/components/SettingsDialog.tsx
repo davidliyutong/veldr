@@ -12,7 +12,7 @@
 // settings.group.<id>; a setting without them shows its key.
 
 import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, Copy as CopyIcon, Ellipsis, FileJson, Lock, Minus, Plus, Search, X } from 'lucide-react';
+import { AlertTriangle, Copy as CopyIcon, Ellipsis, FileJson, Lock, Minus, Plus, Search, Server, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { GuiEnableButton, GuiMachineStatus } from '../gui/GuiMenus';
@@ -20,7 +20,16 @@ import { hasMessage, t } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { actions } from '../actions';
 import { isMac, useKeys } from '../keybindings';
-import { codeText, failureText, type MachineState } from '../lib/machine';
+import {
+  codeText,
+  failureText,
+  isMachineAttempting,
+  isMachineStoppedOrFailed,
+  machineStatusLabel,
+  validTarget,
+  type MachineState,
+} from '../lib/machine';
+import { hostDetail, loadHosts, matchHosts, type SSHHost } from './AddMachineDialog';
 import { conn } from '../lib/conn';
 import {
   resetSetting,
@@ -393,7 +402,14 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
                 {matching.length === 0 && !fdaFound && <p className="muted pad">{t('settings.noMatch')}</p>}
               </>
             ) : current === MACHINE_PAGE && machine ? (
-              <MachinePage m={machine} readOnly={readOnly} />
+              <MachinePage
+                m={machine}
+                readOnly={readOnly}
+                onReplaced={(id) => {
+                  setScope(id);
+                  setPage(MACHINE_PAGE);
+                }}
+              />
             ) : current === PLUGINS_PAGE && !machine ? (
               <PluginsPage readOnly={readOnly} onOpen={go} />
             ) : (
@@ -1020,19 +1036,88 @@ function ListEditor({ d, value, disabled, onChange }: { d: SettingDef; value: st
   );
 }
 
-/** A machine's page: its name (renamed in place), address, connection and
- * troubleshooting. */
-function MachinePage({ m, readOnly }: { m: MachineState; readOnly: boolean }) {
+/** A machine's page: its name (renamed in place), address (SSH targets replaced
+ * atomically with a fresh id), connection and troubleshooting. */
+function MachinePage({ m, readOnly, onReplaced }: { m: MachineState; readOnly: boolean; onReplaced: (id: string) => void }) {
   const busy = useStore((s) => s.hcBusy[m.id] === true);
   const sshLogin = useStore((s) => s.sshLogin);
   const usable = m.status === 'ready' && !readOnly;
   const [name, setName] = useState(m.label);
   useEffect(() => setName(m.label), [m.label]);
+  const [editingTarget, setEditingTarget] = useState(false);
+  const [targetDraft, setTargetDraft] = useState(m.target ?? '');
+  const [targetBad, setTargetBad] = useState(false);
+  const [savingTarget, setSavingTarget] = useState(false);
+  const [hosts, setHosts] = useState<SSHHost[]>([]);
+  const [listed, setListed] = useState(false);
+  const [sel, setSel] = useState(-1);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    setEditingTarget(false);
+    setTargetDraft(m.target ?? '');
+    setTargetBad(false);
+    setSavingTarget(false);
+    setListed(false);
+    setSel(-1);
+    setFocused(false);
+  }, [m.id, m.target]);
+  useEffect(() => {
+    if (!editingTarget) return;
+    let live = true;
+    void loadHosts().then((h) => live && setHosts(h));
+    return () => {
+      live = false;
+    };
+  }, [editingTarget]);
   const rename = () => {
     const v = name.trim();
     if (v && v !== m.label) void actions.renameMachine(m.id, v);
     else setName(m.label);
   };
+  const startEditTarget = () => {
+    setTargetDraft(m.target ?? '');
+    setTargetBad(false);
+    setSavingTarget(false);
+    setEditingTarget(true);
+    setListed(true);
+    setSel(-1);
+    setFocused(true);
+  };
+  const cancelEditTarget = () => {
+    setEditingTarget(false);
+    setTargetDraft(m.target ?? '');
+    setTargetBad(false);
+    setListed(false);
+    setSel(-1);
+  };
+  const pickHost = (h: SSHHost) => {
+    setTargetDraft(h.alias);
+    setTargetBad(false);
+    setListed(false);
+    setSel(-1);
+  };
+  const saveTarget = async () => {
+    if (savingTarget) return;
+    const trimmed = targetDraft.trim();
+    if (trimmed === (m.target ?? '')) {
+      cancelEditTarget();
+      return;
+    }
+    if (!validTarget(trimmed)) {
+      setTargetBad(true);
+      return;
+    }
+    setSavingTarget(true);
+    const created = await actions.replaceMachineTarget(m.id, trimmed);
+    setSavingTarget(false);
+    if (created) {
+      setEditingTarget(false);
+      if (created.id !== m.id) onReplaced(created.id);
+    }
+  };
+  const shownHosts = editingTarget && listed && focused ? matchHosts(hosts, targetDraft) : [];
+  const attempting = isMachineAttempting(m);
+  const stoppedOrFailed = isMachineStoppedOrFailed(m);
   return (
     <section className="settings-section">
       <h2 className="settings-page-title">{m.label}</h2>
@@ -1066,20 +1151,106 @@ function MachinePage({ m, readOnly }: { m: MachineState; readOnly: boolean }) {
         <div className="setting-head">
           <span className="setting-title">{t(m.kind === 'local' ? 'settings.machine.host' : 'settings.machine.target')}</span>
         </div>
-        <div className="setting-control row-gap">
-          <code>{m.kind === 'local' ? (m.info?.hostname ?? m.label) : (m.target ?? m.label)}</code>
-          {m.kind === 'ssh' && m.target && (
-            <button
-              className="icon"
-              title={t('menu.copyTarget')}
-              aria-label={t('menu.copyTarget')}
-              onClick={() => void navigator.clipboard?.writeText(m.target!).catch(() => {})}
-            >
-              <CopyIcon />
-            </button>
-          )}
-          {m.platform && <span className="muted small">{m.platform}</span>}
-        </div>
+        {m.kind === 'ssh' && !readOnly && editingTarget ? (
+          <>
+            <div className="setting-control row-gap">
+              <input
+                autoFocus
+                className="settings-input"
+                value={targetDraft}
+                aria-label={t('settings.machine.target')}
+                placeholder={t('addMachine.targetPlaceholder')}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                role="combobox"
+                aria-expanded={shownHosts.length > 0}
+                aria-controls="settings-ssh-hosts"
+                aria-autocomplete="list"
+                disabled={savingTarget}
+                onChange={(e) => {
+                  setTargetDraft(e.target.value);
+                  setTargetBad(false);
+                  setListed(true);
+                  setSel(-1);
+                }}
+                onFocus={() => setFocused(true)}
+                onBlur={() => setFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown' && shownHosts.length) {
+                    e.preventDefault();
+                    setSel((sel + 1) % shownHosts.length);
+                  } else if (e.key === 'ArrowUp' && shownHosts.length) {
+                    e.preventDefault();
+                    setSel((sel - 1 + shownHosts.length) % shownHosts.length);
+                  } else if (e.key === 'Tab' && !e.shiftKey && shownHosts.length && (sel >= 0 || targetDraft.trim())) {
+                    e.preventDefault();
+                    pickHost(shownHosts[Math.max(sel, 0)]);
+                  } else if (e.key === 'Enter' && sel >= 0 && shownHosts[sel]) {
+                    e.preventDefault();
+                    pickHost(shownHosts[sel]);
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void saveTarget();
+                  } else if (e.key === 'Escape') {
+                    stopEscape(e);
+                    cancelEditTarget();
+                  }
+                }}
+              />
+              <button
+                className="primary"
+                disabled={savingTarget || !targetDraft.trim() || targetDraft.trim() === (m.target ?? '')}
+                onClick={() => void saveTarget()}
+              >
+                {t('settings.machine.saveTarget')}
+              </button>
+              <button disabled={savingTarget} onClick={cancelEditTarget}>
+                {t('dialog.cancel')}
+              </button>
+            </div>
+            {shownHosts.length > 0 && (
+              <div
+                className="dir-suggestions ssh-hosts settings-ssh-hosts"
+                id="settings-ssh-hosts"
+                role="listbox"
+                aria-label={t('addMachine.fromConfig')}
+              >
+                <div className="ssh-hosts-caption muted small">{t('addMachine.fromConfig')}</div>
+                {shownHosts.map((h, i) => (
+                  <div
+                    key={h.alias}
+                    role="option"
+                    aria-selected={i === sel}
+                    className={`dir-suggestion ${i === sel ? 'sel' : ''}`}
+                    onMouseDown={(e) => (e.preventDefault(), pickHost(h))}
+                  >
+                    <Server />
+                    <span className="ellipsis">{h.alias}</span>
+                    {hostDetail(h) && <span className="muted small ellipsis ssh-host-detail">{hostDetail(h)}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {targetBad && <div className="error small">{t('addMachine.badTarget')}</div>}
+          </>
+        ) : (
+          <div className="setting-control row-gap">
+            <code>{m.kind === 'local' ? (m.info?.hostname ?? m.label) : (m.target ?? m.label)}</code>
+            {m.kind === 'ssh' && m.target && (
+              <button
+                className="icon"
+                title={t('menu.copyTarget')}
+                aria-label={t('menu.copyTarget')}
+                onClick={() => void navigator.clipboard?.writeText(m.target!).catch(() => {})}
+              >
+                <CopyIcon />
+              </button>
+            )}
+            {m.kind === 'ssh' && !readOnly && <button onClick={startEditTarget}>{t('settings.machine.editTarget')}</button>}
+            {m.platform && <span className="muted small">{m.platform}</span>}
+          </div>
+        )}
       </div>
       <div className="setting">
         <div className="setting-head">
@@ -1087,23 +1258,29 @@ function MachinePage({ m, readOnly }: { m: MachineState; readOnly: boolean }) {
         </div>
         <div className="setting-control row-gap">
           <span className={`mstatus ms-${m.status}`} />
-          <span>{t(`machine.${m.status}` as 'machine.ready')}</span>
+          <span>{machineStatusLabel(m)}</span>
+          {m.status === 'error' && m.retrying && <span className="muted small">{t('machine.retrying')}</span>}
           {!readOnly && !m.code && m.status === 'disabled' && (
             <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
           )}
+          {!readOnly && attempting && <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>}
           {!readOnly && !m.code && m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
             <button onClick={() => useStore.getState().openAuth(m.id)}>{t('sidebar.authenticate')}</button>
           )}
-          {!readOnly && !m.code && (m.status === 'auth_required' || m.status === 'error') && (
-            <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>
+          {!readOnly && stoppedOrFailed && (
+            <>
+              <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>
+              <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('menu.disableMachine')}</button>
+            </>
           )}
-          {!readOnly && !m.code && m.kind === 'ssh' && m.status !== 'disabled' && (
+          {!readOnly && !m.code && m.kind === 'ssh' && m.status === 'ready' && (
             <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('menu.disableMachine')}</button>
           )}
         </div>
         {m.status === 'connecting' && m.deploy && <DeployProgress deploy={m.deploy} />}
         {m.code && <div className="setting-desc">{codeText(m.code)}</div>}
         {m.failure && <div className="setting-desc">{failureText(m.failure)}</div>}
+        {m.error && <div className="setting-desc">{m.error}</div>}
       </div>
       {!m.code && (
         <>

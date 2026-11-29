@@ -4,7 +4,8 @@
 // terminal colors from schemes, and the keyboard shortcuts page.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
+const connMock = vi.hoisted(() => ({ setTheme: () => {}, api: () => Promise.resolve({}), retry: vi.fn(), stop: vi.fn() }));
+vi.mock('../lib/conn', () => ({ conn: connMock }));
 
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -17,6 +18,7 @@ import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { matchScore } from '../components/Palette';
 import { closeTopDialog } from '../dialogClose';
+import { useDialog } from '../dialog';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -88,6 +90,9 @@ let requests: { method: string; url: string; body?: unknown }[];
 
 beforeEach(async () => {
   requests = [];
+  connMock.retry.mockClear();
+  connMock.stop.mockClear();
+  useDialog.setState({ current: undefined });
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     requests.push({ method: init?.method ?? 'GET', url: String(url), body });
@@ -277,6 +282,115 @@ describe('settings dialog', () => {
     // The local machine has no program windows of its own.
     expect(machineScoped(defs[5], machines[0])).toBe(false);
     expect(machineScoped(defs[4], machines[0])).toBe(true);
+  });
+
+  it('shows only Stop while connecting/retrying, and Retry/Disable once stopped on the machine page', async () => {
+    const statusButtons = () => {
+      const settings = qa('.setting');
+      const statusSetting = settings.find((el) => el.querySelector('.setting-title')?.textContent === 'Connection')!;
+      return Array.from(statusSetting.querySelectorAll<HTMLButtonElement>('button')).map((b) => b.textContent);
+    };
+    const setGpu = (patch: Partial<MachineState>) =>
+      act(async () => useStore.getState().setMachines([machines[0], { ...machines[1], ...patch }]));
+
+    await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
+    expect(statusButtons()).toEqual(['Disable Machine…']);
+
+    await setGpu({ status: 'connecting' });
+    expect(statusButtons()).toEqual(['Stop']);
+    await act(async () => {
+      const statusSetting = qa('.setting').find((el) => el.querySelector('.setting-title')?.textContent === 'Connection')!;
+      statusSetting.querySelector<HTMLButtonElement>('button')!.click();
+    });
+    expect(connMock.stop).toHaveBeenCalledWith('gpu');
+
+    await setGpu({ status: 'error', retrying: true, error: 'timed out' });
+    expect(statusButtons()).toEqual(['Stop']);
+    expect(q('.settings-body')?.textContent).toContain('Retrying automatically…');
+
+    await setGpu({ status: 'error', stopped: true, retrying: undefined, error: 'timed out' });
+    expect(q('.settings-body')?.textContent).toContain('Stopped');
+    expect(statusButtons()).toEqual(['Retry', 'Disable Machine…']);
+    await act(async () => {
+      const statusSetting = qa('.setting').find((el) => el.querySelector('.setting-title')?.textContent === 'Connection')!;
+      statusSetting.querySelectorAll<HTMLButtonElement>('button')[0].click();
+    });
+    expect(connMock.retry).toHaveBeenCalledWith('gpu');
+  });
+
+  it('edits an SSH machine target in place via atomic replacement and keeps the settings dialog on the new machine', async () => {
+    const created: MachineState = {
+      id: 'gpu-new-id',
+      label: 'gpu-box',
+      kind: 'ssh',
+      target: 'u@gpu-new',
+      status: 'connecting',
+      enabled: true,
+      updated_at: 1,
+    };
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ method: init?.method ?? 'GET', url: String(url), body });
+      if (String(url) === '/api/ssh/hosts')
+        return new Response(JSON.stringify([{ alias: 'lab', hostname: '10.0.0.5', user: 'u' }]), { status: 200 });
+      if (String(url) === '/api/m/gpu/target' && init?.method === 'PUT') return new Response(JSON.stringify(created), { status: 200 });
+      return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }), { status: 200 });
+    });
+
+    await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
+    const targetSetting = () => qa('.setting').find((el) => el.querySelector('.setting-title')?.textContent === 'SSH host')!;
+    const editBtn = Array.from(targetSetting().querySelectorAll('button')).find((b) => b.textContent === 'Edit')!;
+    await act(async () => editBtn.click());
+
+    const input = targetSetting().querySelector<HTMLInputElement>('input')!;
+    expect(input.value).toBe('u@gpu');
+    // Escape cancels editing without closing SettingsDialog.
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(targetSetting().querySelector('input')).toBeNull();
+    expect(q('.settings')).not.toBeNull();
+
+    // Open again, reject invalid target locally.
+    await act(async () =>
+      Array.from(targetSetting().querySelectorAll('button'))
+        .find((b) => b.textContent === 'Edit')!
+        .click(),
+    );
+    const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    const input2 = () => targetSetting().querySelector<HTMLInputElement>('input')!;
+    await act(async () => {
+      setVal.call(input2(), '-oProxyCommand=x');
+      input2().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      Array.from(targetSetting().querySelectorAll('button'))
+        .find((b) => b.textContent === 'Save')!
+        .click(),
+    );
+    expect(targetSetting().querySelector('.error')).not.toBeNull();
+    expect(requests.some((r) => r.url === '/api/m/gpu/target')).toBe(false);
+
+    // Valid target opens confirmation; confirming replaces machine and switches settings scope cleanly.
+    await act(async () => {
+      setVal.call(input2(), 'u@gpu-new');
+      input2().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      Array.from(targetSetting().querySelectorAll('button'))
+        .find((b) => b.textContent === 'Save')!
+        .click(),
+    );
+    const dlg = useDialog.getState().current;
+    expect(dlg?.kind).toBe('confirm');
+    if (dlg?.kind === 'confirm') {
+      expect(dlg.message).toContain('u@gpu-new');
+      await act(async () => dlg.resolve(true));
+    }
+    await vi.waitFor(() => expect(requests.some((r) => r.method === 'PUT' && r.url === '/api/m/gpu/target')).toBe(true));
+    expect(requests.find((r) => r.url === '/api/m/gpu/target')?.body).toEqual({ target: 'u@gpu-new' });
+    // Settings stayed on the replaced machine overview with the new id and target.
+    expect(useStore.getState().order).toEqual(['local', 'gpu-new-id']);
+    expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');
+    expect(targetSetting().querySelector('code')?.textContent).toBe('u@gpu-new');
   });
 });
 

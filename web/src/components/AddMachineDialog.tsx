@@ -48,7 +48,7 @@ export function matchHosts(hosts: readonly SSHHost[], typed: string): SSHHost[] 
 
 /** The hub host's ssh aliases that are no machine yet; none when the hub
  * cannot say. */
-async function loadHosts(): Promise<SSHHost[]> {
+export async function loadHosts(): Promise<SSHHost[]> {
   try {
     const r = await fetch('/api/ssh/hosts');
     const list = r.ok ? ((await r.json()) as unknown) : [];

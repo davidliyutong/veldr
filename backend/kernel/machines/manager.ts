@@ -162,6 +162,32 @@ export class Machines {
     return m;
   }
 
+  /** Replaces an SSH machine's target by removing it and adding a fresh
+   * machine with a new id at the same position in the order (keeping a custom
+   * label). When the target is unchanged, returns the existing machine
+   * without replacing it. */
+  async replaceTarget(id: string, next: { id: string; target: string }): Promise<{ machine: Machine; replaced: boolean }> {
+    const old = this.must(id);
+    if (old.local) throw new Fail('local', 400, 'the local machine cannot be changed');
+    if (!validTarget(next.target)) throw new Fail('invalid_target', 400, 'invalid ssh target');
+    if (old.target === next.target) return { machine: old, replaced: false };
+    if (!next.id || this.taken(id, (o) => o.id === next.id || (o.kind === 'ssh' && o.target === next.target)))
+      throw new Fail('machine_exists', 409, 'machine exists');
+    const label = old.label === old.target ? next.target : old.label;
+    const spec: Spec = { id: next.id, label, kind: 'ssh', target: next.target, enabled: true };
+    // Persist the replacement before dropping the old machine so a failed save
+    // leaves the existing machine intact.
+    this.o.registry.replace(id, spec);
+    const pos = this.order.indexOf(id);
+    await this.drop(id);
+    const m = this.create(spec);
+    if (pos >= 0 && pos <= this.order.length) this.order.splice(pos, 0, spec.id);
+    else this.order.push(spec.id);
+    this.byId.set(spec.id, m);
+    this.start(m);
+    return { machine: m, replaced: true };
+  }
+
   /** Removes an ssh machine and ends its session. */
   async remove(id: string): Promise<void> {
     const m = this.must(id);
