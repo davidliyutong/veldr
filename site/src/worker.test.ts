@@ -140,8 +140,9 @@ describe.skipIf(process.platform === 'win32')('shared CLI install.sh execution',
     const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-test"; exit 0; fi\nexit 0\n`;
     const member = `${SLUG}-${platform}/${SLUG}`;
     const archiveName = `${SLUG}-${platform}.tar.gz`;
+    const aiArchiveName = `${SLUG}-ai-runtime-${platform}.tar.gz`;
     const validArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
-    const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`;
+    const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${'a'.repeat(64)}  ${aiArchiveName}\n`;
 
     let mode: 'valid' | 'bad-archive' | 'bad-exe' = 'valid';
     const seenPaths: string[] = [];
@@ -175,10 +176,12 @@ describe.skipIf(process.platform === 'win32')('shared CLI install.sh execution',
         VELDR_TEST_ARCH: 'x86_64',
       };
 
-      // 1. Latest release install succeeds and sets 0755.
+      // 1. Latest release install succeeds, sets 0755, and never downloads AI runtime (Hub manages AI runtime itself).
       const ok = await runInstall(['--bin-dir', binDir], baseEnv);
       expect(ok.exitCode).toBe(0);
       expect(seenPaths).toContain(`/davidliyutong/${SLUG}/releases/latest/download/SHA256SUMS`);
+      expect(seenPaths.some((p) => p.includes('ai-runtime'))).toBe(false);
+      expect(existsSync(join(tmp, 'lib', SLUG, 'ai-runtime'))).toBe(false);
       const installed = join(binDir, SLUG);
       expect(existsSync(installed)).toBe(true);
       expect(statSync(installed).mode & 0o777).toBe(0o755);

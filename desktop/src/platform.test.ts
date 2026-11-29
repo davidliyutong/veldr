@@ -21,22 +21,27 @@ test("the hub executable and Stage 1 machine archives are in the app's bundle, o
   assert.deepEqual(hubResources('/App/Contents/Resources', '/repo', 'darwin', 'arm64'), {
     hub: join('/App/Contents/Resources', '..', 'Helpers', APP_SLUG),
     machines: join('/App/Contents/Resources', 'machines'),
+    aiRuntime: join('/App/Contents/Resources', '..', 'Helpers', 'ai-runtime'),
   });
   assert.deepEqual(hubResources('/opt/app/resources', '/repo', 'linux', 'x64'), {
     hub: join('/opt/app/resources', 'bin', APP_SLUG),
     machines: join('/opt/app/resources', 'machines'),
+    aiRuntime: join('/opt/app/resources', 'ai-runtime'),
   });
   assert.deepEqual(hubResources('C:\\App\\resources', 'C:\\repo', 'win32', 'x64'), {
     hub: join('C:\\App\\resources', 'bin', `${APP_SLUG}.exe`),
     machines: join('C:\\App\\resources', 'machines'),
+    aiRuntime: join('C:\\App\\resources', 'ai-runtime'),
   });
   assert.deepEqual(hubResources(undefined, '/repo', 'darwin', 'arm64'), {
     hub: join('/repo', 'dist', `${APP_SLUG}-darwin-arm64`),
     machines: join('/repo', 'dist', 'release'),
+    aiRuntime: join('/repo', 'dist', 'ai-runtime'),
   });
   assert.deepEqual(hubResources(undefined, '/repo', 'win32', 'x64'), {
     hub: join('/repo', 'dist', `${APP_SLUG}-windows-amd64.exe`),
     machines: join('/repo', 'dist', 'release'),
+    aiRuntime: join('/repo', 'dist', 'ai-runtime'),
   });
 });
 

@@ -20,6 +20,12 @@ export function isExternal(url: string): boolean {
   }
 }
 
+export interface PermissionDetails {
+  isMainFrame?: boolean;
+  mediaTypes?: readonly string[];
+  mediaType?: string;
+}
+
 // Clipboard reads match what the browser UI grants VS Code panes' frames
 // (allow="clipboard-read" in web/src/components/CodeLayer.tsx), where a browser
 // asks once; the desktop app has no prompt, so it grants them to the hub.
@@ -29,12 +35,36 @@ export function isExternal(url: string): boolean {
 // local-fonts lets the settings list the fonts installed on the computer
 // (names and font files, read-only) for the terminal font picker, as a
 // browser does after asking.
-export function allowPermission(permission: string, requestingURL: string, topURL: string, origin: string): boolean {
-  return (
-    isInternal(requestingURL, origin) &&
-    isInternal(topURL, origin) &&
-    ['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fileSystem', 'local-fonts'].includes(permission)
-  );
+// media is granted ONLY for audio-only microphone capture from the app's own
+// top-level shell frame (never subframes, never VS Code/GUI subpaths, never
+// video/camera) so local on-device voice dictation works in Chat & Terminals.
+export function allowPermission(
+  permission: string,
+  requestingURL: string,
+  topURL: string,
+  origin: string,
+  details?: PermissionDetails,
+): boolean {
+  if (!isInternal(requestingURL, origin) || !isInternal(topURL, origin)) return false;
+  if (['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fileSystem', 'local-fonts'].includes(permission)) {
+    return true;
+  }
+  if (permission === 'media' && details?.isMainFrame === true) {
+    try {
+      const reqPath = new URL(requestingURL).pathname;
+      const topPath = new URL(topURL).pathname;
+      if (reqPath.startsWith('/m/') || topPath.startsWith('/m/')) return false;
+    } catch {
+      return false;
+    }
+    if (Array.isArray(details.mediaTypes)) {
+      return details.mediaTypes.length === 1 && details.mediaTypes[0] === 'audio';
+    }
+    if (typeof details.mediaType === 'string') {
+      return details.mediaType === 'audio';
+    }
+  }
+  return false;
 }
 
 export const webPreferences = {

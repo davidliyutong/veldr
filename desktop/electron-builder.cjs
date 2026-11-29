@@ -59,10 +59,24 @@ function homepage() {
   }
 }
 
-const nonMacBinResource =
-  process.env.DESKTOP_OS === 'mac' || (!process.env.DESKTOP_OS && process.platform === 'darwin')
-    ? []
-    : [{ from: `${STAGE}/bin`, to: 'bin' }];
+const isMac = process.env.DESKTOP_OS === 'mac' || (!process.env.DESKTOP_OS && process.platform === 'darwin');
+const hasAiRuntime = existsSync(join(__dirname, `${STAGE}/ai-runtime`));
+const nonMacBinResource = isMac ? [] : [{ from: `${STAGE}/bin`, to: 'bin' }];
+const nonMacAiRuntimeResource = !isMac && hasAiRuntime ? [{ from: `${STAGE}/ai-runtime`, to: 'ai-runtime' }] : [];
+// macOS treats Contents/Helpers/ as a nested code-only directory: every file
+// inside it must be a signed Mach-O or bundle, so keep non-code text/license
+// files out of Helpers/ai-runtime and place them under Resources/licenses/.
+const macAiRuntimeFile = hasAiRuntime
+  ? [
+      {
+        from: `${STAGE}/ai-runtime`,
+        to: 'Helpers/ai-runtime',
+        filter: ['**/*', '!.*', '!LICENSE*', '!THIRD_PARTY_NOTICES*', '!*.txt', '!*.md'],
+      },
+    ]
+  : [];
+const macAiRuntimeLicenses =
+  isMac && hasAiRuntime ? [{ from: `${STAGE}/ai-runtime`, to: 'licenses/ai-runtime', filter: ['LICENSE*', 'THIRD_PARTY_NOTICES*'] }] : [];
 
 module.exports = {
   appId,
@@ -80,11 +94,13 @@ module.exports = {
     { from: `${STAGE}/licenses/herdr-core`, to: 'licenses/herdr-core' },
     { from: `${STAGE}/licenses/herdr-detect`, to: 'licenses/herdr-detect' },
     { from: `${STAGE}/licenses/encoder`, to: 'licenses/encoder' },
+    ...macAiRuntimeLicenses,
     { from: '../LICENSE', to: 'LICENSE' },
     { from: '../THIRD_PARTY_NOTICES.md', to: 'THIRD_PARTY_NOTICES.md' },
     { from: `${STAGE}/licenses/licenses.md`, to: 'licenses.md' },
     { from: `${STAGE}/machines`, to: 'machines' },
     ...nonMacBinResource,
+    ...nonMacAiRuntimeResource,
   ],
   beforePack: async (context) => {
     const packing = Arch[context.arch];
@@ -121,8 +137,11 @@ module.exports = {
     identity: developerId ? undefined : '-',
     notarize: developerId && !!process.env.APPLE_ID,
     hardenedRuntime: true,
+    entitlements: 'entitlements.mac.plist',
+    entitlementsInherit: 'entitlements.mac.plist',
     extraFiles: [
       { from: `${STAGE}/bin/${slug}`, to: `Helpers/${slug}` },
+      ...macAiRuntimeFile,
       ...(withHelper
         ? [
             { from: helperOf, to: `Helpers/${helper}` },
@@ -131,6 +150,7 @@ module.exports = {
         : []),
     ],
     extendInfo: {
+      NSMicrophoneUsageDescription: `${name} uses the microphone for local on-device voice dictation.`,
       CFBundleDocumentTypes: [
         { CFBundleTypeName: 'Folder', CFBundleTypeRole: 'Viewer', LSHandlerRank: 'None', LSItemContentTypes: ['public.folder'] },
       ],

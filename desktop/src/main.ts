@@ -1046,6 +1046,7 @@ if (!app.requestSingleInstanceLock()) {
           payload: devPath('DESKTOP_PAYLOAD'),
           web: devPath('WEB_DIR'),
           agentDir: devPath('AGENT_DIR') ?? resources.machines,
+          aiRuntimeDir: devPath('AI_RUNTIME_DIR') ?? resources.aiRuntime,
           seedDirs: seed ? [seed] : undefined,
         },
         lost: (error) => void fail(error),
@@ -1063,10 +1064,22 @@ if (!app.requestSingleInstanceLock()) {
       const ses = session.fromPartition(APP_PARTITION);
       serveApp(ses, host);
       ses.setPermissionRequestHandler((contents, permission, callback, details) => {
-        callback(allowPermission(permission, details.requestingUrl, contents.getURL(), origin));
+        const ok = allowPermission(permission, details.requestingUrl, contents.getURL(), origin, details);
+        if (!ok) {
+          callback(false);
+          return;
+        }
+        if (permission === 'media' && platform === 'darwin') {
+          void systemPreferences
+            .askForMediaAccess('microphone')
+            .then((granted) => callback(granted))
+            .catch(() => callback(false));
+          return;
+        }
+        callback(true);
       });
-      ses.setPermissionCheckHandler((contents, permission, requestingOrigin) => {
-        return allowPermission(permission, requestingOrigin, contents?.getURL() || '', origin);
+      ses.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+        return allowPermission(permission, details.requestingUrl || requestingOrigin, contents?.getURL() || '', origin, details);
       });
       // The browser panes' guests live in their own partition, so they share
       // nothing with the app, and the app's origin is not the hub's there.

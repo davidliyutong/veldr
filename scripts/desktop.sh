@@ -18,10 +18,12 @@
 #   dev      build, then unpackaged Electron in development mode
 #
 # Stage 2 CI inputs:
-#   STAGE1_ARCHIVES=<dir>  directory holding Stage 1's 6 *.tar.gz + SHA256SUMS
-#   STAGE1_HUB_EXE=<file>  explicit Stage 1 hub binary (required when os=win
-#                          and STAGE1_ARCHIVES is used)
-#   SKIP_BUILD=1           package what `build` already staged
+#   STAGE1_ARCHIVES=<dir>   directory holding Stage 1's 6 *.tar.gz + SHA256SUMS
+#   STAGE1_HUB_EXE=<file>   explicit Stage 1 hub binary (required when os=win
+#                           and STAGE1_ARCHIVES is used)
+#   STAGE1_AI_RUNTIME=<dir> explicit Hub-only local AI runtime directory
+#   SKIP_AI_RUNTIME=1       omit the Hub-only local AI runtime when unset
+#   SKIP_BUILD=1            package what `build` already staged
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -127,6 +129,56 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     chmod 755 "$stage/bin/$slug"
   fi
 
+  # Hub-only local AI runtime (llama.cpp + sherpa-onnx workers).
+  # Precedence (unless SKIP_AI_RUNTIME=1 and STAGE1_AI_RUNTIME is unset):
+  #   1. Explicit STAGE1_AI_RUNTIME=<dir> (fails if missing)
+  #   2. In-repo staged dirs: dist/ai-runtime-<plat>, dist/ai-runtime,
+  #      dist/deps/ai-runtime/<plat>
+  #   3. Stage 1 archive: $archives_dir/<slug>-ai-runtime-<plat>.{tar.gz,zip}
+  #   4. Auto-fetch pinned release via backend/scripts/fetch-deps.ts
+  case "$os" in
+    mac) ai_plat="darwin-$cpu" ;;
+    win) ai_plat="windows-$cpu" ;;
+    *) ai_plat="linux-$cpu" ;;
+  esac
+  if [[ -n "${STAGE1_AI_RUNTIME:-}" ]]; then
+    if [[ ! -d "$STAGE1_AI_RUNTIME" ]]; then
+      echo "STAGE1_AI_RUNTIME directory not found: $STAGE1_AI_RUNTIME" >&2
+      exit 2
+    fi
+    echo "==> staging Hub AI runtime from $STAGE1_AI_RUNTIME"
+    cp -RP "${STAGE1_AI_RUNTIME%/}" "$stage/ai-runtime"
+  elif [[ "${SKIP_AI_RUNTIME:-}" != 1 ]]; then
+    ai_runtime_src=
+    for cand in "dist/ai-runtime-$ai_plat" "dist/ai-runtime" "dist/deps/ai-runtime/$ai_plat"; do
+      if [[ -d "$cand" ]]; then
+        ai_runtime_src=$cand
+        break
+      fi
+    done
+    if [[ -n "$ai_runtime_src" ]]; then
+      echo "==> staging Hub AI runtime from $ai_runtime_src"
+      cp -RP "${ai_runtime_src%/}" "$stage/ai-runtime"
+    elif [[ "$os" == win && -f "$archives_dir/$slug-ai-runtime-$ai_plat.zip" ]]; then
+      echo "==> staging Hub AI runtime from $archives_dir/$slug-ai-runtime-$ai_plat.zip"
+      mkdir -p "$stage/ai-runtime"
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$archives_dir/$slug-ai-runtime-$ai_plat.zip" -d "$stage/ai-runtime"
+      else
+        tar -xf "$archives_dir/$slug-ai-runtime-$ai_plat.zip" -C "$stage/ai-runtime"
+      fi
+    elif [[ -f "$archives_dir/$slug-ai-runtime-$ai_plat.tar.gz" ]]; then
+      echo "==> staging Hub AI runtime from $archives_dir/$slug-ai-runtime-$ai_plat.tar.gz"
+      mkdir -p "$stage/ai-runtime"
+      tar -xzf "$archives_dir/$slug-ai-runtime-$ai_plat.tar.gz" -C "$stage/ai-runtime"
+    else
+      echo "==> fetching pinned Hub AI runtime ($ai_plat)"
+      bun backend/scripts/fetch-deps.ts --only ai-runtime --platform "$ai_plat"
+      echo "==> staging Hub AI runtime from dist/deps/ai-runtime/$ai_plat"
+      cp -RP "dist/deps/ai-runtime/$ai_plat" "$stage/ai-runtime"
+    fi
+  fi
+
   pnpm -C desktop install --frozen-lockfile
   pnpm -C desktop build
 fi
@@ -144,9 +196,13 @@ case "$mode" in
     env_prefix=$(node -p "'${slug}'.toUpperCase().replaceAll('-', '_') + '_'")
     hub_bin_var="${env_prefix}HUB_BIN"
     agent_dir_var="${env_prefix}AGENT_DIR"
+    ai_runtime_var="${env_prefix}AI_RUNTIME_DIR"
     hub_exe="$slug$([[ "$os" == win ]] && echo .exe || true)"
     export "${hub_bin_var}=${!hub_bin_var:-$PWD/$stage/bin/$hub_exe}"
     export "${agent_dir_var}=${!agent_dir_var:-$PWD/$stage/machines}"
+    if [[ -d "$PWD/$stage/ai-runtime" ]]; then
+      export "${ai_runtime_var}=${!ai_runtime_var:-$PWD/$stage/ai-runtime}"
+    fi
     pnpm -C desktop start
     ;;
   app|install) "${builder[@]}" --dir ;;
