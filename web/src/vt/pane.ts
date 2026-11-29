@@ -149,7 +149,7 @@ export interface PaneOptions {
   /** Calls fn with the pid of the terminal's program now and whenever it
    * changes, undefined while the terminal is not live (setProgram). */
   onProgram?(fn: (pid: number | undefined) => void): () => void;
-  readOnly(): boolean;
+  viewOnly(): boolean;
   /** Keys of the page's keybindings: true when one ran. */
   appKey(ev: KeyboardEvent): boolean;
   /** A press in the terminal: it becomes the focused one. */
@@ -445,7 +445,7 @@ export class TermPane {
     term.setScrollback(this.o.scrollback());
     // The core answers programs' color and size queries itself, from what
     // the viewer told it last.
-    if (this.stream !== undefined && !this.o.readOnly()) {
+    if (this.stream !== undefined && !this.o.viewOnly()) {
       const d = this.display();
       const key = JSON.stringify(d);
       if (key !== this.sentDisplay) {
@@ -505,9 +505,9 @@ export class TermPane {
     const rows = Math.max(1, Math.floor(h / m.ch));
     const changed = cols !== this.grid.cols || rows !== this.grid.rows;
     this.grid = { cols, rows };
-    if (!this.o.readOnly()) this.term?.resize(cols, rows, m.cw, m.ch);
+    if (!this.o.viewOnly()) this.term?.resize(cols, rows, m.cw, m.ch);
     if (changed || wasCollapsed) this.renderer.invalidate();
-    if (this.stream !== undefined && !this.o.readOnly()) {
+    if (this.stream !== undefined && !this.o.viewOnly()) {
       if (changed || wasCollapsed || cols !== this.sentGrid.cols || rows !== this.sentGrid.rows) {
         this.sendResize(this.stream, cols, rows);
         this.scheduleResizeVerify();
@@ -534,7 +534,7 @@ export class TermPane {
     window.clearTimeout(this.resizeVerifyTimer);
     this.resizeVerifyTimer = window.setTimeout(() => {
       this.resizeVerifyTimer = undefined;
-      if (this.disposed || this.hidden || this.o.readOnly() || this.stream === undefined) return;
+      if (this.disposed || this.hidden || this.o.viewOnly() || this.stream === undefined) return;
       this.measureSize();
       if (this.stream === undefined || this.grid.cols <= 0 || this.grid.rows <= 0) return;
       const remote = this.o.remoteSize?.();
@@ -565,11 +565,11 @@ export class TermPane {
     // What a prelude written into it would answer, report or ring is dropped.
     const term = new Terminal(this.vt, this.grid.cols, this.grid.rows, {
       reply: (data) =>
-        !this.replaying && this.stream !== undefined && !this.o.readOnly() && this.o.connection.write(this.stream, data, true),
+        !this.replaying && this.stream !== undefined && !this.o.viewOnly() && this.o.connection.write(this.stream, data, true),
       // Not for a bell of the history painted, nor of a terminal not shown.
       bell: () => !this.painting && !this.hidden && this.o.onBell(),
       title: (s) => !this.replaying && this.o.onTitle?.(s),
-      clipboard: (text) => !this.replaying && !this.o.readOnly() && programCopied(this.o.m, text),
+      clipboard: (text) => !this.replaying && !this.o.viewOnly() && programCopied(this.o.m, text),
       dark: () => this.appearance.theme === 'dark',
       hold: (held) => {
         if (this.replaying || this.held === held) return;
@@ -602,7 +602,7 @@ export class TermPane {
       }
       return paintLimit;
     };
-    const observe = this.o.readOnly();
+    const observe = this.o.viewOnly();
     const attachCols = this.grid.cols;
     const attachRows = this.grid.rows;
     this.sentGrid = { cols: attachCols, rows: attachRows };
@@ -1031,13 +1031,13 @@ export class TermPane {
     this.textarea.focus({ preventScroll: true });
   }
 
-  /** Sends bytes to the program (not in read-only mode). While the pane
+  /** Sends bytes to the program (not when view only). While the pane
    * attaches again for a prelude they wait for the new stream, up to
    * SEND_QUEUE_MAX bytes (what does not fit is dropped, as is everything
    * when that attach fails or the pane goes); otherwise without a stream
    * they are dropped. */
   send(bytes: Uint8Array, user = true) {
-    if (!bytes.length || (this.stream === undefined && !this.queue) || this.o.readOnly()) return;
+    if (!bytes.length || (this.stream === undefined && !this.queue) || this.o.viewOnly()) return;
     if (user) {
       userInput();
       if (this.term && !this.term.atBottom) {
@@ -1051,9 +1051,14 @@ export class TermPane {
     this.queued += bytes.length;
   }
 
+  /** Whether the program currently has bracketed paste mode (2004) enabled. */
+  get bracketedPaste(): boolean {
+    return this.term?.bracketedPaste ?? false;
+  }
+
   /** Pastes text as the program asked for pastes (bracketed or not). */
-  paste(text: string) {
-    if (this.term && text) this.send(this.term.encodePaste(text));
+  paste(text: string, o?: { safeNewlines?: boolean }) {
+    if (this.term && text) this.send(this.term.encodePaste(text, o));
   }
 
   /** Types text as an input method commits it. */
@@ -1253,7 +1258,7 @@ export class TermPane {
 
   /** The program gets the mouse (it asked, Shift not held, not read-only). */
   private mouseToProgram(ev: MouseEvent): boolean {
-    return !!this.term?.mouseTracking && !ev.shiftKey && !this.o.readOnly();
+    return !!this.term?.mouseTracking && !ev.shiftKey && !this.o.viewOnly();
   }
 
   private onMouseDown = (ev: MouseEvent) => {
@@ -1433,7 +1438,7 @@ export class TermPane {
                 programClipboardCopied(program);
               }
             : undefined,
-        paste: this.o.readOnly() || !navigator.clipboard?.readText ? undefined : () => this.pasteClipboard(),
+        paste: this.o.viewOnly() || !navigator.clipboard?.readText ? undefined : () => this.pasteClipboard(),
         find: () => this.openFind(),
       }),
     );
@@ -1452,7 +1457,7 @@ export class TermPane {
    * or nothing. */
   private dropKind(ev: DragEvent): 'files' | 'paths' | undefined {
     const dt = ev.dataTransfer;
-    if (!dt || this.o.readOnly()) return undefined;
+    if (!dt || this.o.viewOnly()) return undefined;
     if (carriesPaths(dt)) return this.o.onDropPaths && this.o.takesPaths?.(dt) ? 'paths' : undefined;
     return this.o.onDropFiles && carriesFiles(dt) ? 'files' : undefined;
   }

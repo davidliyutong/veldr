@@ -3,7 +3,7 @@
 // The end of the terminal history plugin's page in Settings: for the
 // machine shown, the snapshots it keeps and their size, whether the
 // terminal core's own restore_screen is on, and Clear, which asks first,
-// is off in read-only mode and with nothing to clear, and reads the list
+// is off when view only and with nothing to clear, and reads the list
 // again once done.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -63,8 +63,8 @@ describe('the history plugin’s settings page', () => {
     vi.unstubAllGlobals();
   });
 
-  async function render(readOnly = false) {
-    await act(async () => root.render(createElement(HistorySettingsExtra, { readOnly })));
+  async function render(viewOnly = false) {
+    await act(async () => root.render(createElement(HistorySettingsExtra, { viewOnly })));
     await act(async () => {});
   }
   const q = (sel: string) => host.querySelector<HTMLElement>(sel);
@@ -91,7 +91,7 @@ describe('the history plugin’s settings page', () => {
     expect(clearButton().disabled).toBe(true);
   });
 
-  it('cannot clear in read-only mode', async () => {
+  it('cannot clear when view only', async () => {
     await render(true);
     expect(q('[data-summary]')!.textContent).toContain('3 snapshots');
     expect(clearButton().disabled).toBe(true);

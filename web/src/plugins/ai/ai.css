@@ -1,0 +1,859 @@
+/* Hub AI Assistant UI styles (aligned with base.css design tokens). */
+
+.ai-commit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ai-commit-btn.is-loading {
+  border-color: var(--accent);
+}
+
+.ai-commit-banner {
+  order: 10;
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  color: var(--error);
+}
+
+.ai-commit-banner.is-info {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--fg-dim);
+}
+
+.ai-commit-stale {
+  order: 11;
+  flex-basis: 100%;
+  margin-top: 4px;
+  padding: 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-commit-stale-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ai-commit-stale-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--mono);
+  font-size: 12px;
+  max-height: 160px;
+  overflow: auto;
+}
+
+/* Explain / Translate result card and Batch Review drawer: the floating
+   surface of the app's menus (menu.css) with a head, a body that scrolls
+   and a foot. Each is a portal to the body marked data-float, which
+   material.css keeps opaque. The result card is placed by its anchor
+   (ResultOverlay.tsx, components/anchoredFloat.ts); the drawer sits at the
+   bottom right. */
+.ai-overlay-backdrop {
+  position: fixed;
+  right: 20px;
+  bottom: 36px;
+  z-index: 90;
+  max-width: min(560px, calc(100vw - 32px));
+  width: 480px;
+  pointer-events: none;
+}
+
+.ai-result {
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  width: min(460px, calc(100vw - 16px));
+  min-height: 0;
+}
+
+.ai-overlay {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(65vh, 520px);
+  background: var(--bg-2);
+  color: var(--fg);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+  overflow: hidden;
+  white-space: normal;
+}
+
+.ai-result > .ai-overlay {
+  max-height: inherit;
+  flex: 0 1 auto;
+}
+
+.ai-overlay-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  padding: 6px 6px 6px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ai-overlay-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-weight: 600;
+}
+
+.ai-overlay-title .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--accent);
+}
+
+.ai-overlay-head .ai-lang-picker {
+  min-width: 0;
+  width: 11rem;
+  flex: 0 1 auto;
+}
+
+.ai-overlay-body {
+  padding: 10px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-overlay-body > * {
+  min-width: 0;
+  flex: none;
+}
+
+.ai-overlay-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-overlay-error {
+  color: var(--error);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+/* Explanations and chat translations: Markdown that wraps, its code
+   blocks and tables scrolling sideways. */
+.ai-overlay-md {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.ai-overlay-md pre,
+.ai-overlay-md table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* A translated code comment: the text as it is, its lines kept. */
+.ai-overlay-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.ai-overlay-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  min-height: calc(var(--ctl-sm) + 8px);
+  padding: 0 6px 0 12px;
+  border-top: 1px solid var(--line);
+}
+
+/* Settings page */
+.ai-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ai-privacy-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ai-privacy-callout p {
+  margin: 4px 0 0;
+}
+
+.ai-settings-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+}
+
+.ai-provider-card {
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-provider-card.is-ready {
+  border-color: color-mix(in srgb, var(--done) 45%, var(--line-2));
+}
+
+.ai-provider-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.ai-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-badge.ok {
+  background: color-mix(in srgb, var(--done) 18%, transparent);
+  color: var(--done);
+}
+
+.ai-badge.off {
+  background: color-mix(in srgb, var(--fg-dim) 18%, transparent);
+  color: var(--fg-dim);
+}
+
+.ai-badge.err {
+  background: color-mix(in srgb, var(--error) 16%, transparent);
+  color: var(--error);
+}
+
+.ai-task-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-task-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+
+.ai-task-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.ai-task-controls {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) minmax(180px, 1.3fr);
+  gap: 8px;
+}
+
+.ai-task-controls select,
+.ai-task-controls input {
+  padding: 5px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  color: var(--fg);
+  font-size: 12.5px;
+}
+
+.ai-field-error {
+  color: var(--error);
+  font-size: 12px;
+}
+
+.ai-cache-scopes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-cache-machine {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+
+.ai-cache-machine-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-cache-scope-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-top: 1px solid var(--line);
+}
+
+.ai-usage-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+
+.ai-kpi {
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ai-kpi strong {
+  font-size: 16px;
+}
+
+.ai-usage-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.ai-usage-table th,
+.ai-usage-table td {
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Conversation agent message hover action */
+.conv-agent-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.conv-agent:hover .conv-agent-actions,
+.conv-agent:focus-within .conv-agent-actions {
+  opacity: 1;
+}
+
+/* Git DiffPane hunk-by-hunk & batch review */
+.ai-diff-review-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ai-diff-unavail {
+  padding: 0 4px;
+}
+
+/* The file's cached explanations ("Cached n"), which a click clears. */
+.ai-review-cache-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-review-cache-btn.has-cache {
+  color: var(--done);
+  border-color: color-mix(in srgb, var(--done) 45%, var(--line-2));
+}
+
+.ai-review-cache-btn .ai-review-cache-x {
+  opacity: 0.6;
+}
+
+.ai-review-cache-btn:hover:not(:disabled) .ai-review-cache-x {
+  opacity: 1;
+}
+
+.ai-hunk-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ai-hunk-glyph::before {
+  content: '✦';
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.ai-hunk-glyph.has-summary::before {
+  color: var(--done);
+}
+
+.ai-hunk-glyph.is-unavail::before {
+  color: var(--fg-mute);
+}
+
+.ai-hunk-chip {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-1);
+  color: var(--fg);
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px var(--shadow);
+}
+
+.ai-hunk-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.ai-hunk-chip.has-summary {
+  border-color: color-mix(in srgb, var(--done) 55%, var(--line-2));
+}
+
+.ai-hunk-chip.is-unavail,
+.ai-hunk-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Inline Monaco view zone review card. The zone (host) is as high as its
+   card plus this padding (DiffReview.tsx ZONE_PAD_PX/ZONE_HPAD_PX), at most
+   320px: the card scrolls inside beyond that. Monaco makes the zone as wide
+   as the longest line; the card wraps within the editor's visible width
+   (--ai-zone-card-max). It paints the theme's opaque surface: a see-through
+   window material (material.css) would leave the code under it showing. */
+.ai-viewzone-host {
+  pointer-events: auto;
+  z-index: 5;
+  padding: 4px 12px 6px 8px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.ai-viewzone-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  max-width: var(--ai-zone-card-max, 100%);
+  max-height: 310px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--ds-color-sidebar);
+  color: var(--ds-color-foreground);
+  box-shadow: 0 1px 4px var(--shadow);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
+  font-size: 12.5px;
+  line-height: 1.5;
+  letter-spacing: normal;
+  white-space: normal;
+  text-align: left;
+  cursor: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ai-diff-review-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--ds-color-sidebar);
+  max-height: 160px;
+  overflow: auto;
+}
+
+.ai-review-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+
+.ai-review-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: none;
+}
+
+.ai-review-cached {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.ai-review-card-body {
+  min-width: 0;
+  line-height: 1.45;
+  font-size: 12.5px;
+}
+
+/* The batch drawer's "n cached · Clear". */
+.ai-batch-cache {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-dim);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Markdown in review cards wraps; its code blocks and tables scroll sideways. */
+.ai-review-card-body .markdown {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  line-height: 1.5;
+}
+
+.ai-review-card-body .markdown-plain {
+  white-space: pre-wrap;
+}
+
+.ai-review-card-body .markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.ai-review-card-body .markdown :not(pre) > code {
+  white-space: break-spaces;
+}
+
+.ai-review-card-body .markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Local engines & pinned model manager */
+.ai-engine-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+
+.ai-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-model-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+
+.ai-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ai-model-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-model-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-model-progress {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--line-2) 70%, transparent);
+  overflow: hidden;
+}
+
+.ai-model-progress-bar {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+/* Voice dictation: the mic buttons (MicButton.tsx) and the HUD
+   (DictationHud.tsx), one compact panel placed by its target (above a
+   composer, at the bottom of a terminal's pane, at an editor's cursor), on
+   the floating surface of the app's menus; a portal to the body marked
+   data-float, which material.css keeps opaque. */
+.ai-speech-btn.is-recording,
+.ai-speech-btn.is-recording:hover:not(:disabled) {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+}
+
+.ai-dictation {
+  z-index: 92;
+  display: flex;
+  flex-direction: column;
+  width: min(440px, calc(100vw - 16px));
+  min-height: 0;
+  pointer-events: none;
+}
+
+.ai-dictation-panel {
+  pointer-events: auto;
+  background: var(--bg-2);
+  color: var(--fg);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+  white-space: normal;
+}
+
+.ai-dictation-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: inherit;
+  overflow: hidden;
+}
+
+.ai-dictation-panel.is-live {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line-2));
+}
+
+.ai-dictation-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+  padding: 8px 10px 4px 12px;
+}
+
+.ai-dictation-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-weight: 600;
+}
+
+.ai-dictation-state .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+
+.ai-dictation-state.is-error .lucide {
+  color: var(--error);
+}
+
+.ai-dictation-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--error);
+  animation: ai-dictation-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes ai-dictation-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-dictation-dot {
+    animation: none;
+  }
+}
+
+.ai-dictation-meter {
+  width: 56px;
+  height: 4px;
+  flex: none;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  overflow: hidden;
+}
+
+.ai-dictation-meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.08s linear;
+}
+
+.ai-dictation-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+
+.ai-dictation-target .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+
+/* The last two lines of what was heard. */
+.ai-dictation-live {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: calc(2 * 1.45em);
+  max-height: calc(3 * 1.45em);
+  margin: 2px 12px 6px;
+  overflow: hidden;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ai-dictation-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: 4px 10px 8px;
+  overflow: auto;
+}
+
+.ai-dictation-edit {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 64px;
+  max-height: 180px;
+  font-family: inherit;
+  line-height: 1.45;
+}
+
+.ai-dictation-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  padding: 6px 8px 8px 12px;
+  border-top: 1px solid var(--line);
+}
+
+.ai-dictation-foot kbd {
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 0.85em;
+  line-height: 1.35;
+  opacity: 0.75;
+}
+
+/* Dictation habits (Settings › AI assistant › Dictation). */
+.ai-habits {
+  flex-wrap: wrap;
+}
+
+.ai-habits-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-habits-list {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 16rem;
+  margin: 4px 0 0;
+  padding-left: 1.5em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}

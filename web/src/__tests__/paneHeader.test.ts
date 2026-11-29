@@ -61,7 +61,7 @@ describe('PaneHeader', () => {
     );
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'local', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     s.selectMachine('m');
     hub.model.subscribe('m');
@@ -242,8 +242,8 @@ describe('PaneHeader', () => {
     }
   });
 
-  it('has no commands in read-only mode', async () => {
-    useStore.getState().setReadOnly(true);
+  it('has no commands when view only', async () => {
+    useStore.getState().setViewOnly(true);
     await render();
     expect(host.querySelector('.pane-title')?.textContent).toBe('build');
     expect(buttons()).toHaveLength(0);

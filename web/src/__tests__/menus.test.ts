@@ -212,15 +212,15 @@ describe('menus', () => {
     hub.machine('m', [term('p1', '/src'), term('p2', '/src'), term('p3', '/src'), term('p4', '/tmp')], layout());
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState]);
     s.selectMachine('m');
     hub.model.subscribe('m');
     await settle();
   });
 
-  it('has no items in read-only mode, so the browser menu shows', () => {
-    useStore.getState().setReadOnly(true);
+  it('has no items when view only, so the browser menu shows', () => {
+    useStore.getState().setViewOnly(true);
     expect(paneMenu('m', 'p1')).toEqual([]);
     expect(tabMenu('m', 'w1w1w1w1', 0)).toEqual([]);
     expect(workspaceMenu('m', 'w1w1w1w1')).toEqual([]);
@@ -399,7 +399,7 @@ describe('menus', () => {
     runCommand('pane.actions');
     expect(useMenu.getState().menu?.entries.filter(isItem)[0].label).toBe('Rename Pane');
     closeMenu(false);
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(commandEnabled('pane.rename')).toBe(false);
     expect(commandEnabled('pane.actions')).toBe(false);
   });
@@ -614,7 +614,7 @@ describe('machineMenu', () => {
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
     try {
-      useStore.getState().setReadOnly(false);
+      useStore.getState().setViewOnly(false);
       useStore.getState().setMachines([{ ...ssh('ready'), id: 'local', kind: 'local' } as MachineState, ssh('ready')]);
       expect(find(machineMenu('local'), 'Move Up').disabled).toBe(true);
       expect(find(machineMenu('gpu'), 'Move Down').disabled).toBe(true);
@@ -638,7 +638,7 @@ describe('machineMenu', () => {
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
     try {
-      useStore.getState().setReadOnly(false);
+      useStore.getState().setViewOnly(false);
       useStore.getState().setMachines([ssh('ready')]);
       const entries = machineMenu('gpu');
       expect(labels(entries)).toEqual([
@@ -744,13 +744,13 @@ describe('machineMenu', () => {
       // Machine Settings… opens the settings in the machine's scope.
       useStore.getState().setMachines([ssh('ready')]);
       find(machineMenu('gpu'), 'Machine Settings…').run!();
-      expect(useStore.getState().settings).toEqual({ machine: 'gpu' });
+      expect(useStore.getState().settingsTab).toEqual({ view: { machine: 'gpu' }, active: true });
       useStore.getState().openSettings(false);
 
-      useStore.getState().setReadOnly(true);
+      useStore.getState().setViewOnly(true);
       expect(machineMenu('gpu')).toEqual([]);
     } finally {
-      useStore.getState().setReadOnly(false);
+      useStore.getState().setViewOnly(false);
       useDialog.setState({ current: undefined });
       vi.unstubAllGlobals();
     }
@@ -767,7 +767,7 @@ describe('machineMenu', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
     try {
-      useStore.getState().setReadOnly(false);
+      useStore.getState().setViewOnly(false);
       useStore.getState().setMachines([ssh('ready')]);
       // The terminal service's actions are under Troubleshooting.
       const service = (label: string) => find(find(machineMenu('gpu'), 'Troubleshooting').submenu!, label);
@@ -814,7 +814,7 @@ describe('machineMenu', () => {
     vi.stubGlobal('fetch', fetchMock);
     const toast = vi.spyOn(useStore.getState(), 'toast');
     try {
-      useStore.getState().setReadOnly(false);
+      useStore.getState().setViewOnly(false);
       const saved = (status: string) => ({ ...ssh(status), target: 'u@gpu' }) as unknown as MachineState;
       // The local machine keeps its name and stays.
       useStore.getState().setMachines([{ id: 'local', label: 'mac', kind: 'local', status: 'ready' } as unknown as MachineState]);
@@ -870,15 +870,15 @@ describe('machineMenu', () => {
   });
 
   it("offers to add a machine in the sidebar's free space, except read-only", () => {
-    useStore.getState().setReadOnly(false);
+    useStore.getState().setViewOnly(false);
     const entries = sidebarMenu();
     expect(labels(entries)).toEqual(['New Workspace…', 'Add Machine…']);
     (entries[1] as MenuItem).run!();
     expect(useStore.getState().addMachine).toBe(true);
     useStore.getState().openAddMachine(false);
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(sidebarMenu()).toEqual([]);
-    useStore.getState().setReadOnly(false);
+    useStore.getState().setViewOnly(false);
   });
 
   it('renames an SSH machine in place, and says why it could not', async () => {
@@ -886,7 +886,7 @@ describe('machineMenu', () => {
     vi.stubGlobal('fetch', fetchMock);
     const toast = vi.spyOn(useStore.getState(), 'toast');
     try {
-      useStore.getState().setReadOnly(false);
+      useStore.getState().setViewOnly(false);
       useStore.getState().setMachines([ssh('ready')]);
       (machineMenu('gpu').find((e) => isItem(e) && e.label === 'Rename Machine') as MenuItem).run!();
       expect(useStore.getState().renaming).toEqual({ kind: 'machine', m: 'gpu', id: 'gpu' });

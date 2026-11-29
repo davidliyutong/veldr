@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 //
 // Plugins' settings pages: a section the hub says is a plugin's (or a
-// plugin names) is listed under the plugins in the settings dialog, the
+// plugin names) is listed under the plugins in the settings tab, the
 // Plugins page opens it from the plugin's row, the page starts with the
 // plugin and its switch and says when the plugin is off, ends with the
 // plugin's extra component, and the search still finds its settings.
@@ -13,7 +13,7 @@ import { Box } from 'lucide-react';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
 
-import { SettingsDialog } from '../components/SettingsDialog';
+import { SettingsPage } from '../components/SettingsPage';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { allPlugins, definePlugins, pluginSection, sectionPlugin } from '../plugins/registry';
@@ -35,7 +35,7 @@ const defs: SettingDef[] = [
 ];
 
 /** A plugin whose page has no settings, only its extra. */
-const Extra = ({ readOnly }: { readOnly: boolean }) => createElement('button', { className: 'demo-extra', disabled: readOnly }, 'Export…');
+const Extra = ({ viewOnly }: { viewOnly: boolean }) => createElement('button', { className: 'demo-extra', disabled: viewOnly }, 'Export…');
 const demo: PluginDef = {
   id: 'demo',
   title: 'plugins.transfers.title',
@@ -81,7 +81,7 @@ describe("plugins' settings pages", () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(SettingsDialog)));
+    await act(async () => root.render(createElement(SettingsPage)));
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
   });
   afterEach(async () => {
@@ -106,8 +106,10 @@ describe("plugins' settings pages", () => {
     const labels = nav().map((b) => b.textContent);
     // The vault's, chat's and terminal history's pages have their extra alone
     // here (their sections have no settings in this stand-in).
+    // Settings › AI is a core page (web/src/ai), placed by its order among the hub's sections.
     expect(labels).toEqual([
       'Terminal',
+      t('settings.section.aiproviders'),
       'Plugins',
       t('files.title'),
       t('usage.title'),

@@ -44,7 +44,7 @@ beforeEach(() => {
   vi.spyOn(Math, 'random').mockReturnValue(0.5);
   hub = new FakeChatHub();
   hub.install();
-  useStore.getState().setReadOnly(false);
+  useStore.getState().setViewOnly(false);
   resetChats();
 });
 afterEach(() => {
@@ -163,7 +163,7 @@ describe('the chat connection', () => {
     const sa = hub.conn.attach('m', A, handler());
     hub.open();
     hub.push({ t: 'attached', sub: sa.id, chat: { id: A } });
-    const codes = ['lost', 'offline', 'not_attached', 'busy', 'read_only', 'bad_request'];
+    const codes = ['lost', 'offline', 'not_attached', 'busy', 'forbidden', 'bad_request'];
     const results = codes.map(() => hub.conn.command('m', A, { op: 'cancel' }).catch((e: CommandError) => [e.code, e.unsure]));
     hub.ops('command').forEach((c, i) => hub.push({ t: 'ack', id: c.id, error: { code: codes[i], message: '' } }));
     expect(await Promise.all(results)).toEqual([
@@ -171,7 +171,7 @@ describe('the chat connection', () => {
       ['offline', true],
       ['not_attached', true],
       ['busy', false],
-      ['read_only', false],
+      ['forbidden', false],
       ['bad_request', false],
     ]);
   });
@@ -414,12 +414,12 @@ describe('the chat source', () => {
     await expect(source.send(text, 'u2')).rejects.toMatchObject({ code: 'busy' });
   });
 
-  it('refuses commands on a read-only page without sending them', async () => {
+  it('refuses commands on a view-only page without sending them', async () => {
     hub.chat(A, { kind: 'claude', state: 'idle' });
     const source = new ChatSourceImpl('m', A);
-    useStore.getState().setReadOnly(true);
-    expect(source.readOnly).toBe(true);
-    await expect(source.send([], 'u')).rejects.toMatchObject({ code: 'read_only' });
+    useStore.getState().setViewOnly(true);
+    expect(source.viewOnly).toBe(true);
+    await expect(source.send([], 'u')).rejects.toMatchObject({ code: 'forbidden' });
     await expect(source.respond('p', { option: 'allow_once' })).rejects.toBeInstanceOf(CommandError);
     expect(hub.ops('command')).toEqual([]);
   });

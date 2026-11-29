@@ -1,20 +1,24 @@
-// Settings dialog, rendered from the definitions the hub serves
-// (/api/settings, settings.ts), laid out as VS Code's: a scope bar (the
-// user's settings, then each machine's own), a list of sections (the
-// advanced ones last) and the section's settings, a search across them, a
-// control per type, a bar on settings changed from their default, a menu per
-// setting (reset, copy its id or JSON), and settings.json opened in VS Code.
-// A machine's scope lists the settings it can have its own value of, each
-// following the user's value until set, and the machine's name, address and
-// troubleshooting. In the desktop app on macOS the user's Terminal page ends
-// with Full Disk Access (settings/FullDiskAccess.tsx). Labels are the i18n
-// keys settings.<key>, settings.<key>.desc, settings.<key>.<option> and
-// settings.group.<id>; a setting without them shows its key.
+// The settings tab's page (Workspace.tsx shows it in place of the layout's
+// tab), rendered from the definitions the hub serves (/api/settings,
+// settings.ts), laid out as VS Code's: a search across the settings, a scope
+// bar (the user's settings, then each machine's own), a list of pages
+// (settings/pages.ts: the sections, the advanced ones last, and the app's
+// own pages) and the page's settings, a control per type, a bar on settings
+// changed from their default, a menu per setting (reset, copy its id or
+// JSON), and settings.json opened in VS Code. What it shows (its page, scope
+// and search) is the tab's (state/store.ts settingsTab), so it outlives a
+// switch to another tab. A machine's scope lists the settings it can have
+// its own value of, each following the user's value until set, and the
+// machine's name, address and troubleshooting. In the desktop app on macOS
+// the user's Terminal page ends with Full Disk Access
+// (settings/FullDiskAccess.tsx). Labels are the i18n keys settings.<key>,
+// settings.<key>.desc, settings.<key>.<option> and settings.group.<id>; a
+// setting without them shows its key.
 
 import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Copy as CopyIcon, Ellipsis, FileJson, Lock, Minus, Plus, Search, Server, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { useStore } from '../state/store';
+import { useStore, type SettingsView } from '../state/store';
 import { GuiEnableButton, GuiMachineStatus } from '../gui/GuiMenus';
 import { hasMessage, t } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
@@ -32,10 +36,10 @@ import {
 import { hostDetail, loadHosts, matchHosts, type SSHHost } from './AddMachineDialog';
 import { conn } from '../lib/conn';
 import {
+  removeUnknownSettings,
   resetSetting,
   setSetting,
   useSettings,
-  type Section,
   type SettingDef,
   type SettingProblem,
   type SettingState,
@@ -46,6 +50,7 @@ import { DeployProgress } from './DeployProgress';
 import { FontPicker, type FontPickerKind } from './settings/FontPicker';
 import { desktopShell } from '../shell';
 import { notificationPermission, onPermissionChange, requestNotifyPermission } from '../notify';
+import { hubMachine, openHubFile } from '../settingsFile';
 import { ZOOM_KEY } from '../zoom';
 import { colorKeys, ThemeColors, schemeLabel } from './settings/Colors';
 import { ThemePicker } from './settings/ThemePicker';
@@ -55,10 +60,18 @@ import { fullDiskAccessAvailable, localMachine } from '../fullDiskAccess';
 import { PluginHeader, PluginsPage } from './settings/PluginsPage';
 import { Performance } from './settings/Performance';
 import { Picker, type PickerItem } from './Picker';
-import { useReturnFocus } from './useDismiss';
-import { useClosable } from '../dialogClose';
+import {
+  FIRST_PAGE,
+  KEYS_PAGE,
+  MACHINE_PAGE,
+  PLUGINS_PAGE,
+  settingsPages,
+  useCoreControls,
+  useCorePages,
+  type Page,
+} from './settings/pages';
 import { acceptRisk, ensurePluginLoaded, pluginSwitch, sectionPlugin, usePluginList } from '../plugins/registry';
-import type { PluginDef, PluginSettingsDef } from '../plugins/api';
+import type { PluginSettingsDef } from '../plugins/api';
 
 export function settingLabel(key: string): string {
   const k = `settings.${key}`;
@@ -140,95 +153,47 @@ function machineItem(m: MachineState): PickerItem {
  * controls or native selects. */
 const SEGMENTS = 4;
 
-/** A page of the dialog's navigation: a section, or one of its own. */
-interface Page {
-  id: string;
-  advanced?: boolean;
-  /** The plugin whose settings it has: listed under the plugins. */
-  plugin?: string;
+/** The settings tab's page while the tab is open (Workspace.tsx shows it in
+ * the tab's panel while the tab is the one shown). */
+export function SettingsPage() {
+  const view = useStore((s) => s.settingsTab?.view);
+  return view ? <SettingsBody view={view} /> : null;
 }
 
-/** The pages of plugins' settings, in the plugins' order: their sections
- * with settings shown, and (with extra, in the user's scope) the pages a
- * plugin names for its extra alone. */
-function pluginPages(shown: readonly Section[], all: readonly Section[], plugins: readonly PluginDef[], user: boolean): Page[] {
-  const out: Page[] = [];
-  for (const s of shown) {
-    const plugin = sectionPlugin(s.id, all);
-    if (plugin) out.push({ id: s.id, plugin });
-  }
-  if (user) {
-    for (const p of plugins) {
-      const id = p.settings?.section;
-      if (id && p.settings?.extra && !out.some((x) => x.id === id)) out.push({ id, plugin: p.id });
-    }
-  }
-  const rank = (p: Page) => {
-    const i = plugins.findIndex((x) => x.id === p.plugin);
-    return i < 0 ? plugins.length : i;
-  };
-  return out.sort((a, b) => rank(a) - rank(b));
-}
+/** The page a view shows: the one asked for, else a machine's overview in
+ * its scope and the first page in the user's. */
+const pageOf = (view: SettingsView) => view.page ?? (view.machine ? MACHINE_PAGE : FIRST_PAGE);
 
-const KEYS_PAGE = 'keys';
-const MACHINE_PAGE = 'machine';
-/** The plugins and their switches (the section of plugins.<id>.enabled). */
-const PLUGINS_PAGE = 'plugins';
-
-export function SettingsDialog() {
-  const view = useStore((s) => s.settings);
-  return view ? <SettingsModal page={view.page} machine={view.machine} /> : null;
-}
-
-function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: string; machine?: string }) {
-  const close = () => useStore.getState().openSettings(false);
+function SettingsBody({ view }: { view: SettingsView }) {
+  const setView = useStore((s) => s.setSettingsView);
   const st = useSettings();
-  const readOnly = useStore((s) => s.readOnly) || st.readOnly;
+  const viewOnly = useStore((s) => s.viewOnly) || st.viewOnly;
   const machines = useStore(useShallow((s) => s.order.map((id) => s.machines[id]).filter(Boolean)));
-  const [scope, setScope] = useState(askedMachine ?? '');
-  const [page, setPage] = useState(askedPage ?? (askedMachine ? MACHINE_PAGE : 'appearance'));
-  const [query, setQuery] = useState('');
+  const page = pageOf(view);
+  const query = view.query ?? '';
+  const setQuery = (q: string) => setView({ query: q });
   const [visit, setVisit] = useState(0);
   const keysFile = useKeys((k) => k.file);
   const plugins = usePluginList((s) => s.list);
+  const core = useCorePages((s) => s.list);
   const search = useRef<HTMLInputElement>(null);
-  // Closed, the keyboard goes back where it was (a terminal, the sidebar).
-  useReturnFocus(true);
-  // Cmd+W closes it, as it closes a Mac's settings window.
-  useClosable(close);
 
-  // Opened again while open (a machine's menu, a key): show what was asked.
-  useEffect(() => {
-    setScope(askedMachine ?? '');
-    setPage(askedPage ?? (askedMachine ? MACHINE_PAGE : 'appearance'));
-  }, [askedPage, askedMachine]);
+  // Shown, the tab gives the keyboard to its search.
+  useEffect(() => search.current?.focus({ preventScroll: true }), []);
 
-  useEffect(() => {
-    search.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-
-  const machine = scope ? machines.find((m) => m.id === scope) : undefined;
+  // A scope of a machine that is gone (or not listed yet) is the user's.
+  const machine = view.machine ? machines.find((m) => m.id === view.machine) : undefined;
+  const scope = machine?.id ?? '';
   const defs = useMemo(
     () =>
       st.defs.filter((d) => shownInRows(d) || d.key.startsWith('terminal.colors.')).filter((d) => !machine || machineScoped(d, machine)),
     [st.defs, machine],
   );
   const sections = st.sections.filter((s) => defs.some((d) => d.section === s.id && shownInRows(d)));
-  const pages: Page[] = [
-    ...(machine ? [{ id: MACHINE_PAGE }] : []),
-    ...sections.filter((s) => !s.advanced && s.id !== PLUGINS_PAGE && !sectionPlugin(s.id, st.sections)),
-    ...(machine ? [] : [{ id: PLUGINS_PAGE }]),
-    ...pluginPages(sections, st.sections, plugins, !machine),
-    ...(machine ? [] : [{ id: KEYS_PAGE }]),
-    ...sections.filter((s) => s.advanced && !sectionPlugin(s.id, st.sections)),
-  ];
+  const pages = settingsPages({ shown: sections, all: st.sections, plugins, core, machine: !!machine });
   const current = pages.some((p) => p.id === page) ? page : pages[0]?.id;
-  const currentPlugin = plugins.find((p) => p.id === pages.find((x) => x.id === current)?.plugin);
+  const currentPage = pages.find((x) => x.id === current);
+  const currentPlugin = plugins.find((p) => p.id === currentPage?.plugin);
   const currentPluginId = currentPlugin?.id;
   useEffect(() => {
     if (currentPluginId)
@@ -236,8 +201,10 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
   }, [currentPluginId]);
   const CurrentExtra = currentPlugin?.settings?.section === current ? currentPlugin.settings.extra : undefined;
   const currentLayout = currentPlugin?.settings?.section === current ? currentPlugin.settings.layout : undefined;
-  /** A page's name: its section's, else its plugin's (a page for extra alone). */
+  /** A page's name: a core page's, its section's, else its plugin's (a page for extra alone). */
   const pageLabel = (id: string) => {
+    const own = core.find((p) => p.id === id);
+    if (own) return own.label();
     if (hasMessage(`settings.section.${id}`)) return sectionLabel(id);
     const p = plugins.find((x) => x.id === sectionPlugin(id, st.sections));
     return p ? t(p.title) : id;
@@ -245,6 +212,8 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
   /** A page's name in the navigation. */
   const navLabel = (id: string) =>
     id === KEYS_PAGE ? t('settings.section.keyboard') : id === MACHINE_PAGE ? t('settings.machine.overview') : pageLabel(id);
+  /** Whether a page lists its own settings, which may be modified. */
+  const ownRows = (p: Page) => p.id !== KEYS_PAGE && p.id !== MACHINE_PAGE && !p.core;
   const searching = query.trim() !== '';
   const matching = defs.filter((d) => shownInRows(d) && matchesSearch(d, query));
   // The Terminal page's Full Disk Access row (desktop app on macOS), found
@@ -257,116 +226,121 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
         d.section === section && (machine ? st.values[d.key]?.machines?.[machine.id] !== undefined : st.values[d.key]?.source === 'global'),
     );
   const go = (id: string) => {
-    setQuery('');
-    setPage(id);
-    // A page with pages of its own (a plugin's layout) starts over.
+    setView({ query: '', page: id });
+    // A page with pages of its own (a plugin's layout, a core page) starts over.
     setVisit((v) => v + 1);
   };
   // The machines that can have their own values, chosen in a searchable
   // list beside User (as VS Code's folder settings): any number fits.
   const scopeMachines = machines.filter((m) => st.defs.some((d) => machineScoped(d, m)));
   const chooseScope = (id: string) => {
-    setScope(id);
     const m = machines.find((x) => x.id === id);
-    if (m && page !== MACHINE_PAGE && !st.defs.some((d) => d.section === page && machineScoped(d, m))) setPage(MACHINE_PAGE);
+    const keep = !m || page === MACHINE_PAGE || st.defs.some((d) => d.section === page && machineScoped(d, m));
+    setView({ machine: id || undefined, page: keep ? page : MACHINE_PAGE });
   };
+  /** The rows of a section, as its page shows them. */
+  const sectionRows = (id: string) => (
+    <SectionView
+      id={id}
+      defs={defs.filter((d) => d.section === id)}
+      heading
+      machine={machine}
+      viewOnly={viewOnly}
+      fullDiskAccess={id === 'terminal' && !machine}
+    />
+  );
+  const Core = currentPage?.core?.component;
 
   return (
-    <div className="modal-backdrop settings-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="modal settings" role="dialog" aria-label={t('settings.title')}>
-        <div className="modal-head">
-          <span className="modal-title">{t('settings.title')}</span>
-          <label className="settings-search">
-            <Search />
-            <input
-              ref={search}
-              value={query}
-              placeholder={current === KEYS_PAGE ? t('keys.search') : t('settings.search')}
-              aria-label={t('settings.search')}
-              spellCheck={false}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape' && query) {
-                  e.stopPropagation();
-                  e.nativeEvent.stopImmediatePropagation();
-                  setQuery('');
-                }
-              }}
-            />
-            {query && (
-              <button className="icon" title={t('settings.clearSearch')} onClick={() => setQuery('')}>
-                <X />
-              </button>
-            )}
-          </label>
-          <OpenFileButton file={current === KEYS_PAGE ? keysFile : st.file} which={current === KEYS_PAGE ? 'keys' : 'settings'} />
-          <button className="icon" title={t('settings.close')} onClick={close}>
-            <X />
-          </button>
-        </div>
-        <div className="settings-scopes" role="group" aria-label={t('settings.scope')}>
-          <button aria-pressed={!scope} className={!scope ? 'on' : ''} title={t('settings.scope.userHint')} onClick={() => chooseScope('')}>
-            {t('settings.scope.user')}
-          </button>
-          {scopeMachines.length > 0 && (
-            <Picker
-              className={`settings-scope-machine ${scope ? 'on' : ''}`}
-              items={scopeMachines.map(machineItem)}
-              value={machine?.id}
-              noneLabel={t('settings.scope.machine')}
-              placeholder={t('settings.scope.findMachine')}
-              label={t('settings.scope.machines')}
-              aria-label={machine ? t('settings.scope.machineHint', { machine: machine.label }) : t('settings.scope.machines')}
-              keepOrder
-              onChange={chooseScope}
-            />
+    <div className="settings-page" aria-label={t('settings.title')}>
+      <div className="settings-head">
+        <label className="settings-search">
+          <Search />
+          <input
+            ref={search}
+            value={query}
+            placeholder={current === KEYS_PAGE ? t('keys.search') : t('settings.search')}
+            aria-label={t('settings.search')}
+            spellCheck={false}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // Escape clears the search; the tab stays (Close Tab closes it).
+              if (e.key === 'Escape' && query) {
+                stopEscape(e);
+                setQuery('');
+              }
+            }}
+          />
+          {query && (
+            <button className="icon" title={t('settings.clearSearch')} onClick={() => setQuery('')}>
+              <X />
+            </button>
           )}
+        </label>
+        <OpenFileButton file={current === KEYS_PAGE ? keysFile : st.file} which={current === KEYS_PAGE ? 'keys' : 'settings'} />
+      </div>
+      <div className="settings-scopes" role="group" aria-label={t('settings.scope')}>
+        <button aria-pressed={!scope} className={!scope ? 'on' : ''} title={t('settings.scope.userHint')} onClick={() => chooseScope('')}>
+          {t('settings.scope.user')}
+        </button>
+        {scopeMachines.length > 0 && (
+          <Picker
+            className={`settings-scope-machine ${scope ? 'on' : ''}`}
+            items={scopeMachines.map(machineItem)}
+            value={machine?.id}
+            noneLabel={t('settings.scope.machine')}
+            placeholder={t('settings.scope.findMachine')}
+            label={t('settings.scope.machines')}
+            aria-label={machine ? t('settings.scope.machineHint', { machine: machine.label }) : t('settings.scope.machines')}
+            keepOrder
+            onChange={chooseScope}
+          />
+        )}
+      </div>
+      <div className="settings-main">
+        {/* A phone's width has no room for the list of pages: a searchable list instead. */}
+        <div className="settings-nav-pick">
+          <Picker
+            items={pages.map((s) => ({
+              value: s.id,
+              label: navLabel(s.id),
+              group: s.advanced ? t('settings.section.advanced') : s.plugin !== undefined ? t('settings.section.plugins') : undefined,
+              description: ownRows(s) && modifiedIn(s.id) ? t('settings.modifiedHere') : undefined,
+            }))}
+            value={current}
+            keepOrder
+            label={t('settings.sections')}
+            aria-label={t('settings.sections')}
+            onChange={go}
+          />
         </div>
-        <div className="settings-main">
-          {/* A phone's width has no room for the list of pages: a searchable list instead. */}
-          <div className="settings-nav-pick">
-            <Picker
-              items={pages.map((s) => ({
-                value: s.id,
-                label: navLabel(s.id),
-                group: s.advanced ? t('settings.section.advanced') : s.plugin !== undefined ? t('settings.section.plugins') : undefined,
-                description: s.id !== KEYS_PAGE && s.id !== MACHINE_PAGE && modifiedIn(s.id) ? t('settings.modifiedHere') : undefined,
-              }))}
-              value={current}
-              keepOrder
-              label={t('settings.sections')}
-              aria-label={t('settings.sections')}
-              onChange={go}
-            />
-          </div>
-          <nav className="settings-nav" aria-label={t('settings.sections')}>
-            {pages.map((s, i) => {
-              const def = s.plugin === undefined ? undefined : plugins.find((x) => x.id === s.plugin);
-              const off = !!def && !pluginSwitch(def, st.values, st.client);
-              return (
-                <div key={s.id}>
-                  {s.advanced && !pages[i - 1]?.advanced && <div className="settings-nav-heading">{t('settings.section.advanced')}</div>}
-                  {s.plugin !== undefined && machine && pages[i - 1]?.plugin === undefined && (
-                    <div className="settings-nav-heading">{t('settings.section.plugins')}</div>
-                  )}
-                  <button
-                    className={[!searching && current === s.id && 'on', s.plugin !== undefined && !machine && 'sub', off && 'off']
-                      .filter(Boolean)
-                      .join(' ')}
-                    title={off ? t('plugins.page.off', { plugin: pageLabel(s.id) }) : undefined}
-                    onClick={() => go(s.id)}
-                  >
-                    <span className="ellipsis">{navLabel(s.id)}</span>
-                    {s.id !== KEYS_PAGE && s.id !== MACHINE_PAGE && modifiedIn(s.id) && (
-                      <span className="nav-dot" title={t('settings.modifiedHere')} />
-                    )}
-                  </button>
-                </div>
-              );
-            })}
-          </nav>
-          <div className="settings-body">
-            {readOnly && <p className="settings-note">{t('settings.serverReadOnly')}</p>}
+        <nav className="settings-nav" aria-label={t('settings.sections')}>
+          {pages.map((s, i) => {
+            const def = s.plugin === undefined ? undefined : plugins.find((x) => x.id === s.plugin);
+            const off = !!def && !pluginSwitch(def, st.values, st.client);
+            return (
+              <div key={s.id}>
+                {s.advanced && !pages[i - 1]?.advanced && <div className="settings-nav-heading">{t('settings.section.advanced')}</div>}
+                {s.plugin !== undefined && machine && pages[i - 1]?.plugin === undefined && (
+                  <div className="settings-nav-heading">{t('settings.section.plugins')}</div>
+                )}
+                <button
+                  className={[!searching && current === s.id && 'on', s.plugin !== undefined && !machine && 'sub', off && 'off']
+                    .filter(Boolean)
+                    .join(' ')}
+                  title={off ? t('plugins.page.off', { plugin: pageLabel(s.id) }) : undefined}
+                  onClick={() => go(s.id)}
+                >
+                  <span className="ellipsis">{navLabel(s.id)}</span>
+                  {ownRows(s) && modifiedIn(s.id) && <span className="nav-dot" title={t('settings.modifiedHere')} />}
+                </button>
+              </div>
+            );
+          })}
+        </nav>
+        <div className="settings-body">
+          <div className="settings-content">
+            {viewOnly && <p className="settings-note">{t('settings.viewOnly')}</p>}
             {!st.loaded && <p className="error small">{t('settings.error.network')}</p>}
             {fileProblems.length > 0 && current !== KEYS_PAGE && (
               <div className="settings-problems">
@@ -378,11 +352,12 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
                       {problemText(p)}
                     </div>
                   ))}
+                  {!viewOnly && fileProblems.some((p) => p.code === 'unknown') && <RemoveUnknown />}
                 </div>
               </div>
             )}
             {current === KEYS_PAGE && !machine ? (
-              <KeyboardShortcuts query={query} readOnly={readOnly} />
+              <KeyboardShortcuts query={query} viewOnly={viewOnly} />
             ) : searching ? (
               <>
                 {sections
@@ -394,37 +369,34 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
                       defs={matching.filter((d) => d.section === s.id)}
                       heading
                       machine={machine}
-                      readOnly={readOnly}
+                      viewOnly={viewOnly}
                       fullDiskAccess={s.id === 'terminal' && fdaFound}
                     />
                   ))}
-                {!machine && <KeyboardShortcuts query={query} readOnly={readOnly} embedded />}
+                {!machine && <KeyboardShortcuts query={query} viewOnly={viewOnly} embedded />}
                 {matching.length === 0 && !fdaFound && <p className="muted pad">{t('settings.noMatch')}</p>}
               </>
             ) : current === MACHINE_PAGE && machine ? (
-              <MachinePage
-                m={machine}
-                readOnly={readOnly}
-                onReplaced={(id) => {
-                  setScope(id);
-                  setPage(MACHINE_PAGE);
-                }}
-              />
+              <MachinePage m={machine} viewOnly={viewOnly} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
             ) : current === PLUGINS_PAGE && !machine ? (
-              <PluginsPage readOnly={readOnly} onOpen={go} />
+              <PluginsPage viewOnly={viewOnly} onOpen={go} />
+            ) : Core ? (
+              <Suspense fallback={null}>
+                <Core viewOnly={viewOnly} visit={visit} section={sectionRows} />
+              </Suspense>
             ) : (
               <SectionView
                 id={current}
                 title={pageLabel(current)}
                 defs={defs.filter((d) => d.section === current)}
                 machine={machine}
-                readOnly={readOnly}
+                viewOnly={viewOnly}
                 fullDiskAccess={current === 'terminal' && !machine}
                 layout={currentLayout}
                 visit={visit}
-                header={currentPlugin && <PluginHeader p={currentPlugin} readOnly={readOnly} withSwitch={!machine} />}
+                header={currentPlugin && <PluginHeader p={currentPlugin} viewOnly={viewOnly} withSwitch={!machine} />}
                 footer={
-                  (CurrentExtra && !machine && <CurrentExtra readOnly={readOnly} />) ||
+                  (CurrentExtra && !machine && <CurrentExtra viewOnly={viewOnly} />) ||
                   (current === 'performance' && !machine && <Performance />)
                 }
               />
@@ -436,15 +408,38 @@ function SettingsModal({ page: askedPage, machine: askedMachine }: { page?: stri
   );
 }
 
-/** Opens settings.json (or keybindings.json) in a VS Code pane of the
- * hub's own machine, where the file is; without one (a hub on Windows,
- * read-only mode) it copies the file's path. */
+/** Removes the unknown keys from the settings file. */
+function RemoveUnknown() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  return (
+    <div className="settings-problems-actions">
+      <button
+        type="button"
+        className="sm"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          void removeUnknownSettings().then((e) => {
+            setBusy(false);
+            setError(e);
+          });
+        }}
+      >
+        {t('settings.removeUnknown')}
+      </button>
+      {error && <span className="error small">{error}</span>}
+    </div>
+  );
+}
+
+/** Opens settings.json (or keybindings.json) in an editor on the hub's own
+ * machine, where the file is (openPath); without one (a hub on Windows,
+ * view only) it copies the file's path. */
 function OpenFileButton({ file, which }: { file: string; which: 'settings' | 'keys' }) {
-  const local = useStore((s) => s.order.map((id) => s.machines[id]).find((m) => m?.kind === 'local' && m.status === 'ready' && !m.code));
-  const readOnly = useStore((s) => s.readOnly);
+  const canOpen = useStore(() => !!hubMachine());
   if (!file) return null;
   const name = file.split(/[\\/]/).pop() ?? file;
-  const canOpen = !!local && !readOnly;
   return (
     <button
       className="icon"
@@ -452,10 +447,7 @@ function OpenFileButton({ file, which }: { file: string; which: 'settings' | 'ke
       aria-label={t(canOpen ? 'settings.openFile' : 'settings.copyFilePath', { file: name, path: file })}
       data-file={which}
       onClick={() => {
-        if (canOpen) {
-          useStore.getState().openSettings(false);
-          void actions.openPath(local.id, file, { line: 1 });
-        } else {
+        if (!openHubFile(file)) {
           void navigator.clipboard?.writeText(file).catch(() => {});
           useStore.getState().toast(t('transfers.copied', { path: file }));
         }
@@ -472,7 +464,7 @@ function SectionView({
   defs,
   heading,
   machine,
-  readOnly,
+  viewOnly,
   fullDiskAccess,
   layout: Layout,
   visit = 0,
@@ -493,7 +485,7 @@ function SectionView({
   defs: SettingDef[];
   heading?: boolean;
   machine?: MachineState;
-  readOnly: boolean;
+  viewOnly: boolean;
   /** With the Full Disk Access row, which shows itself only where it applies. */
   fullDiskAccess?: boolean;
 }) {
@@ -511,7 +503,7 @@ function SectionView({
           state={values[d.key]}
           problems={problems.filter((p) => p.key === d.key && (machine ? p.machine === machine.id : !p.machine))}
           machine={machine}
-          readOnly={readOnly}
+          viewOnly={viewOnly}
         />
       </div>
     ));
@@ -526,12 +518,12 @@ function SectionView({
       {/* The colors page: a scheme and own colors per theme. */}
       {!machine &&
         schemes.map((d) => (
-          <ThemeColors key={d.key} theme={d.key.endsWith('.dark') ? 'dark' : 'light'} scheme={d} readOnly={readOnly} onError={setError} />
+          <ThemeColors key={d.key} theme={d.key.endsWith('.dark') ? 'dark' : 'light'} scheme={d} viewOnly={viewOnly} onError={setError} />
         ))}
       {Layout ? (
         <Suspense fallback={null}>
           <Layout
-            readOnly={readOnly}
+            viewOnly={viewOnly}
             defs={plain}
             rows={rowsOf}
             lead={header}
@@ -546,7 +538,7 @@ function SectionView({
           {footer && <Suspense fallback={null}>{footer}</Suspense>}
         </>
       )}
-      {fullDiskAccess && <FullDiskAccess readOnly={readOnly} />}
+      {fullDiskAccess && <FullDiskAccess viewOnly={viewOnly} />}
       {id === 'gui' && machine && machine.kind !== 'local' && (
         <div className="setting">
           <div className="setting-head">
@@ -554,7 +546,7 @@ function SectionView({
           </div>
           <div className="setting-control row-gap">
             <GuiMachineStatus m={machine.id} />
-            <GuiEnableButton m={machine.id} disabled={readOnly} />
+            <GuiEnableButton m={machine.id} disabled={viewOnly} />
           </div>
         </div>
       )}
@@ -570,17 +562,17 @@ function SettingRow({
   state,
   problems,
   machine,
-  readOnly,
+  viewOnly,
 }: {
   d: SettingDef;
   state?: SettingState;
   problems: SettingProblem[];
   machine?: MachineState;
-  readOnly: boolean;
+  viewOnly: boolean;
 }) {
   const [error, setError] = useState<string>();
   // Opened at this row (openSettings({row: key})): it is brought into view.
-  const asked = useStore((s) => s.settings?.row === d.key);
+  const asked = useStore((s) => s.settingsTab?.view.row === d.key);
   const rowRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (asked) rowRef.current?.scrollIntoView?.({ block: 'center' });
@@ -590,7 +582,7 @@ function SettingRow({
   const value = machine ? (own ?? global) : global;
   const locked = !!state?.locked;
   const modified = machine ? own !== undefined : state?.source === 'global';
-  const disabled = readOnly || locked;
+  const disabled = viewOnly || locked;
   const otherMachines = useStore(
     useShallow((s) =>
       machine
@@ -693,9 +685,11 @@ function Control({
   disabled: boolean;
   onChange(v: SettingValue): void;
 }) {
-  // A plugin's own control for the setting (PluginSettingsDef.controls).
+  // The app's own control for the setting (pages.ts registerCoreControl),
+  // else a plugin's (PluginSettingsDef.controls).
   const plugins = usePluginList((s) => s.list);
-  const Own = plugins.find((p) => p.settings?.controls?.[d.key])?.settings?.controls?.[d.key];
+  const core = useCoreControls((s) => s.list.find((c) => c.matches(d.key))?.component);
+  const Own = core ?? plugins.find((p) => p.settings?.controls?.[d.key])?.settings?.controls?.[d.key];
   if (Own)
     return (
       <Suspense fallback={null}>
@@ -837,7 +831,7 @@ function MachineControl({
   );
 }
 
-/** Escape restores a field without closing the dialog. */
+/** Escape restores a field, and goes no further (the search keeps its query). */
 function stopEscape(e: React.KeyboardEvent) {
   e.stopPropagation();
   e.nativeEvent.stopImmediatePropagation();
@@ -1038,10 +1032,10 @@ function ListEditor({ d, value, disabled, onChange }: { d: SettingDef; value: st
 
 /** A machine's page: its name (renamed in place), address (SSH targets replaced
  * atomically with a fresh id), connection and troubleshooting. */
-function MachinePage({ m, readOnly, onReplaced }: { m: MachineState; readOnly: boolean; onReplaced: (id: string) => void }) {
+function MachinePage({ m, viewOnly, onReplaced }: { m: MachineState; viewOnly: boolean; onReplaced: (id: string) => void }) {
   const busy = useStore((s) => s.hcBusy[m.id] === true);
   const sshLogin = useStore((s) => s.sshLogin);
-  const usable = m.status === 'ready' && !readOnly;
+  const usable = m.status === 'ready' && !viewOnly;
   const [name, setName] = useState(m.label);
   useEffect(() => setName(m.label), [m.label]);
   const [editingTarget, setEditingTarget] = useState(false);
@@ -1126,7 +1120,7 @@ function MachinePage({ m, readOnly, onReplaced }: { m: MachineState; readOnly: b
           <span className="setting-title">{t('settings.machine.name')}</span>
         </div>
         <div className="setting-control row-gap">
-          {!readOnly ? (
+          {!viewOnly ? (
             <input
               className="settings-input"
               value={name}
@@ -1151,7 +1145,7 @@ function MachinePage({ m, readOnly, onReplaced }: { m: MachineState; readOnly: b
         <div className="setting-head">
           <span className="setting-title">{t(m.kind === 'local' ? 'settings.machine.host' : 'settings.machine.target')}</span>
         </div>
-        {m.kind === 'ssh' && !readOnly && editingTarget ? (
+        {m.kind === 'ssh' && !viewOnly && editingTarget ? (
           <>
             <div className="setting-control row-gap">
               <input
@@ -1247,7 +1241,7 @@ function MachinePage({ m, readOnly, onReplaced }: { m: MachineState; readOnly: b
                 <CopyIcon />
               </button>
             )}
-            {m.kind === 'ssh' && !readOnly && <button onClick={startEditTarget}>{t('settings.machine.editTarget')}</button>}
+            {m.kind === 'ssh' && !viewOnly && <button onClick={startEditTarget}>{t('settings.machine.editTarget')}</button>}
             {m.platform && <span className="muted small">{m.platform}</span>}
           </div>
         )}
@@ -1260,20 +1254,20 @@ function MachinePage({ m, readOnly, onReplaced }: { m: MachineState; readOnly: b
           <span className={`mstatus ms-${m.status}`} />
           <span>{machineStatusLabel(m)}</span>
           {m.status === 'error' && m.retrying && <span className="muted small">{t('machine.retrying')}</span>}
-          {!readOnly && !m.code && m.status === 'disabled' && (
+          {!viewOnly && !m.code && m.status === 'disabled' && (
             <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
           )}
-          {!readOnly && attempting && <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>}
-          {!readOnly && !m.code && m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
+          {!viewOnly && attempting && <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>}
+          {!viewOnly && !m.code && m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
             <button onClick={() => useStore.getState().openAuth(m.id)}>{t('sidebar.authenticate')}</button>
           )}
-          {!readOnly && stoppedOrFailed && (
+          {!viewOnly && stoppedOrFailed && (
             <>
               <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>
               <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('menu.disableMachine')}</button>
             </>
           )}
-          {!readOnly && !m.code && m.kind === 'ssh' && m.status === 'ready' && (
+          {!viewOnly && !m.code && m.kind === 'ssh' && m.status === 'ready' && (
             <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('menu.disableMachine')}</button>
           )}
         </div>

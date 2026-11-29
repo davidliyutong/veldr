@@ -4,7 +4,20 @@
 // synchronously without pulling Monaco, charts, syntax highlighters or feature
 // panels into the initial JS entry bundle.
 import { createElement, lazy } from 'react';
-import { Activity, FileDiff, FilePen, Files, GitBranch, GitGraph, Globe, History, KeyRound, StickyNote, TextSearch } from 'lucide-react';
+import {
+  Activity,
+  FileDiff,
+  FilePen,
+  Files,
+  GitBranch,
+  GitGraph,
+  Globe,
+  History,
+  KeyRound,
+  Sparkles,
+  StickyNote,
+  TextSearch,
+} from 'lucide-react';
 import { actions, current } from '../actions';
 import { t } from '../i18n';
 import { useStore } from '../state/store';
@@ -20,6 +33,9 @@ import { agentsPlugin } from './agents';
 import { makeChatPlugin } from './chat/plugin';
 import { useChats } from './chat/state';
 import { vaultMessage } from './vault/api';
+// The AI providers' registry: its settings page and messages (always on).
+import '../ai';
+import { registerProviderPanel } from '../ai/panels';
 
 const baseName = (p: string): string => {
   const s = p.replace(/\/+$/, '');
@@ -82,7 +98,7 @@ const browserPlugin = lazyPlugin(
       },
     },
     commands: {
-      'browser.open': { enabled: () => !useStore.getState().readOnly && !!actions.focusedContext() },
+      'browser.open': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
       'browser.reload': { enabled: focusedBrowser },
     },
     newTabItems: [{ id: 'browser', title: 'browser.title', icon: Globe }],
@@ -214,6 +230,27 @@ const historyPlugin = lazyPlugin(
   () => import('./history').then((m) => m.historyPlugin),
 );
 
+// The local engine's page in Settings › AI lists its models, downloaded by the AI assistant.
+registerProviderPanel({
+  id: 'ai.local',
+  type: 'local',
+  replacesModels: true,
+  component: lazy(() => import('./ai/LocalModels').then((m) => ({ default: m.LocalModelsPanel }))),
+});
+
+const aiPlugin = lazyPlugin(
+  {
+    id: 'ai',
+    title: 'ai.title',
+    description: 'ai.description',
+    icon: Sparkles,
+    settings: { section: 'ai', hasLayout: true, controlKeys: ['ai.translate.defaultLanguage'] },
+    hasBackgroundStatus: true,
+    receivesMessages: true,
+  },
+  () => import('./ai').then((m) => m.aiPlugin),
+);
+
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
 definePlugins([
   transfersPlugin,
@@ -229,4 +266,5 @@ definePlugins([
   agentsPlugin,
   chatPlugin,
   historyPlugin,
+  aiPlugin,
 ]);

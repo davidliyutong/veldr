@@ -27,12 +27,12 @@ export function schemeLabel(id: string): string {
 export function ThemeColors({
   theme,
   scheme,
-  readOnly,
+  viewOnly,
   onError,
 }: {
   theme: Theme;
   scheme: SettingDef;
-  readOnly: boolean;
+  viewOnly: boolean;
   onError(e: string | undefined): void;
 }) {
   const values = useSettings((s) => s.values);
@@ -75,7 +75,7 @@ export function ThemeColors({
             return { value: id, label: schemeLabel(id), icon: <SchemeMini bg={s.background} palette={s.palette} /> };
           })}
           value={current}
-          disabled={readOnly || locked}
+          disabled={viewOnly || locked}
           keepOrder
           label={t(`settings.${scheme.key}` as MessageKey)}
           aria-label={t(`settings.${scheme.key}` as MessageKey)}
@@ -97,7 +97,7 @@ export function ThemeColors({
                 label={t(`settings.colors.${name}` as MessageKey)}
                 value={c[name]}
                 own={isOwn(name)}
-                disabled={readOnly}
+                disabled={viewOnly}
                 onChange={(v) => void set(name, v)}
                 onReset={() => void reset(name)}
               />
@@ -110,7 +110,7 @@ export function ThemeColors({
                 label={t(`settings.colors.${i < 8 ? '' : 'bright.'}${ansiNames[i % 8]}` as MessageKey)}
                 value={color}
                 own={isOwn('palette') && color !== base.palette[i]}
-                disabled={readOnly}
+                disabled={viewOnly}
                 onChange={(v) =>
                   void set(
                     'palette',

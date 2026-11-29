@@ -100,7 +100,7 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
   const m = row.dataset.m ?? row.closest<HTMLElement>('[data-machine]')?.dataset.machine;
   const kind = ws ? 'workspace' : row.dataset.machineHead !== undefined ? 'machine' : undefined;
   const scope = ws && m ? workspacesOf(m) : MACHINES;
-  const readOnly = useStore.getState().readOnly;
+  const viewOnly = useStore.getState().viewOnly;
   const done = () => {
     e.preventDefault();
     e.stopPropagation();
@@ -141,10 +141,10 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
   } else if (kind && isToggleKey(e)) {
     done();
     clickRow({ shiftKey: false, metaKey: true, ctrlKey: true }, scope, key, kind === 'workspace' && m ? shownWorkspace(m) : undefined);
-  } else if (kind && e.key === 'F2' && !readOnly && m) {
+  } else if (kind && e.key === 'F2' && !viewOnly && m) {
     done();
     actions.startRename(kind, m, key);
-  } else if (kind && isDeleteKey(e) && !readOnly && m) {
+  } else if (kind && isDeleteKey(e) && !viewOnly && m) {
     done();
     if (kind === 'workspace') void actions.closeWorkspaces(m, targetIds(scope, key));
     else void actions.removeMachines(targetIds(scope, key));
@@ -157,7 +157,7 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
 export function Sidebar() {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   // The local machine while folders from Finder are dragged over the sidebar
   // (desktop app only): dropping them creates workspaces there.
   const [dropOn, setDropOn] = useState<string>();
@@ -195,7 +195,7 @@ export function Sidebar() {
     >
       <div className="sidebar-head">
         <span className="brand">{APP_NAME}</span>
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon"
             title={withKey(t('command.workspace.new'), 'workspace.new')}
@@ -205,7 +205,7 @@ export function Sidebar() {
             <FolderPlus />
           </button>
         )}
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon"
             title={t('menu.addMachine')}
@@ -457,7 +457,7 @@ function MachineItem({ m }: { m: MachineState }) {
     setOpen(!disabled);
   }
   const selM = useStore((s) => s.machineId);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const sshLogin = useStore((s) => s.sshLogin);
   const renaming = useStore((s) => (s.renaming?.kind === 'workspace' && s.renaming.m === m.id ? s.renaming.id : undefined));
   const renamingMachine = useStore((s) => s.renaming?.kind === 'machine' && s.renaming.m === m.id);
@@ -499,7 +499,7 @@ function MachineItem({ m }: { m: MachineState }) {
         tabIndex={-1}
         onMouseDown={keepFocus}
         onPointerDown={(e) => {
-          if (e.button !== 0 || readOnly || renamingMachine || (e.target as HTMLElement).closest('button, input')) return;
+          if (e.button !== 0 || viewOnly || renamingMachine || (e.target as HTMLElement).closest('button, input')) return;
           if (e.shiftKey || e.metaKey || e.ctrlKey) return;
           startMachineDrag(e, { m: m.id, label: m.label, block: inMulti(MACHINES, m.id) ? selectedIds(MACHINES) : undefined });
         }}
@@ -512,12 +512,12 @@ function MachineItem({ m }: { m: MachineState }) {
           if (e.detail < 2) setOpen(!open);
         }}
         onDoubleClick={(e) => {
-          if (renamingMachine || readOnly || (e.target as HTMLElement).closest('button') || e.shiftKey || e.metaKey || e.ctrlKey) return;
+          if (renamingMachine || viewOnly || (e.target as HTMLElement).closest('button') || e.shiftKey || e.metaKey || e.ctrlKey) return;
           setOpen((o) => !o);
           actions.startRename('machine', m.id, m.id);
         }}
         onContextMenu={(e) => !renamingMachine && openMenu(e, machineMenuFor(m.id))}
-        title={[readOnly ? m.label : t('sidebar.machineHint', { label: m.label }), machineProblem(m) || m.platform]
+        title={[viewOnly ? m.label : t('sidebar.machineHint', { label: m.label }), machineProblem(m) || m.platform]
           .filter(Boolean)
           .join('\n')}
       >
@@ -534,7 +534,7 @@ function MachineItem({ m }: { m: MachineState }) {
         ) : (
           <span className="machine-label ellipsis">{m.label}</span>
         )}
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon row-action"
             title={t('sidebar.machineActions')}
@@ -562,12 +562,12 @@ function MachineItem({ m }: { m: MachineState }) {
               {m.code && <div className="small">{codeText(m.code)}</div>}
               {m.failure && <div className="small">{failureText(m.failure)}</div>}
               {m.error && <div className="small ellipsis2">{m.error}</div>}
-              {m.status === 'disabled' && !readOnly && (
+              {m.status === 'disabled' && !viewOnly && (
                 <div className="row">
                   <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
                 </div>
               )}
-              {isMachineAttempting(m) && !readOnly && (
+              {isMachineAttempting(m) && !viewOnly && (
                 <div className="row">
                   <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>
                 </div>
@@ -578,7 +578,7 @@ function MachineItem({ m }: { m: MachineState }) {
                   {m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
                     <button onClick={() => useStore.getState().openAuth?.(m.id)}>{t('sidebar.authenticate')}</button>
                   )}
-                  {!readOnly && (
+                  {!viewOnly && (
                     <>
                       <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>
                       <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('sidebar.disable')}</button>
@@ -591,7 +591,7 @@ function MachineItem({ m }: { m: MachineState }) {
           {m.status === 'ready' && backend?.phase === 'error' && (
             <div className="machine-status ms-notice" title={backend.code}>
               {t(`backend.${backend.code}` as MessageKey)}
-              {!readOnly && (
+              {!viewOnly && (
                 <div className="row">
                   <button disabled={busy} onClick={() => void actions.terminalCore(m.id, 'start')}>
                     {t('menu.startCore')}
@@ -648,7 +648,7 @@ function MachineItem({ m }: { m: MachineState }) {
                   actions.selectWorkspace(m.id, w.id);
                 }}
                 onDoubleClick={(e) =>
-                  !readOnly &&
+                  !viewOnly &&
                   !e.shiftKey &&
                   !e.metaKey &&
                   !e.ctrlKey &&
@@ -656,13 +656,13 @@ function MachineItem({ m }: { m: MachineState }) {
                   actions.startRename('workspace', m.id, w.id)
                 }
                 onPointerDown={(e) => {
-                  if (e.button !== 0 || readOnly || editing || (e.target as HTMLElement).closest('button, input')) return;
+                  if (e.button !== 0 || viewOnly || editing || (e.target as HTMLElement).closest('button, input')) return;
                   if (e.shiftKey || e.metaKey || e.ctrlKey) return;
                   const scope = workspacesOf(m.id);
                   startWorkspaceDrag(e, { m: m.id, ws: w.id, label: name, block: inMulti(scope, w.id) ? selectedIds(scope) : undefined });
                 }}
                 onContextMenu={(e) => !editing && openMenu(e, workspaceMenuFor(m.id, w.id))}
-                title={readOnly ? about : t('sidebar.workspaceHint', { label: about })}
+                title={viewOnly ? about : t('sidebar.workspaceHint', { label: about })}
                 data-ws-id={w.id}
                 data-m={m.id}
                 data-nav={`w:${m.id}:${w.id}`}
@@ -694,7 +694,7 @@ function MachineItem({ m }: { m: MachineState }) {
                     <StatusDot status={agg} />
                   </span>
                 )}
-                {!readOnly && !editing && (
+                {!viewOnly && !editing && (
                   <button
                     className="icon row-action"
                     title={t('sidebar.workspaceActions')}
@@ -715,7 +715,7 @@ function MachineItem({ m }: { m: MachineState }) {
               </div>
             );
           })}
-          {layout && !readOnly && (
+          {layout && !viewOnly && (
             <div
               className="ws-item add"
               role="treeitem"

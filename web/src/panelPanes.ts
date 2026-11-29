@@ -94,7 +94,7 @@ export function startPanelDrag(ev: DragStart, panel: PanelDef, o: { fromRail?: b
   const s = useStore.getState();
   const m = s.machineId;
   const plugin = panelPlugin(panel);
-  const canOpenPane = !!m && !!plugin && !s.readOnly;
+  const canOpenPane = !!m && !!plugin && !s.viewOnly;
   if (!o.fromRail && !canOpenPane) return;
   const existing = canOpenPane ? panelPaneHere(panel.id) : undefined;
   trackDrag<PanelDragHit>(ev, {

@@ -14,7 +14,7 @@ const reminded = new Set<string>();
 
 /** Says each outdated host not said yet whose chats are all at rest. */
 export function remindHosts(s: ChatsState = useChats.getState()) {
-  if (useStore.getState().readOnly) return;
+  if (useStore.getState().viewOnly) return;
   for (const [m, h] of Object.entries(s.hosts ?? {})) {
     const key = `${m}\n${h.version}`;
     if (!h.outdated || reminded.has(key) || hostBusy(s, m)) continue;

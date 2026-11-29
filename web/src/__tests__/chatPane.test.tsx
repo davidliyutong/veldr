@@ -109,7 +109,7 @@ beforeEach(async () => {
   });
   hub.install();
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
   s.selectMachine('m');
   hub.model.subscribe('m');
@@ -316,7 +316,7 @@ describe('the chat pane', () => {
   });
 
   it('is read-only on a read-only page', async () => {
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     chats.chat(A, { kind: 'claude', title: 'T', state: 'idle' });
     await pane(view(A));
     await act(async () => q('.chat-title')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
@@ -661,9 +661,9 @@ describe('the Chats panel', () => {
     expect(rows()).toEqual(['one', 'two']);
     // Management button opens Agent Chats settings page
     await act(async () => q<HTMLButtonElement>(`[aria-label="${t('chat.manage.open')}"]`)!.click());
-    expect(useStore.getState().settings).toEqual({ page: 'chat' });
+    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'chat' }, active: true });
     useStore.getState().openSettings(false);
-    await act(async () => useStore.getState().setReadOnly(true));
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(qa('.chat-row-actions')).toHaveLength(0);
     expect(q(`[aria-label="${t('chat.new')}"]`)).toBeNull();
   });

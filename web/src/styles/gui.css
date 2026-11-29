@@ -329,7 +329,7 @@ button.gui-note:hover {
   min-width: 0;
 }
 
-/* Per-machine values in the settings dialog. */
+/* Per-machine values in the settings tab. */
 .settings-machines {
   padding: 10px 0 4px;
 }

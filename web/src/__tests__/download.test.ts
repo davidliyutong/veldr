@@ -93,7 +93,7 @@ beforeEach(() => {
   sent.length = 0;
   link.connected = true;
   store.useStore.setState({
-    readOnly: false,
+    viewOnly: false,
     toasts: [],
     machines: {
       local: { id: 'local', label: 'Mac', kind: 'local', session: 'default', enabled: true, status: 'ready', updated_at: 0 },

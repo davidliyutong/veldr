@@ -10,6 +10,8 @@ import { zhCN as browserZhCN } from '../plugins/browser/i18n/zh-CN';
 import { zhCN as agentsZhCN } from '../plugins/agents/i18n/zh-CN';
 import { zhCN as chatZhCN } from '../plugins/chat/i18n/zh-CN';
 import { zhCN as historyZhCN } from '../plugins/history/i18n/zh-CN';
+import { zhCN as aiZhCN } from '../plugins/ai/i18n/zh-CN';
+import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
 
 export const zhCN: Messages = {
@@ -66,7 +68,7 @@ export const zhCN: Messages = {
   'statusbar.widget.pane': '当前窗格',
   'app.withKey': '{label}（{key}）',
   'app.swipeHint': '松开 {key} 切换 · Esc 取消',
-  'app.readOnly': '只读',
+  'app.viewOnly': '仅查看',
   'app.noAgentPane': '没有可接收的窗格：请先聚焦一个智能体窗格',
   'app.noAgentInWorkspace': '{workspace}（这个 VS Code 窗格所在的工作区）里没有智能体窗格',
   'app.uploadFailed': '上传失败：{error}',
@@ -174,7 +176,6 @@ export const zhCN: Messages = {
   'gui.state.vulkanPick.desc':
     '新窗格里带 CUDA_VISIBLE_DEVICES 启动的程序只看得见它指定的卡，并从这些卡显示窗口；其他程序的 Vulkan 窗口来自 GPU {n}（按 nvidia-smi 的编号）。',
   'gui.state.error': '出错',
-  'gui.state.not_running': '未运行（只读）',
   'gui.state.disconnected': '未连接',
   'gui.enableOpen': '在已打开的窗格中启用',
   'gui.enabled': '已在 {n} 个窗格中启用程序窗口（另有 {already} 个原本已启用）。',
@@ -234,6 +235,7 @@ export const zhCN: Messages = {
   'machine.gone': '这台机器已不在列表中。',
   'machine.localOnly': '本机不能这样修改。',
   'machine.notSaved': '无法保存机器列表文件。',
+  'machine.changedOnDisk': '机器列表文件已在磁盘上被修改，请重启 hub 以使用它。',
   'machine.notSavedBecause': '无法保存机器列表文件（{detail}）。',
   'machine.addFailed': '无法添加 {machine}：{detail}',
   'command.app.keyboardShortcuts': '键盘快捷键',
@@ -407,7 +409,6 @@ export const zhCN: Messages = {
   'core.stopped': '{machine} 的终端服务已停止。',
   'backend.machine_offline': '机器未连接。',
   'backend.not_bundled': '此版本不能在这台机器上运行终端：没有适用于它的系统的终端服务。',
-  'backend.not_running': '终端服务没有运行，只读模式下不会启动它。',
   'backend.install_failed': '终端无法启动：未能安装终端服务。',
   'backend.start_failed': '终端无法启动：终端服务未能启动。',
   'backend.connect_failed': '终端服务没有响应。',
@@ -453,7 +454,7 @@ export const zhCN: Messages = {
   'code.stop': '停止 {machine} 上的 VS Code',
   'code.stopped': '{machine} 上的 VS Code 已在本页面停止。',
   'code.start': '启动 VS Code',
-  'code.readOnly': '只读模式下不可使用 VS Code。',
+  'code.viewOnly': '仅查看的用户不能使用 VS Code。',
   'code.machineDisabled': '{machine} 已禁用，那里的 VS Code 不可用。可以在侧栏重新启用。',
   'preview.title': '预览',
   'preview.paneTitle': '{machine} 上的预览：{path}',
@@ -547,14 +548,13 @@ export const zhCN: Messages = {
   'auth.ended': '登录已结束，机器正在重新连接。可以关闭此对话框。',
 
   'settings.title': '设置',
-  'settings.close': '关闭（Esc）',
   'settings.section.appearance': '外观',
   'settings.section.layout': '窗格与标签页',
   'settings.section.terminal': '终端',
   'settings.section.notifications': '通知',
   'settings.section.codeServer': 'VS Code',
   'settings.section.gui': '程序窗口',
-  'settings.serverReadOnly': '服务器以只读模式运行，无法修改这些设置。',
+  'settings.viewOnly': '你可以查看但不能修改这些设置。',
   'settings.reset': '重置此设置',
   'settings.copyId': '复制设置 ID',
   'settings.copyJson': '以 JSON 格式复制设置',
@@ -799,10 +799,13 @@ export const zhCN: Messages = {
   'settings.ownValue': '单独设置',
   'settings.problems': '设置文件中有以下条目被忽略：',
   'settings.problemInFile': '设置文件中：{problem}',
+  'settings.removeUnknown': '从设置文件中移除未知条目',
   'settings.problem.unknown': '未知设置项',
   'settings.problem.invalid': '取值无效',
   'settings.problem.scope': '不能按机器设置',
-  'settings.problem.parse': '不是有效的 JSON；修复之前不会保存任何修改',
+  'settings.problem.parse': '不是有效的 JSON；修复之前使用默认设置，也不会保存任何修改',
+  'settings.fileBroken': '设置文件无法读取（{detail}），修复之前使用默认设置。',
+  'settings.fileBroken.open': '打开文件',
   'settings.on': '开',
   'settings.off': '关',
   'settings.error.file': '设置文件有错误，请先修复',
@@ -1015,11 +1018,14 @@ export const zhCN: Messages = {
   'settings.plugins.agents.enabled.desc':
     '在各机器上找出终端中每个编程智能体（Claude Code、Codex）的会话：状态栏显示它的用量，终端核心重新启动后，智能体会回到它自己的对话中。',
   // chat plugin
-  'settings.plugins.chat.enabled': '智能体对话',
+  'settings.plugins.chat.enabled': '对话',
   'settings.plugins.chat.enabled.desc': '与编程智能体的对话：智能体在机器上不经终端运行，界面由本应用绘制。',
   // terminal history plugin
   'settings.plugins.history.enabled': '终端历史',
   'settings.plugins.history.enabled.desc': '机器在开启“保存终端输出的快照”后保存在磁盘上的终端输出，在终端核心重新启动后显示。',
+  // ai assistant plugin
+  'settings.plugins.ai.enabled': 'AI 助手',
+  'settings.plugins.ai.enabled.desc': '在浏览器与桌面端启用由 Hub 统一管理的 AI 辅助功能（默认关闭）。',
   // unsaved changes
   'unsaved.title': '未保存的更改',
   'unsaved.one': '要保存对 {name} 的更改吗？',
@@ -1050,5 +1056,7 @@ export const zhCN: Messages = {
   ...agentsZhCN,
   ...chatZhCN,
   ...historyZhCN,
+  ...aiZhCN,
+  ...aiProvidersZhCN,
   ...conversationZhCN,
 };

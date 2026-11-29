@@ -32,7 +32,7 @@ describe('Sidebar machines', () => {
     connMock.retry.mockClear();
     connMock.stop.mockClear();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'disabled' } as unknown as MachineState]);
     host = document.createElement('div');
     document.body.append(host);
@@ -66,7 +66,7 @@ describe('Sidebar machines', () => {
     expect(host.textContent).toContain('The machine is not connected.');
     await act(async () => start()!.click());
     expect(fetchMock.mock.calls[0][0]).toBe('/api/m/gpu/hc/start');
-    await act(async () => useStore.getState().setReadOnly(true));
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(start()).toBeUndefined();
   });
 
@@ -358,9 +358,9 @@ describe('Sidebar machines', () => {
       expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
     );
     // Neither Retry nor Disable is offered read-only.
-    await act(async () => useStore.getState().setReadOnly(true));
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(host.querySelectorAll('.machine-status button')).toHaveLength(0);
-    await act(async () => useStore.getState().setReadOnly(false));
+    await act(async () => useStore.getState().setViewOnly(false));
   });
 
   it('says the local machine needs Linux or macOS where no agent runs on it', async () => {
@@ -425,10 +425,10 @@ describe('Sidebar machines', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.machine-status button')!.click());
     expect(connMock.stop).toHaveBeenCalledWith('gpu');
 
-    // Read-only hides Stop as well.
-    await act(async () => useStore.getState().setReadOnly(true));
+    // View only hides Stop as well.
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(buttons()).toEqual([]);
-    await act(async () => useStore.getState().setReadOnly(false));
+    await act(async () => useStore.getState().setViewOnly(false));
 
     // Once interrupted (stopped: true): shows Stopped + Retry and Disable choices.
     await set({ status: 'error', stopped: true, error: 'ssh: connection refused' });

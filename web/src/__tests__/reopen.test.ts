@@ -150,7 +150,7 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     });
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.upsertMachine({ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState);
     s.selectMachine('m');
     hub.model.subscribe('m');

@@ -1,0 +1,275 @@
+// @vitest-environment jsdom
+//
+// Settings › AI (web/src/ai): the providers' list and pages, the shared
+// model boxes, the one picker that chooses a purpose's provider and model
+// together, and how a provider's failure reads.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
+
+import { setLocale, t } from '../i18n';
+import { AiPage } from '../ai/AiPage';
+import { ModelChecklist } from '../ai/ModelChecklist';
+import { ModelPicker } from '../ai/ModelPicker';
+import { ProviderError, providerErrorText, providersMessage, useProviders } from '../ai/providers';
+import type { ProviderView, ProvidersResponse } from '../ai/types';
+import { useSettings } from '../settings';
+import { useStore } from '../state/store';
+import { settle } from './fakeTerms';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+let calls: { method: string; url: string; body?: unknown }[];
+let list: ProvidersResponse;
+
+const api = (o: Partial<ProviderView> & { id: string }): ProviderView => ({
+  type: 'openai',
+  name: o.id,
+  enabled: true,
+  visibleModels: [],
+  manualModels: [],
+  caps: ['text'],
+  status: { available: true },
+  baseUrl: 'https://api.openai.com/v1',
+  key: { set: true, hint: 'sk-…abcd' },
+  ...o,
+});
+
+beforeEach(() => {
+  setLocale('en');
+  calls = [];
+  list = {
+    rev: 1,
+    providers: [
+      api({ id: 'work', name: 'Work' }),
+      {
+        id: 'claude',
+        type: 'agent',
+        kind: 'claude',
+        name: '',
+        enabled: true,
+        visibleModels: [],
+        manualModels: [],
+        caps: ['chat:claude', 'text'],
+        status: { available: true },
+      },
+    ],
+    purposes: [
+      { id: 'ai.commit', plugin: 'ai', needs: 'text', key: 'purpose.ai.commit', value: '', allowDefault: true, allowLast: false },
+      {
+        id: 'chat.claude',
+        plugin: 'chat',
+        needs: 'chat:claude',
+        key: 'purpose.chat.claude',
+        value: 'claude/',
+        allowDefault: true,
+        allowLast: true,
+      },
+    ],
+    addable: [
+      { type: 'openai' },
+      { type: 'anthropic' },
+      { type: 'openai-compatible' },
+      { type: 'agent', kind: 'claude', exists: true },
+      { type: 'local' },
+    ],
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url: String(url), body });
+      const u = String(url);
+      if (u === '/api/p/providers' && method === 'GET') return new Response(JSON.stringify(list));
+      if (u === '/api/p/providers' && method === 'POST') {
+        const b = body as { name: string; type: ProviderView['type'] };
+        return new Response(JSON.stringify(api({ id: 'local-llm', name: b.name, type: b.type, key: { set: false } })));
+      }
+      if (u.endsWith('/models') && method === 'GET')
+        return new Response(JSON.stringify({ models: [{ id: 'gpt-5-mini' }, { id: 'gpt-5' }] }));
+      if (method === 'PATCH') {
+        const id = u.split('/').pop()!;
+        const cur = list.providers.find((p) => p.id === id)!;
+        return new Response(JSON.stringify({ ...cur, ...(body as object) }));
+      }
+      if (u === '/api/settings' && method === 'PUT') return new Response(JSON.stringify({ values: useSettings.getState().values }));
+      return new Response('{}');
+    }),
+  );
+  useProviders.setState({ loaded: false, rev: 0, providers: [], purposes: [], addable: [], models: {}, error: undefined, problems: [] });
+  useSettings.setState({ values: {}, loaded: true, level: 'admin', viewOnly: false });
+  useStore.getState().setViewOnly(false);
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  document.querySelectorAll('.picker').forEach((e) => e.remove());
+  useStore.getState().openSettings(false);
+  vi.unstubAllGlobals();
+});
+
+const flush = async () => {
+  await act(settle);
+  await act(settle);
+};
+
+describe('ModelChecklist', () => {
+  it('shows every model with an empty list, keeps one shown, and checking all goes back to empty', async () => {
+    const onChange = vi.fn();
+    const models = [{ id: 'a' }, { id: 'b' }];
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: [], onChange })));
+    const boxes = () => Array.from(host.querySelectorAll<HTMLInputElement>('input[type=checkbox]'));
+    expect(boxes().every((b) => b.checked)).toBe(true);
+    await act(async () => boxes()[0]!.click());
+    expect(onChange).toHaveBeenLastCalledWith(['b']);
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['b'], onChange })));
+    await act(async () => boxes()[1]!.click());
+    expect(host.textContent).toContain(t('aiProviders.models.keepOne'));
+    await act(async () => boxes()[0]!.click());
+    expect(onChange).toHaveBeenLastCalledWith(['a']);
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a'], onChange })));
+    await act(async () => boxes()[1]!.click());
+    expect(onChange).toHaveBeenLastCalledWith([]);
+  });
+});
+
+describe('ModelPicker', () => {
+  it('lists the shown models of the providers that can serve the purpose and writes provider and model together', async () => {
+    await act(async () => useProviders.getState().load());
+    const onChange = vi.fn();
+    const purpose = list.purposes[0]!;
+    await act(async () => root.render(createElement(ModelPicker, { purpose, value: '', onChange })));
+    await flush();
+    await act(async () => (host.querySelector('.picker-button') as HTMLButtonElement).click());
+    const rows = Array.from(document.querySelectorAll('.picker [role=option]')).map((r) => r.textContent);
+    expect(rows.some((r) => r?.includes('gpt-5-mini'))).toBe(true);
+    // The agent's own default is offered for the agent only.
+    expect(rows.filter((r) => r?.includes(t('aiProviders.picker.default'))).length).toBe(1);
+    const pick = Array.from(document.querySelectorAll<HTMLElement>('.picker [role=option]')).find((r) =>
+      r.textContent?.includes('gpt-5-mini'),
+    )!;
+    await act(async () => pick.click());
+    expect(onChange).toHaveBeenCalledWith('work/gpt-5-mini');
+  });
+
+  it('keeps a value no longer offered listed and marked', async () => {
+    await act(async () => useProviders.getState().load());
+    await act(async () =>
+      root.render(createElement(ModelPicker, { purpose: list.purposes[0]!, value: 'gone/old-model', onChange: () => {} })),
+    );
+    await flush();
+    expect(host.querySelector('.picker-button')?.textContent).toContain('old-model');
+  });
+});
+
+describe('AiPage', () => {
+  it('lists the providers with their switches, adds an endpoint with its key, and never shows a key', async () => {
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    expect(Array.from(host.querySelectorAll('.provider-row')).map((r) => r.getAttribute('data-provider'))).toEqual(['work', 'claude']);
+    const sw = host.querySelector('.provider-row[data-provider=work] [role=switch]') as HTMLButtonElement;
+    await act(async () => sw.click());
+    expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({ url: '/api/p/providers/work', body: { enabled: false } });
+
+    // Add an OpenAI-compatible endpoint through the form the Add menu opens.
+    const add = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes(t('aiProviders.add')))!;
+    await act(async () => add.click());
+    const item = Array.from(document.querySelectorAll<HTMLElement>('.context-menu [role=menuitem]')).find((m) =>
+      m.textContent?.includes(t('aiProviders.type.openai-compatible')),
+    );
+    if (item) {
+      await act(async () => item.click());
+      await flush();
+      const inputs = Array.from(host.querySelectorAll<HTMLInputElement>('.ai-provider-form input'));
+      const set = (el: HTMLInputElement, v: string) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      await act(async () => {
+        set(inputs[0]!, 'Local LLM');
+        set(inputs[1]!, 'http://localhost:11434/v1');
+        set(inputs[2]!, 'secret-key-value');
+      });
+      await act(async () => (host.querySelector('.ai-provider-form') as HTMLFormElement).requestSubmit());
+      await flush();
+      expect(calls.find((c) => c.method === 'POST')).toMatchObject({
+        body: { type: 'openai-compatible', name: 'Local LLM', baseUrl: 'http://localhost:11434/v1', apiKey: 'secret-key-value' },
+      });
+      expect(host.textContent).not.toContain('secret-key-value');
+    }
+  });
+
+  it("opens at a purpose's row on the purposes tab, and an operator is told who adds providers", async () => {
+    useSettings.setState({ level: 'operate' });
+    useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    expect(host.querySelector('.ai-purpose[data-key="purpose.ai.commit"]')).toBeTruthy();
+    expect(host.querySelector('.ai-purpose[data-key="purpose.chat.claude"]')).toBeTruthy();
+    useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' });
+    await flush();
+    expect(host.querySelector('.ai-provider-page[data-provider=work]')).toBeTruthy();
+    // An operator neither adds nor removes, nor edits the endpoint.
+    expect(Array.from(host.querySelectorAll('button')).some((b) => b.textContent?.includes(t('aiProviders.remove')))).toBe(false);
+  });
+
+  it("keeps a provider's model list through the changes its boxes make, and reads it again when its endpoint changes", async () => {
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' });
+    await flush();
+    const boxes = () => host.querySelectorAll('.ai-provider-models input[type=checkbox]');
+    expect(boxes().length).toBeGreaterThan(0);
+    const reads = () => calls.filter((c) => c.method === 'GET' && c.url.endsWith('/work/models')).length;
+    expect(reads()).toBe(1);
+    // A box unchecked: the hub says the list changed; the models stay.
+    list = { ...list, rev: 2, providers: list.providers.map((p) => (p.id === 'work' ? { ...p, visibleModels: ['gpt-5'] } : p)) };
+    await act(async () => {
+      providersMessage({ t: 'changed', rev: 2 });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await flush();
+    expect(boxes().length).toBeGreaterThan(0);
+    expect(reads()).toBe(1);
+    // Another base URL: the models are read again.
+    list = { ...list, rev: 3, providers: list.providers.map((p) => (p.id === 'work' ? { ...p, baseUrl: 'https://other.example/v1' } : p)) };
+    await act(async () => {
+      providersMessage({ t: 'changed', rev: 3 });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await flush();
+    expect(reads()).toBe(2);
+    expect(boxes().length).toBeGreaterThan(0);
+  });
+
+  it('reads the list again when the hub says it changed', async () => {
+    await act(async () => useProviders.getState().load());
+    list = { ...list, rev: 2, providers: [api({ id: 'other' })] };
+    await act(async () => {
+      providersMessage({ t: 'changed', rev: 2 });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await flush();
+    expect(useProviders.getState().providers.map((p) => p.id)).toEqual(['other']);
+  });
+});
+
+describe('providerErrorText', () => {
+  it('says the code, the provider and model, and what the provider said', () => {
+    const e = new ProviderError('auth_failed', 'HTTP 401', { provider: 'work', model: 'gpt-5', status: 401, message: 'Incorrect API key' });
+    const text = providerErrorText(e, { names: (id) => (id === 'work' ? 'Work' : id) });
+    expect(text).toContain(t('aiProviders.error.auth_failed'));
+    expect(text).toContain('(Work · gpt-5)');
+    expect(text).toContain('HTTP 401: Incorrect API key');
+  });
+});

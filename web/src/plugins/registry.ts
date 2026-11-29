@@ -271,8 +271,19 @@ export function workspaceCreated(m: string, ws: string) {
   }
 }
 
+/** The handlers of messages of the hub's features that are no plugin of
+ * the UI (the AI providers' registry, always on). */
+const coreMessages = new Map<string, (m: string, data: unknown) => void>();
+
+/** Hands the messages of feature id to fn. */
+export function registerCoreMessages(id: string, fn: (m: string, data: unknown) => void): void {
+  coreMessages.set(id, fn);
+}
+
 /** Hands a message of a plugin's hub side to the plugin, when it is on. */
 export function pluginMessage(plugin: string, m: string, data: unknown) {
+  const core = coreMessages.get(plugin);
+  if (core) return core(m, data);
   const p = activePlugins().find((x) => x.id === plugin);
   p?.onMessage?.(m, data);
 }

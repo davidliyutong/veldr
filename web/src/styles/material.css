@@ -7,10 +7,11 @@
    the opacity (--ds-material-chrome of --window-opacity); every pane is
    tinted once at the opacity, terminals by their renderer (vt/renderer.ts),
    the others (chats, the browser, the plugins' views such as the task
-   manager, previews, editors) by their body; what lay between panes is drawn
-   as lines. What floats (menus, popovers, switchers, dialogs, drawers) keeps
-   its opaque background, and so do what paints itself (web pages, VS Code,
-   program windows, PDFs), so text over them reads as ever. */
+   manager, previews, editors, the settings tab) by their body; what lay
+   between panes is drawn as lines. What floats (menus, popovers,
+   switchers, dialogs, drawers) keeps its opaque background, and so do what
+   paints itself (web pages, VS Code, program windows, PDFs), so text over
+   them reads as ever. */
 :root[data-material] {
   --chrome-alpha: calc(var(--window-opacity, 1) * var(--ds-material-chrome, 1) * 100%);
   --content-alpha: calc(var(--window-opacity, 1) * 100%);
@@ -28,7 +29,7 @@
 }
 /* A workspace without panes (none yet, a machine starting) is as opaque as
    a terminal would be. */
-:root[data-material] .workspace-body:not(:has(> .tab-panes)) {
+:root[data-material] .workspace-body:not(:has(> .tab-panes, > .settings-panel)) {
   background: color-mix(in srgb, var(--bg) var(--content-alpha), transparent);
 }
 /* The panes' lines: each pane's right and bottom edge rather than the
@@ -51,7 +52,7 @@
    light film of the text's color; rows under the pointer or selected
    (--bg-2, --bg-3) a stronger one. In the dark theme the films lighten, in
    the light one they darken, as the opaque theme's surfaces do. */
-:root[data-material] :is(.sidebar, .panel-rail, .panel, .statusbar, .tabbar, .pane-header, .plugin-pane, .preview) {
+:root[data-material] :is(.sidebar, .panel-rail, .panel, .statusbar, .tabbar, .pane-header, .plugin-pane, .preview, .settings-page) {
   --bg: transparent;
   --bg-1: color-mix(in srgb, var(--fg) 5%, transparent);
   --card: color-mix(in srgb, var(--fg) 5%, transparent);
@@ -59,7 +60,7 @@
   --bg-2: color-mix(in srgb, var(--fg) 8%, transparent);
   --bg-3: color-mix(in srgb, var(--fg) 13%, transparent);
 }
-:root[data-material] :is(.plugin-pane, .preview):not(:is(.plugin-pane, .preview) *) {
+:root[data-material] :is(.plugin-pane, .preview, .settings-page):not(:is(.plugin-pane, .preview) *) {
   background: color-mix(in srgb, var(--ds-color-background) var(--content-alpha), transparent);
 }
 /* An image or a video keeps the checkerboard its transparency shows on. */
@@ -68,9 +69,15 @@
 }
 /* Every surface placed over others with the page's backgrounds (a float, a
    sticky head, a frame what paints itself lies in) keeps them opaque, and
-   so does what is inside it; theme.test.ts checks that each is here. */
+   so does what is inside it; a float of its own (a portal) is here by its
+   class or marks its root with data-float. theme.test.ts checks that each
+   is here. */
 :root[data-material]
   :is(
+    [data-float],
+    .ai-hunk-chip,
+    .ai-overlay-backdrop,
+    .ai-viewzone-card,
     .browser-frame,
     .browser-popover,
     .code-frame,
@@ -87,6 +94,7 @@
     .gui-page,
     .keys-head,
     .math-popover,
+    .monitor-hover-card,
     .monitor-proc-actions,
     .panel-switcher,
     .path-input-menu,
@@ -95,7 +103,8 @@
     .sidebar-switcher,
     .tab-switcher,
     .transfers-head,
-    .usage-bar-ticks
+    .usage-bar-ticks,
+    .vault-approvals
   ) {
   --bg: var(--ds-color-background);
   --bg-1: var(--ds-color-sidebar);

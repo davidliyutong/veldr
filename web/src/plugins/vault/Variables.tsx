@@ -39,7 +39,7 @@ const FILTER_UNGROUPED = '__ungrouped__';
 export function Variables({ session }: { session: boolean }) {
   const variables = useVault((s) => s.variables);
   const groups = useVault((s) => s.groups);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const [query, setQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<string>(FILTER_ALL);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -175,7 +175,7 @@ export function Variables({ session }: { session: boolean }) {
         <button
           className="icon sm"
           data-action="import"
-          disabled={readOnly}
+          disabled={viewOnly}
           title={t('vault.import.title')}
           aria-label={t('vault.import.open')}
           onClick={() => openVaultImport()}
@@ -185,7 +185,7 @@ export function Variables({ session }: { session: boolean }) {
         <button
           className="icon sm"
           data-action="export"
-          disabled={readOnly || variables.length === 0}
+          disabled={viewOnly || variables.length === 0}
           title={t('vault.export.title')}
           aria-label={t('vault.export.open')}
           onClick={() => openVaultExport(selected)}
@@ -294,7 +294,7 @@ export function Variables({ session }: { session: boolean }) {
                 <>
                   <b>{t('vault.bulk.selected', { n: selected.length })}</b>
                   <span className="spacer" />
-                  <button className="sm ghost" data-bulk="export" disabled={readOnly} onClick={() => openVaultExport(selected)}>
+                  <button className="sm ghost" data-bulk="export" disabled={viewOnly} onClick={() => openVaultExport(selected)}>
                     <Download /> {t('vault.export.open')}
                   </button>
                   {groups.length > 0 && (

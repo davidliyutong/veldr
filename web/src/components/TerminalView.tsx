@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
+import { markTerminalDictationActive, notifyTerminalUserInput, registerTerminalDictationTarget } from '../term/aiHooks';
 import { isLive } from '../term/protocol';
 import { registerPane } from '../state/panes';
 import { usePrefs, getPrefs } from '../prefs';
@@ -110,7 +111,7 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
             fn(now);
           });
         },
-        readOnly: () => useStore.getState().readOnly,
+        viewOnly: () => useStore.getState().viewOnly,
         appKey: (ev) => handleKey(ev, shellKeyContext()),
         activate: () => activate.current(),
         linkContext: () => ({ m, pane: terminal, cwd: terms.directory(m, terminal), home: useStore.getState().machines[m]?.info?.home }),
@@ -196,13 +197,76 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
     return whenTermFont(a.fontWeight, () => pane.setAppearance(appearanceOf(getPrefs())));
   }, [prefs, theme]);
 
+  // Register this terminal as a voice-dictation target ONLY while visible and
+  // live (never let hidden keptPanes tabs or exited terminals hijack dictation
+  // on OSC title updates).
+  const focusedAtRef = useRef(0);
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const closedLive = Boolean(closed);
+
+  useEffect(() => {
+    if (!shown || closedLive) return;
+    const id = `${m}\0${terminal}`;
+    if (focusedRef.current && focusedAtRef.current === 0) focusedAtRef.current = Date.now();
+    const off = registerTerminalDictationTarget(
+      {
+        id,
+        machine: m,
+        terminal,
+        get label() {
+          return titleRef.current || terminal;
+        },
+        el: inputRef.current,
+        focusedAt: focusedAtRef.current,
+        bracketedPaste: () => paneRef.current?.bracketedPaste ?? false,
+        insertText: (text) => {
+          paneRef.current?.paste(text, { safeNewlines: true });
+          paneRef.current?.focus();
+        },
+        sendBackspaces: (count) => {
+          if (count <= 0) return;
+          const bytes = new Uint8Array(Math.min(count, 4096));
+          bytes.fill(0x7f);
+          paneRef.current?.send(bytes);
+          paneRef.current?.focus();
+        },
+        focus: () => paneRef.current?.focus(),
+      },
+      focusedRef.current,
+    );
+    const ta = inputRef.current;
+    const onFocus = () => {
+      focusedAtRef.current = Date.now();
+      markTerminalDictationActive(id);
+    };
+    const onInputKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Alt' || ev.key === 'Shift' || ev.key === 'Control' || ev.key === 'Meta' || ev.key === 'Escape') return;
+      notifyTerminalUserInput(id);
+    };
+    const onInputEv = () => notifyTerminalUserInput(id);
+    ta?.addEventListener('focus', onFocus);
+    ta?.addEventListener('keydown', onInputKey);
+    ta?.addEventListener('paste', onInputEv);
+    return () => {
+      ta?.removeEventListener('focus', onFocus);
+      ta?.removeEventListener('keydown', onInputKey);
+      ta?.removeEventListener('paste', onInputEv);
+      off();
+    };
+  }, [m, terminal, shown, closedLive]);
+
   // The focused terminal takes the keyboard unless something else on the
   // page has it (a field, a dialog, VS Code).
   useEffect(() => {
-    if (!focused) return;
+    if (!focused || !shown || closedLive) return;
+    focusedAtRef.current = Date.now();
+    markTerminalDictationActive(`${m}\0${terminal}`);
     const a = document.activeElement;
     if (!a || a === document.body || a.closest('.term-host')) paneRef.current?.focus();
-  }, [focused]);
+  }, [focused, shown, closedLive, m, terminal]);
 
   const thumb =
     bar && bar.total > bar.len

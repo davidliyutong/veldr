@@ -108,7 +108,7 @@ export const en = {
   'files.error.too_large': 'The file is too large (more than 8 MB).',
   'files.error.upload_too_large': 'The file is too large to upload (more than 4 GB).',
   'files.error.no_space': 'There is no space left on the machine’s disk; the file is as it was.',
-  'files.error.read_only': 'This page is read-only.',
+  'files.error.forbidden': 'Your access does not allow this.',
   'files.error.read_only_fs': 'The file system is read-only.',
   'files.error.partial_write': 'Writing stopped partway, so the file on the machine may now be incomplete.',
   'files.error.partial_write.no_space': 'The machine’s disk filled up during the write, so the file there may now be incomplete.',

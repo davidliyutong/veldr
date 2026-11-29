@@ -118,7 +118,7 @@ describe('vault groups, presets and workspace linking UI', () => {
       session: false,
     });
     useStore.setState({
-      readOnly: false,
+      viewOnly: false,
       connected: true,
       order: ['m1'],
       machines: { m1: { id: 'm1', label: 'gpu-box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as never },
@@ -978,7 +978,7 @@ describe('panel env injection wiring (terminals and chat)', () => {
     // Startup before GET /api/p/vault has populated workspace preset cache:
     // auto-restore and manual run still send workspace so the hub resolves links authoritatively.
     resetWorkspacePresets();
-    useStore.setState({ readOnly: false, toasts: [] });
+    useStore.setState({ viewOnly: false, toasts: [] });
     const model = new TermModel(fakeConn as unknown as TermConnection);
     setTermModel(model);
     model.subscribe('m1');
@@ -1060,7 +1060,7 @@ describe('panel env injection wiring (terminals and chat)', () => {
 
     // Even before vault workspace preset snapshot loads, workspace is sent so the hub resolves links.
     resetWorkspacePresets();
-    useStore.setState({ readOnly: false, toasts: [], machines: { m1: { id: 'm1', label: 'gpu', info: { home: '/home/u' } } as never } });
+    useStore.setState({ viewOnly: false, toasts: [], machines: { m1: { id: 'm1', label: 'gpu', info: { home: '/home/u' } } as never } });
     await newChat('m1', 'claude', { cwd: '/a', workspace: 'ws-chat' });
     expect(posted[0]).toMatchObject({ kind: 'claude', cwd: '/a', workspace: 'ws-chat' });
     expect(useStore.getState().toasts.some((toast) => toast.msg === t('vault.inject.locked'))).toBe(true);

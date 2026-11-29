@@ -104,6 +104,7 @@ describe('plugins', () => {
       'agents',
       'chat',
       'history',
+      'ai',
     ]);
     expect(pluginOn(git)).toBe(true);
     setValue('plugins.git.enabled', false);

@@ -341,7 +341,7 @@ describe('EditorPane', () => {
     resetViewStates();
     stubFetch();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     host = document.createElement('div');
     document.body.append(host);
@@ -552,8 +552,8 @@ describe('EditorPane', () => {
     expect(host.querySelector('.files-dirty')).toBeNull();
   });
 
-  it('edits nothing in read-only mode', async () => {
-    useStore.getState().setReadOnly(true);
+  it('edits nothing when view only', async () => {
+    useStore.getState().setViewOnly(true);
     await render();
     expect(editor.readOnly).toBe(true);
     expect(button(t('files.save'))).toBeUndefined();

@@ -20,7 +20,7 @@ function hostStatusLabel(status: ChatHostOverview['status']): string {
   return t(key as MessageKey);
 }
 
-export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
+export function ChatSettingsExtra({ viewOnly }: PluginSettingsProps) {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
   const activeMachine = useStore((s) => s.machineId);
@@ -49,7 +49,7 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
   }, [loadHosts]);
 
   const stopHost = async (m: string) => {
-    if (readOnly || busyHost) return;
+    if (viewOnly || busyHost) return;
     setBusyHost(m);
     setHostsError('');
     try {
@@ -63,7 +63,7 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
   };
 
   const stopSession = async (m: string, chat: string) => {
-    if (readOnly || busySession) return;
+    if (viewOnly || busySession) return;
     const k = `${m}\n${chat}`;
     setBusySession(k);
     setHostsError('');
@@ -116,7 +116,7 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
       try {
         list = await chatApi.trusted(machine);
       } catch (e) {
-        if (e instanceof ChatFailure && e.code === 'not_running' && !readOnly) {
+        if (e instanceof ChatFailure && e.code === 'not_running' && !viewOnly) {
           if (reqId !== trustedReqRef.current) return;
           list = await chatApi.startTrusted(machine);
         } else {
@@ -128,7 +128,7 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
     } catch (e) {
       if (reqId !== trustedReqRef.current) return;
       setTrustedData(undefined);
-      if (e instanceof ChatFailure && e.code === 'not_running' && readOnly) {
+      if (e instanceof ChatFailure && e.code === 'not_running' && viewOnly) {
         setTrustedError(t('chat.manage.hostNotRunning'));
       } else {
         setTrustedError(reasonText(e));
@@ -136,14 +136,14 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
     } finally {
       if (reqId === trustedReqRef.current) setTrustedLoading(false);
     }
-  }, [trustedMachine, targetReady, readOnly]);
+  }, [trustedMachine, targetReady, viewOnly]);
 
   useEffect(() => {
     void loadTrusted();
   }, [loadTrusted]);
 
   const revoke = async (machine: string, cwd: string) => {
-    if (readOnly || revoking || trustedLoading) return;
+    if (viewOnly || revoking || trustedLoading) return;
     const reqId = trustedReqRef.current;
     setRevoking(cwd);
     setTrustedError('');
@@ -200,7 +200,7 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
                     <Server className="chat-host-icon" aria-hidden />
                     <span className="chat-host-name ellipsis">{h.label}</span>
                     <span className={`chat-host-badge st-${h.status}`}>{hostStatusLabel(h.status)}</span>
-                    {!readOnly && h.running && (
+                    {!viewOnly && h.running && (
                       <button
                         type="button"
                         className="sm danger-text chat-host-stop"
@@ -242,13 +242,14 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
                                 title={t('chat.manage.openChat')}
                                 aria-label={t('chat.manage.openChat')}
                                 onClick={() => {
-                                  useStore.getState().openSettings(false);
+                                  // The chat's tab is shown; the settings tab stays open beside it.
+                                  useStore.getState().showSettingsTab(false);
                                   void openChat(h.machine, s.chat, s.kind);
                                 }}
                               >
                                 <ExternalLink />
                               </button>
-                              {!readOnly && s.state !== 'closed' && (
+                              {!viewOnly && s.state !== 'closed' && (
                                 <button
                                   type="button"
                                   className="sm"
@@ -324,7 +325,7 @@ export function ChatSettingsExtra({ readOnly }: PluginSettingsProps) {
                       </div>
                     )}
                   </div>
-                  {!readOnly && trustedMachine && (
+                  {!viewOnly && trustedMachine && (
                     <button
                       type="button"
                       className="sm danger-text"

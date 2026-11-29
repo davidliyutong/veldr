@@ -32,7 +32,7 @@ describe('i18n', () => {
     for (const [file, mod] of files) {
       const id = /plugins\/([^/]+)\/i18n/.exec(file)![1];
       const own = new RegExp(
-        `^(${id}\\.|settings\\.${id}\\.|settings\\.section\\.${id}$|settings\\.group\\.${id}[A-Z]|command\\.${id}\\.|plugins\\.${id}\\.)`,
+        `^(${id}\\.|settings\\.${id}\\.|settings\\.purpose\\.${id}\\.|settings\\.section\\.${id}$|settings\\.group\\.${id}[A-Z]|command\\.${id}\\.|plugins\\.${id}\\.)`,
       );
       for (const k of Object.keys(mod.en)) {
         expect(k, file).toMatch(own);

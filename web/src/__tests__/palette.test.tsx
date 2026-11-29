@@ -2,7 +2,7 @@
 //
 // The command palette with many items (every one listed, those in view
 // drawn, the keyboard's item kept in view, pages) and the keyboard given
-// back when it or the settings dialog closes.
+// back when it closes.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -14,7 +14,6 @@ import { useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
 import { Palette } from '../components/Palette';
-import { SettingsDialog } from '../components/SettingsDialog';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -40,9 +39,7 @@ beforeEach(async () => {
   before = document.createElement('button');
   document.body.append(before, host);
   root = createRoot(host);
-  await act(async () =>
-    root.render(createElement(() => [createElement(Palette, { key: 'p' }), createElement(SettingsDialog, { key: 's' })])),
-  );
+  await act(async () => root.render(createElement(Palette)));
 });
 
 afterEach(async () => {
@@ -79,17 +76,6 @@ describe('palette', () => {
     // Escape closes it, and the keyboard goes back where it was.
     await key('Escape');
     expect(host.querySelector('.palette')).toBeNull();
-    expect(document.activeElement).toBe(before);
-  });
-});
-
-describe('settings dialog', () => {
-  it('gives the keyboard back when it closes', async () => {
-    before.focus();
-    await act(async () => useStore.getState().openSettings({}));
-    expect(document.activeElement).not.toBe(before);
-    await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
-    expect(host.querySelector('.settings')).toBeNull();
     expect(document.activeElement).toBe(before);
   });
 });

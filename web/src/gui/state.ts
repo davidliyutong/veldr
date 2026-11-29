@@ -18,8 +18,7 @@ export interface GuiWindow {
   transient?: number;
 }
 
-export type GuiPhase =
-  'off' | 'local' | 'unsupported' | 'unavailable' | 'installing' | 'starting' | 'ready' | 'error' | 'not_running' | 'disconnected';
+export type GuiPhase = 'off' | 'local' | 'unsupported' | 'unavailable' | 'installing' | 'starting' | 'ready' | 'error' | 'disconnected';
 
 export interface GuiErrorDetail {
   code: string;

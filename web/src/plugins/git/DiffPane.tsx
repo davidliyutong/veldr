@@ -23,6 +23,7 @@ import { gitApi, errorText, type Blob, type StatusFile } from './api';
 import { baseName, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
 import { rangePatch, type Direction, type LineRange, type Side } from './patch';
 import { refresh, runGit, useRepo } from './state';
+import { useGitAiHooks, type GitDiffReviewContext } from './aiHooks';
 import './git.css';
 
 export function diffOf(view: Record<string, unknown>): DiffView {
@@ -142,7 +143,7 @@ interface KeptDiff extends KeptEdit {
 
 export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const d = diffOf(view);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const eolMode = useMixedLineEndings();
   const st = useRepo(m, d.repo);
   const host = useRef<HTMLDivElement>(null);
@@ -155,6 +156,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const [fold, setFold] = useState(true);
   const [dirty, setDirty] = useState(false);
   const [changes, setChanges] = useState(0);
+  const [diffVersion, setDiffVersion] = useState(0);
+  const DiffToolbarAction = useGitAiHooks((s) => s.diffToolbarAction);
+  const DiffOverlay = useGitAiHooks((s) => s.diffOverlay);
   // The sides' texts as read (the files' bytes): whether they mix line
   // endings (eol.ts).
   const [texts, setTexts] = useState({ left: '', right: '' });
@@ -171,7 +175,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       if (!keptEdit(m, pane)) dirtyDiffs.delete(pane);
     };
   }, [dirty, m, pane]);
-  const editable = d.mode === 'worktree' && !readOnly && rules.editable;
+  const editable = d.mode === 'worktree' && !viewOnly && rules.editable;
   const key = `${d.repo}\u0000${d.path}\u0000${d.mode}\u0000${d.rev ?? ''}\u0000${d.rev2 ?? ''}\u0000${d.parent ?? ''}\u0000${d.orig ?? ''}`;
   // The latest call of show and the file shown: an earlier call's answer
   // (another file's after a switch, an older version's) is dropped, and its
@@ -298,7 +302,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       editor.getModifiedEditor().onDidFocusEditorText(() => (lastSide.current = 'modified'));
       editor.getOriginalEditor().onDidFocusEditorText(() => (lastSide.current = 'original'));
       sub = modified.onDidChangeContent(() => setDirty(modified.getAlternativeVersionId() !== savedAt.current));
-      editor.onDidUpdateDiff(() => setChanges(editor.getLineChanges()?.length ?? 0));
+      editor.onDidUpdateDiff(() => {
+        setChanges(editor.getLineChanges()?.length ?? 0);
+        setDiffVersion((v) => v + 1);
+      });
       if (kept) {
         setDirty(modified.getAlternativeVersionId() !== kept.savedAt);
         // The left side is read again; the right keeps the text and the
@@ -462,7 +469,32 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
 
   const go = (dir: 'next' | 'previous') => ed.current?.editor.goToDiff(dir);
   const name = baseName(d.path);
-  const canRanges = !readOnly && status.kind === 'ready' && changes > 0 && rules.ranges;
+  const canRanges = !viewOnly && status.kind === 'ready' && changes > 0 && rules.ranges;
+
+  const reviewCtx: GitDiffReviewContext = useMemo(
+    () => ({
+      machine: m,
+      pane,
+      repo: d.repo,
+      path: d.path,
+      mode: d.mode,
+      rev: d.rev,
+      rev2: d.rev2,
+      orig: d.orig,
+      parent: d.parent,
+      binary: status.kind === 'binary',
+      tooLarge: status.kind === 'tooLarge',
+      ready: status.kind === 'ready',
+      inline,
+      fold,
+      leftText: texts.left,
+      rightText: texts.right,
+      monaco: ed.current?.monaco,
+      editor: ed.current?.editor,
+      diffVersion,
+    }),
+    [m, pane, d.repo, d.path, d.mode, d.rev, d.rev2, d.orig, d.parent, status.kind, inline, fold, texts.left, texts.right, diffVersion],
+  );
 
   return (
     <div
@@ -484,6 +516,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           </span>
         )}
         <span className="spacer" />
+        {DiffToolbarAction && <DiffToolbarAction ctx={reviewCtx} />}
         <span className="muted small">{t('git.diff.changes', { n: changes })}</span>
         <button className="icon" title={t('git.diff.previous')} aria-label={t('git.diff.previous')} onClick={() => go('previous')}>
           <ArrowUp />
@@ -527,7 +560,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           </button>
         )}
       </div>
-      {!readOnly && (d.mode === 'worktree' || d.mode === 'staged') && (
+      {!viewOnly && (d.mode === 'worktree' || d.mode === 'staged') && (
         <div className="git-diff-actions">
           {d.mode === 'worktree' ? (
             <>
@@ -563,6 +596,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       {status.kind === 'error' && <div className="git-note error">{status.message}</div>}
       {status.kind === 'loading' && <div className="git-note muted">{t('git.loading')}</div>}
       <div ref={host} className="git-diff-host" hidden={status.kind !== 'ready'} />
+      {DiffOverlay && <DiffOverlay ctx={reviewCtx} />}
     </div>
   );
 }

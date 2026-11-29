@@ -14,6 +14,7 @@ import { loadPref, savePref } from '../../state/store';
 import { settingValue, useSettings } from '../../settings';
 import { selectAll, selectOnly, selectRange, selectToggle, type NavRow } from '../../components/tree/selection';
 import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
+import { explorerRefreshed } from './decorations';
 
 /** A directory's listing; error is why the last listing failed (the
  * entries listed before are kept), failures how many failed in a row. */
@@ -757,11 +758,13 @@ export function reloadDirs(paths: Iterable<string>) {
   if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
 }
 
-/** Lists the shown directories again (Refresh). */
+/** Lists the shown directories again (Refresh), and has the decorations'
+ * providers look again. */
 export function refresh() {
   const s = useTree.getState();
   for (const p of shownDirs(s)) void loadDir(p);
   if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
+  explorerRefreshed();
 }
 
 export function setExpanded(path: string, open: boolean) {

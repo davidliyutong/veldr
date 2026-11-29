@@ -17,10 +17,10 @@ import { moveToSidebar, panelOfView } from '../panelPanes';
  * (folder, changes, Git Graph), reloading VS Code, then split, zoom, the
  * pane's menu and close. A header too narrow for them all hides the less
  * important ones (styles/workspace.css) and shows the menu's button, which has them;
- * close always stays. Read-only pages get the program windows only. A press
+ * close always stays. View-only pages get the program windows only. A press
  * leaves the keyboard where it is. */
 export function PaneActions({ m, pane, leaf, zoomed }: { m: string; pane: string; leaf: L.Leaf; zoomed?: boolean }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const code = usePluginOn('vscode');
   const terminal = L.isTerminalLeaf(leaf);
   const detached = isDetachedWindow();
@@ -32,7 +32,7 @@ export function PaneActions({ m, pane, leaf, zoomed }: { m: string; pane: string
         </button>
       )}
       {terminal && <PaneGuiButton m={m} terminal={pane} />}
-      {!readOnly && (
+      {!viewOnly && (
         <>
           {terminal && code && (
             <>

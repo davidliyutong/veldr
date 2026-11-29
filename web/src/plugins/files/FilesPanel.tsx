@@ -27,7 +27,7 @@ import { TreeRow } from '../../components/tree/TreeRow';
 import { TypeAhead, clickSelection, navigationKey, stepId } from '../../components/tree/selection';
 import { FileIcon } from '../../fileIcons';
 import { PathBar } from '../../components/PathBar';
-import { decorationsOf, useDecorationVersion, useShownDirs } from './decorations';
+import { decorationsOf, useDecorationVersion, useShownDirs, useTreeNotes } from './decorations';
 import {
   baseName,
   collapseAll,
@@ -170,7 +170,7 @@ export function FilesPanel() {
   const m = useStore((s) => s.machineId);
   const home = useStore((s) => (s.machineId ? s.machines[s.machineId]?.info?.home : undefined));
   const machineStatus = useStore((s) => (s.machineId ? s.machines[s.machineId]?.status : undefined));
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
   // Both stores: the focused pane is in the layout, the shown machine in the UI's.
   const paneDir = useTerms(followedDir);
@@ -183,6 +183,7 @@ export function FilesPanel() {
   const revealTick = useReveal((r) => r.seq);
   const revealTarget = useReveal((r) => r.path);
   useDecorationVersion((d) => d.v);
+  const treeNotes = useTreeNotes((n) => n.notes);
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
   const view = useScrollView();
@@ -377,7 +378,7 @@ export function FilesPanel() {
     switch (true) {
       case isRenameKey(ev): {
         handled();
-        if (!readOnly && row) setEdit({ kind: 'rename', path: row.path });
+        if (!viewOnly && row) setEdit({ kind: 'rename', path: row.path });
         return;
       }
       case openKey: {
@@ -398,7 +399,7 @@ export function FilesPanel() {
         else return;
         return handled();
     }
-    if (readOnly) return;
+    if (viewOnly) return;
     // Only rows shown: a selection the tree does not show is not acted on.
     const sel = (st.selection.length ? st.selection : cur ? [cur] : []).filter((p) => kinds.has(p));
     if (isDeleteKey(ev) && sel.length) {
@@ -413,7 +414,7 @@ export function FilesPanel() {
   };
 
   const onCopyCut = (ev: React.ClipboardEvent<HTMLDivElement>, cut: boolean) => {
-    if (useStore.getState().readOnly) return;
+    if (useStore.getState().viewOnly) return;
     if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
     const st = useTree.getState();
     const cur = st.cursor;
@@ -426,7 +427,7 @@ export function FilesPanel() {
   };
 
   const onPaste = (ev: React.ClipboardEvent<HTMLDivElement>) => {
-    if (useStore.getState().readOnly) return;
+    if (useStore.getState().viewOnly) return;
     if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
     const st = useTree.getState();
     const cur = st.cursor;
@@ -469,16 +470,16 @@ export function FilesPanel() {
   const onDragStart = (ev: React.DragEvent, row: Row) => {
     const paths = targets(row.path);
     const out = canDownload(m) ? dragOutUrl(m, paths, isDir) : undefined;
-    if (readOnly && !out) return ev.preventDefault();
+    if (viewOnly && !out) return ev.preventDefault();
     // Rows move or copy inside the tree, and their paths go into a
     // terminal or chat of the machine they are dropped on (drop.ts);
     // dropped on the computer (where the browser takes DownloadURL:
     // Chromium's), they download.
-    if (!readOnly) startPathsDrag(ev.dataTransfer, { m, paths, dirs: paths.filter(isDir) });
+    if (!viewOnly) startPathsDrag(ev.dataTransfer, { m, paths, dirs: paths.filter(isDir) });
     if (out) ev.dataTransfer.setData('DownloadURL', out);
-    ev.dataTransfer.effectAllowed = readOnly ? 'copy' : 'copyMove';
+    ev.dataTransfer.effectAllowed = viewOnly ? 'copy' : 'copyMove';
   };
-  const accepts = (dt: DataTransfer) => !readOnly && (carriesPaths(dt) || carriesFiles(dt));
+  const accepts = (dt: DataTransfer) => !viewOnly && (carriesPaths(dt) || carriesFiles(dt));
   const onDragOver = (ev: React.DragEvent, row?: Row) => {
     if (!accepts(ev.dataTransfer)) return;
     ev.preventDefault();
@@ -580,7 +581,7 @@ export function FilesPanel() {
         data-path={row.path}
         data-active={isActive ? 'true' : undefined}
         title={deco?.tooltip ? `${row.path}\n${deco.tooltip}` : row.path}
-        draggable={!renaming && (!readOnly || canDownload(m))}
+        draggable={!renaming && (!viewOnly || canDownload(m))}
         onClick={(ev) => onRowClick(ev, row)}
         onDoubleClick={() => {
           if (!row.dir) void openPath(m, row.path, false);
@@ -628,7 +629,7 @@ export function FilesPanel() {
           })}
         />
         <span className="spacer" />
-        {!readOnly && (
+        {!viewOnly && (
           <>
             <button
               className="icon"
@@ -765,6 +766,11 @@ export function FilesPanel() {
         {filterTruncated && (
           <div className="files-note muted small">{t('files.filterTruncated', { n: activeSearch!.matches!.length })}</div>
         )}
+        {Object.entries(treeNotes).map(([id, note]) => (
+          <div key={id} className="files-note muted small">
+            {note}
+          </div>
+        ))}
       </div>
     </div>
   );

@@ -325,7 +325,7 @@ export function loadAgents(m: string, o: AgentsAsk = {}): Promise<void> {
       try {
         return await chatApi.agents(m, opts);
       } catch (e) {
-        if (!o.start || !(e instanceof ChatFailure && e.code === 'not_running') || useStore.getState().readOnly) throw e;
+        if (!o.start || !(e instanceof ChatFailure && e.code === 'not_running') || useStore.getState().viewOnly) throw e;
         return chatApi.startAgents(m, opts);
       }
     };

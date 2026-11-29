@@ -288,7 +288,7 @@ describe('monitor UI components', () => {
     useStore.setState({
       order: ['gpu'],
       machineId: 'gpu',
-      readOnly: false,
+      viewOnly: false,
       machines: {
         gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
       },
@@ -449,7 +449,7 @@ describe('monitor UI components', () => {
     useStore.setState({
       order: ['gpu', 'cpu'],
       machineId: 'gpu',
-      readOnly: false,
+      viewOnly: false,
       machines: {
         gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
         cpu: { id: 'cpu', label: 'CPU Box', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },

@@ -12,6 +12,8 @@ import { en as browserEn } from '../plugins/browser/i18n/en';
 import { en as agentsEn } from '../plugins/agents/i18n/en';
 import { en as chatEn } from '../plugins/chat/i18n/en';
 import { en as historyEn } from '../plugins/history/i18n/en';
+import { en as aiEn } from '../plugins/ai/i18n/en';
+import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 
 export const en = {
@@ -71,7 +73,7 @@ export const en = {
   'statusbar.widget.pane': 'Active Pane',
   'app.withKey': '{label} ({key})',
   'app.swipeHint': 'Release {key} to show · Esc to cancel',
-  'app.readOnly': 'Read-only',
+  'app.viewOnly': 'View only',
   'app.noAgentPane': 'No pane to receive it: focus an agent pane first',
   'app.noAgentInWorkspace': 'No agent pane in {workspace}, the workspace of this VS Code pane',
   'app.uploadFailed': 'Upload failed: {error}',
@@ -181,7 +183,6 @@ export const en = {
   'gui.state.vulkanPick.desc':
     'Programs of new panes started with CUDA_VISIBLE_DEVICES see only the GPUs it names and show their windows from them; others show Vulkan windows from GPU {n} (as nvidia-smi counts them).',
   'gui.state.error': 'Error',
-  'gui.state.not_running': 'Not running (read-only)',
   'gui.state.disconnected': 'Not connected',
   'gui.enableOpen': 'Enable in open panes',
   'gui.enabled': 'Program windows enabled in {n} panes ({already} had them already).',
@@ -243,6 +244,7 @@ export const en = {
   'machine.gone': 'the machine is no longer there.',
   'machine.localOnly': 'the local machine cannot be changed this way.',
   'machine.notSaved': 'the machines file could not be saved.',
+  'machine.changedOnDisk': 'the machines file was changed on disk; restart the hub to use it.',
   'machine.notSavedBecause': 'the machines file could not be saved ({detail}).',
   'machine.addFailed': 'Could not add {machine}: {detail}',
   'command.app.keyboardShortcuts': 'Keyboard Shortcuts',
@@ -417,7 +419,6 @@ export const en = {
   'core.stopped': 'The terminal service of {machine} was stopped.',
   'backend.machine_offline': 'The machine is not connected.',
   'backend.not_bundled': 'This version cannot run terminals on this machine: it has no terminal service for its system.',
-  'backend.not_running': 'The terminal service is not running, and read-only mode does not start it.',
   'backend.install_failed': 'Terminals cannot start: the terminal service could not be installed.',
   'backend.start_failed': 'Terminals cannot start: the terminal service did not start.',
   'backend.connect_failed': 'The terminal service does not answer.',
@@ -463,7 +464,7 @@ export const en = {
   'code.stop': 'Stop VS Code on {machine}',
   'code.stopped': 'VS Code on {machine} was stopped from this page.',
   'code.start': 'Start VS Code',
-  'code.readOnly': 'VS Code is not available in read-only mode.',
+  'code.viewOnly': 'VS Code is not available to view-only users.',
   'code.machineDisabled': '{machine} is disabled: VS Code there is not available. Enable it from the sidebar.',
   'preview.title': 'Preview',
   'preview.paneTitle': 'Preview on {machine}: {path}',
@@ -557,14 +558,13 @@ export const en = {
   'auth.ended': 'The sign-in ended and the machine connects again. You can close this dialog.',
 
   'settings.title': 'Settings',
-  'settings.close': 'Close (Esc)',
   'settings.section.appearance': 'Appearance',
   'settings.section.layout': 'Panes and Tabs',
   'settings.section.terminal': 'Terminal',
   'settings.section.notifications': 'Notifications',
   'settings.section.codeServer': 'VS Code',
   'settings.section.gui': 'Program Windows',
-  'settings.serverReadOnly': 'The server runs in read-only mode; these settings cannot be changed.',
+  'settings.viewOnly': 'You can view these settings but not change them.',
   'settings.reset': 'Reset Setting',
   'settings.copyId': 'Copy Setting ID',
   'settings.copyJson': 'Copy Setting as JSON',
@@ -824,10 +824,13 @@ export const en = {
   'settings.ownValue': 'Set for this machine',
   'settings.problems': 'The settings file has entries that are ignored:',
   'settings.problemInFile': 'In the settings file: {problem}',
+  'settings.removeUnknown': 'Remove the unknown entries from the file',
   'settings.problem.unknown': 'unknown setting',
   'settings.problem.invalid': 'invalid value',
   'settings.problem.scope': 'has no per-machine values',
-  'settings.problem.parse': 'not valid JSON; nothing is saved until it is fixed',
+  'settings.problem.parse': 'not valid JSON; the defaults are used and nothing is saved until it is fixed',
+  'settings.fileBroken': 'The settings file cannot be read ({detail}). The defaults are used until it is fixed.',
+  'settings.fileBroken.open': 'Open the file',
   'settings.on': 'On',
   'settings.off': 'Off',
   'settings.error.file': 'The settings file has errors; fix it first',
@@ -1049,12 +1052,15 @@ export const en = {
   'settings.plugins.agents.enabled.desc':
     'The session of each coding agent in a terminal (Claude Code, Codex), found on its machine: its usage in the status bar, and the agent back in its own conversation after the terminal core starts again.',
   // chat plugin
-  'settings.plugins.chat.enabled': 'Agent chats',
+  'settings.plugins.chat.enabled': 'Chats',
   'settings.plugins.chat.enabled.desc': 'Conversations with coding agents that a machine runs without a terminal, drawn by the app.',
   // terminal history plugin
   'settings.plugins.history.enabled': 'Terminal history',
   'settings.plugins.history.enabled.desc':
     'Terminal output that machines keep on their disks while Keep snapshots of terminal output is on for them, shown after their terminal core started again.',
+  // ai assistant plugin
+  'settings.plugins.ai.enabled': 'AI Assistant',
+  'settings.plugins.ai.enabled.desc': 'Enable Hub-managed AI helpers across browser and desktop clients (off by default).',
   // unsaved changes
   'unsaved.title': 'Unsaved Changes',
   'unsaved.one': 'Do you want to save the changes you made to {name}?',
@@ -1085,6 +1091,8 @@ export const en = {
   ...agentsEn,
   ...chatEn,
   ...historyEn,
+  ...aiEn,
+  ...aiProvidersEn,
   ...conversationEn,
 } as const;
 

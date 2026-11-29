@@ -28,6 +28,7 @@ import {
   runCommand,
 } from './keymap';
 import { applySettings, loadSettings } from './settings';
+import { followSettingsFile } from './settingsFile';
 import { applyKeybindings, loadKeybindings, useKeys } from './keybindings';
 import { t } from './i18n';
 import { initNotifications, notifyAgent, updateBadge } from './notify';
@@ -58,7 +59,6 @@ const BrowserLayer = lazy(() => import('./plugins/browser/BrowserLayer').then((m
 const Palette = lazy(() => import('./components/Palette').then((m) => ({ default: m.Palette })));
 const AuthDialog = lazy(() => import('./components/AuthDialog').then((m) => ({ default: m.AuthDialog })));
 const AddMachineDialog = lazy(() => import('./components/AddMachineDialog').then((m) => ({ default: m.AddMachineDialog })));
-const SettingsDialog = lazy(() => import('./components/SettingsDialog').then((m) => ({ default: m.SettingsDialog })));
 const Dialogs = lazy(() => import('./components/Dialogs').then((m) => ({ default: m.Dialogs })));
 
 /** Text sent from VS Code ("Send to agent") is pasted, not submitted, into
@@ -138,7 +138,6 @@ export function App() {
   const panelWidth = useStore((s) => s.panelWidth);
   const panelShown = panels.some((p) => p.id === panel);
   const paletteOpen = useStore((s) => !!s.palette);
-  const settingsOpen = useStore((s) => !!s.settings);
   const addMachineOpen = useStore((s) => s.addMachine);
   const authOpen = useStore((s) => !!s.auth);
   const dialogOpen = useDialog((s) => !!s.current);
@@ -187,6 +186,7 @@ export function App() {
     const offTerms = followTerms();
     const offDesktop = initDesktop();
     const offNotify = initNotifications();
+    const offSettingsFile = followSettingsFile();
     const offUnload = warnOnUnload();
     const offClose = followDesktopClose();
     const offFolders = takeOpenedFolders();
@@ -229,6 +229,7 @@ export function App() {
       offTerms();
       offDesktop();
       offNotify();
+      offSettingsFile();
       offUnload();
       offClose();
       offFolders();
@@ -270,11 +271,6 @@ export function App() {
       {paletteOpen && (
         <Suspense fallback={null}>
           <Palette />
-        </Suspense>
-      )}
-      {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsDialog />
         </Suspense>
       )}
       {addMachineOpen && (
@@ -351,7 +347,7 @@ const BUILTIN_STATUS_WIDGETS = [
 ] as const;
 
 export function StatusBar({ connected, chord }: { connected: boolean; chord: boolean }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const hiddenList = useStore((s) => s.hiddenStatusWidgets);
   const hidden = new Set(hiddenList);
   const plugins = useActivePlugins();
@@ -433,7 +429,7 @@ export function StatusBar({ connected, chord }: { connected: boolean; chord: boo
       }}
     >
       <span className={`conn ${connected ? 'on' : 'off'}`}>{connected ? t('app.connected') : t('app.reconnecting')}</span>
-      {readOnly && <span className="prefix-badge ro">{t('app.readOnly')}</span>}
+      {viewOnly && <span className="prefix-badge ro">{t('app.viewOnly')}</span>}
       {!hidden.has('app.machines') && <span data-status-widget="app.machines">{t('app.machines', { n: counts })}</span>}
       {!hidden.has('app.pane') && about && machine && (
         <span className="ellipsis" data-status-widget="app.pane">

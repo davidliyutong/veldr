@@ -93,7 +93,7 @@ function useDesktopPrompt(): 'touchid' | 'hello' | null {
   return prompt;
 }
 
-export function BiometricsSettings({ readOnly }: { readOnly: boolean }) {
+export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
   const status = useVault((s) => s.status);
   const guard = useVault((s) => s.guard);
   const session = useVault((s) => s.session);
@@ -108,7 +108,7 @@ export function BiometricsSettings({ readOnly }: { readOnly: boolean }) {
   const [busy, setBusy] = useState(false);
   if (!status || status.setup) return null;
   const askPass = !session || sessionProof;
-  const off = readOnly || busy;
+  const off = viewOnly || busy;
 
   /** Runs a change after a session the passphrase opened. The passphrase
    * typed for it is dropped whatever came of it. */
@@ -144,7 +144,7 @@ export function BiometricsSettings({ readOnly }: { readOnly: boolean }) {
             void run(async () => {}, pass);
           }}
         >
-          <PassInput value={pass} onChange={setPass} disabled={readOnly} />
+          <PassInput value={pass} onChange={setPass} disabled={viewOnly} />
           <button type="submit" className="primary" disabled={off || !pass}>
             {t('vault.unlock')}
           </button>
@@ -184,7 +184,7 @@ export function BiometricsSettings({ readOnly }: { readOnly: boolean }) {
             void submitAsk();
           }}
         >
-          <PassInput value={pass} onChange={setPass} focus disabled={readOnly} />
+          <PassInput value={pass} onChange={setPass} focus disabled={viewOnly} />
           <button type="button" onClick={close}>
             {t('dialog.cancel')}
           </button>
@@ -326,7 +326,7 @@ export function BiometricsSettings({ readOnly }: { readOnly: boolean }) {
                   value={label}
                   onChange={(e) => setLabel(e.target.value)}
                 />
-                <PassInput value={pass} onChange={setPass} disabled={readOnly} />
+                <PassInput value={pass} onChange={setPass} disabled={viewOnly} />
                 <button type="button" onClick={close}>
                   {t('dialog.cancel')}
                 </button>

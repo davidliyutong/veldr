@@ -1,0 +1,102 @@
+// The AI provider registry as the hub's routes show it
+// (backend/features/providers/types.ts; docs/features/44-ai-providers.md).
+
+export type ProviderType = 'openai' | 'anthropic' | 'openai-compatible' | 'agent' | 'local';
+export type ApiType = 'openai' | 'anthropic' | 'openai-compatible';
+export type AgentKind = 'claude' | 'codex' | 'agy' | 'kimi' | 'grok';
+export type FimStyle = 'completions-suffix' | 'mistral-fim';
+export type Capability = 'text' | 'fim' | 'speech' | `chat:${AgentKind}`;
+
+export const API_TYPES: readonly ApiType[] = ['openai', 'anthropic', 'openai-compatible'];
+export const FIM_STYLES: readonly FimStyle[] = ['completions-suffix', 'mistral-fim'];
+export const isApiType = (t: string): t is ApiType => (API_TYPES as readonly string[]).includes(t);
+
+export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic', string> = {
+  openai: 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com/v1',
+};
+
+export interface EntryStatus {
+  available: boolean;
+  reason?: string;
+}
+
+export interface ProviderView {
+  id: string;
+  type: ProviderType;
+  name: string;
+  enabled: boolean;
+  baseUrl?: string;
+  fim?: FimStyle;
+  kind?: AgentKind;
+  visibleModels: string[];
+  manualModels: string[];
+  caps: Capability[];
+  status: EntryStatus;
+  key?: { set: boolean; hint?: string };
+}
+
+export interface PurposeView {
+  id: string;
+  plugin: string;
+  needs: Capability;
+  key: string;
+  value: string;
+  allowDefault: boolean;
+  allowLast: boolean;
+}
+
+export interface Addable {
+  type: ProviderType;
+  kind?: AgentKind;
+  exists?: boolean;
+}
+
+export interface ProvidersResponse {
+  rev: number;
+  providers: ProviderView[];
+  purposes: PurposeView[];
+  addable: Addable[];
+  problems?: string[];
+}
+
+export interface ModelInfo {
+  id: string;
+  name?: string;
+  description?: string;
+  caps?: Capability[];
+  installed?: boolean;
+  recommended?: 'gpu' | 'cpu';
+}
+
+export interface ModelList {
+  models: ModelInfo[];
+  fetchedAt?: string;
+}
+
+/** What a provider failure's answer carries (backend errors.ts). */
+export interface ProviderErrorDetail {
+  provider?: string;
+  model?: string;
+  status?: number;
+  upstreamCode?: string;
+  message?: string;
+}
+
+/** The model a chat starts with when it is the one chosen last. */
+export const LAST = '@last';
+
+/** A purpose's value split at its first slash. */
+export function parsePurpose(value: string | undefined): { provider: string; model: string } | undefined {
+  const v = (value ?? '').trim();
+  const i = v.indexOf('/');
+  if (i <= 0) return undefined;
+  return { provider: v.slice(0, i), model: v.slice(i + 1) };
+}
+
+export const purposeValue = (provider: string, model: string): string => `${provider}/${model}`;
+export const purposeKey = (id: string): string => `purpose.${id}`;
+
+/** Whether the entry shows model (an empty list shows every one). */
+export const shows = (p: Pick<ProviderView, 'visibleModels'>, model: string): boolean =>
+  p.visibleModels.length === 0 || p.visibleModels.includes(model);

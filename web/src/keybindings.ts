@@ -7,6 +7,7 @@
 
 import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
+import { canOperate } from './access';
 import { desktopShell } from './shell';
 import { hasMessage, t } from './i18n';
 
@@ -60,7 +61,7 @@ interface KeyStore {
   effective: Binding[];
   conflicts: Conflict[];
   problems: KeyProblem[];
-  readOnly: boolean;
+  viewOnly: boolean;
   file: string;
 }
 
@@ -75,7 +76,7 @@ export const useKeys = create<KeyStore>(() => ({
   effective: builtin[platform()],
   conflicts: [],
   problems: [],
-  readOnly: false,
+  viewOnly: false,
   file: '',
 }));
 
@@ -102,7 +103,7 @@ export async function loadKeybindings(): Promise<boolean> {
       sections: j.sections ?? [],
       commands: j.commands ?? [],
       defaults: j.defaults?.[platform()] ?? [],
-      readOnly: !!j.read_only,
+      viewOnly: !canOperate(j.level),
       file: j.file ?? '',
     });
     applyKeybindings(j);

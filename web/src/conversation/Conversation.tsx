@@ -53,8 +53,8 @@ export interface ConversationProps extends ConversationExtras {
   rewindRequest?: { seq: number; nonce: number };
   /** Machine and directory relative Markdown links and images resolve against. */
   base?: MarkdownBase;
-  /** Read-only (also when the source says so): every control disabled. */
-  readOnly?: boolean;
+  /** View only (also when the source says so): every control disabled. */
+  viewOnly?: boolean;
   /** The chat's machine allows full access (its setting
    * chat.allowFullAccess; allowed when absent, the host deciding): without
    * it the configuration values that give it are shown unavailable. */
@@ -272,7 +272,7 @@ export function Conversation({
   rewindRequest,
   base,
   branch,
-  readOnly: readOnlyProp,
+  viewOnly: viewOnlyProp,
   allowFull = true,
   onOpenFile,
   onOpenChat,
@@ -283,7 +283,7 @@ export function Conversation({
   ref,
 }: ConversationProps) {
   const agent = agentKind(kind)?.title ?? t('conversation.agent');
-  const readOnly = !!readOnlyProp || !!source.readOnly;
+  const viewOnly = !!viewOnlyProp || !!source.viewOnly;
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -472,8 +472,8 @@ export function Conversation({
   });
   const canOpen = !!onOpenFile;
   const canOpenChat = !!onOpenChat;
-  const canTrust = !readOnly && !!source.trust;
-  const canUntrust = !readOnly && !!source.untrust;
+  const canTrust = !viewOnly && !!source.trust;
+  const canUntrust = !viewOnly && !!source.untrust;
   const baseM = base?.m;
   const baseDir = base?.dir;
   const stableBase = useMemo<MarkdownBase | undefined>(() => (baseM && baseDir ? { m: baseM, dir: baseDir } : undefined), [baseM, baseDir]);
@@ -493,9 +493,9 @@ export function Conversation({
   const caps = conv.chat?.capabilities ?? NO_CAPABILITIES;
   const working = state === 'working' || state === 'waiting' || (state === undefined && conv.turn === 'working');
   /** A blocking card that waits may be answered while the chat's turn runs. */
-  const open = !readOnly && (state === undefined || state === 'working' || state === 'waiting');
+  const open = !viewOnly && (state === undefined || state === 'working' || state === 'waiting');
   /** An async question stays answerable across turn end unless closed/failed. */
-  const openAsync = !readOnly && state !== 'closed' && state !== 'failed';
+  const openAsync = !viewOnly && state !== 'closed' && state !== 'failed';
   // The cards that wait: the same set while they are the same.
   const waitingKey = useMemo(() => waitingItems(conv).join('\n'), [conv]);
   const waitingSet = useMemo(() => new Set(waitingKey ? waitingKey.split('\n') : []), [waitingKey]);
@@ -506,28 +506,28 @@ export function Conversation({
       open,
       openAsync,
       waiting: waitingSet,
-      readOnly,
+      viewOnly,
       answered: answeredOf(source),
       respond: (permission, reply) => latest.current.source.respond(permission, reply),
       answer: (question, reply) => latest.current.source.answer(question, reply),
     }),
-    [open, openAsync, waitingSet, readOnly, source],
+    [open, openAsync, waitingSet, viewOnly, source],
   );
   // Only blocking permissions/questions trigger the composer waiting banner.
   const waiting = open && blockingSet.size > 0;
 
   // Rewind is only enabled when the agent supports native rollback (preserving
   // prompt cache); agents without native rewind surface an explicit unsupported notice.
-  const rewindReady = !readOnly && !working && !conv.chat?.handedOff && !!source.rewind;
+  const rewindReady = !viewOnly && !working && !conv.chat?.handedOff && !!source.rewind;
   const canRewind = rewindReady && !!caps.rewind;
   const rewindUnsupported = rewindReady && !caps.rewind && !!conv.chat;
   const rewindFiles = !!caps.rewindFiles;
-  const canFork = !readOnly && !working && !!onFork;
+  const canFork = !viewOnly && !working && !!onFork;
   const nativeFork = !!caps.fork;
   // ACP session/fork clones the full session only; mid-history partial forks
   // fall back to a lossy Markdown summary on ACP agents.
   const nativePartialFork = !!caps.fork && chatAdapter(kind) !== 'acp';
-  const canStopTask = !readOnly && !!caps.stopTask && !!source.stopTask;
+  const canStopTask = !viewOnly && !!caps.stopTask && !!source.stopTask;
 
   const lastUserSeq = useMemo(() => {
     for (let i = conv.items.length - 1; i >= 0; i--) {
@@ -943,7 +943,7 @@ export function Conversation({
       <BackgroundTasksBar
         tasks={activeTasks}
         agent={agent}
-        readOnly={readOnly}
+        viewOnly={viewOnly}
         canStop={canStopTask}
         onStopTask={canStopTask ? (taskId) => latest.current.source.stopTask!(taskId) : undefined}
         onJumpToItem={jumpToItem}
@@ -967,7 +967,7 @@ export function Conversation({
         waiting={waiting}
         state={state}
         stateError={conv.stateError}
-        readOnly={readOnly}
+        viewOnly={viewOnly}
         allowFull={allowFull}
         onShowWaiting={showWaiting}
         delivered={delivered}

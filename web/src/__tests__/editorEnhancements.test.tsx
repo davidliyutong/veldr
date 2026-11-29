@@ -100,7 +100,7 @@ describe('Monaco context menu, soft-wrap and Markdown preview context menu', () 
     useMenu.setState({ menu: undefined });
     useSettings.setState({ values: {} });
     useStore.setState({
-      readOnly: false,
+      viewOnly: false,
       machines: {
         m: { id: 'm', label: 'Local', kind: 'local', status: 'ready', platform: 'darwin/arm64', enabled: true, updated_at: 0 },
       },

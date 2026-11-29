@@ -1,24 +1,39 @@
 // @vitest-environment jsdom
-// The settings dialog as a user meets it: scopes (the user's, a machine's),
-// controls per type that save through the API without losing the page,
-// terminal colors from schemes, and the keyboard shortcuts page.
+// The settings tab as a user meets it: a tab of this browser's own in the
+// tab bar (never in the machine's shared layout), kept across reloads and
+// machine switches and in the empty workspace, closed by Close Tab and
+// Close Pane (cmd+w), stepped through by Next and Previous Tab; and its
+// page: scopes (the user's, a machine's), controls per type that save
+// through the API without losing the page, the app's own pages, terminal
+// colors from schemes, and the keyboard shortcuts page.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const connMock = vi.hoisted(() => ({ setTheme: () => {}, api: () => Promise.resolve({}), retry: vi.fn(), stop: vi.fn() }));
 vi.mock('../lib/conn', () => ({ conn: connMock }));
+// The panes are not what this is about.
+vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
+vi.mock('../components/PaneHeader', () => ({ PaneHeader: () => null }));
 
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import registry from '../../../spec/generated/registry.json';
-import { SettingsDialog, formatNumber, machineScoped } from '../components/SettingsDialog';
+import { SettingsPage, formatNumber, machineScoped } from '../components/SettingsPage';
+import { registerCorePage } from '../components/settings/pages';
+import { Workspace } from '../components/Workspace';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { colors } from '../prefs';
 import { schemeColors, schemes } from '../terminal/schemes';
 import { useStore } from '../state/store';
+import { useTerms } from '../state/terms';
+import { registerPane } from '../state/panes';
 import type { MachineState } from '../lib/machine';
 import { matchScore } from '../components/Palette';
-import { closeTopDialog } from '../dialogClose';
 import { useDialog } from '../dialog';
+import { useMenu } from '../contextMenu';
+import { commandEnabled, runCommand } from '../keymap';
+import { storage } from '../brand';
+import { FakeHub, settle } from './fakeTerms';
+import '../commands';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -122,7 +137,7 @@ beforeEach(async () => {
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
-  await act(async () => root.render(createElement(SettingsDialog)));
+  await act(async () => root.render(createElement(SettingsPage)));
 });
 
 afterEach(async () => {
@@ -145,7 +160,7 @@ const pickRow = (text: string) =>
       .click(),
   );
 
-describe('settings dialog', () => {
+describe('settings page', () => {
   it('offers its pages in a searchable list, which a phone shows instead of the navigation', async () => {
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
     const button = q<HTMLButtonElement>('.settings-nav-pick .picker-button')!;
@@ -165,12 +180,72 @@ describe('settings dialog', () => {
     expect(q('.settings-nav-pick .picker-button')?.textContent).toBe('Keyboard Shortcuts');
   });
 
-  it('closes with Close (cmd+w in the desktop app), as with Escape', async () => {
+  it('clears its search with Escape, and stays open', async () => {
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
-    let closed = false;
-    await act(async () => void (closed = closeTopDialog()));
-    expect(closed).toBe(true);
-    expect(useStore.getState().settings).toBeUndefined();
+    const search = q<HTMLInputElement>('.settings-search input')!;
+    // Shown, it gives the keyboard to its search.
+    expect(document.activeElement).toBe(search);
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      set.call(search, 'scroll');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(useStore.getState().settingsTab?.view.query).toBe('scroll');
+    expect(qa('.setting').map((r) => r.dataset.key)).toContain('terminal.scrollback');
+    expect(qa('.setting').map((r) => r.dataset.key)).not.toContain('terminal.fontSize');
+    await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(search.value).toBe('');
+    expect(useStore.getState().settingsTab).toMatchObject({ active: true, view: { page: 'terminal', query: '' } });
+    // Escape again closes nothing either: Close Tab does.
+    await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(q('.settings-page')).not.toBeNull();
+  });
+
+  it('opens again where it was asked to, or as it was when asked for nothing in particular', async () => {
+    const s = useStore.getState();
+    await act(async () => s.openSettings({ page: 'terminal' }));
+    await act(async () => byText('.settings-nav button', 'Notifications').click());
+    expect(useStore.getState().settingsTab?.view.page).toBe('notifications');
+    await act(async () => s.showSettingsTab(false));
+    await act(async () => s.openSettings({}));
+    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'notifications', query: '' }, active: true });
+    expect(q('.settings-nav button.on')?.textContent).toBe('Notifications');
+    await act(async () => s.openSettings({ machine: 'gpu' }));
+    expect(useStore.getState().settingsTab?.view).toEqual({ machine: 'gpu' });
+    expect(q('.settings-nav button.on')?.textContent).toBe('Overview');
+  });
+
+  it("lists the app's own pages among the sections, with the sections they show", async () => {
+    const off = registerCorePage({
+      id: 'assistant',
+      order: 40,
+      label: () => 'Assistant',
+      sections: ['notifications'],
+      component: ({ section, visit }) =>
+        createElement('div', { className: 'assistant-page', 'data-visit': visit }, section('notifications')),
+    });
+    try {
+      await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+      expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual([
+        'Terminal',
+        'Assistant',
+        'Plugins',
+        'Keyboard Shortcuts',
+        'VS Code',
+        'Program Windows',
+      ]);
+      await act(async () => byText('.settings-nav button', 'Assistant').click());
+      expect(q('.assistant-page .setting[data-key="notifications.mutedAgents"]')).not.toBeNull();
+      // Chosen again, it starts over.
+      const visit = q('.assistant-page')!.dataset.visit;
+      await act(async () => byText('.settings-nav button', 'Assistant').click());
+      expect(q('.assistant-page')!.dataset.visit).not.toBe(visit);
+      // Not in a machine's scope.
+      await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
+      expect(qa('.settings-nav button').map((b) => b.textContent)).not.toContain('Assistant');
+    } finally {
+      off();
+    }
   });
 
   it('lists sections, the advanced ones last, and one scope per machine', async () => {
@@ -247,9 +322,9 @@ describe('settings dialog', () => {
     expect(requests.at(-1)?.body).toMatchObject({ value: ['codex', 'droid', 'my-agent'] });
     expect(checked()).toEqual(['false', 'true', 'true', 'true']);
     await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
-    // Escape closed the list, not the dialog.
+    // Escape closed the list, not the tab.
     expect(pickerRows()).toHaveLength(0);
-    expect(q('.settings')).not.toBeNull();
+    expect(q('.settings-page')).not.toBeNull();
     // Every value is a chip that removes it.
     expect(qa('.list-chip').map((c) => c.textContent)).toEqual(['codex', 'droid', 'my-agent']);
     await act(async () => qa('.list-chip button')[0].click());
@@ -318,7 +393,7 @@ describe('settings dialog', () => {
     expect(connMock.retry).toHaveBeenCalledWith('gpu');
   });
 
-  it('edits an SSH machine target in place via atomic replacement and keeps the settings dialog on the new machine', async () => {
+  it('edits an SSH machine target in place via atomic replacement and keeps the settings tab on the new machine', async () => {
     const created: MachineState = {
       id: 'gpu-new-id',
       label: 'gpu-box',
@@ -344,10 +419,10 @@ describe('settings dialog', () => {
 
     const input = targetSetting().querySelector<HTMLInputElement>('input')!;
     expect(input.value).toBe('u@gpu');
-    // Escape cancels editing without closing SettingsDialog.
+    // Escape cancels editing, and the tab stays.
     await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
     expect(targetSetting().querySelector('input')).toBeNull();
-    expect(q('.settings')).not.toBeNull();
+    expect(q('.settings-page')).not.toBeNull();
 
     // Open again, reject invalid target locally.
     await act(async () =>
@@ -501,5 +576,198 @@ describe('command palette', () => {
     expect(matchScore('fpl', 'Focus Pane Left')).toBe(1);
     expect(matchScore('spri', 'Split Right')).toBe(1);
     expect(matchScore('nwt', 'New Tab')).toBe(0);
+  });
+});
+
+describe('settings tab', () => {
+  let hub: FakeHub;
+  const tab = (t: string) => ({ root: { terminal: t }, focused: t });
+  const settingsTab = () => q('.tabbar [data-nav="settings"]');
+  const shownTabs = () => qa('.tabbar .tab.active').map((e) => e.dataset.nav);
+  const selected = () => useTerms.getState().machines.local?.layout?.workspaces[0].selected;
+  const press = (el: Element, type: string, init: MouseEventInit = {}) =>
+    act(async () => {
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, ...init }));
+      if (type === 'pointerdown') window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    });
+
+  beforeEach(async () => {
+    hub = new FakeHub();
+    hub.machine('local', [FakeHub.term('t1'), FakeHub.term('t2')], {
+      version: 2,
+      workspaces: [{ id: 'wwwwwwww', name: '', cwd: '/home/u', tabs: [tab('t1'), tab('t2')], selected: 0 }],
+      selected: 0,
+    });
+    hub.install();
+    useStore.getState().selectMachine('local');
+    hub.model.subscribe('local');
+    await settle();
+    await act(async () => root.render(createElement(Workspace)));
+  });
+  afterEach(() => {
+    useStore.getState().setViewOnly(false);
+    useMenu.setState({ menu: undefined });
+  });
+
+  /** Opens the settings tab and waits for its page (loaded on demand). */
+  const open = async (view: Parameters<ReturnType<typeof useStore.getState>['openSettings']>[0] = {}) => {
+    await act(async () => useStore.getState().openSettings(view));
+    await vi.waitFor(() => expect(q('[role="tabpanel"] .settings-page')).not.toBeNull());
+  };
+
+  it("is a tab of this browser after the layout's, shown in place of its selected tab, which stays mounted", async () => {
+    expect(settingsTab()).toBeNull();
+    await open({ page: 'terminal' });
+    // After the layout's tabs, before the new-tab button.
+    const bar = [...q('.tabbar .tabs')!.children] as HTMLElement[];
+    expect(bar.map((e) => e.dataset.nav ?? e.className)).toEqual([expect.any(String), expect.any(String), 'settings', 'icon new-tab']);
+    expect(settingsTab()!.textContent).toBe('Settings');
+    expect(settingsTab()!.getAttribute('aria-selected')).toBe('true');
+    expect(shownTabs()).toEqual(['settings']);
+    // The layout's document is not changed: other clients see nothing.
+    await settle();
+    expect(hub.layout('local')!.workspaces[0]).toMatchObject({ selected: 0, tabs: [tab('t1'), tab('t2')] });
+    expect(q('.tab-panes')!.hidden).toBe(true);
+    expect(q('[role="tabpanel"]')!.getAttribute('aria-labelledby')).toBe('settings-tab');
+    // A layout's tab chosen is shown again; the settings tab stays in the bar.
+    await press(qa('.tabbar .tab[data-tab]')[1], 'pointerdown');
+    expect(useStore.getState().settingsTab).toMatchObject({ active: false, view: { page: 'terminal' } });
+    expect(selected()).toBe(1);
+    expect(q('[role="tabpanel"]')).toBeNull();
+    expect(q('.tab-panes')!.hidden).toBe(false);
+    expect(settingsTab()!.getAttribute('aria-selected')).toBe('false');
+    // Pressed, it is shown again at its page.
+    await press(settingsTab()!, 'pointerdown');
+    await vi.waitFor(() => expect(q('.settings-nav button.on')?.textContent).toBe('Terminal'));
+  });
+
+  it('keeps its search across a switch to another tab', async () => {
+    await open({ page: 'terminal' });
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      const search = q<HTMLInputElement>('.settings-search input')!;
+      set.call(search, 'cursor');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => runCommand('tab.select1'));
+    expect(q('.settings-page')).toBeNull();
+    await open();
+    expect(q<HTMLInputElement>('.settings-search input')!.value).toBe('cursor');
+  });
+
+  it('closes with Close Tab and Close Pane (cmd+w) while shown, not a tab or pane of the layout', async () => {
+    const focus = vi.fn();
+    const off = registerPane('local', 't1', { focus });
+    try {
+      await open();
+      expect(commandEnabled('tab.close')).toBe(true);
+      await act(async () => runCommand('tab.close'));
+      expect(useStore.getState().settingsTab).toBeUndefined();
+      expect(settingsTab()).toBeNull();
+      // The keyboard goes back to the pane of the tab shown again.
+      expect(focus).toHaveBeenCalled();
+      await open();
+      await act(async () => runCommand('pane.close'));
+      expect(useStore.getState().settingsTab).toBeUndefined();
+      await settle();
+      expect(hub.layout('local')!.workspaces[0].tabs).toEqual([tab('t1'), tab('t2')]);
+      // A viewer may close it too, though not the layout's tabs.
+      await act(async () => useStore.getState().setViewOnly(true));
+      expect(commandEnabled('tab.close')).toBe(false);
+      await open();
+      expect(q('.settings-note')?.textContent).toBe('You can view these settings but not change them.');
+      expect(commandEnabled('tab.close')).toBe(true);
+      expect(commandEnabled('pane.close')).toBe(true);
+      await act(async () => runCommand('tab.close'));
+      expect(useStore.getState().settingsTab).toBeUndefined();
+    } finally {
+      off();
+    }
+  });
+
+  it('is the last tab Next Tab and Previous Tab step through', async () => {
+    expect(commandEnabled('tab.next')).toBe(true);
+    await open();
+    await act(async () => runCommand('tab.next'));
+    expect(useStore.getState().settingsTab?.active).toBe(false);
+    expect(selected()).toBe(0);
+    await act(async () => runCommand('tab.next'));
+    expect(selected()).toBe(1);
+    await act(async () => runCommand('tab.next'));
+    expect(useStore.getState().settingsTab?.active).toBe(true);
+    expect(selected()).toBe(1);
+    await act(async () => runCommand('tab.previous'));
+    expect(useStore.getState().settingsTab?.active).toBe(false);
+    expect(selected()).toBe(1);
+    // The ninth is the last tab: the settings tab.
+    await act(async () => runCommand('tab.select9'));
+    expect(useStore.getState().settingsTab?.active).toBe(true);
+    await act(async () => runCommand('tab.select1'));
+    expect(useStore.getState().settingsTab?.active).toBe(false);
+    expect(selected()).toBe(0);
+    // Closed, the ninth is the layout's last again.
+    await act(async () => useStore.getState().openSettings(false));
+    await act(async () => runCommand('tab.select9'));
+    expect(selected()).toBe(1);
+  });
+
+  it('is not renamed, dragged, split or detached: its menu has Close alone, as its middle click', async () => {
+    await open();
+    const el = settingsTab()!;
+    expect(el.dataset.tab).toBeUndefined();
+    expect(el.getAttribute('draggable')).toBeNull();
+    await press(el, 'dblclick');
+    expect(useStore.getState().renaming).toBeUndefined();
+    await press(el, 'contextmenu');
+    const entries = useMenu.getState().menu!.entries;
+    expect(entries.map((e) => (e === 'sep' ? e : e.label))).toEqual(['Close Tab']);
+    await act(async () => void (entries[0] as { run(): void }).run());
+    expect(useStore.getState().settingsTab).toBeUndefined();
+    await open();
+    await press(settingsTab()!, 'auxclick', { button: 1 });
+    expect(useStore.getState().settingsTab).toBeUndefined();
+    // Its ×.
+    await open();
+    await act(async () => settingsTab()!.querySelector<HTMLButtonElement>('.tab-close')!.click());
+    expect(useStore.getState().settingsTab).toBeUndefined();
+  });
+
+  it('stays as machines are switched, and shows where the machine has no workspace to show', async () => {
+    await open({ page: 'notifications' });
+    hub.machine('gpu');
+    await act(async () => useStore.getState().selectMachine('gpu'));
+    expect(useStore.getState().settingsTab).toMatchObject({ active: true, view: { page: 'notifications' } });
+    expect(settingsTab()).not.toBeNull();
+    expect(q('[role="tabpanel"] .settings-nav button.on')?.textContent).toBe('Notifications');
+    // Not shown, the empty workspace's note is, with the tab in the bar.
+    await act(async () => useStore.getState().showSettingsTab(false));
+    expect(q('.workspace-body.empty')).not.toBeNull();
+    expect(q('.tabbar')!.classList.contains('tabbar-empty')).toBe(false);
+    await press(settingsTab()!, 'pointerdown');
+    await vi.waitFor(() => expect(q('[role="tabpanel"] .settings-page')).not.toBeNull());
+    expect(q('.workspace-body.empty')).toBeNull();
+    // Closed, the bar is empty but for the sidebar's toggle.
+    await act(async () => runCommand('tab.close'));
+    expect(q('.tabbar')!.classList.contains('tabbar-empty')).toBe(true);
+    expect(q('.tabbar .tabs')).toBeNull();
+  });
+
+  it('is kept in this browser across a reload, and what it cannot read is no tab', async () => {
+    await act(async () => useStore.getState().openSettings({ page: 'notifications', machine: 'gpu', row: 'x', query: 'y' }));
+    // Its page and scope, not the search or the row it was opened at.
+    expect(JSON.parse(storage.get('settingsTab')!)).toEqual({ view: { page: 'notifications', machine: 'gpu' }, active: true });
+    vi.resetModules();
+    const fresh = await import('../state/store');
+    expect(fresh.useStore.getState().settingsTab).toEqual({ view: { page: 'notifications', machine: 'gpu' }, active: true });
+    await act(async () => useStore.getState().showSettingsTab(false));
+    expect(fresh.loadSettingsTab()).toEqual({ view: { page: 'notifications', machine: 'gpu' }, active: false });
+    storage.set('settingsTab', '{nope');
+    expect(fresh.loadSettingsTab()).toBeUndefined();
+    storage.set('settingsTab', JSON.stringify({ view: 3, active: 'yes' }));
+    expect(fresh.loadSettingsTab()).toEqual({ view: {}, active: false });
+    storage.set('settingsTab', JSON.stringify({ view: { page: 7, machine: 'gpu' }, active: true }));
+    expect(fresh.loadSettingsTab()).toEqual({ view: { machine: 'gpu' }, active: true });
+    await act(async () => useStore.getState().openSettings(false));
+    expect(fresh.loadSettingsTab()).toBeUndefined();
   });
 });

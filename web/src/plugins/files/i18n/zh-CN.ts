@@ -105,7 +105,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'files.error.too_large': '文件太大（超过 8 MB）。',
   'files.error.upload_too_large': '文件太大，无法上传（超过 4 GB）。',
   'files.error.no_space': '机器的磁盘空间不足，文件保持原样。',
-  'files.error.read_only': '此页面处于只读模式。',
+  'files.error.forbidden': '你的权限不允许这样做。',
   'files.error.read_only_fs': '文件系统是只读的。',
   'files.error.partial_write': '写入中途失败，机器上的文件现在可能不完整。',
   'files.error.partial_write.no_space': '写入时机器的磁盘满了，机器上的文件现在可能不完整。',

@@ -183,8 +183,18 @@ export function current() {
   return { m, layout, ws, tabIndex: entry?.i ?? 0, tab: entry?.tb, focused: entry?.tb.focused || undefined };
 }
 
+/** The layout's selected tab is shown again in place of the settings tab
+ * (the settings tab stays in the bar): a tab, a workspace or a pane chosen
+ * shows it. */
+export function showLayoutTab() {
+  if (isDetachedWindow()) return;
+  const s = useStore.getState();
+  if (s.settingsTab?.active) s.showSettingsTab(false);
+}
+
 /** Puts the keyboard in a pane once it is on screen. */
 function focusDom(m: string, pane: string) {
+  showLayoutTab();
   withView(m, pane, (h) => h.focus());
 }
 
@@ -261,6 +271,7 @@ const machineErrors: Record<string, MessageKey> = {
   unknown: 'machine.gone',
   local: 'machine.localOnly',
   save: 'machine.notSaved',
+  machines_changed: 'machine.changedOnDisk',
 };
 
 /** The reason a machine request failed, from the hub's error code (with
@@ -1028,10 +1039,12 @@ export const actions = {
     useStore.getState().selectMachine(m);
     terms.subscribe(m);
     terms.mutate(m, (l) => L.selectWorkspace(l, ws));
+    showLayoutTab();
   },
 
   selectTab(m: string, ws: string, index: number) {
     terms.mutate(m, (l) => L.selectTab(l, ws, index));
+    showLayoutTab();
   },
 
   /** Selects a pane's machine, workspace and tab and gives it the focus.

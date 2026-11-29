@@ -27,7 +27,7 @@ import { endPathsDrag, startPathsDrag } from '../pathsDrag';
 
 class FakeSource implements ChatSource {
   id?: string;
-  readOnly?: boolean;
+  viewOnly?: boolean;
   constructor(id?: string) {
     this.id = id;
   }
@@ -79,8 +79,8 @@ const settle = (ms = 0) =>
   act(async () => {
     await new Promise((r) => setTimeout(r, ms));
   });
-async function show(source: ChatSource, readOnly?: boolean, allowFull?: boolean) {
-  await act(async () => root.render(createElement(Conversation, { source, kind: 'claude', readOnly, allowFull })));
+async function show(source: ChatSource, viewOnly?: boolean, allowFull?: boolean) {
+  await act(async () => root.render(createElement(Conversation, { source, kind: 'claude', viewOnly, allowFull })));
   await settle();
 }
 async function emit(source: FakeSource, ...evs: SourceEvent[]) {
@@ -567,7 +567,7 @@ describe('the chat’s options', () => {
       ['yolo', 'YOLO', false],
     ]);
     expect(mode.title).not.toContain(t('conversation.config.fullOffHint'));
-    // Read-only: nothing is chosen.
+    // View only: nothing is chosen.
     await show(s, true, true);
     ({ mode } = await shown());
     expect(mode.disabled).toBe(true);
@@ -755,7 +755,7 @@ async function renderComposer(overrides: Partial<ComposerProps> & { source: Chat
     queued: [],
     working: false,
     waiting: false,
-    readOnly: false,
+    viewOnly: false,
     allowFull: true,
     onShowWaiting: () => {},
     inputRef,

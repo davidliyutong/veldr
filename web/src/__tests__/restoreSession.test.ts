@@ -61,7 +61,7 @@ async function flush() {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
-  useStore.setState({ readOnly: false });
+  useStore.setState({ viewOnly: false });
 });
 
 describe('the session a leaf remembers', () => {
@@ -584,7 +584,7 @@ describe('a page resuming an agent', () => {
   });
 
   it('asks nothing and types nothing in a read-only page', async () => {
-    useStore.setState({ readOnly: true });
+    useStore.setState({ viewOnly: true });
     const hub = new FakeHub();
     hub.machine('m', [FakeHub.term('t1', { pid: 70, cwd: '/srv/app' })], layoutOf({ terminal: 't1', session: S1, resume: 'claude' }));
     const fetch = vi.fn(() => answer({ ok: true }));

@@ -63,7 +63,7 @@ export function effortName(v: ConfigValue): string {
 /** Why the values that give an agent full access (ConfigValue.full) are
  * not offered: the machine's settings do not allow it, or the view is
  * read-only. */
-export type FullBlocked = 'off' | 'readOnly' | undefined;
+export type FullBlocked = 'off' | 'viewOnly' | undefined;
 
 export interface ConfigMenuPlace {
   placement: 'top' | 'bottom';
@@ -167,7 +167,7 @@ export function ConfigSelect({
   const blocked = (v: ConfigValue) => !!fullBlocked && v.full === true;
   const labelOf = (v: ConfigValue) => {
     const name = nameOf ? nameOf(v) : v.name;
-    return blocked(v) ? t(fullBlocked === 'readOnly' ? 'conversation.config.fullReadOnly' : 'conversation.config.fullOff', { name }) : name;
+    return blocked(v) ? t(fullBlocked === 'viewOnly' ? 'conversation.config.fullViewOnly' : 'conversation.config.fullOff', { name }) : name;
   };
   const current = values.find((v) => v.value === value);
   const currentLabel = current ? labelOf(current) : value;

@@ -45,7 +45,7 @@ export const timelineZhCN: Record<keyof typeof timelineEn, string> = {
   'conversation.ask.ended': '回合在作答前结束了。',
   'conversation.ask.superseded': '已被新消息取代。',
   'conversation.ask.stale': '已不再等待回答。',
-  'conversation.ask.readOnly': '正在等待回答；此窗口为只读。',
+  'conversation.ask.viewOnly': '正在等待回答；此窗口仅供查看。',
   'conversation.plan.heading': '{agent} 拟好了计划',
   'conversation.plan.approve.default': '批准，之后编辑前询问',
   'conversation.plan.approve.acceptEdits': '批准，之后直接编辑',

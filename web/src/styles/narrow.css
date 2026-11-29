@@ -63,7 +63,10 @@
   .settings-nav-pick .picker-button {
     width: 100%;
   }
-  .settings-search input {
-    width: 8rem;
+  .settings-body {
+    padding: 6px 16px 20px;
+  }
+  .settings-head {
+    padding: 0 6px 0 16px;
   }
 }

@@ -527,6 +527,9 @@ export function watchRepo(m: string, root: string): () => void {
   };
 }
 
+/** Whether a component follows the repository (its status is kept read). */
+export const watching = (m: string, root: string): boolean => watchers.has(repoKey(m, root));
+
 const within = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : dir + '/');
 
 // The page shown again or focused: every repository followed is looked at
@@ -590,8 +593,8 @@ export function useRepo(m: string | undefined, root: string | undefined): RepoSt
  * race on git's index lock, and reconcile once the batch settles.
  */
 export async function runGit(m: string, root: string, action: string, params: Record<string, unknown> = {}): Promise<boolean> {
-  if (useStore.getState().readOnly) {
-    useStore.getState().toast(t('git.readOnly'));
+  if (useStore.getState().viewOnly) {
+    useStore.getState().toast(t('git.viewOnly'));
     return false;
   }
   const k = repoKey(m, root);

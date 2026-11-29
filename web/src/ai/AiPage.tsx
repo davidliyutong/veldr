@@ -1,0 +1,653 @@
+// Settings › AI (docs/features/44-ai-providers.md): every way the product
+// reaches a model, in one place. Providers lists the entries (API
+// endpoints, the coding agents, the local engine), each with its switch
+// and its own page (its endpoint and key, its models and which of them are
+// shown, the purposes that use it); admins add and remove them. Purposes
+// lists what each feature that is on uses: one picker per purpose that
+// chooses provider and model together. Opened at a row (openSettings
+// {page: 'aiproviders', row}), it shows that purpose (purpose.<id>) or provider
+// (provider:<id>).
+
+import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { KeyRound, PlugZap, Trash2 } from 'lucide-react';
+import { t, type MessageKey } from '../i18n';
+import { openMenu, type MenuEntry } from '../contextMenu';
+import { setSetting, useSettings } from '../settings';
+import { useStore } from '../state/store';
+import { pluginSwitch, usePluginList, usePluginOn } from '../plugins/registry';
+import { ProviderLogo } from '../plugins/usage/logos';
+import { agentMachine, ModelPicker, reasonLabel } from './ModelPicker';
+import { ModelChecklist } from './ModelChecklist';
+import { ProviderPageHead, ProviderRows, type ProviderRow } from './ProviderRows';
+import { agentTitle, capsLabel, logoOf, nameOf, purposeDescription, purposeTitle, typeLabel } from './labels';
+import { useProviderPanels } from './panels';
+import { providerErrorText, providersApi, useModels, useProviders } from './providers';
+import {
+  DEFAULT_BASE_URLS,
+  FIM_STYLES,
+  isApiType,
+  parsePurpose,
+  purposeKey,
+  type Addable,
+  type ApiType,
+  type FimStyle,
+  type ProviderView,
+  type PurposeView,
+} from './types';
+import type { CorePageProps } from '../components/settings/pages';
+
+export const AI_PAGE = 'aiproviders';
+type Tab = 'providers' | 'purposes';
+
+/** Where a row of openSettings({page: 'aiproviders', row}) is. */
+function placeOf(row: string | undefined): { tab: Tab; provider?: string } | undefined {
+  if (!row) return undefined;
+  if (row.startsWith('purpose.')) return { tab: 'purposes' };
+  if (row.startsWith('provider:')) return { tab: 'providers', provider: row.slice('provider:'.length) };
+  return undefined;
+}
+
+export function AiPage({ viewOnly, visit }: CorePageProps) {
+  const asked = useStore((s) => s.settingsTab?.view.row);
+  const [tab, setTab] = useState<Tab>(() => placeOf(asked)?.tab ?? 'providers');
+  const [open, setOpen] = useState<string | undefined>(() => placeOf(asked)?.provider);
+  const [draft, setDraft] = useState<ApiType>();
+  const loaded = useProviders((s) => s.loaded);
+  const error = useProviders((s) => s.error);
+
+  useEffect(() => {
+    void useProviders.getState().load();
+  }, []);
+  useEffect(() => {
+    const p = placeOf(asked);
+    if (!p) return;
+    setTab(p.tab);
+    if (p.provider) setOpen(p.provider);
+  }, [asked]);
+  // Chosen in the navigation again: the first page of the tab.
+  const seen = useRef(visit);
+  useEffect(() => {
+    if (seen.current !== visit) {
+      setOpen(undefined);
+      setDraft(undefined);
+    }
+    seen.current = visit;
+  }, [visit]);
+
+  return (
+    <div className="ai-page">
+      <div className="segmented ai-page-tabs" role="tablist" aria-label={t('settings.section.aiproviders')}>
+        {(['providers', 'purposes'] as const).map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            className={tab === id ? 'on' : ''}
+            onClick={() => {
+              setTab(id);
+              setOpen(undefined);
+              setDraft(undefined);
+            }}
+          >
+            {t(`aiProviders.tab.${id}` as MessageKey)}
+          </button>
+        ))}
+      </div>
+      {error && (
+        <p className="error small" role="alert">
+          {error}
+        </p>
+      )}
+      {!loaded ? (
+        <p className="muted small">{t('aiProviders.loading')}</p>
+      ) : tab === 'purposes' ? (
+        <PurposesTab viewOnly={viewOnly} onOpenProvider={(id) => (setTab('providers'), setOpen(id))} />
+      ) : draft ? (
+        <AddApiProvider type={draft} onDone={(id) => (setDraft(undefined), setOpen(id))} onCancel={() => setDraft(undefined)} />
+      ) : open ? (
+        <ProviderPage id={open} viewOnly={viewOnly} onBack={() => setOpen(undefined)} onPurposes={() => setTab('purposes')} />
+      ) : (
+        <ProvidersTab viewOnly={viewOnly} onOpen={setOpen} onAddApi={setDraft} />
+      )}
+    </div>
+  );
+}
+
+// ---- providers ----
+
+function ProvidersTab({ viewOnly, onOpen, onAddApi }: { viewOnly: boolean; onOpen(id: string): void; onAddApi(t: ApiType): void }) {
+  const providers = useProviders((s) => s.providers);
+  const addable = useProviders((s) => s.addable);
+  const problems = useProviders((s) => s.problems);
+  const level = useSettings((s) => s.level);
+  const admin = level === 'admin' && !viewOnly;
+  const rows: ProviderRow[] = providers.map((p) => ({
+    id: p.id,
+    logo: logoOf(p),
+    name: nameOf(p),
+    summary: [typeLabel(p.type), capsLabel(p.caps)].filter(Boolean).join(' · '),
+    note: p.enabled && !p.status.available ? reasonLabel(p.status.reason) : undefined,
+    on: p.enabled,
+    locked: viewOnly,
+    modified: p.visibleModels.length > 0 || p.manualModels.length > 0,
+  }));
+  const add = (e: MouseEvent<HTMLButtonElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    openMenu(
+      { clientX: r.left, clientY: r.bottom, preventDefault: () => {}, stopPropagation: () => {} },
+      addMenu(addable, onAddApi, onOpen),
+    );
+  };
+  return (
+    <>
+      <p className="setting-desc ai-page-intro">{t('aiProviders.providers.intro')}</p>
+      {problems.length > 0 && (
+        <div className="settings-problems small">
+          {problems.map((p, i) => (
+            <div key={i} className="muted">
+              {p}
+            </div>
+          ))}
+        </div>
+      )}
+      <ProviderRows
+        rows={rows}
+        onOpen={onOpen}
+        onToggle={viewOnly ? undefined : (id, on) => void toggle(id, on)}
+        toggleLabel={(r) => t('aiProviders.toggle', { provider: r.name })}
+        onAdd={admin ? add : undefined}
+        addLabel={t('aiProviders.add')}
+      />
+      {!admin && !viewOnly && <p className="muted small">{t('aiProviders.adminOnly')}</p>}
+    </>
+  );
+}
+
+async function toggle(id: string, enabled: boolean) {
+  try {
+    useProviders.getState().put(await providersApi.update(id, { enabled }));
+  } catch (e) {
+    useProviders.setState({ error: providerErrorText(e) });
+  }
+}
+
+function addMenu(addable: readonly Addable[], onAddApi: (t: ApiType) => void, onOpen: (id: string) => void): MenuEntry[] {
+  const api = addable.filter((a) => isApiType(a.type));
+  const agents = addable.filter((a) => a.type === 'agent');
+  const local = addable.filter((a) => a.type === 'local');
+  const create = async (a: Addable) => {
+    try {
+      const v = await providersApi.create({ type: a.type, kind: a.kind });
+      useProviders.getState().put(v);
+      onOpen(v.id);
+    } catch (e) {
+      useProviders.setState({ error: providerErrorText(e) });
+    }
+  };
+  return [
+    ...api.map((a): MenuEntry => ({
+      label: typeLabel(a.type),
+      icon: <ProviderLogo provider={logoOf({ type: a.type, name: '' })} />,
+      run: () => onAddApi(a.type as ApiType),
+    })),
+    'sep',
+    ...agents.map((a): MenuEntry => ({
+      label:
+        a.kind === 'claude' || a.kind === 'codex' ? agentTitle(a.kind!) : t('aiProviders.add.chatOnly', { agent: agentTitle(a.kind!) }),
+      icon: <ProviderLogo provider={logoOf({ type: 'agent', kind: a.kind, name: '' })} />,
+      disabled: a.exists,
+      run: () => void create(a),
+    })),
+    'sep',
+    ...local.map((a): MenuEntry => ({ label: t('aiProviders.type.local'), disabled: a.exists, run: () => void create(a) })),
+  ];
+}
+
+/** The form that adds an API endpoint: its name, base URL, key and (for a
+ * compatible one) how it completes code. */
+function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: string): void; onCancel(): void }) {
+  const [name, setName] = useState('');
+  const [baseUrl, setBaseUrl] = useState(type === 'openai-compatible' ? '' : DEFAULT_BASE_URLS[type]);
+  const [apiKey, setApiKey] = useState('');
+  const [fim, setFim] = useState<FimStyle | ''>('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const submit = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const v = await providersApi.create({
+        type,
+        name: name.trim() || undefined,
+        baseUrl: baseUrl.trim() || undefined,
+        apiKey: apiKey.trim() || undefined,
+        fim: fim || undefined,
+      });
+      useProviders.getState().put(v);
+      onDone(v.id);
+    } catch (e) {
+      setError(providerErrorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="ai-provider-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      <ProviderPageHead logo={logoOf({ type, name: '' })} name={t('aiProviders.addTitle', { type: typeLabel(type) })} onBack={onCancel} />
+      <Field label={t('aiProviders.field.name')}>
+        <input className="settings-input" value={name} placeholder={typeLabel(type)} onChange={(e) => setName(e.target.value)} />
+      </Field>
+      <Field
+        label={t('aiProviders.field.baseUrl')}
+        desc={t(`aiProviders.field.baseUrl.${type === 'openai-compatible' ? 'compatible' : 'official'}` as MessageKey)}
+      >
+        <input
+          className="settings-input"
+          value={baseUrl}
+          required={type === 'openai-compatible'}
+          placeholder="https://…/v1"
+          spellCheck={false}
+          onChange={(e) => setBaseUrl(e.target.value)}
+        />
+      </Field>
+      <Field
+        label={t('aiProviders.field.apiKey')}
+        desc={t(type === 'openai-compatible' ? 'aiProviders.field.apiKey.optional' : 'aiProviders.field.apiKey.desc')}
+      >
+        <input className="settings-input" type="password" autoComplete="off" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+      </Field>
+      {type === 'openai-compatible' && <FimField value={fim} onChange={setFim} />}
+      <p className="muted small">{t('aiProviders.privacy')}</p>
+      {error && (
+        <p className="error small" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="row">
+        <button type="submit" className="primary" disabled={busy || (type === 'openai-compatible' && !baseUrl.trim())}>
+          {t('aiProviders.addSubmit')}
+        </button>
+        <button type="button" onClick={onCancel}>
+          {t('aiProviders.cancel')}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Field({ label, desc, children }: { label: string; desc?: string; children: ReactNode }) {
+  return (
+    <label className="setting ai-provider-field">
+      <span className="setting-title">{label}</span>
+      {desc && <span className="setting-desc">{desc}</span>}
+      {children}
+    </label>
+  );
+}
+
+function FimField({ value, onChange, disabled }: { value: FimStyle | ''; onChange(v: FimStyle | ''): void; disabled?: boolean }) {
+  return (
+    <Field label={t('aiProviders.field.fim')} desc={t('aiProviders.field.fim.desc')}>
+      <select className="settings-input" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value as FimStyle | '')}>
+        <option value="">{t('aiProviders.fim.none')}</option>
+        {FIM_STYLES.map((s) => (
+          <option key={s} value={s}>
+            {t(`aiProviders.fim.${s}` as MessageKey)}
+          </option>
+        ))}
+      </select>
+    </Field>
+  );
+}
+
+/** One provider's page. */
+function ProviderPage({ id, viewOnly, onBack, onPurposes }: { id: string; viewOnly: boolean; onBack(): void; onPurposes(): void }) {
+  const p = useProviders((s) => s.providers.find((x) => x.id === id));
+  const level = useSettings((s) => s.level);
+  const admin = level === 'admin' && !viewOnly;
+  const panels = useProviderPanels((s) => s.list);
+  if (!p) {
+    return (
+      <>
+        <ProviderPageHead logo="openai-compatible" name={id} onBack={onBack} />
+        <p className="muted">{t('aiProviders.gone')}</p>
+      </>
+    );
+  }
+  const own = panels.filter((x) => x.type === p.type);
+  const remove = async () => {
+    try {
+      await providersApi.remove(p.id);
+      useProviders.setState((s) => ({ providers: s.providers.filter((x) => x.id !== p.id) }));
+      onBack();
+    } catch (e) {
+      useProviders.setState({ error: providerErrorText(e) });
+    }
+  };
+  return (
+    <div className="ai-provider-page" data-provider={p.id}>
+      <ProviderPageHead
+        logo={logoOf(p)}
+        name={nameOf(p)}
+        onBack={onBack}
+        actions={
+          admin && (
+            <button type="button" className="sm danger" onClick={() => void remove()}>
+              <Trash2 aria-hidden /> {t('aiProviders.remove')}
+            </button>
+          )
+        }
+      />
+      <div className="setting ai-provider-switch">
+        <div className="setting-head">
+          <span className="setting-title">{t('aiProviders.enabled')}</span>
+          <button
+            type="button"
+            role="switch"
+            className="switch"
+            aria-checked={p.enabled}
+            aria-label={t('aiProviders.toggle', { provider: nameOf(p) })}
+            disabled={viewOnly}
+            onClick={() => void toggle(p.id, !p.enabled)}
+          />
+        </div>
+        <div className="setting-desc">
+          {[typeLabel(p.type), capsLabel(p.caps)].filter(Boolean).join(' · ')}
+          {p.enabled && !p.status.available && <span className="ai-provider-why"> — {reasonLabel(p.status.reason)}</span>}
+        </div>
+      </div>
+      <UsedBy provider={p} onPurposes={onPurposes} />
+      {isApiType(p.type) && <Endpoint provider={p} admin={admin} />}
+      <Suspense fallback={null}>
+        {own.map((x) => (
+          <x.component key={x.id} provider={p} viewOnly={viewOnly} />
+        ))}
+      </Suspense>
+      {!own.some((x) => x.replacesModels) && <Models provider={p} viewOnly={viewOnly} />}
+    </div>
+  );
+}
+
+/** The purposes that use the provider, each a link to its row. */
+function UsedBy({ provider, onPurposes }: { provider: ProviderView; onPurposes(): void }) {
+  const purposes = useProviders((s) => s.purposes);
+  const values = useSettings((s) => s.values);
+  const used = purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === provider.id);
+  if (!used.length) return null;
+  return (
+    <div className="setting ai-provider-used">
+      <span className="setting-title">{t('aiProviders.usedBy')}</span>
+      <div className="ai-chips">
+        {used.map((pp) => (
+          <button
+            key={pp.id}
+            type="button"
+            className="ghost sm ai-chip"
+            onClick={() => {
+              useStore.getState().setSettingsView({ row: pp.key });
+              onPurposes();
+            }}
+          >
+            {purposeTitle(pp)}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** An API provider's name, base URL, key and code completion. */
+function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boolean }) {
+  const [name, setName] = useState(p.name);
+  const [baseUrl, setBaseUrl] = useState(p.baseUrl ?? '');
+  const [key, setKey] = useState('');
+  const [replacing, setReplacing] = useState(!p.key?.set);
+  const [notice, setNotice] = useState<{ ok: boolean; text: string }>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setName(p.name);
+    setBaseUrl(p.baseUrl ?? '');
+    setReplacing(!p.key?.set);
+  }, [p.id, p.name, p.baseUrl, p.key?.set]);
+  const run = async (f: () => Promise<ProviderView | void>, ok?: string) => {
+    setBusy(true);
+    setNotice(undefined);
+    try {
+      const v = await f();
+      if (v) useProviders.getState().put(v);
+      if (ok) setNotice({ ok: true, text: ok });
+    } catch (e) {
+      setNotice({ ok: false, text: providerErrorText(e, { names: (id) => (id === p.id ? nameOf(p) : id) }) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const save = (patch: Parameters<typeof providersApi.update>[1]) => run(() => providersApi.update(p.id, patch));
+  return (
+    <div className="ai-provider-endpoint">
+      <Field label={t('aiProviders.field.name')}>
+        <input
+          className="settings-input"
+          value={name}
+          disabled={!admin}
+          onChange={(e) => setName(e.target.value)}
+          onBlur={() => name.trim() && name.trim() !== p.name && void save({ name: name.trim() })}
+        />
+      </Field>
+      <Field label={t('aiProviders.field.baseUrl')}>
+        <input
+          className="settings-input"
+          value={baseUrl}
+          spellCheck={false}
+          disabled={!admin}
+          onChange={(e) => setBaseUrl(e.target.value)}
+          onBlur={() => baseUrl.trim() && baseUrl.trim() !== p.baseUrl && void save({ baseUrl: baseUrl.trim() })}
+        />
+      </Field>
+      <div className="setting ai-provider-field">
+        <span className="setting-title">{t('aiProviders.field.apiKey')}</span>
+        {p.key?.set && !replacing ? (
+          <div className="row">
+            <KeyRound aria-hidden className="muted" />
+            <code>{p.key.hint ?? t('aiProviders.key.set')}</code>
+            {admin && (
+              <>
+                <button type="button" className="sm" onClick={() => setReplacing(true)}>
+                  {t('aiProviders.key.replace')}
+                </button>
+                <button type="button" className="sm" disabled={busy} onClick={() => void run(() => providersApi.deleteKey(p.id))}>
+                  {t('aiProviders.key.remove')}
+                </button>
+              </>
+            )}
+          </div>
+        ) : admin ? (
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (key.trim()) void run(() => providersApi.setKey(p.id, key.trim())).then(() => setKey(''));
+            }}
+          >
+            <input
+              className="settings-input"
+              type="password"
+              autoComplete="off"
+              value={key}
+              placeholder={t(p.type === 'openai-compatible' ? 'aiProviders.field.apiKey.optional' : 'aiProviders.field.apiKey.desc')}
+              onChange={(e) => setKey(e.target.value)}
+            />
+            <button type="submit" className="sm" disabled={busy || !key.trim()}>
+              {t('aiProviders.key.save')}
+            </button>
+          </form>
+        ) : (
+          <span className="muted small">{t(p.key?.set ? 'aiProviders.key.set' : 'aiProviders.key.none')}</span>
+        )}
+      </div>
+      {p.type === 'openai-compatible' && <FimField value={p.fim ?? ''} disabled={!admin} onChange={(v) => void save({ fim: v || null })} />}
+      {admin && (
+        <div className="row ai-provider-test">
+          <button
+            type="button"
+            className="sm"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const r = await providersApi.test(p.id);
+                setNotice({ ok: true, text: t('aiProviders.test.ok', { ms: r.latencyMs, n: r.models }) });
+                useProviders.setState((s) => ({ models: Object.fromEntries(Object.entries(s.models).filter(([k]) => k !== p.id)) }));
+              })
+            }
+          >
+            <PlugZap aria-hidden /> {t('aiProviders.test')}
+          </button>
+          {notice && <span className={notice.ok ? 'muted small' : 'error small'}>{notice.text}</span>}
+        </div>
+      )}
+      {!admin && notice && <p className={notice.ok ? 'muted small' : 'error small'}>{notice.text}</p>}
+    </div>
+  );
+}
+
+/** The provider's models and which of them are shown. */
+function Models({ provider: p, viewOnly }: { provider: ProviderView; viewOnly: boolean }) {
+  const machines = useStore((s) => s.machines);
+  const order = useStore((s) => s.order);
+  const ready = useMemo(() => order.map((id) => machines[id]).filter((m) => m && m.status === 'ready'), [order, machines]);
+  const [machine, setMachine] = useState<string | undefined>(() => (p.type === 'agent' ? agentMachine() : undefined));
+  useEffect(() => {
+    if (p.type !== 'agent') return;
+    if (!machine || !ready.some((m) => m!.id === machine)) setMachine(agentMachine() ?? ready[0]?.id);
+  }, [p.type, ready, machine]);
+  // Chats ask the chosen machine's chat host; without them the hub's host
+  // asks the agent itself, so there is no machine to choose.
+  const perMachine = usePluginOn('chat');
+  const m = p.type === 'agent' && perMachine ? machine : undefined;
+  const state = useModels(p.id, m);
+  // Asked again when forgotten (the entry's endpoint changed).
+  const known = state !== undefined;
+  useEffect(() => {
+    if (!known) useProviders.getState().ensureModels(p.id, m);
+  }, [p.id, m, known]);
+  const patch = async (body: Parameters<typeof providersApi.update>[1]) => {
+    try {
+      useProviders.getState().put(await providersApi.update(p.id, body));
+    } catch (e) {
+      useProviders.setState({ error: providerErrorText(e) });
+    }
+  };
+  return (
+    <div className="setting ai-provider-models">
+      <ModelChecklist
+        models={state?.models ?? []}
+        visible={p.visibleModels}
+        manual={p.manualModels}
+        disabled={viewOnly}
+        loading={state?.loading}
+        refreshing={state?.refreshing}
+        fetchedAt={state?.fetchedAt}
+        error={state?.error}
+        onChange={(visibleModels) => void patch({ visibleModels })}
+        onAddManual={(id) =>
+          void patch({
+            manualModels: [...p.manualModels, id],
+            ...(p.visibleModels.length ? { visibleModels: [...p.visibleModels, id] } : {}),
+          })
+        }
+        onRemoveManual={(id) =>
+          void patch({ manualModels: p.manualModels.filter((x) => x !== id), visibleModels: p.visibleModels.filter((x) => x !== id) })
+        }
+        onRefresh={() => void useProviders.getState().refreshModels(p.id, m)}
+        empty={t(p.type === 'agent' ? 'aiProviders.models.noneAgent' : 'aiProviders.models.noneApi')}
+        tools={
+          p.type === 'agent' &&
+          perMachine &&
+          ready.length > 1 && (
+            <select
+              className="settings-input sm"
+              aria-label={t('aiProviders.models.machine')}
+              value={machine ?? ''}
+              onChange={(e) => setMachine(e.target.value)}
+            >
+              {ready.map((x) => (
+                <option key={x!.id} value={x!.id}>
+                  {x!.label || x!.id}
+                </option>
+              ))}
+            </select>
+          )
+        }
+      />
+    </div>
+  );
+}
+
+// ---- purposes ----
+
+function PurposesTab({ viewOnly, onOpenProvider }: { viewOnly: boolean; onOpenProvider(id: string): void }) {
+  const purposes = useProviders((s) => s.purposes);
+  const plugins = usePluginList((s) => s.list);
+  const values = useSettings((s) => s.values);
+  const client = useSettings((s) => s.client);
+  const asked = useStore((s) => s.settingsTab?.view.row);
+  const groups = useMemo(() => {
+    const out: { plugin: string; title: string; list: PurposeView[] }[] = [];
+    for (const pp of purposes) {
+      const def = plugins.find((x) => x.id === pp.plugin);
+      if (def && !pluginSwitch(def, values, client)) continue;
+      let g = out.find((x) => x.plugin === pp.plugin);
+      if (!g) out.push((g = { plugin: pp.plugin, title: def ? t(def.title) : pp.plugin, list: [] }));
+      g.list.push(pp);
+    }
+    return out;
+  }, [purposes, plugins, values, client]);
+  useEffect(() => {
+    if (!asked?.startsWith('purpose.')) return;
+    document.querySelector<HTMLElement>(`.ai-purpose[data-key="${CSS.escape(asked)}"]`)?.scrollIntoView?.({ block: 'center' });
+  }, [asked, groups.length]);
+  if (!groups.length) return <p className="muted">{t('aiProviders.purposes.none')}</p>;
+  return (
+    <>
+      <p className="setting-desc ai-page-intro">{t('aiProviders.purposes.intro')}</p>
+      {groups.map((g) => (
+        <section key={g.plugin} className="ai-purpose-group">
+          <h4 className="settings-group">{g.title}</h4>
+          {g.list.map((pp) => {
+            const value = String(values[purposeKey(pp.id)]?.value ?? pp.value);
+            const desc = purposeDescription(pp);
+            const v = parsePurpose(value);
+            return (
+              <div key={pp.id} className={`setting ai-purpose ${asked === pp.key ? 'asked' : ''}`} data-key={pp.key}>
+                <div className="setting-head">
+                  <span className="setting-title">{purposeTitle(pp)}</span>
+                  <ModelPicker
+                    purpose={pp}
+                    value={value}
+                    disabled={viewOnly}
+                    canAdd={!viewOnly}
+                    aria-label={purposeTitle(pp)}
+                    onChange={(next) => void setSetting(pp.key, next)}
+                  />
+                </div>
+                {desc && <div className="setting-desc">{desc}</div>}
+                {v && (
+                  <button type="button" className="link small ai-purpose-provider" onClick={() => onOpenProvider(v.provider)}>
+                    {t('aiProviders.purposes.openProvider')}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      ))}
+    </>
+  );
+}

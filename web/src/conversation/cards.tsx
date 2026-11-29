@@ -265,8 +265,8 @@ function useAnswer(item: PermissionItem, agent: string) {
   const status = done
     ? doneText(item.by, chosen, mine !== undefined && (chosen === undefined ? mine === '' : item.outcome?.optionId === mine))
     : !waiting
-      ? answering.readOnly
-        ? t('conversation.ask.readOnly')
+      ? answering.viewOnly
+        ? t('conversation.ask.viewOnly')
         : t('conversation.ask.stale')
       : undefined;
   /** Number keys choose the options, in their order. */
@@ -597,7 +597,7 @@ export function QuestionCard({ item, ctx }: { item: QuestionItem; ctx: ItemConte
     else if (item.by === 'ended') status = t('conversation.ask.ended');
     else if (item.by === 'superseded') status = t('conversation.ask.superseded');
     else status = t('conversation.question.skipped');
-  } else if (!waiting) status = answering.readOnly ? t('conversation.ask.readOnly') : t('conversation.ask.stale');
+  } else if (!waiting) status = answering.viewOnly ? t('conversation.ask.viewOnly') : t('conversation.ask.stale');
   return (
     <Card
       item={item.id}

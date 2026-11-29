@@ -61,34 +61,19 @@ describe('the chat plugin', () => {
       'chat.maxChats',
       'chat.maxLive',
       'chat.maxTotalMB',
-      'chat.model.agy',
-      'chat.model.claude',
-      'chat.model.codex',
-      'chat.model.grok',
-      'chat.model.kimi',
       'chat.permissionMode',
       'chat.permissionMode.agy',
       'chat.permissionMode.claude',
       'chat.permissionMode.codex',
       'chat.permissionMode.grok',
       'chat.permissionMode.kimi',
-      'chat.providers.agy',
-      'chat.providers.claude',
-      'chat.providers.codex',
-      'chat.providers.grok',
-      'chat.providers.kimi',
       'chat.retentionDays',
-      'chat.visibleModels.agy',
-      'chat.visibleModels.claude',
-      'chat.visibleModels.codex',
-      'chat.visibleModels.grok',
-      'chat.visibleModels.kimi',
     ]);
     for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {
       expect(defaults[`chat.permissionMode.${k}`]).toBe('inherit');
-      expect(defaults[`chat.providers.${k}`]).toBe(true);
-      expect(defaults[`chat.visibleModels.${k}`]).toEqual([]);
-      expect([defaults[`chat.model.${k}`], defaults[`chat.lastModel.${k}`]]).toEqual(['', '']);
+      // Chats with each agent are a purpose of the AI provider registry, on by default with the agent's own model.
+      expect(defaults[`purpose.chat.${k}`]).toBe(`${k}/`);
+      expect(defaults[`chat.lastModel.${k}`]).toBe('');
     }
     for (const mode of P.MODES) expect(registry.i18n).toContain(`settings.chat.permissionMode.${mode}`);
     definePlugins([chatPlugin]);

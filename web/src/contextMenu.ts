@@ -89,7 +89,7 @@ export function filterMenu(entries: readonly MenuEntry[], query: string): ShownE
 }
 
 /** Opens a menu at the pointer instead of the browser's. With no items (for
- * example in read-only mode) the browser's menu shows as usual. */
+ * example when view only) the browser's menu shows as usual. */
 export function openMenu(ev: { clientX: number; clientY: number; preventDefault(): void; stopPropagation(): void }, entries: MenuEntry[]) {
   const list = tidy(entries.map((e) => (isItem(e) && e.submenu ? { ...e, submenu: tidy(e.submenu) } : e))).filter(
     (e) => !isItem(e) || !e.submenu || e.submenu.some(isItem),

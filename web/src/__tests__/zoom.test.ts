@@ -81,7 +81,7 @@ describe('the zoom commands', () => {
     await vi.waitFor(() => expect(currentZoom()).toBe(100));
   });
 
-  it('are enabled while they change something, never in read-only mode', () => {
+  it('are enabled while they change something, never when view only', () => {
     expect(commandEnabled('view.zoomIn')).toBe(true);
     expect(commandEnabled('view.zoomOut')).toBe(true);
     expect(commandEnabled('view.zoomReset')).toBe(false);
@@ -90,9 +90,9 @@ describe('the zoom commands', () => {
     expect(commandEnabled('view.zoomReset')).toBe(true);
     zoomTo(50);
     expect(commandEnabled('view.zoomOut')).toBe(false);
-    useStore.setState({ readOnly: true });
+    useStore.setState({ viewOnly: true });
     expect(commandEnabled('view.zoomIn')).toBe(false);
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
   });
 
   it('take their keys from the terminal while bound, and leave them when not', () => {

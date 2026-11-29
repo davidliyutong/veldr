@@ -152,7 +152,7 @@ describe('editors of files gone', () => {
     });
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([
       { id: 'm', label: 'm', kind: 'local', status: 'ready', info: { home: '/home/u', os: 'darwin' } } as unknown as MachineState,
     ]);
@@ -262,10 +262,10 @@ describe('editors of files gone', () => {
     await act(async () => item(menuFor('m', [], () => false))!.run?.());
     await flush();
     expect(reveals).toEqual(['/home/u/b.txt', '/home/u']);
-    // Read-only mode runs nothing on the computer.
-    useStore.getState().setReadOnly(true);
+    // View only runs nothing on the computer.
+    useStore.getState().setViewOnly(true);
     expect(item(menuFor('m', ['/home/u/a.txt'], () => false))).toBeUndefined();
-    useStore.getState().setReadOnly(false);
+    useStore.getState().setViewOnly(false);
     // A hub that does not offer it (a page on another computer).
     useRevealable.setState({}, true);
     revealable = false;

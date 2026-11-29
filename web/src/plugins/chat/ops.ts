@@ -127,7 +127,7 @@ const toast = (msg: string) => useStore.getState().toast(msg, undefined, undefin
 export async function openChat(m: string, chat: string, kind: string, from?: string): Promise<string | undefined> {
   // Shown again, an archived chat is taken back (from the Chats panel's
   // archived chats or the earlier sessions).
-  if (chatState(m, chat)?.archived && !useStore.getState().readOnly) void restoreChat(m, chat, { quiet: true });
+  if (chatState(m, chat)?.archived && !useStore.getState().viewOnly) void restoreChat(m, chat, { quiet: true });
   const pane = chatPane(m, chat);
   if (pane) {
     actions.focusPane(m, pane);
@@ -192,7 +192,7 @@ export async function startOptions(m: string, kind: string): Promise<Options | u
  * Resolves to the pane's key; a failure is said in a toast. */
 export async function newChat(m: string, kind: string, o: { cwd?: string; workspace?: string } = {}): Promise<string | undefined> {
   const agent = agentName(kind);
-  if (useStore.getState().readOnly) return void toast(t('conversation.error.read_only'));
+  if (useStore.getState().viewOnly) return void toast(t('conversation.error.forbidden'));
   const cwd = cleanDir(o.cwd) ?? defaultCwd(m);
   if (!cwd) return void toast(t('chat.noDirectory', { agent }));
   const options = await startOptions(m, kind);
@@ -392,7 +392,7 @@ export async function forkChat(
   chat: string,
   o: { upToSeq?: number; title?: string; from?: string; maxBytes?: number; workspace?: string } = {},
 ): Promise<string | undefined> {
-  if (useStore.getState().readOnly) return void toast(t('conversation.error.read_only'));
+  if (useStore.getState().viewOnly) return void toast(t('conversation.error.forbidden'));
   const st = chatState(m, chat);
   const maxBytes = customHandoffBytes(o.maxBytes);
   const workspace = chatWorkspaceFor(m, o.workspace, o.from);
@@ -424,7 +424,7 @@ export async function switchChatAgent(
   targetKind: string,
   o: { upToSeq?: number; from?: string; maxBytes?: number; workspace?: string } = {},
 ): Promise<string | undefined> {
-  if (useStore.getState().readOnly) return void toast(t('conversation.error.read_only'));
+  if (useStore.getState().viewOnly) return void toast(t('conversation.error.forbidden'));
   const targetName = agentName(targetKind);
   const options = await startOptions(m, targetKind);
   const maxBytes = customHandoffBytes(o.maxBytes);
@@ -454,7 +454,7 @@ export async function switchChatAgent(
 /** Submenu entries for configuring the Markdown export & handoff digest budget. */
 export function handoffBudgetMenu(): MenuEntry[] {
   const current = handoffMaxKB(useSettings.getState().values);
-  const disabled = useStore.getState().readOnly;
+  const disabled = useStore.getState().viewOnly;
   return HANDOFF_BUDGET_PRESETS.map((kb) => ({
     label: kb === DEFAULT_HANDOFF_MAX_KB ? t('chat.handoff.budgetDefault', { kb }) : `${kb} KB`,
     icon: kb === current ? createElement(Check) : undefined,
@@ -593,7 +593,7 @@ export function chatMenu(m: string, view: L.PluginView): MenuEntry[] {
   if (!chat) return [];
   const st = chatState(m, chat);
   const kind = ref.agent ?? st?.kind;
-  if (useStore.getState().readOnly) {
+  if (useStore.getState().viewOnly) {
     if (chatGone(useChats.getState(), m, chat)) return [];
     return [{ label: t('chat.export'), icon: createElement(Download), submenu: exportChatMenu(m, chat, { kind }) }];
   }

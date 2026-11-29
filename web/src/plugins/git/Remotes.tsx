@@ -27,7 +27,7 @@ export function Remotes({
   branch?: string;
   upstream?: string;
 }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const rowH = useSize('row');
   const remotes = info?.remotes ?? [];
   if (!remotes.length) return null;
@@ -38,13 +38,13 @@ export function Remotes({
     return [
       {
         label: t('git.graph.fetchRemote', { remote }),
-        disabled: readOnly,
+        disabled: viewOnly,
         run: () => void runGit(m, root, 'fetch', { remote, prune: true }),
       },
-      { label: t('git.pullFrom'), disabled: readOnly, run: () => void pullFrom(m, root, anchor, only(remote), { branch }) },
+      { label: t('git.pullFrom'), disabled: viewOnly, run: () => void pullFrom(m, root, anchor, only(remote), { branch }) },
       {
         label: t('git.graph.pushBranch', { remote }),
-        disabled: readOnly || !branch,
+        disabled: viewOnly || !branch,
         run: () => void pushTo(m, root, anchor, only(remote), branch!),
       },
       'sep',
@@ -69,7 +69,7 @@ export function Remotes({
               .join('\n')}
             onContextMenu={(e) => openMenu(e, menu(e, r))}
             actions={
-              readOnly ? undefined : (
+              viewOnly ? undefined : (
                 <button
                   className="icon"
                   title={t('git.graph.fetchRemote', { remote: r })}

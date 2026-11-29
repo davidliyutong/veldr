@@ -146,7 +146,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
   const ROW_H = useSize('row');
   const repo = String(view.repo ?? '');
   const st = useRepo(m, repo);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const [data, setData] = useState<Loaded>();
   const [error, setError] = useState<string>();
   // The refs shown (none: every branch), kept per repository.
@@ -310,24 +310,24 @@ export function GraphPane({ m, view }: PaneViewProps) {
     e.preventDefault();
     const merge = c.parents.length > 1;
     const items: MenuEntry[] = [
-      { label: t('git.graph.checkout'), disabled: readOnly, run: () => run('checkout', { rev: c.hash }) },
-      { label: t('git.branch.createHere'), disabled: readOnly, run: () => void createBranch(m, repo, c.hash) },
-      { label: t('git.tag.createHere'), disabled: readOnly, run: () => void createTag(m, repo, c.hash) },
+      { label: t('git.graph.checkout'), disabled: viewOnly, run: () => run('checkout', { rev: c.hash }) },
+      { label: t('git.branch.createHere'), disabled: viewOnly, run: () => void createBranch(m, repo, c.hash) },
+      { label: t('git.tag.createHere'), disabled: viewOnly, run: () => void createTag(m, repo, c.hash) },
       'sep',
       {
         label: t('git.graph.merge', { branch: current ?? 'HEAD' }),
-        disabled: readOnly || c.hash === data?.head,
+        disabled: viewOnly || c.hash === data?.head,
         run: () => run('merge', { ref: c.hash }),
       },
       {
         label: t('git.graph.cherryPick'),
-        disabled: readOnly,
+        disabled: viewOnly,
         run: () => run('cherryPick', { rev: c.hash, parent: merge ? 1 : undefined }),
       },
-      { label: t('git.graph.revert'), disabled: readOnly, run: () => run('revert', { rev: c.hash, parent: merge ? 1 : undefined }) },
+      { label: t('git.graph.revert'), disabled: viewOnly, run: () => run('revert', { rev: c.hash, parent: merge ? 1 : undefined }) },
       {
         label: t('git.graph.reset', { branch: current ?? 'HEAD' }),
-        disabled: readOnly,
+        disabled: viewOnly,
         submenu: (['soft', 'mixed', 'hard'] as const).map((mode) => ({
           label: t(`git.reset.${mode}` as 'git.reset.soft'),
           danger: mode === 'hard',
@@ -366,26 +366,26 @@ export function GraphPane({ m, view }: PaneViewProps) {
       items = [
         {
           label: t('git.graph.checkoutBranch', { branch: b.name }),
-          disabled: readOnly || b.current,
+          disabled: viewOnly || b.current,
           run: () => run('checkout', { name: b.name }),
         },
         {
           label: t('git.graph.mergeInto', { branch: b.name, current: current ?? 'HEAD' }),
-          disabled: readOnly || b.current,
+          disabled: viewOnly || b.current,
           run: () => run('merge', { ref: b.name }),
         },
         {
           label: t('git.graph.rebaseOnto', { branch: b.name, current: current ?? 'HEAD' }),
-          disabled: readOnly || b.current || !current,
+          disabled: viewOnly || b.current || !current,
           run: () => run('rebase', { onto: b.name }),
         },
         'sep',
-        { label: t('git.branch.rename'), disabled: readOnly, run: () => void renameBranch(m, repo, b.name) },
-        { label: t('git.branch.delete'), danger: true, disabled: readOnly || b.current, run: () => void deleteBranch(m, repo, b.name) },
+        { label: t('git.branch.rename'), disabled: viewOnly, run: () => void renameBranch(m, repo, b.name) },
+        { label: t('git.branch.delete'), danger: true, disabled: viewOnly || b.current, run: () => void deleteBranch(m, repo, b.name) },
         'sep',
         {
           label: pushLabel('git.graph.pushBranch'),
-          disabled: readOnly || !remoteNames.length,
+          disabled: viewOnly || !remoteNames.length,
           run: () => void pushTo(m, repo, at, st?.info, b.name),
         },
         { label: t('git.graph.copyName'), run: () => copy(b.name) },
@@ -395,30 +395,30 @@ export function GraphPane({ m, view }: PaneViewProps) {
       items = [
         {
           label: t('git.graph.checkoutRemote', { branch: b.name }),
-          disabled: readOnly,
+          disabled: viewOnly,
           run: () => void checkoutRemote(m, repo, b.name, remote),
         },
         {
           label: t('git.graph.mergeInto', { branch: b.name, current: current ?? 'HEAD' }),
-          disabled: readOnly,
+          disabled: viewOnly,
           run: () => run('merge', { ref: b.name }),
         },
         'sep',
-        { label: t('git.graph.fetchRemote', { remote }), disabled: readOnly, run: () => run('fetch', { remote, prune: true }) },
+        { label: t('git.graph.fetchRemote', { remote }), disabled: viewOnly, run: () => run('fetch', { remote, prune: true }) },
         {
           label: t('git.branch.deleteRemoteItem'),
           danger: true,
-          disabled: readOnly,
+          disabled: viewOnly,
           run: () => void deleteBranch(m, repo, b.name.slice(remote.length + 1), remote),
         },
         { label: t('git.graph.copyName'), run: () => copy(b.name) },
       ];
     } else if (b.kind === 'tag') {
       items = [
-        { label: t('git.tag.delete'), danger: true, disabled: readOnly, run: () => void deleteTag(m, repo, b.name) },
+        { label: t('git.tag.delete'), danger: true, disabled: viewOnly, run: () => void deleteTag(m, repo, b.name) },
         {
           label: pushLabel('git.graph.pushTag'),
-          disabled: readOnly || !remoteNames.length,
+          disabled: viewOnly || !remoteNames.length,
           run: () => void pushTag(m, repo, at, st?.info, b.name),
         },
         { label: t('git.graph.copyName'), run: () => copy(b.name) },
@@ -430,9 +430,9 @@ export function GraphPane({ m, view }: PaneViewProps) {
   const stashMenu = (e: React.MouseEvent, s: Stash) => {
     e.preventDefault();
     openMenu(e, [
-      { label: t('git.stash.apply'), disabled: readOnly, run: () => run('stashApply', stashParams(s)) },
-      { label: t('git.stash.pop'), disabled: readOnly, run: () => run('stashPop', stashParams(s)) },
-      { label: t('git.stash.drop'), danger: true, disabled: readOnly, run: () => void stashDrop(m, repo, s) },
+      { label: t('git.stash.apply'), disabled: viewOnly, run: () => run('stashApply', stashParams(s)) },
+      { label: t('git.stash.pop'), disabled: viewOnly, run: () => run('stashPop', stashParams(s)) },
+      { label: t('git.stash.drop'), danger: true, disabled: viewOnly, run: () => void stashDrop(m, repo, s) },
       { label: t('git.graph.copyHash'), run: () => copy(s.hash) },
     ]);
   };
@@ -538,7 +538,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
                         className={`git-badge ${b.kind}${b.current ? ' current' : ''}`}
                         style={{ borderColor: laneColor(graph.rows[i].color) }}
                         onContextMenu={(e) => badgeMenu(e, b)}
-                        onDoubleClick={(e) => (e.stopPropagation(), b.kind === 'branch' && !readOnly && run('checkout', { name: b.name }))}
+                        onDoubleClick={(e) => (e.stopPropagation(), b.kind === 'branch' && !viewOnly && run('checkout', { name: b.name }))}
                         title={b.name}
                       >
                         {b.kind === 'tag' ? <TagIcon /> : null}

@@ -208,7 +208,7 @@ export function GuiTray() {
   );
 }
 
-/** A machine's display state, for the settings dialog. */
+/** A machine's display state, for the settings tab. */
 export function GuiMachineStatus({ m }: { m: string }) {
   const st = useGui((g) => g.machines[m]);
   if (!st) return null;

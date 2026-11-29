@@ -71,7 +71,7 @@ export function AuthDialog() {
         address: '',
         connection: link,
         onConnection: () => () => {},
-        readOnly: () => false,
+        viewOnly: () => false,
         appKey: () => false,
         activate: () => {},
         linkContext: () => ({ m }),

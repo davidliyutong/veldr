@@ -89,7 +89,7 @@ describe('vault', () => {
     accessLog = [{ time: '2026-01-01T00:00:00Z', m: 'm1', tool: 'get', names: ['GITHUB_TOKEN'], result: 'approved' }];
     await endSession().catch(() => undefined);
     useVault.setState({ status: undefined, variables: [], log: [], requests: {}, error: undefined, session: false });
-    useStore.setState({ readOnly: false, connected: false });
+    useStore.setState({ viewOnly: false, connected: false });
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -393,14 +393,14 @@ describe('vault', () => {
     expect(calls.find((c) => c.url.endsWith('/reveal'))?.token).toBe(TOKEN);
   });
 
-  it('cannot reveal or answer in read-only mode', async () => {
-    useStore.setState({ readOnly: true });
+  it('cannot reveal or answer when view only', async () => {
+    useStore.setState({ viewOnly: true });
     await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultApprovals))));
     await flush();
     expect(host.querySelector<HTMLButtonElement>('[data-action="reveal"]')!.disabled).toBe(true);
     act(() => vaultMessage('m1', { type: 'request', request: { id: 'r1', m: 'm1', tool: 'get', names: ['X'], created: '', expires: '' } }));
     expect(document.querySelector('[data-answer]')).toBeNull();
-    expect(document.body.textContent).toContain('read-only');
+    expect(document.body.textContent).toContain('view only');
     act(() => vaultMessage('m1', { type: 'resolved', id: 'r1', answer: 'deny' }));
   });
 

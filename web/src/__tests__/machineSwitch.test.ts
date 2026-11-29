@@ -41,7 +41,7 @@ describe('switching machines', () => {
     hub.machine('remote', [FakeHub.term('t1', { title: 'nvitop' })], layout);
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([
       { id: 'local', label: 'local', kind: 'local', status: 'ready', info: { home: '/home/u' } },
       { id: 'remote', label: 'nus-ws-1', kind: 'ssh', status: 'ready', info: { home: '/home/u' } },

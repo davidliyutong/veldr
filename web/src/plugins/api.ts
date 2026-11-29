@@ -105,7 +105,7 @@ export interface BrowserRisk {
 /** What a plugin's page in Settings ends with: actions that are no
  * setting (an import and an export). */
 export interface PluginSettingsProps {
-  readOnly: boolean;
+  viewOnly: boolean;
 }
 
 /** What lays out a plugin's settings on its page: the settings of its

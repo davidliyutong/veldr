@@ -17,6 +17,7 @@ import type * as MonacoNs from 'monaco-editor';
 import { usePrefs } from '../prefs';
 import { locale } from '../i18n';
 import { allowedLocales } from './monacoLocales';
+import { notifyMonacoEditorCreated } from './monacoHooks';
 import { appearanceOf, resolveTheme, useSystemDark } from '../appearance';
 import { quoteFontFamily } from '../terminal/fonts';
 import { lineTokenizer, type LineTokenizer } from '../highlight/highlighter';
@@ -327,14 +328,17 @@ function unicodeOptions(): MonacoNs.editor.IEditorOptions {
   };
 }
 
-/** An editor in el. */
+/** An editor in el; surface says what it edits to the editors' hooks
+ * (monacoHooks.ts): a file, or a scratchpad. */
 export async function createEditor(
   el: HTMLElement,
   opts: MonacoNs.editor.IStandaloneEditorConstructionOptions = {},
+  surface: 'file' | 'scratch' = 'file',
 ): Promise<{ monaco: Monaco; editor: CodeEditor }> {
   const monaco = await loadMonaco();
   const editor = monaco.editor.create(el, { ...defaultEditorOptions, ...unicodeOptions(), ...fontOptions(), theme: themeName(), ...opts });
   followFont(editor);
+  notifyMonacoEditorCreated({ monaco, editor, surface });
   return { monaco, editor };
 }
 
@@ -353,5 +357,7 @@ export async function createDiffEditor(
     ...opts,
   });
   followFont(editor);
+  notifyMonacoEditorCreated({ monaco, editor: editor.getOriginalEditor(), surface: 'diff-left' });
+  notifyMonacoEditorCreated({ monaco, editor: editor.getModifiedEditor(), surface: 'diff-right' });
   return { monaco, editor };
 }

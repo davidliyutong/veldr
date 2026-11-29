@@ -3,7 +3,7 @@
 // panel shown, the sidebar hidden, another repository looked at): the
 // repository last shown per machine and workspace, the one picked among
 // nested ones; per machine and repository, folders collapsed in the tree,
-// the view chosen in read-only mode, the rows selected, the commit message, its
+// the view chosen when view only, the rows selected, the commit message, its
 // box's height and the Amend box, the lists' scroll positions, the
 // history's commits and the one opened, the stashes. Sections' open or
 // closed state is kept per browser apart from these (components/tree
@@ -16,7 +16,7 @@ import type { Change, Commit, Ref, Stash } from './api';
 export interface PanelMemory {
   /** Folders of the tree collapsed (their row ids). */
   collapsed: ReadonlySet<string>;
-  /** The list or the tree, chosen for this view in read-only mode. */
+  /** The list or the tree, chosen for this view when view only. */
   view?: string;
   selection: Selection;
   draft: string;

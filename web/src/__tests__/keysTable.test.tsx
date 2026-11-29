@@ -38,7 +38,7 @@ beforeEach(async () => {
   body.getBoundingClientRect = () => ({ top: 0, left: 0, right: 600, bottom: 300, width: 600, height: 300, x: 0, y: 0, toJSON() {} });
   document.body.append(body);
   root = createRoot(body);
-  await act(async () => root.render(createElement(KeyboardShortcuts, { query: '', readOnly: false })));
+  await act(async () => root.render(createElement(KeyboardShortcuts, { query: '', viewOnly: false })));
 });
 
 afterEach(async () => {

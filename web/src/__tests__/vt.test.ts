@@ -287,9 +287,16 @@ describe('encoders', () => {
 
   it('brackets pastes only when the program asked', () => {
     const t = term();
+    expect(t.bracketedPaste).toBe(false);
     expect(str(t.encodePaste('a\nb\x1bc'))).toBe('a\rb c');
+    // Safe-newlines mode collapses line breaks to spaces when bracketed paste is off, never emitting \r.
+    expect(str(t.encodePaste('a\nb\r\nc\x1bd', { safeNewlines: true }))).toBe('a b c d');
     t.writeText('\x1b[?2004h');
+    expect(t.bracketedPaste).toBe(true);
     expect(str(t.encodePaste('a\nb'))).toBe('\x1b[200~a\nb\x1b[201~');
+    expect(str(t.encodePaste('a\nb', { safeNewlines: true }))).toBe('\x1b[200~a\nb\x1b[201~');
+    t.writeText('\x1b[?2004l');
+    expect(t.bracketedPaste).toBe(false);
     t.dispose();
   });
 

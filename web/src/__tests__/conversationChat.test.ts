@@ -1002,7 +1002,7 @@ describe('the chat host’s names and limits', () => {
       expect(hasMessage(`conversation.mode.${m}`), m).toBe(true);
       if (m !== 'plan') expect(hasMessage(`conversation.plan.approve.${m}`), m).toBe(true);
     }
-    for (const code of ['busy', 'not_found', 'sleeping', 'handed_off', 'too_large', 'read_only', 'offline', 'in_terminal', 'auth_required'])
+    for (const code of ['busy', 'not_found', 'sleeping', 'handed_off', 'too_large', 'forbidden', 'offline', 'in_terminal', 'auth_required'])
       expect(hasMessage(`conversation.error.${code}`), code).toBe(true);
   });
 });

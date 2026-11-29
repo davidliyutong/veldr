@@ -34,7 +34,7 @@ export function cyclePanel(step: 1 | -1) {
   s.setPanel(pool[(at + step + pool.length) % pool.length].id);
 }
 /** Whether the page may change things. */
-const changes = () => !store().readOnly;
+const changes = () => !store().viewOnly;
 const focused = () => actions.focusedContext();
 /** Visible (non-detached) tabs of the selected workspace. */
 const tabCount = () => {
@@ -44,6 +44,32 @@ const tabCount = () => {
   const records = useDetachedTabs.getState().records;
   return c.ws.tabs.filter((tb) => !detachedRecordForTab(c.m, tb, records)).length;
 };
+/** Whether the tab bar has the settings tab (after the layout's tabs), and
+ * whether it is the tab shown; a detached window has neither. */
+const hasSettingsTab = () => !isDetachedWindow() && !!store().settingsTab;
+const settingsShown = () => !isDetachedWindow() && !!store().settingsTab?.active;
+/** The tabs of the bar: the layout's visible ones, then the settings tab. */
+const barTabCount = () => tabCount() + (hasSettingsTab() ? 1 : 0);
+
+/** Shows the tab of the bar at a position (the settings tab is the last). */
+function showBarTab(at: number) {
+  const n = tabCount();
+  if (hasSettingsTab() && at === n) store().showSettingsTab(true);
+  else if (at < n) actions.switchTab({ index: at });
+}
+
+/** Shows the next (1) or previous (-1) tab of the bar, the settings tab
+ * included, from the last to the first and back. */
+function stepTab(step: 1 | -1) {
+  if (!hasSettingsTab()) return actions.switchTab(step);
+  const c = current();
+  const n = tabCount();
+  const records = useDetachedTabs.getState().records;
+  const visible = c?.ws ? c.ws.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(c.m, tb, records)) : [];
+  const at = visible.findIndex((x) => x.i === c?.tabIndex);
+  const pos = settingsShown() ? n : Math.max(0, at);
+  showBarTab((pos + step + n + 1) % (n + 1));
+}
 /** Panes of the selected tab. */
 const paneCount = () => {
   const tab = current()?.tab;
@@ -54,7 +80,7 @@ const hasPane = () => !!focused()?.pane;
 const hasTerminal = () => !!focused()?.terminal;
 const hasTab = () => !!current()?.tab;
 const hasWorkspace = () => !!current()?.ws;
-const zoomable = () => zoomAvailable(store().readOnly);
+const zoomable = () => zoomAvailable(store().viewOnly);
 
 /** When pane.close last ran, and how soon after it another run counts as
  * the key held (the desktop app's menu repeats without saying so; the first
@@ -63,6 +89,8 @@ let lastPaneClose = 0;
 const HELD_CLOSE_MS = 600;
 /** The panes of the tab pane.close last closed a pane of. */
 let lastCloseTab: readonly string[] = [];
+/** When pane.close last closed the settings tab, or was held after it. */
+let closedSettingsAt = 0;
 
 /** Whether the focused pane is the only one of a pinned tab: pane.close
  * leaves it, so cmd+w does not close a pinned tab. */
@@ -98,11 +126,12 @@ const find = (forward: boolean) => () => {
   else if (c?.terminal) openFind(c.m, c.terminal);
 };
 
-/** tab.select1 to tab.select9; the ninth is the last tab, as in browsers. */
+/** tab.select1 to tab.select9; the ninth is the last tab, as in browsers
+ * (the settings tab, when open). */
 const selectTab: Record<string, CommandDef> = Object.fromEntries(
   [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [
     `tab.select${n}`,
-    { enabled: () => tabCount() > 1, run: () => actions.switchTab(n === 9 ? { last: true } : { index: n - 1 }) },
+    { enabled: () => barTabCount() > 1, run: () => showBarTab(n === 9 ? barTabCount() - 1 : n - 1) },
   ]),
 );
 
@@ -110,6 +139,7 @@ const selectTab: Record<string, CommandDef> = Object.fromEntries(
 export const commands: Record<string, CommandDef> = {
   'app.commandPalette': { run: () => store().setPalette?.('commands') },
   'app.keyboardShortcuts': { run: () => store().openSettings({ page: 'keys' }) },
+  // The settings tab as it was, else opened on its first page.
   'app.settings': { run: () => store().openSettings({}) },
   'app.agentAttention': { enabled: () => attentionList().length > 0, run: () => actions.openAttention() },
   'app.addMachine': { enabled: changes, run: () => store().openAddMachine(true) },
@@ -185,15 +215,17 @@ export const commands: Record<string, CommandDef> = {
     enabled: () => changes() && hasTab(),
     run: withTab((m, ws, index) => actions.startRename('tab', m, `${ws}:${index}`)),
   },
-  'tab.next': { enabled: () => tabCount() > 1, run: () => actions.switchTab(1) },
-  'tab.previous': { enabled: () => tabCount() > 1, run: () => actions.switchTab(-1) },
+  'tab.next': { enabled: () => barTabCount() > 1, run: () => stepTab(1) },
+  'tab.previous': { enabled: () => barTabCount() > 1, run: () => stepTab(-1) },
   'tab.close': {
-    enabled: () => changes() && hasTab(),
+    // The settings tab shown closes, for viewers too: it is this page's own.
+    enabled: () => settingsShown() || (changes() && hasTab()),
     run() {
       if (isDetachedWindow()) {
         closeDetachedWindow();
         return;
       }
+      if (settingsShown()) return store().openSettings(false);
       const c = actions.currentTab();
       if (c) void actions.closeTab(c.m, c.ws, c.index);
     },
@@ -285,13 +317,24 @@ export const commands: Record<string, CommandDef> = {
   },
   'pane.close': {
     // With no pane left, it closes the empty workspace. A pinned tab keeps
-    // its last pane: Close Tab closes it.
-    enabled: () => changes() && ((hasPane() && !pinnedLastPane()) || emptyWorkspace()),
+    // its last pane: Close Tab closes it. The settings tab shown, a tab
+    // without panes, closes (cmd+w, as a Mac closes its settings window).
+    enabled: () => settingsShown() || (changes() && ((hasPane() && !pinnedLastPane()) || emptyWorkspace())),
     run() {
       const c = focused();
       const now = Date.now();
       const held = now - lastPaneClose < HELD_CLOSE_MS;
       lastPaneClose = now;
+      // A held key that closed the settings tab goes no further.
+      if (settingsShown()) {
+        lastCloseTab = [];
+        closedSettingsAt = now;
+        return store().openSettings(false);
+      }
+      if (now - closedSettingsAt < HELD_CLOSE_MS) {
+        closedSettingsAt = now;
+        return;
+      }
       if (c?.pane) {
         const tab = current()?.tab;
         const panes = tab ? L.tabPanes(tab) : [];

@@ -3,13 +3,16 @@
 // files with their letter, and their folders in the color of the most
 // pressing change inside, as VS Code's explorer shows them; what git
 // ignores (and the git directory) in the muted text color, without a
-// letter, everything inside an ignored folder too.
+// letter, everything inside an ignored folder too. A repository shown only
+// as a collapsed row (or inside one) colors that row from its changes
+// counted (summaries.ts) when they are newer than its status.
 
 import type { FileDecoration } from '../files/decorations';
 import { useTree } from '../files/tree';
 import { t, type MessageKey } from '../../i18n';
 import type { StatusFile } from './api';
 import { useGit } from './state';
+import { markOfSummary, useSummaries } from './summaries';
 
 export type Mark = 'conflict' | 'deleted' | 'modified' | 'added' | 'untracked' | 'renamed';
 
@@ -51,6 +54,9 @@ export interface DecoratedRepo {
   files: readonly StatusFile[];
   /** Paths git ignores (a directory with a trailing "/"). */
   ignored?: readonly string[];
+  /** The repository's most pressing mark as the row leading to it shows
+   * it, from its changes counted (null: none), over that of files. */
+  all?: Mark | null;
 }
 
 /** A status's marks by folder (relative to the top level, '' for it):
@@ -147,7 +153,7 @@ export function decorate(repos: readonly DecoratedRepo[], dir: string, names?: (
       if (!inner || r.length > inner.root.length) inner = { root: r, repo };
     } else if (within(r, d)) {
       // A repository below dir: the entry that leads to it.
-      const all = markIndex(repo.files).all;
+      const all = repo.all !== undefined ? repo.all : markIndex(repo.files).all;
       if (all) merge(below(r, d).split('/')[0], all, false);
     }
   }
@@ -177,13 +183,27 @@ function listed(m: string, dir: string): readonly string[] {
   return (tree.dirs[dir]?.entries ?? []).map((e) => e.name);
 }
 
-/** The provider the plugin registers with the explorer. */
+const NO_FILES: readonly StatusFile[] = [];
+
+/** The provider the plugin registers with the explorer: the statuses read,
+ * and the changes counted of repositories without one or with an older
+ * one. */
 export function gitDecorations(m: string, dir: string): Record<string, FileDecoration> | undefined {
   const repos: DecoratedRepo[] = [];
-  for (const [k, s] of Object.entries(useGit.getState().repos)) {
+  const counted = useSummaries.getState().repos;
+  const statuses = useGit.getState().repos;
+  for (const [k, s] of Object.entries(statuses)) {
     const [mm, root] = k.split('\u0000');
     if (mm !== m || !s.status) continue;
-    repos.push({ root, files: s.status.files, ignored: s.status.ignored });
+    const c = counted[k];
+    const all = c && !c.error && c.at > s.readAt ? (markOfSummary(c) ?? null) : undefined;
+    repos.push({ root, files: s.status.files, ignored: s.status.ignored, all });
+  }
+  for (const [k, c] of Object.entries(counted)) {
+    const [mm, root] = k.split('\u0000');
+    if (mm !== m || statuses[k]?.status) continue;
+    const all = markOfSummary(c);
+    if (all) repos.push({ root, files: NO_FILES, all });
   }
   return repos.length ? decorate(repos, dir, () => listed(m, dir)) : undefined;
 }

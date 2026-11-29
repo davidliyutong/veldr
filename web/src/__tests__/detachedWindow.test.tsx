@@ -223,7 +223,7 @@ describe('detached tab windows', () => {
     useCodeFrames.setState({ frames: {}, shown: {}, stopped: {}, windows: {} });
     useBrowserFrames.setState({ frames: {}, shown: {}, pages: {}, nav: {}, retries: {} });
     useStore.setState({
-      readOnly: false,
+      viewOnly: false,
       machineId: 'local',
       workspaceId: 'ws1',
       order: ['local'],
@@ -548,7 +548,7 @@ describe('detached tab windows', () => {
     menuListener?.('tab.new');
     menuListener?.('app.settings');
     expect(newTabSpy).not.toHaveBeenCalled();
-    expect(useStore.getState().settings).toBeUndefined();
+    expect(useStore.getState().settingsTab).toBeUndefined();
 
     // 3. Focusing a split pane in detached window updates tab.focused without jumping layout.selected or ws.selected.
     const focused = focusPaneInLayout(getLayout(), 't3');

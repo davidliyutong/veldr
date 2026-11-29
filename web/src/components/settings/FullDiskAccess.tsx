@@ -32,16 +32,16 @@ function AccessState({ a }: { a?: Access }) {
   );
 }
 
-export function FullDiskAccess({ readOnly }: { readOnly: boolean }) {
+export function FullDiskAccess({ viewOnly }: { viewOnly: boolean }) {
   const m = useStore((s) => s.order.find((id) => s.machines[id]?.kind === 'local'));
   const privacy = desktopShell?.privacy;
-  return privacy && m ? <FullDiskAccessRow m={m} privacy={privacy} readOnly={readOnly} /> : null;
+  return privacy && m ? <FullDiskAccessRow m={m} privacy={privacy} viewOnly={viewOnly} /> : null;
 }
 
-function FullDiskAccessRow({ m, privacy, readOnly }: { m: string; privacy: DesktopPrivacy; readOnly: boolean }) {
+function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: DesktopPrivacy; viewOnly: boolean }) {
   const ready = useStore((s) => s.machines[m]?.status === 'ready');
   const busy = useStore((s) => s.hcBusy[m] === true);
-  const shown = useStore((s) => s.settings?.row === FDA_ROW);
+  const shown = useStore((s) => s.settingsTab?.view.row === FDA_ROW);
   const [state, setState] = useState<PrivacyState>();
   // Bumped to read the state again after a restart.
   const [asked, setAsked] = useState(0);
@@ -95,7 +95,7 @@ function FullDiskAccessRow({ m, privacy, readOnly }: { m: string; privacy: Deskt
             {filesDenied && <div className="setting-desc">{t('fda.afterFiles', { app: APP_NAME })}</div>}
             <div className="setting-control row-gap">
               {terminalsDenied && (
-                <button disabled={!ready || readOnly || busy} onClick={() => void restart()}>
+                <button disabled={!ready || viewOnly || busy} onClick={() => void restart()}>
                   {t('menu.restartCore')}
                 </button>
               )}

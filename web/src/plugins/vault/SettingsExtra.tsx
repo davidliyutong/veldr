@@ -10,18 +10,18 @@ import { BiometricsSettings } from './Biometrics';
 import { openVaultExport, openVaultImport } from './dialogs';
 import './vault.css';
 
-export function VaultSettingsExtra({ readOnly }: PluginSettingsProps) {
+export function VaultSettingsExtra({ viewOnly }: PluginSettingsProps) {
   const status = useVault((s) => s.status);
   const error = useVault((s) => s.error);
   const count = useVault((s) => s.variables.length);
   useEffect(() => void loadVault(), []);
   // A new vault has no passphrase yet: nothing to export, nothing to seal
   // an import with.
-  const usable = !!status && !status.setup && !readOnly;
-  const note = readOnly ? t('vault.readOnly') : error ? loadErrorText(error) : status?.setup ? t('vault.settings.setup') : '';
+  const usable = !!status && !status.setup && !viewOnly;
+  const note = viewOnly ? t('vault.viewOnly') : error ? loadErrorText(error) : status?.setup ? t('vault.settings.setup') : '';
   return (
     <>
-      <BiometricsSettings readOnly={readOnly} />
+      <BiometricsSettings viewOnly={viewOnly} />
       <div className="setting" data-vault-files>
         <h4 className="settings-group">{t('vault.settings.files')}</h4>
         <div className="setting-control row-gap">

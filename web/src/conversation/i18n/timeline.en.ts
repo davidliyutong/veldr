@@ -46,7 +46,7 @@ export const timelineEn = {
   'conversation.ask.ended': 'The turn ended before an answer.',
   'conversation.ask.superseded': 'Superseded by a newer message.',
   'conversation.ask.stale': 'No longer waiting for an answer.',
-  'conversation.ask.readOnly': 'Waiting for an answer; this window is read-only.',
+  'conversation.ask.viewOnly': 'Waiting for an answer; this window is view only.',
   // A plan's approval.
   'conversation.plan.heading': '{agent} has a plan',
   'conversation.plan.approve.default': 'Approve, then ask before edits',

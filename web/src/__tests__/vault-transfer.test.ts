@@ -69,7 +69,7 @@ describe('vault files and choices', () => {
     useVault.setState({ status: undefined, variables: [], log: [], requests: {}, error: undefined, session: false });
     useVaultDialog.setState({ dialog: undefined });
     useStore.setState({
-      readOnly: false,
+      viewOnly: false,
       order: ['local', 'gpu'],
       machines: { local: { label: 'This Mac', kind: 'local' }, gpu: { label: 'GPU box' } } as never,
     });
@@ -305,7 +305,7 @@ describe('vault files and choices', () => {
     expect(vaultPlugin.settings).toEqual({ section: 'vault', extra: VaultSettingsExtra });
     vaultStatus = { mode: 'passphrase', locked: true };
     await act(async () =>
-      root.render(createElement('div', null, createElement(VaultSettingsExtra, { readOnly: false }), createElement(VaultDialogs))),
+      root.render(createElement('div', null, createElement(VaultSettingsExtra, { viewOnly: false }), createElement(VaultDialogs))),
     );
     await flush();
     const button = (a: string) => host.querySelector<HTMLButtonElement>(`[data-vault-files] [data-action="${a}"]`)!;
@@ -319,14 +319,14 @@ describe('vault files and choices', () => {
     await act(async () => button('import').click());
     expect(useVaultDialog.getState().dialog).toEqual({ kind: 'import' });
     act(() => useVaultDialog.setState({ dialog: undefined }));
-    // Read-only: both disabled, and said.
-    await act(async () => root.render(createElement(VaultSettingsExtra, { readOnly: true })));
+    // View only: both disabled, and said.
+    await act(async () => root.render(createElement(VaultSettingsExtra, { viewOnly: true })));
     await flush();
     expect(button('import').disabled && button('export').disabled).toBe(true);
-    expect(host.querySelector('[data-vault-files] [data-note]')?.textContent).toBe(t('vault.readOnly'));
+    expect(host.querySelector('[data-vault-files] [data-note]')?.textContent).toBe(t('vault.viewOnly'));
     // A vault without a passphrase yet: nothing to do here.
     vaultStatus = { mode: '', locked: false, setup: true };
-    await act(async () => root.render(createElement(VaultSettingsExtra, { readOnly: false })));
+    await act(async () => root.render(createElement(VaultSettingsExtra, { viewOnly: false })));
     await act(async () => loadVault());
     expect(button('import').disabled).toBe(true);
     expect(host.querySelector('[data-vault-files] [data-note]')?.textContent).toBe(t('vault.settings.setup'));

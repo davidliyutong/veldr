@@ -379,7 +379,7 @@ describe('usage panel and status item', () => {
       if (String(url).startsWith('/api/p/usage')) return new Response(JSON.stringify(useUsage.getState().snapshot ?? snapshot([])));
       return new Response('{}', { status: 404 });
     });
-    useSettings.setState({ values: {}, readOnly: false });
+    useSettings.setState({ values: {}, viewOnly: false });
     useUsage.setState({ snapshot: undefined, cost: undefined });
     storage.remove(COLLAPSED_ACCOUNTS_KEY);
     setView({ tab: 'overview', remaining: false, costDays: 30, metric: 'spend' });

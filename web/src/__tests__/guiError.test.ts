@@ -59,7 +59,7 @@ describe('display error', () => {
     const buttons = [...host.querySelectorAll<HTMLButtonElement>('.gui-error-actions button')];
     expect(buttons).toHaveLength(3);
     act(() => buttons[1].click());
-    expect(useStore.getState().settings?.page).toBe('gui');
+    expect(useStore.getState().settingsTab?.view.page).toBe('gui');
     expect(host.querySelector('.gui-error')).toBeNull();
   });
 

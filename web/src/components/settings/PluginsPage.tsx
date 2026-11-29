@@ -1,7 +1,7 @@
-// The settings dialog's Plugins page: every plugin of the app with what it
+// The settings tab's Plugins page: every plugin of the app with what it
 // does and its switch (its enable setting); parts of the app that are
 // always on say so. A plugin with settings of its own has a button that
-// opens their page, which the dialog lists under the plugins; that page
+// opens their page, which the tab lists under the plugins; that page
 // starts with the plugin and its switch (PluginHeader) and says when the
 // plugin is off. A switch whose setting machines can have of their own
 // (program windows) sets the value of every machine without one, and says
@@ -17,7 +17,7 @@ import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 
 /** A plugin's switch (this kind of client's enable setting), or "Always on". */
-function PluginSwitch({ p, readOnly, onError }: { p: PluginDef; readOnly: boolean; onError(e: string | undefined): void }) {
+function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolean; onError(e: string | undefined): void }) {
   const values = useSettings((s) => s.values);
   const client = useSettings((s) => s.client);
   if (!enableSetting(p, client)) return <span className="muted small">{t('plugins.page.always')}</span>;
@@ -26,7 +26,7 @@ function PluginSwitch({ p, readOnly, onError }: { p: PluginDef; readOnly: boolea
       <input
         type="checkbox"
         checked={pluginSwitch(p, values, client)}
-        disabled={readOnly}
+        disabled={viewOnly}
         aria-label={t(p.title)}
         onChange={async (e) => {
           onError(undefined);
@@ -58,7 +58,7 @@ function SwitchNotes({ p }: { p: PluginDef }) {
 
 /** The plugin, its description and switch: the top of its settings page;
  * says when it is off. */
-export function PluginHeader({ p, readOnly, withSwitch = true }: { p: PluginDef; readOnly: boolean; withSwitch?: boolean }) {
+export function PluginHeader({ p, viewOnly, withSwitch = true }: { p: PluginDef; viewOnly: boolean; withSwitch?: boolean }) {
   const values = useSettings((s) => s.values);
   const client = useSettings((s) => s.client);
   const [error, setError] = useState<string>();
@@ -73,7 +73,7 @@ export function PluginHeader({ p, readOnly, withSwitch = true }: { p: PluginDef;
           {p.description && <div className="muted small">{t(p.description)}</div>}
           {withSwitch && <SwitchNotes p={p} />}
         </div>
-        {withSwitch && <PluginSwitch p={p} readOnly={readOnly} onError={setError} />}
+        {withSwitch && <PluginSwitch p={p} viewOnly={viewOnly} onError={setError} />}
       </div>
       {!on && <p className="callout warning small plugin-off">{t('plugins.page.off', { plugin: t(p.title) })}</p>}
       {error && <p className="error small">{error}</p>}
@@ -81,7 +81,7 @@ export function PluginHeader({ p, readOnly, withSwitch = true }: { p: PluginDef;
   );
 }
 
-export function PluginsPage({ readOnly, onOpen }: { readOnly: boolean; onOpen?(page: string): void }) {
+export function PluginsPage({ viewOnly, onOpen }: { viewOnly: boolean; onOpen?(page: string): void }) {
   const list = usePluginList((s) => s.list);
   const defs = useSettings((s) => s.defs);
   const sections = useSettings((s) => s.sections);
@@ -112,7 +112,7 @@ export function PluginsPage({ readOnly, onOpen }: { readOnly: boolean; onOpen?(p
                 <SettingsIcon />
               </button>
             )}
-            <PluginSwitch p={p} readOnly={readOnly} onError={setError} />
+            <PluginSwitch p={p} viewOnly={viewOnly} onError={setError} />
           </div>
         );
       })}

@@ -2,15 +2,23 @@
 // repositories of the directories the file explorer shows (so its rows are
 // colored by their changes, as in VS Code, with the Git panel closed) and of
 // the files editors show, whose gutters compare the text with the index's
-// (the editor's quick diff). Leases watch only while the plugin is on.
+// (the editor's quick diff). A repository a shown directory is in is
+// watched; one the explorer shows only as a collapsed row (or inside one),
+// nested in a repository or below a folder in none (~/Projects), has its
+// changes counted every so often instead (summaries.ts). Leases watch only
+// while the plugin is on.
 
+import { t } from '../../i18n';
+import { baseName, parentOf, relativePath } from '../../lib/paths';
 import { useSettings } from '../../settings';
 import { isPluginOn, usePluginList } from '../registry';
-import { useShownDirs } from '../files/decorations';
+import { onExplorerRefresh, setTreeNote, useShownDirs } from '../files/decorations';
 import { registerQuickDiff } from '../files/quickDiff';
-import { gitApi, limitGitRead, noRepo } from './api';
+import { excluded, useTree } from '../files/tree';
+import { gitApi, isAbortError, limitGitRead, noRepo, unknownAction } from './api';
 import { openDiff } from './ops';
 import { onForgetRepos, repoKey, RETRY_MS, seedRepoInfo, useGit, watchRepo } from './state';
+import { followSummaries, onSummariesUnsupported, refreshSummaries, summariesSupported, UNSUPPORTED_MS } from './summaries';
 
 /** How long a directory known not to be in a repository is not asked again. */
 export const NOT_REPO_MS = 60_000;
@@ -26,7 +34,7 @@ interface PendingRepo {
   ac: AbortController;
 }
 
-const known = new Map<string, { root?: string; nested?: string[]; at: number; pending?: PendingRepo }>();
+const known = new Map<string, { root?: string; nested?: string[]; nestedTruncated?: boolean; at: number; pending?: PendingRepo }>();
 onForgetRepos(() => {
   for (const c of known.values()) c.pending?.ac.abort();
   known.clear();
@@ -89,7 +97,7 @@ export function repoOf(m: string, dir: string, signal?: AbortSignal): Promise<st
   pending.promise = limitGitRead(m, () => gitApi.repo(m, dir, ac.signal), ac.signal).then(
     (info) => {
       if (known.get(key)?.pending === pending && !ac.signal.aborted) {
-        known.set(key, { root: info.root, nested: info.nested, at: Date.now() });
+        known.set(key, { root: info.root, nested: info.nested, nestedTruncated: info.nestedTruncated, at: Date.now() });
         seedRepoInfo(m, info);
       }
       return info.root as string | undefined;
@@ -110,18 +118,83 @@ export function repoOf(m: string, dir: string, signal?: AbortSignal): Promise<st
   return awaitRepo(key, pending, signal);
 }
 
+/** How long the repositories found below a directory in none are kept. */
+export const REPOS_MS = NOT_REPO_MS;
+/** The directories whose repositories below are kept at most. */
+const MAX_BELOW = 256;
+
+interface Below {
+  repos: readonly string[];
+  truncated: boolean;
+  at: number;
+}
+const NONE_BELOW: Below = { repos: [], truncated: false, at: 0 };
+/** The repositories below directories in none, by machine, directory and
+ * whether dot directories were searched. */
+const belowCache = new Map<string, Below>();
+/** Machines whose agent cannot search (an earlier release), since when. */
+const noRepos = new Map<string, number>();
+onForgetRepos(() => {
+  belowCache.clear();
+  noRepos.clear();
+});
+
+/** The repositories below dir of m, a directory in none (hidden: also
+ * below dot directories), kept for REPOS_MS: none when the directory is
+ * gone or the machine's agent cannot search (an earlier release,
+ * remembered for UNSUPPORTED_MS). Other failures (offline, busy) reject
+ * and are not remembered. */
+export async function reposBelow(m: string, dir: string, hidden: boolean, signal?: AbortSignal): Promise<Below> {
+  const key = `${m}\u0000${dir}\u0000${hidden ? 1 : 0}`;
+  const c = belowCache.get(key);
+  if (c && Date.now() - c.at < REPOS_MS) return c;
+  const since = noRepos.get(m);
+  if (since !== undefined && Date.now() - since < UNSUPPORTED_MS) return NONE_BELOW;
+  const remember = (b: Below) => {
+    belowCache.delete(key);
+    belowCache.set(key, b);
+    while (belowCache.size > MAX_BELOW) belowCache.delete(belowCache.keys().next().value!);
+    return b;
+  };
+  try {
+    const r = await limitGitRead(m, () => gitApi.repos(m, dir, { hidden, signal }), signal);
+    return remember({ repos: Array.isArray(r?.repos) ? r.repos : [], truncated: !!r?.truncated, at: Date.now() });
+  } catch (e) {
+    if (isAbortError(e) || signal?.aborted) throw e;
+    if (unknownAction(e)) {
+      noRepos.set(m, Date.now());
+      return NONE_BELOW;
+    }
+    if (noRepo(e)) return remember({ ...NONE_BELOW, at: Date.now() });
+    throw e;
+  }
+}
+
+/** What a lease found: the repository its directory is in (watched) with
+ * those nested in it, or those below it when it is in none; a search that
+ * stopped at its bounds, where and with how many found. */
+interface Found {
+  root?: string;
+  below: readonly string[];
+  truncated?: { at: string; n: number };
+}
+
 /** A lease on a directory's repository: watched while the lease is held
  * and the plugin is on; a directory that could not be asked is asked
- * again after RETRY_MS. */
+ * again after RETRY_MS. An explorer's lease also finds the repositories
+ * below its directory (plan), and asks again every NOT_REPO_MS while its
+ * directory is in none. */
 interface Lease {
   m: string;
   dir: string;
+  explorer: boolean;
   /** Bumped when the lease starts or stops: answers for an earlier start
    * are dropped. */
   gen: number;
   ac?: AbortController;
   stop?: () => void;
   timer?: ReturnType<typeof setTimeout>;
+  found?: Found;
 }
 const leases = new Set<Lease>();
 /** Whether the plugin is on, as the leases last saw it (sync). */
@@ -130,19 +203,41 @@ let on = false;
 function begin(l: Lease) {
   const gen = ++l.gen;
   l.ac?.abort();
+  clearTimeout(l.timer);
   const ac = new AbortController();
   l.ac = ac;
+  const again = (ms: number) => {
+    if (l.gen === gen && !ac.signal.aborted) l.timer = setTimeout(() => l.gen === gen && begin(l), ms);
+  };
+  const found = (f: Found | undefined) => {
+    l.found = f;
+    replan();
+  };
   repoOf(l.m, l.dir, ac.signal).then(
     (root) => {
-      if (l.gen !== gen || !root) return;
-      const c = known.get(`${l.m}\u0000${l.dir}`);
-      const roots = [root, ...(c?.nested ?? [])];
-      const stops = [...new Set(roots)].map((r) => watchRepo(l.m, r));
-      l.stop = () => stops.forEach((s) => s());
+      if (l.gen !== gen) return;
+      if (root) {
+        if (!l.stop || l.found?.root !== root) {
+          l.stop?.();
+          l.stop = watchRepo(l.m, root);
+        }
+        const c = known.get(`${l.m}\u0000${l.dir}`);
+        const nested = c?.nested ?? [];
+        return found({ root, below: nested, truncated: c?.nestedTruncated ? { at: root, n: nested.length } : undefined });
+      }
+      l.stop?.();
+      l.stop = undefined;
+      if (!l.explorer) return found(undefined);
+      reposBelow(l.m, l.dir, !!useTree.getState().hidden, ac.signal).then(
+        (b) => {
+          if (l.gen !== gen) return;
+          found({ below: b.repos, truncated: b.truncated ? { at: l.dir, n: b.repos.length } : undefined });
+          again(NOT_REPO_MS);
+        },
+        () => again(RETRY_MS),
+      );
     },
-    () => {
-      if (l.gen === gen && !ac.signal.aborted) l.timer = setTimeout(() => l.gen === gen && begin(l), RETRY_MS);
-    },
+    () => again(RETRY_MS),
   );
 }
 
@@ -153,10 +248,14 @@ function end(l: Lease) {
   clearTimeout(l.timer);
   l.stop?.();
   l.stop = undefined;
+  if (l.found) {
+    l.found = undefined;
+    replan();
+  }
 }
 
-function lease(m: string, dir: string): () => void {
-  const l: Lease = { m, dir, gen: 0 };
+function lease(m: string, dir: string, explorer = false): () => void {
+  const l: Lease = { m, dir, explorer, gen: 0 };
   leases.add(l);
   if (on) begin(l);
   return () => {
@@ -187,6 +286,64 @@ export function leaseCount(): { held: number; watching: number } {
   return { held: leases.size, watching };
 }
 
+/** Repositories watched in place of summaries, on a machine whose agent
+ * cannot count them (an earlier release). */
+const stand = new Map<string, () => void>();
+let planned = false;
+/** Plans the explorer's repositories again, once what changed settled. */
+function replan() {
+  if (planned) return;
+  planned = true;
+  queueMicrotask(plan);
+}
+
+/**
+ * The explorer's repositories. Each repository a shown directory is in is
+ * watched (the directory's lease). One found below a shown directory (a
+ * nested repository, or one below a directory in none) that no shown
+ * directory is in shows as a collapsed row or inside one: its changes are
+ * counted (summaries.ts), or it is watched where the machine cannot count.
+ * The shallowest search that stopped at its bounds is said under the
+ * rows.
+ */
+function plan() {
+  planned = false;
+  const m = useShownDirs.getState().m;
+  const tree = useTree.getState();
+  const dirs = new Set<string>();
+  const watched = new Set<string>();
+  const found = new Set<string>();
+  let cut: Found['truncated'];
+  for (const l of leases) {
+    if (!l.explorer || l.m !== m) continue;
+    dirs.add(l.dir);
+    if (!l.found) continue;
+    if (l.found.root) watched.add(l.found.root);
+    for (const r of l.found.below) found.add(r);
+    const t = l.found.truncated;
+    if (t && (!cut || t.at.length < cut.at.length)) cut = t;
+  }
+  const collapsed: string[] = [];
+  for (const r of found) {
+    if (dirs.has(r) || watched.has(r)) continue;
+    // The innermost shown directory it is below, and its row there.
+    let d = parentOf(r);
+    while (!dirs.has(d) && d !== '/') d = parentOf(d);
+    if (!dirs.has(d)) continue;
+    const row = relativePath(d, r).split('/')[0];
+    if ((!tree.hidden && row.startsWith('.')) || excluded(tree.exclude, row)) continue;
+    collapsed.push(r);
+  }
+  collapsed.sort();
+  const count = !m || summariesSupported(m);
+  followSummaries(m, count ? collapsed : []);
+  const standing = new Set(m && !count ? collapsed.map((r) => repoKey(m, r)) : []);
+  for (const [k, stop] of stand) if (!standing.has(k)) (stop(), stand.delete(k));
+  if (m && !count) for (const r of collapsed) if (!stand.has(repoKey(m, r))) stand.set(repoKey(m, r), watchRepo(m, r));
+  setTreeNote('git', m && cut ? t('git.explorer.reposTruncated', { n: cut.n, folder: baseName(cut.at) }) : undefined);
+}
+onSummariesUnsupported(replan);
+
 // The explorer's directories: a lease per directory shown.
 const shown = new Map<string, () => void>();
 useShownDirs.subscribe(({ m, dirs }) => {
@@ -195,8 +352,29 @@ useShownDirs.subscribe(({ m, dirs }) => {
   for (const k of want) {
     if (shown.has(k)) continue;
     const [mm, d] = k.split('\u0000');
-    shown.set(k, lease(mm, d));
+    shown.set(k, lease(mm, d, true));
   }
+  replan();
+});
+
+/** Looks again below the explorer's directories in no repository. */
+function lookBelow() {
+  if (on) for (const l of leases) if (l.explorer && !l.found?.root) begin(l);
+}
+
+// Dot directories shown or hidden: searched below again, rows shown again.
+useTree.subscribe((st, prev) => {
+  if (st.hidden !== prev.hidden) lookBelow();
+  if (st.hidden !== prev.hidden || st.exclude !== prev.exclude) replan();
+});
+
+// The explorer's Refresh: the directories in none are asked again, the
+// collapsed repositories counted again.
+onExplorerRefresh(() => {
+  belowCache.clear();
+  for (const [k, c] of known) if (!c.root && !c.pending) known.delete(k);
+  lookBelow();
+  refreshSummaries();
 });
 
 const originals = new Map<string, Promise<string | undefined>>();

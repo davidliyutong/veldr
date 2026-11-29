@@ -32,7 +32,7 @@ export function ScratchPane({ m, pane, view, focused, shown = true }: PaneViewPr
   const ed = useRef<{ editor: CodeEditor; monaco: Monaco }>(undefined);
   const [wrap, setWrap] = useState(true);
   const [empty, setEmpty] = useState(() => !scratchText(m, id));
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const focusedRef = useRef(focused && shown);
   focusedRef.current = focused && shown;
 
@@ -55,7 +55,7 @@ export function ScratchPane({ m, pane, view, focused, shown = true }: PaneViewPr
     void (async () => {
       const el = host.current;
       if (!el) return;
-      created = await createEditor(el, { wordWrap: 'on', readOnly: useStore.getState().readOnly });
+      created = await createEditor(el, { wordWrap: 'on', readOnly: useStore.getState().viewOnly }, 'scratch');
       if (cancelled) {
         created.editor.dispose();
         return;
@@ -108,7 +108,7 @@ export function ScratchPane({ m, pane, view, focused, shown = true }: PaneViewPr
     if (focused && shown) ed.current?.editor.focus();
   }, [focused, shown]);
   useEffect(() => ed.current?.editor.updateOptions({ wordWrap: wrap ? 'on' : 'off' }), [wrap]);
-  useEffect(() => ed.current?.editor.updateOptions({ readOnly }), [readOnly]);
+  useEffect(() => ed.current?.editor.updateOptions({ readOnly: viewOnly }), [viewOnly]);
 
   const save = () => {
     flush.current();
@@ -139,7 +139,7 @@ export function ScratchPane({ m, pane, view, focused, shown = true }: PaneViewPr
         >
           <WrapText />
         </button>
-        {!readOnly && (
+        {!viewOnly && (
           <button
             type="button"
             className="icon"

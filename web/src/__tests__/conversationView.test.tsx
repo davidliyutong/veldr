@@ -38,7 +38,7 @@ import { t } from '../i18n';
 
 class FakeSource implements ChatSource {
   id?: string;
-  readOnly?: boolean;
+  viewOnly?: boolean;
   events: SourceEvent[] = [];
   subs = new Set<(ev: SourceEvent) => void>();
   send = vi.fn(async (_content: ContentBlock[], _clientId: string) => {});
@@ -737,7 +737,7 @@ describe('the conversation view’s composer', () => {
     for (const [code, message] of [
       ['busy', t('conversation.error.busy', { agent: 'Claude Code' })],
       ['offline', t('conversation.error.offline')],
-      ['read_only', t('conversation.error.read_only')],
+      ['forbidden', t('conversation.error.forbidden')],
       ['too_large', t('conversation.error.too_large')],
       ['some_other', t('conversation.sendFailed')],
       [undefined, t('conversation.sendFailed')],
@@ -754,13 +754,13 @@ describe('the conversation view’s composer', () => {
 
   it('is read-only, every control disabled, when the view or the source says so', async () => {
     const s = new FakeSource();
-    await show(s, { readOnly: true });
+    await show(s, { viewOnly: true });
     const ta = q<HTMLTextAreaElement>('textarea')!;
     expect(ta.disabled).toBe(true);
-    expect(ta.placeholder).toBe(t('conversation.composer.readOnly'));
+    expect(ta.placeholder).toBe(t('conversation.composer.viewOnly'));
     expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(true);
     const ro = new FakeSource();
-    ro.readOnly = true;
+    ro.viewOnly = true;
     await show(ro);
     expect(q<HTMLTextAreaElement>('textarea')!.disabled).toBe(true);
     await show(s);
@@ -863,7 +863,7 @@ describe('the conversation view’s composer', () => {
     await show(s, { ref });
     act(() => ref.current!.focus());
     expect(document.activeElement).toBe(q('textarea'));
-    await show(s, { ref, readOnly: true });
+    await show(s, { ref, viewOnly: true });
     act(() => ref.current!.focus());
     expect(document.activeElement).toBe(q('[role="log"]'));
   });
@@ -1290,9 +1290,9 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     await emit(s, { seq: next(), t: 'state', state: 'working' });
     expect(q('.conv-user-actions')).toBeNull();
 
-    // Hidden when readOnly.
+    // Hidden when viewOnly.
     await emit(s, { seq: next(), t: 'state', state: 'idle' });
-    await show(s, { onFork, readOnly: true });
+    await show(s, { onFork, viewOnly: true });
     expect(q('.conv-user-actions')).toBeNull();
   });
 

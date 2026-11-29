@@ -50,7 +50,7 @@ function tell(m: string, chat: string, seq: number, tries: number) {
       setTimeout(
         () => {
           retries.delete(k);
-          if (told.get(k) === seq && !useStore.getState().readOnly) tell(m, chat, seq, tries + 1);
+          if (told.get(k) === seq && !useStore.getState().viewOnly) tell(m, chat, seq, tries + 1);
         },
         Math.min(SEEN_RETRY_MS * 2 ** tries, SEEN_RETRY_MAX_MS),
       ),
@@ -85,7 +85,7 @@ export const chatViewStatus: ViewStatusDef = {
   seen(m, view) {
     const chat = chatRef(view).chat;
     const st = chat ? useChats.getState().states[m]?.[chat] : undefined;
-    if (!chat || !st || st.status !== 'done' || useStore.getState().readOnly) return;
+    if (!chat || !st || st.status !== 'done' || useStore.getState().viewOnly) return;
     const k = `${m}\n${chat}`;
     if ((told.get(k) ?? -1) >= st.seq) return;
     told.set(k, st.seq);

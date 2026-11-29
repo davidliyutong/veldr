@@ -75,7 +75,7 @@ it('draws only the message a chunk changed', async () => {
   await act(async () => emit(say(3, ' and more', 'b')));
   await settle();
   expect(rendered).toEqual(['first', 'second', 'second and more']);
-  await act(async () => root.render(createElement(Conversation, { ...props, readOnly: true })));
+  await act(async () => root.render(createElement(Conversation, { ...props, viewOnly: true })));
   expect(rendered).toHaveLength(3);
   expect(Array.from(host.querySelectorAll('.md-mock')).map((e) => e.textContent)).toEqual(['first', 'second and more']);
 });

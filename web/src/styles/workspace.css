@@ -262,6 +262,11 @@
   overflow: hidden;
   background: var(--line);
 }
+/* Under the settings tab: mounted, not shown (its slots take VS Code's and
+   the browser's windows off screen). */
+.tab-panes[hidden] {
+  display: none;
+}
 .pane {
   position: absolute;
   display: flex;

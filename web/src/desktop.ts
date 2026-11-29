@@ -49,7 +49,7 @@ export function runMenuCommand(command: string) {
  * Pane and Close Tab, which close it. */
 export function disabledCommands(): string[] {
   const s = useStore.getState();
-  const dialog = !!(s.settings || s.palette || s.addMachine || s.auth || useDialog.getState().current);
+  const dialog = !!(s.palette || s.addMachine || s.auth || useDialog.getState().current);
   return useKeys
     .getState()
     .commands.filter((c) => !(dialog && CLOSE_COMMANDS.has(c.id)) && ((dialog && !applies(c.when, 'dialog')) || !commandEnabled(c.id)))

@@ -233,7 +233,7 @@ describe('a terminal’s pane', () => {
         address: 't1',
         connection: link,
         onConnection: () => () => {},
-        readOnly: () => false,
+        viewOnly: () => false,
         appKey: () => false,
         activate: () => {},
         linkContext: () => ({ m: 'a', pane: 't1' }),
@@ -496,7 +496,7 @@ describe('a terminal’s pane', () => {
       const history = Array.from({ length: 80 }, (_, i) => `h${i + 1}`);
       const screen = [...Array.from({ length: 23 }, (_, i) => `s${i + 1}`), '$ '];
       setPrelude('a', 't1', enc(paint(history, screen, 24, { end: false })), 'NOTE', { cols: 80, rows: 24 });
-      const { p } = pane(640, 384, { readOnly: () => true });
+      const { p } = pane(640, 384, { viewOnly: () => true });
       await loadEmulator();
       expect(link.attaches[0]).toMatchObject({ observe: true });
       // The terminal's own grid, then its paint at that grid.
@@ -761,7 +761,7 @@ describe('a terminal’s pane', () => {
     });
 
     it('read-only: refused', async () => {
-      const { host, target } = await attachedPane({ readOnly: () => true });
+      const { host, target } = await attachedPane({ viewOnly: () => true });
       const dt = rows('a', ['/home/u/a.txt']);
       expect(fire(host, 'dragover', dt).defaultPrevented).toBe(false);
       expect(target).toHaveBeenLastCalledWith(undefined);

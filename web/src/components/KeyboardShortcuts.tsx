@@ -109,7 +109,7 @@ export function useTableWindow(table: RefObject<HTMLElement | null>, entries: re
   return { from, to, before: offsets[from], after: offsets[entries.length] - offsets[to] };
 }
 
-export function KeyboardShortcuts({ query, readOnly, embedded }: { query: string; readOnly: boolean; embedded?: boolean }) {
+export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string; viewOnly: boolean; embedded?: boolean }) {
   const k = useKeys();
   const [error, setError] = useState<string>();
   const [recording, setRecording] = useState<Recording>();
@@ -147,10 +147,10 @@ export function KeyboardShortcuts({ query, readOnly, embedded }: { query: string
   };
   const changed = (id: string) => k.user.some((r) => r.command === id || r.command === `-${id}`);
   const menu = (id: string, keys: string[]): MenuEntry[] => [
-    { label: t('keys.change'), disabled: readOnly, run: () => setRecording({ command: id, replace: true }) },
-    { label: t('keys.add'), disabled: readOnly, run: () => setRecording({ command: id, replace: false }) },
-    { label: t('keys.removeAll'), disabled: readOnly || keys.length === 0, run: () => void save(rulesFor(k.user, k.defaults, id, [])) },
-    { label: t('keys.reset'), disabled: readOnly || !changed(id), run: () => void save(resetRules(k.user, id)) },
+    { label: t('keys.change'), disabled: viewOnly, run: () => setRecording({ command: id, replace: true }) },
+    { label: t('keys.add'), disabled: viewOnly, run: () => setRecording({ command: id, replace: false }) },
+    { label: t('keys.removeAll'), disabled: viewOnly || keys.length === 0, run: () => void save(rulesFor(k.user, k.defaults, id, [])) },
+    { label: t('keys.reset'), disabled: viewOnly || !changed(id), run: () => void save(resetRules(k.user, id)) },
     'sep',
     { label: t('keys.copyId'), run: () => void navigator.clipboard?.writeText(id).catch(() => {}) },
   ];
@@ -215,7 +215,7 @@ export function KeyboardShortcuts({ query, readOnly, embedded }: { query: string
               data-entry={c.id}
               title={c.id}
               onDoubleClick={(e) =>
-                !readOnly && !(e.target as HTMLElement).closest('button') && setRecording({ command: c.id, replace: true })
+                !viewOnly && !(e.target as HTMLElement).closest('button') && setRecording({ command: c.id, replace: true })
               }
               onContextMenu={(e) => openMenu(e, menu(c.id, keys))}
             >
@@ -235,7 +235,7 @@ export function KeyboardShortcuts({ query, readOnly, embedded }: { query: string
                           </span>
                         )}
                         <kbd>{keyLabel(key)}</kbd>
-                        {!readOnly && (
+                        {!viewOnly && (
                           <button
                             className="icon key-remove"
                             title={t('keys.remove')}
@@ -266,7 +266,7 @@ export function KeyboardShortcuts({ query, readOnly, embedded }: { query: string
                     }}
                   />
                 ) : (
-                  !readOnly && (
+                  !viewOnly && (
                     <button className="icon key-add" title={t('keys.add')} onClick={() => setRecording({ command: c.id, replace: false })}>
                       <Plus />
                     </button>
@@ -275,7 +275,7 @@ export function KeyboardShortcuts({ query, readOnly, embedded }: { query: string
               </span>
               <span className="keys-source muted small" role="cell">
                 {user ? t('keys.sourceUser') : keys.length ? t('keys.sourceDefault') : ''}
-                {!readOnly && user && (
+                {!viewOnly && user && (
                   <button className="icon" title={t('keys.reset')} onClick={() => void save(resetRules(k.user, c.id))}>
                     <RotateCcw />
                   </button>
@@ -287,7 +287,7 @@ export function KeyboardShortcuts({ query, readOnly, embedded }: { query: string
         {win.after > 0 && <div aria-hidden style={{ height: win.after }} />}
         {commands.length === 0 && <p className="muted pad">{t('settings.noMatch')}</p>}
       </div>
-      {!embedded && !readOnly && <p className="muted small">{t('keys.hint')}</p>}
+      {!embedded && !viewOnly && <p className="muted small">{t('keys.hint')}</p>}
     </section>
   );
 }

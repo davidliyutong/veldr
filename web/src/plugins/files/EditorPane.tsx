@@ -10,7 +10,7 @@
 // text has no unsaved changes, a change on disk loads it again by itself, as
 // an edit that undo takes back; typing meanwhile keeps the text and offers the
 // change. Binary files, text that is not UTF-8 and files over MAX_SIZE offer a
-// download; a UTF-8 byte order mark is kept. Read-only mode edits nothing.
+// download; a UTF-8 byte order mark is kept. A view-only page edits nothing.
 //
 // Loaded files are cached (fileCache.ts) and kept panes stay mounted across
 // tab switches (keptPanes.ts) so returning to an already-opened file never
@@ -299,13 +299,13 @@ export function EditorPane(props: PaneViewProps) {
  * preview (the pane's header has the file's name and path). */
 function EditorBar({ m, pane, view, children }: Pick<PaneViewProps, 'm' | 'pane' | 'view'> & { children?: React.ReactNode }) {
   const path = String(view.path ?? '');
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   // Whether the pane's menus offer Reveal in Finder.
   useEffect(() => loadRevealable(m), [m]);
   return (
     <div className="files-editor-bar">
       {children}
-      {view.preview === true && !readOnly && (
+      {view.preview === true && !viewOnly && (
         <button className="icon" title={t('files.keep')} aria-label={t('files.keep')} onClick={() => keepEditor(m, pane)}>
           <Pin />
         </button>
@@ -550,7 +550,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const path = String(view.path ?? '');
   const isMarkdown = isMarkdownPath(path);
   const hasLineTarget = typeof view.line === 'number' && view.line > 0;
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const wordWrap = useWordWrap();
   const wordWrapRef = useRef(wordWrap);
   wordWrapRef.current = wordWrap;
@@ -561,7 +561,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const [mixed, setMixed] = useState(false);
   /** The text as loaded or saved, whose line endings a save keeps. */
   const raw = useRef('');
-  const locked = readOnly || (mixed && eolMode === 'readOnly');
+  const locked = viewOnly || (mixed && eolMode === 'readOnly');
   const rootRef = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
@@ -973,7 +973,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     (async () => {
       try {
         created = await createEditor(el, {
-          readOnly: useStore.getState().readOnly,
+          readOnly: useStore.getState().viewOnly,
           wordWrap: wordWrapRef.current ? 'on' : 'off',
         });
       } catch (err) {
@@ -1291,7 +1291,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         <button className="icon" title={t('files.revert')} aria-label={t('files.revert')} onClick={() => void reload()}>
           <RotateCcw />
         </button>
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon"
             title={t('files.save')}

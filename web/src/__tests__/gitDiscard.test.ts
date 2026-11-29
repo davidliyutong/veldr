@@ -77,7 +77,7 @@ describe('discarding files', () => {
     hub.machine('m', [], JSON.parse(JSON.stringify(LAYOUT)));
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     s.selectMachine('m');
     hub.model.subscribe('m');

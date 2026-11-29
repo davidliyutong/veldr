@@ -73,12 +73,12 @@ export class ConflictError extends FilesError {
 
 /** A failure as the user reads it. */
 export const errorText = makeErrorText(FilesError, 'files.error', {
-  // The message is the cause's code; also distinguish legacy agents' EROFS
-  // (code 'read_only' with OS message) from hub read-only mode.
+  // The message is the cause's code; legacy agents send EROFS as code
+  // 'read_only' (the hub refuses with forbidden).
   special: (e) => {
     if (e.code === 'partial_write')
       return t(e.message.endsWith('no_space') ? 'files.error.partial_write.no_space' : 'files.error.partial_write');
-    if (e.code === 'read_only' && e.message && e.message !== 'read-only mode') return t('files.error.read_only_fs');
+    if (e.code === 'read_only') return t('files.error.read_only_fs');
     return undefined;
   },
 });

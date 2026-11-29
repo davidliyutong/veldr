@@ -115,6 +115,33 @@ function rules(css: string): Array<{ selector: string; body: string }> {
   return out;
 }
 
+/** The opening tag JSX starts with: up to its first > outside quotes and
+ * braces. */
+function openingTag(src: string): string {
+  let depth = 0;
+  let quote = '';
+  for (let i = 1; i < src.length; i++) {
+    const c = src[i];
+    if (quote) {
+      if (c === quote && src[i - 1] !== '\\') quote = '';
+    } else if (c === '"' || c === "'" || c === '`') quote = c;
+    else if (c === '{') depth++;
+    else if (c === '}') depth--;
+    else if (c === '>' && depth === 0) return src.slice(0, i);
+  }
+  return src;
+}
+
+/** The selectors material.css keeps opaque (the floats and what is inside them). */
+function opaqueSelectors(): string[] {
+  const material = rules(fs.readFileSync('src/styles/material.css', 'utf8'));
+  const opaque = material.find((r) => /--bg: var\(--ds-color-background\)/.test(r.body))!;
+  return /:is\(([^)]*)\)/
+    .exec(opaque.selector)![1]
+    .split(',')
+    .map((s) => s.trim());
+}
+
 describe('window materials', () => {
   const glass = { materials: ['glass'] };
   afterEach(() => {
@@ -155,14 +182,51 @@ describe('window materials', () => {
       .flatMap((f) => rules(fs.readFileSync(`src/${f}`, 'utf8')))
       .filter((r) => /position:\s*(absolute|fixed|sticky)/.test(r.body) && /background(-color)?:[^;]*var\(--(bg|field|card)/.test(r.body))
       .map((r) => r.selector);
-    const material = rules(fs.readFileSync('src/styles/material.css', 'utf8'));
-    const opaque = material.find((r) => /--bg: var\(--ds-color-background\)/.test(r.body))!;
-    const kept = /:is\(([^)]*)\)/
-      .exec(opaque.selector)![1]
-      .split(',')
-      .map((s) => s.trim());
+    const kept = opaqueSelectors();
     expect(placed.length).toBeGreaterThan(10);
     expect(placed.filter((sel) => !kept.includes(sel))).toEqual([]);
+  });
+
+  // A float of its own (a portal) lies wherever its portal puts it, and
+  // inside a see-through region (a status bar item's, a pane's) it would
+  // take that region's films for its backgrounds. The root of each portal
+  // says it is a float (data-float) or has a class material.css keeps
+  // opaque; those that need neither say why here.
+  it('keep every portaled float opaque', () => {
+    const kept = opaqueSelectors();
+    expect(kept).toContain('[data-float]');
+    const byClass: Record<string, string> = {
+      'modal-backdrop': 'a dialog over the whole window, always a portal to the body, outside every see-through region',
+    };
+    const byFile: Record<string, string> = {
+      'plugins/ai/BatchReview.tsx': 'its drawer (a variable) is .ai-overlay-backdrop, kept opaque',
+      'plugins/ai/DiffReview.tsx': 'review cards portaled into Monaco view zones by renderCard: .ai-viewzone-card, kept opaque',
+    };
+    const sources = fs
+      .readdirSync('src', { recursive: true })
+      .map((f) => f.replace(/\\/g, '/'))
+      .filter((f) => /\.tsx?$/.test(f) && !f.startsWith('__tests__/'));
+    const bad: string[] = [];
+    let portals = 0;
+    for (const f of sources) {
+      const text = fs.readFileSync(`src/${f}`, 'utf8');
+      for (const m of text.matchAll(/createPortal\(\s*/g)) {
+        portals++;
+        const rest = text.slice(m.index! + m[0].length);
+        if (!rest.startsWith('<')) {
+          if (!byFile[f]) bad.push(`${f}: ${rest.slice(0, 40)}`);
+          continue;
+        }
+        const tag = openingTag(rest);
+        if (/\bdata-float\b/.test(tag)) continue;
+        const cls = /className=(?:"([^"]*)"|\{\s*[`'"]([^`'"$]*))/.exec(tag);
+        const classes = (cls?.[1] ?? cls?.[2] ?? '').trim().split(/\s+/).filter(Boolean);
+        if (classes.some((c) => kept.includes(`.${c}`) || byClass[c])) continue;
+        bad.push(`${f}: ${tag.trim().slice(0, 60)}`);
+      }
+    }
+    expect(portals).toBeGreaterThan(10);
+    expect(bad).toEqual([]);
   });
 
   it('mark the page and its terminals where the shell draws them', async () => {

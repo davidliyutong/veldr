@@ -85,7 +85,7 @@ beforeEach(() => {
   useTransfers.setState({ active: [], history: [], panel: false });
   useDialog.setState({ current: undefined });
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
   useTree.setState({ m: 'm', root: '/r', dirs: { '/r': { entries: [] } }, expanded: {}, selection: [], cursor: undefined });
 });
@@ -278,7 +278,7 @@ describe('a folder as one upload', () => {
 describe('menus', () => {
   const labels = (entries: ReturnType<typeof menuFor>) => entries.filter(isItem).map((e: MenuItem) => e.label);
 
-  it('offer uploads on folders and the empty space, transfers, and nothing that writes in read-only mode', () => {
+  it('offer uploads on folders and the empty space, transfers, and nothing that writes when view only', () => {
     const isDir = (p: string) => p === '/r/dir';
     expect(labels(menuFor('m', ['/r/dir'], isDir))).toEqual(expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder')]));
     expect(labels(menuFor('m', ['/r/a.txt'], isDir))).not.toContain(t('files.uploadFiles'));
@@ -288,7 +288,7 @@ describe('menus', () => {
     expect(labels(panelMenu('m', isDir))).toEqual(
       expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder'), t('files.download'), t('files.showUploads')]),
     );
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(labels(menuFor('m', [], isDir))).not.toContain(t('files.uploadFiles'));
     expect(labels(panelMenu('m', isDir))).not.toContain(t('files.uploadFolder'));
     expect(labels(panelMenu('m', isDir))).toContain(t('files.download'));
@@ -381,7 +381,7 @@ describe('pasting locally copied files', () => {
     try {
       const { pasteFiles: pasteWithShell } = await import('../plugins/files/ops');
       const { useStore: storeWithShell } = await import('../state/store');
-      storeWithShell.getState().setReadOnly(false);
+      storeWithShell.getState().setViewOnly(false);
       storeWithShell
         .getState()
         .setMachines([
@@ -419,7 +419,7 @@ describe('pasting locally copied files', () => {
     }
   });
 
-  it('handles paste events on a focused folder/node in FilesPanel and ignores inputs and read-only mode', async () => {
+  it('handles paste events on a focused folder/node in FilesPanel and ignores inputs and view-only pages', async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const hub = new FakeHub();
     hub.machine('m', [FakeHub.term('p1', { cwd: '/home/u/src' })], {
@@ -493,14 +493,14 @@ describe('pasting locally copied files', () => {
       expect(evInput.defaultPrevented).toBe(false);
       expect(uploads()).toEqual([]);
 
-      // Read-only mode ignores file paste.
-      await act(async () => useStore.getState().setReadOnly(true));
+      // View only ignores file paste.
+      await act(async () => useStore.getState().setViewOnly(true));
       const evRo = await dispatchPaste(tree, [file('ro.txt', 4)]);
       expect(evRo.defaultPrevented).toBe(false);
       expect(uploads()).toEqual([]);
 
       // Earlier in-app copy does not block pasting newly copied OS files via Cmd/Ctrl+V.
-      await act(async () => useStore.getState().setReadOnly(false));
+      await act(async () => useStore.getState().setViewOnly(false));
       FakeXhr.reset();
       useTree.setState({ clipboard: { m: 'm', paths: ['/home/u/src/a.txt'], cut: false } });
       const keyV = new KeyboardEvent('keydown', { key: 'v', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true });

@@ -465,12 +465,12 @@ export const HOST_CODES = [
 export const MACHINE_CODES = ['not_running', 'upgrading', 'no_terminal_core', 'start_failed', 'transport'] as const;
 
 /** The hub's error codes of the WebSocket and the routes, besides the
- * chat host's: not_attached, a command for a chat the page has no
+ * chat host's: forbidden, the user's level does not allow it; not_attached, a command for a chat the page has no
  * subscription to; lost, the subscription's connection to the chat host
  * ended while the machine stays (attach again; a command not answered may
  * have been carried out); plugin_disabled, the plugin was turned off;
  * timeout, the machine did not answer in time. */
-export const HUB_CODES = ['read_only', 'offline', 'unknown_sub', 'too_many', 'not_attached', 'lost', 'plugin_disabled', 'timeout'] as const;
+export const HUB_CODES = ['forbidden', 'offline', 'unknown_sub', 'too_many', 'not_attached', 'lost', 'plugin_disabled', 'timeout'] as const;
 
 /** Every code of an error the page may receive: the host's, the
  * machine's, the hub's, and network when the page did not reach the

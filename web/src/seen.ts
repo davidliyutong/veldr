@@ -58,7 +58,7 @@ function doneLookedAt(): { m: string; view: L.PluginView; key: string } | undefi
   const layout = m ? useTerms.getState().machines[m]?.layout : undefined;
   const pane = layout && L.focusedPane(layout);
   const leaf = layout && pane ? L.findLeaf(layout, pane) : null;
-  if (!m || !pane || !leaf || !L.isPluginLeaf(leaf) || s.readOnly || !pageFocused() || !paneOnScreen(m, pane)) return undefined;
+  if (!m || !pane || !leaf || !L.isPluginLeaf(leaf) || s.viewOnly || !pageFocused() || !paneOnScreen(m, pane)) return undefined;
   return viewStatus(m, leaf.view) === 'done' ? { m, view: leaf.view, key: `${m}\n${pane}` } : undefined;
 }
 
@@ -93,7 +93,7 @@ export function followViewsSeen(): () => void {
   const offs = [
     onViewStatus(check),
     useStore.subscribe((st, prev) => {
-      if (st.machineId !== prev.machineId || st.zoomed !== prev.zoomed || st.readOnly !== prev.readOnly) check();
+      if (st.machineId !== prev.machineId || st.zoomed !== prev.zoomed || st.viewOnly !== prev.viewOnly) check();
     }),
     useTerms.subscribe((st, prev) => {
       if (st.machines !== prev.machines) check();

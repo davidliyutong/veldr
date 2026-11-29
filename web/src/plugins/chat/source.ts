@@ -211,8 +211,8 @@ export class ChatSourceImpl implements ChatSource {
   }
 
   /** The page is read-only: every control is disabled. */
-  get readOnly(): boolean {
-    return useStore.getState().readOnly;
+  get viewOnly(): boolean {
+    return useStore.getState().viewOnly;
   }
 
   /** Whether this chat's agent is currently active (working, waiting, or starting). */
@@ -500,7 +500,7 @@ export class ChatSourceImpl implements ChatSource {
     return this.folderTrust(chatApi.untrust);
   }
   private async folderTrust(ask: (m: string, cwd: string) => Promise<void>): Promise<void> {
-    if (this.readOnly) throw new CommandError('read_only');
+    if (this.viewOnly) throw new CommandError('forbidden');
     const cwd = chatCwd(this.m, this.chat);
     if (!cwd?.startsWith('/')) throw new CommandError('bad_request');
     await ask(this.m, cwd);
@@ -940,7 +940,7 @@ export class ChatSourceImpl implements ChatSource {
   }
 
   private async command(cmd: Omit<Command, 'id'>): Promise<void> {
-    if (this.readOnly) throw new CommandError('read_only');
+    if (this.viewOnly) throw new CommandError('forbidden');
     await this.ready();
     this.inFlight++;
     try {

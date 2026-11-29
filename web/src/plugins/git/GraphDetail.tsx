@@ -7,6 +7,7 @@ import { X } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { FileIcon } from '../../fileIcons';
 import { gitApi, errorText, type Shown } from './api';
+import { useGitAiHooks } from './aiHooks';
 import { openDiff, openStatusDiff, short } from './ops';
 import { fmtDate, folderOf, leafName, letterColor, letterMark } from './shared';
 import type { Row } from './GraphPane';
@@ -30,6 +31,7 @@ export function Detail({
   const [shown, setShown] = useState<Shown>();
   const [error, setError] = useState<string>();
   const [parent, setParent] = useState(1);
+  const BatchReviewAction = useGitAiHooks((s) => s.batchReviewAction);
   const rev = row.hash;
   useEffect(() => setParent(1), [rev]);
   useEffect(() => {
@@ -84,6 +86,17 @@ export function Detail({
           <b className="ellipsis">{c?.subject ?? short(rev)}</b>
         )}
         <span className="spacer" />
+        {BatchReviewAction && shown && shown.files.length > 0 && (
+          <BatchReviewAction
+            machine={m}
+            repo={repo}
+            mode={compare ? 'compare' : 'commit'}
+            rev={compare ? compare : rev}
+            rev2={compare ? rev : undefined}
+            parent={!compare && c && c.parents.length > 1 ? parent : undefined}
+            files={shown.files}
+          />
+        )}
         <button className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={onClose}>
           <X />
         </button>

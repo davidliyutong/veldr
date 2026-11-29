@@ -1,0 +1,219 @@
+/* Settings › AI (AiPage.tsx) and the provider lists every settings page
+   shares (ProviderRows.tsx, ModelChecklist.tsx, ModelPicker.tsx). */
+
+.ai-page-tabs {
+  margin-bottom: 12px;
+}
+.ai-page-intro {
+  margin: 0 0 10px;
+}
+
+/* ---- the list of providers ---- */
+.provider-rows {
+  display: flex;
+  flex-direction: column;
+}
+.provider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% + 24px);
+  min-height: 0;
+  padding: 8px 12px;
+  line-height: inherit;
+  text-align: left;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+.provider-row:hover {
+  background: var(--bg-2);
+}
+.provider-row.modified::before {
+  top: 8px;
+  bottom: 8px;
+}
+.provider-row-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.provider-row-open:hover {
+  background: transparent;
+}
+.provider-row-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+.provider-row-summary {
+  flex: none;
+  max-width: 45%;
+}
+.provider-row-note {
+  color: var(--warn, var(--fg-mute));
+}
+.provider-row.off .ai-logo,
+.provider-row.off .setting-title {
+  opacity: 0.6;
+}
+.provider-row-chevron {
+  flex: none;
+  color: var(--fg-mute);
+}
+.provider-rows-add {
+  align-self: flex-start;
+  margin-top: 8px;
+}
+
+/* ---- one provider's page ---- */
+.provider-page-back {
+  margin-bottom: 12px;
+}
+.provider-page-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.provider-page-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--fg);
+}
+.provider-page-actions {
+  display: flex;
+  gap: 6px;
+}
+.ai-provider-why {
+  color: var(--warn, var(--fg-dim));
+}
+.ai-provider-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ai-provider-field .row,
+.ai-provider-test {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ai-provider-field .settings-input {
+  max-width: 520px;
+}
+.ai-provider-form > .row {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.ai-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.ai-chip {
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+}
+
+/* ---- models ---- */
+.model-checklist-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.model-checklist-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 6px 0;
+}
+.model-checklist-bulk {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+.model-checklist-filter {
+  width: 100%;
+  margin-bottom: 6px;
+}
+.model-checklist-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+.model-checklist-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  cursor: pointer;
+}
+.model-checklist-row + .model-checklist-row {
+  border-top: 1px solid var(--line);
+}
+.model-checklist-row:hover {
+  background: var(--bg-2);
+}
+.model-checklist-row.unchecked .model-checklist-info {
+  opacity: 0.65;
+}
+.model-checklist-row > input[type='checkbox'] {
+  flex: none;
+  margin-top: 2px;
+}
+.model-checklist-info {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  flex: 1;
+  min-width: 0;
+}
+.model-checklist-id {
+  font-size: var(--fs-sm);
+  color: var(--fg-mute);
+}
+.model-checklist-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.model-checklist-add .settings-input {
+  flex: 1;
+  max-width: 360px;
+}
+
+/* ---- purposes ---- */
+.ai-purpose .setting-head .picker-button {
+  min-width: 220px;
+  max-width: 360px;
+}
+.ai-purpose-provider {
+  margin-top: 2px;
+  padding: 0;
+}

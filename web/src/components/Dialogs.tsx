@@ -188,7 +188,7 @@ function RiskDialog({ req }: { req: Extract<DialogRequest, { kind: 'risk' }> }) 
  * existing one's (req.edit), whose directory may be left empty. */
 function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspace' }> }) {
   const machine = useStore((s) => s.machines[req.m]?.label ?? req.m);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const vaultOn = usePluginOn('vault');
   const presets = useWorkspacePresets((s) => s.presets);
   const presetOrder = useWorkspacePresets((s) => s.order);
@@ -230,7 +230,7 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   const typed = typedFolder(cwd);
 
   const showPresets = vaultOn && (presetOrder.length > 0 || initialPresets.length > 0);
-  const canEditPresets = vaultSession && !readOnly;
+  const canEditPresets = vaultSession && !viewOnly;
   const presetsChanged = pickedPresets.length !== initialPresets.length || pickedPresets.some((id, i) => id !== initialPresets[i]);
   const wideningPresets = pickedPresets.some((id) => !initialPresets.includes(id));
   const needPassphrase = showPresets && canEditPresets && verifyEachAllow && wideningPresets;
@@ -321,7 +321,7 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
             ) : (
               <div className="muted small">
                 {t('vault.workspace.presetsLocked')}{' '}
-                {!readOnly && (
+                {!viewOnly && (
                   <button
                     type="button"
                     className="link"

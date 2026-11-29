@@ -35,6 +35,9 @@
 .git-repo-pick {
   margin: 0 8px 4px;
 }
+.git-repos-cut {
+  margin: 0 8px 4px;
+}
 .git-toolbar,
 .git-branch,
 .git-commit-row,

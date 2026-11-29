@@ -8,6 +8,8 @@
 // and the sessions (listing them may run the agent). Each answer is read
 // member by member: what a machine sent is not trusted to have the
 // protocol's shapes (protocol.ts), and lists are cut to their bounds.
+import { useProviders } from '../../ai/providers';
+import { parsePurpose } from '../../ai/types';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { answer, failureOf, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
 import { builtinDefaults, setSetting, useSettings } from '../../settings';
@@ -29,7 +31,7 @@ import {
 } from './protocol';
 
 /** A failure with the hub's or the chat host's code (chatproto's codes,
- * read_only, offline, …), or network when the hub did not answer. */
+ * forbidden, offline, …), or network when the hub did not answer. */
 export class ChatFailure extends PluginError {
   constructor(code: string, message: string) {
     super(code, message);
@@ -281,7 +283,7 @@ export const chatApi = {
     return out;
   },
   /** Which chat kinds the machine can start, from a chat host that serves
-   * (not_running otherwise; read_only on a read-only page). */
+   * (not_running otherwise; forbidden on a view-only page). */
   agents: async (m: string, o?: { refresh?: boolean; signal?: AbortSignal }): Promise<AgentStatus[]> =>
     list(
       (
@@ -499,22 +501,34 @@ type Values = Record<string, { value?: unknown; machines?: Record<string, unknow
 const valueFor = (values: Values, key: string, m: string): unknown =>
   values[key]?.machines?.[m] ?? values[key]?.value ?? builtinDefaults[key];
 
-/** Whether a chat provider kind is enabled in settings (default on). */
+/** The purpose of chats with agent kind (the AI provider registry's,
+ * purpose.chat.<kind> = "<kind>/<model>"): '' hides the agent in chats. */
+const chatPurpose = (values: Values, kind: string): string => {
+  const key = `purpose.chat.${kind}`;
+  const raw = values[key]?.value ?? builtinDefaults[key] ?? `${kind}/`;
+  return typeof raw === 'string' ? raw : '';
+};
+
+/** Whether chats offer agent kind: its registry entry is there and on
+ * (every kind until the registry is read), and its chat purpose is not off. */
 export function isChatProviderEnabled(values: Values, kind: string | undefined): boolean {
   if (!kind) return true;
-  const key = `chat.providers.${kind}`;
-  return (values[key]?.value ?? builtinDefaults[key]) !== false;
+  const reg = useProviders.getState();
+  if (reg.loaded && !reg.error) {
+    const e = reg.providers.find((p) => p.id === kind && p.type === 'agent');
+    if (!e || !e.enabled) return false;
+  }
+  return parsePurpose(chatPurpose(values, kind))?.provider === kind;
 }
 
-/** Visible model ID allowlist for an agent kind (empty = show all models). */
-export function visibleModelsFor(values: Values, kind: string | undefined): string[] {
+/** The models of agent kind shown in chats' pickers: its registry entry's
+ * (empty = every model it offers). values is kept for the callers' sake. */
+export function visibleModelsFor(_values: Values, kind: string | undefined): string[] {
   if (!kind) return [];
-  const key = `chat.visibleModels.${kind}`;
-  const raw = values[key]?.value ?? builtinDefaults[key];
-  return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : [];
+  return useProviders.getState().providers.find((p) => p.id === kind)?.visibleModels ?? [];
 }
 
-/** chat.model.<kind>'s value for "the model chosen last" (chat.lastModel.<kind>). */
+/** The start model's value for "the model chosen last" (chat.lastModel.<kind>). */
 export const LAST_MODEL = '@last';
 /** The most models a new chat is asked to try (chatproto MAX_START_MODELS). */
 export const MAX_START_MODELS = 64;
@@ -524,9 +538,10 @@ const stringOf = (values: Values, key: string): string => {
   return typeof raw === 'string' ? raw : '';
 };
 
-/** What a new chat of agent kind starts with (chat.model.<kind>): '' for
- * the agent's default, LAST_MODEL for the model chosen last, else a model. */
-export const startModelSetting = (values: Values, kind: string): string => stringOf(values, `chat.model.${kind}`);
+/** What a new chat of agent kind starts with (purpose.chat.<kind>'s
+ * model): '' for the agent's default, LAST_MODEL for the model chosen
+ * last, else a model. */
+export const startModelSetting = (values: Values, kind: string): string => parsePurpose(chatPurpose(values, kind))?.model ?? '';
 
 /** The model chosen last in a chat of agent kind (chat.lastModel.<kind>). */
 export const lastModelFor = (values: Values, kind: string): string => stringOf(values, `chat.lastModel.${kind}`);
@@ -547,9 +562,9 @@ export function modelUnavailable(
 
 /**
  * The models a new chat of agent kind asks to start with (chatproto
- * Options.model and Options.models): the one chat.model.<kind> names (the
+ * Options.model and Options.models): the one purpose.chat.<kind> names (the
  * model chosen last for LAST_MODEL), then, while the kind shows only some
- * models (chat.visibleModels.<kind>), those in the agent's order. A model
+ * models (its registry entry's visibleModels), those in the agent's order. A model
  * hidden there, or one the agent no longer lists (offered: its cached list,
  * when known), is left out. The agent starts on the first it lists (the
  * adapters check them against what it offers then); none asked leaves the
@@ -571,13 +586,13 @@ export function startModelOptions(values: Values, kind: string, offered?: readon
 }
 
 /** Remembers the model chosen in a chat of agent kind, for its new chats
- * while chat.model.<kind> is LAST_MODEL (only then: a choice is no setting
+ * while purpose.chat.<kind> starts with LAST_MODEL (only then: a choice is no setting
  * otherwise). Says nothing of a failure: the choice itself was made. */
 export async function rememberModel(kind: string, model: string): Promise<void> {
   const values = useSettings.getState().values;
   const key = `chat.lastModel.${kind}`;
   if (startModelSetting(values, kind) !== LAST_MODEL || lastModelFor(values, kind) === model || values[key]?.locked) return;
-  if (useStore.getState().readOnly) return;
+  if (useStore.getState().viewOnly) return;
   await setSetting(key, model);
 }
 

@@ -2,7 +2,7 @@
 //
 // Files dropped on the page. In the desktop app, folders dropped from Finder
 // on the sidebar become workspaces on the local machine; other dropped files
-// are skipped with a note, and read-only mode or a browser (no desktop
+// are skipped with a note, and a view-only page or a browser (no desktop
 // bridge) takes no drop. Files dropped on a pane become the paths to paste:
 // where they are for the desktop app's local machine, else uploaded to the
 // pane's machine. Drops nothing takes are refused. Folders dropped on the
@@ -99,7 +99,7 @@ beforeEach(() => {
   FakeXhr.reset();
   FakeXhr.reply = answer;
   store.useStore.setState({
-    readOnly: false,
+    viewOnly: false,
     toasts: [],
     order: ['local', 'ws2'],
     machines: {
@@ -164,8 +164,8 @@ describe('dropped folders', () => {
     ]);
   });
 
-  it('are not taken in read-only mode', () => {
-    act(() => store.useStore.setState({ readOnly: true }));
+  it('are not taken when view only', () => {
+    act(() => store.useStore.setState({ viewOnly: true }));
     const over = dragEvent('dragover', [item('app', '/Users/u/app', true)]);
     act(() => {
       host.querySelector('aside')!.dispatchEvent(over);

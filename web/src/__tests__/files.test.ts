@@ -3,7 +3,7 @@
 // The file explorer's panel (plugins/files): the tree's rows, its root
 // following the focused terminal, expanding, the filter, the keyboard, the
 // context menu's changes (the hub's routes they call), polling, and
-// read-only mode.
+// view-only pages.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -445,7 +445,7 @@ describe('FilesPanel', () => {
     });
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     s.selectMachine('m');
     hub.model.subscribe('m');
@@ -582,8 +582,8 @@ describe('FilesPanel', () => {
     expect(changes()[3]).toEqual(['remove', { paths: ['/home/u/src/main.go'] }]);
   });
 
-  it('offers no changes in read-only mode', async () => {
-    useStore.getState().setReadOnly(true);
+  it('offers no changes when view only', async () => {
+    useStore.getState().setViewOnly(true);
     const labels = menuFor('m', ['/home/u/src/main.go'], () => false)
       .filter(isItem)
       .map((e) => e.label);
@@ -1122,8 +1122,8 @@ describe('FilesPanel', () => {
     expect(isRenameKey({ key: 'Enter', metaKey: true }, true)).toBe(false);
   });
 
-  it('distinguishes hub read-only mode from read-only filesystem errors', () => {
-    expect(filesErrorText(new FilesError('read_only', 'read-only mode'))).toBe(t('files.error.read_only'));
+  it('tells a refusal from read-only file system errors', () => {
+    expect(filesErrorText(new FilesError('forbidden', 'not allowed'))).toBe(t('files.error.forbidden'));
     expect(filesErrorText(new FilesError('read_only_fs', 'EROFS: read-only file system'))).toBe(t('files.error.read_only_fs'));
     expect(filesErrorText(new FilesError('read_only', 'EROFS: read-only file system'))).toBe(t('files.error.read_only_fs'));
   });

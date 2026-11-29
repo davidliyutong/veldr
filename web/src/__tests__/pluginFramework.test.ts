@@ -111,7 +111,7 @@ describe('the plugin framework', () => {
       defs: [def],
       values: { 'gui.enabled': { value: false, source: 'global', machines: { gpu: true } } },
     });
-    await render(createElement(PluginsPage, { readOnly: false }));
+    await render(createElement(PluginsPage, { viewOnly: false }));
     const row = host.querySelector('[data-plugin="gui"]')!;
     const box = row.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     // The User value, though one machine has program windows on.

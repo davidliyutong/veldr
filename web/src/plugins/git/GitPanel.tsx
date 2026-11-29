@@ -30,6 +30,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { useStore } from '../../state/store';
+import { useGitAiHooks } from './aiHooks';
 import { useTerms } from '../../state/terms';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
@@ -281,6 +282,8 @@ export function GitPanel() {
     }
     return out;
   }, [m, roots, reposMap]);
+  // A repository whose search for nested ones stopped at its bounds.
+  const cutShort = m ? roots?.map((r) => reposMap[repoKey(m, r)]?.info).find((i) => i?.nestedTruncated) : undefined;
   const pickKey = m && allRoots?.length ? `${m}\u0000${allRoots[0]}` : '';
   const [, pickedAgain] = useState(0);
   const picked = pickedRepo.get(pickKey);
@@ -316,6 +319,7 @@ export function GitPanel() {
           onChange={setPicked}
         />
       )}
+      {cutShort && <div className="git-repos-cut muted small">{t('git.reposTruncated', { n: cutShort.nested?.length ?? 0 })}</div>}
       {/* Its own state (the amend box, the history, the stashes) per repository. */}
       <RepoView
         key={`${m}\u0000${root}`}
@@ -363,10 +367,10 @@ function RepoView({
   allRoots?: readonly string[];
   onOpenRepo?(repo: string): void;
 }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const rowH = useSize('row');
   // The list or the tree: the setting, which the toolbar's button sets
-  // (in read-only mode, where settings stay as they are, for this view).
+  // (when view only, where settings stay as they are, for this view).
   const viewSetting = useSettings((s) => s.values[CHANGES_VIEW]?.value);
   // What the view shows of the repository is kept while the panel is away
   // (memory.ts): collapsed folders, the selection, the commit box.
@@ -385,10 +389,19 @@ function RepoView({
     return () => {
       if (el) panelMemory(m, root).draftHeight = el.style.height || undefined;
     };
-  }, [m, root, readOnly]);
+  }, [m, root, viewOnly]);
   const status = st?.status;
   const info = st?.info;
   const groups = useMemo(() => groupFiles(status?.files ?? [], separate), [status, separate]);
+  const stagedFingerprint = useMemo(
+    () =>
+      `${st?.version ?? 0}\n${groups.staged
+        .map(({ file: f }) => `${f.x}:${f.orig ?? ''}:${f.path}:${f.mtime ?? ''}:${f.size ?? ''}`)
+        .join('\n')}`,
+    [st?.version, groups.staged],
+  );
+  const CommitAiAction = useGitAiHooks((s) => s.commitAction);
+  const BatchReviewAction = useGitAiHooks((s) => s.batchReviewAction);
   // The status has the branch and HEAD (none when detached/unborn); the info
   // only until the first status.
   const branch = status ? status.branch : info?.branch;
@@ -547,7 +560,7 @@ function RepoView({
   const selected = new Set(sel.selection);
 
   const commit = async () => {
-    if (readOnly || busy) return;
+    if (viewOnly || busy) return;
     if (!message.trim() && !amend) {
       useStore.getState().toast(t('git.commit.noMessage'));
       return;
@@ -603,7 +616,7 @@ function RepoView({
   const autoFetch = Number(useSettings((s) => s.values[AUTO_FETCH]?.value) ?? 0);
   const hasRemotes = !!info?.remotes.length;
   useEffect(() => {
-    if (!(autoFetch > 0) || readOnly || !hasRemotes) return;
+    if (!(autoFetch > 0) || viewOnly || !hasRemotes) return;
     const timer = setInterval(() => {
       if (document.visibilityState !== 'visible' || useGit.getState().repos[repoKey(m, root)]?.busy) return;
       void gitApi.run(m, root, 'fetch', { all: true, prune: true }).then(
@@ -612,11 +625,11 @@ function RepoView({
       );
     }, autoFetch * 60_000);
     return () => clearInterval(timer);
-  }, [m, root, autoFetch, readOnly, hasRemotes]);
+  }, [m, root, autoFetch, viewOnly, hasRemotes]);
 
   const toggleChangesView = () => {
     const next = tree ? 'list' : 'tree';
-    if (readOnly) return setViewHere(next);
+    if (viewOnly) return setViewHere(next);
     setViewHere(undefined);
     void setSetting(CHANGES_VIEW, next).then((err) => err && setViewHere(next));
   };
@@ -806,10 +819,10 @@ function RepoView({
       if (allRoots?.includes(subRoot)) git.push({ label: t('git.openRepo'), run: () => onOpenRepo(subRoot) });
     }
     if (own.length) git.push({ label: t('git.openDiff'), hint: '↵', run: () => void openDiffs(own, group) });
-    if (group === 'staged') git.push({ label: t('git.unstage'), disabled: readOnly, run: () => unstage(files, group) });
-    else git.push({ label: t('git.stage'), disabled: readOnly, run: () => stage(files, group) });
+    if (group === 'staged') git.push({ label: t('git.unstage'), disabled: viewOnly, run: () => unstage(files, group) });
+    else git.push({ label: t('git.stage'), disabled: viewOnly, run: () => stage(files, group) });
     if (group === 'changes' || group === 'untracked')
-      git.push({ label: t('git.discard'), danger: true, disabled: readOnly, run: () => discardFiles(files, group) });
+      git.push({ label: t('git.discard'), danger: true, disabled: viewOnly, run: () => discardFiles(files, group) });
     // The explorer's file entries for the rows: files, submodules, and the tree's folders.
     const paths = targets.map((r) => entryPathOf(r.kind === 'dir' ? r.path : r.g.file.path));
     const dirs = new Set(
@@ -833,12 +846,12 @@ function RepoView({
     const group = row.group;
     const act = (files: () => GroupedFile[]) => (
       <>
-        {!readOnly && (group === 'changes' || group === 'untracked') && (
+        {!viewOnly && (group === 'changes' || group === 'untracked') && (
           <button className="icon" title={t('git.discard')} aria-label={t('git.discard')} onClick={() => discardFiles(files(), group)}>
             <Undo2 />
           </button>
         )}
-        {!readOnly &&
+        {!viewOnly &&
           (group === 'staged' ? (
             <button className="icon" title={t('git.unstage')} aria-label={t('git.unstage')} onClick={() => unstage(files(), group)}>
               <Minus />
@@ -912,10 +925,22 @@ function RepoView({
 
   const groupActions = (group: Group): ReactNode => {
     const files = groups[group];
-    if (readOnly || !files.length) return undefined;
+    if (!files.length) return undefined;
+    const reviewableFiles =
+      group === 'staged' || group === 'changes'
+        ? files
+            .filter(({ file: f }) => !f.submodule && !f.path.endsWith('/'))
+            .map(({ file: f }) => ({ path: f.path, orig: f.orig, untracked: f.kind === 'untracked' }))
+        : [];
+    const reviewBtn =
+      BatchReviewAction && reviewableFiles.length > 0 ? (
+        <BatchReviewAction machine={m} repo={root} mode={group === 'staged' ? 'staged' : 'worktree'} files={reviewableFiles} />
+      ) : null;
+    if (viewOnly) return reviewBtn ?? undefined;
     const whole = group === 'changes' && !groups.merge.length;
     return (
       <>
+        {reviewBtn}
         {(group === 'changes' || group === 'untracked') && (
           <button
             className="icon sm"
@@ -1004,8 +1029,8 @@ function RepoView({
         <GitBranch />
         <button
           className="git-branch-pick ellipsis"
-          title={readOnly ? (branch ?? status?.head) : t('git.pick.title', { branch: branch ?? short(status?.head ?? '') })}
-          disabled={readOnly}
+          title={viewOnly ? (branch ?? status?.head) : t('git.pick.title', { branch: branch ?? short(status?.head ?? '') })}
+          disabled={viewOnly}
           onClick={(e) => void pickBranch(m, root, e.currentTarget, { current: branch, remotes: info?.remotes ?? [] })}
         >
           {branch ?? (status?.head ? t('git.detached', { commit: short(status.head) }) : t('git.noCommits'))}
@@ -1013,7 +1038,7 @@ function RepoView({
         {status?.upstream ? (
           <button
             className="git-sync"
-            disabled={readOnly || !!busy}
+            disabled={viewOnly || !!busy}
             title={t('git.syncTitle', { upstream: status.upstream })}
             onClick={() => void sync()}
           >
@@ -1027,7 +1052,7 @@ function RepoView({
           !!info?.remotes.length && (
             <button
               className="git-sync"
-              disabled={readOnly || !!busy}
+              disabled={viewOnly || !!busy}
               title={t('git.publish')}
               onClick={(e) => void pushTo(m, root, e.currentTarget, info, branch)}
             >
@@ -1042,7 +1067,7 @@ function RepoView({
               className="icon"
               title={t('git.pull')}
               aria-label={t('git.pull')}
-              disabled={readOnly || !!busy || (!status?.upstream && !branch)}
+              disabled={viewOnly || !!busy || (!status?.upstream && !branch)}
               onClick={(e) => void pull(e.currentTarget)}
             >
               <ArrowDown />
@@ -1051,7 +1076,7 @@ function RepoView({
               className="icon"
               title={t('git.push')}
               aria-label={t('git.push')}
-              disabled={readOnly || !!busy || (!status?.upstream && !branch)}
+              disabled={viewOnly || !!busy || (!status?.upstream && !branch)}
               onClick={(e) => void push(e.currentTarget)}
             >
               <ArrowUp />
@@ -1061,7 +1086,7 @@ function RepoView({
       </div>
       {status?.state && <StateBanner m={m} root={root} state={status.state} />}
       {st?.error && <div className="git-error small">{st.error}</div>}
-      {!readOnly && (
+      {!viewOnly && (
         <div className="git-commit">
           <textarea
             ref={box}
@@ -1083,11 +1108,27 @@ function RepoView({
               }
             }}
           />
-          <div className="git-commit-row">
+          <div className="git-commit-row" style={{ flexWrap: 'wrap' }}>
             <label className="git-amend small">
               <input type="checkbox" checked={amend} onChange={(e) => toggleAmend(e.target.checked)} /> {t('git.commit.amend')}
             </label>
             <span className="spacer" />
+            {CommitAiAction && (
+              <CommitAiAction
+                machine={m}
+                repo={root}
+                stagedCount={groups.staged.length}
+                stagedFingerprint={stagedFingerprint}
+                draft={message}
+                amend={amend}
+                busy={!!busy}
+                onApplyDraft={(text) => {
+                  cancelPrefill();
+                  panelMemory(m, root).amendPrefill = undefined;
+                  setDraft(text);
+                }}
+              />
+            )}
             <button className="primary" disabled={!!busy} onClick={() => void commit()}>
               <Check /> {t(amend ? 'git.commit.amendButton' : 'git.commit.button')}
             </button>
@@ -1171,12 +1212,12 @@ function ChangeSection(p: {
 }
 
 function StateBanner({ m, root, state }: { m: string; root: string; state: string }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   return (
     <div className="git-state small" role="status">
       <span>{t(`git.state.${state}` as 'git.state.merge')}</span>
       <span className="spacer" />
-      {!readOnly && (
+      {!viewOnly && (
         <>
           <button className="btn" onClick={() => void runGit(m, root, 'abort', { op: state })}>
             {t('git.abort')}

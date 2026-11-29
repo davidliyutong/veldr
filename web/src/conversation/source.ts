@@ -148,7 +148,7 @@ export interface WindowState {
 
 /** A chat as the view uses it. Every command resolves once the host took
  * it, and rejects with an error whose code (a string member, chatproto's
- * Error codes and the hub's: read_only, offline, …) says why it did not;
+ * Error codes and the hub's: forbidden, offline, …) says why it did not;
  * the view explains the codes it knows (conversation.error.<code>). An
  * error whose member unsure is true says that the command was sent and may
  * have been carried out all the same (the connection ended before the
@@ -159,7 +159,7 @@ export interface ChatSource {
    * by it); without one, the draft is kept by the source object. */
   readonly id?: string;
   /** The chat is shown read-only: every control is disabled. */
-  readonly readOnly?: boolean;
+  readonly viewOnly?: boolean;
   /** Calls fn with every event from now on, the ones the source has first;
    * returns a function that stops. After it attached, and after it attached
    * again (a reattach event first), its first event is an info event with

@@ -48,8 +48,8 @@ beforeEach(async () => {
     setAppBadge: (n: number) => (badge.push(n), Promise.resolve()),
     clearAppBadge: () => (badge.push('clear'), Promise.resolve()),
   });
-  // Read-only: what is seen is not what this is about.
-  useStore.getState().setReadOnly(true);
+  // View only: what is seen is not what this is about.
+  useStore.getState().setViewOnly(true);
   page(false);
   resetViewStatuses();
   definePlugins([dummyPlugin]);

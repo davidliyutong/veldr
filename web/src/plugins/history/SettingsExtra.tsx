@@ -30,7 +30,7 @@ export function listTotals(l: HistoryList): { count: number; bytes: number } {
   return { count, bytes };
 }
 
-export function HistorySettingsExtra({ readOnly }: PluginSettingsProps) {
+export function HistorySettingsExtra({ viewOnly }: PluginSettingsProps) {
   const m = useStore((s) => s.machineId);
   const machine = useStore((s) => (s.machineId ? (s.machines[s.machineId]?.label ?? s.machineId) : ''));
   const [list, setList] = useState<HistoryList>();
@@ -98,7 +98,7 @@ export function HistorySettingsExtra({ readOnly }: PluginSettingsProps) {
         </p>
       )}
       <div className="setting-control row-gap">
-        <button data-action="clear" disabled={readOnly || busy || !m || !totals?.count} onClick={() => void clear()}>
+        <button data-action="clear" disabled={viewOnly || busy || !m || !totals?.count} onClick={() => void clear()}>
           <Trash2 /> {t('history.settings.clear')}
         </button>
       </div>

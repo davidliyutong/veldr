@@ -90,7 +90,7 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
     },
     commands: {
       'chat.new': {
-        enabled: () => !useStore.getState().readOnly && !!actions.focusedContext(),
+        enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext(),
         run: newChatCommand,
       },
     },

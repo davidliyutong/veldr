@@ -114,7 +114,7 @@ export function PreviewPane({
   shown?: boolean;
   onActivate?(): void;
 }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const code = usePluginOn('vscode');
   const [siblings, setSiblings] = useState<RemoteStat[]>([]);
   const init = shownLast.get(`${m}\n${path}`);
@@ -265,7 +265,7 @@ export function PreviewPane({
         <a className="btn" href={fileUrl(m, path, true)}>
           {t('preview.download')}
         </a>
-        {!readOnly && code && (
+        {!viewOnly && code && (
           <button onClick={() => void actions.openInCode(m, path, 1, undefined, pane)}>{t('preview.openInCode')}</button>
         )}
       </div>

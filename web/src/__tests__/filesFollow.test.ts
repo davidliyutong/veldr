@@ -93,7 +93,7 @@ describe('the explorer across workspaces and machines', () => {
     });
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([
       { id: 'a', label: 'a', kind: 'ssh', status: 'ready', info: { home: '/home/a' } },
       { id: 'b', label: 'b', kind: 'ssh', status: 'ready', info: { home: '/home/b' } },

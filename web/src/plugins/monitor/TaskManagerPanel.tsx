@@ -56,7 +56,7 @@ export function TaskManagerPanel() {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
   const activeMachine = useStore((s) => s.machineId);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const intervalMs = useSettings((s) => refreshMs(s.values['monitor.refreshSeconds']?.value));
   const confirmKill = useSettings((s) => s.values['monitor.confirmKill']?.value !== false);
 
@@ -179,7 +179,7 @@ export function TaskManagerPanel() {
 
   const runSignal = useCallback(
     async (proc: ProcessInfo, sig: SignalName) => {
-      if (!m || !machine || readOnly) return;
+      if (!m || !machine || viewOnly) return;
       if (confirmKill && (sig === 'TERM' || sig === 'KILL')) {
         const action = sig === 'KILL' ? t('monitor.tm.kill') : t('monitor.tm.terminate');
         const ok = await confirmDialog({
@@ -197,7 +197,7 @@ export function TaskManagerPanel() {
         useStore.getState().toast(errorText(err), undefined, undefined, 'error');
       }
     },
-    [m, machine, readOnly, confirmKill],
+    [m, machine, viewOnly, confirmKill],
   );
 
   const openProcessMenu = useCallback(
@@ -235,7 +235,7 @@ export function TaskManagerPanel() {
           },
         });
       }
-      if (!readOnly && proc.pid > 1) {
+      if (!viewOnly && proc.pid > 1) {
         entries.push('sep');
         entries.push({ label: t('monitor.tm.terminate'), run: () => void runSignal(proc, 'TERM') });
         entries.push({ label: t('monitor.tm.kill'), danger: true, run: () => void runSignal(proc, 'KILL') });
@@ -245,7 +245,7 @@ export function TaskManagerPanel() {
       }
       openMenu(e, entries);
     },
-    [copyValue, viewMode, query, treeRoots, readOnly, runSignal],
+    [copyValue, viewMode, query, treeRoots, viewOnly, runSignal],
   );
 
   const onListKeyDown = useCallback(
@@ -580,7 +580,7 @@ export function TaskManagerPanel() {
                       <span className={`col-cpu monitor-nums level-${cpuLevel}`}>{formatPct(cpuShown)}</span>
                       <span className="col-mem monitor-nums">{formatBytes(rssShown)}</span>
 
-                      {!readOnly && proc.pid > 1 && (
+                      {!viewOnly && proc.pid > 1 && (
                         <span className="monitor-proc-actions" onClick={(e) => e.stopPropagation()}>
                           <button
                             className="icon"
@@ -622,7 +622,7 @@ export function TaskManagerPanel() {
                 >
                   <Copy />
                 </button>
-                {!readOnly && selectedProc.pid > 1 && (
+                {!viewOnly && selectedProc.pid > 1 && (
                   <>
                     <button className="sm" onClick={() => void runSignal(selectedProc, 'TERM')}>
                       {t('monitor.tm.terminate')}

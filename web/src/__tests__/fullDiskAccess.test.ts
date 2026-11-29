@@ -18,7 +18,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.r
 
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { SettingsDialog } from '../components/SettingsDialog';
+import { SettingsPage } from '../components/SettingsPage';
 import { builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { useDialog } from '../dialog';
@@ -98,11 +98,11 @@ beforeEach(async () => {
     file: '/u/settings.json',
   });
   useStore.getState().setMachines(machines);
-  useStore.setState({ readOnly: false, hcBusy: {}, toasts: [] });
+  useStore.setState({ viewOnly: false, hcBusy: {}, toasts: [] });
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
-  await act(async () => root.render(createElement(SettingsDialog)));
+  await act(async () => root.render(createElement(SettingsPage)));
 });
 
 afterEach(async () => {
@@ -245,7 +245,7 @@ describe('Full Disk Access in the settings', () => {
     runCommand('app.fullDiskAccess');
     await act(async () => {});
     expect(asked).toEqual(['open']);
-    expect(useStore.getState().settings).toEqual({ page: 'terminal', row: 'fullDiskAccess' });
+    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'terminal', row: 'fullDiskAccess' }, active: true });
     expect(row()).not.toBeNull();
   });
 });

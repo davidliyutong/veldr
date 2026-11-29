@@ -28,7 +28,7 @@ interface Props {
 
 export function DashboardCard({ machineId, onClose }: Props) {
   const machine = useStore((s) => s.machines[machineId]);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const st = useMonitor((s) => s.machines[machineId]);
   const metrics = st?.metrics;
   const history = st?.history ?? [];
@@ -82,7 +82,7 @@ export function DashboardCard({ machineId, onClose }: Props) {
               <span>{t('monitor.openTaskManager')}</span>
             </button>
           )}
-          {ready && !readOnly && (
+          {ready && !viewOnly && (
             <button
               className="icon"
               title={t('monitor.openInPane')}

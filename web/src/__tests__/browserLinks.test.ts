@@ -58,7 +58,7 @@ beforeEach(async () => {
     });
   hub.install();
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setMachines([machine('a', 'ssh'), machine('l', 'local')]);
   s.selectMachine('a');
   hub.model.subscribe('a');
