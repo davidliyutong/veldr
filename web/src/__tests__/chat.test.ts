@@ -144,9 +144,9 @@ describe('the chat plugin', () => {
     expect(P.MAX_CLIENT_MESSAGE).toBeGreaterThan(P.MAX_PROMPT);
     expect(P.WS_PATH).toBe('/api/p/chat/ws');
     expect(P.STATES_PATH).toBe('/api/p/chat/states');
-    expect([P.MAX_SUBS, P.MAX_SUBS_PER_MACHINE, P.MAX_PAGE_ID]).toEqual([32, 16, 64]);
+    expect([P.MAX_SUBS, P.MAX_SUBS_PER_MACHINE, P.MAX_PAGE_ID]).toEqual([64, 32, 64]);
     expect(P.MAX_STDERR).toBe(2048);
-    expect(P.REQUEST_OPS).toEqual(expect.arrayContaining(['trust', 'models', 'fork', 'switch', 'export']));
+    expect(P.REQUEST_OPS).toEqual(expect.arrayContaining(['trust', 'models', 'fork', 'switch', 'export', 'events']));
     expect(P.COMMAND_OPS).toEqual(expect.arrayContaining(['steer_queued', 'stop_task', 'rewind']));
     expect(P.DELIVERIES).toEqual(['queue', 'steer', 'interrupt']);
     expect(P.TASK_KINDS).toEqual(['shell', 'subagent', 'monitor', 'workflow', 'other']);

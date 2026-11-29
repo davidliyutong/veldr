@@ -248,6 +248,8 @@ interface Out {
   done: boolean;
   epoch: number;
   liveBytes?: number;
+  /** Delivered even to subscribers paused in historical `around` browsing mode. */
+  control?: boolean;
 }
 
 /** What the chat's row says of its last event: as stored, and as made. */
@@ -713,7 +715,7 @@ export class Chat {
       if (!o.done) break;
       this.flow[this.flowHead++] = undefined;
       this.takeLive(o);
-      this.fanOut(o.line);
+      this.fanOut(o.line, o.control);
     }
     if (this.flowHead === this.flow.length) {
       this.flow = [];
@@ -772,9 +774,9 @@ export class Chat {
     this.pump();
   }
 
-  private fanOut(line: string): void {
+  private fanOut(line: string, control = false): void {
     for (const s of this.subs) {
-      if (!s.push(line)) {
+      if (!s.push(line, control)) {
         this.logf('a connection fell behind and was closed');
         this.subs.delete(s);
       }
@@ -1275,18 +1277,39 @@ export class Chat {
   }
 
   /** Attaches a connection: its head is the answer, then the stored events
-   * after from, then every event from now on. False for a chat that is no
-   * more. */
-  subscribe(s: Subscriber, from: number): boolean {
+   * after from (or within optional window `win`), then every event from now on
+   * (paused when browsing an earlier `around` window with newer stored events).
+   * False for a chat that is no more. */
+  subscribe(s: Subscriber, from: number, win?: { fromSeq: number; toSeq: number; hasLater: boolean }): boolean {
     if (this.deleted) return false;
+    let replayAfter = from;
+    let replayUpTo = this.r.chat.seq;
+    let replayFrom: number | undefined;
+    let replayTo: number | undefined;
+    let hasLater = false;
+    if (win) {
+      replayAfter = Math.max(0, win.fromSeq - 1);
+      replayUpTo = win.hasLater ? win.toSeq : this.r.chat.seq;
+      replayFrom = win.fromSeq;
+      replayTo = replayUpTo;
+      hasLater = win.hasLater && replayUpTo < this.r.chat.seq;
+      s.paused = hasLater;
+    }
     let head: string;
     try {
-      head = chat.line({ ok: true, chat: this.snapshot(), first: this.first });
+      head = chat.line({
+        ok: true,
+        chat: this.snapshot(),
+        first: this.first,
+        ...(replayFrom ? { replayFrom } : {}),
+        ...(replayTo ? { replayTo } : {}),
+        ...(hasLater ? { hasLater: true } : {}),
+      });
     } catch {
       return false;
     }
     s.head = [head];
-    if (from < this.r.chat.seq) s.replay = { chat: this.id, after: from, upTo: this.r.chat.seq };
+    if (replayAfter < replayUpTo) s.replay = { chat: this.id, after: replayAfter, upTo: replayUpTo };
     this.subs.add(s);
     return true;
   }
@@ -1958,9 +1981,9 @@ export class Chat {
         // Notify live subscribers to discard events after resetSeq (sent strictly after ack).
         try {
           const resetLine = chat.line({ t: chat.EventType.Reset, seq: resetSeq });
-          if (this.flowHead === this.flow.length) this.fanOut(resetLine);
+          if (this.flowHead === this.flow.length) this.fanOut(resetLine, true);
           else {
-            this.flow.push({ line: resetLine, done: true, epoch: this.epoch });
+            this.flow.push({ line: resetLine, done: true, epoch: this.epoch, control: true });
             this.pump();
           }
         } catch {

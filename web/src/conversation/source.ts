@@ -134,6 +134,18 @@ export type PermissionReply = { option: string } | { cancelled: true };
  * the user's own words), or none (skipped). */
 export type QuestionReply = { answers: Record<string, string[]> } | { cancelled: true };
 
+/** Windowed history loading state reported by sources that support partial
+ * local-first loading and bidirectional paging. */
+export interface WindowState {
+  /** Initial history window is being loaded (suppresses empty-state flash). */
+  loading: boolean;
+  /** Earlier stored events exist before the currently loaded window. */
+  hasEarlier: boolean;
+  /** Newer stored events exist after the currently loaded window (historical
+   * browsing mode: live stream is paused until caught up or jumped to latest). */
+  hasLater: boolean;
+}
+
 /** A chat as the view uses it. Every command resolves once the host took
  * it, and rejects with an error whose code (a string member, chatproto's
  * Error codes and the hub's: read_only, offline, …) says why it did not;
@@ -159,6 +171,16 @@ export interface ChatSource {
    * subscribers; resolves to whether there are earlier ones still. Absent
    * for a source that gives the whole log at once. */
   loadEarlier?(): Promise<boolean>;
+  /** Gives the stored events after those given so far while browsing an
+   * earlier local window; resolves to whether newer stored events remain
+   * (false once caught up to the live tail). */
+  loadLater?(): Promise<boolean>;
+  /** Leaves historical browsing mode and atomically switches to the latest
+   * tail window + live stream. */
+  jumpToLatest?(): Promise<void>;
+  /** Subscribes to windowed history state changes (called immediately with
+   * the current state). Absent for sources without windowed paging. */
+  subscribeWindow?(fn: (state: WindowState) => void): () => void;
   /** Sends the user's message (text, image and resource_link blocks) under
    * the page's id of it (the user or queued event that follows names it);
    * while a turn runs, delivery chooses 'queue' (default), 'steer' or

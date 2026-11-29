@@ -504,4 +504,21 @@ describe('page', () => {
     await pg.expect('attached');
     await waitFor('the ask after the window', () => r.host.sdkAsks.length === 3);
   });
+
+  // Windowed attach: tail (clamped to MAX_EVENTS_LIMIT) and around are
+  // forwarded to the host, and replayFrom/replayTo/hasLater are relayed back.
+  test('windowed attach forwards tail/around and relays window metadata', async () => {
+    const r = await start();
+    const id = newChat(r);
+    r.host.attachWindow = (req) => (req.around ? { replayFrom: 40, replayTo: 90, hasLater: true } : { replayFrom: 70, replayTo: 100 });
+    const pg = await r.page();
+
+    pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id, tail: chat.MAX_EVENTS_LIMIT + 500 });
+    expect(await pg.expect('attached')).toMatchObject({ sub: 's1', first: 1, replayFrom: 70, replayTo: 100 });
+    expect(r.host.requests.at(-1)).toEqual({ op: 'attach', chat: id, tail: chat.MAX_EVENTS_LIMIT });
+
+    pg.send({ op: 'attach', sub: 's2', m: 'gpu', chat: id, tail: 300, around: 60 });
+    expect(await pg.expect('attached')).toMatchObject({ sub: 's2', first: 1, replayFrom: 40, replayTo: 90, hasLater: true });
+    expect(r.host.requests.at(-1)).toEqual({ op: 'attach', chat: id, tail: 300, around: 60 });
+  });
 });

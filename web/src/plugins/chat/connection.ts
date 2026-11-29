@@ -40,14 +40,24 @@ export interface Socket {
   close(): void;
 }
 
+/** Window metadata returned with an `attached` reply when windowed by tail/around. */
+export interface AttachedWindow {
+  replayFrom?: number;
+  replayTo?: number;
+  hasLater?: boolean;
+}
+
 /** What a subscription tells its owner, in the order the hub sent it. */
 export interface SubHandler {
   /** The last stored seq the owner has: attaching again sends the stored
    * events after it. */
   from(): number;
+  /** Optional local-first window request when attaching cold (from() === 0). */
+  window?(): { tail?: number; around?: number } | undefined;
   /** The hub attached the chat: the chat as the host states it, the
-   * lowest stored seq; again after the page's connection came back. */
-  attached(chat: Record<string, unknown>, first: number | undefined, again: boolean): void;
+   * lowest stored seq; again after the page's connection came back; optional
+   * window bounds when the host replayed a tail or around window. */
+  attached(chat: Record<string, unknown>, first: number | undefined, again: boolean, win?: AttachedWindow): void;
   event(ev: Event): void;
   /** The hub ended the subscription (the machine left, the chat is gone,
    * the plugin was turned off, too many): it is over; the owner may
@@ -300,7 +310,13 @@ export class ChatConnection {
   private sendAttach(sub: Sub): void {
     const from = sub.handler.from();
     const msg: ClientMessage = { op: 'attach', sub: sub.id, m: sub.m, chat: sub.chat };
-    if (from > 0) msg.from = from;
+    if (from > 0) {
+      msg.from = from;
+    } else {
+      const w = sub.handler.window?.();
+      if (w?.tail && w.tail > 0) msg.tail = w.tail;
+      if (w?.around && w.around > 0) msg.around = w.around;
+    }
     sub.sent = true;
     this.socket?.send(JSON.stringify(msg));
   }
@@ -359,7 +375,18 @@ export class ChatConnection {
         if (!sub) return;
         const again = sub.once;
         sub.attached = sub.once = true;
-        sub.handler.attached(isObject(msg.chat) ? msg.chat : {}, seqOf(msg.first), again);
+        const replayFrom = seqOf(msg.replayFrom);
+        const replayTo = seqOf(msg.replayTo);
+        const hasLater = msg.hasLater === true;
+        const win: AttachedWindow | undefined =
+          replayFrom !== undefined || replayTo !== undefined || hasLater
+            ? {
+                ...(replayFrom !== undefined ? { replayFrom } : {}),
+                ...(replayTo !== undefined ? { replayTo } : {}),
+                ...(hasLater ? { hasLater: true } : {}),
+              }
+            : undefined;
+        sub.handler.attached(isObject(msg.chat) ? msg.chat : {}, seqOf(msg.first), again, win);
         return;
       }
       case 'event': {

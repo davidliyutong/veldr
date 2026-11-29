@@ -266,7 +266,8 @@ export class ChatPage {
       old?.abort();
       return refuse(HubCode.TooMany, 'the page has as many subscriptions as it may');
     }
-    const s = new Sub(this, m.sub, m.m, m.chat, m.from);
+    const tail = m.tail ? Math.min(m.tail, chat.MAX_EVENTS_LIMIT) : 0;
+    const s = new Sub(this, m.sub, m.m, m.chat, m.from, tail, m.around);
     this.subs.set(m.sub, s);
     old?.abort();
     this.d.board.watch.inUse(s.m, 1);
@@ -355,6 +356,8 @@ export class Sub {
   readonly m: string;
   readonly chat: string;
   private readonly from: number;
+  private readonly tail: number;
+  private readonly around: number;
   private readonly page: ChatPage;
   private readonly ac = new AbortController();
   /** The page no longer has the subscription (detached, closed): nothing
@@ -376,12 +379,14 @@ export class Sub {
   private next = 0;
   private ended = false;
 
-  constructor(page: ChatPage, id: string, m: string, chatID: string, from: number) {
+  constructor(page: ChatPage, id: string, m: string, chatID: string, from: number, tail = 0, around = 0) {
     this.page = page;
     this.id = id;
     this.m = m;
     this.chat = chatID;
     this.from = from;
+    this.tail = tail;
+    this.around = around;
   }
 
   abort(): void {
@@ -487,6 +492,8 @@ export class Sub {
           op: chat.Op.Attach,
           chat: this.chat,
           ...(this.from ? { from: this.from } : {}),
+          ...(!this.from && this.tail ? { tail: this.tail } : {}),
+          ...(!this.from && this.around ? { around: this.around } : {}),
           ...(readOnly ? { noCatchUp: true } : {}),
         });
       } catch (e) {
@@ -507,7 +514,15 @@ export class Sub {
             if (!signal.aborted) pg.d.board.o.logger(`chat: the Agent SDK on ${this.m}: ${asChatError(e).message}`);
           });
       const it = res.chat && readOnly ? chat.redactedChat(res.chat as unknown as chat.Chat) : (res.chat ?? undefined);
-      if (!this.gone) pg.enqueue(attached(this.id, it, res.first ?? 0), this);
+      const win =
+        res.replayFrom || res.replayTo || res.hasLater
+          ? {
+              ...(res.replayFrom ? { replayFrom: res.replayFrom } : {}),
+              ...(res.replayTo ? { replayTo: res.replayTo } : {}),
+              ...(res.hasLater ? { hasLater: true } : {}),
+            }
+          : undefined;
+      if (!this.gone) pg.enqueue(attached(this.id, it, res.first ?? 0, win), this);
       void this.write();
       const prefix = eventPrefix(this.id);
       for (;;) {

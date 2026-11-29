@@ -29,6 +29,9 @@ describe('wire', () => {
   // (web/src/plugins/chat/protocol.ts), as the Go hub wrote them.
   test('messages', () => {
     expect(attached('s1', { id: 'c1' }, 1)).toBe('{"t":"attached","sub":"s1","chat":{"id":"c1"},"first":1}');
+    expect(attached('s1', { id: 'c1' }, 1, { replayFrom: 10, replayTo: 20, hasLater: true })).toBe(
+      '{"t":"attached","sub":"s1","chat":{"id":"c1"},"first":1,"replayFrom":10,"replayTo":20,"hasLater":true}',
+    );
     expect(attached('s1', undefined, 0)).toBe('{"t":"attached","sub":"s1"}');
     expect(eventPrefix('s1') + '{"seq":3,"t":"turn","state":"start"}}').toBe(
       '{"t":"event","sub":"s1","ev":{"seq":3,"t":"turn","state":"start"}}',
@@ -53,7 +56,7 @@ describe('wire', () => {
       '{"t":"states","states":[{"id":"c1","kind":"claude","title":"","cwd":"","state":"working","status":"working","updated":"0001-01-01T00:00:00Z","seq":0,"sessionId":""}],"full":true,"rev":4}',
     );
     expect(MAX_CLIENT_MESSAGE).toBeGreaterThan(chat.MAX_PROMPT);
-    expect([MAX_SUBS, MAX_SUBS_PER_MACHINE, MAX_PAGE_ID]).toEqual([32, 16, 64]);
+    expect([MAX_SUBS, MAX_SUBS_PER_MACHINE, MAX_PAGE_ID]).toEqual([64, 32, 64]);
   });
 
   // A page's message is taken as the Go hub took it: members of other
@@ -86,10 +89,20 @@ describe('wire', () => {
     expect(commandLine(p, 'k2')).toBe(
       '{"op":"permission","id":"k2","content":[{"type":"text","text":"hi"}],"request":"r","option":"o","answers":{"a":["x"]}}\n',
     );
+    expect(clientMessage.parse({ op: 'attach', sub: 's1', m: 'gpu', chat: 'c1', tail: 300, around: 50 })).toMatchObject({
+      op: 'attach',
+      sub: 's1',
+      m: 'gpu',
+      chat: 'c1',
+      tail: 300,
+      around: 50,
+    });
     for (const bad of [
       { op: 1 },
       { op: 'attach', from: -1 },
       { op: 'attach', from: 1.5 },
+      { op: 'attach', tail: -1 },
+      { op: 'attach', around: -5 },
       { op: 'command', cmd: { op: 'x', cancelled: 'yes' } },
     ])
       expect(clientMessage.safeParse(bad).success).toBe(false);

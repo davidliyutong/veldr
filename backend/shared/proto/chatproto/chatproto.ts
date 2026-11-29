@@ -39,6 +39,10 @@ export const MAX_EVENT = 1 << 20;
 /** How much of a tool call's output a stored event keeps at each end when
  * the whole would not fit MAX_EVENT. */
 export const TOOL_OUTPUT_END = 16 << 10;
+/** The most stored events returned in one Op.Events page or Op.Attach window. */
+export const MAX_EVENTS_LIMIT = 1000;
+/** Default UTF-8 byte budget of one Op.Events page or Op.Attach window. */
+export const MAX_EVENTS_PAGE_BYTES = 2 << 20;
 /** The socket's file name in the instance's run directory. */
 export const SOCKET_NAME = 'chat.sock';
 /** The longest a host takes to end once it stops (Op.Shutdown, a signal,
@@ -151,6 +155,9 @@ export const Op = {
   /** Exports Request.chat's conversation (up to Request.upToSeq, or its end)
    * as a bounded Markdown handoff digest (Response.markdown). */
   Export: 'export',
+  /** Reads one page of stored events of Request.chat before Request.before or
+   * after Request.after (Response.events, first, last, hasEarlier, hasLater). */
+  Events: 'events',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -284,6 +291,21 @@ export interface Request {
   /** The last sequence number an attaching client has: the stored events
    * after it are sent. */
   from?: number;
+  /** When Op.Attach starts cold (from omitted/0), replay only up to this many
+   * recent stored events (or window size around Request.around), bounded by
+   * MAX_EVENTS_PAGE_BYTES. */
+  tail?: number;
+  /** When Op.Attach starts cold (from omitted/0), replay a bidirectional local
+   * window centered on this sequence number (with size Request.tail). If newer
+   * stored events exist after the window, Response.hasLater is true and live
+   * timeline events are paused until the client catches up or jumps to latest. */
+  around?: number;
+  /** Exclusive upper seq bound for Op.Events (fetch earlier events < before). */
+  before?: number;
+  /** Exclusive lower seq bound for Op.Events (fetch later events > after). */
+  after?: number;
+  /** Maximum number of events for Op.Events (clamped to 1..MAX_EVENTS_LIMIT). */
+  limit?: number;
   /** Op.Attach starts nothing on the machine. An attach brings what a handed
    * off chat's session did in a terminal into its log, which may run the
    * agent's program to ask; a reader who may not change the chat attaches
@@ -347,10 +369,25 @@ export interface Response {
   chats?: Chat[];
   /** Answers Op.New, Op.Attach, Op.Fork and Op.Switch. */
   chat?: Chat;
-  /** Answers Op.Attach: the lowest sequence number still stored, or the
-   * next one's when none is. A client whose from is lower than first-1
+  /** Answers Op.Attach and Op.Events: the lowest sequence number still stored,
+   * or the next one's when none is. A client whose from is lower than first-1
    * missed events. */
   first?: number;
+  /** Answers Op.Attach (when windowed by tail/around): lowest seq that will be
+   * replayed on this subscription (clients have earlier history when > first). */
+  replayFrom?: number;
+  /** Answers Op.Attach (when windowed by tail/around): highest seq included in
+   * this subscription's initial replay. */
+  replayTo?: number;
+  /** Answers Op.Events: stored events in ascending seq order. */
+  events?: Event[];
+  /** Answers Op.Events: highest seq stored in the chat's journal. */
+  last?: number;
+  /** Answers Op.Events: whether stored events exist before the returned page. */
+  hasEarlier?: boolean;
+  /** Answers Op.Events and Op.Attach (around): whether stored events exist
+   * after the returned page or initial window. */
+  hasLater?: boolean;
   /** sessions and nextCursor answer Op.Sessions; nextCursor is left out on
    * the last page. */
   sessions?: Session[];

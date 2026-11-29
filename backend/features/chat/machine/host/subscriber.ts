@@ -37,6 +37,10 @@ export class Subscriber {
   head: string[] = [];
   /** The log before the queue; not counted. */
   replay: Replay | null = null;
+  /** When true (historical `around` browsing with newer stored events beyond
+   * replay.upTo), only control events (ack, reset, state, info) are forwarded
+   * after the replay window; distant timeline events are skipped. */
+  paused = false;
   private queue: string[] = [];
   private queueHead = 0;
   private queued = 0;
@@ -70,8 +74,9 @@ export class Subscriber {
    * too far behind: it is closed then, and gets nothing more. A line of any
    * size is taken by a connection that waits for nothing else: one event may
    * be larger than the queue. */
-  push(line: string): boolean {
+  push(line: string, control = false): boolean {
     if (this.dead || this.closing) return true;
+    if (this.paused && !control) return true;
     const n = Buffer.byteLength(line);
     const count = this.queue.length - this.queueHead;
     if (count >= this.limits.events || (count > 0 && this.queued + n > this.limits.bytes)) {
@@ -86,7 +91,7 @@ export class Subscriber {
 
   /** Queues the answer to a command. */
   ack(id: string, e?: chat.ChatError): void {
-    this.push(chat.line({ t: chat.EventType.Ack, id, ...(e ? { error: e } : {}) }));
+    this.push(chat.line({ t: chat.EventType.Ack, id, ...(e ? { error: e } : {}) }), true);
   }
 
   /** Closes the connection once everything queued is written. */

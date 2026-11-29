@@ -23,6 +23,7 @@ import {
   emptyConversation,
   hasClientMessage,
   itemById,
+  itemSeq,
   NO_CAPABILITIES,
   take,
   waitingItems,
@@ -30,8 +31,11 @@ import {
   type SourceEvent,
 } from './model';
 import { answeredOf, AnsweringContext, TimelineActionsContext, type Answering, type ItemContext, type TimelineActions } from './parts';
-import type { BackgroundTask, ChatSource, ConversationExtras } from './source';
+import { clearSavedScrolls, deleteSavedScroll, getSavedScroll, setSavedScroll, type SavedScrollState } from './scrollState';
+import type { BackgroundTask, ChatSource, ConversationExtras, WindowState } from './source';
 import './conversation.css';
+
+export { clearSavedScrolls, type SavedScrollState };
 
 /** What a parent may do with the view. */
 export interface ConversationHandle {
@@ -60,50 +64,11 @@ export interface ConversationProps extends ConversationExtras {
   ref?: Ref<ConversationHandle>;
 }
 
-/** Saved reading state of a chat across pane hiding or unmount/remount. */
-export interface SavedScrollState {
-  atEnd: boolean;
-  scrollTop: number;
-  /** First visible `[data-item]` id near the viewport top (resilient to layout shifts). */
-  anchorItemId?: string;
-  /** Offset of that item's top relative to the scroll container's top. */
-  anchorOffset?: number;
-  /** Expanded visible item limit (if user clicked "Show Earlier Messages"). */
-  limit: number;
-}
-
-/** The most chats whose scroll/browsing state is kept by id. */
-const MAX_SAVED_SCROLLS = 200;
-const savedScrolls = new Map<string, SavedScrollState>();
-
-function getSavedScroll(id: string | undefined): SavedScrollState | undefined {
-  if (!id) return undefined;
-  const s = savedScrolls.get(id);
-  if (!s) return undefined;
-  savedScrolls.delete(id);
-  savedScrolls.set(id, s);
-  return s;
-}
-
-function setSavedScroll(id: string | undefined, state: SavedScrollState) {
-  if (!id) return;
-  savedScrolls.delete(id);
-  savedScrolls.set(id, state);
-  if (savedScrolls.size > MAX_SAVED_SCROLLS) savedScrolls.delete(savedScrolls.keys().next().value!);
-}
-
-function deleteSavedScroll(id: string | undefined) {
-  if (id) savedScrolls.delete(id);
-}
-
-/** Clears all saved browsing states (tests). */
-export function clearSavedScrolls() {
-  savedScrolls.clear();
-}
-
 /** How long a restored scroll position stays anchored against async lazy-render
  * height shifts (Markdown, KaTeX, Shiki) after the last resize. */
 const RESTORE_SETTLE_MS = 600;
+/** Proximity to top/bottom edge (px) that auto-triggers on-demand history paging. */
+const AUTO_LOAD_MARGIN = 300;
 
 function findItemEl(list: HTMLElement, id: string): HTMLElement | undefined {
   const nodes = list.querySelectorAll<HTMLElement>('[data-item]');
@@ -359,6 +324,12 @@ export function Conversation({
   const [pinned, setPinned] = useState<string | undefined>(undefined);
   const [limit, setLimit] = useState(() => Math.max(SHOWN_ITEMS, initialSaved?.limit ?? SHOWN_ITEMS));
   const [earlier, setEarlier] = useState<'idle' | 'loading' | 'none'>('idle');
+  const [later, setLater] = useState<'idle' | 'loading'>('idle');
+  const [win, setWin] = useState<WindowState>(() => ({
+    loading: false,
+    hasEarlier: Boolean(source.loadEarlier),
+    hasLater: false,
+  }));
   const [rewindTarget, setRewindTarget] = useState<{ seq: number; nonce: number } | undefined>(undefined);
   const handledRewindNonce = useRef(0);
 
@@ -369,6 +340,17 @@ export function Conversation({
   limitRef.current = limit;
   const sourceIdRef = useRef(source.id);
   sourceIdRef.current = source.id;
+  const convRef = useRef<State>(EMPTY);
+  const winRef = useRef<WindowState>(win);
+  winRef.current = win;
+
+  useEffect(() => {
+    if (!source.subscribeWindow) {
+      setWin({ loading: false, hasEarlier: Boolean(source.loadEarlier), hasLater: false });
+      return;
+    }
+    return source.subscribeWindow((next) => setWin(next));
+  }, [source]);
 
   const clearRestore = useCallback(() => {
     restoreRef.current = undefined;
@@ -396,18 +378,20 @@ export function Conversation({
     lastRestoredTop.current = applySavedScroll(el, listRef.current, saved);
   }, []);
 
-  const recordScroll = useCallback((el: HTMLElement, endOverride?: boolean) => {
+  const recordScroll = useCallback((el: HTMLElement, endOverride?: boolean, immediate = false) => {
     if (el.clientHeight === 0 || el.scrollHeight === 0) return;
-    const end = endOverride ?? stickToEnd(el.scrollTop, el.scrollHeight, el.clientHeight);
+    const end = winRef.current.hasLater ? false : (endOverride ?? stickToEnd(el.scrollTop, el.scrollHeight, el.clientHeight));
     const anchorInfo = end ? undefined : findAnchorItem(el, listRef.current);
+    const anchorSeq = anchorInfo?.anchorItemId ? itemSeq(convRef.current, anchorInfo.anchorItemId) : undefined;
     const next: SavedScrollState = {
       atEnd: end,
       scrollTop: el.scrollTop,
       limit: limitRef.current,
       ...anchorInfo,
+      ...(anchorSeq !== undefined ? { anchorSeq } : {}),
     };
     lastKnownScroll.current = next;
-    setSavedScroll(sourceIdRef.current, next);
+    setSavedScroll(sourceIdRef.current, next, immediate);
   }, []);
 
   /** Keeps the user's place while items come before those shown. */
@@ -423,6 +407,7 @@ export function Conversation({
       clearRestore();
       setLimit(SHOWN_ITEMS);
       setEarlier('idle');
+      setLater('idle');
       atEnd.current = true;
       leftByUser.current = false;
       setAway(false);
@@ -432,6 +417,7 @@ export function Conversation({
     keep();
     if (what.grown > 0) setLimit((l) => l + what.grown);
   });
+  convRef.current = conv;
 
   // The view starts over with another source (loading any saved browsing state).
   const [shownSource, setShownSource] = useState(source);
@@ -440,6 +426,7 @@ export function Conversation({
     setShownSource(source);
     setLimit(Math.max(SHOWN_ITEMS, nextSaved?.limit ?? SHOWN_ITEMS));
     setEarlier('idle');
+    setLater('idle');
     setAway(nextSaved ? !nextSaved.atEnd : false);
     setRewindTarget(undefined);
   }
@@ -459,13 +446,20 @@ export function Conversation({
       clearRestore();
       const el = scrollRef.current;
       if (el && shownRef.current && el.clientHeight > 0 && el.scrollHeight > 0) {
-        const end = stickToEnd(el.scrollTop, el.scrollHeight, el.clientHeight);
+        const end = winRef.current.hasLater ? false : stickToEnd(el.scrollTop, el.scrollHeight, el.clientHeight);
         const anchorInfo = end ? undefined : findAnchorItem(el, listRef.current);
-        const next: SavedScrollState = { atEnd: end, scrollTop: el.scrollTop, limit: limitRef.current, ...anchorInfo };
+        const anchorSeq = anchorInfo?.anchorItemId ? itemSeq(convRef.current, anchorInfo.anchorItemId) : undefined;
+        const next: SavedScrollState = {
+          atEnd: end,
+          scrollTop: el.scrollTop,
+          limit: limitRef.current,
+          ...anchorInfo,
+          ...(anchorSeq !== undefined ? { anchorSeq } : {}),
+        };
         lastKnownScroll.current = next;
-        setSavedScroll(source.id, next);
+        setSavedScroll(source.id, next, true);
       } else if (lastKnownScroll.current) {
-        setSavedScroll(source.id, lastKnownScroll.current);
+        setSavedScroll(source.id, lastKnownScroll.current, true);
       }
     };
   }, [source, clearRestore]);
@@ -615,12 +609,36 @@ export function Conversation({
     leftByUser.current = false;
     atEnd.current = true;
     setAway(false);
+    if (winRef.current.hasLater && latestSource.current.jumpToLatest) {
+      void latestSource.current.jumpToLatest();
+      return;
+    }
     const el = scrollRef.current;
     if (el) {
       follow(el);
-      recordScroll(el, true);
+      recordScroll(el, true, true);
     }
   }, [clearRestore, recordScroll]);
+
+  const loadEarlier = useCallback(() => {
+    const from = latestSource.current;
+    if (!from.loadEarlier || earlier === 'loading') return;
+    setEarlier('loading');
+    from.loadEarlier().then(
+      (more) => from === latestSource.current && setEarlier(more ? 'idle' : 'none'),
+      () => from === latestSource.current && setEarlier('idle'),
+    );
+  }, [earlier]);
+
+  const loadLater = useCallback(() => {
+    const from = latestSource.current;
+    if (!from.loadLater || later === 'loading' || !winRef.current.hasLater) return;
+    setLater('loading');
+    from.loadLater().then(
+      () => from === latestSource.current && setLater('idle'),
+      () => from === latestSource.current && setLater('idle'),
+    );
+  }, [later]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -636,9 +654,11 @@ export function Conversation({
       if (lastRestoredTop.current !== undefined && Math.abs(el.scrollTop - lastRestoredTop.current) <= 2) return;
       clearRestore();
     }
-    const end = leftByUser.current
-      ? backAtEnd(goingDown.current || movedDown, el.scrollTop, el.scrollHeight, el.clientHeight)
-      : holdsEnd(atEnd.current, movedUp, el.scrollTop, el.scrollHeight, el.clientHeight);
+    const end = winRef.current.hasLater
+      ? false
+      : leftByUser.current
+        ? backAtEnd(goingDown.current || movedDown, el.scrollTop, el.scrollHeight, el.clientHeight)
+        : holdsEnd(atEnd.current, movedUp, el.scrollTop, el.scrollHeight, el.clientHeight);
     // A move up leaves the end as the user's, also when its scroll is told
     // before its wheel event (a passive listener's).
     if (end) leftByUser.current = false;
@@ -646,6 +666,20 @@ export function Conversation({
     atEnd.current = end;
     setAway(!end);
     recordScroll(el, end);
+
+    // Auto-load on demand when scrolling near top or bottom of a windowed log.
+    if (movedUp && el.scrollTop < AUTO_LOAD_MARGIN) {
+      if (hiddenRef.current > 0) {
+        keep();
+        setLimit((l) => l + SHOWN_ITEMS);
+      } else if (source.loadEarlier && winRef.current.hasEarlier && earlier === 'idle') {
+        loadEarlier();
+      }
+    } else if (movedDown && winRef.current.hasLater && source.loadLater && later === 'idle') {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < AUTO_LOAD_MARGIN) {
+        loadLater();
+      }
+    }
   };
 
   /** The user moves the list up (a wheel, a swipe): it leaves its end at
@@ -684,6 +718,8 @@ export function Conversation({
   const pinnedAt = pinned === undefined ? -1 : conv.items.findIndex((it) => it.id === pinned);
   const trimmed = Math.max(0, conv.items.length - limit);
   const hidden = pinnedAt >= 0 ? Math.min(trimmed, pinnedAt) : trimmed;
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
   const visibleItems = hidden ? conv.items.slice(hidden) : conv.items;
   const firstShown = visibleItems[0]?.id;
   useLayoutEffect(() => {
@@ -738,14 +774,18 @@ export function Conversation({
 
   // When a kept pane becomes visible again, synchronously restore its scroll
   // position before paint so returning to an active or paused chat never animates
-  // from top to bottom.
+  // from top to bottom. When hidden, flush its latest reading state to sessionStorage.
   useLayoutEffect(() => {
     const wasShown = prevShown.current;
     prevShown.current = isShown;
+    if (!isShown && wasShown) {
+      if (lastKnownScroll.current) setSavedScroll(sourceIdRef.current, lastKnownScroll.current, true);
+      return;
+    }
     if (!isShown || wasShown) return;
     const el = scrollRef.current;
     if (el) {
-      if (atEnd.current) {
+      if (atEnd.current && !winRef.current.hasLater) {
         follow(el);
       } else if (lastKnownScroll.current) {
         restoreRef.current = lastKnownScroll.current;
@@ -768,7 +808,7 @@ export function Conversation({
     } else if (restoreRef.current && conv.items.length > 0) {
       applyRestore();
       armSettle();
-    } else if (atEnd.current) {
+    } else if (atEnd.current && !winRef.current.hasLater) {
       follow(el);
     }
     focusReveal();
@@ -786,7 +826,7 @@ export function Conversation({
       if (restoreRef.current) {
         applyRestore();
         armSettle();
-      } else if (atEnd.current) {
+      } else if (atEnd.current && !winRef.current.hasLater) {
         follow(el);
       }
     });
@@ -794,16 +834,6 @@ export function Conversation({
     ro.observe(el);
     return () => ro.disconnect();
   }, [applyRestore, armSettle]);
-
-  const loadEarlier = () => {
-    if (!source.loadEarlier || earlier === 'loading') return;
-    const from = source;
-    setEarlier('loading');
-    source.loadEarlier().then(
-      (more) => from === latestSource.current && setEarlier(more ? 'idle' : 'none'),
-      () => from === latestSource.current && setEarlier('idle'),
-    );
-  };
 
   // What is read out: that the agent waits for an answer, else its last
   // message once it is whole.
@@ -842,7 +872,7 @@ export function Conversation({
           onKeyDown={clearRestore}
         >
           <div ref={listRef} className="conv-list">
-            {conv.items.length > 0 && (hidden > 0 || (source.loadEarlier && earlier !== 'none')) && (
+            {conv.items.length > 0 && (hidden > 0 || (source.loadEarlier && win.hasEarlier && earlier !== 'none')) && (
               <div className="conv-earlier">
                 {hidden > 0 ? (
                   <button
@@ -872,13 +902,25 @@ export function Conversation({
                 ))}
               </TimelineActionsContext.Provider>
             </AnsweringContext.Provider>
-            {(working || state === 'starting') && (
+            {conv.items.length > 0 && win.hasLater && source.loadLater && (
+              <div className="conv-later">
+                <button type="button" className="ghost sm" disabled={later === 'loading'} onClick={loadLater}>
+                  {later === 'loading' ? t('conversation.loadingLater') : t('conversation.loadLater')}
+                </button>
+              </div>
+            )}
+            {(working || state === 'starting') && !win.hasLater && (
               <div className="conv-working" role="status">
                 <span className="dot dot-working" aria-hidden />
                 {activity}
               </div>
             )}
-            {conv.items.length === 0 && !working && state !== 'starting' && (
+            {conv.items.length === 0 && win.loading && (
+              <div className="empty-note conv-empty" role="status">
+                <div>{t('conversation.loading')}</div>
+              </div>
+            )}
+            {conv.items.length === 0 && !win.loading && !working && state !== 'starting' && (
               <div className="empty-note conv-empty">
                 <MessagesSquare aria-hidden />
                 <div className="conv-empty-title">{agent}</div>
@@ -888,7 +930,7 @@ export function Conversation({
             )}
           </div>
         </div>
-        {away && (
+        {(away || win.hasLater) && (
           <button type="button" className="conv-jump" onClick={toEnd}>
             <ArrowDown aria-hidden />
             {t('conversation.jumpToLatest')}

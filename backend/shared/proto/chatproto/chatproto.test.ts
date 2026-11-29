@@ -343,6 +343,16 @@ describe('chatproto', () => {
         '{"op":"switch","chat":"c1","targetKind":"codex","upToSeq":5}',
       ],
       ['export', { op: Op.Export, chat: 'c1' } satisfies Request, '{"op":"export","chat":"c1"}'],
+      [
+        'events',
+        { op: Op.Events, chat: 'c1', before: 50, limit: 200 } satisfies Request,
+        '{"op":"events","chat":"c1","before":50,"limit":200}',
+      ],
+      [
+        'attach windowed',
+        { op: Op.Attach, chat: 'c1', tail: 300, around: 50 } satisfies Request,
+        '{"op":"attach","chat":"c1","tail":300,"around":50}',
+      ],
       ['reset', { t: EventType.Reset, seq: 3 } satisfies Event, '{"t":"reset","seq":3}'],
       ['trust', { op: Op.Trust, cwd: '/w' } satisfies Request, '{"op":"trust","cwd":"/w"}'],
       [
@@ -537,7 +547,7 @@ describe('chatproto', () => {
     expect(Object.values(PermissionKind).join(' ')).toBe('tool command file plan mcp other');
     expect(MODES.join(' ')).toBe('default acceptEdits plan full');
     expect(Object.values(Op).join(' ')).toBe(
-      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export',
+      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events',
     );
     expect(Object.values(CommandOp).join(' ')).toBe(
       'prompt cancel permission answer set_config cancel_queued steer_queued compact rename handoff stop_task rewind',

@@ -486,6 +486,7 @@ The chat plugin ([37](features/37-agent-chats.md)). GETs never start a machine's
 | `POST /api/m/{id}/p/chat/fork` | writes | Forks a chat (`{chat, upToSeq?, title?}`) into a new chat using native session fork where supported or a context-seeded fallback. |
 | `POST /api/m/{id}/p/chat/switch` | writes | Exports a chat's conversation digest and creates a new chat of `targetKind` (`{chat, targetKind, options?, upToSeq?, maxBytes?}`) seeded once with that context. |
 | `GET /api/m/{id}/p/chat/export` | – | Bounded Markdown digest (`?chat=`, optional `&upToSeq=&maxBytes=`) or lossless raw JSON (`&format=json`) of a chat's conversation. |
+| `GET /api/m/{id}/p/chat/events` | – | One page of a chat's stored events strictly before `&before=` or after `&after=` (`?chat=`, optional `&limit=`, 1–1000), starting no host; read-only hubs redact `stderr`. |
 | `POST /api/m/{id}/p/chat/close` | writes | Ends a chat's agent, keeping the chat (`?chat=`). |
 | `DELETE /api/m/{id}/p/chat/chat` | writes | Forgets a chat and its log; the agent's own session stays. |
 | `POST /api/m/{id}/p/chat/archive` | writes | Ends the agent and keeps the chat archived. |
@@ -499,7 +500,7 @@ The chat plugin ([37](features/37-agent-chats.md)). GETs never start a machine's
 | `POST /api/m/{id}/p/chat/host/stop` | writes | Stops the chat host; `409 busy` while a chat works. |
 | `GET /api/p/chat/hosts` | – | Every machine's chat host and its active sessions, starting none. |
 | `GET /api/p/chat/states` | – | Every machine's chat states as last read, with revisions continued on `/ws`. |
-| `GET /api/p/chat/ws` | – | The chat WebSocket, one per page ([architecture](architecture.md#chats-backendsharedprotochatproto-backendfeatureschat)): subscriptions (≤ 32, 16 per machine) and commands; read-only hubs refuse commands. |
+| `GET /api/p/chat/ws` | – | The chat WebSocket, one per page ([architecture](architecture.md#chats-backendsharedprotochatproto-backendfeatureschat)): subscriptions (≤ 64, 32 per machine; cold attaches accept `tail` and `around` for local-first windowing) and commands; read-only hubs refuse commands. |
 
 ### Variable vault
 

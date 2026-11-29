@@ -20,6 +20,7 @@ import {
   type ChatHostOverview,
   type ChatHostSession,
   type ChatState,
+  type Event,
   type HostSettings,
   type ModelOption,
   type Options,
@@ -451,6 +452,30 @@ export const chatApi = {
     const r = await send<{ data?: unknown }>(`${base(m)}/export?${query(q)}`, { cache: 'no-store' });
     if (!isObject(r.data)) throw new ChatFailure('protocol', 'no export data in the answer');
     return r.data;
+  },
+  /** Fetches one page of stored events strictly before `before` or strictly
+   * after `after` (never starts a host). */
+  async events(
+    m: string,
+    chat: string,
+    opts: { before?: number; after?: number; limit?: number },
+  ): Promise<{ events: Event[]; first: number; last: number; hasEarlier: boolean; hasLater: boolean }> {
+    const q: Record<string, string> = { chat };
+    if (opts.before !== undefined) q.before = String(opts.before);
+    if (opts.after !== undefined) q.after = String(opts.after);
+    if (opts.limit !== undefined) q.limit = String(opts.limit);
+    const r = await send<{ events?: unknown; first?: unknown; last?: unknown; hasEarlier?: unknown; hasLater?: unknown }>(
+      `${base(m)}/events?${query(q)}`,
+      { cache: 'no-store' },
+    );
+    const events = Array.isArray(r.events) ? r.events.filter((e): e is Event => isObject(e) && typeof e.t === 'string') : [];
+    return {
+      events,
+      first: seq(r.first),
+      last: seq(r.last),
+      hasEarlier: r.hasEarlier === true,
+      hasLater: r.hasLater === true,
+    };
   },
 };
 

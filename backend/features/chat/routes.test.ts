@@ -50,6 +50,7 @@ describe('routes', () => {
       'POST /api/m/:id/p/chat/fork',
       'POST /api/m/:id/p/chat/switch',
       'GET /api/m/:id/p/chat/export',
+      'GET /api/m/:id/p/chat/events',
     ]);
     const ro = await start({ readOnly: true });
     const { problems, checked } = await checkGuarded(r as unknown as TestHub, ro as unknown as TestHub, { machine: 'gpu' });
@@ -639,5 +640,69 @@ describe('routes', () => {
     expect(f.count(chat.Op.Sessions)).toBe(beforeSess + 1);
     expect((await r.call('POST', m('sessions?kind=claude&cwd=/w&refresh=1')))[0]).toBe(200);
     expect(f.count(chat.Op.Sessions)).toBe(beforeSess + 2);
+  });
+
+  test('events route validates bounds, pages before/after, redacts in read-only, and never starts host', async () => {
+    const id = chat.newChatID();
+    const evs: chat.Event[] = [
+      { seq: 1, t: chat.EventType.User, content: [{ type: 'text', text: 'one' }] },
+      { seq: 2, t: chat.EventType.User, content: [{ type: 'text', text: 'two' }] },
+      {
+        seq: 3,
+        t: chat.EventType.Turn,
+        state: chat.TurnState.Error,
+        error: { code: 'failed', message: 'boom', stderr: 'SECRET_TOKEN' },
+      },
+      { seq: 4, t: chat.EventType.User, content: [{ type: 'text', text: 'four' }] },
+    ];
+    const r = await start({
+      host: (h) => {
+        h.chats.set(id, testChat({ id, kind: 'claude', seq: 4 }));
+        h.events.set(id, evs);
+      },
+    });
+    // Validation errors.
+    for (const q of [
+      `events?chat=${id}`,
+      `events?chat=${id}&before=3&after=1`,
+      `events?chat=${id}&before=0`,
+      `events?chat=${id}&after=-1`,
+      `events?chat=${id}&before=4&limit=0`,
+      `events?chat=${id}&before=4&limit=${chat.MAX_EVENTS_LIMIT + 1}`,
+      'events?chat=bad&before=2',
+    ]) {
+      expect([q, (await r.call('GET', m(q)))[0]]).toEqual([q, 400]);
+    }
+    // Paging before and after.
+    let [code, out] = await r.call('GET', m(`events?chat=${id}&before=4&limit=2`));
+    expect(code).toBe(200);
+    expect(out).toMatchObject({ first: 1, last: 4, hasEarlier: true, hasLater: true });
+    expect((out.events as chat.Event[]).map((e) => e.seq)).toEqual([2, 3]);
+    expect((out.events as chat.Event[])[1]?.error?.stderr).toBe('SECRET_TOKEN');
+    expect(r.host.requests.at(-1)).toEqual({ op: chat.Op.Events, chat: id, before: 4, limit: 2 });
+
+    [code, out] = await r.call('GET', m(`events?chat=${id}&after=2&limit=2`));
+    expect(code).toBe(200);
+    expect(out).toMatchObject({ first: 1, last: 4, hasEarlier: true, hasLater: false });
+    expect((out.events as chat.Event[]).map((e) => e.seq)).toEqual([3, 4]);
+    expect(r.host.requests.at(-1)).toEqual({ op: chat.Op.Events, chat: id, after: 2, limit: 2 });
+
+    // Never starts a stopped host.
+    r.host.end(false);
+    expect(await r.call('GET', m(`events?chat=${id}&before=4`))).toMatchObject([409, { error: 'not_running' }]);
+    expect(r.host.running).toBe(false);
+
+    // Read-only hub redacts stderr from paged events.
+    const ro = await start({
+      readOnly: true,
+      host: (h) => {
+        h.chats.set(id, testChat({ id, kind: 'claude', seq: 4 }));
+        h.events.set(id, evs);
+      },
+    });
+    const [roCode, roOut] = await ro.call('GET', m(`events?chat=${id}&before=4&limit=2`));
+    expect(roCode).toBe(200);
+    expect(JSON.stringify(roOut)).not.toContain('SECRET_TOKEN');
+    expect((roOut.events as chat.Event[])[1]?.error?.message).toBe('boom');
   });
 });

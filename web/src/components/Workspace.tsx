@@ -21,7 +21,17 @@ import { useSwipe } from '../swipe';
 import { TabSwitcher } from './TabSwitcher';
 import { detachedRecordForPane, detachedRecordForTab, isDetachedWindow, requestDockAll, useDetachedTabs } from '../detachedWindow';
 import { dropEdit } from '../unsaved';
-import { isKeepableChatLeaf, isKeepableFileLeaf, keepChatPanes, keepFilePanes, keepPanes, resetKeptPanes } from '../keptPanes';
+import {
+  isKeepableChatLeaf,
+  isKeepableFileLeaf,
+  keepChatPanes,
+  keepFilePanes,
+  keepPanes,
+  keptChatPaneLimit,
+  keptFilePaneLimit,
+  protectedChatPaneLimit,
+  resetKeptPanes,
+} from '../keptPanes';
 import { usePrefs } from '../prefs';
 import { openMenu } from '../contextMenu';
 import { newTabMenu, tabMenu, tabsMenu } from '../menus';
@@ -532,12 +542,16 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
     const leaf = L.leafOf(tab.root, pane);
     return leaf && isKeepableFileLeaf(leaf) ? [{ m, pane, rect, leaf }] : [];
   });
-  const keptFiles = keepFilePanes(shownFilePanes, (k) => {
-    if (isDetachedElsewhere(k.m, k.pane)) return null;
-    const layout = terms.layout(k.m);
-    const live = layout ? L.findLeaf(layout, k.pane) : null;
-    return live && isKeepableFileLeaf(live) ? live : null;
-  });
+  const keptFiles = keepFilePanes(
+    shownFilePanes,
+    (k) => {
+      if (isDetachedElsewhere(k.m, k.pane)) return null;
+      const layout = terms.layout(k.m);
+      const live = layout ? L.findLeaf(layout, k.pane) : null;
+      return live && isKeepableFileLeaf(live) ? live : null;
+    },
+    keptFilePaneLimit(),
+  );
   const shownChatPanes = [...rects].flatMap(([pane, rect]) => {
     const leaf = L.leafOf(tab.root, pane);
     return leaf && isKeepableChatLeaf(leaf) ? [{ m, pane, rect, leaf }] : [];
@@ -551,6 +565,8 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
       return live && isKeepableChatLeaf(live) ? live : null;
     },
     (k) => viewActive(k.m, k.leaf.view),
+    keptChatPaneLimit(),
+    protectedChatPaneLimit(),
   );
   // Without a tab shown the kept terminals unmount with this view: they are
   // forgotten, not mounted again hidden, where they would not attach.

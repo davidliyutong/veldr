@@ -1707,6 +1707,86 @@ describe('the chat host', () => {
     expect(injectAborted).toBe(true);
     expect(Date.now() - t0).toBeLessThan(2000);
   });
+
+  test('windowed attach (tail / around) and Op.Events bidirectional paging', async () => {
+    const h = await host();
+    const { chat: c, s } = await h.newChat();
+    await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
+    for (let i = 1; i <= 10; i++) s.say(`m${i}`, `msg ${i}`);
+    await eventually('stored 10', () => h.chat(c.id).r.chat.seq === h.chat(c.id).madeSeq() && h.chat(c.id).r.chat.seq >= 10);
+    const total = h.chat(c.id).r.chat.seq;
+
+    // 1. Tail attach replays only the last 3 stored events, then streams live.
+    const tailAtt = await h.attach(c.id, 0, { tail: 3 });
+    expect(tailAtt.head.first).toBe(1);
+    expect(tailAtt.head.replayFrom).toBe(total - 2);
+    expect(tailAtt.head.replayTo).toBe(total);
+    expect(tailAtt.head.hasLater).toBeUndefined();
+    const tailSeqs: number[] = [];
+    for (let i = 0; i < 3; i++) tailSeqs.push((await tailAtt.event()).seq!);
+    expect(tailSeqs).toEqual([total - 2, total - 1, total]);
+    s.say('m11', 'live after tail');
+    expect(await tailAtt.event()).toMatchObject({ item: 'm11', seq: total + 1 });
+    tailAtt.close();
+
+    // 2. Around attach far back returns local window with hasLater: true and pauses live timeline delivery
+    //    while still delivering control messages (command acks).
+    const nowTotal = total + 1;
+    const aroundAtt = await h.attach(c.id, 0, { around: 3, tail: 4 });
+    expect(aroundAtt.head.hasLater).toBe(true);
+    expect(aroundAtt.head.replayFrom).toBeLessThanOrEqual(3);
+    expect(aroundAtt.head.replayTo).toBeGreaterThanOrEqual(3);
+    expect(aroundAtt.head.replayTo!).toBeLessThan(nowTotal);
+    const winCount = aroundAtt.head.replayTo! - aroundAtt.head.replayFrom! + 1;
+    const aroundSeqs: number[] = [];
+    for (let i = 0; i < winCount; i++) aroundSeqs.push((await aroundAtt.event()).seq!);
+    expect(aroundSeqs[0]).toBe(aroundAtt.head.replayFrom!);
+    expect(aroundSeqs.at(-1)).toBe(aroundAtt.head.replayTo!);
+    // Live event happens on the chat; paused subscriber must NOT receive it, yet command ack still arrives.
+    s.say('m12', 'distant live');
+    await eventually('m12 stored', () => h.chat(c.id).r.chat.seq === nowTotal + 1);
+    expect(await aroundAtt.command({ op: chat.CommandOp.Rename, title: 'Renamed While Browsing' })).toBeUndefined();
+    expect(await aroundAtt.event(80).catch(() => null)).toBeNull();
+    aroundAtt.close();
+
+    // 3. Around attach near the end reaches the tail: hasLater omitted, streams live.
+    const latestSeq = h.chat(c.id).r.chat.seq;
+    const nearAtt = await h.attach(c.id, 0, { around: latestSeq - 1, tail: 4 });
+    expect(nearAtt.head.hasLater).toBeUndefined();
+    expect(nearAtt.head.replayTo).toBe(latestSeq);
+    const nearCount = nearAtt.head.replayTo! - nearAtt.head.replayFrom! + 1;
+    for (let i = 0; i < nearCount; i++) await nearAtt.event();
+    s.say('m13', 'live near end');
+    expect(await nearAtt.event()).toMatchObject({ item: 'm13', seq: latestSeq + 1 });
+    nearAtt.close();
+
+    // 4. Op.Events before / after paging and validation.
+    const finalSeq = h.chat(c.id).r.chat.seq;
+    expect((await h.request({ op: chat.Op.Events, chat: c.id })).error?.code).toBe('bad_request');
+    expect((await h.request({ op: chat.Op.Events, chat: c.id, before: 5, after: 2 })).error?.code).toBe('bad_request');
+
+    const prev = await h.request({ op: chat.Op.Events, chat: c.id, before: 6, limit: 3 });
+    expect(prev.ok).toBe(true);
+    expect(prev.first).toBe(1);
+    expect(prev.last).toBe(finalSeq);
+    expect(prev.hasEarlier).toBe(true);
+    expect(prev.hasLater).toBe(true);
+    expect(prev.events!.map((e) => e.seq)).toEqual([3, 4, 5]);
+
+    const prevStart = await h.request({ op: chat.Op.Events, chat: c.id, before: 3, limit: 5 });
+    expect(prevStart.hasEarlier).toBe(false);
+    expect(prevStart.events!.map((e) => e.seq)).toEqual([1, 2]);
+
+    const next = await h.request({ op: chat.Op.Events, chat: c.id, after: finalSeq - 3, limit: 2 });
+    expect(next.ok).toBe(true);
+    expect(next.hasEarlier).toBe(true);
+    expect(next.hasLater).toBe(true);
+    expect(next.events!.map((e) => e.seq)).toEqual([finalSeq - 2, finalSeq - 1]);
+
+    const nextEnd = await h.request({ op: chat.Op.Events, chat: c.id, after: finalSeq - 1, limit: 5 });
+    expect(nextEnd.hasLater).toBe(false);
+    expect(nextEnd.events!.map((e) => e.seq)).toEqual([finalSeq]);
+  });
 });
 
 void writeFileSync;

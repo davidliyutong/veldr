@@ -614,6 +614,8 @@ export class Host {
           return void (await this.reply(sock, await this.switchChat(req)));
         case chat.Op.Export:
           return void (await this.reply(sock, await this.exportChat(req)));
+        case chat.Op.Events:
+          return void (await this.reply(sock, await this.chatEvents(req)));
       }
       await this.reply(sock, refusal(chat.Code.BadRequest, 'unknown op'));
     } finally {
@@ -989,7 +991,23 @@ export class Host {
   private async attach(sock: Socket, r: Reader, req: Request): Promise<void> {
     const c = this.lookup(req.chat);
     const s = new Subscriber(sock, this.journal, this.opts.subscriberLimits ?? SUBSCRIBER_LIMITS);
-    if (!c || !c.subscribe(s, req.from ?? 0)) {
+    let win: { fromSeq: number; toSeq: number; hasLater: boolean } | undefined;
+    if (c && !c.deleted && !(req.from && req.from > 0) && ((req.tail && req.tail > 0) || (req.around && req.around > 0))) {
+      await c.flush();
+      if (sock.destroyed) return;
+      if (!c.deleted && c.r.chat.seq > 0) {
+        const limit = Math.min(Math.max(1, req.tail && req.tail > 0 ? req.tail : 300), chat.MAX_EVENTS_LIMIT);
+        const upTo = c.r.chat.seq;
+        if (req.around && req.around > 0) {
+          win = (await this.journal.aroundWindow(c.id, req.around, upTo, limit, chat.MAX_EVENTS_PAGE_BYTES)) ?? undefined;
+        } else {
+          const tw = await this.journal.tailWindow(c.id, upTo, limit, chat.MAX_EVENTS_PAGE_BYTES);
+          if (tw) win = { ...tw, hasLater: false };
+        }
+        if (sock.destroyed) return;
+      }
+    }
+    if (!c || !c.subscribe(s, req.from ?? 0, win)) {
       await this.reply(sock, refusal(chat.Code.UnknownChat, 'no such chat'));
       return;
     }
@@ -1950,6 +1968,32 @@ export class Host {
       ...(req.maxBytes !== undefined ? { maxBytes: clampExportBytes(req.maxBytes) } : {}),
     });
     return { ok: true, markdown };
+  }
+
+  /** Reads one page of stored events of req.chat strictly before req.before or
+   * strictly after req.after (bounded by limit and MAX_EVENTS_PAGE_BYTES). */
+  private async chatEvents(req: Request): Promise<chat.Response> {
+    const src = this.lookup(req.chat);
+    if (!src || src.deleted) return refusal(chat.Code.UnknownChat, 'no such chat');
+    const hasBefore = req.before !== undefined;
+    const hasAfter = req.after !== undefined;
+    if (hasBefore === hasAfter) return refusal(chat.Code.BadRequest, 'specify exactly one of before or after');
+    await src.flush();
+    if (src.deleted) return refusal(chat.Code.UnknownChat, 'no such chat');
+    const limit = Math.min(Math.max(1, req.limit ?? 200), chat.MAX_EVENTS_LIMIT);
+    const maxBytes =
+      req.maxBytes !== undefined ? Math.min(Math.max(64 << 10, req.maxBytes), chat.MAX_EVENTS_PAGE_BYTES) : chat.MAX_EVENTS_PAGE_BYTES;
+    const last = src.r.chat.seq;
+    if (hasBefore) {
+      const page = await this.journal.eventsBefore(src.id, req.before!, limit, maxBytes);
+      const lastSeq = page.events.at(-1)?.seq;
+      const hasLater = lastSeq !== undefined ? lastSeq < last : req.before! <= last;
+      return { ok: true, events: page.events, first: src.first, last, hasEarlier: page.hasEarlier, hasLater };
+    }
+    const page = await this.journal.eventsAfter(src.id, req.after!, last, limit, maxBytes);
+    const firstSeq = page.events[0]?.seq;
+    const hasEarlier = firstSeq !== undefined ? firstSeq > src.first : req.after! >= src.first;
+    return { ok: true, events: page.events, first: src.first, last, hasEarlier, hasLater: page.hasLater };
   }
 
   // ---- bounds

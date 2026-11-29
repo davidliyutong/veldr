@@ -29,7 +29,8 @@ import {
   type ContentBlock,
   type SourceEvent,
 } from '../conversation/model';
-import type { ChatSource } from '../conversation/source';
+import type { ChatSource, WindowState } from '../conversation/source';
+import { peekSavedScroll } from '../conversation/scrollState';
 import { APP_SLUG } from '../brand';
 import { t } from '../i18n';
 
@@ -48,6 +49,23 @@ class FakeSource implements ChatSource {
   cancelQueued = vi.fn(async () => {});
   compact = vi.fn(async () => {});
   loadEarlier?: () => Promise<boolean>;
+  loadLater?: () => Promise<boolean>;
+  jumpToLatest?: () => Promise<void>;
+  subscribeWindow?: (fn: (w: WindowState) => void) => () => void;
+  win: WindowState = { loading: false, hasEarlier: false, hasLater: false };
+  winSubs = new Set<(w: WindowState) => void>();
+  enableWindow(initial: WindowState) {
+    this.win = initial;
+    this.subscribeWindow = (fn) => {
+      this.winSubs.add(fn);
+      fn(this.win);
+      return () => void this.winSubs.delete(fn);
+    };
+  }
+  setWindow(patch: Partial<WindowState>) {
+    this.win = { ...this.win, ...patch };
+    for (const fn of this.winSubs) fn(this.win);
+  }
   subscribe(fn: (ev: SourceEvent) => void) {
     this.subs.add(fn);
     for (const ev of this.events) fn(ev);
@@ -1136,6 +1154,69 @@ describe('the conversation view’s list', () => {
     await emit(s, say('more text while away'));
     expect(restoredTop).toBe(420);
     expect(q('.conv-jump')).not.toBeNull();
+  });
+
+  it('suppresses empty-state flash while loading and supports bidirectional historical window controls', async () => {
+    const s = new FakeSource();
+    s.id = 'chat-window-1';
+    s.enableWindow({ loading: true, hasEarlier: false, hasLater: false });
+    s.loadEarlier = vi.fn(async () => false);
+    s.loadLater = vi.fn(async () => {
+      s.emit(prompt('newer'));
+      s.setWindow({ hasLater: false });
+      return false;
+    });
+    s.jumpToLatest = vi.fn(async () => {
+      s.setWindow({ hasLater: false });
+    });
+
+    await show(s);
+    // While loading with 0 items, shows loading text rather than the empty-chat prompt.
+    expect(q('.conv-empty')).not.toBeNull();
+    expect(q('.conv-empty')?.textContent).toContain(t('conversation.loading'));
+    expect(q('.conv-empty')?.textContent).not.toContain(t('conversation.empty', { agent: 'Claude Code' }));
+
+    // Historical window arrives: hasEarlier + hasLater both true.
+    const p1 = prompt('mid one');
+    const p2 = prompt('mid two');
+    await act(async () => {
+      s.emit(p1, p2);
+      s.setWindow({ loading: false, hasEarlier: true, hasLater: true });
+    });
+    await settle();
+    expect(q('.conv-empty')).toBeNull();
+    expect(q('.conv-earlier button')).not.toBeNull();
+    expect(q('.conv-later button')?.textContent).toBe(t('conversation.loadLater'));
+    // Jump to latest is always visible while browsing a historical window even when scrolled to bottom of the window.
+    expect(q('.conv-jump')).not.toBeNull();
+
+    // Clicking "Jump to latest" delegates to source.jumpToLatest().
+    await click(q('.conv-jump'));
+    expect(s.jumpToLatest).toHaveBeenCalledTimes(1);
+
+    // Re-enter historical window and test loadLater button.
+    await act(async () => s.setWindow({ hasLater: true }));
+    await click(q('.conv-later button'));
+    await settle();
+    expect(s.loadLater).toHaveBeenCalledTimes(1);
+    expect(q('.conv-later')).toBeNull();
+    expect(host.textContent).toContain('newer');
+
+    // Scrolling away records scrollState with sessionStorage persistence.
+    const log = q('[role="log"]')!;
+    let top = 250;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(peekSavedScroll('chat-window-1')).toMatchObject({ atEnd: false, scrollTop: 250 });
+
+    // Scrolling upward near top auto-triggers loadEarlier.
+    await act(async () => s.setWindow({ hasEarlier: true }));
+    top = 120;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+    expect(s.loadEarlier).toHaveBeenCalledTimes(1);
   });
 });
 

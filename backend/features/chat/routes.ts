@@ -602,6 +602,58 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
     return c.json({ markdown: res.markdown ?? '' });
   });
 
+  /** Reads one page of stored events of a chat before ?before= or after ?after=
+   * (on-demand history paging for windowed chat loading). Never starts the host. */
+  api.get('/events', async (c) => {
+    const id = chatParam(c);
+    const rawBefore = query(c, 'before');
+    const rawAfter = query(c, 'after');
+    if ((rawBefore === '' && rawAfter === '') || (rawBefore !== '' && rawAfter !== '')) {
+      throw badRequest('specify exactly one of before or after');
+    }
+    let before: number | undefined;
+    if (rawBefore !== '') {
+      const n = Number(rawBefore);
+      if (!/^[1-9][0-9]*$/.test(rawBefore) || !Number.isSafeInteger(n)) throw badRequest('before: a positive sequence number');
+      before = n;
+    }
+    let after: number | undefined;
+    if (rawAfter !== '') {
+      const n = Number(rawAfter);
+      if (!/^(0|[1-9][0-9]*)$/.test(rawAfter) || !Number.isSafeInteger(n)) throw badRequest('after: a non-negative sequence number');
+      after = n;
+    }
+    const rawLimit = query(c, 'limit');
+    let limit: number | undefined;
+    if (rawLimit !== '') {
+      const n = Number(rawLimit);
+      if (!/^[1-9][0-9]*$/.test(rawLimit) || !Number.isSafeInteger(n) || n < 1 || n > chat.MAX_EVENTS_LIMIT) {
+        throw badRequest(`limit: an integer between 1 and ${chat.MAX_EVENTS_LIMIT}`);
+      }
+      limit = n;
+    }
+    const res = await ask(
+      c,
+      {
+        op: chat.Op.Events,
+        chat: id,
+        ...(before !== undefined ? { before } : {}),
+        ...(after !== undefined ? { after } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      },
+      { start: false },
+    );
+    let events = (res.events ?? []) as unknown as chat.Event[];
+    if (ctx.readOnly) events = events.map(chat.redactedEvent);
+    return c.json({
+      events,
+      first: res.first ?? 0,
+      last: res.last ?? 0,
+      hasEarlier: res.hasEarlier === true,
+      hasLater: res.hasLater === true,
+    });
+  });
+
   ctx.api.get('/hosts', async (c) =>
     c.json({ hosts: await overviews(board, c.req.raw.signal, timing.overviewMs, { refresh: query(c, 'refresh') === '1' }) }),
   );

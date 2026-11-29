@@ -35,12 +35,23 @@ export interface KeptChatPane {
   leaf: L.PluginLeaf;
 }
 
-/** At most this many hidden file editor/preview panes stay mounted across tab switches. */
+/** At most this many hidden file editor/preview panes stay mounted across tab switches (browser). */
 export const MAX_KEPT_FILE_PANES = 8;
-/** At most this many idle/stopped hidden chat panes stay mounted across tab switches. */
-export const MAX_KEPT_CHAT_PANES = 8;
-/** Safety cap for protected actively working hidden chat panes (aligns with chat WS per-machine limit). */
+/** Desktop app limit for hidden file editor/preview panes. */
+export const DESKTOP_MAX_KEPT_FILE_PANES = 16;
+/** At most this many idle/stopped hidden chat panes stay mounted across tab switches (browser). */
+export const MAX_KEPT_CHAT_PANES = 10;
+/** Desktop app limit for idle/stopped hidden chat panes. */
+export const DESKTOP_MAX_KEPT_CHAT_PANES = 20;
+/** Safety cap for protected actively working hidden chat panes (browser). */
 export const MAX_PROTECTED_CHAT_PANES = 16;
+/** Desktop app safety cap for protected actively working hidden chat panes. */
+export const DESKTOP_MAX_PROTECTED_CHAT_PANES = 24;
+
+const isDesktop = () => Boolean((globalThis as { desktopShell?: unknown }).desktopShell);
+export const keptFilePaneLimit = () => (isDesktop() ? DESKTOP_MAX_KEPT_FILE_PANES : MAX_KEPT_FILE_PANES);
+export const keptChatPaneLimit = () => (isDesktop() ? DESKTOP_MAX_KEPT_CHAT_PANES : MAX_KEPT_CHAT_PANES);
+export const protectedChatPaneLimit = () => (isDesktop() ? DESKTOP_MAX_PROTECTED_CHAT_PANES : MAX_PROTECTED_CHAT_PANES);
 
 let recent: KeptPane[] = [];
 let recentFiles: KeptFilePane[] = [];
