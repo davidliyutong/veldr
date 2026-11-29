@@ -280,12 +280,8 @@ test('settings', () => {
   t.st.set('usage.codexHomes', '', ['~/work-codex']);
   const others = PROVIDERS.filter((p) => p !== 'deepseek');
   expect(t.u.options()).toEqual({ providers: others, codexHomes: ['~/work-codex'], claudeKeychain: false, kimiRefresh: false });
-  // A read-only hub never has Kimi Code's sign-in renewed (it rewrites the
-  // credentials file on the machine), whatever the setting.
   t.st.set('usage.kimiRefresh', '', true);
-  expect(t.u.options().kimiRefresh).toBe(true);
-  t.env.readOnly = true;
-  expect([t.u.options().kimiRefresh, t.u.options().providers]).toEqual([false, others]);
+  expect([t.u.options().kimiRefresh, t.u.options().providers]).toEqual([true, others]);
   // Every provider off: none is read.
   for (const p of PROVIDERS) t.st.set(`usage.providers.${p}`, '', false);
   expect(t.u.options().providers).toEqual(['none']);

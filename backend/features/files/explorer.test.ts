@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { connect } from 'node:net';
 import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import type { Level } from '#kernel/access/index.ts';
 import { checkGuarded, localSpec, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { auditTargets, conflictOf, fileTransfersFeature, filesFeature, uploadParams, writeParams } from './hub.ts';
 import { MAX_STAT, MAX_UPLOAD, MAX_WRITE } from './protocol.ts';
@@ -11,20 +12,20 @@ import type { PluginHandler } from './testdata/agent.ts';
 import { filesHub, type FilesHub } from './testdata/hub.ts';
 
 const ON = { 'plugins.files.enabled': true };
-const hub = (o: { readOnly?: boolean; platform?: string } = {}) =>
+const hub = (o: { level?: Level; platform?: string } = {}) =>
   testHub({
     features: [fileTransfersFeature(), filesFeature({ platform: o.platform ?? 'linux' })],
     machines: testMachines([localSpec('here', false), sshSpec('far', 'far', 'far', false)]),
-    readOnly: o.readOnly,
+    level: o.level,
     settings: { ...ON },
   });
 
 // Everything but the stat (a POST for the length of its paths) changes
-// files or runs a program: refused to other sites and in read-only mode.
+// files or runs a program: refused to other sites and to viewers.
 test('the routes that change things are guarded', async () => {
-  const { problems, checked } = await checkGuarded(hub(), hub({ readOnly: true }), {
+  const { problems, checked } = await checkGuarded(hub(), hub({ level: 'view' }), {
     machine: 'local',
-    readOnlyAllowed: ['POST /api/m/:id/p/files/stat'],
+    viewAllowed: ['POST /api/m/:id/p/files/stat'],
   });
   expect(problems).toEqual([]);
   const want = ['stat', 'mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'remove', 'write', 'upload', 'reveal'];
@@ -271,11 +272,11 @@ describe('through the machine', () => {
     await waitFor('the machine saw it cut', () => calls.find((c) => c.params.path === '/in/cut')!.cut === true);
   });
 
-  test('read-only mode refuses changes and polls', async () => {
-    const ro = await filesHub({ plugin, readOnly: true });
+  test('a viewer gets changes refused and polls', async () => {
+    const ro = await filesHub({ plugin, level: 'view' });
     try {
       let res = await fetch(`${ro.url}/api/m/local/p/files/write?path=/f&new=1`, { method: 'POST', body: 'x' });
-      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'read_only']);
+      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
       res = await fetch(`${ro.url}/api/m/local/p/files/stat`, { method: 'POST', body: '{"paths":["/x"]}' });
       expect(res.status).toBe(200);
       res = await fetch(`${ro.url}/api/m/local/p/files/find?dir=/repo&query=Btn&limit=10`);

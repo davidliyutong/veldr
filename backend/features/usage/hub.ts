@@ -14,10 +14,10 @@
 //   - PUT  /api/m/:id/p/usage/deepseek-key {key}: writes ("" removes) the
 //     machine's DeepSeek key file, never audited or returned;
 //   - GET  /api/m/:id/p/usage/session?kind=&session=: what a coding agent's
-//     session there used, at the user's prices: only reads, so a read-only
-//     hub answers it, unaudited.
+//     session there used, at the user's prices: only reads, so a viewer
+//     gets it, unaudited.
 //
-// The refresh and the key change state: refused in read-only mode, audited
+// The refresh and the key change state: refused below operate, audited
 // as usage.refresh and usage.deepseek_key.
 import { z } from 'zod';
 import { byId, validSessionId } from '#shared/agents/kinds.ts';
@@ -98,7 +98,6 @@ export const usageFeature = (o: UsageOptions = {}) =>
         },
         known: (m) => ctx.machines.get(m) !== undefined,
         disabled: (m) => ctx.machines.get(m)?.state().status === 'disabled',
-        readOnly: () => ctx.readOnly,
         enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
         broadcast: (s) => ctx.broadcast(s),
         log: ctx.logger,

@@ -109,6 +109,8 @@ export interface SettingsOptions {
   flags?: Readonly<Record<string, unknown>>;
   /** How often watch looks at the file. */
   pollMs?: number;
+  /** Where a file that cannot be used is told. */
+  logger?: (line: string) => void;
 }
 
 /** Keys whose value type T can be read as. */
@@ -147,8 +149,18 @@ function definitions(modules: readonly Module[]): { sections: Section[]; defs: D
   const sections: Section[] = [];
   for (const m of modules) {
     for (const s of m.sections ?? []) {
-      if (sections.some((x) => x.id === s.id)) throw new Error(`settings: duplicate section ${s.id}`);
-      sections.push({ id: s.id, order: s.order, ...(s.advanced ? { advanced: true } : {}), ...(s.plugin ? { plugin: s.plugin } : {}) });
+      const sec: Section = {
+        id: s.id,
+        order: s.order,
+        ...(s.advanced ? { advanced: true } : {}),
+        ...(s.plugin ? { plugin: s.plugin } : {}),
+      };
+      const had = sections.find((x) => x.id === s.id);
+      // A section several modules declare alike (the AI providers' one, which
+      // every feature with purposes names) is one; a different one is an error.
+      if (had && JSON.stringify(had) === JSON.stringify(sec)) continue;
+      if (had) throw new Error(`settings: duplicate section ${s.id}`);
+      sections.push(sec);
     }
   }
   sections.sort((a, b) => a.order - b.order);
@@ -216,9 +228,15 @@ export class Settings<S extends Defs = Defs> {
   readonly #pollMs: number;
   // The file's text as last read or written: changes are edits of it.
   #text = '';
-  // Set while the file is not a JSON object: values stay as they were and
-  // nothing is written over it.
+  // Set while the file is not a JSON object: the defaults are in effect and
+  // nothing is written over it until it is fixed.
   #broken = false;
+  // Why a file edited while it was good is not a JSON object, seen once: it
+  // is looked at again on the next poll (a save may have been seen half
+  // written) before the values go back to the defaults. Nothing is written
+  // over it meanwhile.
+  #unsure: string | undefined;
+  readonly #log: (line: string) => void;
   #values: Values = { global: new Map(), machines: new Map() };
   #problems: Problem[] = [];
 
@@ -228,6 +246,7 @@ export class Settings<S extends Defs = Defs> {
   constructor(path = '', o: SettingsOptions = {}) {
     this.#file = new UserFile(path);
     this.#pollMs = o.pollMs ?? 2000;
+    this.#log = o.logger ?? (() => {});
     const { sections, defs } = definitions(o.modules ?? []);
     this.#sections = sections;
     this.#defs = defs;
@@ -290,19 +309,31 @@ export class Settings<S extends Defs = Defs> {
   }
 
   /** Reads the file (a missing one is empty); throws when it cannot be
-   * read. A file that is not JSON is reported as a problem. */
+   * read. A file that is not JSON is reported as a problem, and the
+   * defaults are used. */
   load(): void {
     if (this.path) this.#read();
   }
 
   /** Reads the file again if someone changed it since it was last read or
-   * written; subscribers learn what changed. */
+   * written; subscribers learn what changed. A file that is not JSON is
+   * looked at once more on the next call before the values go back to
+   * the defaults. */
   reload(): void {
-    if (!this.#file.changed()) return;
+    if (!this.#file.changed()) {
+      const why = this.#unsure;
+      if (why !== undefined) this.#changing(() => this.#fallBack(why));
+      return;
+    }
+    this.#changing(() => this.#read(true));
+  }
+
+  /** Runs fn, and tells the subscribers what it changed. */
+  #changing(fn: () => void): void {
     const before = this.#effective();
     const problems = JSON.stringify(this.#problems);
     try {
-      this.#read();
+      fn();
     } catch {
       return;
     }
@@ -368,6 +399,23 @@ export class Settings<S extends Defs = Defs> {
     this.#change(d, machine, undefined);
   }
 
+  /** Removes from the file the keys no setting has (globally and in
+   * machines' entries; a machine's entry left empty goes too) and returns
+   * how many. Throws as set. */
+  removeUnknown(): number {
+    this.#fresh();
+    const ignored = this.#problems.filter((p) => p.code === 'unknown' && p.key !== undefined);
+    if (ignored.length === 0) return 0;
+    let text = this.#text;
+    for (const p of ignored) text = removeValue(text, p.machine ? [machineKey(p.machine), p.key!] : [p.key!]);
+    for (const m of new Set(ignored.flatMap((p) => (p.machine ? [machineKey(p.machine)] : [])))) {
+      const entry = members(parseTree(text))?.get(m);
+      if (entry?.type === 'object' && !entry.children?.length) text = removeValue(text, [m]);
+    }
+    this.#save(text, []);
+    return ignored.length;
+  }
+
   /** Calls fn after values change (through set and reset, or an edit of
    * the file); changes are empty when only the problems did. Returns what
    * unsubscribes it. */
@@ -418,18 +466,32 @@ export class Settings<S extends Defs = Defs> {
     return v !== undefined ? [v, 'global'] : [d.default, 'default'];
   }
 
-  /** Reads the file into the values; throws when it cannot be read. */
-  #read(): void {
+  /** Reads the file into the values; throws when it cannot be read. A
+   * file that is not a JSON object leaves the defaults in effect, at once
+   * or, when edited while good (again), after one more look. */
+  #read(again = false): void {
     const text = this.#file.read();
     const parsed = parseText(text);
     const top = parsed.error === undefined && parsed.tree !== undefined ? members(parsed.tree) : undefined;
     if (parsed.error !== undefined || (parsed.tree !== undefined && !top)) {
-      this.#broken = true;
-      this.#problems = [{ code: 'parse', detail: parsed.error ?? 'not a JSON object' }];
+      const why = parsed.error ?? 'not a JSON object';
+      if (again && !this.#broken) this.#unsure = why;
+      else this.#fallBack(why);
       return;
     }
+    if (this.#broken) this.#log(`settings: ${this.path}: read again`);
     this.#broken = false;
+    this.#unsure = undefined;
     this.#apply(text, top ?? new Map());
+  }
+
+  /** The file is not a JSON object: the defaults until it is fixed. */
+  #fallBack(why: string): void {
+    if (!this.#broken) this.#log(`settings: ${this.path}: ${why}; the defaults are used until it is fixed`);
+    this.#broken = true;
+    this.#unsure = undefined;
+    this.#values = { global: new Map(), machines: new Map() };
+    this.#problems = [{ code: 'parse', detail: why }];
   }
 
   /** Makes text, whose members are top, the file's content. */
@@ -486,21 +548,35 @@ export class Settings<S extends Defs = Defs> {
   /** Saves value (undefined removes it) and notifies the subscribers. */
   #change(d: Def, machine: string, value: SettingValue | undefined): void {
     if (this.#flags.has(d.key)) throw new ConfigFail('locked', 409, `setting is fixed by a command-line flag: --${d.flag}`);
-    const before = this.#effective();
-    // Edits made by hand since the last read are kept.
-    if (this.#file.changed()) {
-      try {
-        this.#read();
-      } catch (e) {
-        throw saveFailed(e);
-      }
-    }
-    if (this.#broken) throw new ConfigFail('file', 409, 'the settings file has errors');
+    this.#fresh();
     const text = machine
       ? this.#machineEdit(d.key, machine, value)
       : value === undefined
         ? removeValue(this.#text, [d.key])
         : setValue(this.#text, [d.key], value, globalSlot(d.key));
+    this.#save(text, [{ key: d.key, machine }]);
+  }
+
+  /** Reads edits made by hand since the last read, so a change keeps
+   * them; refuses a file that is not a JSON object. */
+  #fresh(): void {
+    if (this.#file.changed()) {
+      const before = this.#effective();
+      try {
+        this.#read();
+      } catch (e) {
+        throw saveFailed(e);
+      }
+      const changes = diff(before, this.#effective());
+      if (changes.length > 0) this.#notify(changes);
+    }
+    if (this.#broken || this.#unsure !== undefined) throw new ConfigFail('file', 409, 'the settings file has errors');
+  }
+
+  /** Writes text (an edit of the file's), makes it the values and tells
+   * the subscribers, with made among the changes. */
+  #save(text: string, made: Change[]): void {
+    const before = this.#effective();
     if (text !== this.#text) {
       try {
         this.#file.write(text);
@@ -510,7 +586,7 @@ export class Settings<S extends Defs = Defs> {
     }
     this.#apply(text, members(parseTree(text)) ?? new Map());
     const changes = diff(before, this.#effective());
-    if (!changes.some((c) => c.key === d.key && c.machine === machine)) changes.push({ key: d.key, machine });
+    for (const m of made) if (!changes.some((c) => c.key === m.key && c.machine === m.machine)) changes.push(m);
     this.#notify(changes);
   }
 

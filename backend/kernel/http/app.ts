@@ -1,15 +1,17 @@
 // The hub's HTTP front: Hono, the same `Request → Response` under Bun.serve
 // and behind the desktop app's protocol handler. Every request passes the
 // guard (guard.ts); errors are Fails (../fail.ts) answered as
-// {error, message}; routes that change state are `mutating`: refused in
-// read-only mode and audited with their outcome.
+// {error, message}. Each request gets its user's level (../access): one
+// without a level is refused; routes that change state are `mutating`:
+// refused below operate and audited with their outcome.
 import { Hono, type MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
-import { Fail, failOf, readOnly, unknownMachine } from '../fail.ts';
+import { atLeast, type Access, type Level } from '../access/index.ts';
+import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
 import { SECURITY_HEADERS, sameHost, type Guard, type RequestFacts } from './guard.ts';
 import type { Ctx, Env } from './env.ts';
@@ -17,7 +19,8 @@ import type { Ctx, Env } from './env.ts';
 export interface HttpOptions {
   guard: Guard;
   audit: Audit;
-  readOnly: boolean;
+  /** The grants that give each request its level. */
+  access: Access;
   /** The header naming the authenticated user (--user-header). */
   userHeader?: string;
   logger: Logger;
@@ -71,7 +74,17 @@ export class Http {
         secure(c);
         return;
       }
-      c.set('client', c.env.desktop ? 'desktop' : 'browser');
+      const client = c.env.desktop ? 'desktop' : 'browser';
+      const level = o.access.levelOf(who, client);
+      if (!level) {
+        o.audit.log(who, 'denied.access', { path: c.req.path });
+        c.header('Cache-Control', 'no-store');
+        c.res = c.json(forbidden().body(), 403);
+        secure(c);
+        return;
+      }
+      c.set('client', client);
+      c.set('level', level);
       // A request in process is the desktop app's window, on this host.
       c.set('sameHost', c.env.remote === undefined ? c.env.desktop : sameHost(facts));
       c.set('trustedOrigin', o.guard.trustedOrigin(facts));
@@ -99,12 +112,13 @@ export class Http {
     this.options.audit.log(c.var.who, event, fields);
   }
 
-  /** A route that changes state: refused in read-only mode, then audited as
-   * event once the handler answered, with what it acted on (c.var.audit),
-   * the path's parameters and how it ended (status; error, its code). */
-  mutating(event: string | ((c: Ctx) => string), base: AuditFields = {}): MiddlewareHandler<Env> {
+  /** A route that changes state: refused below need (operate), then
+   * audited as event once the handler answered, with what it acted on
+   * (c.var.audit), the path's parameters and how it ended (status; error,
+   * its code). */
+  mutating(event: string | ((c: Ctx) => string), base: AuditFields = {}, need: Level = 'operate'): MiddlewareHandler<Env> {
     return createMiddleware<Env>(async (c, next) => {
-      if (this.options.readOnly) throw readOnly();
+      if (!atLeast(c.var.level, need)) throw forbidden();
       await next();
       const fields: AuditFields = { ...base };
       if (c.var.machine) fields.machine = c.var.machine.id;
@@ -119,9 +133,9 @@ export class Http {
     });
   }
 
-  /** Refuses a request in read-only mode. */
-  readonly writable: MiddlewareHandler<Env> = createMiddleware<Env>(async (_c, next) => {
-    if (this.options.readOnly) throw readOnly();
+  /** Refuses a request below operate. */
+  readonly writable: MiddlewareHandler<Env> = createMiddleware<Env>(async (c, next) => {
+    if (!atLeast(c.var.level, 'operate')) throw forbidden();
     await next();
   });
 

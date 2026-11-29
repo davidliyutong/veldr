@@ -4,16 +4,17 @@
 import { afterEach, expect, test } from 'bun:test';
 import { write } from '#shared/lib/streamio.ts';
 import { MAX_INLINE, Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import type { Level } from '#kernel/access/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { auditFields, gitFeature, MAX_BODY, queryParams } from './hub.ts';
-import { gitProtocol, READ_MS, READS, WRITE_MS, WRITES } from './protocol.ts';
+import { BODY_READS, gitProtocol, READ_MS, READS, WRITE_MS, WRITES } from './protocol.ts';
 import { settings } from './settings.ts';
 
 const ON = { 'plugins.git.enabled': true };
-const offlineHub = (readOnly = false) =>
-  testHub({ features: [gitFeature()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), readOnly, settings: { ...ON } });
+const offlineHub = (level: Level = 'admin') =>
+  testHub({ features: [gitFeature()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), level, settings: { ...ON } });
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -52,19 +53,21 @@ async function withMachine(reply: (action: string, params: Record<string, unknow
   return { tc, calls };
 }
 
-// Reads are GETs, not guarded; every change is a POST, refused to other
-// sites and in read-only mode.
+// Reads are GETs, not guarded; a read with a body (summaries) is a POST
+// refused to other sites only; every change is a POST, refused to other
+// sites and to viewers.
 test('routes', async () => {
-  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub(true), { machine: 'x' });
+  const bodyReads = BODY_READS.map((r) => `POST /api/m/:id/p/git/${r}`);
+  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub('view'), { machine: 'x', viewAllowed: bodyReads });
   expect(problems).toEqual([]);
-  expect(checked.sort()).toEqual(WRITES.map((w) => `POST /api/m/:id/p/git/${w}`).sort());
-  const reads = offlineHub(true)
+  expect(checked.sort()).toEqual([...WRITES.map((w) => `POST /api/m/:id/p/git/${w}`), ...bodyReads].sort());
+  const reads = offlineHub('view')
     .hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.startsWith('/api/m/:id/p/git/'))
     .map((r) => r.path.slice('/api/m/:id/p/git/'.length));
   expect([...new Set(reads)].sort()).toEqual([...READS].sort());
-  expect(new Set([...READS, ...WRITES]).size).toBe(READS.length + WRITES.length);
+  expect(new Set([...READS, ...BODY_READS, ...WRITES]).size).toBe(READS.length + BODY_READS.length + WRITES.length);
   // Each is an action of the machine's side, with its time limit.
-  for (const a of READS) expect([a, gitProtocol.actions[a].timeoutMs]).toEqual([a, READ_MS]);
+  for (const a of [...READS, ...BODY_READS]) expect([a, gitProtocol.actions[a].timeoutMs]).toEqual([a, READ_MS]);
   for (const a of WRITES) expect([a, gitProtocol.actions[a].timeoutMs]).toEqual([a, WRITE_MS]);
 });
 
@@ -129,7 +132,13 @@ test('query params', () => {
     rev: 'abc',
     parent: 2,
   });
-  for (const bad of ['skip=a', 'limit=1.5', 'parent=99999999999999999999'])
+  expect(queryParams(new URLSearchParams('dir=/home/u/projects&depth=2&limit=64&hidden=1'))).toEqual({
+    dir: '/home/u/projects',
+    depth: 2,
+    limit: 64,
+    hidden: true,
+  });
+  for (const bad of ['skip=a', 'limit=1.5', 'parent=99999999999999999999', 'depth=x'])
     expect(() => queryParams(new URLSearchParams(bad))).toThrow(expect.objectContaining({ code: 'bad_request', status: 400 }));
 });
 
@@ -180,6 +189,13 @@ test('through the machine', async () => {
         return { ok: false, code: 'auth_required', error: 'git push: terminal prompts disabled' };
       case 'checkout':
         return { ok: true, plugin: { output: `switched to ${String(p.name)}` } };
+      case 'repos':
+        return { ok: true, plugin: { repos: ['/p/a', '/p/b'], truncated: true } };
+      case 'summaries':
+        return {
+          ok: true,
+          plugin: (p.repos as string[]).map((repo) => ({ repo, staged: 1, unstaged: 0, untracked: 0, conflicted: 0, later: 1 })),
+        };
     }
     return { ok: false, code: 'not_a_repo', error: '/r is not the top level of a repository' };
   });
@@ -197,6 +213,19 @@ test('through the machine', async () => {
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'auth_required']);
   res = await tc.request('POST', '/api/m/x/p/git/checkout', { body: '{"repo":"/r","name":"dev"}' });
   expect([res.status, await res.json()]).toEqual([200, { output: 'switched to dev' }]);
+  res = await tc.request('GET', '/api/m/x/p/git/repos?dir=/p&depth=2&hidden=1');
+  expect([res.status, await res.json()]).toEqual([200, { repos: ['/p/a', '/p/b'], truncated: true }]);
+  // The list of a summaries read is its JSON body; a read, not audited.
+  res = await tc.request('POST', '/api/m/x/p/git/summaries', { body: '{"repos":["/p/a","/p/b"]}' });
+  expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([
+    200,
+    'no-store',
+    ['/p/a', '/p/b'].map((repo) => ({ repo, staged: 1, unstaged: 0, untracked: 0, conflicted: 0, later: 1 })),
+  ]);
+  res = await tc.request('POST', '/api/m/x/p/git/summaries', { body: '{"repos":"/p/a"}' });
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_params']);
+  res = await tc.request('POST', '/api/m/x/p/git/summaries', { body: 'not json' });
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
   expect(calls).toEqual([
     { action: 'log', params: { repo: '/r', skip: 300, branches: ['main'] } },
     { action: 'branches', params: { repo: '/r' } },
@@ -204,6 +233,8 @@ test('through the machine', async () => {
     { action: 'status', params: { repo: '/r' } },
     { action: 'push', params: { repo: '/r', remote: 'origin', forceWithLease: true } },
     { action: 'checkout', params: { repo: '/r', name: 'dev' } },
+    { action: 'repos', params: { dir: '/p', depth: 2, hidden: true } },
+    { action: 'summaries', params: { repos: ['/p/a', '/p/b'] } },
   ]);
   const done = tc.audit.records().filter((r) => String(r.event).endsWith('.done'));
   expect(done.map((r) => [r.event, r.ok, r.code])).toEqual([
@@ -232,6 +263,8 @@ test('results', () => {
   });
   expect(gitProtocol.actions.tags.result.parse(null)).toBeNull();
   expect(gitProtocol.actions.stage.result.parse({})).toEqual({});
+  expect(gitProtocol.actions.repos.result.parse({ repos: null })).toEqual({ repos: null });
+  expect(gitProtocol.actions.summaries.result.safeParse([{ repo: '/r', error: 'busy' }]).success).toBe(false);
 });
 
 // The settings: their defaults (what the UI does without them), and values

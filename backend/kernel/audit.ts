@@ -1,7 +1,8 @@
 // The audit log (--audit-log): one JSON object per line for each
 // security-relevant event (SECURITY.md), with who did it as far as the
 // hub can tell: the connection's address, the proxy's X-Forwarded-For and
-// the user an authenticating proxy names in a header.
+// the user an authenticating proxy names in the single configured
+// --user-header.
 
 /** Who a request or channel comes from. */
 export interface Who {
@@ -10,22 +11,27 @@ export interface Who {
   user?: string;
 }
 
-/** The headers that name the authenticated user when --user-header does
- * not. */
-const DEFAULT_USER_HEADERS = ['Tailscale-User-Login', 'X-Forwarded-User', 'X-Auth-Request-User', 'Remote-User', 'X-Forwarded-Email'];
+/** RFC 9110 HTTP field-name token. */
+const HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-/** Who sent a request with these headers over a connection from remote. */
+/** Whether name is a valid HTTP header field name for --user-header. */
+export function validUserHeader(name: string): boolean {
+  return HEADER_TOKEN_RE.test(name);
+}
+
+/** Who sent a request with these headers over a connection from remote.
+ * Reads the authenticated user strictly from the single configured
+ * userHeader (--user-header); never falls back to a priority list of
+ * unconfigured headers, so spoofed client headers are ignored. */
 export function whoOf(headers: Headers, remote: string | undefined, userHeader = ''): Who {
   const who: Who = {};
   if (remote) who.remote = remote;
-  const fwd = headers.get('X-Forwarded-For');
+  const fwd = headers.get('X-Forwarded-For')?.trim();
   if (fwd) who.forwardedFor = fwd;
-  for (const h of userHeader ? [userHeader] : DEFAULT_USER_HEADERS) {
-    const v = headers.get(h);
-    if (v) {
-      who.user = v;
-      break;
-    }
+  const header = userHeader.trim();
+  if (header && validUserHeader(header)) {
+    const v = headers.get(header)?.trim();
+    if (v && !/[\u0000-\u001f\u007f]/.test(v)) who.user = v;
   }
   return who;
 }

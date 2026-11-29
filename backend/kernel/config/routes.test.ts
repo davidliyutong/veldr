@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
+import { Access, type Level } from '../access/index.ts';
 import type { Audit, AuditFields } from '../audit.ts';
 import { Http } from '../http/app.ts';
 import { Guard } from '../http/guard.ts';
@@ -27,7 +28,7 @@ const MODULE = defineModule({
   },
 });
 
-function setup(o: { readOnly?: boolean } = {}) {
+function setup(o: { level?: Level } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'config-routes-'));
   temps.push(dir);
   const settingsFile = settingsPath(dir, 'dev');
@@ -39,7 +40,7 @@ function setup(o: { readOnly?: boolean } = {}) {
   const http = new Http({
     guard: new Guard(),
     audit,
-    readOnly: o.readOnly ?? false,
+    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: discard,
     machine: (id) => machines[id] as Machine | undefined,
   });
@@ -47,7 +48,7 @@ function setup(o: { readOnly?: boolean } = {}) {
   const pushed: { t: string }[] = [];
   pages.connect(
     { send: (d) => void pushed.push(JSON.parse(d as string)), buffered: 0, close() {} },
-    { client: 'browser', readOnly: false, who: {} },
+    { client: 'browser', level: 'admin', who: {} },
   );
   const stop = settingsRoutes(http, { settings, keybindings, pages });
   const call = async (method: string, path: string, body?: unknown) => {
@@ -70,7 +71,7 @@ describe('settings routes', () => {
     const { call, dir } = setup();
     const { status, body } = await call('GET', '/api/settings');
     expect(status).toBe(200);
-    expect(Object.keys(body)).toEqual(['sections', 'definitions', 'values', 'problems', 'read_only', 'file', 'client']);
+    expect(Object.keys(body)).toEqual(['sections', 'definitions', 'values', 'problems', 'level', 'file', 'client']);
     expect(body.sections).toEqual([{ id: 's', order: 1 }]);
     expect(body.definitions[0]).toEqual({
       key: 's.mode',
@@ -82,12 +83,7 @@ describe('settings routes', () => {
       order: 0,
     });
     expect(body.values['s.flagged']).toEqual({ value: true, source: 'flag', locked: true });
-    expect([body.problems, body.read_only, body.file, body.client]).toEqual([
-      [],
-      false,
-      join(dir, '.veldr-dev', 'settings.json'),
-      'browser',
-    ]);
+    expect([body.problems, body.level, body.file, body.client]).toEqual([[], 'admin', join(dir, '.veldr-dev', 'settings.json'), 'browser']);
   });
 
   test('PUT and DELETE /api/settings', async () => {
@@ -157,11 +153,37 @@ describe('settings routes', () => {
     expect(pushed.length).toBe(n);
   });
 
-  test('read-only', async () => {
-    const { call } = setup({ readOnly: true });
-    expect((await call('GET', '/api/settings')).body.read_only).toBe(true);
-    expect(await call('PUT', '/api/settings', { key: 's.mode', value: 'y' })).toMatchObject({ status: 403, body: { error: 'read_only' } });
+  test('DELETE /api/settings/unknown', async () => {
+    const { call, audited, settings, stop } = setup();
+    mkdirSync(dirname(settings.path), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      settings.path,
+      '{\n  // kept\n  "s.mode": "y",\n  "old.key": 1,\n  "s.remote": "no",\n  "[machine:m1]": {"s.mode": "x", "gone": 2},\n  "[machine:m2]": {"gone": 3}\n}\n',
+    );
+    const future = new Date(Date.now() + 60_000);
+    utimesSync(settings.path, future, future);
+    settings.reload();
+    expect(settings.state().problems.length).toBe(5);
+    const r = await call('DELETE', '/api/settings/unknown');
+    // An invalid value and one a machine may not have stay, shown at their setting.
+    expect([r.status, r.body.problems.map((p: { code: string }) => p.code)]).toEqual([200, ['scope', 'invalid']]);
+    expect(readFileSync(settings.path, 'utf8')).toBe(
+      '{\n  // kept\n  "s.mode": "y",\n  "s.remote": "no",\n  "[machine:m1]": {"s.mode": "x"}\n}\n',
+    );
+    expect(audited.at(-1)).toEqual({ event: 'settings.remove_unknown', fields: { removed: 3, status: 200 } });
+    // Nothing left: nothing written.
+    expect((await call('DELETE', '/api/settings/unknown')).status).toBe(200);
+    expect(audited.at(-1)?.fields?.removed).toBe(0);
+    stop();
+  });
+
+  test('a viewer', async () => {
+    const { call } = setup({ level: 'view' });
+    expect((await call('GET', '/api/settings')).body.level).toBe('view');
+    expect((await call('GET', '/api/keybindings')).body.level).toBe('view');
+    expect(await call('PUT', '/api/settings', { key: 's.mode', value: 'y' })).toMatchObject({ status: 403, body: { error: 'forbidden' } });
     expect(await call('DELETE', '/api/settings?key=s.mode')).toMatchObject({ status: 403 });
+    expect(await call('DELETE', '/api/settings/unknown')).toMatchObject({ status: 403 });
     expect(await call('PUT', '/api/keybindings', [])).toMatchObject({ status: 403 });
   });
 });
@@ -179,7 +201,7 @@ describe('keybindings routes', () => {
       'effective',
       'conflicts',
       'problems',
-      'read_only',
+      'level',
       'file',
     ]);
     expect(r.body.file).toBe(join(dir, '.veldr-dev', 'keybindings.json'));

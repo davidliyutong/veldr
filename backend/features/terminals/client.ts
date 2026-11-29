@@ -2,7 +2,8 @@
 // streams it attached, whose output it gets as binary frames and returns
 // credit for as it draws. Calls reach the terminal core only through the
 // allowlist; terminals that are none of the clients' are answered as
-// terminals that do not exist; a read-only client only observes.
+// terminals that do not exist; a viewer (a user below operate) only
+// observes.
 import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
@@ -44,7 +45,6 @@ export interface ClientDeps {
   backend(id: string): Backend;
   audit: Audit;
   logger: Logger;
-  readOnly: boolean;
   /** The variables of the machine's virtual display for new terminals
    * (feature 14); they replace the client's. */
   paneEnv(m: Machine): Record<string, string> | undefined;
@@ -101,6 +101,9 @@ export class TermClient implements Subscriber {
   /** Which kind of client this is: vault presets reach its terminals only
    * where the vault is enabled for it. */
   private readonly client: Client;
+  /** The user's level is below operate (kernel/access): the client only
+   * observes, calls no write method and reads no history lines. */
+  private readonly viewOnly: boolean;
   private readonly d: ClientDeps;
   private readonly life = new AbortController();
   private readonly attached = new Map<number, TermStream>();
@@ -111,10 +114,11 @@ export class TermClient implements Subscriber {
   private closed = false;
   private overflowed = false;
 
-  constructor(ch: Channel, who: Who, client: Client, d: ClientDeps) {
+  constructor(ch: Channel, who: Who, client: Client, viewOnly: boolean, d: ClientDeps) {
     this.ch = ch;
     this.who = who;
     this.client = client;
+    this.viewOnly = viewOnly;
     this.d = d;
     d.audit.log(who, 'term.connect');
   }
@@ -193,7 +197,7 @@ export class TermClient implements Subscriber {
 
   /** Forwards a binary frame from the client to its stream. */
   private input(f: Buffer): void {
-    if (f.length < 5 || this.d.readOnly) return;
+    if (f.length < 5 || this.viewOnly) return;
     const ts = this.attached.get(f.readUInt32LE(0));
     if (!ts || ts.observe) return;
     try {
@@ -372,7 +376,7 @@ export class TermClient implements Subscriber {
       this.audit('denied.term', { machine: m.m, method: m.method });
       return this.fail(m.rid, 'refused');
     }
-    if (write && this.d.readOnly) return this.fail(m.rid, 'read_only');
+    if (write && this.viewOnly) return this.fail(m.rid, 'forbidden');
     // Absent: an empty object; null: null, as the client sent it.
     let params: Params | null = {};
     if (m.params !== undefined) {
@@ -384,7 +388,7 @@ export class TermClient implements Subscriber {
       this.audit('denied.term', { machine: m.m, method: m.method, param: ROUTING_PARAM });
       return this.fail(m.rid, 'refused');
     }
-    if (this.d.readOnly && m.method === 'terminal.read') readScreenOnly(params);
+    if (this.viewOnly && m.method === 'terminal.read') readScreenOnly(params);
     const sub = this.subscribed(m.m);
     if (!sub) return this.fail(m.rid, 'unavailable');
     const signal = AbortSignal.any([this.life.signal, AbortSignal.timeout(this.d.timing.callMs)]);
@@ -585,7 +589,7 @@ export class TermClient implements Subscriber {
       if (e instanceof NotClients) return this.noTerminal(m, 'terminal.attach', 'terminal', m.terminal, e);
       return this.failErr(m.rid, e);
     }
-    const observe = m.observe || this.d.readOnly;
+    const observe = m.observe || this.viewOnly;
     const p: AttachParams = { terminal: addr, cols: m.cols, rows: m.rows };
     if (m.history) p.history = m.history;
     if (observe) {

@@ -261,6 +261,34 @@ describe('protected paths', () => {
     expect(read(inBase)).toBe('{}');
   });
 
+  test('the files of the data directory people edit by hand are saved in place; nothing else there is', async () => {
+    const f = await files();
+    const settings = join(f.base, 'settings.json');
+    write(settings, '{}');
+    chmodSync(settings, 0o600);
+    const saved = await f.send('write', { path: settings, force: true }, '{"a": 1}');
+    expect(saved.ok).toBe(true);
+    expect(read(settings)).toBe('{"a": 1}');
+    if (process.platform !== 'win32') expect(statSync(settings).mode & 0o777).toBe(0o600);
+    // Through a link to it, too (the link stays).
+    symlinkSync(settings, `${f.home}/settings-link`);
+    expect((await f.send('write', { path: `${f.home}/settings-link`, force: true }, '{"a": 2}')).ok).toBe(true);
+    expect(read(settings)).toBe('{"a": 2}');
+    // Not another file, one in a folder of it, a link by its name, one not
+    // there yet, nor anything but a save.
+    write(join(f.base, 'vault.json'), '{}');
+    mkdirSync(join(f.base, 'sub'));
+    write(join(f.base, 'sub', 'settings.json'), '{}');
+    symlinkSync(join(f.base, 'vault.json'), join(f.base, 'keybindings.json'));
+    for (const p of ['vault.json', 'sub/settings.json', 'keybindings.json', 'machines.json'])
+      expect(`${p} ${(await f.send('write', { path: join(f.base, p), force: true }, '[]')).code}`).toBe(`${p} refused`);
+    expect(read(join(f.base, 'vault.json'))).toBe('{}');
+    for (const action of ['trash', 'remove'] as const) expect(await f.code(action, { paths: [settings] })).toBe('refused');
+    expect(await f.code('rename', { path: settings, to: `${f.home}/x` })).toBe('refused');
+    expect((await f.send('upload', { path: settings, replace: true }, '{}')).code).toBe('refused');
+    expect(read(settings)).toBe('{"a": 2}');
+  });
+
   test('a home directory that is a link: its real path, what holds it and the data directory there are refused too', async () => {
     const t = tempHome();
     try {

@@ -151,7 +151,6 @@ export interface UsageDeps {
   known(m: string): boolean;
   /** Whether a machine is actively disabled by the user. */
   disabled?(m: string): boolean;
-  readOnly(): boolean;
   /** Whether the feature is on. */
   enabled(): boolean;
   broadcast(s: Snapshot): void;
@@ -214,8 +213,7 @@ export class Usage {
   }
 
   /** The providers on (["none"] for none), the Codex homes, and the
-   * options of the machines' reads. A read-only hub never has a machine
-   * renew Kimi Code's sign-in, which rewrites its credentials file there. */
+   * options of the machines' reads. */
   options(): { providers: string[]; codexHomes: string[]; claudeKeychain: boolean; kimiRefresh: boolean } {
     const st = this.d.settings;
     const providers = PROVIDERS.filter((p) => st.bool(`usage.providers.${p}`));
@@ -224,7 +222,7 @@ export class Usage {
       providers: providers.length ? providers : ['none'],
       codexHomes: Array.isArray(homes) ? homes : [],
       claudeKeychain: st.bool('usage.claudeKeychain'),
-      kimiRefresh: st.bool('usage.kimiRefresh') && !this.d.readOnly(),
+      kimiRefresh: st.bool('usage.kimiRefresh'),
     };
   }
 

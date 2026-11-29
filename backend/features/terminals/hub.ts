@@ -6,6 +6,7 @@
 // core's status, its start, stop and restart from the UI, and what macOS's
 // Full Disk Access lets a machine's processes do are routes of their own.
 import { Op, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
+import { atLeast } from '#kernel/access/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
@@ -84,7 +85,6 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         machines: ctx.machines,
         logger: ctx.logger,
         audit: ctx.audit,
-        readOnly: ctx.readOnly,
         hc: o.hc,
         ...(o.embeddedHC ? { embeddedHC: o.embeddedHC } : {}),
         paneEnv: o.paneEnv ?? (() => undefined),
@@ -107,7 +107,8 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
         const who = c.var.who;
         const client = c.var.client;
-        return c.env.upgrade((ch) => h.connect(ch, who, client));
+        const viewOnly = !atLeast(c.var.level, 'operate');
+        return c.env.upgrade((ch) => h.connect(ch, who, client, viewOnly));
       });
 
       const api = ctx.route('/api');

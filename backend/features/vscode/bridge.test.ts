@@ -229,10 +229,10 @@ describe('through a hub', () => {
   afterAll(() => vc.stop());
 
   /** A page of a kind of client on the hub's /ws. */
-  const page = (client: Client, readOnly = false) => {
+  const page = (client: Client, viewer = false) => {
     const sent: Array<Record<string, unknown>> = [];
     const ch: Channel = { send: (d) => void sent.push(JSON.parse(String(d))), buffered: 0, close() {} };
-    const h = vc.hub.pages.connect(ch, { client, readOnly, who: {} });
+    const h = vc.hub.pages.connect(ch, { client, level: viewer ? 'view' : 'admin', who: {} });
     return { sent, send: (m: object) => h.message(JSON.stringify(m)), bridge: () => sent.filter((m) => String(m.t).startsWith('bridge.')) };
   };
 
@@ -261,7 +261,7 @@ describe('through a hub', () => {
     say({ type: 'sendToAgent', text: '@y' });
     await waitFor('browser', () => browser.bridge().length === 1);
     expect(desktop.bridge().length).toBe(1);
-    // The pages' theme reaches the window; a watcher's does not.
+    // The pages' theme reaches the window; a viewer's does not.
     watcher.send({ t: 'theme', kind: 'light' });
     browser.send({ t: 'theme', kind: 'dark' });
     expect(JSON.parse(await r.line(1 << 20))).toEqual({ type: 'theme', kind: 'dark' });

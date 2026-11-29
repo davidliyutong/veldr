@@ -13,7 +13,7 @@
 // Everything a request names is checked here before the machine is asked
 // (400 bad_request), and the machine checks it again. The request to the
 // machine ends with the HTTP request, and within RESOLVE_MS. The route
-// only reads: a read-only hub answers it, and it is not audited. The
+// only reads: a viewer gets it, and it is not audited. The
 // feature has no settings of its own.
 import { byId, validSessionId } from '#shared/agents/kinds.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
 import { channelPair, CloseCode, type ChannelOpen, type Message } from '#kernel/channel.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
@@ -30,7 +31,7 @@ afterEach(async () => {
 
 /** A hub with program windows (and terminals, wired as the host does)
  * over machines (local and m1 by default, not connected). */
-function guiHub(o: { readOnly?: boolean; machines?: Machines; gui?: GUIOptions } = {}) {
+function guiHub(o: { level?: Level; machines?: Machines; gui?: GUIOptions } = {}) {
   const audit = memoryAudit();
   const settings = testSettings();
   const gui = guiFeature({ timing: { interruptPauseMs: 1, closeGraceMs: 30 }, ...o.gui });
@@ -39,7 +40,7 @@ function guiHub(o: { readOnly?: boolean; machines?: Machines; gui?: GUIOptions }
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    readOnly: o.readOnly ?? false,
+    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: discard,
     machines,
     settings,
@@ -89,7 +90,7 @@ async function openWindow(t: ReturnType<typeof guiHub>, path: string) {
 describe('routes', () => {
   // Closing a program window needs the page's own Origin; "null"
   // (sandboxed frames, data: pages) and other sites are refused. It is
-  // audited, and refused in read-only mode.
+  // audited, and refused for a viewer.
   test('close', async () => {
     const t = guiHub();
     for (const [origin, status] of [
@@ -104,9 +105,9 @@ describe('routes', () => {
     expect((await t.request('POST', '/m/nope/gui/7/close')).status).toBe(404);
     const bad = await t.request('POST', '/m/m1/gui/4294967296/close');
     expect([bad.status, ((await bad.json()) as { error: string }).error]).toEqual([400, 'bad_window']);
-    const ro = guiHub({ readOnly: true });
-    const res = await ro.request('POST', '/m/m1/gui/7/close', { origin: 'http://127.0.0.1:7780' });
-    expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'read_only']);
+    const viewer = guiHub({ level: 'view' });
+    const res = await viewer.request('POST', '/m/m1/gui/7/close', { origin: 'http://127.0.0.1:7780' });
+    expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
   });
 
   test('states', async () => {
@@ -129,10 +130,10 @@ describe('routes', () => {
     expect(csp).toContain("; frame-src 'self' http://127.0.0.1:*; ");
   });
 
-  // The routes that change something are refused from other sites and in
-  // read-only mode.
+  // The routes that change something are refused from other sites and for
+  // a viewer.
   test('guards', async () => {
-    const { problems, checked } = await checkGuarded(guiHub(), guiHub({ readOnly: true }), { machine: 'm1' });
+    const { problems, checked } = await checkGuarded(guiHub(), guiHub({ level: 'view' }), { machine: 'm1' });
     expect(problems).toEqual([]);
     expect(checked).toEqual(expect.arrayContaining(['POST /m/:id/gui/:win/close', 'POST /api/m/:id/gui/enable']));
   });
@@ -143,7 +144,7 @@ describe('routes', () => {
     t.mgr().display(t.machines.get('m1')!);
     const { a, b } = channelPair();
     const got: unknown[] = [];
-    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', readOnly: false, who: {} }));
+    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
     b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
     await waitFor('the states', () => got.length > 0);
     expect(got).toEqual([{ t: 'gui', state: { m: 'm1', phase: 'starting', windows: [] } }]);
@@ -152,11 +153,10 @@ describe('routes', () => {
 
 describe('browser windows', () => {
   /** A hub whose machine m1 has a display with window 7. */
-  async function withWindow(readOnly = false) {
-    // Read-only mode attaches only to a display that runs.
-    const disp = new FakeDisplay(readOnly ? { running: true, kind: 'xvfb' } : {});
+  async function withWindow(level: Level = 'admin') {
+    const disp = new FakeDisplay({});
     const machines = testMachines([sshSpec('m1')], { dial: agentDialer({ serve: disp.serve }) });
-    const t = guiHub({ readOnly, machines });
+    const t = guiHub({ level, machines });
     stops.push(running(t.hub));
     const agent = await disp.attached();
     await agent.event({ ev: 'window', window: { id: 7, title: 'plot', w: 640, h: 480 } });
@@ -211,9 +211,9 @@ describe('browser windows', () => {
     expect(await agent.command(3)).toEqual({ cmd: 'close', id: 7 });
   });
 
-  // In read-only mode a browser window views: no input, no control.
-  test('read-only', async () => {
-    const { t, agent } = await withWindow(true);
+  // A viewer's browser window views: no input, no control.
+  test('a viewer', async () => {
+    const { t, agent } = await withWindow('view');
     const w = await openWindow(t, '/m/m1/gui/7/ws');
     await agent.command(0);
     w.send(JSON.stringify({ cmd: 'key', keycode: 38, down: true }));

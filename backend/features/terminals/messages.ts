@@ -23,7 +23,6 @@ export type BackendState = 'starting' | 'ready' | 'error';
 export const Code = {
   Offline: 'machine_offline',
   NotBundled: 'not_bundled',
-  NotRunning: 'not_running',
   Install: 'install_failed',
   Start: 'start_failed',
   Connect: 'connect_failed',

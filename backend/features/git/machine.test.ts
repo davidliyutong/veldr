@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
-import { MAX_NESTED_DEPTH } from './machine/read.ts';
+import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS } from './machine/read.ts';
+import { MAX_SCAN_DIRS, MAX_SUMMARIES } from './machine/repos.ts';
 import { openRepo } from './machine/repo.ts';
 import { MAX_STATUS } from './machine/check.ts';
 import { runsOf } from './machine/write.ts';
@@ -966,6 +967,156 @@ describe('nested repositories', () => {
       g.sh(app, 'init', '-q', '-b', 'main');
       write(join(dir, '.gitmodules'), '[submodule "bad1"]\n\tpath = ../outside-repo\n[submodule "bad2"]\n\tpath = link-out\n');
       expect((await g.call('repo', { path: dir })).nested).toEqual([app]);
+    },
+    SLOW,
+  );
+});
+
+describe('folders of repositories', () => {
+  /** A directory with a .git directory holding HEAD, as git init leaves
+   * it, without running git. */
+  const fakeRepo = (dir: string) => write(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+
+  it(
+    'repos finds the repositories below a folder in none, without entering them, links, skipped or hidden directories',
+    async () => {
+      g = await gitRig();
+      const top = join(realpathSync(g.home), 'projects');
+      for (const p of ['a', 'b', 'group/c', 'group/deeper/d', 'group/deeper/more/e', 'a/inner']) fakeRepo(join(top, p));
+      // A linked worktree or a submodule: .git is a file.
+      write(join(top, 'wt', '.git'), 'gitdir: /elsewhere\n');
+      for (const p of [
+        'node_modules/m',
+        'target/t',
+        'dist/x',
+        'build/y',
+        '.venv/v',
+        'venv/w',
+        '__pycache__/p',
+        'Pods/q',
+        'DerivedData/r',
+        '.cache/s',
+      ])
+        fakeRepo(join(top, p));
+      fakeRepo(join(top, '.hidden', 'h'));
+      const outside = join(g.home, 'outside');
+      fakeRepo(outside);
+      symlinkSync(outside, join(top, 'link-out'));
+      mkdirSync(join(top, 'fake-sym'));
+      symlinkSync(join(outside, '.git'), join(top, 'fake-sym', '.git'));
+      symlinkSync('.', join(top, 'loop'));
+      writeFileSync(join(top, 'file.txt'), 'x');
+
+      const at = (...p: string[]) => join(top, ...p);
+      expect(await g.call('repos', { dir: top })).toEqual({ repos: [at('a'), at('b'), at('group/c'), at('group/deeper/d'), at('wt')] });
+      expect(await g.call('repos', { dir: top, depth: 4 })).toEqual({
+        repos: [at('a'), at('b'), at('group/c'), at('group/deeper/d'), at('group/deeper/more/e'), at('wt')],
+      });
+      expect(await g.call('repos', { dir: top, depth: 1 })).toEqual({ repos: [at('a'), at('b'), at('wt')] });
+      // Hidden directories only when asked; past MAX_REPOS_DEPTH not at all.
+      expect((await g.call('repos', { dir: top, hidden: true })).repos).toContain(at('.hidden/h'));
+      expect((await g.call('repos', { dir: top, depth: 99 })).repos).toHaveLength(6);
+      // The directory itself is left out, also when it is a repository.
+      expect(await g.call('repos', { dir: at('a') })).toEqual({ repos: [at('a/inner')] });
+      // Within the limit, or truncated.
+      expect(await g.call('repos', { dir: top, limit: 2 })).toEqual({ repos: [at('a'), at('b')], truncated: true });
+      expect((await g.call('repos', { dir: top, limit: 5 })).truncated).toBeUndefined();
+      expect(await g.call('repos', { dir: join(top, 'group', 'deeper', 'more', 'e') })).toEqual({ repos: [] });
+      expect(await g.fails('repos', { dir: join(top, 'missing') })).toBe('not_found');
+      expect(await g.fails('repos', { dir: join(top, 'file.txt') })).toBe('not_found');
+      expect(await g.fails('repos', {})).toBe('bad_params');
+    },
+    SLOW,
+  );
+
+  it(
+    'repos looks at so many directories at most, then says it stopped early',
+    async () => {
+      g = await gitRig();
+      const top = join(realpathSync(g.home), 'wide');
+      for (let i = 0; i < MAX_SCAN_DIRS; i++) mkdirSync(join(top, `d${String(i).padStart(4, '0')}`), { recursive: true });
+      fakeRepo(join(top, 'zz-last'));
+      expect(await g.call('repos', { dir: top })).toEqual({ repos: [], truncated: true });
+      rmSync(join(top, 'd0000'), { recursive: true });
+      expect(await g.call('repos', { dir: top })).toEqual({ repos: [join(top, 'zz-last')] });
+    },
+    SLOW,
+  );
+
+  it(
+    'summaries count each repository’s changes in its order; one that cannot be counted has its code',
+    async () => {
+      g = await gitRig();
+      const sh = (d: string, ...a: string[]) => g!.sh(d, ...a);
+      const clean = g.newRepo('clean');
+      const busy = g.newRepo('busy');
+      // Staged, unstaged (one of them both), untracked: a file and a folder.
+      write(join(busy, 'a.txt'), 'changed\n');
+      write(join(busy, 'b.txt'), 'b\n');
+      sh(busy, 'add', 'a.txt', 'b.txt');
+      write(join(busy, 'a.txt'), 'changed again\n');
+      write(join(busy, 'u.txt'), 'u\n');
+      write(join(busy, 'new/x.txt'), 'x\n');
+      write(join(busy, 'new/y.txt'), 'y\n');
+      sh(busy, 'mv', 'b.txt', 'c.txt');
+      // A conflict, one commit ahead of and one behind its upstream.
+      const origin = g.newRepo('origin');
+      const clone = join(realpathSync(g.home), 'clone');
+      sh(realpathSync(g.home), 'clone', '-q', origin, clone);
+      sh(clone, 'config', 'user.name', 'Tester');
+      sh(clone, 'config', 'user.email', 'tester@example.com');
+      write(join(origin, 'a.txt'), 'theirs\n');
+      sh(origin, 'commit', '-q', '-am', 'theirs');
+      sh(clone, 'fetch', '-q');
+      write(join(clone, 'a.txt'), 'ours\n');
+      sh(clone, 'commit', '-q', '-am', 'ours');
+      expect(() => sh(clone, 'merge', '-q', 'origin/main')).toThrow();
+      const plain = join(realpathSync(g.home), 'plain');
+      mkdirSync(plain);
+
+      const got = await g.call('summaries', { repos: [busy, clean, clone, plain, join(plain, 'missing')] });
+      expect(got).toEqual([
+        { repo: busy, branch: 'main', staged: 2, unstaged: 1, untracked: 2, conflicted: 0 },
+        { repo: clean, branch: 'main', staged: 0, unstaged: 0, untracked: 0, conflicted: 0 },
+        { repo: clone, branch: 'main', ahead: 1, behind: 1, staged: 0, unstaged: 0, untracked: 0, conflicted: 1 },
+        { repo: plain, staged: 0, unstaged: 0, untracked: 0, conflicted: 0, error: 'not_a_repo' },
+        { repo: join(plain, 'missing'), staged: 0, unstaged: 0, untracked: 0, conflicted: 0, error: 'not_a_repo' },
+      ]);
+      expect(await g.call('summaries', {})).toEqual([]);
+      expect(await g.fails('summaries', { repos: Array.from({ length: MAX_SUMMARIES + 1 }, () => clean) })).toBe('bad_params');
+    },
+    SLOW,
+  );
+
+  extendedGit(
+    'summaries end within their time: the repositories not counted by then fail with timeout',
+    async () => {
+      let slow = '';
+      g = await gitRig({ git: () => slow, timing: { summariesMs: 300 } });
+      slow = script(join(g.home, 'bin', 'git'), 'sleep 30\n');
+      const repos = ['r1', 'r2', 'r3', 'r4'].map((n) => join(realpathSync(g!.home), n));
+      for (const r of repos) fakeRepo(r);
+      const t0 = Date.now();
+      const got = (await g.call('summaries', { repos })) as Array<{ repo: string; error?: string }>;
+      expect(got.map((s) => [s.repo, s.error])).toEqual(repos.map((r) => [r, 'timeout']));
+      expect(Date.now() - t0).toBeLessThan(10_000);
+    },
+    SLOW,
+  );
+
+  it(
+    'repo says when the search for its nested repositories stopped at its bounds, and skips build outputs',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      for (const p of ['target/t', 'dist/d', '.venv/v', 'build/b']) fakeRepo(join(dir, p));
+      fakeRepo(join(dir, 'packages', 'app'));
+      let info = await g.call('repo', { path: dir });
+      expect([info.nested, info.nestedTruncated]).toEqual([[join(dir, 'packages', 'app')], undefined]);
+      for (let i = 0; i < MAX_NESTED_REPOS; i++) fakeRepo(join(dir, 'many', `r${String(i).padStart(3, '0')}`));
+      info = await g.call('repo', { path: dir });
+      expect(info.nested).toHaveLength(MAX_NESTED_REPOS);
+      expect(info.nestedTruncated).toBe(true);
     },
     SLOW,
   );

@@ -18,8 +18,8 @@
 //     previous one unless it has a later one, and from's snapshots go
 //     ({adopted}).
 //
-// The clear and the adopt change the machine's files: refused in read-only
-// mode, audited as history.clear and history.adopt. What the browser sends
+// The clear and the adopt change the machine's files: refused below
+// operate, audited as history.clear and history.adopt. What the browser sends
 // is checked before the machine is asked, and only what the machine may
 // answer passes on: a failure is the machine's code with its fixed
 // wording, a timeout, or bad_reply, never an error's text.
@@ -114,7 +114,6 @@ export const historyFeature = (o: HistoryOptions = {}) =>
         settings: ctx.settings,
         enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
         switchKey: `plugins.${ctx.id}.enabled`,
-        readOnly: () => ctx.readOnly,
         audit: ctx.audit,
         logger: ctx.logger,
         now: o.now,

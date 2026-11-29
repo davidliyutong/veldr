@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { sample } from '#shared/host/perf.ts';
+import { atLeast } from '#kernel/access/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { settings } from './settings.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -80,15 +81,6 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
     setup(ctx) {
       const { machines, pages } = ctx;
       const broadcastList = () => pages.broadcast({ t: 'machines', list: machines.states() });
-      // Another hub of the namespace changed the machines file: what the
-      // features keep for the machines that left goes, and every page gets
-      // the list.
-      machines.subscribe({
-        list: (removed) => {
-          for (const id of removed) ctx.forget(id);
-          broadcastList();
-        },
-      });
 
       // What a page starts from and follows.
       pages.onOpen((p) => {
@@ -99,11 +91,11 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         });
       });
       // Ends the wait before a machine's next connection attempt; not for
-      // watchers, as an attempt may start an ssh login.
+      // viewers (users below operate), as an attempt may start an ssh login.
       pages.on('retry', (p, m) => {
         const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
         if (!mc) return;
-        if (p.readOnly) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
+        if (!atLeast(p.level, 'operate')) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
         mc.wake();
       });
       // Interrupts an in-flight connection attempt or automatic retry wait,
@@ -111,7 +103,7 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       pages.on('stop', (p, m) => {
         const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
         if (!mc) return;
-        if (p.readOnly) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
+        if (!atLeast(p.level, 'operate')) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
         mc.stop();
       });
 

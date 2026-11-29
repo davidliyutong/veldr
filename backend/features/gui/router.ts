@@ -21,7 +21,7 @@ export interface RouterDeps {
 }
 
 /** The commands of viewers passed on to the agent as input, only from the
- * hub in control and never in read-only mode. */
+ * hub in control and never from a viewer (a user below operate). */
 const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release']);
 
 export class Router {
@@ -292,7 +292,7 @@ export class Router {
   }
 
   /** Handles a command of viewer v of window id. Input is passed on only
-   * when allowed (input: not in read-only mode) and while this hub
+   * when allowed (input: the page's user may operate) and while this hub
    * controls the windows. */
   command(id: number, v: Viewer, c: GUICommand, input: boolean): void {
     if (!this.viewers.get(id)?.has(v)) return;

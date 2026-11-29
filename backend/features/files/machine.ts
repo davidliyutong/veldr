@@ -310,7 +310,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
           // link its target is written (the link stays). The text is
           // received in full, then written into the file in place.
           const g = guardOf(ctx);
-          const abs = g.resolve(await target(g.resolve(p.path)));
+          const abs = g.resolveSave(await target(g.resolveSave(p.path)));
           const w = { expect: p.expect, force: p.force };
           await precondition(abs, w);
           await s.reply();

@@ -3,6 +3,7 @@
 // to the page; and its settings.
 import { afterEach, expect, test } from 'bun:test';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import type { Level } from '#kernel/access/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
@@ -11,8 +12,8 @@ import { MONITOR_CACHE_TTL_MS, monitorFeature } from './hub.ts';
 import { settings } from './settings.ts';
 
 const ON = { 'plugins.monitor.enabled': true };
-const offlineHub = (readOnly = false) =>
-  testHub({ features: [monitorFeature()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), readOnly, settings: { ...ON } });
+const offlineHub = (level: Level = 'admin') =>
+  testHub({ features: [monitorFeature()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), level, settings: { ...ON } });
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -20,7 +21,7 @@ afterEach(async () => {
 });
 
 test('routes', async () => {
-  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub(true), { machine: 'x' });
+  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub('view'), { machine: 'x' });
   expect([problems, checked]).toEqual([[], ['POST /api/m/:id/p/monitor/signal']]);
   const gets = offlineHub().hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.includes('/p/monitor/'));
   expect([...new Set(gets.map((r) => r.path))].sort()).toEqual(['/api/m/:id/p/monitor/metrics', '/api/m/:id/p/monitor/processes']);

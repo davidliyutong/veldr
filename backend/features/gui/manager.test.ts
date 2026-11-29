@@ -16,7 +16,6 @@ afterEach(async () => {
 });
 
 interface SetupOptions {
-  readOnly?: boolean;
   flags?: Record<string, string>;
   status?: Partial<GUIStatus>;
   encoder?: (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
@@ -35,7 +34,6 @@ function setup(o: SetupOptions = {}) {
   const mgr = new Manager({
     machines,
     settings,
-    readOnly: o.readOnly ?? false,
     audit: audit.audit,
     logger: (l) => void logs.push(l),
     publish: (st) => void states.push(st),
@@ -181,20 +179,6 @@ describe('preparing a display', () => {
     const u = setup({ status: { supported: false } });
     await u.phase('unsupported');
     expect(u.disp.actions).toEqual(['status']);
-  });
-
-  // Read-only mode attaches only to a display that runs, and starts
-  // nothing: no display, no keeper, no encoder.
-  test('read-only', async () => {
-    const t = setup({ readOnly: true, encoder: async () => ({ gz: Buffer.from('x'), digest: 'abc' }) });
-    await t.phase('not_running');
-    expect(t.disp.actions).toEqual(['status']);
-    const r = setup({ readOnly: true, status: { running: true, kind: 'xvfb' } });
-    await r.phase('ready');
-    r.mgr.terminalReady(r.m1(), true);
-    await sleep(50);
-    expect(r.disp.actions).toEqual(['status', 'attach']);
-    expect(r.audit.records()).toEqual([]);
   });
 
   // The keeper is asked for again each time the terminal core is

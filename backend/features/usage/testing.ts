@@ -70,7 +70,7 @@ export function testUsage(o: { ready?: string[]; disabled?: string[]; dir?: stri
     cost: () => report({}),
     status: () => Promise.reject(new Error('no status pages in tests')),
   };
-  const env = { ready: o.ready ?? ['local'], disabled: o.disabled ?? [], readOnly: false };
+  const env = { ready: o.ready ?? ['local'], disabled: o.disabled ?? [] };
   const u = new Usage({
     settings: st,
     limits: async (m, p) => f.limits(m, p),
@@ -78,7 +78,6 @@ export function testUsage(o: { ready?: string[]; disabled?: string[]; dir?: stri
     ready: () => env.ready,
     known: (m) => (o.known ?? env.ready).includes(m),
     disabled: (m) => env.disabled.includes(m),
-    readOnly: () => env.readOnly,
     enabled: () => true,
     broadcast: (s) => void sent.push(s),
     log: discard,

@@ -5,6 +5,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { createHub } from '#kernel/hub.ts';
@@ -22,14 +23,14 @@ afterEach(async () => {
 });
 
 test('guards', async () => {
-  const hub = (readOnly: boolean) =>
+  const hub = (level: Level) =>
     testHub({
       features: [usageFeature()],
       machines: testMachines([sshSpec('x', 'x', 'x', false)]),
-      readOnly,
+      level,
       settings: { [SWITCH]: true },
     });
-  const { problems, checked } = await checkGuarded(hub(false), hub(true), { machine: 'x' });
+  const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'x' });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual(['POST /api/p/usage/refresh', 'PUT /api/m/:id/p/usage/deepseek-key']);
 });
@@ -52,7 +53,7 @@ type Answer = (action: string, params: Record<string, unknown>) => Reply | Promi
 
 /** A hub with the feature whose machines box and gpu answer with answer
  * (far is off); every call is recorded. */
-async function withHub(answer: Answer, readOnly = false) {
+async function withHub(answer: Answer, level: Level = 'admin') {
   const calls: Array<[string, Record<string, unknown>]> = [];
   const serve = async (h: Header, conn: AgentStream) => {
     try {
@@ -71,7 +72,7 @@ async function withHub(answer: Answer, readOnly = false) {
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    readOnly,
+    access: new Access([{ subject: '*', tag: '*', level }]),
     logger: discard,
     machines,
     settings: st,
@@ -201,7 +202,7 @@ test('a session’s numbers', async () => {
 
 // Only a kind whose sessions are priced and a valid session id (or absolute cwd) reach the machine.
 test('a session’s params', async () => {
-  const { request, of, st } = await withHub(answers, true);
+  const { request, of, st } = await withHub(answers, 'view');
   for (const [kind, id] of [
     ['', SESSION],
     ['nope', SESSION],
@@ -225,7 +226,7 @@ test('a session’s params', async () => {
     expect([qs, res.status, ((await res.json()) as { error: string }).error]).toEqual([qs, 400, 'bad_request']);
   }
   expect(of('session')).toEqual([]);
-  // Valid ones are asked, also of a read-only hub.
+  // Valid ones are asked, also by a viewer.
   for (const kind of ['claude', 'codex', 'grok', 'kimi', 'agy']) expect((await session(request, kind, SESSION)).status).toBe(200);
   expect((await session(request, 'opencode', 'ses_test1234')).status).toBe(200);
   expect((await request('GET', '/api/m/box/p/usage/session?kind=grok&cwd=/work/repo&pid=42')).status).toBe(200);

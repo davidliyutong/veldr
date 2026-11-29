@@ -1,9 +1,8 @@
 // The System Monitor & Task Manager's hub side
 // (docs/features/34-system-monitor.md): routes below /api/m/:id/p/monitor/
 // that pass a machine's live metrics and process snapshots on to the page
-// as its agent wrote them, and send a process a signal, refused in
-// read-only mode and audited as monitor.signal with the pid and the
-// signal.
+// as its agent wrote them, and send a process a signal, refused below
+// operate and audited as monitor.signal with the pid and the signal.
 import { z } from 'zod';
 import { CoalesceCache } from '#shared/lib/cache.ts';
 import { defineFeature } from '#kernel/feature.ts';

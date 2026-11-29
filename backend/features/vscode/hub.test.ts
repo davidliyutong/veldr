@@ -1,4 +1,4 @@
-// The feature's routes: each client's switch, read-only mode, the guards,
+// The feature's routes: each client's switch, a viewer, the guards,
 // work ending with a switch, the install mode, bridge commands and idle
 // code-servers.
 import { afterEach, expect, test } from 'bun:test';
@@ -63,21 +63,21 @@ test("routes follow their client's switch", async () => {
   await check('browsers on', { desktop: false, browser: true });
 });
 
-// Requests from other sites are refused, and in read-only mode everything
-// that changes something but stopping code-server (it frees resources)
-// and the redirect to the proxy.
+// Requests from other sites are refused, and so is a viewer's request of
+// everything that changes something but stopping code-server (it frees
+// resources) and the redirect to the proxy.
 test('guards', async () => {
   const rw = await newHub();
-  const ro = await newHub({ readOnly: true });
+  const viewer = await newHub({ level: 'view' });
   const asTestHub = (vc: VSCodeHub) =>
     ({
       hub: vc.hub,
       request: (method: string, path: string, o: { origin?: string; body?: string } = {}) =>
         vc.request(method, path, { body: o.body, headers: o.origin ? { Origin: o.origin } : {} }),
     }) as unknown as TestHub;
-  const { problems, checked } = await checkGuarded(asTestHub(rw), asTestHub(ro), {
+  const { problems, checked } = await checkGuarded(asTestHub(rw), asTestHub(viewer), {
     machine: 'local',
-    readOnlyAllowed: ['POST /api/m/:id/code/stop', 'ALL /m/:id/code'],
+    viewAllowed: ['POST /api/m/:id/code/stop', 'ALL /m/:id/code'],
   });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual([
@@ -87,12 +87,12 @@ test('guards', async () => {
     'POST /api/m/:id/code/start',
     'POST /api/m/:id/code/stop',
   ]);
-  // Read-only: no VS Code at all, its status still.
-  expect(await errorOf(await ro.request('GET', '/m/local/code/'))).toBe('read_only');
-  expect((await ro.request('GET', '/api/m/local/code/status')).status).toBe(200);
-  const stop = await ro.request('POST', '/api/m/local/code/stop');
+  // A viewer: no VS Code at all, its status still.
+  expect(await errorOf(await viewer.request('GET', '/m/local/code/'))).toBe('forbidden');
+  expect((await viewer.request('GET', '/api/m/local/code/status')).status).toBe(200);
+  const stop = await viewer.request('POST', '/api/m/local/code/stop');
   expect([stop.status, await stop.json()]).toEqual([200, { ok: true }]);
-  expect(ro.audit.records().find((r) => r.event === 'code_server.stop')).toMatchObject({ machine: 'local', status: 200 });
+  expect(viewer.audit.records().find((r) => r.event === 'code_server.stop')).toMatchObject({ machine: 'local', status: 200 });
 });
 
 // Turning a client's switch off ends its WebSockets and requests; the

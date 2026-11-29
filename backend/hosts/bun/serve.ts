@@ -13,7 +13,7 @@ import { other as otherLoopback, inUse } from '#shared/host/loopback.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { parseDuration } from '#shared/lib/gotime.ts';
 import { downloadURLRefusal } from '#shared/lib/urls.ts';
-import { noAudit } from '#kernel/audit.ts';
+import { noAudit, validUserHeader } from '#kernel/audit.ts';
 import type { Channel, ChannelHandlers, ChannelOpen, Message } from '#kernel/channel.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
@@ -26,6 +26,7 @@ import { composeHub, hubFeatures } from '#hosts/common/compose.ts';
 import { openPayloads } from './payloads.ts';
 import { abortable } from './abortable.ts';
 import { auditFile } from './audit-file.ts';
+import { createBunSubscriptionRunner } from './ai-subscriptions.ts';
 import { bunPty } from './pty.ts';
 
 /** The flags of serve besides the settings' (settingFlags). */
@@ -34,7 +35,6 @@ export const OPTIONS = {
   'parent-stdio': { type: 'boolean', default: false },
   'insecure-listen': { type: 'boolean', default: false },
   'proxy-secret-file': { type: 'string', default: '' },
-  'read-only': { type: 'boolean', default: false },
   'audit-log': { type: 'string', default: '' },
   'user-header': { type: 'string', default: '' },
   instance: { type: 'string', default: '' },
@@ -71,6 +71,15 @@ export function urlFlagsRefusal(f: Partial<Record<(typeof URL_FLAGS)[number], un
     if (why)
       return `--${name}: ${why}; it must be an http or https URL without user information, query or fragment (put what a mirror that needs credentials serves into a --seed-dir instead)`;
   }
+  return '';
+}
+
+/** Why --user-header is refused, "" when empty or a valid HTTP header name. */
+export function userHeaderRefusal(raw: string | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || !validUserHeader(trimmed))
+    return `--user-header ${JSON.stringify(raw)}: must be a single valid HTTP header field name (e.g. Remote-User)`;
   return '';
 }
 
@@ -112,6 +121,8 @@ export async function serve(argv: string[]): Promise<void> {
   if (!validInstance(nodeInstance)) fatal(logger, '--node-instance must be lowercase letters, digits and dashes');
   const badURL = urlFlagsRefusal(f);
   if (badURL) fatal(logger, badURL);
+  const badUserHeader = userHeaderRefusal(f['user-header']);
+  if (badUserHeader) fatal(logger, badUserHeader);
   for (const t of f.ssh)
     if (!validTarget(t))
       fatal(
@@ -142,6 +153,17 @@ export async function serve(argv: string[]): Promise<void> {
       idle: codeServerIdle,
     },
     chatSdk: { seedDirs: f['seed-dir'], offline: f.offline, registry: f['npm-registry'] },
+    ai: {
+      subscriptions: createBunSubscriptionRunner({
+        nodeInstance,
+        logger,
+        seedDirs: f['seed-dir'],
+        offline: f.offline,
+        registry: f['npm-registry'],
+      }),
+      seedDirs: f['seed-dir'],
+      offline: f.offline,
+    },
   });
 
   const flagDefs = settingFlags(hubModules(features));
@@ -183,6 +205,7 @@ export async function serve(argv: string[]): Promise<void> {
       );
   }
 
+  const userHeader = f['user-header'].trim();
   const audit = f['audit-log'] ? await auditFile(f['audit-log'], logger) : undefined;
   const guard = new Guard({ allowedOrigins: f['allowed-origin'], proxySecret: secret, logger });
   const { hub, specs, run } = composeHub({
@@ -196,10 +219,14 @@ export async function serve(argv: string[]): Promise<void> {
     only: f.machine,
     guard,
     audit: audit?.audit ?? noAudit,
-    readOnly: f['read-only'],
-    userHeader: f['user-header'],
+    userHeader,
     logger,
   });
+  if (!userHeader && hub.http.options.access.hasNamedSubjects()) {
+    logger(
+      'WARNING: access grants name specific users, but --user-header is not set; browser requests will not match user-specific grants',
+    );
+  }
 
   const stop = new AbortController();
   for (const sig of ['SIGINT', 'SIGTERM'] as const) process.once(sig, () => stop.abort());
@@ -268,7 +295,7 @@ export async function serve(argv: string[]): Promise<void> {
   if (o.owned) guard.ownLocalhost(String(server.port));
 
   const running = run(stop.signal);
-  logger(`${NAME} ${VERSION} listening on http://${address} (${specs.length} machines)${f['read-only'] ? ' (read-only)' : ''}`);
+  logger(`${NAME} ${VERSION} listening on http://${address} (${specs.length} machines)`);
   if (f['parent-stdio']) process.stdout.write(JSON.stringify({ event: 'ready', url: `http://${address}` }) + '\n');
 
   await new Promise<void>((r) => (stop.signal.aborted ? r() : stop.signal.addEventListener('abort', () => r(), { once: true })));

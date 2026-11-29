@@ -16,7 +16,6 @@ export interface SwitchboardDeps {
   machines: Machines;
   logger: Logger;
   audit: Audit;
-  readOnly: boolean;
   hc?: HCSource;
   embeddedHC?: (os: string, arch: string) => Promise<string | null>;
   paneEnv: (m: Machine) => Record<string, string> | undefined;
@@ -80,8 +79,8 @@ export class Switchboard {
   }
 
   /** Adopts a channel of /api/v1/term. */
-  connect(ch: Channel, who: Who, client: Client): ChannelHandlers {
-    const c = new TermClient(ch, who, client, { ...this.d, backend: (id) => this.backend(id) });
+  connect(ch: Channel, who: Who, client: Client, viewOnly: boolean): ChannelHandlers {
+    const c = new TermClient(ch, who, client, viewOnly, { ...this.d, backend: (id) => this.backend(id) });
     const h = c.handlers();
     if (this.life.signal.aborted) {
       queueMicrotask(() => c.close());

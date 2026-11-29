@@ -8,7 +8,7 @@ import { isObject } from './records.ts';
 /** Methods every client may call. */
 export const READ_METHODS: ReadonlySet<string> = new Set(['terminal.list', 'terminal.get', 'terminal.read', 'doc.get', 'templates.list']);
 
-/** Methods clients that may write call; refused in read-only mode. */
+/** Methods clients that may write call; refused below operate (a viewer). */
 export const WRITE_METHODS: ReadonlySet<string> = new Set([
   'terminal.run',
   'terminal.kill',
@@ -57,12 +57,12 @@ export function envOf(v: unknown): Record<string, string> | null | undefined {
 /** Folds a key as Go's strings.EqualFold compares it with "lines". */
 const foldsToLines = (k: string): boolean => k.replace(/\u017f/g, 's').toLowerCase() === 'lines';
 
-/** Removes from a read-only client's terminal.read the history lines it
+/** Removes from a viewer's terminal.read the history lines it
  * asks for ("lines", in any letter case and of any JSON type), so that the
  * terminal core reads the screen only: to stitch history above the screen
  * of a program on the alternate screen the core scrolls the program (it
- * sends it mouse-wheel input, and other viewers see it redrawn), and a
- * read-only client only watches. */
+ * sends it mouse-wheel input, and other clients see it redrawn), and a
+ * viewer (a user below operate) only watches. */
 export function readScreenOnly(params: Params | null): void {
   if (!params) return;
   for (const k of Object.keys(params)) if (foldsToLines(k)) delete params[k];

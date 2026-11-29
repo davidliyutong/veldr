@@ -116,7 +116,7 @@ describe('routing', () => {
     expect(t.ev({ ev: 'role' })).toBe(true);
     expect([rec.events.at(-1), rec.last, t.r.viewOnly]).toEqual(['role', { ev: 'role' }, true]);
     t.r.command(7, v, { cmd: 'key', id: 0, keycode: 38, down: true }, true);
-    t.r.command(7, v, { cmd: 'control', id: 0 }, false); // read-only
+    t.r.command(7, v, { cmd: 'control', id: 0 }, false); // a viewer
     t.r.command(7, v, { cmd: 'control', id: 7 }, true);
     expect(t.next()).toEqual({ cmd: 'control', id: 0 });
     t.ev({ ev: 'role', control: true });

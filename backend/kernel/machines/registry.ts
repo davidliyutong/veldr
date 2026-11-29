@@ -1,16 +1,15 @@
 // The hub's list of machines, in the machines file beside its settings:
 // the ssh machines added from the UI and, once it was enabled, disabled or
 // renamed, a record of the local machine. Machines given with --ssh are not
-// in it. Every hub of the namespace shares the file (paths.ts): a change
-// reads the file again first when someone else changed it, so it applies
-// to what the others wrote, and is written at once; watch reads what they
-// change meanwhile. Writing it keeps what this version does not use:
-// entries it cannot read as machines (not an object, no id, an id already
-// taken, a kind it does not have), fields of records and of the file it
-// does not know, and machines whose target validTarget refuses (they are
-// listed, in error, and never dialed). A file changed into one that is no
-// machines file keeps the list read before and refuses changes until it
-// is fixed.
+// in it. The hub reads it when it starts and writes it at once after each
+// change; it is the one hub of its namespace on its host (hublock.ts), so
+// the file changes under it only by hand: a change then is refused
+// (machines_changed) rather than written over the edit, which the hub
+// takes when it starts again. Writing it keeps what this version does not
+// use: entries it cannot read as machines (not an object, no id, an id
+// already taken, a kind it does not have), fields of records and of the
+// file it does not know, and machines whose target validTarget refuses
+// (they are listed, in error, and never dialed).
 import { z } from 'zod';
 import { read, sameSig, stat, write, type Sig } from '#shared/host/userfile.ts';
 import { Fail } from '../fail.ts';
@@ -45,9 +44,6 @@ function normalize(r: z.output<typeof record>): Spec | null {
   return { id: r.id, label, kind: 'ssh', ...(target ? { target } : {}), enabled: r.enabled };
 }
 
-/** How often watch looks at the file, in ms. */
-const POLL_MS = 2000;
-
 export class Registry {
   private readonly path: string;
   private entries: Entry[] = [];
@@ -56,10 +52,8 @@ export class Registry {
   private extra: Json = {};
   /** The version of the file last read or written. */
   private sig: Sig | undefined;
-  /** Why the file last read is no machines file ("" when it is one). */
+  /** Why the file read is no machines file ("" when it is one). */
   private broken = '';
-  /** A change read what someone else wrote, which watch has not told. */
-  private unseen = false;
 
   private constructor(path: string) {
     this.path = path;
@@ -117,70 +111,11 @@ export class Registry {
     for (const e of (machines as unknown[] | null) ?? []) this.entries.push(this.parse(e));
   }
 
-  /** Whether someone else changed the file since it was last read or
-   * written. */
+  /** Whether the file changed since it was last read or written. */
   private changed(): boolean {
     if (!this.path) return false;
     const now = stat(this.path);
     return this.sig ? !sameSig(now, this.sig) : now.exists;
-  }
-
-  /** Reads the file again when someone else changed it; true when the
-   * list may have changed. A file that cannot be read is tried again at
-   * the next call; one that is no machines file keeps the list as it was
-   * (and changes are refused) until it is fixed, and so does one
-   * removed. */
-  reload(): boolean {
-    if (!this.changed()) return false;
-    const had = this.sig?.exists ?? false;
-    const fresh = Registry.read(this.path);
-    this.sig = fresh.sig;
-    this.broken = fresh.broken;
-    // A file removed takes no machine away (each would be forgotten, as
-    // removed ones are): the next change writes the list again.
-    if (fresh.broken || (had && !fresh.sig?.exists)) return false;
-    this.entries = fresh.entries;
-    this.order = fresh.order;
-    this.version = fresh.version;
-    this.extra = fresh.extra;
-    return true;
-  }
-
-  /** Reads the file again whenever someone else changes it, looking every
-   * everyMs, and calls onChange after a read that may have changed the
-   * list (its own, or a change's), until signal aborts. A file that cannot
-   * be read is logged once until it can be again. */
-  watch(signal: AbortSignal, onChange: () => void, logger: (line: string) => void, everyMs = POLL_MS): Promise<void> {
-    return new Promise((resolve) => {
-      if (!this.path || signal.aborted) return resolve();
-      let failing = '';
-      let reported = this.broken;
-      const look = () => {
-        try {
-          const changed = this.reload() || this.unseen;
-          this.unseen = false;
-          failing = '';
-          if (this.broken !== reported) {
-            reported = this.broken;
-            if (this.broken) logger(`machines are not reread: ${this.broken}`);
-          }
-          if (changed) onChange();
-        } catch (e) {
-          const why = (e as Error).message;
-          if (why !== failing) logger(`machines are not reread: ${why}`);
-          failing = why;
-        }
-      };
-      const t = setInterval(look, everyMs);
-      signal.addEventListener(
-        'abort',
-        () => {
-          clearInterval(t);
-          resolve();
-        },
-        { once: true },
-      );
-    });
   }
 
   private parse(e: unknown): Entry {
@@ -262,12 +197,12 @@ export class Registry {
     });
   }
 
-  /** Applies a change to the file as it is now and writes it; a change
-   * that returns false skips writing, and one that throws or a failed write
-   * leaves the list as it was. */
+  /** Applies a change and writes the file, unless the file changed since
+   * the hub read or wrote it (machines_changed); a change that returns
+   * false skips writing, and one that throws or a failed write leaves the
+   * list as it was. */
   private change(fn: () => boolean | void): void {
-    if (this.reload()) this.unseen = true;
-    if (this.broken) throw new Error(this.broken);
+    if (this.changed()) throw new Fail('machines_changed', 409, 'the machines file changed on disk: restart the hub to take it');
     const entries = [...this.entries];
     const order = [...this.order];
     try {

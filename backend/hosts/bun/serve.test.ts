@@ -5,9 +5,20 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { urlFlagsRefusal } from './serve.ts';
+import { urlFlagsRefusal, userHeaderRefusal } from './serve.ts';
 
 describe('serve', () => {
+  test('--user-header accepts valid HTTP header names and refuses invalid ones', () => {
+    expect(userHeaderRefusal('')).toBe('');
+    expect(userHeaderRefusal(undefined)).toBe('');
+    expect(userHeaderRefusal('Remote-User')).toBe('');
+    expect(userHeaderRefusal('Cf-Access-Authenticated-User-Email')).toBe('');
+    expect(userHeaderRefusal('Tailscale-User-Login')).toBe('');
+    for (const bad of ['   ', 'Remote User', 'Remote-User: alice', 'X-User\r\nEvil: 1']) {
+      expect(userHeaderRefusal(bad)).toStartWith('--user-header ');
+    }
+  });
+
   test('--npm-registry and --code-server-url hold no user information, query or fragment', () => {
     expect(urlFlagsRefusal({})).toBe('');
     expect(urlFlagsRefusal({ 'npm-registry': '', 'code-server-url': undefined })).toBe('');

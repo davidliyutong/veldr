@@ -156,8 +156,8 @@ describe('terminal.read', () => {
   afterEach(async () => {
     for (const r of rigs.splice(0)) await r.stop();
   });
-  const start = async (readOnly: boolean) => {
-    const r = await rig({ readOnly });
+  const start = async (viewer: boolean) => {
+    const r = await rig({ level: viewer ? 'view' : 'admin' });
     rigs.push(r);
     const c = await r.client();
     await c.ready();
@@ -170,11 +170,11 @@ describe('terminal.read', () => {
     return m;
   };
 
-  // A read-only client's terminal.read reads the screen only: the history
+  // A viewer's terminal.read reads the screen only: the history
   // lines it asks for, which would make the terminal core scroll a program
   // on the alternate screen, do not reach the core, whatever their type or
   // spelling. The rest of its params does.
-  test('a read-only client reads the screen only', async () => {
+  test('a viewer reads the screen only', async () => {
     const { r, c } = await start(true);
     const core = r.sim.core!;
     const reads = () => core.calls.filter((x) => x.method === 'terminal.read');

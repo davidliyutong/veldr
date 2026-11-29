@@ -9,6 +9,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { createHub } from '#kernel/hub.ts';
@@ -84,7 +85,7 @@ async function setup(o: BrowserOptions & { run?: boolean; listening?: () => Repl
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    readOnly: false,
+    access: new Access(),
     logger: (l) => logs.push(l),
     machines,
     settings: st,
@@ -533,17 +534,17 @@ test('listening', async () => {
   expect([r.status, r.body.error]).toEqual([409, 'offline']);
 });
 
-// The guards: the forwards' changes are refused to other sites and in
-// read-only mode; the reads are not.
+// The guards: the forwards' changes are refused to other sites and to
+// viewers; the reads are not.
 test('guards', async () => {
-  const hub = (readOnly: boolean) =>
+  const hub = (level: Level) =>
     testHub({
       features: [browserFeature()],
       machines: testMachines([sshSpec('x', 'x', 'x', false)]),
-      readOnly,
+      level,
       settings: { 'plugins.browser.enabled': true },
     });
-  const { problems, checked } = await checkGuarded(hub(false), hub(true), { machine: 'x' });
+  const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'x' });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual(['DELETE /api/m/:id/p/browser/forwards/:port', 'POST /api/m/:id/p/browser/forwards']);
 });

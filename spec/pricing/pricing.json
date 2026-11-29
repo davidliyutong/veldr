@@ -694,6 +694,34 @@
         "tiers": [
           { "inputMax": null, "input": 1.75, "cached": 0.175, "output": 14.0 }
         ]
+      },
+      "gpt-4.1": {
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "contextWindow": 1047576,
+        "tiers": [
+          { "inputMax": null, "input": 2.0, "cached": 0.5, "output": 8.0 }
+        ]
+      },
+      "gpt-4.1-mini": {
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "contextWindow": 1047576,
+        "tiers": [
+          { "inputMax": null, "input": 0.4, "cached": 0.1, "output": 1.6 }
+        ]
+      },
+      "gpt-4.1-nano": {
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "contextWindow": 1047576,
+        "tiers": [
+          { "inputMax": null, "input": 0.1, "cached": 0.025, "output": 0.4 }
+        ]
+      },
+      "o4-mini": {
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "contextWindow": 200000,
+        "tiers": [
+          { "inputMax": null, "input": 1.1, "cached": 0.275, "output": 4.4 }
+        ]
       }
     },
     "antigravity": {

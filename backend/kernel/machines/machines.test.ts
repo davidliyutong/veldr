@@ -1,9 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { extended } from '#shared/testdata/extended.ts';
 import { Fail } from '../fail.ts';
 import { agentDialer, localSpec, running, sleep, sshSpec, testMachines, waitFor, TEST_INFO } from '../testing.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
@@ -139,77 +138,25 @@ describe('registry', () => {
     expect(Registry.open(path).getOrder()).toEqual(['a', LOCAL_ID]);
   });
 
-  // Every hub of a namespace shares the file: a change applies to what
-  // another hub wrote since, watch reads what it changes meanwhile, a file
-  // that becomes no machines file keeps the list and refuses changes until
-  // it is fixed, and one removed takes no machine away.
-  test('another hub of the namespace writes the file', async () => {
+  // The hub is the one of its namespace on its host: the file changes
+  // under it only by hand, and a change then is refused rather than written
+  // over the edit, which a registry opened again (the hub's next start)
+  // takes.
+  test('a file changed on disk refuses changes', () => {
     const path = tempFile();
     const mine = Registry.open(path);
-    const other = Registry.open(path);
     mine.put(sshSpec('a'));
-    other.put(sshSpec('b'));
-    mine.setOrder(['b', 'a']);
-    expect(
-      Registry.open(path)
-        .specs()
-        .map((s) => s.id),
-    ).toEqual(['a', 'b']);
-    expect(Registry.open(path).getOrder()).toEqual(['b', 'a']);
-    expect(other.reload()).toBe(true);
-    expect(other.reload()).toBe(false);
-    expect(other.getOrder()).toEqual(['b', 'a']);
-
-    other.delete('a');
-    expect(mine.reload()).toBe(true);
-    expect(mine.specs().map((s) => s.id)).toEqual(['b']);
-
-    writeFileSync(path, '{"machines":{}}');
-    expect(mine.reload()).toBe(false);
-    expect(mine.specs().map((s) => s.id)).toEqual(['b']);
-    expect(() => mine.put(sshSpec('c'))).toThrow('machines is not a list');
-    expect(readFileSync(path, 'utf8')).toBe('{"machines":{}}');
-
-    rmSync(path);
-    expect(mine.reload()).toBe(false);
-    expect(mine.specs().map((s) => s.id)).toEqual(['b']);
-    mine.put(sshSpec('c'));
-    expect(
-      Registry.open(path)
-        .specs()
-        .map((s) => s.id),
-    ).toEqual(['b', 'c']);
-  });
-
-  // watch looks at the file until its signal ends: a change calls
-  // onChange, a file that becomes no machines file is logged once.
-  extended('watch reads what another hub writes', async () => {
-    const path = tempFile();
-    const mine = Registry.open(path);
-    const other = Registry.open(path);
-    const ac = new AbortController();
-    let seen = 0;
-    const logged: string[] = [];
-    const watching = mine.watch(
-      ac.signal,
-      () => seen++,
-      (l) => void logged.push(l),
-      10,
-    );
-    other.put(sshSpec('a'));
-    await waitFor('the change read', () => seen === 1);
+    const edited = readFileSync(path, 'utf8').replace('"a"', '"b"');
+    writeFileSync(path, edited);
+    expect(() => mine.put(sshSpec('c'))).toThrow('the machines file changed on disk');
+    expect(() => mine.setOrder(['a'])).toThrow('the machines file changed on disk');
+    expect(readFileSync(path, 'utf8')).toBe(edited);
     expect(mine.specs().map((s) => s.id)).toEqual(['a']);
-    // A change of its own that read the other's is told too.
-    other.put(sshSpec('b'));
-    mine.setOrder(['b', 'a']);
-    await waitFor("the other's change told", () => seen === 2);
-    writeFileSync(path, '{"machines":{}}');
-    await waitFor('the broken file reported', () => logged.length === 1);
-    await sleep(100);
-    expect([seen, logged.length]).toEqual([2, 1]);
-    expect(logged[0]).toContain('machines is not a list');
-    ac.abort();
-    await watching;
+    expect(
+      Registry.open(path)
+        .specs()
+        .map((s) => s.id),
+    ).toEqual(['b']);
   });
 
   // A change whose write fails is undone.
@@ -961,56 +908,6 @@ describe('machines', () => {
     expect(mg.list().map((m) => m.id)).toEqual(['b', LOCAL_ID, 'a']);
     const again = testMachines([localSpec(), sshSpec('c'), sshSpec('a')], { registry: Registry.open(path) });
     expect(again.list().map((m) => m.id)).toEqual([LOCAL_ID, 'a', 'c']);
-  });
-
-  // What another hub of the namespace changes in the machines file reaches
-  // this hub's list (sync): a machine added is connected, one removed ends
-  // its session and leaves, one whose target changed is made anew, labels,
-  // flags and the order follow; the local machine stays, and the listeners
-  // learn which machines left.
-  test('sync follows the machines file', async () => {
-    const dial = agentDialer();
-    const path = tempFile();
-    const reg = Registry.open(path);
-    reg.put(sshSpec('a', 'u@a'));
-    reg.put(sshSpec('b', 'u@b'));
-    const select = (stored: readonly Spec[]) => loadSpecs(stored, [], 'mac');
-    const mg = testMachines(select(reg.specs()), { registry: reg, select, dial });
-    const lists: (readonly string[])[] = [];
-    mg.subscribe({ list: (removed) => void lists.push(removed) });
-    const stop = running(mg);
-    const b = mg.get('b')!;
-    await waitFor("b's session", () => b.ready);
-    const sess = b.live();
-
-    mg.sync();
-    expect(lists).toEqual([]);
-
-    const other = Registry.open(path);
-    other.delete('b');
-    other.put(sshSpec('c', 'u@c'));
-    other.put({ ...sshSpec('a', 'u@a', 'GPU'), enabled: false });
-    other.put({ id: LOCAL_ID, label: 'Workstation', kind: 'local', enabled: true });
-    other.setOrder(['c', 'a', LOCAL_ID]);
-    expect(reg.reload()).toBe(true);
-    mg.sync();
-    expect(lists).toEqual([['b']]);
-    await sess.done();
-    expect(mg.list().map((m) => m.id)).toEqual(['c', 'a', LOCAL_ID]);
-    expect([mg.get('a')!.label, mg.get('a')!.state().status]).toEqual(['GPU', 'disabled']);
-    expect(mg.get(LOCAL_ID)!.label).toBe('Workstation');
-    await waitFor("c's session", () => mg.get('c')!.ready);
-
-    const a = mg.get('a')!;
-    other.put(sshSpec('a', 'u@a', 'GPU'));
-    other.delete('a');
-    other.put(sshSpec('a', 'u@a2', 'GPU'));
-    reg.reload();
-    mg.sync();
-    expect(lists[1]).toEqual(['a']);
-    expect(mg.get('a')).not.toBe(a);
-    expect(mg.get('a')!.target).toBe('u@a2');
-    await stop();
   });
 
   // Replacing an SSH machine's target creates a fresh machine with a new id at

@@ -17,8 +17,6 @@ export const Phase = {
   Starting: 'starting',
   Ready: 'ready',
   Error: 'error',
-  /** Read-only mode, which only shows a display that runs. */
-  NotRunning: 'not_running',
   /** The machine is disabled, reconnecting, failing or removed; a display
    * there keeps running until idle, and the next connection prepares it
    * again. */

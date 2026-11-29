@@ -120,8 +120,8 @@ describe('download', () => {
     expect(records.filter((r) => (r.paths as string[])[0] === at('nope'))).toEqual([]);
   });
 
-  test('read-only mode downloads, as it shows files', async () => {
-    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, readOnly: true });
+  test('a viewer downloads, as it is shown files', async () => {
+    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
     try {
       const res = await fetch(`${ro.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
       expect([res.status, await res.text()]).toEqual([200, 'alpha']);
@@ -286,11 +286,11 @@ describe('upload', () => {
     expect([res.status, readFileSync(join(diskInto, 'big.bin'), 'utf8')]).toEqual([200, 'whole']);
   });
 
-  test('refused in read-only mode', async () => {
-    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, readOnly: true });
+  test('refused to a viewer', async () => {
+    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
     try {
       const res = await fetch(`${ro.url}/api/m/local/upload?${query({ name: 'x', dir: at('up') })}`, { method: 'POST', body: 'x' });
-      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'read_only']);
+      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
       expect(existsSync(diskAt('up/x'))).toBe(false);
     } finally {
       await ro.stop();

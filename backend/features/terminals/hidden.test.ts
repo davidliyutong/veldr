@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { CHAT_HOST_NAME, HIDDEN_CHAT_HOST, HIDDEN_LABEL } from '#shared/proto/agentproto/index.ts';
+import type { Level } from '#kernel/access/index.ts';
 import { waitFor } from '#kernel/testing.ts';
 import { errKind, rig, type FakeHC, type Msg, type Rig, type TestClient } from './testing.ts';
 
@@ -31,9 +32,9 @@ const hiddenRec = (addr: string) => rec(addr, host, { [HIDDEN_LABEL]: HIDDEN_CHA
 /** A hub with machine x whose terminal core calls itself c0ffee or box,
  * has the terminals snap, answers terminal.list with list and
  * terminal.get with recs (by address or name; not_found for others). */
-async function hiddenRig(snap: object[], list: object, recs: Record<string, object>, readOnly = false) {
+async function hiddenRig(snap: object[], list: object, recs: Record<string, object>, level: Level = 'admin') {
   const r = await rig({
-    readOnly,
+    level,
     sim: (s) => {
       const core = s.core!;
       core.snap = snap;
@@ -321,13 +322,13 @@ test('hidden after missed events', async () => {
   expect(core.gotSince(hiddenSince, 't7') || core.gotSince(hiddenSince, host)).toBe(false);
 });
 
-// A read-only client is kept from hidden terminals as any other.
-test('hidden from read-only clients', async () => {
+// A viewer is kept from hidden terminals as any other.
+test('hidden from viewers', async () => {
   const { c, core } = await hiddenRig(
     [plainRec('t1'), hiddenRec('t5')],
     { terminals: [plainRec('t1'), hiddenRec('t5')] },
     { t1: plainRec('t1'), t5: hiddenRec('t5') },
-    true,
+    'view',
   );
   expect(addresses((await c.until('snapshot')).terminals)).toEqual(['t1']);
   c.send({ t: 'attach', rid: 1, m: 'x', terminal: host, cols: 80, rows: 24 });

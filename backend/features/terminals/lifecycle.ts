@@ -15,7 +15,6 @@ import { Code } from './messages.ts';
 export type HCSource = (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
 
 export interface LifecycleDeps {
-  readOnly: boolean;
   hc?: HCSource;
   /** The SHA-256 of the herdr-core a machine build of the core's release
    * carries for a platform (Payloads.embeddedHC); null when the build did
@@ -79,9 +78,7 @@ export interface EnsureOptions {
 }
 
 /** Makes the machine's terminal core run the executable this build carries
- * and returns once it answers: "" when it runs, else the code of why not.
- * A read-only hub installs and starts nothing: it uses a terminal core that runs
- * already. */
+ * and returns once it answers: "" when it runs, else the code of why not. */
 export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Promise<string> {
   const info = m.state().info;
   if (!online(m) || !info) return Code.Offline;
@@ -111,10 +108,10 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
     } catch {
       // none in this build for the machine's platform
     }
-  if (!d.readOnly && o.stopped()) return st.running ? '' : Code.Stopped;
-  if (!d.readOnly && st.atomic_ensure) return ensureAtomically(m, o, d, signal, digest, gz);
+  if (o.stopped()) return st.running ? '' : Code.Stopped;
+  if (st.atomic_ensure) return ensureAtomically(m, o, d, signal, digest, gz);
   let installed = false;
-  if (digest && (gz || st.embedded) && st.digest !== digest && !d.readOnly) {
+  if (digest && (gz || st.embedded) && st.digest !== digest) {
     let r: Reply | undefined;
     let err: unknown;
     try {
@@ -137,7 +134,6 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
   // its successor adopts the programs, which keep running.
   const action = !st.running ? 'start' : installed || o.restart ? 'restart' : '';
   if (!action) return '';
-  if (d.readOnly) return Code.NotRunning;
   if (o.stopped() && !st.running) return Code.Stopped;
   let rep: Reply | undefined;
   let err: unknown;

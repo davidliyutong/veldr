@@ -3,6 +3,9 @@
 // directory (the home directory itself included) or the agent's own data
 // directory, compared by file identity (device and inode), so a link or a
 // name in another case (a case-insensitive volume) does not reach them.
+// The files of the data directory people edit by hand (settings.json and
+// its siblings, HAND_EDITED) may be saved in place: the hub reads them
+// again and refuses one it cannot use.
 import { lstatSync, realpathSync, statSync, type BigIntStats, type Stats } from 'node:fs';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
@@ -121,6 +124,11 @@ export class Protection {
   }
 }
 
+/** The files of the data directory a save may write: those the hub keeps
+ * for people to edit (paths.ts), each read again when edited (machines.json
+ * at the hub's next start). */
+export const HAND_EDITED: ReadonlySet<string> = new Set(['settings.json', 'keybindings.json', 'machines.json', 'ai-providers.json']);
+
 /** Expands and refuses the paths of the explorer's actions. */
 export class Guard {
   private prot?: Protection;
@@ -154,6 +162,24 @@ export class Guard {
     this.prot ??= new Protection(this.home, this.base);
     if (refusedByName(abs, this.home, this.base) || this.prot.refuses(abs)) throw new Fail('refused', 403, `${abs} is protected`);
     return abs;
+  }
+
+  /** p as resolve has it, or a file the hub keeps for people to edit
+   * (HAND_EDITED): a regular file, no link, right in the data directory,
+   * by its exact name and by the identity of its directory. For saves. */
+  resolveSave(p: string): string {
+    const abs = this.expand(p);
+    if (this.base && HAND_EDITED.has(basename(abs))) {
+      const dir = identity(realDir(dirname(abs)), true);
+      let file: Stats | undefined;
+      try {
+        file = lstatSync(abs);
+      } catch {
+        // not there: refused below
+      }
+      if (dir !== null && dir === identity(this.base, true) && file?.isFile()) return abs;
+    }
+    return this.resolve(p);
   }
 }
 

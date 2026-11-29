@@ -6,7 +6,7 @@
 //     the search stopped early, as the machine's agent answered.
 //
 // A POST for the length of its query and patterns; it only reads, so it is
-// not mutating and a read-only hub searches too. A search the machine
+// not mutating and a viewer searches too. A search the machine
 // does not answer in time is a 504 timeout; the machine stops it when the
 // request ends.
 import { z } from 'zod';

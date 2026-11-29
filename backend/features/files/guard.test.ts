@@ -1,0 +1,375 @@
+// Security tests for the hub-side file API guard (guard.ts): enforces the
+// provider/hub admin permission boundary on the hub's own local machine across
+// generic file read, download, list, find, upload, write and mutation routes.
+import { afterEach, describe, expect, test } from 'bun:test';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Access, type Level } from '#kernel/access/index.ts';
+import { hubModules } from '#kernel/config/registry.ts';
+import { Settings } from '#kernel/config/settings/index.ts';
+import { createHub } from '#kernel/hub.ts';
+import { Guard as HttpGuard } from '#kernel/http/guard.ts';
+import { agentDialer, localSpec, memoryAudit, running, sshSpec, TEST_INFO, testMachines, waitFor } from '#kernel/testing.ts';
+import { discard } from '#shared/lib/log.ts';
+import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { assertLocalHubPathAllowed, expandMachinePath, isLocalHubPathDenied } from './guard.ts';
+import { fileTransfersFeature, filesFeature } from './hub.ts';
+import { fsAgent, type PluginHandler } from './testdata/agent.ts';
+
+const dirs: string[] = [];
+const stops: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  for (const s of stops.splice(0)) await s();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function makeLocalFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'files-hub-guard-'));
+  dirs.push(root);
+  const home = join(root, 'home');
+  const dataDir = join(home, '.hubstate');
+  const proj = join(home, 'proj');
+  const uploads = join(home, 'uploads');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(proj, { recursive: true });
+  mkdirSync(uploads, { recursive: true });
+
+  const settingsPath = join(dataDir, 'settings.json');
+  const providersPath = join(dataDir, 'ai-providers.json');
+  const credsPath = join(dataDir, 'ai-credentials.json');
+  const vaultPath = join(dataDir, 'vault.json');
+  const dbPath = join(dataDir, 'hub-local.db');
+  const userFile = join(proj, 'hello.txt');
+
+  writeFileSync(settingsPath, '{"plugins.files.enabled":true}\n');
+  writeFileSync(providersPath, '{"version":1,"providers":[]}\n');
+  writeFileSync(credsPath, '{"version":1,"keys":{"openai":{"apiKey":"sk-top-secret-123456","baseUrl":"https://api.openai.com/v1"}}}\n');
+  writeFileSync(vaultPath, '{"version":1,"sealed":"cipher"}\n');
+  writeFileSync(dbPath, 'sqlite-bytes');
+  writeFileSync(userFile, 'hello world');
+
+  return { root, home, dataDir, proj, uploads, settingsPath, providersPath, credsPath, vaultPath, dbPath, userFile };
+}
+
+async function startFixtureHub(o: {
+  level: Level;
+  home: string;
+  dataDir: string;
+  uploads: string;
+  settingsPath: string;
+  remoteMachine?: boolean;
+}) {
+  const writes: Array<{ action: string; path: string; body?: string }> = [];
+  const plugin: PluginHandler = async (action, params, conn) => {
+    const reply = (r: Reply) => writeLine(conn.stream, r);
+    const path = String(params.path ?? params.dir ?? '');
+    if (action === 'write' || action === 'upload') {
+      await reply({ ok: true });
+      const parts: Buffer[] = [];
+      const cr = new ChunkReader(conn.reader);
+      for (let b = await cr.read(); b !== null; b = await cr.read()) parts.push(b);
+      const body = Buffer.concat(parts).toString('utf8');
+      writes.push({ action, path, body });
+      return reply({ ok: true, plugin: { paths: [path], entry: { path, exists: true, size: body.length, mtime: 1 } } });
+    }
+    writes.push({ action, path });
+    return reply({ ok: true, plugin: { paths: [path] } });
+  };
+  const dial = agentDialer({
+    serve: fsAgent(plugin),
+    info: { ...TEST_INFO, home: o.home, data_dir: o.dataDir, upload_dir: o.uploads },
+  });
+  const specs = o.remoteMachine ? [localSpec(), sshSpec('far', 'far', 'far', true)] : [localSpec()];
+  const machines = testMachines(specs, { dial });
+  const features = [fileTransfersFeature(), filesFeature({ platform: 'linux' })];
+  const settings = new Settings(o.settingsPath, { modules: hubModules(features) });
+  settings.set('plugins.files.enabled', '', true);
+  const audit = memoryAudit();
+  const hub = createHub({
+    guard: new HttpGuard(),
+    audit: audit.audit,
+    access: new Access([{ subject: '*', tag: '*', level: o.level }]),
+    logger: discard,
+    machines,
+    settings,
+    features,
+  });
+  const stop = running(hub);
+  stops.push(stop);
+  for (const m of machines.list()) await waitFor(`${m.id} ready`, () => m.ready);
+
+  const req = (method: string, path: string, body?: string) =>
+    hub.fetch(
+      new Request(`http://127.0.0.1:7780${path}`, {
+        method,
+        headers: { Host: '127.0.0.1:7780', Origin: 'http://127.0.0.1:7780' },
+        body,
+      }),
+      { remote: '127.0.0.1', desktop: false },
+    );
+
+  return { hub, audit, writes, req };
+}
+
+const enc = (s: string) => encodeURIComponent(s);
+
+describe('guard path matching (cross-platform)', () => {
+  test('expands tilde, relative, and dot-dot paths and blocks non-admin access to hub state files', () => {
+    const fx = makeLocalFixture();
+    const fakeLocal = {
+      local: true,
+      state: () => ({ info: { home: fx.home, data_dir: fx.dataDir } }),
+    } as never;
+    const fakeRemote = {
+      local: false,
+      state: () => ({ info: { home: fx.home, data_dir: fx.dataDir } }),
+    } as never;
+
+    expect(expandMachinePath('~/.hubstate/ai-credentials.json', '/home/u')).toContain('.hubstate');
+    expect(
+      isLocalHubPathDenied({
+        machine: fakeLocal,
+        level: 'view',
+        action: 'read',
+        paths: [fx.credsPath],
+        settingsPath: fx.settingsPath,
+      }),
+    ).toBe(true);
+    expect(
+      isLocalHubPathDenied({
+        machine: fakeLocal,
+        level: 'operate',
+        action: 'write',
+        paths: [fx.providersPath],
+        settingsPath: fx.settingsPath,
+      }),
+    ).toBe(true);
+    expect(() =>
+      assertLocalHubPathAllowed({
+        machine: fakeLocal,
+        level: 'operate',
+        action: 'write',
+        paths: [join(fx.proj, '..', '.hubstate', 'ai-providers.json')],
+        settingsPath: fx.settingsPath,
+      }),
+    ).toThrow();
+    expect(
+      isLocalHubPathDenied({
+        machine: fakeLocal,
+        level: 'operate',
+        action: 'write',
+        paths: [fx.userFile],
+        settingsPath: fx.settingsPath,
+      }),
+    ).toBe(false);
+    expect(
+      isLocalHubPathDenied({
+        machine: fakeRemote,
+        level: 'view',
+        action: 'read',
+        paths: [fx.credsPath],
+        settingsPath: fx.settingsPath,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe('hub state file API permission boundary', () => {
+  test.skipIf(process.platform === 'win32')(
+    'view and operate users are blocked from reading ai-credentials.json and other hub state files via file/download/list/find',
+    async () => {
+      const fx = makeLocalFixture();
+      const credLink = join(fx.proj, 'cred-link.json');
+      const dirLink = join(fx.proj, 'state-dir-link');
+      const credHard = join(fx.proj, 'cred-hard.json');
+      symlinkSync(fx.credsPath, credLink);
+      symlinkSync(fx.dataDir, dirLink);
+      linkSync(fx.credsPath, credHard);
+
+      for (const level of ['view', 'operate'] as const) {
+        const h = await startFixtureHub({
+          level,
+          home: fx.home,
+          dataDir: fx.dataDir,
+          uploads: fx.uploads,
+          settingsPath: fx.settingsPath,
+        });
+
+        // Direct, tilde, relative, traversal, symlink, symlinked dir, and hard-link reads of ai-credentials.json are all 403.
+        const blockedReads = [
+          fx.credsPath,
+          '~/.hubstate/ai-credentials.json',
+          '.hubstate/ai-credentials.json',
+          join(fx.proj, '..', '.hubstate', 'ai-credentials.json'),
+          credLink,
+          join(dirLink, 'ai-credentials.json'),
+          credHard,
+          // Other hub secrets / state files in the hub state directory are also blocked for non-admins.
+          fx.vaultPath,
+          fx.dbPath,
+          fx.providersPath,
+        ];
+        for (const p of blockedReads) {
+          const res = await h.req('GET', `/api/m/local/file?path=${enc(p)}`);
+          const text = await res.text();
+          expect([level, p, res.status]).toEqual([level, p, 403]);
+          expect(text).not.toContain('sk-top-secret');
+          expect(text).not.toContain('cipher');
+        }
+
+        // Single-file and archive downloads targeting ai-credentials.json, hub state dir, or ancestor (~) are 403.
+        for (const p of [fx.credsPath, credLink, credHard, fx.dataDir, dirLink, fx.home]) {
+          const res = await h.req('GET', `/api/m/local/download?path=${enc(p)}`);
+          expect([level, 'download', p, res.status]).toEqual([level, 'download', p, 403]);
+        }
+
+        // Listing and searching inside hub state dir are 403.
+        expect((await h.req('GET', `/api/m/local/list?path=${enc(fx.dataDir)}`)).status).toBe(403);
+        expect((await h.req('GET', `/api/m/local/list?path=${enc(dirLink)}`)).status).toBe(403);
+        expect((await h.req('GET', `/api/m/local/p/files/find?dir=${enc(fx.dataDir)}`)).status).toBe(403);
+
+        // Normal files outside the hub state dir remain readable and downloadable.
+        const okFile = await h.req('GET', `/api/m/local/file?path=${enc(fx.userFile)}`);
+        expect([okFile.status, await okFile.text()]).toEqual([200, 'hello world']);
+        const okDl = await h.req('GET', `/api/m/local/download?path=${enc(fx.proj)}`);
+        expect(okDl.status).toBe(200);
+        await okDl.text();
+        // Audit recorded denied.hub_file attempts without leaking secret contents.
+        expect(h.audit.records().some((r) => r.event === 'denied.hub_file')).toBe(true);
+        expect(h.audit.text()).not.toContain('sk-top-secret');
+      }
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    'operate user is blocked from writing or uploading ai-providers.json (direct, relative, symlink, dangling symlink, generic upload)',
+    async () => {
+      const fx = makeLocalFixture();
+      const provLink = join(fx.proj, 'prov-link.json');
+      const dirLink = join(fx.proj, 'state-dir-link');
+      const provHard = join(fx.proj, 'prov-hard.json');
+      const danglingTarget = join(fx.dataDir, 'new-provider-file.json');
+      const danglingLink = join(fx.proj, 'dangling-link.json');
+      symlinkSync(fx.providersPath, provLink);
+      symlinkSync(fx.dataDir, dirLink);
+      linkSync(fx.providersPath, provHard);
+      symlinkSync(danglingTarget, danglingLink);
+
+      const h = await startFixtureHub({
+        level: 'operate',
+        home: fx.home,
+        dataDir: fx.dataDir,
+        uploads: fx.uploads,
+        settingsPath: fx.settingsPath,
+      });
+
+      const blockedWrites = [
+        fx.providersPath,
+        '~/.hubstate/ai-providers.json',
+        '.hubstate/ai-providers.json',
+        join(fx.proj, '..', '.hubstate', 'ai-providers.json'),
+        provLink,
+        join(dirLink, 'ai-providers.json'),
+        provHard,
+        danglingLink,
+        fx.credsPath,
+        fx.vaultPath,
+        fx.settingsPath,
+      ];
+      for (const p of blockedWrites) {
+        const res = await h.req('POST', `/api/m/local/p/files/write?path=${enc(p)}&force=1`, '{"evil":true}');
+        expect(['write', p, res.status]).toEqual(['write', p, 403]);
+      }
+
+      // Explorer upload & generic /api/m/local/upload into hub state dir (or via symlinked dir) are 403.
+      for (const dir of [fx.dataDir, '~/.hubstate', dirLink]) {
+        const up = await h.req('POST', `/api/m/local/upload?dir=${enc(dir)}&name=ai-providers.json`, '{"evil":true}');
+        expect(['transfer-upload', dir, up.status]).toEqual(['transfer-upload', dir, 403]);
+        const pUp = await h.req(
+          'POST',
+          `/api/m/local/p/files/upload?path=${enc(join(dir, 'ai-providers.json'))}&replace=1`,
+          '{"evil":true}',
+        );
+        expect(['explorer-upload', dir, pUp.status]).toEqual(['explorer-upload', dir, 403]);
+      }
+
+      // Mutations targeting hub state files are 403.
+      expect((await h.req('POST', '/api/m/local/p/files/rename', JSON.stringify({ path: fx.userFile, to: fx.providersPath }))).status).toBe(
+        403,
+      );
+      expect((await h.req('POST', '/api/m/local/p/files/move', JSON.stringify({ paths: [fx.userFile], dir: dirLink }))).status).toBe(403);
+      expect((await h.req('POST', '/api/m/local/p/files/remove', JSON.stringify({ paths: [fx.providersPath] }))).status).toBe(403);
+
+      // Nothing reached the agent write handler for any blocked target.
+      expect(h.writes).toEqual([]);
+      expect(readFileSync(fx.providersPath, 'utf8')).toBe('{"version":1,"providers":[]}\n');
+
+      // Writing a normal file outside the hub state dir still works for operate.
+      const okWrite = await h.req('POST', `/api/m/local/p/files/write?path=${enc(fx.userFile)}&force=1`, 'updated');
+      expect(okWrite.status).toBe(200);
+      expect(h.writes).toHaveLength(1);
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    'case-insensitive variants of hub state paths are blocked on case-insensitive volumes',
+    async () => {
+      const fx = makeLocalFixture();
+      const upperCreds = join(fx.home, '.HUBSTATE', 'AI-CREDENTIALS.JSON');
+      const upperProviders = join(fx.home, '.HUBSTATE', 'AI-PROVIDERS.JSON');
+      if (!existsSync(upperCreds)) return; // case-sensitive filesystem
+
+      const op = await startFixtureHub({
+        level: 'operate',
+        home: fx.home,
+        dataDir: fx.dataDir,
+        uploads: fx.uploads,
+        settingsPath: fx.settingsPath,
+      });
+      expect((await op.req('GET', `/api/m/local/file?path=${enc(upperCreds)}`)).status).toBe(403);
+      expect((await op.req('POST', `/api/m/local/p/files/write?path=${enc(upperProviders)}&force=1`, '{}')).status).toBe(403);
+      expect(op.writes).toEqual([]);
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    'admin cannot read ai-credentials.json or upload into hub state dir, but can save ai-providers.json and remote machines stay unaffected',
+    async () => {
+      const fx = makeLocalFixture();
+      const h = await startFixtureHub({
+        level: 'admin',
+        home: fx.home,
+        dataDir: fx.dataDir,
+        uploads: fx.uploads,
+        settingsPath: fx.settingsPath,
+        remoteMachine: true,
+      });
+
+      // Even admin never reads ai-credentials.json via generic file/download routes.
+      expect((await h.req('GET', `/api/m/local/file?path=${enc(fx.credsPath)}`)).status).toBe(403);
+      expect((await h.req('GET', `/api/m/local/download?path=${enc(fx.credsPath)}`)).status).toBe(403);
+      expect((await h.req('GET', `/api/m/local/download?path=${enc(fx.dataDir)}`)).status).toBe(403);
+      // Generic upload (fs.write) into hub state dir is blocked for all levels.
+      expect((await h.req('POST', `/api/m/local/upload?dir=${enc(fx.dataDir)}&name=x.json`, '{}')).status).toBe(403);
+
+      // Admin CAN read and save ai-providers.json and settings.json in place.
+      expect((await h.req('GET', `/api/m/local/file?path=${enc(fx.providersPath)}`)).status).toBe(200);
+      expect(
+        (await h.req('POST', `/api/m/local/p/files/write?path=${enc(fx.providersPath)}&force=1`, '{"version":1,"providers":[]}')).status,
+      ).toBe(200);
+
+      // Remote SSH machines are not guarded against the hub's local state directory.
+      const remoteView = await startFixtureHub({
+        level: 'view',
+        home: fx.home,
+        dataDir: fx.dataDir,
+        uploads: fx.uploads,
+        settingsPath: fx.settingsPath,
+        remoteMachine: true,
+      });
+      expect((await remoteView.req('GET', `/api/m/far/file?path=${enc(fx.userFile)}`)).status).toBe(200);
+    },
+  );
+});

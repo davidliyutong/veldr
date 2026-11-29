@@ -4,6 +4,7 @@
 import { Hono, type MiddlewareHandler } from 'hono';
 import type { Logger } from '#shared/lib/log.ts';
 import { writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import type { Access } from './access/index.ts';
 import { call, open } from './agent.ts';
 import type { Audit } from './audit.ts';
 import type { Store as Settings } from './config/settings/index.ts';
@@ -20,7 +21,8 @@ import { Pages } from './pages.ts';
 export interface HubOptions {
   guard: Guard;
   audit: Audit;
-  readOnly: boolean;
+  /** The grants that give each request its level. */
+  access: Access;
   /** The header naming the authenticated user (--user-header). */
   userHeader?: string;
   logger: Logger;
@@ -78,7 +80,7 @@ export function createHub(o: HubOptions): Hub {
   const http = new Http({
     guard: o.guard,
     audit: o.audit,
-    readOnly: o.readOnly,
+    access: o.access,
     userHeader: o.userHeader,
     logger: o.logger,
     machine: (id) => o.machines.get(id),
@@ -122,7 +124,6 @@ export function createHub(o: HubOptions): Hub {
     const ctx: FeatureContext = {
       id: f.id,
       logger: o.logger,
-      readOnly: o.readOnly,
       machines: o.machines,
       settings: o.settings,
       pages,
@@ -134,6 +135,8 @@ export function createHub(o: HubOptions): Hub {
       machine: http.machine,
       mutating: (event) =>
         http.mutating((c) => [prefix, c.var.event ?? event].filter(Boolean).join('.'), f.toggle === false ? {} : { plugin: f.id }),
+      admin: (event) =>
+        http.mutating((c) => [prefix, c.var.event ?? event].filter(Boolean).join('.'), f.toggle === false ? {} : { plugin: f.id }, 'admin'),
       writable: http.writable,
       forget: (machine) => forget(machine),
       broadcast: (data, machine = '') => pages.broadcast({ t: 'plugin', plugin: f.id, m: machine, data }),
@@ -169,7 +172,7 @@ export function createHub(o: HubOptions): Hub {
   // The pages' event channel (pages.ts).
   http.app.get('/ws', (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-    return c.env.upgrade((ch) => pages.connect(ch, { client: c.var.client, readOnly: o.readOnly, who: c.var.who }), { compress: true });
+    return c.env.upgrade((ch) => pages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who }), { compress: true });
   });
 
   o.machines.setStreamHandler((m, conn, h) => {
