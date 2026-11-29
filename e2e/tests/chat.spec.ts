@@ -132,7 +132,7 @@ test('trusted folders: refused where unsafe, listed and revoked in Settings', as
 
   const panel = await showPanel(app, 'Chats');
   await panel.getByRole('button', { name: 'Manage Chat Hosts & Trusted Folders' }).click();
-  const dialog = app.getByRole('dialog');
+  const dialog = app.getByRole('tabpanel');
   await expect(dialog).toContainText('Headless Chat Hosts');
   await expect(dialog).toContainText('Running');
   await expect(dialog).toContainText(instance.work);

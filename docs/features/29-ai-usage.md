@@ -19,20 +19,20 @@ Coding agents run on several machines, signed in (often to the same account) to 
 
 `backend/features/usage/machine.ts` and its modules in `machine/` ([42](42-typescript-backend.md)) answer four actions: `limits` (the accounts, providers asked in parallel), `cost` (the logs' spend, with an `etag`), `setDeepseekKey` and `session`. An account's `status` is `ok`, `stale` (expired token, or numbers from a log), `unauth`, `error`, `missing` or `skipped` (named in the hub's `skip`). Hubs sharing a node ([39](39-nodes.md)) get one answer to the same `limits` request unless a manual refresh sets `force`.
 
-| Provider    | Credentials                                                                                                                      | Source (`machine/limits.ts` unless named)                                               |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Claude      | `~/.claude/.credentials.json` (`$CLAUDE_CONFIG_DIR`); on macOS the keychain item when the file has none (`usage.claudeKeychain`) | `api.anthropic.com/api/oauth/usage`                                                     |
-| Codex       | `auth.json` of `$CODEX_HOME` or `~/.codex`, plus `usage.codexHomes`                                                              | `chatgpt.com/backend-api/wham/usage`, else the newest session log (`stale`)             |
-| Grok        | `$GROK_HOME` or `~/.grok/auth.json`                                                                                              | `cli-chat-proxy.grok.com` billing and settings; the credit period named by its length   |
+| Provider    | Credentials                                                                                                                      | Source (`machine/limits.ts` unless named)                                                                       |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Claude      | `~/.claude/.credentials.json` (`$CLAUDE_CONFIG_DIR`); on macOS the keychain item when the file has none (`usage.claudeKeychain`) | `api.anthropic.com/api/oauth/usage`                                                                             |
+| Codex       | `auth.json` of `$CODEX_HOME` or `~/.codex`, plus `usage.codexHomes`                                                              | `chatgpt.com/backend-api/wham/usage`, else the newest session log (`stale`)                                     |
+| Grok        | `$GROK_HOME` or `~/.grok/auth.json`                                                                                              | `cli-chat-proxy.grok.com` billing and settings; the credit period named by its length                           |
 | Antigravity | none: the user's running `language_server` processes; local state under `~/.gemini/antigravity*` for the CLI fallback            | `GetUserStatus` on their loopback port, else `agy -p /usage` when local state exists (`machine/antigravity.ts`) |
-| Kimi Code   | `$KIMI_CODE_HOME` or `~/.kimi-code/credentials/`                                                                                 | `api.kimi.com/coding/v1/usages` (`machine/kimi.ts`)                                     |
-| DeepSeek    | the panel's key file, `DEEPSEEK_API_KEY`, or Claude Code's settings pointing at `deepseek.com`                                   | `api.deepseek.com/user/balance` (balances only)                                         |
+| Kimi Code   | `$KIMI_CODE_HOME` or `~/.kimi-code/credentials/`                                                                                 | `api.kimi.com/coding/v1/usages` (`machine/kimi.ts`)                                                             |
+| DeepSeek    | the panel's key file, `DEEPSEEK_API_KEY`, or Claude Code's settings pointing at `deepseek.com`                                   | `api.deepseek.com/user/balance` (balances only)                                                                 |
 
 OpenCode has only spend. URLs are fixed in `machine/env.ts`. Tokens are read at each poll, sent only to their provider's host and never returned; an expired one is not sent. Requests honor `HTTPS_PROXY`/`NO_PROXY` and follow no redirect; programs (`security`, `ps`, `lsof`, `agy`) run in process groups of their own (`machine/run.ts`), the slow and large `agy` seldom. Each provider has its settings group (`usage.providers.<id>` and its options) under **Providers** on the plugin's settings page (`SettingsPage.tsx`, [27](27-plugins.md)).
 
 ### Renewing Kimi Code's sign-in
 
-Kimi Code's access token lasts about 15 minutes, Kimi Code renews it only while it runs, and its refresh token is single-use, so a renewal that kept the new tokens would sign Kimi Code out. With `usage.kimiRefresh` on and the hub not `--read-only`, the agent renews an ending token as Kimi Code does (`machine/kimi.ts`) and writes the tokens back in Kimi Code's format, atomically, under Kimi Code's own lock (proper-lockfile's protocol, spoken directly to keep the library's patches out of the node), which it never breaks. A sent refresh's answer is awaited even if the hub stopped waiting, since the old token is spent; a refusal makes the account `unauth` until the file changes.
+Kimi Code's access token lasts about 15 minutes, Kimi Code renews it only while it runs, and its refresh token is single-use, so a renewal that kept the new tokens would sign Kimi Code out. With `usage.kimiRefresh` on, the agent renews an ending token as Kimi Code does (`machine/kimi.ts`) and writes the tokens back in Kimi Code's format, atomically, under Kimi Code's own lock (proper-lockfile's protocol, spoken directly to keep the library's patches out of the node), which it never breaks. A sent refresh's answer is awaited even if the hub stopped waiting, since the old token is spent; a refusal makes the account `unauth` until the file changes.
 
 ### Cost of the logs
 
@@ -67,7 +67,7 @@ Each release runs `bun backend/scripts/pricecheck.ts` ([RELEASING.md](../../RELE
 - History (the hub's database, [38](38-sqlite-state.md)) keeps windows' points for 30 days, the last accounts and the alerts' records. Pace compares a window's use with the share of its time gone.
 - The snapshot goes to pages over `/ws` and `GET /api/p/usage`; enabled providers' status pages are read periodically.
 - `GET /api/p/usage/cost` (`cost.ts`) asks the machines in parallel with per-machine `ifNoneMatch`. Besides the days' rows it carries each machine's quarters of an hour of spend (`recent`, `CostSlot`), since a subscription window starts at any minute. An offline machine's last report stays in the total until the machine is removed.
-- `GET /api/m/{id}/p/usage/session` runs the `session` action, bounded per machine (`429 busy`); a provider turned off is not read (`404 provider_off`). It only reads, so a read-only hub answers it, unaudited.
+- `GET /api/m/{id}/p/usage/session` runs the `session` action, bounded per machine (`429 busy`); a provider turned off is not read (`404 provider_off`). It only reads, so viewers get it too, unaudited.
 
 ### Web UI
 
@@ -111,7 +111,7 @@ With `usage.alerts` on, the hub (`alerts.ts`) fires after a poll for a window re
 
 [SECURITY.md](../../SECURITY.md)'s AI usage rows are the threat model (credential files, hosts asked, the language server, Kimi Code's renewal, the DeepSeek key file, databases, transcripts); resources and retention: [deployment](../deployment.md#remote-resources).
 
-Invariants: tokens are sent only to their provider's fixed host, never redirected, never returned to the hub; the only credential written is Kimi Code's, in place and under its lock, never by a `--read-only` hub; foreign databases are read by bounded, read-only code that never holds their writer up.
+Invariants: tokens are sent only to their provider's fixed host, never redirected, never returned to the hub; the only credential written is Kimi Code's, in place and under its lock, and only with `usage.kimiRefresh` on; foreign databases are read by bounded, read-only code that never holds their writer up.
 
 ## Testing
 

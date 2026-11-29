@@ -22,7 +22,7 @@ Non-goals: injecting the vault into every terminal (every program would get ever
 
 ### Store (`backend/features/vault/store.ts`, `crypto.ts`)
 
-`vault.json` beside the settings file, in the data directory of the hub's namespace on the hub host ([13](13-settings-and-appearance.md)), 0600, written atomically and durably (`backend/shared/host/userfile.ts`); every hub of the namespace there opens it ([below](#hubs-of-a-namespace)).
+`vault.json` beside the settings file, in the data directory of the hub's namespace on the hub host ([13](13-settings-and-appearance.md)), 0600, written atomically and durably (`backend/shared/host/userfile.ts`); the hub of the namespace there opens it ([below](#the-file-changed-on-disk)).
 
 - **Key.** Argon2id of the passphrase (at least 8 characters), its parameters in the file and refused outside fixed bounds, so an edited file can neither weaken the derivation nor exhaust memory. The vault is locked after every start; a lock forgets the key, and a locked vault gives out and changes nothing (`vault_locked`). Unlocked, the key is a non-exportable WebCrypto `CryptoKey` ([42](42-typescript-backend.md#security)).
 - **Values** are sealed one by one with AES-256-GCM, the additional data binding the file version, the name, the machines and the inject-only flag: a ciphertext moved to another entry, or machines widened or the flag dropped in the file, does not open (`corrupt`). **Inject-only** variables go only to `run_with_env` and linked presets, which keeps them out of the conversation by accident, not against a command written to print them.
@@ -34,7 +34,7 @@ Non-goals: injecting the vault into every terminal (every program would get ever
 
 ### Hub (`backend/features/vault`: `vault.ts`, `gate.ts`, `hub.ts`)
 
-The plugin `vault` (`plugins.vault.enabled`) opens the store at first use; a file that does not open answers `503` with its code and is tried again at the next use. Routes: [reference](../reference.md#variable-vault). Every route that changes something is refused read-only and audited, never with values or passphrases.
+The plugin `vault` (`plugins.vault.enabled`) opens the store at first use; a file that does not open answers `503` with its code and is tried again at the next use. Routes: [reference](../reference.md#variable-vault). Every route that changes something is refused below `operate` and audited, never with values or passphrases.
 
 #### The gate
 
@@ -82,15 +82,12 @@ Requests arrive as op `vault` streams: a header with the requesting process and 
 
 Each MCP request, injection, reveal and export is a record in the hub's database (table `vault_access`, [38](38-sqlite-state.md)) with names, result and the process chain, never a value; reading it needs a session. A record that lets values out is committed durably first, and one that cannot be written stops the release (`log_failed`). Releases and other records are bounded apart, so repeated refusals (merged into one record with a count) never push a release out. `--audit-log` audits every record too.
 
-### Hubs of a namespace
+### The file changed on disk
 
-Every hub of the namespace on one host (the desktop app and `veldr` without `--instance`, [39](39-nodes.md#namespaces)) opens the same `vault.json` (`store.ts`, `vault.ts`). Each keeps its own unlock (the key only in its own memory), sessions, automatic lock and waiting approvals: unlocking in one unlocks nothing in another.
+The desktop app and `veldr` without `--instance` use the same `vault.json` on their host; the hub's lock lets one of them run ([39](39-nodes.md#namespaces)). The hub keeps its unlock (the key only in its own memory), sessions, automatic lock and waiting approvals to itself, and reads the file when it opens the store (`store.ts`, `vault.ts`). The file changes under it only by hand or from a backup:
 
-- Each store operation takes the file as it is then, reading it again first when another hub wrote it.
-- A write over a file another hub wrote during the operation is refused (`409 vault_changed`; the panel asks to try again), and the next operation takes the file. A file that does not open keeps what was read before and is not written over.
-- A passphrase changed in another hub (the file's mode, derivation or check differ) drops the key: the vault locks in this hub and its sessions end (audited `vault.locked`, reason `passphrase_elsewhere`).
-- Every 2 s the hub looks at the file and, when another hub changed it, tells its pages to load the vault again.
-- The desktop app's unlock entries are in the shared file. A hub without the desktop shell (the command line's) cannot use them and never removes them: it refuses such an unlock with a proof error before anything that removes an entry.
+- A write over a file that changed since the store read or wrote it is refused (`409 vault_changed`; the panel asks for a restart), and nothing is written over it, a file that no longer opens included. The hub takes the file when it starts again.
+- The desktop app's unlock entries are in the file. A hub without the desktop shell (the command line's) cannot use them and never removes them: it refuses such an unlock with a proof error before anything that removes an entry.
 
 ### Export and import (`exportfile.ts`, `hub.ts`)
 
@@ -138,7 +135,7 @@ The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate
 - **Biometric key gone, unlock store lost, older vault file put back**: `409 unlock_stale`, the entry removed; set biometrics up again.
 - **New macOS build**: one prompt for `security`; refused, that launch unlocks with the passphrase only.
 - **File of another version or damaged**: `503 version` / `invalid`; move it away and Retry. **File edited**: `corrupt`, nothing released from it.
-- **Another hub of the namespace wrote meanwhile**: `409 vault_changed`, nothing written; the next request takes the file. **Its passphrase changed there**: locked here, sessions ended; unlock with the new one.
+- **The file changed on disk** (edited, restored from a backup): `409 vault_changed`, nothing written; restart the hub to take the file.
 - **Agent or hub gone**: the MCP server answers `unavailable` and connects again at the next call; killed, even with SIGKILL, its commands' groups die with it.
 - **Access log not writable**: no value leaves (`log_failed`).
 - **Export file with a wrong passphrase or changed**: `file_passphrase` (also `bad_file`, `file_version`, `too_large`); nothing imported.
@@ -155,8 +152,8 @@ The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate
 
 ## Testing
 
-- `backend/features/vault/store.test.ts`: the vectors, fixtures of files earlier releases wrote (`testdata/`), every binding of sealed content, unlock entries, presets and `#policy` tampering, a file another store writes (`a file the hubs of a namespace share`).
-- `backend/features/vault/hub.test.ts`: the gate, requests and approvals, exemptions, authenticators, Verify every Allow under concurrent edits, the automatic lock on driven clocks, export and import, `workspaceEnv`'s record, another hub's writes and passphrase (`hubs of a namespace`, extended); `webauthn.test.ts`, `accesslog.test.ts`, `backend/shared/host/userfile.test.ts`.
+- `backend/features/vault/store.test.ts`: the vectors, fixtures of files earlier releases wrote (`testdata/`), every binding of sealed content, unlock entries, presets and `#policy` tampering, a file changed on disk (`the file changed on disk`).
+- `backend/features/vault/hub.test.ts`: the gate, requests and approvals, exemptions, authenticators, Verify every Allow under concurrent edits, the automatic lock on driven clocks, export and import, `workspaceEnv`'s record; `webauthn.test.ts`, `accesslog.test.ts`, `backend/shared/host/userfile.test.ts`.
 - Injection: `backend/machine/termenv.test.ts`, `backend/features/terminals/terminals.test.ts` and `integration.test.ts`, `backend/features/chat/routes.test.ts`, `backend/features/chat/machine/host/host.test.ts`.
 - The MCP server: `backend/features/vault/machine/mcp.test.ts`, `run.test.ts`, `backend/hosts/machine/mcp.test.ts` (signals, SIGKILL), `backend/machine/vault.test.ts` (the link, the socket).
 - The desktop shell: `desktop/src/verify.test.ts`, `enclave.test.ts`, `relay.test.ts`, `unlockStore.test.ts`, `keychain.test.ts`, `windowsHello.test.ts`, `preload.test.ts` (the page's `verifyUser` bridge).

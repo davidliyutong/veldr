@@ -2,19 +2,19 @@
 
 ## Context
 
-A machine's work lives on the machine: terminals in a terminal core ([21](21-terminal-core.md)), layouts in its documents ([22](22-terminal-protocol.md)), chats in a chat host ([37](37-agent-chats.md)). Several UIs (the desktop app, a server's hub, development hubs) reach the same machine. Nothing listens on TCP there, ssh is the only way in, and herdr-core has no Windows build.
+A machine's work lives on the machine: terminals in a terminal core ([21](21-terminal-core.md)), layouts in its documents ([22](22-terminal-protocol.md)), chats in a chat host ([37](37-agent-chats.md)). Several hubs (the desktop app's, a server's, development hubs) reach the same machine. Nothing listens on TCP there, ssh is the only way in, and herdr-core has no Windows build.
 
 ## Goals / non-goals
 
-Goals: one program in two roles, a **node** (the machine's service, on a local socket) and a **UI** (serves the web UI, a client of nodes); a UI reaches its own machine's node as it reaches another's; several UIs share a node's terminals, workspaces and chats, as tmux clients share a server; upgrades never interrupt panes.
+Goals: one program in two roles, a **node** (the machine's service, on a local socket: a stateless worker) and a **hub** (the server its clients reach, a client of nodes, [architecture](../architecture.md#product-model)); a hub reaches its own host's node as it reaches another machine's; several hubs share a node's terminals, workspaces and chats, as tmux clients share a server; upgrades never interrupt panes.
 
-Non-goals: a node on Windows; settings, machines or vault on the node or shared between UI hosts; a node reachable without ssh.
+Non-goals: a node on Windows; configuration or users' state on the node (settings, keybindings, machines, vault and grants are each hub's); hubs sharing those; a node reachable without ssh.
 
 ## Design
 
 ### Roles
 
-One executable, the hub's, is also its platform's machine build ([42](42-typescript-backend.md#the-machine-side)): `serve` and `desktop` are UIs; `node` is the node; `node dial`, run by ssh, pipes stdin/stdout to the node's socket, starting the node when none answers; `chat-host` runs as a hidden terminal of the terminal core. Code: `backend/machine/node.ts`, `backend/hosts/machine/cli.ts`.
+One executable, the hub's, is also its platform's machine build ([42](42-typescript-backend.md#the-machine-side)): `serve` and `desktop` are hubs; `node` is the node; `node dial`, run by ssh, pipes stdin/stdout to the node's socket, starting the node when none answers; `chat-host` runs as a hidden terminal of the terminal core. Code: `backend/machine/node.ts`, `backend/hosts/machine/cli.ts`.
 
 ### The node
 
@@ -22,13 +22,13 @@ One executable, the hub's, is also its platform's machine build ([42](42-typescr
 - **One per namespace and host** (`node.lock`), started in a session of its own when none answers (log `<data>/hosts/<host>/node.log`), ending shortly after its last client, on `node stop` or once taken over.
 - **Terminals do not depend on it**: herdr-core runs as a service of its own, which the node starts and stops (op `hc`) but never links, so a node crash or upgrade ends no terminal and macOS privacy grants stay with herdr-core's executable ([16](16-desktop-packaging.md#full-disk-access-macos)).
 
-### Several UIs
+### Several hubs
 
-What concerns the machine runs once, in the node: one code-server (a UI's idle release stops it only while no other client uses it), history captures and AI usage fetches shared between the UIs' schedules, one window manager with one client in control ([14](14-gui-windows.md)). Settings, keybindings, machines, vault and the hub database stay on each UI's host, in the data directory of its namespace there, which the UIs of that namespace on that host share (each rereads what another wrote; [02](02-multi-machine-transport.md#machines), [13](13-settings-and-appearance.md), [30](30-variable-vault.md#hubs-of-a-namespace)); port forwards are each UI's, and each UI enforces its own read-only mode. A vault request from the machine goes to every attached UI, and the first value one releases answers it ([30](30-variable-vault.md)); a VS Code bridge connection goes to the UI that last opened code-server.
+What concerns the machine runs once, in the node: one code-server (a hub's idle release stops it only while no other client uses it), history captures and AI usage fetches shared between the hubs' schedules, one window manager with one client in control ([14](14-gui-windows.md)). The node is stateless: settings, keybindings, machines, vault, grants and the hub database stay with each hub, on its host, in the data directory of its namespace there ([architecture](../architecture.md#product-model)); port forwards are each hub's, and each hub authorizes its own users ([08](08-web-access-and-security.md#users-and-authorization)). A vault request from the machine goes to every attached hub, and the first value one releases answers it ([30](30-variable-vault.md)); a VS Code bridge connection goes to the hub that last opened code-server. On its own host a hub dials the node's socket directly (`backend/kernel/machines/transport/local.ts`): no ssh, no TCP.
 
 ### Namespaces
 
-A node's namespace is the data directory and terminal core session (`~/.veldr`, `veldr-<host id>` by default). A hub's namespace is `--node-instance`, by default its `--instance` (which otherwise names only its ssh control directory and, in the desktop app, its Electron profile), keeping `dev` and `e2e-<random>` hubs apart from the user's. On the hub's own host the namespace's data directory also holds the hub's files (`backend/kernel/config/paths.ts`): settings, keybindings, machines list, vault and hub database, shared by every hub of the namespace there. The desktop app is instance `desktop` in the default namespace, sharing terminals with a server's hubs and, on its host, those files with `veldr` run without `--instance`; a `desktop` namespace left by earlier desktop builds is not touched, its terminal core running until stopped.
+A node's namespace is the data directory and terminal core session (`~/.veldr`, `veldr-<host id>` by default). A hub's namespace is `--node-instance`, by default its `--instance` (which otherwise names only its ssh control directory and, in the desktop app, its Electron profile), keeping `dev` and `e2e-<random>` hubs apart from the user's. On the hub's own host the namespace's data directory also holds the hub's files (`backend/kernel/config/paths.ts`): settings, keybindings, machines list, vault and hub database. A namespace has one hub on a host: the hub holds `hub-<host>[-<id>].lock` beside its files while it runs, an exclusive SQLite lock the system drops when it ends, and a second hub of the namespace there does not start (`backend/kernel/config/hublock.ts`). The desktop app is instance `desktop` in the default namespace: it shares terminals with that namespace's hubs on other hosts, and on its own host its files are those of `veldr` run without `--instance`, which does not start while the app runs, nor the app while it runs; a `desktop` namespace left by earlier desktop builds is not touched, its terminal core running until stopped.
 
 ### Upgrades without interruption
 
@@ -57,7 +57,7 @@ A hub whose build a machine does not have yet does not wait for it: it connects 
 
 ## Security
 
-The node's socket admits only the user's processes (0600, 0700 directory, peer uid); nothing listens on TCP; ssh runs `node dial` with a fixed argument vector. Read-only mode and vault releases are each UI's own.
+The node's socket admits only the user's processes (0600, 0700 directory, peer uid); nothing listens on TCP; ssh runs `node dial` with a fixed argument vector. Authorization and vault releases are each hub's own.
 
 ## Testing
 

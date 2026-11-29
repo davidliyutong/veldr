@@ -11,7 +11,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 05 | [VS Code panes](05-vscode-panes.md) | code-server per machine behind the hub's proxy as a pane of the split tree, off by default with a switch per client kind; bridge extension; Git Graph and diffs. |
 | 06 | [Quick Look and files](06-quick-look-and-files.md) | Path detection in terminals, media preview with range streaming, uploads for agents, downloads with folders as zips. |
 | 07 | [Agent-native workflow](07-agent-native-workflow.md) | Attention inbox, notifications, starting agents, sending code to agents; chats count as agents do. |
-| 08 | [Web access and security](08-web-access-and-security.md) | Browser/PWA delivery, reverse-proxy model and the guardrails around it. |
+| 08 | [Web access, users and authorization](08-web-access-and-security.md) | Browser/PWA delivery, several users of one hub behind an authenticating proxy, tag-based grants in the hub's database, and the guardrails around them. |
 | 09 | [Air-gapped installs](09-air-gapped-installs.md) | Artifact resolution on the hub host, seed directories, mirrors, pinned checksums. |
 | 10 | [Remote resource lifecycle](10-remote-resource-lifecycle.md) | Ownership and reclamation of every process and file created on machines. |
 | 11 | [Naming and renames](11-naming-and-renames.md) | Centralized product names, one-step renames; a renamed version starts with namespaces of its own. |
@@ -37,10 +37,12 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 36 | [Terminal history](36-terminal-history.md) | Opt-in snapshots of terminal output on each machine's disk, within limits, shown above the new shell after the terminal core restarted. |
 | 37 | [Agent chats](37-agent-chats.md) | Claude Code, Codex and ACP agents (Antigravity, Kimi Code, Grok) run headless by a chat host on each machine, drawn in panes; a bounded journal; fork, rewind, switching agents, sessions moved between terminals and chats. |
 | 38 | [State in SQLite](38-sqlite-state.md) | One private SQLite database per owner, named per host on shared homes, schemas versioned per feature. |
-| 39 | [Nodes](39-nodes.md) | One program on every machine: a node behind a local socket that several UIs attach to, locally or over ssh; the terminal core and chat host run as services of their own; upgrades without interrupting panes. |
+| 39 | [Nodes](39-nodes.md) | One program on every machine: a stateless node behind a local socket that several hubs attach to, directly on the hub's host or over ssh; the terminal core and chat host run as services of their own; upgrades without interrupting panes. |
 | 40 | [Homes several hosts share](40-shared-homes.md) | Hosts sharing one home (NFS) keep their sockets, locks, executables, logs and terminal cores apart: a host-local runtime directory, a directory per host, a terminal core session per host, and retention for hosts gone. |
 | 41 | [Project Search](41-project-search.md) | A Search panel that finds text in a folder of a machine, as VS Code's search view does; ripgrep where the machine has it, a bounded walker of the agent's otherwise. |
 | 42 | [The backend in TypeScript](42-typescript-backend.md) | The hub and the agent in TypeScript: one Bun executable per platform that is both hub and machine build, run by the desktop app as a child process without a listener; the chat host's adapters on official SDKs. |
+| 43 | [AI Assistant](43-ai-assistant.md) | Default-off AI helpers (commit descriptions, hunk/batch diff review with a visible cache, explain and translate, inline completion with tuning and statistics, voice dictation in chats, terminals and editors with polish, undo and statistics), each task on the model its purpose names. |
+| 44 | [AI providers](44-ai-providers.md) | Every way to reach a model in one list (API endpoints with keys kept on the hub, coding agents, the local engine) and the purposes features assign to them; shared model visibility. |
 
 ## Writing a feature document
 

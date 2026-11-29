@@ -42,7 +42,7 @@ Non-goals: browsing, changing and editing files ([28](28-file-explorer.md), VS C
 | Client-chosen upload paths | Collisions and path injection; the server owns the name. |
 | `zip`/`tar` on the machine, or an archive in a temporary file | Not installed everywhere; disk and retention, nothing arrives until done. |
 | Zipping or fetching downloads in the page | Holds everything in the page's memory. |
-| Download events to every page | Other pages, read-only ones too, would learn names and could cancel. |
+| Download events to every page | Other pages, viewers' too, would learn names and could cancel. |
 
 ## Failure modes
 
@@ -52,7 +52,7 @@ Non-goals: browsing, changing and editing files ([28](28-file-explorer.md), VS C
 
 ## Security
 
-Rows of [SECURITY.md](../../SECURITY.md): served files carry `nosniff` and a sandboxing CSP, HTML as `text/plain`, so a file cannot run script on the app's origin; the Markdown renderer sanitizes with an allowlist (`web/src/markdown/sanitize.ts`) and turns remote images into links; uploads (at most 4 GiB, refused read-only) never replace a file or follow a link; downloads are audited and their events go only to the watching page.
+Rows of [SECURITY.md](../../SECURITY.md): served files carry `nosniff` and a sandboxing CSP, HTML as `text/plain`, so a file cannot run script on the app's origin; the Markdown renderer sanitizes with an allowlist (`web/src/markdown/sanitize.ts`) and turns remote images into links; uploads (at most 4 GiB, refused below `operate`) never replace a file or follow a link; downloads are audited and their events go only to the watching page.
 
 ## Testing
 

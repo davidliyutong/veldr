@@ -26,10 +26,10 @@ Non-goals: per-user settings on a shared hub (the hub has no users); settings pe
 
 ### File and precedence
 
-- `settings.json` lies beside `keybindings.json` in the data directory of the hub's namespace on the hub host, `~/.veldr[-<node instance>]` (`backend/kernel/config/paths.ts`, [reference](../reference.md#files-and-directories)): global values at the top level, a machine's own under `"[machine:<id>]"`. Every hub of the namespace there shares both files, so the desktop app and `veldr` without `--instance` show the same settings and keys.
+- `settings.json` lies beside `keybindings.json` in the data directory of the hub's namespace on the hub host, `~/.veldr[-<node instance>]` (`backend/kernel/config/paths.ts`, [reference](../reference.md#files-and-directories)): global values at the top level, a machine's own under `"[machine:<id>]"`. The desktop app and `veldr` without `--instance` use both files, one of them running at a time on a host ([39](39-nodes.md#namespaces)), so they show the same settings and keys.
 - The file is JSONC; a change edits only its value, keeping the user's comments and layout (`backend/kernel/config/jsonc.ts`), and is written atomically, mode 0600.
-- Unknown keys and invalid values are kept on rewrite (another version may know them) and reported as problems. While the file is not JSON, the values read before stay and changes are refused, so an edit in progress is never overwritten.
-- The hub polls the file every 2 s for hand edits and other hubs' changes, which reach its clients (and, for the chat host's settings, the machines' chat hosts) as its own do; an API change first reads what changed meanwhile so it is not lost.
+- Unknown keys and invalid values are kept on rewrite (another version may know them) and reported as problems; the settings page's list of unknown keys has a button that removes them from the file (`DELETE /api/settings/unknown`). While the file is not JSON, the defaults are used (once a second look 2 s later agrees, so a save caught half written changes nothing), the hub's log and every client say so (a warning with a button that opens the file), and changes are refused, so an edit in progress is never overwritten. The file explorer's editor saves it in place ([28](28-file-explorer.md)).
+- The hub polls the file every 2 s for edits made while it runs (by hand), which reach its clients (and, for the chat host's settings, the machines' chat hosts) as its own do; an API change first reads what changed meanwhile so it is not lost.
 - Precedence: command-line flag → the machine's own value → the global value → the default. A flag locks its setting in the UI (`locked`).
 
 ### API
@@ -47,11 +47,12 @@ Non-goals: per-user settings on a shared hub (the hub has no users); settings pe
 
 ### Clients
 
-`web/src/settings.ts`, `prefs.ts`, `keybindings.ts`, `keymap.ts`, `components/SettingsDialog.tsx`.
+`web/src/settings.ts`, `prefs.ts`, `keybindings.ts`, `keymap.ts`, `components/SettingsPage.tsx`, `components/settings/pages.ts`.
 
-- The page reads `/api/settings` before rendering (the language must be known) and after each reconnect; until the hub answers, `registry.json`'s defaults apply. Per-browser state (sidebar, selected machine) stays in `localStorage`.
-- The Settings dialog, laid out like VS Code's, has a **User** and a **Machine** scope (only the settings a machine can differ in), search and a control per type; the Keyboard Shortcuts page turns rebinding into user rules (`rulesFor`).
-- `keymap.ts` matches every keydown of the app, terminals included, against the effective bindings. A key no binding takes goes to the terminal's key encoder, as does the second press of a chord's first stroke (`ctrl+k ctrl+k` types `ctrl+k`); while a dialog is open only `dialog` and `always` bindings run.
+- The page reads `/api/settings` before rendering (the language must be known) and after each reconnect; until the hub answers, `registry.json`'s defaults apply. Per-browser state (sidebar, selected machine, the settings tab) stays in `localStorage`.
+- Settings is a tab of the page's own (`settingsTab` in `web/src/state/store.ts`), after the layout's tabs in the workspace's tab bar: the gear in the sidebar, `cmd+,`, a machine's menu and every link to a setting open it at a page, scope or row, and show it in place of the layout's selected tab, which stays mounted underneath, hidden, its terminals attached. It is not in the machine's layout document, which every client shares and a viewer cannot write ([04](04-layout-and-keyboard.md)): another client does not see it, a viewer can open it, and the layout's selected tab does not change. It is kept per browser across reloads (its page and scope, and whether it is shown) and stays as machines are switched, since settings are the hub's, so it is also in the bar of a machine with no workspace to show. Close Tab and Close Pane (`cmd+w`) close it while it is shown, Next and Previous Tab reach it as the last tab, a layout's tab or pane chosen shows that tab again; it cannot be renamed, pinned, split, dragged or detached, its menu has Close alone, and Escape only clears its search. A tab rather than a dialog gives the growing settings the room of the workspace, beside the terminals it changes.
+- The page, laid out like VS Code's, has a **User** and a **Machine** scope (only the settings a machine can differ in), search and a control per type; the Keyboard Shortcuts page turns rebinding into user rules (`rulesFor`). Its pages are the hub's sections, the app's own pages among them by order (`registerCorePage` in `components/settings/pages.ts`), the plugins' pages, the keyboard shortcuts and the advanced sections.
+- `keymap.ts` matches every keydown of the app, terminals included, against the effective bindings. A key no binding takes goes to the terminal's key encoder, as does the second press of a chord's first stroke (`ctrl+k ctrl+k` types `ctrl+k`); while a dialog is open only `dialog` and `always` bindings run (the settings tab is no dialog).
 - The desktop shell (`desktop/src/follow.ts`) follows both endpoints: its menu shows the commands' keys, and `appearance.theme`, `appearance.language`, `window.zoom` and `window.material` drive its native theme, menu language, zoom and the material behind its windows ([16](16-desktop-packaging.md)).
 - The **Performance** page (`web/src/perf.ts`) shows what the app and the hub process (`GET /api/perf`) use below `performance.keptTerminals` ([26](26-web-terminals.md)), so the cost of that number is read where it is set.
 
@@ -75,24 +76,27 @@ Non-goals: per-user settings on a shared hub (the hub has no users); settings pe
 | Clients working out the effective bindings | A second implementation of rules and conflicts. |
 | Sending a chord's first stroke twice as its control character | Works only for `ctrl`+letter; passing the second press to the key encoder works for any stroke and mode. |
 | Settings file overriding flags | Breaks service definitions and scripts that rely on their flags. |
+| Settings as a modal dialog | Too small for the settings as they grow, and it hides the terminals a change applies to. |
+| The settings tab in the machine's layout document | Every client of the machine would see it open, a viewer could not open it, and it would belong to one machine while the settings are the hub's. |
 | CSS `zoom` for the font size | Distorts mouse coordinates and canvas sharpness. |
 
 ## Failure modes
 
-- **A file is not JSON** → the values read before stay, the problem is shown, changes are refused until it is fixed.
+- **A file is not JSON** → the defaults are used, the problem is logged and shown wherever the user is, changes are refused until it is fixed.
 - **An invalid value or unknown key** → ignored and shown; rewrites keep it.
-- **Saving fails** → the old value stays; the dialog shows the error.
+- **Saving fails** → the old value stays; the settings page shows the error.
+- **The saved settings tab cannot be read** (cleared or corrupt storage) → there is no settings tab until it is opened again; a scope of a machine that is gone shows the user's settings.
 - **A client was disconnected** → it reads both endpoints again on reconnect.
 - **A page loaded before the hub was replaced** → after a reconnect it offers to reload (`web/src/update.ts`).
 
 ## Security
 
-- The mutating routes are guarded like every mutation (Host/Origin, proxy secret, read-only mode), audited (`settings.set`, `settings.reset`, `keybindings.set`) and bounded in size ([SECURITY.md](../../SECURITY.md)).
+- The mutating routes are guarded like every mutation (Host/Origin, proxy secret, the user's level), audited (`settings.set`, `settings.reset`, `settings.remove_unknown`, `keybindings.set`) and bounded in size ([SECURITY.md](../../SECURITY.md)).
 - Values are typed and validated; strings refuse every control character, so a value carries no line breaks or escape sequences.
 - `GET /api/perf` returns only amounts and counts of the hub's own process: no path, name or process id.
 
 ## Testing
 
-- `backend/kernel/config/settings/settings.test.ts`, `jsonc.test.ts`, `routes.test.ts`: precedence, validation, broken files, the APIs, read-only, audit, pushes.
+- `backend/kernel/config/settings/settings.test.ts`, `jsonc.test.ts`, `routes.test.ts`: precedence, validation, broken files, the APIs, viewers, audit, pushes.
 - `backend/kernel/config/keybindings/keybindings.test.ts` and `web/src/__tests__/keys.test.ts`: the shared vectors, defaults, user rules, conflicts.
-- `backend/kernel/config/registry.test.ts` and `backend/hosts/bun/registry.test.ts` (the generated files are current); `web/src/__tests__/` `settings`, `settingsDialog`, `keysTable`, `theme`, `perf`; `desktop/src/follow.test.ts`.
+- `backend/kernel/config/registry.test.ts` and `backend/hosts/bun/registry.test.ts` (the generated files are current); `web/src/__tests__/` `settings`, `settingsTab` (the tab: per browser, across machines and empty workspaces, Close and Next Tab, not draggable; its page), `keysTable`, `theme`, `perf`; `desktop/src/follow.test.ts`.

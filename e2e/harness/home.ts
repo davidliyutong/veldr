@@ -41,8 +41,13 @@ export const BASE_SETTINGS: Readonly<Record<string, unknown>> = {
 };
 
 export class TestHome {
-  /** The instance's name (e2e-<random>). */
-  readonly name = 'e2e-' + randomBytes(4).toString('hex');
+  /** The namespace (e2e-<random>): the hub's --node-instance, its data
+   * directory and its nodes'. */
+  readonly name: string;
+  /** The hub's --instance: its ssh control directory. The namespace's
+   * name, except for a peer's home (another host's hub of the namespace,
+   * instance.ts peer), which keeps its ssh connections apart. */
+  readonly instance: string;
   /** The real path: the terminal core reports directories resolved
    * (/private/tmp on macOS). */
   readonly dir = realpathSync(mkdtempSync(HOME_PREFIX));
@@ -54,10 +59,14 @@ export class TestHome {
   readonly settings: Readonly<Record<string, unknown>>;
   private removing?: Promise<void>;
 
-  /** A new home with the instance's settings: BASE_SETTINGS and these. */
-  constructor(settings: Record<string, unknown> = {}) {
+  /** A new home with the instance's settings: BASE_SETTINGS and these;
+   * peer names the namespace of another home, whose hub this home's is a
+   * peer of. */
+  constructor(settings: Record<string, unknown> = {}, peer?: string) {
+    this.name = peer ?? 'e2e-' + randomBytes(4).toString('hex');
+    this.instance = peer ? `${peer}-p${randomBytes(1).toString('hex')}` : this.name;
     this.settings = { ...BASE_SETTINGS, ...settings };
-    writeFileSync(join(this.dir, MARKER), JSON.stringify({ name: this.name, pid: process.pid }));
+    writeFileSync(join(this.dir, MARKER), JSON.stringify({ name: this.name, instance: this.instance, pid: process.pid }));
     for (const d of [this.work, this.bin, join(this.dir, 'tmp')]) mkdirSync(d, { recursive: true });
     // Login and interactive shells: the chat host reads the login shell's
     // PATH ($SHELL -l -i -c env), which puts the fake agent first.
@@ -126,7 +135,7 @@ export class TestHome {
       }
     }
     rmSync(this.dir, RM);
-    rmSync(controlDir(this.name), RM);
+    rmSync(controlDir(this.instance), RM);
     if (left.length)
       throw new Error(
         `processes of instance ${this.name} outlived it by ${LINGER / 1000} s:\n${left.map((p) => `${p.pid} ${p.command}`).join('\n')}`,
@@ -201,7 +210,7 @@ export function sweepLeftovers() {
   for (const d of readdirSync('/tmp')) {
     const home = join('/tmp', d);
     if (!home.startsWith(HOME_PREFIX)) continue;
-    let owner: { name: string; pid: number };
+    let owner: { name: string; instance?: string; pid: number };
     try {
       owner = JSON.parse(readFileSync(join(home, MARKER), 'utf8'));
     } catch {
@@ -211,7 +220,7 @@ export function sweepLeftovers() {
     stopNodes(home, owner.name);
     stopTerminalCore(home, owner.name);
     rmSync(home, RM);
-    rmSync(controlDir(owner.name), RM);
+    rmSync(controlDir(owner.instance ?? owner.name), RM);
   }
 }
 

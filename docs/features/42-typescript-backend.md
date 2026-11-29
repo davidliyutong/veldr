@@ -27,7 +27,7 @@ Mature libraries do what they do: Hono routes (the same `Request → Response` u
 
 The executable's command line is `backend/hosts/bun/main.ts`: `serve` on the command line, `desktop` in the desktop app, `node`, `mcp` and `chat-host` on machines. Both hub modes compose the hub alike (`backend/hosts/common/compose.ts`) and differ only in how requests reach it:
 
-- **CLI (`serve`, `backend/hosts/bun/serve.ts`)**: `Bun.serve`, WebSocket upgrades turned into channels, the guards as they are (Host/Origin, proxy secret, read-only).
+- **CLI (`serve`, `backend/hosts/bun/serve.ts`)**: `Bun.serve`, WebSocket upgrades turned into channels, the guards as they are (Host/Origin, proxy secret, the user's level).
 - **Desktop (`desktop`, `backend/hosts/bun/desktop.ts`)**: the Electron main process (`desktop/src/hub.ts`) spawns the same compiled executable over multiplexed stdio (`backend/hosts/desktop/mux.ts`, `bridge.ts`) and restarts it after a crash. The app's windows load `https://<slug>.localhost`, which their session intercepts (`desktop/src/protocol.ts`) and hands to the hub; channels are MessagePorts piped onto the mux (`web/src/lib/portSocket.ts` in the page). The client is the desktop because the main process says so. [architecture](../architecture.md) and [16](16-desktop-packaging.md) have the bridge.
 
 An intercepted `https:` origin rather than a custom scheme: code-server builds its resource URLs from the page's scheme (its CSP refuses a custom one), and CacheStorage needs a secure context. A handler-answered request carries no Origin or Fetch Metadata, so the main process sets the request's Origin from Electron's `initiatorOrigin`, and the hub's guard refuses every origin but the app's (SECURITY.md).
@@ -80,8 +80,8 @@ agentproto, herdr-core's protocol, the chat host's protocol and yamux (hashicorp
 
 ### HTTP and file conventions
 
-- A refused request answers JSON `{error, message}` with a code; read-only mode refuses `read_only`; a body over a route's limit answers 413 `too_large`.
-- A feature that is off answers `plugin_disabled` before read-only mode answers `read_only`; an unknown machine answers 404 before either.
+- A refused request answers JSON `{error, message}` with a code; a user without the level a route needs is refused `403 forbidden`; a body over a route's limit answers 413 `too_large`.
+- A request without a level answers `forbidden` before anything else; a feature that is off answers `plugin_disabled` before a route below the user's level answers `forbidden`; an unknown machine answers 404 before either.
 - Every audit record of a change carries `status` and, when it failed, `error` (the code).
 - The settings and keybindings files are JSONC; a change from the UI rewrites only what changed, keeping comments and layout.
 - A streamed download has no `Content-Length`: progress comes over `/ws`, and a download that breaks off fails in the browser instead of ending short.
@@ -102,7 +102,7 @@ The adapter runs each session as a `query()` of `@anthropic-ai/claude-agent-sdk`
 
 `interrupt`, `setModel`, `setPermissionMode`, `applyFlagSettings` and `getContextUsage` are the SDK's, each bounded by the adapter (the SDK waits without end). Withdrawing a queued message uses the SDK's undeclared `cancelAsyncMessage` through a wrapper that refuses `unsupported` when it is gone. The adapter keeps the mapping to events (`backend/shared/agents/transcript`), turns and queues, Claude Code's folder trust, sessions and imports.
 
-**Fetched, not shipped.** The SDK's license reserves all rights and the product is MIT, so no executable, archive or app carries it: `features/chat/claudesdk.ts` pins the registry tarball (version, URL, the lockfile's integrity, the SHA-256 of its entry `sdk.mjs`, which imports Node's modules only). `backend/package.json` has it as a development dependency for types and tests; outside tests only its types are imported (`scripts/check.sh`). Before a request that starts a Claude Code chat (and, without waiting, a page's subscription to one), the hub makes sure the machine has it (`features/chat/sdkprovision.ts`; a read-only hub asks nothing):
+**Fetched, not shipped.** The SDK's license reserves all rights and the product is MIT, so no executable, archive or app carries it: `features/chat/claudesdk.ts` pins the registry tarball (version, URL, the lockfile's integrity, the SHA-256 of its entry `sdk.mjs`, which imports Node's modules only). `backend/package.json` has it as a development dependency for types and tests; outside tests only its types are imported (`scripts/check.sh`). Before a request that starts a Claude Code chat (and, without waiting, a page's subscription to one), the hub makes sure the machine has it (`features/chat/sdkprovision.ts`; never for a viewer):
 
 1. the machine side's `sdk` action reports whether the pinned version is installed and, unless the hub is `--offline`, downloads it itself (curl or wget, `backend/machine/artifacts.ts`);
 2. else the hub uploads it (`sdkUpload`) from a `--seed-dir`, its cache (`~/.veldr/cache/npm`) or its own download from the registry;

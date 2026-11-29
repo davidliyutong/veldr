@@ -23,7 +23,7 @@ The action `search` checks its parameters (`dir` expanded as the explorer's path
 
 Both skip version control folders and `node_modules` and read globs alike (`machine/glob.ts`). A result lists files by path with their matching lines, a bounded preview and match ranges in UTF-16 code units, as Monaco counts them (`machine/excerpt.ts`). A search stops at `maxResults` matches, a time limit or (the walker) a number of files, answering what it found with `truncated`, `reason` and the `engine` that ran. Searches per machine are limited (`busy` beyond); closing the hub's stream stops one.
 
-The hub's route only reads: it is not mutating, so read-only mode searches and nothing is audited. A search the machine does not answer in time is `504 timeout`.
+The hub's route only reads: it is not mutating, so viewers search too and nothing is audited. A search the machine does not answer in time is `504 timeout`.
 
 ### Web UI
 
@@ -44,10 +44,10 @@ The hub's route only reads: it is not mutating, so read-only mode searches and n
 
 ## Security
 
-A search reads what the agent's user can read and writes nothing. ripgrep runs without a shell, with the query and patterns as values, never options, and without a configuration file (`--no-config`, `RIPGREP_CONFIG_PATH` removed), so no preprocessor (`--pre`) or other option comes from the request or the machine. The walker, which runs in the node that serves the terminals, matches queries and globs with RE2 (re2js), in linear time: a read-only user's search cannot hold its thread. See [SECURITY.md](../../SECURITY.md).
+A search reads what the agent's user can read and writes nothing. ripgrep runs without a shell, with the query and patterns as values, never options, and without a configuration file (`--no-config`, `RIPGREP_CONFIG_PATH` removed), so no preprocessor (`--pre`) or other option comes from the request or the machine. The walker, which runs in the node that serves the terminals, matches queries and globs with RE2 (re2js), in linear time: a viewer's search cannot hold its thread. See [SECURITY.md](../../SECURITY.md).
 
 ## Testing
 
 - `backend/features/search/machine.test.ts`: the same searches with the walker and, where `rg` is installed, ripgrep; recorded `--json` output; globs, previews, limits, parameter checks; expressions and globs that backtrack catastrophically in JavaScript finish quickly in the walker, and backreferences and lookaround are refused.
-- `backend/features/search/search.test.ts`: the route, read-only, an offline machine, the timeout.
+- `backend/features/search/search.test.ts`: the route, viewers, an offline machine, the timeout.
 - `web/src/__tests__/search.test.ts` (rows, params, the followed folder, aborting, opening a match); `filesEditor.test.ts` (the editor at the requested line).

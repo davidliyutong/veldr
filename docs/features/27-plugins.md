@@ -16,9 +16,9 @@ Many features are self-contained: a panel, a kind of pane, a few commands, route
 
 A plugin is a feature (`defineFeature`): an id, a typed protocol of its machine-side actions (`protocol.ts`) and a `setup` that gets a `FeatureContext`, never the whole hub.
 
-- Routes mount below `/api/p/<id>/`, `/api/m/{id}/p/<id>/` or a prefix of their own (`ctx.route`). `ctx.mutating(event)` refuses a route in read-only mode and audits it; each feature's tests walk its routes (`checkGuarded`, `backend/kernel/testing.ts`). A disabled plugin's routes answer `404 plugin_disabled`.
+- Routes mount below `/api/p/<id>/`, `/api/m/{id}/p/<id>/` or a prefix of their own (`ctx.route`). `ctx.mutating(event)` refuses a route below `operate` (`c.var.level`) and audits it; each feature's tests walk its routes (`checkGuarded`, `backend/kernel/testing.ts`). A disabled plugin's routes answer `404 plugin_disabled`.
 - `ctx.call` and `ctx.open` run a machine-side action, params and result checked by the protocol's schemas (`backend/kernel/agent.ts`); the agent's error codes reach the UI as `{error, message}`.
-- Switches: `plugins.<id>.enabled`, on unless the feature is `defaultOff` (`vscode`). A feature with `toggle: false` has none: it is always on (terminals, transfers) or applies a setting of its own (program windows apply `gui.enabled` per machine).
+- Switches: `plugins.<id>.enabled`, on unless the feature is `defaultOff` (`vscode`, `ai`). A feature with `toggle: false` has none: it is always on (terminals, transfers) or applies a setting of its own (program windows apply `gui.enabled` per machine).
 - A plugin whose content runs on the UI's own origin, where its scripts reach what the page reaches (VS Code), has `browserRisk` and a second switch, `plugins.<id>.browser`, off by default; `enabled` then applies to the desktop app only. The hub applies the requesting client's switch (`ctx.enabledFor`; the desktop app is told apart by its launch token, [08](08-web-access-and-security.md)).
 
 ### Machine side
@@ -45,7 +45,7 @@ A plugin (`PluginDef`, `web/src/plugins/api.ts`) contributes sidebar panels, pan
 
 ### Plugins
 
-In the order of `web/src/plugins/index.ts`: `transfers` (always on, [06](06-quick-look-and-files.md)), `gui` (`gui.enabled`, per machine, [14](14-gui-windows.md)), `vscode` (both switches off by default, [05](05-vscode-panes.md)), `browser` ([32](32-browser-and-ports.md)), `files` ([28](28-file-explorer.md)), `search` ([41](41-project-search.md)), `git` ([31](31-git.md)), `monitor` ([34](34-system-monitor.md)), `usage` ([29](29-ai-usage.md)), `vault` ([30](30-variable-vault.md)), `agents` ([35](35-agent-native-view.md)), `chat` ([37](37-agent-chats.md)) and `history` ([36](36-terminal-history.md)).
+In the order of `web/src/plugins/index.ts`: `transfers` (always on, [06](06-quick-look-and-files.md)), `gui` (`gui.enabled`, per machine, [14](14-gui-windows.md)), `vscode` (both switches off by default, [05](05-vscode-panes.md)), `browser` ([32](32-browser-and-ports.md)), `files` ([28](28-file-explorer.md)), `search` ([41](41-project-search.md)), `git` ([31](31-git.md)), `monitor` ([34](34-system-monitor.md)), `usage` ([29](29-ai-usage.md)), `vault` ([30](30-variable-vault.md)), `agents` ([35](35-agent-native-view.md)), `chat` ([37](37-agent-chats.md)), `history` ([36](36-terminal-history.md)) and `ai` (off by default, [43](43-ai-assistant.md)).
 
 ## Alternatives considered
 
@@ -64,5 +64,5 @@ In the order of `web/src/plugins/index.ts`: `transfers` (always on, [06](06-quic
 
 ## Testing
 
-- `backend/kernel/hub.test.ts` (switches reach only their routes, routes do not overlap, `browserRisk`, audit, read-only), `backend/features/vscode/hub.test.ts` (the per-client switch), `backend/kernel/agent.test.ts` and `backend/machine/agent.test.ts` (`the plugin op`), `backend/hosts/bun/registry.test.ts` (plugin sections).
+- `backend/kernel/hub.test.ts` (switches reach only their routes, routes do not overlap, `browserRisk`, audit, levels), `backend/features/vscode/hub.test.ts` (the per-client switch), `backend/kernel/agent.test.ts` and `backend/machine/agent.test.ts` (`the plugin op`), `backend/hosts/bun/registry.test.ts` (plugin sections).
 - `web/src/__tests__/`: `plugins`, `pluginFramework`, `viewStatus`, `panelPanes`, `vscodeRisk`, `pluginSettings`, `keptEdits`, `chatPlugin` (`workspaceCreated`); `spec/vectors/layout/plugin-views.json`.
