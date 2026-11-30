@@ -15,7 +15,9 @@
 #            setup, Linux AppImage and deb
 #   install  (macOS) the .app, copied over INSTALL_DIR/<app> (default
 #            /Applications)
-#   dev      build, then unpackaged Electron in development mode
+#   dev      build, then unpackaged Electron against the compiled hub binary
+#            (`make dev-desktop-build`; for source mode with Vite HMR and hub
+#            auto-restart, use `make dev-desktop` / `scripts/dev-desktop.sh`)
 #
 # Stage 2 CI inputs:
 #   STAGE1_ARCHIVES=<dir>   directory holding Stage 1's 6 *.tar.gz + SHA256SUMS

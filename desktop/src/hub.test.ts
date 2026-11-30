@@ -416,3 +416,67 @@ test('stdioChild triggers hub recovery when stdout closes while the child proces
   await host.stop();
   assert.equal(procs[1]!.killedWith, undefined);
 });
+
+test('HubHost.restart stops the old child before spawning a new one, skips crash budget, and recovers from failed dev boots', async () => {
+  const events: string[] = [];
+  let seq = 0;
+  let nextBehavior: Behavior = 'ready';
+  const children: FakeChild[] = [];
+  const s: HubSpawner = {
+    fork() {
+      const id = ++seq;
+      events.push(`fork:${id}`);
+      const child = new FakeChild(nextBehavior, async () => Response.json({ id }));
+      child.on('exit', () => events.push(`exit:${id}`));
+      children.push(child);
+      return child;
+    },
+    pair() {
+      const { port1, port2 } = new MessageChannel();
+      port1.unref();
+      port2.unref();
+      return [port1, port2];
+    },
+    port: (end) => nodePort(end as NodePort),
+  };
+
+  let lostCalled = 0;
+  const host = new HubHost({ spawner: s, start: START, lost: () => lostCalled++, maxRestarts: 1, restartWindowMs: 60_000 });
+  await host.start();
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 1 });
+
+  // Multiple deliberate restarts never trip maxRestarts and always stop the old child before forking the replacement.
+  for (let i = 2; i <= 4; i++) {
+    const restarting = host.restart();
+    const pendingReq = host.fetch('/id');
+    await restarting;
+    assert.deepEqual(await (await pendingReq).json(), { id: i });
+  }
+  assert.equal(lostCalled, 0);
+  // Every fork after #1 occurs strictly after the previous child exited (hub lock handoff).
+  assert.ok(events.indexOf('exit:1') < events.indexOf('fork:2'), events.join(', '));
+  assert.ok(events.indexOf('exit:2') < events.indexOf('fork:3'), events.join(', '));
+  assert.ok(events.indexOf('exit:3') < events.indexOf('fork:4'), events.join(', '));
+
+  // A syntax-error boot failure during restart rejects restart() without calling lost(), and a subsequent restart recovers.
+  nextBehavior = 'failed';
+  await assert.rejects(host.restart(), (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubFailed');
+  assert.equal(lostCalled, 0);
+  assert.equal((await host.fetch('/id')).status, 503);
+
+  nextBehavior = 'ready';
+  await host.restart();
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 6 });
+  assert.equal(lostCalled, 0);
+
+  // A runtime crash AFTER a successful restart still triggers normal crash recovery.
+  children.at(-1)!.exit(9);
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 7 });
+
+  // Calling stop() while restart() is stopping the old child cancels the restart without spawning another child.
+  const beforeStopCount = children.length;
+  const abortedRestart = host.restart();
+  await host.stop();
+  await assert.rejects(abortedRestart, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubLost');
+  assert.equal(children.length, beforeStopCount);
+});

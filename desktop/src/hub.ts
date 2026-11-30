@@ -214,12 +214,17 @@ export class HubHost {
   private child?: HubChild;
   /** The processes that exited. */
   private readonly ended = new WeakSet<HubChild>();
+  /** Children stopped deliberately for a dev-mode restart (never counted as crashes). */
+  private readonly replacing = new WeakSet<HubChild>();
+  /** Children starting for a dev-mode restart (startup failures never quit the app). */
+  private readonly bootingFromRestart = new WeakSet<HubChild>();
   private ready: Promise<void> = Promise.reject(new DesktopError('desktop.hubExited'));
   private started = false;
   private stopping = false;
   private gone = false;
   private stopped?: Promise<void>;
-  private restart?: () => void;
+  private cancelRetry?: () => void;
+  private restarting?: Promise<void>;
   private crashes: number[] = [];
   private stderr = '';
 
@@ -249,9 +254,10 @@ export class HubHost {
     }
   }
 
-  private launch(): Promise<void> {
+  private launch(fromRestart = false): Promise<void> {
     const child = this.o.spawner.fork();
     this.child = child;
+    if (fromRestart) this.bootingFromRestart.add(child);
     child.stderr?.on('data', (data: Buffer | string) => {
       const text = data.toString();
       this.stderr = (this.stderr + text).slice(-16_384);
@@ -266,8 +272,11 @@ export class HubHost {
       child.on('message', (m) => {
         if (!isFromHub(m)) return;
         clearTimeout(timer);
-        if (m.t === 'ready') resolve();
-        else if (m.t === 'failed') reject(new DesktopError('desktop.hubFailed', m.message));
+        if (m.t === 'ready') {
+          this.bootingFromRestart.delete(child);
+          if (fromRestart) this.crashes = [];
+          resolve();
+        } else if (m.t === 'failed') reject(new DesktopError('desktop.hubFailed', m.message));
       });
       child.on('exit', (code) => {
         this.ended.add(child);
@@ -285,7 +294,7 @@ export class HubHost {
   /** A crash after the hub served: started again, unless it crashed
    * maxRestarts times within the window. */
   private exited(child: HubChild, code: number): void {
-    if (child !== this.child || this.stopping || !this.started) return;
+    if (child !== this.child || this.stopping || !this.started || this.replacing.has(child) || this.bootingFromRestart.has(child)) return;
     const now = (this.o.now ?? Date.now)();
     const window = this.o.restartWindowMs ?? 60_000;
     this.crashes = this.crashes.filter((t) => now - t < window);
@@ -302,16 +311,78 @@ export class HubHost {
     this.ready = new Promise<void>((resolve) => {
       const finish = () => {
         clearTimeout(timer);
-        this.restart = undefined;
+        this.cancelRetry = undefined;
         resolve();
       };
       const timer = setTimeout(finish, delay);
-      this.restart = finish;
+      this.cancelRetry = finish;
     }).then(() => {
       if (this.stopping || this.gone) throw new DesktopError('desktop.hubLost');
       return this.launch();
     });
     this.ready.catch(() => {});
+  }
+
+  /** Deliberately restarts the hub child (used by dev mode when backend
+   * sources change): stops the current child first so it releases its lock,
+   * launches a fresh child without counting toward the crash budget, and keeps
+   * pending requests/channels waiting until the replacement is ready. */
+  restart(deadline = 5_000): Promise<void> {
+    if (this.stopping || this.gone || !this.started) return Promise.resolve();
+    const prev = this.restarting;
+    const run = (prev ? prev.catch(() => {}).then(() => this.performRestart(deadline)) : this.performRestart(deadline)).finally(() => {
+      if (this.restarting === run) this.restarting = undefined;
+    });
+    this.restarting = run;
+    return run;
+  }
+
+  private async performRestart(deadline: number): Promise<void> {
+    if (this.stopping || this.gone || !this.started) return;
+    this.cancelRetry?.();
+    const old = this.child;
+    if (old) this.replacing.add(old);
+    let finishGate!: () => void;
+    let failGate!: (err: unknown) => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      finishGate = resolve;
+      failGate = reject;
+    });
+    gate.catch(() => {});
+    this.ready = gate;
+    try {
+      if (old && !this.ended.has(old)) {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const settle = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(force);
+            resolve();
+          };
+          const force = setTimeout(() => {
+            old.kill();
+          }, deadline);
+          old.on('exit', settle);
+          try {
+            old.postMessage({ t: 'stop' });
+          } catch {
+            old.kill();
+          }
+        });
+      }
+      if (this.stopping || this.gone) {
+        const err = new DesktopError('desktop.hubLost');
+        failGate(err);
+        throw err;
+      }
+      const next = this.launch(true);
+      finishGate();
+      await next;
+    } catch (err) {
+      failGate(err);
+      throw err;
+    }
   }
 
   /** Waits until the hub serves (also through a restart). */
@@ -407,7 +478,7 @@ export class HubHost {
   stop(deadline = 20_000): Promise<void> {
     if (this.stopped) return this.stopped;
     this.stopping = true;
-    this.restart?.();
+    this.cancelRetry?.();
     const child = this.child;
     if (!child || this.ended.has(child)) return Promise.resolve();
     this.stopped = new Promise<void>((resolve) => {

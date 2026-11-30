@@ -82,6 +82,14 @@ import {
   mainWindowPreferences,
   popupGate,
 } from './policy';
+import {
+  createDevHubRestarter,
+  createViteProxy,
+  enforceDebugPort,
+  readDevToolsEndpoint,
+  resolveDevMode,
+  watchBackendSources,
+} from './devMode';
 import { serveApp } from './protocol';
 import { bundleOf, privacyActions, terminalCoreExecutable } from './privacy';
 import { sameBindings, startupGate, type StartupGate } from './startup';
@@ -97,6 +105,11 @@ app.setName(APP_NAME);
 // one its installer gives the Start menu shortcut.
 if (platform === 'win32') app.setAppUserModelId(APP_ID);
 app.enableSandbox();
+const debugPort = enforceDebugPort({ isPackaged: app.isPackaged, argv: process.argv, commandLine: app.commandLine });
+if (debugPort.kind === 'rejected') {
+  process.stderr.write(`${APP_SLUG}: ${debugPort.reason}\n`);
+  app.exit(1);
+}
 const devValue = process.env[`${ENV_PREFIX}DESKTOP_DEV`];
 const dev = !app.isPackaged || !!devValue;
 // The hub's instance; a name refused is reported once the app is ready.
@@ -174,6 +187,7 @@ let stopped = false;
 let systemShutdown = false;
 let reportingError = false;
 let stopFollowing = () => {};
+let stopDevWatch = () => {};
 // The keybindings of this platform: its defaults until the hub's are read.
 const keys = keyPlatform(platform);
 let bindings = registry.keybindings[keys] as Binding[];
@@ -256,6 +270,7 @@ async function fail(error: unknown) {
   bootGate?.abort();
   console.error(error);
   // Stop before showing a modal dialog, including after a startup timeout.
+  stopDevWatch();
   stopFollowing();
   if (!serving && mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
   await hub?.stop();
@@ -925,6 +940,7 @@ app.on('before-quit', (event) => {
   }
   quitting = true;
   bootGate?.abort();
+  stopDevWatch();
   stopFollowing();
   notifications.closeAll();
   if (stopped) return;
@@ -989,7 +1005,9 @@ app.on('open-file', (event, path) => {
 process.on('SIGINT', () => app.quit());
 process.on('SIGTERM', () => app.quit());
 
-if (!app.requestSingleInstanceLock()) {
+if (debugPort.kind === 'rejected') {
+  // Remote debugging is rejected in packaged builds (or non-loopback in dev).
+} else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   void app
@@ -1007,21 +1025,22 @@ if (!app.requestSingleInstanceLock()) {
       // message, and to nothing else.
       const key = verifyKey();
       const home = userHome(process.env, app.getPath('home'), platform);
-      const resources = hubResources(
-        app.isPackaged ? process.resourcesPath : undefined,
-        join(app.getAppPath(), '..'),
-        platform,
-        process.arch,
-      );
+      const repoRoot = join(app.getAppPath(), '..');
+      const resources = hubResources(app.isPackaged ? process.resourcesPath : undefined, repoRoot, platform, process.arch);
       // Development only: overrides for the hub executable, payloads,
       // machine builds and code-server seed of a test run.
       const devPath = (name: string) => (dev ? process.env[`${ENV_PREFIX}${name}`] || undefined : undefined);
       const seed = devPath('SEED_DIR');
-      const hubBin = devPath('HUB_BIN') ?? resources.hub;
+      const devMode = resolveDevMode({
+        isPackaged: app.isPackaged,
+        env: process.env,
+        repoRoot,
+        defaultHubBin: devPath('HUB_BIN') ?? resources.hub,
+      });
       const spawner: HubSpawner = {
         fork: () =>
           stdioChild(
-            spawn(hubBin, ['desktop'], {
+            spawn(devMode.hubCommand, [...devMode.hubArgs], {
               stdio: ['pipe', 'pipe', 'pipe'],
               env: hubEnv(process.env, home, platform),
               cwd: home,
@@ -1062,7 +1081,7 @@ if (!app.requestSingleInstanceLock()) {
       // origin is the hub's: protocol and permission handlers are installed
       // before any window is created.
       const ses = session.fromPartition(APP_PARTITION);
-      serveApp(ses, host);
+      serveApp(ses, host, devMode.viteOrigin ? { devProxy: createViteProxy(devMode.viteOrigin) } : undefined);
       ses.setPermissionRequestHandler((contents, permission, callback, details) => {
         const ok = allowPermission(permission, details.requestingUrl, contents.getURL(), origin, details);
         if (!ok) {
@@ -1118,6 +1137,31 @@ if (!app.requestSingleInstanceLock()) {
       await starting;
       serving = true;
       if (quitting || reportingError) return;
+      if (debugPort.kind === 'enabled') {
+        const endpoint = readDevToolsEndpoint(app.getPath('userData'));
+        if (endpoint) process.stderr.write(`[dev] CDP endpoint: ${endpoint.httpUrl}\n`);
+      }
+      if (devMode.watchBackendDir) {
+        const restarter = createDevHubRestarter({
+          hub: host,
+          getWindows: () => [
+            ...(mainWindow && !mainWindow.isDestroyed() ? [mainWindow] : []),
+            ...[...detachedWindows.values()].map((e) => e.win).filter((w) => !w.isDestroyed()),
+          ],
+          onReattached: () => {
+            stopFollowing();
+            stopFollowing = followHub(host, keys, { bindings: applyBindings, settings: applySettings });
+          },
+          log: (line) => process.stderr.write(line),
+        });
+        const unwatch = watchBackendSources(devMode.watchBackendDir, (file) => restarter.schedule(file), {
+          log: (line) => process.stderr.write(line),
+        });
+        stopDevWatch = () => {
+          unwatch();
+          restarter.dispose();
+        };
+      }
       gate.hubReady();
     })
     .catch(fail);

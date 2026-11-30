@@ -33,10 +33,23 @@ export interface HandlingSession {
 /** A request as Electron hands it to a protocol handler. */
 export type InterceptedRequest = Request & { initiatorOrigin?: string };
 
-/** Intercepts https in ses: the app's origin goes to hub, with the origin
- * of the page that made the request. */
-export function serveApp(ses: HandlingSession, hub: { request(req: Request, origin: string | undefined): Promise<Response> }): void {
-  ses.protocol.handle('https', (req: InterceptedRequest) =>
-    forHub(req.url) ? hub.request(req, req.initiatorOrigin) : ses.fetch(req, { bypassCustomProtocolHandlers: true }),
-  );
+export interface ServeAppOptions {
+  /** Development-only hook for requests of the app's origin (e.g. proxying
+   * static UI assets to a local Vite dev server). Return undefined to fall
+   * through to the hub. */
+  devProxy?: (req: InterceptedRequest, bypass: (req: Request) => Promise<Response>) => Promise<Response> | undefined;
+}
+
+/** Intercepts https in ses: the app's origin goes to hub (or devProxy when
+ * configured in dev mode), with the origin of the page that made the request. */
+export function serveApp(
+  ses: HandlingSession,
+  hub: { request(req: Request, origin: string | undefined): Promise<Response> },
+  options?: ServeAppOptions,
+): void {
+  const bypass = (req: Request) => ses.fetch(req, { bypassCustomProtocolHandlers: true });
+  ses.protocol.handle('https', (req: InterceptedRequest) => {
+    if (!forHub(req.url)) return bypass(req);
+    return options?.devProxy?.(req, bypass) ?? hub.request(req, req.initiatorOrigin);
+  });
 }

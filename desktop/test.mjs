@@ -9,6 +9,7 @@ const dir = await mkdtemp(join(tmpdir(), 'desktop-tests-'));
 const tests = [
   'closeGuard',
   'detached',
+  'devMode',
   'hub',
   'hubBridge',
   'enclave',
