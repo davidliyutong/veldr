@@ -43,7 +43,7 @@ describe("the composed hub's registry", () => {
     expect(switches).toEqual([
       'plugins.vscode.enabled',
       'plugins.vscode.browser',
-      ...['browser', 'files', 'search', 'git', 'monitor', 'usage', 'vault', 'agents', 'chat', 'history', 'ai'].map(
+      ...['browser', 'files', 'search', 'git', 'monitor', 'usage', 'vault', 'agents', 'chat', 'history', 'ai', 'whiteboard'].map(
         (id) => `plugins.${id}.enabled`,
       ),
     ]);

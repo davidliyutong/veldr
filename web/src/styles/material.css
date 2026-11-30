@@ -104,7 +104,8 @@
     .tab-switcher,
     .transfers-head,
     .usage-bar-ticks,
-    .vault-approvals
+    .vault-approvals,
+    .whiteboard-popover
   ) {
   --bg: var(--ds-color-background);
   --bg-1: var(--ds-color-sidebar);

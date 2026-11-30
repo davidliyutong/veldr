@@ -24,6 +24,7 @@ export type AccessOperation =
   | 'usage'
   | 'history'
   | 'ai'
+  | 'whiteboard'
   | 'machines'
   | 'settings'
   | 'access';

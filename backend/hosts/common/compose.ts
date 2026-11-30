@@ -53,6 +53,7 @@ import { AI_PURPOSES } from '#features/ai/settings.ts';
 import { CHAT_PURPOSES } from '#features/chat/settings.ts';
 import { providersFeature } from '#features/providers/hub.ts';
 import { vscodeFeatures } from '#features/vscode/hub.ts';
+import { whiteboardFeature } from '#features/whiteboard/hub.ts';
 
 /** What the features take from the host. */
 export interface FeatureInputs {
@@ -114,6 +115,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     }),
     historyFeature(),
     aiFeature({ ...o.ai, registry: providers.registry }),
+    whiteboardFeature(),
   ];
 }
 

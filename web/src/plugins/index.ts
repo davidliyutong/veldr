@@ -14,6 +14,7 @@ import {
   Globe,
   History,
   KeyRound,
+  PenTool,
   Sparkles,
   StickyNote,
   TextSearch,
@@ -251,6 +252,27 @@ const aiPlugin = lazyPlugin(
   () => import('./ai').then((m) => m.aiPlugin),
 );
 
+const whiteboardPlugin = lazyPlugin(
+  {
+    id: 'whiteboard',
+    title: 'whiteboard.title',
+    description: 'whiteboard.description',
+    icon: PenTool,
+    paneViews: {
+      board: {
+        icon: PenTool,
+        title: () => t('whiteboard.title'),
+      },
+    },
+    commands: {
+      'whiteboard.open': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+    },
+    newTabItems: [{ id: 'whiteboard', title: 'whiteboard.newTab', icon: PenTool }],
+    receivesMessages: true,
+  },
+  () => import('./whiteboard').then((m) => m.whiteboardPlugin),
+);
+
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
 definePlugins([
   transfersPlugin,
@@ -267,4 +289,5 @@ definePlugins([
   chatPlugin,
   historyPlugin,
   aiPlugin,
+  whiteboardPlugin,
 ]);

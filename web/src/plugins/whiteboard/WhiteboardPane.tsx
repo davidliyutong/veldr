@@ -1,0 +1,880 @@
+// Whiteboard tab pane ({view: {id, plugin: 'whiteboard', kind: 'board', boardId}}):
+// embeds Excalidraw with local bundled fonts, debounced autosave with optimistic
+// concurrency version checks, conflict resolution (reload / overwrite), theme
+// synchronization, board switcher, and multi-workspace binding selector.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Check, ChevronDown, FolderKanban, PenTool, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { canOperateResource, useAccess } from '../../access';
+import { useThemeKind } from '../../appearance';
+import { useDismiss } from '../../components/useDismiss';
+import { confirmDialog } from '../../dialog';
+import { t } from '../../i18n';
+import { setUnsaved } from '../../state/panes';
+import { useStore } from '../../state/store';
+import { terms, useTerms } from '../../state/terms';
+import * as L from '../../term/layout';
+import type { PaneViewProps } from '../api';
+import {
+  whiteboardApi,
+  WhiteboardError,
+  whiteboardErrorText,
+  type WhiteboardRecord,
+  type WhiteboardSummary,
+  type WorkspaceRef,
+} from './api';
+import { ExcalidrawCanvas, type ExcalidrawCanvasHandle } from './ExcalidrawCanvas';
+import {
+  AUTOSAVE_DEBOUNCE_MS,
+  EMPTY_WHITEBOARD_DATA,
+  fingerprintStoredScene,
+  savePayloadBytes,
+  serializeScene,
+  WHITEBOARD_MAX_PAYLOAD_BYTES,
+  type WhiteboardData,
+} from './scene';
+import {
+  isBoundToWorkspace,
+  loadWhiteboards,
+  noteBoardDeleted,
+  noteBoardSummary,
+  openExistingWhiteboard,
+  openNewWhiteboard,
+  useWhiteboards,
+} from './state';
+import { boardIdOf, WHITEBOARD_PLUGIN, whiteboardViewFields } from './view';
+import './whiteboard.css';
+
+type SaveState =
+  | { kind: 'loading' }
+  | { kind: 'saved' }
+  | { kind: 'dirty' }
+  | { kind: 'saving' }
+  | { kind: 'conflict'; serverVersion: number; updatedAt?: number }
+  | { kind: 'too_large' }
+  | { kind: 'error'; message: string };
+
+type LoadState =
+  | { kind: 'empty' }
+  | { kind: 'loading' }
+  | { kind: 'ready'; record: WhiteboardRecord; generation: number }
+  | { kind: 'not_found' }
+  | { kind: 'error'; message: string };
+
+interface WorkspaceOption {
+  machine: string;
+  machineLabel: string;
+  workspace: string;
+  workspaceLabel: string;
+  current: boolean;
+}
+
+export interface WhiteboardPaneExtraProps {
+  /** Override autosave debounce window in ms (tests). */
+  debounceMs?: number;
+}
+
+export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_MS }: PaneViewProps & WhiteboardPaneExtraProps) {
+  const boardId = boardIdOf(view);
+  const theme = useThemeKind();
+  const viewOnly = useStore((s) => s.viewOnly);
+  const caps = useAccess((s) => s.capabilities);
+  const readOnly = viewOnly || (caps !== null && !canOperateResource(caps, 'plugin', WHITEBOARD_PLUGIN));
+
+  const machines = useStore((s) => s.machines);
+  const termMachines = useTerms((s) => s.machines);
+  const boardsMap = useWhiteboards((s) => s.boards);
+  const boardOrder = useWhiteboards((s) => s.order);
+  const lastChange = useWhiteboards((s) => (boardId ? s.lastChange[boardId] : undefined));
+
+  const currentWorkspaceId = useMemo(() => {
+    const layout = termMachines[m]?.layout;
+    if (!layout) return '';
+    const loc = L.locate(layout, pane);
+    if (loc) return layout.workspaces[loc.workspace]?.id ?? '';
+    return L.selectedWorkspace(layout)?.id ?? '';
+  }, [termMachines, m, pane]);
+
+  const workspaceOptions = useMemo<WorkspaceOption[]>(() => {
+    const out: WorkspaceOption[] = [];
+    for (const [mid, mt] of Object.entries(termMachines)) {
+      const mLabel = machines[mid]?.label || mid;
+      const workspaces = mt.layout?.workspaces ?? [];
+      for (const ws of workspaces) {
+        out.push({
+          machine: mid,
+          machineLabel: mLabel,
+          workspace: ws.id,
+          workspaceLabel: ws.name || ws.cwd || ws.id,
+          current: mid === m && ws.id === currentWorkspaceId,
+        });
+      }
+    }
+    if (currentWorkspaceId && !out.some((o) => o.machine === m && o.workspace === currentWorkspaceId)) {
+      out.push({
+        machine: m,
+        machineLabel: machines[m]?.label || m,
+        workspace: currentWorkspaceId,
+        workspaceLabel: currentWorkspaceId,
+        current: true,
+      });
+    }
+    return out;
+  }, [termMachines, machines, m, currentWorkspaceId]);
+
+  const [loadState, setLoadState] = useState<LoadState>(() => (boardId ? { kind: 'loading' } : { kind: 'empty' }));
+  const [saveState, setSaveState] = useState<SaveState>({ kind: 'loading' });
+  const [version, setVersion] = useState(1);
+  const [title, setTitle] = useState('');
+  const [bindings, setBindings] = useState<WorkspaceRef[]>([]);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  // Popover state
+  const [boardsOpen, setBoardsOpen] = useState(false);
+  const [wsOpen, setWsOpen] = useState(false);
+  const boardsBtnRef = useRef<HTMLButtonElement>(null);
+  const boardsPopRef = useRef<HTMLDivElement>(null);
+  const wsBtnRef = useRef<HTMLButtonElement>(null);
+  const wsPopRef = useRef<HTMLDivElement>(null);
+  useDismiss(boardsOpen, boardsPopRef, () => setBoardsOpen(false), boardsBtnRef);
+  useDismiss(wsOpen, wsPopRef, () => setWsOpen(false), wsBtnRef);
+
+  // Mutable refs for debounced autosave, version tracking, and in-flight queueing.
+  const versionRef = useRef(1);
+  const titleRef = useRef('');
+  const savedTitleRef = useRef('');
+  const latestDataRef = useRef<WhiteboardData>(EMPTY_WHITEBOARD_DATA);
+  const latestFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
+  const savedFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const inFlightRef = useRef(false);
+  const queuedRef = useRef(false);
+  const conflictRef = useRef(false);
+  const mountedRef = useRef(true);
+  const apiRef = useRef<ExcalidrawCanvasHandle | null>(null);
+  const generationRef = useRef(0);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== undefined) {
+      clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+  }, []);
+
+  // Load board list once so switcher and titles are populated.
+  useEffect(() => {
+    void loadWhiteboards().catch(() => {});
+  }, []);
+
+  // Load the active board whenever boardId or reloadTick changes.
+  useEffect(() => {
+    mountedRef.current = true;
+    clearTimer();
+    queuedRef.current = false;
+    conflictRef.current = false;
+    if (!boardId) {
+      setLoadState({ kind: 'empty' });
+      setSaveState({ kind: 'saved' });
+      setBindings([]);
+      setTitle('');
+      return;
+    }
+    const ac = new AbortController();
+    setLoadState({ kind: 'loading' });
+    setSaveState({ kind: 'loading' });
+    whiteboardApi
+      .get(boardId, ac.signal)
+      .then((rec) => {
+        if (ac.signal.aborted || !mountedRef.current) return;
+        const fp = fingerprintStoredScene(rec.data);
+        versionRef.current = rec.version;
+        titleRef.current = rec.title;
+        savedTitleRef.current = rec.title;
+        latestDataRef.current = rec.data;
+        latestFingerprintRef.current = fp;
+        savedFingerprintRef.current = fp;
+        generationRef.current += 1;
+        setVersion(rec.version);
+        setTitle(rec.title);
+        setBindings(rec.workspaces);
+        setLoadState({ kind: 'ready', record: rec, generation: generationRef.current });
+        setSaveState({ kind: 'saved' });
+        noteBoardSummary({
+          id: rec.id,
+          title: rec.title,
+          version: rec.version,
+          bytes: rec.bytes,
+          createdAt: rec.createdAt,
+          updatedAt: rec.updatedAt,
+          workspaces: rec.workspaces,
+        });
+      })
+      .catch((e) => {
+        if (ac.signal.aborted || !mountedRef.current) return;
+        if (e instanceof WhiteboardError && e.code === 'not_found') {
+          noteBoardDeleted(boardId);
+          setLoadState({ kind: 'not_found' });
+          setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
+          return;
+        }
+        const msg = whiteboardErrorText(e);
+        setLoadState({ kind: 'error', message: msg });
+        setSaveState({ kind: 'error', message: msg });
+      });
+    return () => {
+      ac.abort();
+      clearTimer();
+    };
+  }, [boardId, reloadTick, clearTimer]);
+
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+      clearTimer();
+    };
+  }, [clearTimer]);
+
+  const isDirty = useCallback(() => {
+    return latestFingerprintRef.current !== savedFingerprintRef.current || titleRef.current !== savedTitleRef.current;
+  }, []);
+
+  const performSave = useCallback(
+    async (overrideBaseVersion?: number): Promise<boolean> => {
+      if (!boardId || readOnly) return false;
+      if (inFlightRef.current) {
+        queuedRef.current = true;
+        return false;
+      }
+      const baseVersion = overrideBaseVersion ?? versionRef.current;
+      const nextTitle = titleRef.current;
+      const nextData = latestDataRef.current;
+      const nextFp = latestFingerprintRef.current;
+      if (overrideBaseVersion === undefined && nextFp === savedFingerprintRef.current && nextTitle === savedTitleRef.current) {
+        setSaveState({ kind: 'saved' });
+        return true;
+      }
+      if (savePayloadBytes(baseVersion, nextTitle, nextData) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
+        conflictRef.current = false;
+        setSaveState({ kind: 'too_large' });
+        return false;
+      }
+
+      inFlightRef.current = true;
+      queuedRef.current = false;
+      conflictRef.current = false;
+      setSaveState({ kind: 'saving' });
+
+      try {
+        const saved = await whiteboardApi.save(boardId, {
+          version: baseVersion,
+          title: nextTitle,
+          data: nextData,
+        });
+        if (!mountedRef.current) return true;
+        versionRef.current = saved.version;
+        savedTitleRef.current = saved.title;
+        savedFingerprintRef.current = nextFp;
+        setVersion(saved.version);
+        setBindings(saved.workspaces);
+        noteBoardSummary(saved);
+        inFlightRef.current = false;
+
+        if (queuedRef.current || isDirty()) {
+          queuedRef.current = false;
+          setSaveState({ kind: 'dirty' });
+          clearTimer();
+          timerRef.current = setTimeout(() => {
+            timerRef.current = undefined;
+            void performSave();
+          }, debounceMs);
+        } else {
+          setSaveState({ kind: 'saved' });
+        }
+        return true;
+      } catch (e) {
+        inFlightRef.current = false;
+        if (!mountedRef.current) return false;
+        if (e instanceof WhiteboardError && e.code === 'version_conflict') {
+          conflictRef.current = true;
+          clearTimer();
+          queuedRef.current = false;
+          setSaveState({
+            kind: 'conflict',
+            serverVersion: e.currentVersion ?? baseVersion + 1,
+            updatedAt: e.updatedAt,
+          });
+          return false;
+        }
+        if (e instanceof WhiteboardError && e.code === 'payload_too_large') {
+          clearTimer();
+          queuedRef.current = false;
+          setSaveState({ kind: 'too_large' });
+          return false;
+        }
+        setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
+        return false;
+      }
+    },
+    [boardId, readOnly, debounceMs, clearTimer, isDirty],
+  );
+
+  const scheduleSave = useCallback(() => {
+    if (!boardId || readOnly || conflictRef.current) return;
+    if (savePayloadBytes(versionRef.current, titleRef.current, latestDataRef.current) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
+      clearTimer();
+      setSaveState({ kind: 'too_large' });
+      return;
+    }
+    setSaveState({ kind: 'dirty' });
+    clearTimer();
+    timerRef.current = setTimeout(() => {
+      timerRef.current = undefined;
+      void performSave();
+    }, debounceMs);
+  }, [boardId, readOnly, debounceMs, clearTimer, performSave]);
+
+  // Register unsaved close guard while there are pending unsaved edits.
+  const hasUnsaved = saveState.kind === 'dirty' || saveState.kind === 'saving' || saveState.kind === 'conflict';
+  useEffect(() => {
+    if (!boardId || readOnly || !hasUnsaved) {
+      setUnsaved(m, pane, undefined);
+      return;
+    }
+    setUnsaved(m, pane, {
+      name: titleRef.current || t('whiteboard.untitled'),
+      save: () => performSave(),
+    });
+    return () => setUnsaved(m, pane, undefined);
+  }, [m, pane, boardId, readOnly, hasUnsaved, performSave]);
+
+  // React to /ws broadcasts for this board from other tabs or clients.
+  useEffect(() => {
+    if (!boardId || !lastChange || loadState.kind !== 'ready') return;
+    if (lastChange.kind === 'deleted') {
+      clearTimer();
+      setLoadState({ kind: 'not_found' });
+      return;
+    }
+    if (lastChange.kind === 'bindings') {
+      const summary = boardsMap[boardId];
+      if (summary) setBindings(summary.workspaces);
+      return;
+    }
+    if (lastChange.kind === 'updated' && typeof lastChange.version === 'number' && lastChange.version > versionRef.current) {
+      if (inFlightRef.current) return;
+      if (isDirty()) {
+        conflictRef.current = true;
+        clearTimer();
+        setSaveState({ kind: 'conflict', serverVersion: lastChange.version });
+      } else {
+        // Clean local pane: reload latest scene seamlessly.
+        setReloadTick((n) => n + 1);
+      }
+    }
+  }, [boardId, lastChange, loadState.kind, boardsMap, clearTimer, isDirty]);
+
+  const handleSceneChange = useCallback(
+    (elements: readonly unknown[], appState: Record<string, unknown>, files: Record<string, unknown>) => {
+      const { data, fingerprint } = serializeScene(elements, appState, files);
+      latestDataRef.current = data;
+      latestFingerprintRef.current = fingerprint;
+      if (fingerprint === savedFingerprintRef.current) {
+        if (titleRef.current === savedTitleRef.current && !inFlightRef.current && !conflictRef.current) {
+          clearTimer();
+          setSaveState({ kind: 'saved' });
+        }
+        return;
+      }
+      scheduleSave();
+    },
+    [clearTimer, scheduleSave],
+  );
+
+  const handleTitleChange = (next: string) => {
+    setTitle(next);
+    titleRef.current = next;
+    if (next === savedTitleRef.current && latestFingerprintRef.current === savedFingerprintRef.current && !conflictRef.current) {
+      clearTimer();
+      setSaveState({ kind: 'saved' });
+      return;
+    }
+    scheduleSave();
+  };
+
+  const handleReloadLatest = useCallback(async () => {
+    if (!boardId) return;
+    clearTimer();
+    conflictRef.current = false;
+    try {
+      const fresh = await whiteboardApi.get(boardId);
+      if (!mountedRef.current) return;
+      const fp = fingerprintStoredScene(fresh.data);
+      versionRef.current = fresh.version;
+      titleRef.current = fresh.title;
+      savedTitleRef.current = fresh.title;
+      latestDataRef.current = fresh.data;
+      latestFingerprintRef.current = fp;
+      savedFingerprintRef.current = fp;
+      setVersion(fresh.version);
+      setTitle(fresh.title);
+      setBindings(fresh.workspaces);
+      setSaveState({ kind: 'saved' });
+      noteBoardSummary({
+        id: fresh.id,
+        title: fresh.title,
+        version: fresh.version,
+        bytes: fresh.bytes,
+        createdAt: fresh.createdAt,
+        updatedAt: fresh.updatedAt,
+        workspaces: fresh.workspaces,
+      });
+      if (apiRef.current) {
+        apiRef.current.updateScene({
+          elements: fresh.data.elements ?? [],
+          appState: fresh.data.appState ?? {},
+        });
+        const fileList = Object.values(fresh.data.files ?? {});
+        if (fileList.length > 0) apiRef.current.addFiles(fileList);
+      } else {
+        generationRef.current += 1;
+        setLoadState({ kind: 'ready', record: fresh, generation: generationRef.current });
+      }
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
+    }
+  }, [boardId, clearTimer]);
+
+  const handleOverwriteConflict = useCallback(() => {
+    if (saveState.kind !== 'conflict') return;
+    conflictRef.current = false;
+    void performSave(saveState.serverVersion);
+  }, [saveState, performSave]);
+
+  const handleSwitchBoard = useCallback(
+    (nextBoardId: string) => {
+      setBoardsOpen(false);
+      // Layout stores `boardId` ONLY.
+      terms.mutate(m, (l) => L.setViewFields(l, pane, whiteboardViewFields(nextBoardId)));
+    },
+    [m, pane],
+  );
+
+  const handleCreateHere = useCallback(async () => {
+    setBoardsOpen(false);
+    if (readOnly) return;
+    try {
+      const workspaces: WorkspaceRef[] = currentWorkspaceId ? [{ machine: m, workspace: currentWorkspaceId }] : [];
+      const created = await whiteboardApi.create({ workspaces });
+      noteBoardSummary({
+        id: created.id,
+        title: created.title,
+        version: created.version,
+        bytes: created.bytes,
+        createdAt: created.createdAt,
+        updatedAt: created.updatedAt,
+        workspaces: created.workspaces,
+      });
+      terms.mutate(m, (l) => L.setViewFields(l, pane, whiteboardViewFields(created.id)));
+    } catch (e) {
+      useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
+    }
+  }, [m, pane, currentWorkspaceId, readOnly]);
+
+  const handleToggleWorkspace = useCallback(
+    async (ref: WorkspaceRef) => {
+      if (!boardId || readOnly) return;
+      const exists = isBoundToWorkspace(bindings, ref.machine, ref.workspace);
+      const next = exists ? bindings.filter((w) => !(w.machine === ref.machine && w.workspace === ref.workspace)) : [...bindings, ref];
+      setBindings(next);
+      try {
+        const res = await whiteboardApi.setWorkspaces(boardId, next);
+        if (!mountedRef.current) return;
+        setBindings(res.workspaces);
+        const cur = boardsMap[boardId];
+        if (cur) noteBoardSummary({ ...cur, workspaces: res.workspaces, updatedAt: res.updatedAt });
+      } catch (e) {
+        if (!mountedRef.current) return;
+        setBindings(bindings);
+        useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
+      }
+    },
+    [boardId, readOnly, bindings, boardsMap],
+  );
+
+  const handleDeleteBoard = useCallback(async () => {
+    if (!boardId || readOnly) return;
+    setBoardsOpen(false);
+    const ok = await confirmDialog({
+      title: t('whiteboard.deleteConfirmTitle'),
+      message: t('whiteboard.deleteConfirm', { title: titleRef.current || t('whiteboard.untitled') }),
+      confirm: t('whiteboard.deleteConfirmButton'),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await whiteboardApi.remove(boardId);
+      noteBoardDeleted(boardId);
+      clearTimer();
+      setLoadState({ kind: 'not_found' });
+    } catch (e) {
+      useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
+    }
+  }, [boardId, readOnly, clearTimer]);
+
+  const allBoards = useMemo<WhiteboardSummary[]>(() => {
+    return boardOrder.map((id) => boardsMap[id]).filter((b): b is WhiteboardSummary => !!b);
+  }, [boardOrder, boardsMap]);
+
+  const workspaceBoards = useMemo(
+    () => (currentWorkspaceId ? allBoards.filter((b) => isBoundToWorkspace(b.workspaces, m, currentWorkspaceId)) : []),
+    [allBoards, m, currentWorkspaceId],
+  );
+  const otherBoards = useMemo(
+    () => (currentWorkspaceId ? allBoards.filter((b) => !isBoundToWorkspace(b.workspaces, m, currentWorkspaceId)) : allBoards),
+    [allBoards, m, currentWorkspaceId],
+  );
+
+  const bindingsLabel =
+    bindings.length === 0
+      ? t('whiteboard.workspacesNone')
+      : bindings.length === 1
+        ? t('whiteboard.workspacesOne')
+        : t('whiteboard.workspacesCount', { count: bindings.length });
+
+  const statusText = (() => {
+    if (loadState.kind === 'loading' || saveState.kind === 'loading') return t('whiteboard.status.loading');
+    if (readOnly) return t('whiteboard.status.readOnly', { version });
+    switch (saveState.kind) {
+      case 'saved':
+        return t('whiteboard.status.saved', { version });
+      case 'saving':
+        return t('whiteboard.status.saving');
+      case 'dirty':
+        return t('whiteboard.status.dirty');
+      case 'conflict':
+        return t('whiteboard.status.conflict');
+      case 'too_large':
+        return t('whiteboard.status.tooLarge');
+      case 'error':
+        return t('whiteboard.status.error');
+    }
+  })();
+
+  return (
+    <div className="whiteboard-pane" data-board-id={boardId}>
+      <div className="whiteboard-bar">
+        {/* Board switcher popover */}
+        <div className="whiteboard-popover-wrap">
+          <button
+            ref={boardsBtnRef}
+            type="button"
+            className="whiteboard-btn"
+            aria-expanded={boardsOpen}
+            aria-haspopup="menu"
+            onClick={() => {
+              setWsOpen(false);
+              setBoardsOpen((v) => !v);
+              void loadWhiteboards().catch(() => {});
+            }}
+          >
+            <PenTool />
+            <span>{t('whiteboard.boards')}</span>
+            <ChevronDown />
+          </button>
+          {boardsOpen && (
+            <div ref={boardsPopRef} className="whiteboard-popover" data-float>
+              {!readOnly && (
+                <>
+                  <button type="button" className="whiteboard-popover-item" onClick={() => void handleCreateHere()}>
+                    <Plus />
+                    <span className="whiteboard-popover-item-title">{t('whiteboard.newBoard')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="whiteboard-popover-item"
+                    onClick={() => {
+                      setBoardsOpen(false);
+                      void openNewWhiteboard(m, currentWorkspaceId || undefined);
+                    }}
+                  >
+                    <Plus />
+                    <span className="whiteboard-popover-item-title">{t('whiteboard.newBoardInTab')}</span>
+                  </button>
+                  <div className="whiteboard-popover-sep" />
+                </>
+              )}
+              {workspaceBoards.length > 0 && (
+                <>
+                  <div className="whiteboard-popover-section">{t('whiteboard.boardsHere')}</div>
+                  {workspaceBoards.map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      className={`whiteboard-popover-item ${b.id === boardId ? 'is-active' : ''}`}
+                      onClick={() => handleSwitchBoard(b.id)}
+                    >
+                      <span className="whiteboard-popover-item-title">{b.title || t('whiteboard.untitled')}</span>
+                      <span className="whiteboard-popover-item-meta">v{b.version}</span>
+                    </button>
+                  ))}
+                </>
+              )}
+              {otherBoards.length > 0 && (
+                <>
+                  <div className="whiteboard-popover-section">{t('whiteboard.boardsOther')}</div>
+                  {otherBoards.map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      className={`whiteboard-popover-item ${b.id === boardId ? 'is-active' : ''}`}
+                      onClick={() => handleSwitchBoard(b.id)}
+                    >
+                      <span className="whiteboard-popover-item-title">{b.title || t('whiteboard.untitled')}</span>
+                      <span className="whiteboard-popover-item-meta">v{b.version}</span>
+                    </button>
+                  ))}
+                </>
+              )}
+              {allBoards.length === 0 && <div className="whiteboard-popover-hint">{t('whiteboard.boardsEmpty')}</div>}
+            </div>
+          )}
+        </div>
+
+        {/* Inline title input */}
+        {loadState.kind === 'ready' && (
+          <input
+            type="text"
+            className="whiteboard-title-input"
+            value={title}
+            disabled={readOnly}
+            placeholder={t('whiteboard.renamePlaceholder')}
+            aria-label={t('whiteboard.renamePlaceholder')}
+            onChange={(e) => handleTitleChange(e.target.value)}
+            onBlur={() => {
+              if (titleRef.current !== savedTitleRef.current && !conflictRef.current) {
+                clearTimer();
+                void performSave();
+              }
+            }}
+          />
+        )}
+
+        <div className="whiteboard-spacer" />
+
+        {/* Save status indicator */}
+        {loadState.kind === 'ready' && (
+          <span
+            className={`whiteboard-status ${
+              saveState.kind === 'conflict'
+                ? 'is-conflict'
+                : saveState.kind === 'too_large' || saveState.kind === 'error'
+                  ? 'is-error'
+                  : saveState.kind === 'dirty'
+                    ? 'is-dirty'
+                    : ''
+            }`}
+            data-save-state={saveState.kind}
+          >
+            {saveState.kind === 'saved' && <Check width={13} height={13} />}
+            {(saveState.kind === 'conflict' || saveState.kind === 'too_large' || saveState.kind === 'error') && (
+              <AlertTriangle width={13} height={13} />
+            )}
+            <span>{statusText}</span>
+          </span>
+        )}
+
+        {/* Explicit Save button when dirty */}
+        {loadState.kind === 'ready' && !readOnly && (saveState.kind === 'dirty' || saveState.kind === 'error') && (
+          <button
+            type="button"
+            className="whiteboard-btn"
+            onClick={() => {
+              clearTimer();
+              void performSave();
+            }}
+          >
+            <Save />
+            <span>{t('whiteboard.saveNow')}</span>
+          </button>
+        )}
+
+        {/* Workspace bindings selector */}
+        {loadState.kind === 'ready' && (
+          <div className="whiteboard-popover-wrap">
+            <button
+              ref={wsBtnRef}
+              type="button"
+              className="whiteboard-btn"
+              aria-expanded={wsOpen}
+              aria-haspopup="dialog"
+              onClick={() => {
+                setBoardsOpen(false);
+                setWsOpen((v) => !v);
+              }}
+            >
+              <FolderKanban />
+              <span>{bindingsLabel}</span>
+            </button>
+            {wsOpen && (
+              <div ref={wsPopRef} className="whiteboard-popover is-right" data-float>
+                <div className="whiteboard-popover-head">{t('whiteboard.workspacesTitle')}</div>
+                <div className="whiteboard-popover-hint">{t('whiteboard.workspacesHint')}</div>
+                {workspaceOptions.length === 0 ? (
+                  <div className="whiteboard-popover-hint">{t('whiteboard.workspacesEmpty')}</div>
+                ) : (
+                  workspaceOptions.map((opt) => {
+                    const checked = isBoundToWorkspace(bindings, opt.machine, opt.workspace);
+                    return (
+                      <label key={`${opt.machine}:${opt.workspace}`} className="whiteboard-popover-check">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={readOnly}
+                          onChange={() => void handleToggleWorkspace({ machine: opt.machine, workspace: opt.workspace })}
+                        />
+                        <span className="whiteboard-popover-item-title">
+                          {opt.machineLabel} / {opt.workspaceLabel}
+                        </span>
+                        {opt.current && <span className="whiteboard-popover-item-meta">{t('whiteboard.workspacesCurrent')}</span>}
+                      </label>
+                    );
+                  })
+                )}
+                {/* Show any bound workspaces from offline/unloaded machines so users can still inspect or unbind them. */}
+                {bindings
+                  .filter((b) => !workspaceOptions.some((o) => o.machine === b.machine && o.workspace === b.workspace))
+                  .map((b) => (
+                    <label key={`extra:${b.machine}:${b.workspace}`} className="whiteboard-popover-check">
+                      <input type="checkbox" checked disabled={readOnly} onChange={() => void handleToggleWorkspace(b)} />
+                      <span className="whiteboard-popover-item-title">
+                        {machines[b.machine]?.label || b.machine} / {b.workspace}
+                      </span>
+                    </label>
+                  ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Delete board button */}
+        {loadState.kind === 'ready' && !readOnly && (
+          <button
+            type="button"
+            className="whiteboard-btn is-danger"
+            title={t('whiteboard.deleteBoard')}
+            aria-label={t('whiteboard.deleteBoard')}
+            onClick={() => void handleDeleteBoard()}
+          >
+            <Trash2 />
+          </button>
+        )}
+      </div>
+
+      {/* Optimistic concurrency conflict notice */}
+      {saveState.kind === 'conflict' && (
+        <div className="whiteboard-banner is-conflict" role="alert" data-whiteboard-conflict>
+          <AlertTriangle width={15} height={15} />
+          <span className="whiteboard-banner-text">
+            {t('whiteboard.conflict.banner', { serverVersion: saveState.serverVersion, baseVersion: version })}
+          </span>
+          <div className="whiteboard-banner-actions">
+            <button type="button" className="whiteboard-btn is-primary" onClick={() => void handleReloadLatest()}>
+              <RefreshCw />
+              <span>{t('whiteboard.conflict.reload')}</span>
+            </button>
+            {!readOnly && (
+              <button type="button" className="whiteboard-btn" onClick={handleOverwriteConflict}>
+                <Save />
+                <span>{t('whiteboard.conflict.overwrite')}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 16 MiB payload limit notice */}
+      {saveState.kind === 'too_large' && (
+        <div className="whiteboard-banner is-error" role="alert" data-whiteboard-too-large>
+          <AlertTriangle width={15} height={15} />
+          <span className="whiteboard-banner-text">{t('whiteboard.error.payload_too_large')}</span>
+        </div>
+      )}
+
+      {/* Generic save error notice */}
+      {saveState.kind === 'error' && loadState.kind === 'ready' && (
+        <div className="whiteboard-banner is-error" role="alert">
+          <AlertTriangle width={15} height={15} />
+          <span className="whiteboard-banner-text">{saveState.message}</span>
+          {!readOnly && (
+            <button type="button" className="whiteboard-btn" onClick={() => void performSave()}>
+              <RefreshCw />
+              <span>{t('whiteboard.retry')}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Canvas or empty/error placeholder */}
+      <div className="whiteboard-canvas">
+        {loadState.kind === 'ready' ? (
+          <ExcalidrawCanvas
+            boardKey={`${loadState.record.id}:${loadState.generation}`}
+            initialData={loadState.record.data}
+            theme={theme}
+            readOnly={readOnly}
+            onSceneChange={handleSceneChange}
+            onApiReady={(api) => {
+              apiRef.current = api;
+            }}
+          />
+        ) : loadState.kind === 'loading' ? (
+          <div className="whiteboard-empty">
+            <span className="whiteboard-empty-hint">{t('whiteboard.status.loading')}</span>
+          </div>
+        ) : loadState.kind === 'not_found' ? (
+          <div className="whiteboard-empty" data-whiteboard-not-found>
+            <div className="whiteboard-empty-title">{t('whiteboard.notFoundTitle')}</div>
+            <div className="whiteboard-empty-hint">{t('whiteboard.notFoundHint')}</div>
+            {!readOnly && (
+              <div className="whiteboard-empty-actions">
+                <button type="button" className="whiteboard-btn is-primary" onClick={() => void handleCreateHere()}>
+                  <Plus />
+                  <span>{t('whiteboard.newBoard')}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : loadState.kind === 'error' ? (
+          <div className="whiteboard-empty">
+            <div className="whiteboard-empty-title">{t('whiteboard.status.error')}</div>
+            <div className="whiteboard-empty-hint">{loadState.message}</div>
+            <div className="whiteboard-empty-actions">
+              <button type="button" className="whiteboard-btn" onClick={() => setReloadTick((n) => n + 1)}>
+                <RefreshCw />
+                <span>{t('whiteboard.retry')}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="whiteboard-empty">
+            <div className="whiteboard-empty-title">{t('whiteboard.missingTitle')}</div>
+            <div className="whiteboard-empty-hint">{t('whiteboard.missingHint')}</div>
+            <div className="whiteboard-empty-actions">
+              {!readOnly && (
+                <button type="button" className="whiteboard-btn is-primary" onClick={() => void handleCreateHere()}>
+                  <Plus />
+                  <span>{t('whiteboard.newBoard')}</span>
+                </button>
+              )}
+              {allBoards.length > 0 && (
+                <button type="button" className="whiteboard-btn" onClick={() => void openExistingWhiteboard(m, allBoards[0].id)}>
+                  <span>{t('whiteboard.openExisting')}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

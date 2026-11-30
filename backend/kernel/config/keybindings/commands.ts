@@ -149,6 +149,9 @@ export const COMMANDS: readonly Command[] = [
   // machine has more than one). No default: the agents' own keys stay
   // theirs.
   cmd('chat.new', 'tab'),
+  // The whiteboard plugin: a new Excalidraw whiteboard tab bound to the
+  // current workspace.
+  cmd('whiteboard.open', 'tab'),
 
   cmd('pane.splitRight', 'pane', on(macApp, 'cmd+d'), on(winApp, 'alt+shift+equal'), on(linuxApp, 'ctrl+shift+d')),
   cmd('pane.splitDown', 'pane', on(macApp, 'cmd+shift+d'), on(winApp, 'alt+shift+minus'), on(linuxApp, 'ctrl+shift+o')),

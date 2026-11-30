@@ -45,7 +45,7 @@ A plugin (`PluginDef`, `web/src/plugins/api.ts`) contributes sidebar panels, pan
 
 ### Plugins
 
-In the order of `web/src/plugins/index.ts`: `transfers` (always on, [06](06-quick-look-and-files.md)), `gui` (`gui.enabled`, per machine, [14](14-gui-windows.md)), `vscode` (both switches off by default, [05](05-vscode-panes.md)), `browser` ([32](32-browser-and-ports.md)), `files` ([28](28-file-explorer.md)), `search` ([41](41-project-search.md)), `git` ([31](31-git.md)), `monitor` ([34](34-system-monitor.md)), `usage` ([29](29-ai-usage.md)), `vault` ([30](30-variable-vault.md)), `agents` ([35](35-agent-native-view.md)), `chat` ([37](37-agent-chats.md)), `history` ([36](36-terminal-history.md)) and `ai` (off by default, [43](43-ai-assistant.md)).
+In the order of `web/src/plugins/index.ts`: `transfers` (always on, [06](06-quick-look-and-files.md)), `gui` (`gui.enabled`, per machine, [14](14-gui-windows.md)), `vscode` (both switches off by default, [05](05-vscode-panes.md)), `browser` ([32](32-browser-and-ports.md)), `files` ([28](28-file-explorer.md)), `search` ([41](41-project-search.md)), `git` ([31](31-git.md)), `monitor` ([34](34-system-monitor.md)), `usage` ([29](29-ai-usage.md)), `vault` ([30](30-variable-vault.md)), `agents` ([35](35-agent-native-view.md)), `chat` ([37](37-agent-chats.md)), `history` ([36](36-terminal-history.md)), `ai` (off by default, [43](43-ai-assistant.md)) and `whiteboard` (Excalidraw tabs backed by the hub's SQLite database, [38](38-sqlite-state.md)).
 
 ## Alternatives considered
 
