@@ -1,0 +1,432 @@
+// @vitest-environment jsdom
+// Tests for Section 11.1 Terminal Advanced Preview Roll-Down Curtain:
+// - 3 states (cli / split / fullscreen) preserving underlying terminal dimensions
+// - Local UI state persistence (localStorage only, never layout)
+// - Spring physics + magnetic edge snap + prefers-reduced-motion immediate snap
+// - Split mode preserves keyboard focus in underlying terminal
+// - Fullscreen "Send to terminal" (bracketed paste, 250ms Enter delay, pre-paste
+//   AND pre-Enter terminal state rechecks)
+// - Auto-slide-up to cli when detected agent enters `blocked`
+// - Strict ambiguity rule (never fetches/renders transcript on ambiguous/guess)
+// - Rich Conversation rendering with clean image placeholder blocks (no <img>)
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_SLUG, storage } from '../brand';
+import { TerminalPreviewCurtain } from '../components/terminalPreview/TerminalPreviewCurtain';
+import {
+  BRACKETED_PASTE_END,
+  BRACKETED_PASTE_START,
+  ENTER_DELAY_MS,
+  sanitizeForBracketedPaste,
+  sendToTerminal,
+} from '../components/terminalPreview/sendToTerminal';
+import { animateSpring, prefersReducedMotion, resolveSnapTarget } from '../components/terminalPreview/spring';
+import {
+  TERMINAL_PREVIEW_STORAGE_KEY,
+  previewKey,
+  reloadTerminalPreviewState,
+  useTerminalPreviewState,
+} from '../components/terminalPreview/state';
+import { useSettings } from '../settings';
+import { registerPane, type PaneHandle } from '../state/panes';
+import { useStore } from '../state/store';
+import { terms } from '../state/terms';
+import { FakeHub, settle } from './fakeTerms';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const S1 = '11111111-1111-4111-8111-111111111111';
+const dec = new TextDecoder();
+
+function mockReducedMotion(reduced: boolean) {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: vi.fn().mockImplementation((q: string) => ({
+      matches: reduced && q === '(prefers-reduced-motion: reduce)',
+      media: q,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
+
+describe('Terminal Preview Curtain — state, spring, and sendToTerminal primitives', () => {
+  let hub: FakeHub;
+  let unreg: (() => void) | undefined;
+  let sentChunks: string[];
+  let focusMock: ReturnType<typeof vi.fn<() => void>>;
+
+  beforeEach(async () => {
+    useTerminalPreviewState.getState().resetAll();
+    useStore.setState({ viewOnly: false });
+    useSettings.setState({ values: {} });
+    mockReducedMotion(true);
+    sentChunks = [];
+    focusMock = vi.fn<() => void>();
+
+    hub = new FakeHub();
+    hub.machine(
+      'm',
+      [
+        FakeHub.term('t1', {
+          pid: 100,
+          cwd: '/work/proj',
+          agent: 'claude',
+          agent_status: 'idle',
+          agent_session: S1,
+          agent_session_source: 'pid',
+        }),
+      ],
+      {
+        version: 2,
+        workspaces: [{ id: 'w1', name: '', cwd: '/work/proj', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 }],
+        selected: 0,
+      },
+    );
+    hub.install().subscribe('m');
+    await settle();
+
+    const handle: PaneHandle = {
+      focus: () => focusMock(),
+      type: (text) => sentChunks.push(text),
+      paste: (text) => sentChunks.push(text),
+      send: (bytes) => sentChunks.push(dec.decode(bytes)),
+      openFind: () => {},
+      screenText: () => '',
+    };
+    unreg = registerPane('m', 't1', handle);
+  });
+
+  afterEach(() => {
+    unreg?.();
+    vi.useRealTimers();
+    useTerminalPreviewState.getState().resetAll();
+  });
+
+  it('persists curtain mode & split ratio in localStorage only (never mutates layout)', () => {
+    const beforeLayout = JSON.stringify(terms.layout('m'));
+    useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+    useTerminalPreviewState.getState().setSplitRatio('m', 't1', 0.62);
+
+    const raw = storage.get(TERMINAL_PREVIEW_STORAGE_KEY);
+    expect(raw).toBeTruthy();
+    const parsed = JSON.parse(raw!);
+    expect(parsed[previewKey('m', 't1')]).toMatchObject({ mode: 'split', splitRatio: 0.62 });
+
+    // Layout document on hub is completely untouched.
+    expect(JSON.stringify(terms.layout('m'))).toBe(beforeLayout);
+
+    // Reloading state from localStorage restores mode and ratio.
+    useTerminalPreviewState.setState({ panes: {} });
+    reloadTerminalPreviewState();
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]).toMatchObject({
+      mode: 'split',
+      splitRatio: 0.62,
+    });
+  });
+
+  it('snaps magnetically at top/bottom edges and immediately when prefers-reduced-motion is set', () => {
+    expect(resolveSnapTarget(0.08, 0)).toEqual({ mode: 'cli', targetFraction: 0 });
+    expect(resolveSnapTarget(0.9, 0)).toEqual({ mode: 'fullscreen', targetFraction: 1 });
+    expect(resolveSnapTarget(0.45, 0)).toEqual({ mode: 'split', targetFraction: 0.45, splitRatio: 0.45 });
+    // Fast downward flick expands; fast upward flick collapses.
+    expect(resolveSnapTarget(0.3, 2.0).mode).toBe('split');
+    expect(resolveSnapTarget(0.7, 2.0).mode).toBe('fullscreen');
+    expect(resolveSnapTarget(0.4, -2.0).mode).toBe('cli');
+
+    // With prefers-reduced-motion: reduce, animateSpring jumps directly without rAF.
+    mockReducedMotion(true);
+    expect(prefersReducedMotion()).toBe(true);
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+    const updates: number[] = [];
+    let completed = false;
+    animateSpring({
+      from: 0,
+      to: 0.5,
+      onUpdate: (v) => updates.push(v),
+      onComplete: () => {
+        completed = true;
+      },
+    });
+    expect(updates).toEqual([0.5]);
+    expect(completed).toBe(true);
+    expect(rafSpy).not.toHaveBeenCalled();
+    rafSpy.mockRestore();
+  });
+
+  it('sendToTerminal wraps text in bracketed paste, strips embedded markers, waits 250ms, and sends Enter', async () => {
+    vi.useFakeTimers();
+    expect(sanitizeForBracketedPaste(`hi${BRACKETED_PASTE_END}inject${BRACKETED_PASTE_START}\r\nnext`)).toBe('hiinject\nnext');
+
+    const p = sendToTerminal('m', 't1', `hello${BRACKETED_PASTE_END} world`);
+    // Immediately after call: bracketed paste sent, Enter NOT sent yet.
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}hello world${BRACKETED_PASTE_END}`]);
+
+    await vi.advanceTimersByTimeAsync(ENTER_DELAY_MS - 10);
+    expect(sentChunks).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(20);
+    const res = await p;
+    expect(res).toEqual({ ok: true });
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}hello world${BRACKETED_PASTE_END}`, '\r']);
+  });
+
+  it('sendToTerminal rechecks terminal state right before paste AND right before delayed Enter', async () => {
+    vi.useFakeTimers();
+    // 1. Blocked before paste -> sends NOTHING.
+    hub.event('m', 'agent', 't1', { agent: 'claude', agent_status: 'blocked', agent_session: S1, agent_session_source: 'pid' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await sendToTerminal('m', 't1', 'nope')).toEqual({ ok: false, reason: 'blocked' });
+    expect(sentChunks).toEqual([]);
+
+    // 2. Idle before paste, transitions to `blocked` during the 250ms wait -> sends paste, ABORTS Enter!
+    hub.event('m', 'agent', 't1', { agent: 'claude', agent_status: 'idle', agent_session: S1, agent_session_source: 'pid' });
+    await vi.advanceTimersByTimeAsync(1);
+    const p = sendToTerminal('m', 't1', 'run check');
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}run check${BRACKETED_PASTE_END}`]);
+
+    // Agent becomes blocked before 250ms elapses!
+    await vi.advanceTimersByTimeAsync(100);
+    hub.event('m', 'agent', 't1', { agent: 'claude', agent_status: 'blocked', agent_session: S1, agent_session_source: 'pid' });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await p).toEqual({ ok: false, reason: 'blocked' });
+    expect(sentChunks).toHaveLength(1); // NO '\r' sent!
+  });
+});
+
+describe('TerminalPreviewCurtain component behavior', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let hub: FakeHub;
+  let unreg: (() => void) | undefined;
+  let focusMock: ReturnType<typeof vi.fn<() => void>>;
+  let sentChunks: string[];
+
+  beforeEach(async () => {
+    useTerminalPreviewState.getState().resetAll();
+    useStore.setState({ viewOnly: false });
+    useSettings.setState({ values: {} });
+    mockReducedMotion(true);
+    focusMock = vi.fn<() => void>();
+    sentChunks = [];
+
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+
+    hub = new FakeHub();
+    hub.machine(
+      'm',
+      [
+        FakeHub.term('t1', {
+          pid: 100,
+          cwd: '/work/proj',
+          agent: 'opencode',
+          agent_status: 'idle',
+          agent_session: 'ses_live1234',
+          agent_session_source: 'start',
+        }),
+      ],
+      {
+        version: 2,
+        workspaces: [{ id: 'w1', name: '', cwd: '/work/proj', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 }],
+        selected: 0,
+      },
+    );
+    hub.install().subscribe('m');
+    await settle();
+
+    unreg = registerPane('m', 't1', {
+      focus: () => focusMock(),
+      type: (t) => sentChunks.push(t),
+      paste: (t) => sentChunks.push(t),
+      send: (b) => sentChunks.push(dec.decode(b)),
+      openFind: () => {},
+      screenText: () => '',
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+    unreg?.();
+    useTerminalPreviewState.getState().resetAll();
+  });
+
+  it('cycles cli -> split (keeps focus in terminal) -> fullscreen (shows Send to terminal bar), renders rich transcript & image placeholders', async () => {
+    const fetchTail = vi.fn(async (url: string) => {
+      if (url.includes('~0~b')) {
+        return {
+          tails: [
+            {
+              kind: 'opencode',
+              session: 'ses_live1234',
+              file: 'f1',
+              first: 0,
+              next: 2,
+              events: [
+                {
+                  seq: 0,
+                  t: 'user',
+                  content: [
+                    { type: 'text', text: 'Inspect screenshot' },
+                    { type: 'text', text: '', _meta: { [APP_SLUG]: { image: true } } },
+                  ],
+                },
+                {
+                  seq: 256,
+                  t: 'update',
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'Looks sharp!' },
+                  },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      // Keep long-poll pending until aborted.
+      return new Promise<never>(() => {});
+    });
+
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail, waitMs: 5000 },
+          enterDelayMs: 10,
+        }),
+      );
+    });
+
+    // Starts in cli mode with top pull-down pill and ZERO tail fetches.
+    expect(host.querySelector('.tp-layer')?.getAttribute('data-curtain-mode')).toBe('cli');
+    expect(host.querySelector('.tp-pull-pill')).not.toBeNull();
+    expect(fetchTail).not.toHaveBeenCalled();
+
+    // Switch to split mode -> fetches transcript and preserves focus in underlying terminal!
+    focusMock.mockClear();
+    await act(async () => {
+      useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+    });
+    for (let i = 0; i < 4; i++) await act(settle);
+
+    expect(host.querySelector('.tp-curtain')?.getAttribute('data-curtain-mode')).toBe('split');
+    expect(focusMock).toHaveBeenCalled();
+    expect(fetchTail).toHaveBeenCalledTimes(2); // initial ~0~b + live poll
+    expect(host.textContent).toContain('Inspect screenshot');
+    expect(host.textContent).toContain('Looks sharp!');
+    // Image renders as clean placeholder block, NEVER as <img>!
+    expect(host.querySelector('[data-image-placeholder="true"]')).not.toBeNull();
+    expect(host.querySelector('img')).toBeNull();
+    // Split mode does NOT render fullscreen send bar.
+    expect(host.querySelector('[data-send-bar="true"]')).toBeNull();
+
+    // Switch to fullscreen -> shows bottom "Send to terminal" bar!
+    await act(async () => {
+      useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+    });
+    expect(host.querySelector('[data-send-bar="true"]')).not.toBeNull();
+
+    const input = host.querySelector<HTMLTextAreaElement>('.tp-send-input')!;
+    const sendBtn = host.querySelector<HTMLButtonElement>('.tp-send-btn')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(input, 'ship it');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      sendBtn.click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+  });
+
+  it('auto-slides up to cli and focuses terminal when agent enters blocked state', async () => {
+    const fetchTail = vi.fn(() => new Promise<never>(() => {}));
+    useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail },
+        }),
+      );
+    });
+    expect(host.querySelector('.tp-curtain')?.getAttribute('data-curtain-mode')).toBe('fullscreen');
+    focusMock.mockClear();
+
+    // Agent enters blocked state (waiting on CLI confirmation prompt).
+    await act(async () => {
+      hub.event('m', 'agent', 't1', {
+        agent: 'opencode',
+        agent_status: 'blocked',
+        agent_session: 'ses_live1234',
+        agent_session_source: 'start',
+      });
+      await settle();
+    });
+
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+    expect(host.querySelector('.tp-curtain')).toBeNull();
+    expect(host.querySelector('[data-blocked-notice="true"]')).not.toBeNull();
+    expect(focusMock).toHaveBeenCalled();
+  });
+
+  it('enforces strict ambiguity rule: shows explicit hint and NEVER fetches transcript on ambiguous or guessed sessions', async () => {
+    const fetchTail = vi.fn(() => new Promise<never>(() => {}));
+    hub.event('m', 'agent', 't1', {
+      agent: 'codex',
+      agent_status: 'idle',
+      agent_session: null,
+      agent_session_source: null,
+      agent_session_status: 'ambiguous',
+    });
+    await settle();
+    useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail },
+        }),
+      );
+    });
+    await act(settle);
+
+    expect(host.querySelector('[data-preview-state="ambiguous"]')).not.toBeNull();
+    expect(fetchTail).not.toHaveBeenCalled();
+
+    // Also refuses legacy `guess` source!
+    await act(async () => {
+      hub.event('m', 'agent', 't1', {
+        agent: 'codex',
+        agent_status: 'idle',
+        agent_session: S1,
+        agent_session_source: 'guess',
+        agent_session_status: null,
+      });
+      await settle();
+    });
+    expect(host.querySelector('[data-preview-state="ambiguous"]')).not.toBeNull();
+    expect(fetchTail).not.toHaveBeenCalled();
+  });
+});

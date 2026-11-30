@@ -23,6 +23,7 @@ import { whenTermFont } from '../terminal/fonts';
 import { playSound } from '../sound';
 import { MathPopover } from './MathPopover';
 import { FindBar } from './FindBar';
+import { TerminalPreviewCurtain } from './terminalPreview/TerminalPreviewCurtain';
 import { hasMessage, t } from '../i18n';
 
 interface Props {
@@ -188,6 +189,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
       focus: () => pane.focus(),
       type: (text) => pane.type(text),
       paste: (text) => pane.paste(text),
+      send: (bytes) => pane.send(bytes),
       openFind: () => pane.openFind(),
       screenText: () => pane.screenText(),
     });
@@ -343,6 +345,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
       </div>
       {math && <MathPopover math={math} cw={cell.cw} ch={cell.ch} />}
       {findHere && <FindBar m={m} terminal={terminal} />}
+      <TerminalPreviewCurtain m={m} terminal={terminal} focused={focused} shown={shown} />
       {drop && (
         <div className="pane-drop">
           <span>{dropLabel(m, terminal, drop)}</span>

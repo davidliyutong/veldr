@@ -4,6 +4,7 @@
 import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
 import { byId } from '#shared/agents/kinds.ts';
+import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import type { FileId, Files } from './files.ts';
 
 /** The foreground program of a terminal, as the terminal core reports it. */
@@ -20,6 +21,25 @@ export interface Found {
 }
 
 export const NO_SESSION: Found = Object.freeze({ id: '', source: '' });
+
+/** Sources that unambiguously identify the terminal's own session (never a guess). */
+export const UNAMBIGUOUS_SOURCES: ReadonlySet<string> = new Set([
+  SessionFrom.Argv,
+  SessionFrom.PID,
+  SessionFrom.FD,
+  SessionFrom.Start,
+  SessionFrom.Hook,
+]);
+
+/** Whether source unambiguously identifies the terminal's session. */
+export const isUnambiguousSource = (source: string): boolean => UNAMBIGUOUS_SOURCES.has(source);
+
+/** Strict session resolution outcome: renders transcripts only on 'resolved',
+ * shows an explicit hint on 'ambiguous', and waits on 'none'. */
+export type ResolutionResult =
+  | { status: 'resolved'; found: Found }
+  | { status: 'ambiguous'; found: null; reason: 'peers' | 'multiple_sessions'; candidates?: number }
+  | { status: 'none'; found: null };
 
 /** What a transcript says of itself: the directory the session ran in and
  * when it started (ms); empty when it does not say. */
@@ -38,13 +58,22 @@ export class SessionError extends Error {
 }
 
 /** The transcript formats with sessions (Kind.transcript). */
-export const Format = { Claude: 'claude', Codex: 'codex', Agy: 'agy' } as const;
+export const Format = {
+  Claude: 'claude',
+  Codex: 'codex',
+  Agy: 'agy',
+  Kimi: 'kimi',
+  Grok: 'grok',
+  OpenCode: 'opencode',
+} as const;
 export type Format = (typeof Format)[keyof typeof Format];
+
+const FORMATS: ReadonlySet<string> = new Set(Object.values(Format));
 
 /** The format of a kind with sessions; null for any other kind. */
 export function formatOf(kind: string): Format | null {
   const t = byId(kind)?.transcript;
-  return t === Format.Claude || t === Format.Codex || t === Format.Agy ? t : null;
+  return t && FORMATS.has(t) ? (t as Format) : null;
 }
 
 /** Bounds of what one call reads. */

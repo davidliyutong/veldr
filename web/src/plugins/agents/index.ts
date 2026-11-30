@@ -11,11 +11,12 @@
 import { Bot } from 'lucide-react';
 import type { PluginDef } from '../api';
 import { ContinueInChat } from './ContinueInChat';
+import { PreviewToggle } from './PreviewToggle';
 
 export const agentsPlugin: PluginDef = {
   id: 'agents',
   title: 'agents.title',
   description: 'agents.description',
   icon: Bot,
-  headerActions: [ContinueInChat],
+  headerActions: [PreviewToggle, ContinueInChat],
 };

@@ -18,7 +18,15 @@ export interface ProcEntry {
 
 /** The variables of a process's environment that are read; no others are
  * kept. */
-export const ENVIRON_KEYS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CHILD_SESSION', 'CODEX_HOME'] as const;
+export const ENVIRON_KEYS = [
+  'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CODEX_HOME',
+  'KIMI_CODE_HOME',
+  'GROK_HOME',
+  'OPENCODE_DB',
+  'XDG_DATA_HOME',
+] as const;
 
 export interface ProcSource {
   /** Whether a process's environment and open files can be read (Linux's

@@ -30,7 +30,8 @@
 import { createHash } from 'node:crypto';
 import { stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { validSessionId } from '#shared/agents/kinds.ts';
+import { validSessionId, validSessionIdFor } from '#shared/agents/kinds.ts';
+import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { rolloutMeta, type RolloutMeta } from './codex.ts';
 import { driverOf } from './driver.ts';
 import { Files, sameFile, type FileId } from './files.ts';
@@ -44,6 +45,7 @@ import {
   TIMING,
   clean,
   formatOf,
+  isUnambiguousSource,
   recordPid,
   samePath,
   uniq,
@@ -51,12 +53,22 @@ import {
   type Info,
   type Location,
   type Proc,
+  type ResolutionResult,
 } from './common.ts';
 
 export * from './common.ts';
 export { agyArgv, agyConvId, agyResumedArgv } from './agy.ts';
 export { CLAUDE_MAX_NAME, claudeArgv, claudeEscape, claudeInfoOf, claudeProjectDirs } from './claude.ts';
 export { codexArgv, codexDays, decodeSessionMeta, rolloutId, uuidTime, type RolloutMeta } from './codex.ts';
+export { grokArgv, grokResumedArgv, openGrokUpdates } from './grok.ts';
+export { kimiArgv, kimiResumedArgv, kimiSessionId, openKimiWire } from './kimi.ts';
+export {
+  openCodeArgv,
+  openCodeResumedArgv,
+  readOpenCodeSessionRows,
+  type OpenCodeMessageRow,
+  type OpenCodeSessionRows,
+} from './opencode.ts';
 
 interface Miss {
   err: SessionError;
@@ -164,6 +176,29 @@ export class Resolver {
     return driver ? driver.resolve(this, kind, p, signal) : null;
   }
 
+  /** Strict ambiguity-aware resolution for terminal transcript previews:
+   * returns 'resolved' ONLY when the session can be unambiguously identified
+   * (argv, pid, fd, start, hook), 'ambiguous' when multiple sessions or peer
+   * terminals compete in p.cwd without PID/argv/FD disambiguation, and 'none'
+   * when no session exists yet. */
+  async resolveStatus(kind: string, p: Proc, signal: AbortSignal = new AbortController().signal): Promise<ResolutionResult> {
+    const driver = driverOf(formatOf(kind));
+    if (!driver) return { status: 'none', found: null };
+    if (driver.resolveStatus) return driver.resolveStatus(this, kind, p, signal);
+    const found = await driver.resolve(this, kind, p, signal);
+    if (found) {
+      if (isUnambiguousSource(found.source)) return { status: 'resolved', found };
+      if (found.source === SessionFrom.Guess || found.source === SessionFrom.Ambiguous) {
+        return { status: 'ambiguous', found: null, reason: 'multiple_sessions' };
+      }
+      return { status: 'none', found: null };
+    }
+    if (p.pid > 0 && p.cwd !== '' && this.peers(kind, p.cwd) > 0) {
+      return { status: 'ambiguous', found: null, reason: 'peers' };
+    }
+    return { status: 'none', found: null };
+  }
+
   /** Something cheap that changes when resolve's answer may have changed
    * (the mtime and size of Claude Code's <pid>.json and of its sessions
    * directory; for Codex the newest rollout's name in the dated
@@ -206,6 +241,23 @@ export class Resolver {
     }
   }
 
+  /** Locates and opens the readable transcript file for a session (for Antigravity,
+   * brain/<id>/.system_generated/logs/transcript.jsonl; for all other JSONL formats,
+   * the session's located transcript file). */
+  async openTranscript(kind: string, id: string): Promise<{ fh: FileHandle; file: SessionFile }> {
+    const f = this.check(kind, id);
+    const driver = driverOf(f);
+    if (!driver?.searchTranscript) return this.openLocated(kind, id);
+    for (let attempt = 0; ; attempt++) {
+      const s = new Search();
+      await driver.searchTranscript(this, s, id);
+      if (!s.best) throw new SessionError(s.compressed ? 'compressed' : 'not_found');
+      const fh = await this.files.openAs(s.best.file, s.best.id);
+      if (fh) return { fh, file: new SessionFile(this.files, s.best, []) };
+      if (attempt > 0) throw new SessionError('not_found');
+    }
+  }
+
   /** What a transcript says of itself without its conversation: Claude
    * Code's first conversation line, Codex's session_meta, or Antigravity's
    * summary/trajectory metadata; empty when it does not say (yet). */
@@ -222,9 +274,12 @@ export class Resolver {
   }
 
   private check(kind: string, id: string): Format {
-    if (!validSessionId(id)) throw new SessionError('bad_id');
     const f = formatOf(kind);
-    if (!f) throw new SessionError('unknown_kind');
+    if (!f) {
+      if (!validSessionId(id)) throw new SessionError('bad_id');
+      throw new SessionError('unknown_kind');
+    }
+    if (!validSessionIdFor(kind, id)) throw new SessionError('bad_id');
     return f;
   }
 
@@ -374,6 +429,25 @@ export class Resolver {
   agyDirs(): string[] {
     const h = this.home();
     return uniq(under(h, '.gemini/antigravity-cli'), under(h, '.gemini/antigravity'), under(h, '.gemini/antigravity-ide'));
+  }
+
+  /** The agent's user's Kimi Code homes: $KIMI_CODE_HOME, ~/.kimi-code, ~/.kimi. */
+  kimiHomes(): string[] {
+    const h = this.home();
+    return uniq(this.expand(this.getenv('KIMI_CODE_HOME'), h), under(h, '.kimi-code'), under(h, '.kimi'));
+  }
+
+  /** The agent's user's Grok homes: $GROK_HOME, ~/.grok. */
+  grokHomes(): string[] {
+    const h = this.home();
+    return uniq(this.expand(this.getenv('GROK_HOME'), h), under(h, '.grok'));
+  }
+
+  /** The agent's user's OpenCode data directories: $XDG_DATA_HOME/opencode, ~/.local/share/opencode. */
+  openCodeDirs(): string[] {
+    const h = this.home();
+    const xdg = this.getenv('XDG_DATA_HOME');
+    return uniq(xdg ? posix.join(this.expand(xdg, h), 'opencode') : '', under(h, '.local/share/opencode'));
   }
 
   /** Whether a configuration directory a process's environment names

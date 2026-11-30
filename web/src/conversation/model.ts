@@ -418,6 +418,8 @@ export const NOTICES = {
   error: noticeMethod('error'),
   /** A line of the transcript too long to read was passed over. */
   skipped: noticeMethod('skipped'),
+  /** The agent switched models mid-session (params: {model}). */
+  model: noticeMethod('model'),
 } as const;
 
 /** The notices of the chat host and its adapters, by name. */

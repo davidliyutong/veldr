@@ -55,6 +55,11 @@ export interface ConversationProps extends ConversationExtras {
   base?: MarkdownBase;
   /** View only (also when the source says so): every control disabled. */
   viewOnly?: boolean;
+  /** Hide the chat composer (used by Terminal Preview Curtain, which renders
+   * its own fullscreen "Send to terminal" bar). */
+  hideComposer?: boolean;
+  /** Render images as clean placeholder blocks instead of inline data URLs. */
+  imagePlaceholderOnly?: boolean;
   /** The chat's machine allows full access (its setting
    * chat.allowFullAccess; allowed when absent, the host deciding): without
    * it the configuration values that give it are shown unavailable. */
@@ -273,6 +278,8 @@ export function Conversation({
   base,
   branch,
   viewOnly: viewOnlyProp,
+  hideComposer = false,
+  imagePlaceholderOnly = false,
   allowFull = true,
   onOpenFile,
   onOpenChat,
@@ -485,8 +492,9 @@ export function Conversation({
       openChat: canOpenChat ? (chatId, chatKind) => latest.current.onOpenChat?.(chatId, chatKind) : undefined,
       trust: canTrust ? () => latest.current.source.trust?.() ?? Promise.resolve() : undefined,
       untrust: canUntrust ? () => latest.current.source.untrust?.() ?? Promise.resolve() : undefined,
+      imagePlaceholderOnly,
     }),
-    [agent, stableBase, canOpen, canOpenChat, canTrust, canUntrust],
+    [agent, stableBase, canOpen, canOpenChat, canTrust, canUntrust, imagePlaceholderOnly],
   );
 
   const state = conv.state;
@@ -949,31 +957,33 @@ export function Conversation({
         onJumpToItem={jumpToItem}
         hasItem={(id) => itemById(conv, id) !== undefined}
       />
-      <Composer
-        key={sourceKey(source)}
-        source={source}
-        kind={kind}
-        agent={agent}
-        agentIcon={agentIcon}
-        base={stableBase}
-        branch={branch}
-        activity={conv.activity}
-        modelPicker={modelPicker}
-        compactOptions={compactOptions}
-        chat={conv.chat}
-        usage={conv.usage}
-        queued={conv.queued ?? []}
-        working={working}
-        waiting={waiting}
-        state={state}
-        stateError={conv.stateError}
-        viewOnly={viewOnly}
-        allowFull={allowFull}
-        onShowWaiting={showWaiting}
-        delivered={delivered}
-        inputRef={inputRef}
-        composerRef={composerRef}
-      />
+      {!hideComposer && (
+        <Composer
+          key={sourceKey(source)}
+          source={source}
+          kind={kind}
+          agent={agent}
+          agentIcon={agentIcon}
+          base={stableBase}
+          branch={branch}
+          activity={conv.activity}
+          modelPicker={modelPicker}
+          compactOptions={compactOptions}
+          chat={conv.chat}
+          usage={conv.usage}
+          queued={conv.queued ?? []}
+          working={working}
+          waiting={waiting}
+          state={state}
+          stateError={conv.stateError}
+          viewOnly={viewOnly}
+          allowFull={allowFull}
+          onShowWaiting={showWaiting}
+          delivered={delivered}
+          inputRef={inputRef}
+          composerRef={composerRef}
+        />
+      )}
     </div>
   );
 }

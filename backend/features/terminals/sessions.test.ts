@@ -338,3 +338,24 @@ test('agents end with the connection', async () => {
   expect((await c.agentData()).agent).toBeNull();
   expect(r.ws.at(-1)).toMatchObject({ terminal: 't1', agent: null });
 });
+
+test('ambiguous session status propagates to record and clears on resolution', async () => {
+  const r = await start();
+  const c = await r.client();
+  await c.ready();
+  const b = r.backend();
+  b.agents.apply({ terminal: 't1', agent: 'codex', status: 'idle', session_status: 'ambiguous' });
+  let d = await c.agentData();
+  expect(d.agent_session).toBeNull();
+  expect(d.agent_session_status).toBe('ambiguous');
+  expect((await record(r)).agent_session_status).toBe('ambiguous');
+
+  // OpenCode ses_* session resolves and clears ambiguous status.
+  b.agents.apply({ terminal: 't1', agent: 'opencode', status: 'idle', session: 'ses_live1234', session_source: SessionFrom.Start });
+  d = await c.agentData();
+  expect(d.agent_session).toBe('ses_live1234');
+  expect(d.agent_session_status).toBeNull();
+  const rec = await record(r);
+  expect(rec.agent_session).toBe('ses_live1234');
+  expect('agent_session_status' in rec).toBe(false);
+});

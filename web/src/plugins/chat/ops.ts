@@ -19,7 +19,8 @@ import {
 } from 'lucide-react';
 import { create } from 'zustand';
 import { actions } from '../../actions';
-import { agentKind, chatAdapter, usageProvider } from '../../conversation/kinds';
+import { AgentIcon } from '../../components/AgentIcon';
+import { agentKind, chatAdapter } from '../../conversation/kinds';
 import { confirmDialog } from '../../dialog';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import type { MenuEntry } from '../../contextMenu';
@@ -27,7 +28,6 @@ import { setSetting, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { ProviderLogo } from '../usage/logos';
 import {
   ChatFailure,
   DEFAULT_HANDOFF_MAX_KB,
@@ -69,23 +69,21 @@ export const agentName = (kind: string | undefined): string => agentKind(kind)?.
 const icons = new Map<string, ComponentType<{ className?: string }>>();
 const brandIcons = new Map<string, ComponentType<{ className?: string }>>();
 
-/** The mark of an agent's service, drawn as a plain monochrome icon. */
+/** The crisp colored vector mark of an agent's service (chat panel, menus, headers). */
 export function kindIcon(kind: string): ComponentType<{ className?: string }> {
   let icon = icons.get(kind);
   if (!icon) {
-    const provider = usageProvider(kind) ?? kind;
-    icon = ({ className }) => createElement(ProviderLogo, { provider, plain: true, className });
+    icon = ({ className }) => createElement(AgentIcon, { kind, className });
     icons.set(kind, icon);
   }
   return icon;
 }
 
-/** The mark of an agent's service in its brand color (tabs, pane headers, composer badge). */
+/** The crisp colored vector mark of an agent's service (tabs, pane headers, composer badge). */
 export function brandKindIcon(kind: string): ComponentType<{ className?: string }> {
   let icon = brandIcons.get(kind);
   if (!icon) {
-    const provider = usageProvider(kind) ?? kind;
-    icon = ({ className }) => createElement(ProviderLogo, { provider, className });
+    icon = ({ className }) => createElement(AgentIcon, { kind, className });
     brandIcons.set(kind, icon);
   }
   return icon;

@@ -27,6 +27,9 @@ export interface ItemContext {
   trust?: () => Promise<void>;
   /** Takes that back (ChatSource.untrust); absent as trust is. */
   untrust?: () => Promise<void>;
+  /** When true (e.g. terminal preview curtain), images always render as clean
+   * placeholder blocks instead of inline data URLs. */
+  imagePlaceholderOnly?: boolean;
 }
 
 /** The answers this page gave to the cards of a chat, by the card's item
@@ -193,6 +196,15 @@ function Chip({ icon, label, title, onClick }: { icon: 'image' | 'file'; label: 
   );
 }
 
+function ImagePlaceholder({ label }: { label: string }) {
+  return (
+    <div className="conv-image-placeholder" data-image-placeholder="true" role="img" aria-label={label}>
+      <ImageIcon aria-hidden />
+      <span>{label}</span>
+    </div>
+  );
+}
+
 /** The blocks of a message that are not text: images, links to resources,
  * embedded resources, and the mark of an image the machine left out
  * (a text block marked image). Text is the caller's. */
@@ -200,6 +212,7 @@ export function Blocks({ blocks, ctx }: { blocks: readonly ContentBlock[]; ctx: 
   const out = blocks.flatMap((b, i) => {
     switch (b.type) {
       case 'image': {
+        if (ctx.imagePlaceholderOnly) return [<ImagePlaceholder key={i} label={t('conversation.imagePlaceholder')} />];
         const type = asText(b.mimeType);
         const data = asText(b.data);
         if (type && RASTER.test(type) && data !== undefined && data.length < MAX_IMAGE && BASE64.test(data))
@@ -207,7 +220,15 @@ export function Blocks({ blocks, ctx }: { blocks: readonly ContentBlock[]; ctx: 
         return [<Chip key={i} icon="image" label={t('conversation.image')} />];
       }
       case 'text':
-        return ownMeta(b)?.image === true ? [<Chip key={i} icon="image" label={t('conversation.image')} />] : [];
+        return ownMeta(b)?.image === true
+          ? [
+              ctx.imagePlaceholderOnly ? (
+                <ImagePlaceholder key={i} label={t('conversation.imagePlaceholder')} />
+              ) : (
+                <Chip key={i} icon="image" label={t('conversation.image')} />
+              ),
+            ]
+          : [];
       case 'resource_link': {
         const uri = asText(b.uri);
         const label = asText(b.title) || asText(b.name) || uri;

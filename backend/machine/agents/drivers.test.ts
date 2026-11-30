@@ -1,0 +1,502 @@
+// Comprehensive tests for all 6 Agent SessionDrivers (Claude Code, Codex,
+// Antigravity, Kimi Code, Grok, OpenCode), strict ambiguity detection, and
+// OpenCode's read-only SQLite worker isolation.
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SessionFrom, TranscriptCode } from '#shared/proto/agentproto/index.ts';
+import type { ProcEntry, ProcSource } from './procs.ts';
+import { Resolver, type Found } from './sessions.ts';
+import { tailOneTranscript } from './transcript.ts';
+
+const dirs: string[] = [];
+const resolvers: Resolver[] = [];
+
+afterEach(() => {
+  for (const r of resolvers.splice(0)) r.close();
+  for (const d of dirs.splice(0)) {
+    try {
+      chmodSync(d, 0o755);
+    } catch {
+      // ignore
+    }
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+const sid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
+function makeTempEnv(opts: { peers?: (kind: string, cwd: string) => number; now?: number } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'drivers-test-'));
+  dirs.push(root);
+  const home = join(root, 'home');
+  const work = join(root, 'work');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(work, { recursive: true });
+  const now = opts.now ?? 1_760_000_000_000;
+  const procs = new Map<number, { ppid: number; pgid: number; start: number }>();
+  const fds = new Map<number, string[]>();
+  const envMap = new Map<number, Map<string, string>>();
+  const procSource: ProcSource = {
+    readsFiles: true,
+    table: async () => [...procs.entries()].map(([pid, p]): ProcEntry => ({ pid, ppid: p.ppid, pgid: p.pgid })),
+    start: async (pid) => procs.get(pid)?.start ?? null,
+    environ: async (pid) => envMap.get(pid) ?? null,
+    fds: async (pid) => fds.get(pid) ?? [],
+  };
+  const r = new Resolver({
+    home,
+    getenv: (k) => (k === 'HOME' ? home : undefined),
+    peers: opts.peers ?? (() => 0),
+    procs: procSource,
+    now: () => now,
+  });
+  resolvers.push(r);
+  return { root, home, work, now, procs, fds, envMap, r };
+}
+
+function setMtime(path: string, ms: number): void {
+  const t = new Date(ms);
+  utimesSync(path, t, t);
+}
+
+describe('Kimi Code SessionDriver', () => {
+  test('resolves via argv, open FD, single unambiguous session, and rejects ambiguous peers / multiple sessions', async () => {
+    let peerCount = 0;
+    const e = makeTempEnv({ peers: () => peerCount });
+    e.procs.set(100, { ppid: 1, pgid: 100, start: e.now - 10_000 });
+    const s1 = sid(1);
+    const s2 = sid(2);
+
+    const s1Dir = join(e.home, '.kimi-code', 'sessions', 'ws-a', `session_${s1}`, 'agents', 'main');
+    mkdirSync(s1Dir, { recursive: true });
+    writeFileSync(join(e.home, '.kimi-code', 'sessions', 'ws-a', `session_${s1}`, 'state.json'), JSON.stringify({ cwd: e.work }));
+    const wire1 = join(s1Dir, 'wire.jsonl');
+    writeFileSync(
+      wire1,
+      JSON.stringify({ timestamp: 1_760_000_001, message: { type: 'TurnBegin', payload: { user_input: 'Hello Kimi' } } }) +
+        '\n' +
+        JSON.stringify({ timestamp: 1_760_000_002, message: { type: 'ContentPart', payload: { type: 'text', text: 'Hi from Kimi!' } } }) +
+        '\n',
+    );
+    setMtime(wire1, e.now - 2000);
+
+    // 1. Explicit argv is always unambiguous, even with peers.
+    peerCount = 2;
+    const byArgv = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi', '--session', s1], cwd: e.work });
+    expect(byArgv).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.Argv } });
+
+    // 2. Open /proc FD is unambiguous even with peers.
+    e.fds.set(100, [wire1]);
+    const byFd = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi'], cwd: e.work });
+    expect(byFd).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.FD } });
+    e.fds.delete(100);
+
+    // 3. Peers > 0 without argv/FD -> explicit ambiguous!
+    const withPeers = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi'], cwd: e.work });
+    expect(withPeers).toEqual({ status: 'ambiguous', found: null, reason: 'peers' });
+
+    // 4. Single fresh session in cwd with peers === 0 -> unambiguous Start.
+    peerCount = 0;
+    const single = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi'], cwd: e.work });
+    expect(single).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.Start } });
+
+    // 5. Two active sessions in same cwd without argv/FD -> explicit ambiguous!
+    const s2Dir = join(e.home, '.kimi-code', 'sessions', 'ws-a', `session_${s2}`);
+    mkdirSync(s2Dir, { recursive: true });
+    writeFileSync(join(s2Dir, 'state.json'), JSON.stringify({ workDir: e.work }));
+    const wire2 = join(s2Dir, 'wire.jsonl');
+    writeFileSync(wire2, JSON.stringify({ type: 'user.message', content: 'second' }) + '\n');
+    setMtime(wire2, e.now - 1000);
+
+    const multi = await e.r.resolveStatus('kimi', { pid: 100, argv: ['kimi'], cwd: e.work });
+    expect(multi).toEqual({ status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: 2 });
+
+    // 6. locate, describe, and tailOneTranscript work cleanly.
+    const loc = await e.r.locate('kimi', s1);
+    expect(loc.path.endsWith('/agents/main/wire.jsonl')).toBe(true);
+    expect(await e.r.describe('kimi', s1)).toMatchObject({ cwd: e.work });
+
+    const tail = await tailOneTranscript(e.r, { kind: 'kimi', session: s1, from: 0, back: true });
+    expect(tail.code).toBeUndefined();
+    expect(tail.events.some((ev) => ev.t === 'user')).toBe(true);
+    expect(tail.events.some((ev) => ev.t === 'update')).toBe(true);
+  });
+});
+
+describe('Grok SessionDriver', () => {
+  test('resolves via argv, open FD, single session, and flags ambiguous multiple sessions / peers', async () => {
+    let peerCount = 0;
+    const e = makeTempEnv({ peers: () => peerCount });
+    e.procs.set(200, { ppid: 1, pgid: 200, start: e.now - 10_000 });
+    const s1 = sid(11);
+    const s2 = sid(12);
+    const encCwd = encodeURIComponent(e.work);
+    const d1 = join(e.home, '.grok', 'sessions', encCwd, s1);
+    mkdirSync(d1, { recursive: true });
+    const u1 = join(d1, 'updates.jsonl');
+    writeFileSync(
+      u1,
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: s1,
+          update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hi Grok' } },
+          _meta: { agentTimestampMs: e.now - 2000 },
+        },
+      }) +
+        '\n' +
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: s1,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello human' } },
+            _meta: { agentTimestampMs: e.now - 1000 },
+          },
+        }) +
+        '\n',
+    );
+    setMtime(u1, e.now - 1000);
+
+    // Explicit argv
+    expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok', '--resume', s1], cwd: e.work })).toEqual({
+      status: 'resolved',
+      found: { id: s1, source: SessionFrom.Argv },
+    });
+
+    // Open FD
+    e.fds.set(200, [u1]);
+    expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toEqual({
+      status: 'resolved',
+      found: { id: s1, source: SessionFrom.FD },
+    });
+    e.fds.delete(200);
+
+    // Single unambiguous session
+    expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toEqual({
+      status: 'resolved',
+      found: { id: s1, source: SessionFrom.Start },
+    });
+
+    // Peers > 0 -> ambiguous
+    peerCount = 1;
+    expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toEqual({
+      status: 'ambiguous',
+      found: null,
+      reason: 'peers',
+    });
+    peerCount = 0;
+
+    // Two sessions in same cwd -> ambiguous
+    const d2 = join(e.home, '.grok', 'sessions', encCwd, s2);
+    mkdirSync(d2, { recursive: true });
+    const u2 = join(d2, 'updates.jsonl');
+    writeFileSync(u2, '{}\n');
+    setMtime(u2, e.now - 500);
+    expect(await e.r.resolveStatus('grok', { pid: 200, argv: ['grok'], cwd: e.work })).toEqual({
+      status: 'ambiguous',
+      found: null,
+      reason: 'multiple_sessions',
+      candidates: 2,
+    });
+
+    // locate, describe, tail
+    expect(await e.r.describe('grok', s1)).toMatchObject({ cwd: e.work });
+    const tail = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: 0, back: true });
+    expect(tail.code).toBeUndefined();
+    expect(tail.events.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('OpenCode SessionDriver (Read-Only SQLite Worker)', () => {
+  function createOpenCodeDb(
+    dbPath: string,
+    sessions: Array<{ id: string; dir: string; title: string; updated: number; parentId?: string }>,
+  ) {
+    mkdirSync(join(dbPath, '..'), { recursive: true });
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE session (
+          id TEXT PRIMARY KEY,
+          parent_id TEXT,
+          directory TEXT,
+          title TEXT,
+          time_created INTEGER,
+          time_updated INTEGER
+        );
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER,
+          time_updated INTEGER,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE part (
+          id TEXT PRIMARY KEY,
+          message_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          time_created INTEGER,
+          time_updated INTEGER,
+          data TEXT NOT NULL
+        );
+      `);
+      const insSess = db.prepare(
+        'INSERT INTO session (id, parent_id, directory, title, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      for (const s of sessions) {
+        insSess.run(s.id, s.parentId ?? null, s.dir, s.title, s.updated - 5000, s.updated);
+      }
+      const insMsg = db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)');
+      const insPart = db.prepare(
+        'INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      if (sessions[0]) {
+        const s0 = sessions[0].id;
+        insMsg.run(
+          'msg_1',
+          s0,
+          sessions[0].updated - 3000,
+          sessions[0].updated - 3000,
+          JSON.stringify({ role: 'user', time: { created: sessions[0].updated - 3000 } }),
+        );
+        insPart.run(
+          'prt_1',
+          'msg_1',
+          s0,
+          sessions[0].updated - 3000,
+          sessions[0].updated - 3000,
+          JSON.stringify({ type: 'text', text: 'Inspect OpenCode' }),
+        );
+        insPart.run(
+          'prt_2',
+          'msg_1',
+          s0,
+          sessions[0].updated - 2999,
+          sessions[0].updated - 2999,
+          JSON.stringify({ type: 'file', mime: 'image/png', url: 'data:image/png;base64,SECRET_IMG_DATA' }),
+        );
+
+        insMsg.run(
+          'msg_2',
+          s0,
+          sessions[0].updated - 2000,
+          sessions[0].updated - 1000,
+          JSON.stringify({
+            role: 'assistant',
+            modelID: 'claude-sonnet',
+            finish: 'stop',
+            tokens: { input: 1200, output: 300, cache: { read: 400, write: 100 } },
+            time: { created: sessions[0].updated - 2000, completed: sessions[0].updated - 1000 },
+          }),
+        );
+        insPart.run(
+          'prt_3',
+          'msg_2',
+          s0,
+          sessions[0].updated - 1900,
+          sessions[0].updated - 1900,
+          JSON.stringify({ type: 'reasoning', text: 'Checking DB read-only' }),
+        );
+        insPart.run(
+          'prt_4',
+          'msg_2',
+          s0,
+          sessions[0].updated - 1800,
+          sessions[0].updated - 1800,
+          JSON.stringify({
+            type: 'tool',
+            callID: 'call_oc_1',
+            tool: 'bash',
+            state: { status: 'completed', input: { command: 'ls -la' }, output: 'ok\n' },
+          }),
+        );
+        insPart.run(
+          'prt_5',
+          'msg_2',
+          s0,
+          sessions[0].updated - 1500,
+          sessions[0].updated - 1500,
+          JSON.stringify({ type: 'text', text: 'All read-only!' }),
+        );
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  test('reads read-only SQLite DB inside 0555 directory without mutating or creating side files, handles ses_* IDs, and enforces ambiguity', async () => {
+    let peerCount = 0;
+    const e = makeTempEnv({ peers: () => peerCount });
+    e.procs.set(300, { ppid: 1, pgid: 300, start: e.now - 10_000 });
+    const dbDir = join(e.home, '.local', 'share', 'opencode');
+    const dbPath = join(dbDir, 'opencode.db');
+    const s1 = 'ses_abc1234567';
+    const s2 = 'ses_def9876543';
+
+    createOpenCodeDb(dbPath, [{ id: s1, dir: e.work, title: 'Read-only check', updated: e.now - 1000 }]);
+
+    // Make DB file and its parent directory strictly read-only to prove ReadOnlySQLiteWorker never writes!
+    chmodSync(dbPath, 0o444);
+    chmodSync(dbDir, 0o555);
+    try {
+      // Single unambiguous session resolves cleanly in read-only mode.
+      expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode'], cwd: e.work })).toEqual({
+        status: 'resolved',
+        found: { id: s1, source: SessionFrom.Start },
+      });
+
+      // Explicit argv resolves unambiguously even with peers.
+      peerCount = 3;
+      expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode', '--session', s1], cwd: e.work })).toEqual({
+        status: 'resolved',
+        found: { id: s1, source: SessionFrom.Argv },
+      });
+
+      // Peers > 0 without argv -> explicit ambiguous!
+      expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode'], cwd: e.work })).toEqual({
+        status: 'ambiguous',
+        found: null,
+        reason: 'peers',
+      });
+      peerCount = 0;
+
+      // describe & tailOneTranscript read messages & parts strictly read-only without leaking image base64!
+      expect(await e.r.describe('opencode', s1)).toMatchObject({ cwd: e.work });
+      const tail = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: 0, back: true });
+      expect(tail.code).toBeUndefined();
+      expect(tail.title).toBe('Read-only check');
+      expect(tail.first).toBe(0);
+      expect(tail.next).toBe(2);
+      const serialized = JSON.stringify(tail.events);
+      expect(serialized).toContain('Inspect OpenCode');
+      expect(serialized).toContain('All read-only!');
+      expect(serialized).toContain('"image":true');
+      expect(serialized).not.toContain('SECRET_IMG_DATA');
+
+      // Forward poll from next === 2 returns empty with next === 2.
+      const fwd = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: 2, back: false });
+      expect(fwd.events).toEqual([]);
+      expect(fwd.next).toBe(2);
+    } finally {
+      chmodSync(dbDir, 0o755);
+      chmodSync(dbPath, 0o644);
+    }
+
+    // Add a second active session in the same cwd -> strict ambiguity!
+    const db = new Database(dbPath);
+    try {
+      db.prepare('INSERT INTO session (id, parent_id, directory, title, time_created, time_updated) VALUES (?, NULL, ?, ?, ?, ?)').run(
+        s2,
+        e.work,
+        'Second session',
+        e.now - 2000,
+        e.now - 500,
+      );
+    } finally {
+      db.close();
+    }
+    expect(await e.r.resolveStatus('opencode', { pid: 300, argv: ['opencode'], cwd: e.work })).toEqual({
+      status: 'ambiguous',
+      found: null,
+      reason: 'multiple_sessions',
+      candidates: 2,
+    });
+  });
+
+  test('rejects symlinked opencode.db', async () => {
+    const e = makeTempEnv();
+    const realDb = join(e.root, 'outside.db');
+    createOpenCodeDb(realDb, [{ id: 'ses_link12345', dir: e.work, title: 'Outside', updated: e.now }]);
+    const dbDir = join(e.home, '.local', 'share', 'opencode');
+    mkdirSync(dbDir, { recursive: true });
+    symlinkSync(realDb, join(dbDir, 'opencode.db'));
+
+    const res = await e.r.resolveStatus('opencode', { pid: 301, argv: ['opencode'], cwd: e.work });
+    expect(res.status).toBe('none');
+    const tail = await tailOneTranscript(e.r, { kind: 'opencode', session: 'ses_link12345', from: 0, back: true });
+    expect(tail.code).toBe(TranscriptCode.NotFound);
+  });
+});
+
+describe('Antigravity (agy) main transcript & strict ambiguity across Claude/Codex/agy', () => {
+  test('agy openTranscript opens brain/<id>/.system_generated/logs/transcript.jsonl while locate returns conversations/<id>.db', async () => {
+    const e = makeTempEnv();
+    const s1 = sid(51);
+    const convDir = join(e.home, '.gemini', 'antigravity', 'conversations');
+    const logDir = join(e.home, '.gemini', 'antigravity', 'brain', s1, '.system_generated', 'logs');
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(join(convDir, `${s1}.db`), 'placeholder');
+    writeFileSync(
+      join(logDir, 'transcript.jsonl'),
+      JSON.stringify({ type: 'USER_INPUT', content: 'Fix preview' }) +
+        '\n' +
+        JSON.stringify({ type: 'PLANNER_RESPONSE', thinking: 'Checking', content: 'Done fixing!' }) +
+        '\n',
+    );
+
+    const loc = await e.r.locate('agy', s1);
+    expect(loc.path.endsWith(`/conversations/${s1}.db`)).toBe(true);
+
+    const tail = await tailOneTranscript(e.r, { kind: 'agy', session: s1, from: 0, back: true });
+    expect(tail.code).toBeUndefined();
+    expect(JSON.stringify(tail.events)).toContain('Fix preview');
+    expect(JSON.stringify(tail.events)).toContain('Done fixing!');
+  });
+
+  test('Claude and Codex resolveStatus return explicit ambiguous on guesses and peers, never guessing wrong', async () => {
+    let peerCount = 0;
+    const e = makeTempEnv({ peers: () => peerCount });
+    e.procs.set(400, { ppid: 1, pgid: 400, start: e.now - 10_000 });
+    const s1 = sid(61);
+    const s2 = sid(62);
+
+    // Codex: two rollouts in same cwd since start -> resolve() returns Guess, resolveStatus() returns ambiguous!
+    const d = new Date(e.now);
+    const dated = join(
+      e.home,
+      '.codex',
+      'sessions',
+      String(d.getFullYear()),
+      String(d.getMonth() + 1).padStart(2, '0'),
+      String(d.getDate()).padStart(2, '0'),
+    );
+    mkdirSync(dated, { recursive: true });
+    const r1 = join(dated, `rollout-2025-10-10T00-00-00-${s1}.jsonl`);
+    const r2 = join(dated, `rollout-2025-10-10T00-00-01-${s2}.jsonl`);
+    writeFileSync(
+      r1,
+      JSON.stringify({ type: 'session_meta', payload: { id: s1, cwd: e.work, timestamp: new Date(e.now - 2000).toISOString() } }) + '\n',
+    );
+    writeFileSync(
+      r2,
+      JSON.stringify({ type: 'session_meta', payload: { id: s2, cwd: e.work, timestamp: new Date(e.now - 1000).toISOString() } }) + '\n',
+    );
+    setMtime(r1, e.now - 2000);
+    setMtime(r2, e.now - 1000);
+
+    const codexRes = await e.r.resolveStatus('codex', { pid: 400, argv: ['codex'], cwd: e.work });
+    expect(codexRes).toEqual({ status: 'ambiguous', found: null, reason: 'multiple_sessions' });
+
+    // Claude with peers > 0 and no PID record -> explicit ambiguous!
+    peerCount = 1;
+    const claudePeers = await e.r.resolveStatus('claude', { pid: 400, argv: ['claude'], cwd: e.work });
+    expect(claudePeers).toEqual({ status: 'ambiguous', found: null, reason: 'peers' });
+
+    // Claude with PID record -> unambiguous even with peers > 0!
+    const claudeSessDir = join(e.home, '.claude', 'sessions');
+    mkdirSync(claudeSessDir, { recursive: true });
+    chmodSync(join(e.home, '.claude'), 0o700);
+    chmodSync(claudeSessDir, 0o700);
+    const recPath = join(claudeSessDir, '400.json');
+    writeFileSync(recPath, JSON.stringify({ pid: 400, sessionId: s1, cwd: e.work, startedAt: e.now - 10_000 }));
+    chmodSync(recPath, 0o600);
+    const claudePid = await e.r.resolveStatus('claude', { pid: 400, argv: ['claude'], cwd: e.work });
+    expect(claudePid).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.PID } as Found });
+  });
+});

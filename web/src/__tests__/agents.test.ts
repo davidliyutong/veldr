@@ -29,10 +29,10 @@ describe('the agents plugin', () => {
     expect(pluginOn(agentsPlugin)).toBe(false);
   });
 
-  it('adds no commands or new-tab items, and one header button', () => {
+  it('adds no commands or new-tab items, and two header buttons (preview toggle and continue in chat)', () => {
     const { commands, newTabItems, headerActions, panels, paneViews, statusItems } = agentsPlugin;
     expect({ commands, newTabItems, panels, paneViews, statusItems }).toEqual({});
-    expect(headerActions).toHaveLength(1);
+    expect(headerActions).toHaveLength(2);
     expect(registry.commands.filter((c) => c.id.startsWith('agents.'))).toEqual([]);
     definePlugins([agentsPlugin]);
     expect(newTabGroups('a')).toEqual([]);

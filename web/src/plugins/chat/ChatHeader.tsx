@@ -4,7 +4,7 @@
 // actions (Fork, Switch Agent, Export Markdown). Kept lightweight so plugin.ts
 // can render chat pane headers synchronously without loading Conversation.
 import { createElement, useCallback, type MouseEvent } from 'react';
-import { ArrowLeftRight, BotMessageSquare, Download, GitFork, RotateCcw } from 'lucide-react';
+import { ArrowLeftRight, BotMessageSquare, Download, GitFork, RotateCcw, SquareTerminal } from 'lucide-react';
 import { InlineEdit } from '../../components/InlineEdit';
 import { StatusDot } from '../../components/StatusDot';
 import { openMenu, type MenuEntry } from '../../contextMenu';
@@ -14,6 +14,7 @@ import { shortPath, type AgentStatus } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import type { PluginView } from '../../term/layout';
 import type { PaneHeaderViewProps } from '../api';
+import { canContinueInTerminal, continueInTerminal } from './handoff';
 import {
   agentName,
   brandKindIcon,
@@ -164,6 +165,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
 
   const canEdit = !viewOnly && !gone;
   const canExport = !gone && !offline;
+  const canOpenCli = canEdit && canContinueInTerminal(m, view);
   const working = state === 'working' || state === 'waiting' || state === 'starting';
   const rewindDisabled = working || !!live?.info?.handedOff;
   const dotStatus: AgentStatus | undefined = !gone && status ? status : label ? 'idle' : undefined;
@@ -241,6 +243,18 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
               >
                 <ArrowLeftRight aria-hidden />
               </button>
+              {canOpenCli && (
+                <button
+                  type="button"
+                  className="chat-action-terminal"
+                  title={t('chat.continueInTerminal')}
+                  aria-label={t('chat.continueInTerminal')}
+                  disabled={working}
+                  onClick={() => void continueInTerminal(m, view)}
+                >
+                  <SquareTerminal aria-hidden />
+                </button>
+              )}
             </>
           )}
           {canExport && (

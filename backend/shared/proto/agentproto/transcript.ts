@@ -24,6 +24,7 @@ export const Notice = {
   Command: 'command',
   Error: 'error',
   Skipped: 'skipped',
+  Model: 'model',
   // the chats' own
   Compacting: 'compacting',
   HandedOff: 'handed_off',
@@ -46,10 +47,29 @@ export const TranscriptLimits = {
   maxToolOutput: 32 << 10,
   /** The most events one line of a transcript makes. */
   maxLineEvents: 1 << 8,
+  /** The most transcripts one tail request reads at once. */
+  maxTailRefs: 8,
+  /** The most bytes one transcript page returns. */
+  maxTailBytes: 512 << 10,
+  /** The longest wait (ms) a tail long poll may ask for. */
+  maxTailWaitMs: 15_000,
 } as const;
+
+/** Encodes a transcript cursor from a line byte offset (or record index for DB-backed
+ * transcripts) and an event index within that line (< 256). Uses safe integer math
+ * (offsets up to 2^45 - 1 ≈ 35 TiB). */
+export const transcriptSeq = (offset: number, index: number): number => offset * TranscriptLimits.maxLineEvents + index;
+
+/** Byte offset (or DB record index) part of a transcript cursor. */
+export const seqOffset = (seq: number): number => Math.floor(seq / TranscriptLimits.maxLineEvents);
+
+/** Event index within the line at seqOffset(seq). */
+export const seqIndex = (seq: number): number => seq % TranscriptLimits.maxLineEvents;
 
 /** One event of a transcript, made from its line alone. */
 export interface TranscriptEvent {
+  /** Cursor of this event when returned by transcript tailing; omitted in standalone frames. */
+  seq?: number;
   t: string;
   /** RFC 3339 (formatRFC3339); absent when unknown. */
   at?: string;
@@ -59,6 +79,46 @@ export interface TranscriptEvent {
   stopReason?: string;
   method?: string;
   params?: unknown;
+}
+
+/** One transcript requested by a tail call. */
+export interface TranscriptRef {
+  kind: string;
+  session: string;
+  /** Starting cursor (0 for start on forward read, or EOF on back read). */
+  from: number;
+  /** When true, reads the page immediately before `from` (or before EOF when `from === 0`). */
+  back?: boolean;
+}
+
+/** One page of a transcript returned by the machine's `tail` action. */
+export interface TranscriptTail {
+  kind: string;
+  session: string;
+  /** Opaque identity of the underlying transcript file/DB so clients reset when replaced. */
+  file?: string;
+  /** Cursor of the first event in `events` (or `from` when empty). */
+  first: number;
+  /** Cursor to resume forward reading from. */
+  next: number;
+  /** True when more events exist beyond this page in the requested direction. */
+  more?: boolean;
+  /** Count of lines or entries that could not be parsed. */
+  unknown?: number;
+  /** Session title derived from transcript metadata, if any. */
+  title?: string;
+  /** Error code when the transcript could not be read (never a path or prose). */
+  code?: string;
+  events: TranscriptEvent[];
+}
+
+export interface TailRequest {
+  refs: TranscriptRef[];
+  waitMs?: number;
+}
+
+export interface TailReply {
+  tails: TranscriptTail[];
 }
 
 /** The codes of a transcript's readers. */

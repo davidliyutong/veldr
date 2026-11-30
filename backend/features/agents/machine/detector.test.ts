@@ -544,3 +544,27 @@ test('the screen', async () => {
   await evs.none(150);
   expect(core.reads.length).toBe(reads);
 });
+
+test('strict ambiguity reports session_status ambiguous and recovers once resolved', async () => {
+  const clk = new FakeClock();
+  let mode: 'ambiguous' | 'resolved' = 'ambiguous';
+  let stampVal = 's1';
+  const r: SessionResolver = {
+    resolve: async () => null,
+    resolveStatus: async () =>
+      mode === 'ambiguous'
+        ? { status: 'ambiguous', found: null, reason: 'multiple_sessions' }
+        : { status: 'resolved', found: { id: 'ses_oc123456', source: SessionFrom.Start } },
+    stamp: async () => stampVal,
+  };
+  const { d, evs } = detector({ resolver: r, clock: clk });
+  d.resync([agentTerm('t1', 'opencode', 501, '/w')]);
+  want(await evs.next(), 'opencode', 'idle');
+  clk.advance(await clk.wait()); // startup grace
+  expect(await evs.next()).toEqual({ terminal: 't1', agent: 'opencode', status: 'idle', session_status: 'ambiguous' });
+  // Once disambiguated (stamp changed), detector sends the resolved session and drops session_status.
+  mode = 'resolved';
+  stampVal = 's2';
+  clk.advance(await clk.wait());
+  want(await evs.next(), 'opencode', 'idle', 'ses_oc123456', SessionFrom.Start);
+});

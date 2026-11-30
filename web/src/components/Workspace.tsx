@@ -6,6 +6,7 @@ import * as L from '../term/layout';
 import { actions, current, focusPaneInLayout, paneRects, paneTitle, tabLabel, tabName, tabStatus } from '../actions';
 import { withView } from '../state/panes';
 import { TerminalView } from './TerminalView';
+import { TerminalTabAgentIcon } from './terminalPreview/TerminalTabAgentIcon';
 import { PaneHeader } from './PaneHeader';
 import { CodeSlot } from './CodeLayer';
 import { FileTitle, LeafIcon, PluginPane, ViewTitle } from './PluginPane';
@@ -456,9 +457,11 @@ export function Workspace() {
                 />
               ) : tb.name ? (
                 <>
-                  {leafView && L.isPluginLeaf(leafView) && leafView.view.plugin === 'chat' && (
+                  {leafView && L.isPluginLeaf(leafView) && leafView.view.plugin === 'chat' ? (
                     <LeafIcon m={m} leaf={leafView} className="tab-kind" />
-                  )}
+                  ) : !leafView ? (
+                    <TerminalTabAgentIcon m={m} tab={tb} />
+                  ) : null}
                   <span className="tab-label ellipsis">{tb.name}</span>
                 </>
               ) : view ? (
@@ -487,7 +490,10 @@ export function Workspace() {
                   )}
                 </>
               ) : (
-                <span className="tab-label tab-num">{tabLabel(tb, i)}</span>
+                <>
+                  <TerminalTabAgentIcon m={m} tab={tb} />
+                  <span className="tab-label tab-num">{tabLabel(tb, i)}</span>
+                </>
               )}
               {count > 1 && <Columns2 className="tab-split" aria-label={t('workspace.paneCount', { n: count })} />}
               {tb.muted && <BellOff className="tab-muted" aria-label={t('workspace.muted')} />}

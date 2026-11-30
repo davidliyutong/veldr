@@ -402,6 +402,19 @@ export async function searchAgy(r: Resolver, s: Search, id: string): Promise<voi
   }
 }
 
+/** Locates an Antigravity main session's JSONL transcript at
+ * <agyDir>/brain/<id>/.system_generated/logs/transcript.jsonl, verified as a
+ * user-owned regular file strictly inside the resolved brain root. */
+export async function searchAgyTranscript(r: Resolver, s: Search, id: string): Promise<void> {
+  for (const d of r.agyDirs()) {
+    const root = await resolvedRoot(r, posix.join(d, 'brain'));
+    if (!root) continue;
+    const p = posix.join(root, id, '.system_generated', 'logs', 'transcript.jsonl');
+    await s.consider(r.files, root, p);
+    if (await r.files.lstat(p + '.zst')) s.compressed = true;
+  }
+}
+
 // --- Minimal protobuf wire decoder for trajectory_metadata_blob fallback ---
 
 function readVarint(b: Uint8Array, i: number): [number, number] | null {

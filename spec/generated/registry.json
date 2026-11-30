@@ -81,7 +81,17 @@
       "usageProvider": "opencode",
       "start": [
         "opencode"
-      ]
+      ],
+      "continueLatest": [
+        "opencode",
+        "--continue"
+      ],
+      "resumeById": [
+        "opencode",
+        "--session",
+        "{id}"
+      ],
+      "transcript": "opencode"
     },
     {
       "id": "kimi",
@@ -90,6 +100,16 @@
       "start": [
         "kimi"
       ],
+      "continueLatest": [
+        "kimi",
+        "--continue"
+      ],
+      "resumeById": [
+        "kimi",
+        "--session",
+        "{id}"
+      ],
+      "transcript": "kimi",
       "chat": {
         "adapter": "acp"
       }
@@ -101,6 +121,16 @@
       "start": [
         "grok"
       ],
+      "continueLatest": [
+        "grok",
+        "--continue"
+      ],
+      "resumeById": [
+        "grok",
+        "--resume",
+        "{id}"
+      ],
+      "transcript": "grok",
       "chat": {
         "adapter": "acp"
       }

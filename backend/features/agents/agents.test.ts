@@ -234,3 +234,58 @@ test('goQuery', () => {
     ['h', ''],
   ]);
 });
+
+const tail = async (tc: TestHub, m: string, q: string, signal?: AbortSignal) => {
+  const res = await tc.hub.fetch(new Request(`http://127.0.0.1:7780/api/m/${m}/p/agents/tail?${q}`, { signal }), {
+    remote: '127.0.0.1',
+    desktop: false,
+  });
+  return { status: res.status, body: await res.text(), cache: res.headers.get('Cache-Control') };
+};
+
+test('tail route validation, OpenCode ses_* support, and no-store responses', async () => {
+  const a: Agents = { calls: [] };
+  const tc = await setup(a);
+
+  for (const bad of [
+    '',
+    's=gemini~' + sid1 + '~0',
+    's=claude~../etc~0',
+    's=claude~' + sid1 + '~-1',
+    's=claude~' + sid1 + '~0~x',
+    's=claude~' + sid1 + '~0&wait=-5',
+  ]) {
+    const r = await tail(tc, 'box', bad);
+    expect([bad, r.status, code(r.body)]).toEqual([bad, 400, 'bad_request']);
+  }
+  // OpenCode ses_* ID is accepted for opencode, rejected for claude.
+  const badForClaude = await tail(tc, 'box', 's=claude~ses_abc12345~0~b');
+  expect([badForClaude.status, code(badForClaude.body)]).toEqual([400, 'bad_request']);
+  expect(a.calls).toEqual([]);
+
+  a.reply = () => ({
+    ok: true,
+    plugin: {
+      tails: [
+        {
+          kind: 'opencode',
+          session: 'ses_abc12345',
+          file: 'deadbeef01234567',
+          first: 0,
+          next: 2,
+          events: [{ seq: 0, t: 'user', content: [{ type: 'text', text: 'Hi' }] }],
+        },
+      ],
+    },
+  });
+  const ok = await tail(tc, 'box', 's=opencode~ses_abc12345~0~b');
+  expect(ok.status).toBe(200);
+  expect(ok.cache).toBe('no-store');
+  expect(JSON.parse(ok.body)).toMatchObject({
+    tails: [{ kind: 'opencode', session: 'ses_abc12345', first: 0, next: 2 }],
+  });
+  expect(a.calls[0]?.action).toBe('tail');
+  expect(a.calls[0]?.params).toEqual({
+    refs: [{ kind: 'opencode', session: 'ses_abc12345', from: 0, back: true }],
+  });
+});
