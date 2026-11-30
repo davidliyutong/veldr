@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
-import type { Ctx } from '#kernel/http/env.ts';
+import type { Client, Ctx } from '#kernel/http/env.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
 import { ManagedConfigRepo } from './managedConfig.ts';
 import { handleMcpJsonRpc } from './mcp.ts';
@@ -43,6 +43,17 @@ async function parseJson<S extends z.ZodType>(c: Ctx, schema: S, limit = MAX_SMA
     throw new Fail('bad_request', 400, r.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
   }
   return r.data;
+}
+
+/** Resolves whether a request may reach a connected Desktop browser bridge:
+ * built-in desktop app (`client === 'desktop'`), paired remote desktop hublink
+ * session (`env.deviceId` with `deviceClass === 'desktop'`), or a Node-relayed
+ * agent MCP call (`X-Collab-Node`). Plain WebUI browsers remain `'browser'`. */
+function effectiveBrowserClient(c: Ctx, nodeHeader = ''): Client {
+  if (c.var.client === 'desktop') return 'desktop';
+  if (c.env.deviceId && c.var.deviceClass === 'desktop') return 'desktop';
+  if (nodeHeader) return 'desktop';
+  return 'browser';
 }
 
 export interface CollabOptions {
@@ -219,7 +230,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const response = await handleMcpJsonRpc(service, raw, {
           sessionId: sessionHeader,
           ...(nodeHeader ? { verifiedNodeId: nodeHeader } : {}),
-          client: c.var.client,
+          client: effectiveBrowserClient(c, nodeHeader),
           signal: c.req.raw.signal,
         });
         if (response === null) return c.body(null, 204);
@@ -402,13 +413,13 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // 9. P9 Browser CDP Takeover & Re-authorization
       api.get('/browser/:viewId/status', async (c) => {
         const viewId = c.req.param('viewId');
-        const status = await service.getBrowserTakeoverStatus(viewId, c.var.client, c.req.raw.signal);
+        const status = await service.getBrowserTakeoverStatus(viewId, effectiveBrowserClient(c), c.req.raw.signal);
         return c.json(status);
       });
 
       api.post('/browser/:viewId/takeover', ctx.mutating('browser_takeover'), async (c) => {
         const viewId = c.req.param('viewId');
-        const status = await service.takeOverBrowserView(viewId, c.var.client, c.req.raw.signal);
+        const status = await service.takeOverBrowserView(viewId, effectiveBrowserClient(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
         return c.json(status);
@@ -416,7 +427,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       api.post('/browser/:viewId/reauthorize', ctx.mutating('browser_reauthorize'), async (c) => {
         const viewId = c.req.param('viewId');
-        const status = await service.reauthorizeBrowserView(viewId, c.var.client, c.req.raw.signal);
+        const status = await service.reauthorizeBrowserView(viewId, effectiveBrowserClient(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
         return c.json(status);

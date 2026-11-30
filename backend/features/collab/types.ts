@@ -315,14 +315,20 @@ export interface BrowserReadResult {
 /** Desktop browser extractor bridge hook.
  * Returns `unavailable` when desktop is offline and `unsupported` in browser WebUI. */
 export interface BrowserExtractorBridge {
-  listViews(ctx: { client: 'desktop' | 'browser'; nodeId?: string; workspaceId?: string; signal?: AbortSignal }): Promise<{
+  listViews(ctx: {
+    client: 'desktop' | 'browser';
+    viaNode?: boolean;
+    nodeId?: string;
+    workspaceId?: string;
+    signal?: AbortSignal;
+  }): Promise<{
     status: 'ok' | 'unavailable' | 'unsupported';
     code?: 'unavailable' | 'unsupported';
     views: BrowserViewInfo[];
   }>;
   readView(
     viewId: string,
-    ctx: { client: 'desktop' | 'browser'; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
   ): Promise<BrowserReadResult>;
 }
 
@@ -391,13 +397,19 @@ export interface BrowserTakeoverEvent {
 export interface BrowserCdpBridge {
   act(
     req: BrowserCdpActionRequest,
-    ctx: { client: 'desktop' | 'browser'; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
   ): Promise<BrowserCdpActionResult>;
   takeOver(
     viewId: string,
-    ctx: { client: 'desktop' | 'browser'; reason?: 'explicit' | 'user_input'; signal?: AbortSignal },
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; reason?: 'explicit' | 'user_input'; signal?: AbortSignal },
   ): Promise<BrowserTakeoverStatus>;
-  reauthorize(viewId: string, ctx: { client: 'desktop' | 'browser'; signal?: AbortSignal }): Promise<BrowserTakeoverStatus>;
-  takeoverStatus(viewId: string, ctx: { client: 'desktop' | 'browser'; signal?: AbortSignal }): Promise<BrowserTakeoverStatus>;
+  reauthorize(
+    viewId: string,
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; signal?: AbortSignal },
+  ): Promise<BrowserTakeoverStatus>;
+  takeoverStatus(
+    viewId: string,
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; signal?: AbortSignal },
+  ): Promise<BrowserTakeoverStatus>;
   onTakeoverEvent?(listener: (ev: BrowserTakeoverEvent) => void): () => void;
 }

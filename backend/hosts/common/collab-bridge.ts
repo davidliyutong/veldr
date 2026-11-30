@@ -363,6 +363,8 @@ export function buildCollabDesktopBrowserBridge(
     });
   };
 
+  const isPlainWebUi = (ctx: { client: 'desktop' | 'browser'; viaNode?: boolean }): boolean => ctx.client === 'browser' && !ctx.viaNode;
+
   return {
     attachTransport,
     detachTransport,
@@ -370,7 +372,7 @@ export function buildCollabDesktopBrowserBridge(
     transportKind: () => (current && current.connected ? current.transportKind : null),
 
     async listViews(ctx) {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', views: [] };
       }
       if (!current || !current.connected) {
@@ -398,7 +400,7 @@ export function buildCollabDesktopBrowserBridge(
     },
 
     async readView(viewId, ctx): Promise<BrowserReadResult> {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return {
           status: 'unsupported',
           code: 'unsupported',
@@ -427,7 +429,7 @@ export function buildCollabDesktopBrowserBridge(
     },
 
     async act(req, ctx): Promise<BrowserCdpActionResult> {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return {
           status: 'unsupported',
           code: 'unsupported',
@@ -478,7 +480,7 @@ export function buildCollabDesktopBrowserBridge(
     },
 
     async takeOver(viewId, ctx): Promise<BrowserTakeoverStatus> {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
       if (!current || !current.connected) {
@@ -492,7 +494,7 @@ export function buildCollabDesktopBrowserBridge(
     },
 
     async reauthorize(viewId, ctx): Promise<BrowserTakeoverStatus> {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
       if (!current || !current.connected) {
@@ -506,7 +508,7 @@ export function buildCollabDesktopBrowserBridge(
     },
 
     async takeoverStatus(viewId, ctx): Promise<BrowserTakeoverStatus> {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
       if (!current || !current.connected) {

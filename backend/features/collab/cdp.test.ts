@@ -97,12 +97,18 @@ function makeCdpTestHub(
     feature.service()?.store.close();
   });
 
-  const req = (path: string, init: RequestInit = {}, peer: { desktop?: boolean; user?: string } = { desktop: true }) => {
+  const req = (
+    path: string,
+    init: RequestInit = {},
+    peer: { desktop?: boolean; user?: string; deviceId?: string; deviceClass?: 'desktop' | 'mobile' } = { desktop: true },
+  ) => {
     const headers = new Headers(init.headers);
     if (peer.user) headers.set('x-user', peer.user);
     return hub.fetch(new Request(`http://127.0.0.1${path}`, { ...init, headers }), {
       remote: '127.0.0.1',
       desktop: peer.desktop ?? true,
+      ...(peer.deviceId ? { deviceId: peer.deviceId } : {}),
+      ...(peer.deviceClass ? { deviceClass: peer.deviceClass } : {}),
     });
   };
 
@@ -110,7 +116,7 @@ function makeCdpTestHub(
     sessionId: string,
     name: string,
     args: Record<string, unknown> = {},
-    peer: { desktop?: boolean; nodeHeader?: string } = { desktop: true },
+    peer: { desktop?: boolean; nodeHeader?: string; deviceId?: string; deviceClass?: 'desktop' | 'mobile' } = { desktop: true },
   ) => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -124,7 +130,11 @@ function makeCdpTestHub(
         headers,
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
       },
-      { desktop: peer.desktop ?? true },
+      {
+        desktop: peer.desktop ?? true,
+        ...(peer.deviceId ? { deviceId: peer.deviceId } : {}),
+        ...(peer.deviceClass ? { deviceClass: peer.deviceClass } : {}),
+      },
     );
     const json = (await r.json()) as {
       result?: { isError?: boolean; content: Array<{ text: string }>; structuredContent?: unknown };
@@ -779,5 +789,289 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     parent.send({ t: 'stop' });
     parent.close();
+  });
+
+  test('standalone remote Hub (desktop: false) routes Node-relayed MCP and paired remote desktop takeover calls over hublink while keeping WebUI unsupported', async () => {
+    const respListeners = new Set<(res: DesktopRpcResponse) => void>();
+    const eventListeners = new Set<(ev: DesktopRpcEvent) => void>();
+    const disconnectListeners = new Set<() => void>();
+    let connected = true;
+    const views = new Map<string, { url: string; title: string; takenOver: boolean }>([
+      ['bv_remote', { url: 'https://docs.example.com/remote', title: 'Remote Docs', takenOver: false }],
+    ]);
+
+    const makeChannel = (): DesktopControlChannel => ({
+      get connected() {
+        return connected;
+      },
+      transportKind: 'hublink',
+      sendRpc(req) {
+        queueMicrotask(() => {
+          const viewId = String(req.params.viewId ?? '');
+          const v = views.get(viewId);
+          if (req.method === 'browser.list') {
+            for (const fn of respListeners) {
+              fn({
+                id: req.id,
+                ok: true,
+                result: {
+                  status: 'ok',
+                  views: [...views.entries()].map(([id, item]) => ({ viewId: id, url: item.url, title: item.title })),
+                },
+              });
+            }
+            return;
+          }
+          if (req.method === 'browser.read') {
+            for (const fn of respListeners) {
+              fn({
+                id: req.id,
+                ok: true,
+                result: v
+                  ? {
+                      status: 'ok',
+                      viewId,
+                      url: v.url,
+                      title: v.title,
+                      text: 'Remote guide content',
+                      headings: ['Remote Docs'],
+                      links: [],
+                      elements: [],
+                    }
+                  : { status: 'unavailable', code: 'not_found' },
+              });
+            }
+            return;
+          }
+          if (req.method === 'browser.act') {
+            const action = String(req.params.action ?? '');
+            for (const fn of respListeners) {
+              fn({
+                id: req.id,
+                ok: true,
+                result: v
+                  ? v.takenOver
+                    ? { status: 'user_takeover', code: 'user_takeover', viewId, action }
+                    : { status: 'ok', viewId, action, data: { url: v.url, ok: true } }
+                  : { status: 'error', code: 'not_found', viewId, action },
+              });
+            }
+            return;
+          }
+          if (req.method === 'browser.takeover') {
+            if (v) v.takenOver = true;
+            for (const fn of respListeners)
+              fn({ id: req.id, ok: true, result: { status: 'ok', viewId, takenOver: true, reason: 'explicit' } });
+            return;
+          }
+          if (req.method === 'browser.reauthorize') {
+            if (v) v.takenOver = false;
+            for (const fn of respListeners) fn({ id: req.id, ok: true, result: { status: 'ok', viewId, takenOver: false } });
+            return;
+          }
+          if (req.method === 'browser.takeoverStatus') {
+            for (const fn of respListeners)
+              fn({ id: req.id, ok: true, result: { status: 'ok', viewId, takenOver: Boolean(v?.takenOver) } });
+            return;
+          }
+          for (const fn of respListeners) fn({ id: req.id, ok: true, result: {} });
+        });
+      },
+      onRpcResponse(fn) {
+        respListeners.add(fn);
+        return () => respListeners.delete(fn);
+      },
+      onEvent(fn) {
+        eventListeners.add(fn);
+        return () => eventListeners.delete(fn);
+      },
+      onDisconnect(fn) {
+        disconnectListeners.add(fn);
+        return () => disconnectListeners.delete(fn);
+      },
+    });
+
+    const bridge = buildCollabDesktopBrowserBridge(makeChannel());
+    const { service, req, mcp } = makeCdpTestHub({ browser: bridge, browserCdp: bridge });
+    service.setWorkspace('gpu', 'ws_r', { mcpEnabled: true });
+    service.registerSession({ sessionId: 'agent_r', nodeId: 'gpu', workspaceId: 'ws_r', agentKind: 'claude', cwd: '/work' });
+
+    // 1. Node-relayed MCP calls on a standalone remote Hub (`desktop: false` + `X-Collab-Node`) succeed over hublink!
+    const remoteNodeRelay = createNodeCollabMcpRelay({
+      nodeId: 'gpu',
+      async forwardToHub(payload, meta) {
+        const res = await req(
+          '/api/p/collab/mcp',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-collab-session': meta.sessionId,
+              'x-collab-node': meta.nodeId,
+            },
+            body: JSON.stringify(payload),
+          },
+          { desktop: false },
+        );
+        return res.json();
+      },
+    });
+
+    const callRemote = async (name: string, args: Record<string, unknown> = {}) => {
+      const rpc = (await remoteNodeRelay.call('agent_r', {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      return { isError: Boolean(rpc.result.isError), body: JSON.parse(rpc.result.content[0]!.text) };
+    };
+
+    const listed = await callRemote('list_browser');
+    expect(listed.isError).toBe(false);
+    expect(listed.body.status).toBe('ok');
+    expect(listed.body.views[0].viewId).toBe('bv_remote');
+
+    const read = await callRemote('read_browser', { viewId: 'bv_remote' });
+    expect(read.isError).toBe(false);
+    expect(read.body).toMatchObject({ status: 'ok', viewId: 'bv_remote', text: 'Remote guide content' });
+
+    const actPromise = callRemote('browser_act', { viewId: 'bv_remote', action: 'snapshot' });
+    await Bun.sleep(20);
+    service.approvals.resolve(service.approvals.list({ pendingOnly: true })[0]!.id, 'approve', 'paired-desktop');
+    const actRes = await actPromise;
+    expect(actRes.isError).toBe(false);
+    expect(actRes.body).toMatchObject({ status: 'ok', viewId: 'bv_remote', action: 'snapshot' });
+
+    // 2. Paired remote Desktop session (`desktop: false`, `deviceId`, `deviceClass: 'desktop'`) reaches takeover routes!
+    const pairedPeer = { desktop: false, deviceId: 'dev_desktop_1', deviceClass: 'desktop' as const };
+    const stOk = await req('/api/p/collab/browser/bv_remote/status', {}, pairedPeer);
+    expect(stOk.status).toBe(200);
+    expect(await stOk.json()).toMatchObject({ status: 'ok', viewId: 'bv_remote', takenOver: false });
+
+    const takeOk = await req('/api/p/collab/browser/bv_remote/takeover', { method: 'POST' }, pairedPeer);
+    expect(takeOk.status).toBe(200);
+    expect(await takeOk.json()).toMatchObject({ status: 'ok', viewId: 'bv_remote', takenOver: true });
+
+    const reauthOk = await req('/api/p/collab/browser/bv_remote/reauthorize', { method: 'POST' }, pairedPeer);
+    expect(reauthOk.status).toBe(200);
+    expect(await reauthOk.json()).toMatchObject({ status: 'ok', viewId: 'bv_remote', takenOver: false });
+
+    // 3. Plain WebUI browser (`desktop: false`, no `deviceId`, no `X-Collab-Node`) STILL gets `unsupported` even when hublink is online!
+    const webList = await mcp('agent_r', 'list_browser', {}, { desktop: false });
+    expect(webList.isError).toBe(false);
+    expect(webList.body).toMatchObject({ status: 'unsupported', code: 'unsupported' });
+
+    const webRead = await mcp('agent_r', 'read_browser', { viewId: 'bv_remote' }, { desktop: false });
+    expect(webRead.isError).toBe(false);
+    expect(webRead.body).toMatchObject({ status: 'unsupported', code: 'unsupported' });
+
+    const webStatus = await req('/api/p/collab/browser/bv_remote/status', {}, { desktop: false });
+    expect(await webStatus.json()).toMatchObject({ status: 'unsupported', code: 'unsupported' });
+
+    // 4. When hublink Desktop disconnects: Node-relayed & paired remote desktop receive `unavailable`, while plain WebUI stays `unsupported`!
+    connected = false;
+    for (const fn of [...disconnectListeners]) fn();
+
+    const offlineNodeRead = await callRemote('read_browser', { viewId: 'bv_remote' });
+    expect(offlineNodeRead.body).toMatchObject({ status: 'unavailable', code: 'unavailable' });
+
+    const offlinePairedStatus = await req('/api/p/collab/browser/bv_remote/status', {}, pairedPeer);
+    expect(await offlinePairedStatus.json()).toMatchObject({ status: 'unavailable', code: 'unavailable' });
+
+    const offlineWebStatus = await req('/api/p/collab/browser/bv_remote/status', {}, { desktop: false });
+    expect(await offlineWebStatus.json()).toMatchObject({ status: 'unsupported', code: 'unsupported' });
+  });
+
+  test('POST /browser/:viewId/reauthorize preserves active takeover lockout when Desktop is offline or caller is plain WebUI', async () => {
+    const respListeners = new Set<(res: DesktopRpcResponse) => void>();
+    const eventListeners = new Set<(ev: DesktopRpcEvent) => void>();
+    const disconnectListeners = new Set<() => void>();
+    let connected = true;
+    let desktopTakenOver = false;
+
+    const makeChannel = (): DesktopControlChannel => ({
+      get connected() {
+        return connected;
+      },
+      transportKind: 'hublink',
+      sendRpc(req) {
+        queueMicrotask(() => {
+          const viewId = String(req.params.viewId ?? '');
+          if (req.method === 'browser.takeover') {
+            desktopTakenOver = true;
+            for (const fn of respListeners)
+              fn({ id: req.id, ok: true, result: { status: 'ok', viewId, takenOver: true, reason: 'explicit' } });
+            return;
+          }
+          if (req.method === 'browser.reauthorize') {
+            desktopTakenOver = false;
+            for (const fn of respListeners) fn({ id: req.id, ok: true, result: { status: 'ok', viewId, takenOver: false } });
+            return;
+          }
+          if (req.method === 'browser.takeoverStatus') {
+            for (const fn of respListeners) fn({ id: req.id, ok: true, result: { status: 'ok', viewId, takenOver: desktopTakenOver } });
+            return;
+          }
+          for (const fn of respListeners)
+            fn({ id: req.id, ok: true, result: { status: 'ok', viewId, action: String(req.params.action ?? '') } });
+        });
+      },
+      onRpcResponse(fn) {
+        respListeners.add(fn);
+        return () => respListeners.delete(fn);
+      },
+      onEvent(fn) {
+        eventListeners.add(fn);
+        return () => eventListeners.delete(fn);
+      },
+      onDisconnect(fn) {
+        disconnectListeners.add(fn);
+        return () => disconnectListeners.delete(fn);
+      },
+    });
+
+    const bridge = buildCollabDesktopBrowserBridge(makeChannel());
+    const { service, req, mcp } = makeCdpTestHub({ browser: bridge, browserCdp: bridge });
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    service.registerSession({ sessionId: 's_lock', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+
+    // Lock the view via explicit takeover.
+    const takeRes = await req('/api/p/collab/browser/bv_lock/takeover', { method: 'POST' }, { desktop: true });
+    expect(await takeRes.json()).toMatchObject({ status: 'ok', viewId: 'bv_lock', takenOver: true });
+
+    // 1. Plain WebUI `/reauthorize` returns `unsupported` and MUST NOT clear the backend takeover lock!
+    const webReauth = await req('/api/p/collab/browser/bv_lock/reauthorize', { method: 'POST' }, { desktop: false });
+    expect(webReauth.status).toBe(200);
+    expect(await webReauth.json()).toMatchObject({ status: 'unsupported', code: 'unsupported', viewId: 'bv_lock', takenOver: true });
+
+    const stillLocked1 = await mcp('s_lock', 'browser_act', { viewId: 'bv_lock', action: 'snapshot' }, { desktop: true });
+    expect(stillLocked1.body).toMatchObject({ status: 'user_takeover', code: 'user_takeover' });
+
+    // 2. Disconnect Desktop -> `/reauthorize` from desktop returns `unavailable` and MUST NOT clear the backend takeover lock!
+    connected = false;
+    for (const fn of [...disconnectListeners]) fn();
+
+    const offlineReauth = await req('/api/p/collab/browser/bv_lock/reauthorize', { method: 'POST' }, { desktop: true });
+    expect(offlineReauth.status).toBe(200);
+    expect(await offlineReauth.json()).toMatchObject({ status: 'unavailable', code: 'unavailable', viewId: 'bv_lock', takenOver: true });
+
+    const offlineStatus = await req('/api/p/collab/browser/bv_lock/status', {}, { desktop: true });
+    expect(await offlineStatus.json()).toMatchObject({ status: 'unavailable', viewId: 'bv_lock', takenOver: true });
+
+    const stillLocked2 = await mcp('s_lock', 'browser_act', { viewId: 'bv_lock', action: 'snapshot' }, { desktop: true });
+    expect(stillLocked2.body).toMatchObject({ status: 'user_takeover', code: 'user_takeover' });
+
+    // 3. Reconnect Desktop -> `/reauthorize` succeeds (`status: 'ok'`) and clears the lock!
+    connected = true;
+    bridge.attachTransport(makeChannel());
+    const okReauth = await req(
+      '/api/p/collab/browser/bv_lock/reauthorize',
+      { method: 'POST' },
+      { desktop: false, deviceId: 'dev_desktop_1', deviceClass: 'desktop' },
+    );
+    expect(okReauth.status).toBe(200);
+    expect(await okReauth.json()).toMatchObject({ status: 'ok', viewId: 'bv_lock', takenOver: false });
+    expect(desktopTakenOver).toBe(false);
   });
 });

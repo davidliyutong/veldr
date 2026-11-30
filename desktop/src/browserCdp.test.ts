@@ -18,16 +18,24 @@ import type { WindowOpenHandlerResponse } from 'electron';
 import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse } from '../../backend/hosts/desktop/bridge';
 import { APP_NAME, APP_SLUG } from '../../web/src/brand';
 import type { ViewRect } from '../../web/src/host/contract';
-import { BrowserCdpController, CDP_PROTOCOL_VERSION, MAX_SCREENSHOT_BYTES, type CdpTakeoverEvent } from './browserCdp';
+import {
+  BrowserCdpController,
+  CDP_PROTOCOL_VERSION,
+  MAX_SCREENSHOT_BYTES,
+  type BrowserCdpHostLike,
+  type CdpTakeoverEvent,
+} from './browserCdp';
 import { BrowserExtractor, EXTRACTOR_ISOLATED_WORLD_ID, MAX_EXTRACTED_TEXT_BYTES, READ_BROWSER_EXTRACTOR_SCRIPT } from './browserExtractor';
 import {
   BrowserHost,
+  type BrowserHostAutomationEvent,
   type BrowserHostWindowLike,
   type BrowserScriptSource,
   type BrowserSessionLike,
   type BrowserWebContentsLike,
   type BrowserWebContentsViewLike,
   type CreateBrowserViewOptions,
+  type TrackedBrowserViewHandle,
 } from './browserHost';
 import { BROWSER_RPC_METHODS, BROWSER_TAKEOVER_EVENT, DesktopBrowserBridge } from './hubBridge';
 import { APP_ORIGIN } from './origin';
@@ -930,5 +938,106 @@ test('DesktopBrowserBridge dispatches list/read/act/takeover/reauthorize/cancel 
     bridge.dispose();
     cdp.dispose();
     host.dispose();
+  }
+});
+
+test('concurrent act() calls on a frozen view serialize via startingOps/activeOps without racing on debugger attach/detach', async () => {
+  const wc = new FakeWebContents(true);
+  wc.url = 'https://example.com/frozen';
+  wc.title = 'Frozen Page';
+  wc.debugger.handler = (method) => {
+    if (method === 'Page.captureScreenshot') {
+      return { data: Buffer.from('frozen-shot').toString('base64') };
+    }
+    return {};
+  };
+
+  let viewState: 'frozen' | 'loaded' = 'frozen';
+  let unfreezeCalls = 0;
+  let resolveUnfreeze!: () => void;
+  let unfreezePending = new Promise<void>((r) => {
+    resolveUnfreeze = r;
+  });
+  const automationListeners = new Set<(ev: BrowserHostAutomationEvent) => void>();
+
+  const mockHost: BrowserCdpHostLike = {
+    listViews: () => [
+      {
+        viewId: 'bv_frozen',
+        windowId: 'main',
+        url: wc.url,
+        title: wc.title,
+        state: viewState,
+        isApp: false,
+        visible: false,
+        hasLiveView: true,
+      },
+    ],
+    getTrackedView(viewId: string): TrackedBrowserViewHandle | undefined {
+      if (viewId !== 'bv_frozen') return undefined;
+      return {
+        viewId: 'bv_frozen',
+        windowId: 'main',
+        url: wc.url,
+        title: wc.title,
+        state: viewState,
+        isApp: false,
+        visible: false,
+        hasLiveView: true,
+        webContents: wc,
+        async ensureUnfrozen() {
+          unfreezeCalls++;
+          // Mirror BrowserHost.unfreezeEntry: state flips to 'loaded' synchronously
+          // before the async debugger unfreeze finishes!
+          viewState = 'loaded';
+          await unfreezePending;
+        },
+      };
+    },
+    onAutomationEvent(listener) {
+      automationListeners.add(listener);
+      return () => automationListeners.delete(listener);
+    },
+  };
+
+  const cdp = new BrowserCdpController({ host: mockHost, origin: APP_ORIGIN, actionTimeoutMs: 2000 });
+  try {
+    // Launch two concurrent act() calls while the view is frozen.
+    const first = cdp.act('bv_frozen', 'screenshot', { format: 'png' });
+    const second = cdp.act('bv_frozen', 'screenshot', { format: 'png' });
+
+    // Second call MUST fail immediately with view_busy while first is awaiting ensureUnfrozen().
+    const secondRes = await second;
+    assert.equal(secondRes.status, 'error');
+    assert.equal(secondRes.code, 'view_busy');
+    assert.equal(unfreezeCalls, 1);
+    assert.equal(wc.debugger.attachVersions.length, 0);
+
+    // Finish unfreeze -> first call attaches once, completes, and detaches cleanly.
+    resolveUnfreeze();
+    const firstRes = await first;
+    assert.equal(firstRes.status, 'ok');
+    assert.equal(firstRes.data?.format, 'png');
+    assert.equal(wc.debugger.attachVersions.length, 1);
+    assert.equal(wc.debugger.detachCount, 1);
+    assert.equal(wc.debugger.isAttached(), false);
+
+    // Also verify user input arriving during ensureUnfrozen() aborts before attaching debugger!
+    viewState = 'frozen';
+    unfreezePending = new Promise<void>((r) => {
+      resolveUnfreeze = r;
+    });
+    const third = cdp.act('bv_frozen', 'screenshot', { format: 'png' });
+    for (const fn of automationListeners) {
+      fn({ kind: 'before_input', viewId: 'bv_frozen', inputType: 'keyDown', key: 'Escape', code: 'Escape' });
+    }
+    resolveUnfreeze();
+    const thirdRes = await third;
+    assert.equal(thirdRes.status, 'user_takeover');
+    assert.equal(thirdRes.code, 'user_takeover');
+    assert.equal(wc.debugger.attachVersions.length, 1);
+    assert.equal(wc.debugger.isAttached(), false);
+  } finally {
+    cdp.dispose();
   }
 });

@@ -420,6 +420,8 @@ export class BrowserCdpController {
   private readonly defaultActionTimeoutMs: number;
   private readonly waitPollIntervalMs: number;
   private readonly activeOps = new Map<string, ActiveCdpOp>();
+  /** Views currently unfreezing/starting an `act()` call (prevents concurrent race before `activeOps` is registered). */
+  private readonly startingOps = new Set<string>();
   private readonly takenOver = new Map<string, CdpTakeoverState>();
   /** Views that have been operated by an agent (or explicitly re-authorized), so
    * subsequent real user pointer/keyboard input triggers immediate takeover. */
@@ -456,6 +458,7 @@ export class BrowserCdpController {
 
   private handleHostEvent(ev: BrowserHostAutomationEvent): void {
     if (ev.kind === 'view_destroyed') {
+      this.startingOps.delete(ev.viewId);
       const active = this.activeOps.get(ev.viewId);
       if (active) {
         this.activeOps.delete(ev.viewId);
@@ -472,7 +475,7 @@ export class BrowserCdpController {
     }
 
     if (ev.kind === 'devtools_opened') {
-      if (this.activeOps.has(ev.viewId) || this.agentControlledViews.has(ev.viewId)) {
+      if (this.activeOps.has(ev.viewId) || this.startingOps.has(ev.viewId) || this.agentControlledViews.has(ev.viewId)) {
         this.takeOver(ev.viewId, 'devtools');
       }
       return;
@@ -482,7 +485,7 @@ export class BrowserCdpController {
       if (!USER_KEY_EVENTS.has(ev.inputType)) return;
       const syntheticKind: SyntheticInputKind = ev.inputType === 'char' ? 'char' : 'keyDown';
       if (this.consumeExpectedSynthetic(ev.viewId, syntheticKind, ev.key)) return;
-      if (this.activeOps.has(ev.viewId) || this.agentControlledViews.has(ev.viewId)) {
+      if (this.activeOps.has(ev.viewId) || this.startingOps.has(ev.viewId) || this.agentControlledViews.has(ev.viewId)) {
         this.takeOver(ev.viewId, 'user_input');
       }
       return;
@@ -495,7 +498,7 @@ export class BrowserCdpController {
           ? (ev.inputType as SyntheticInputKind)
           : undefined;
       if (syntheticKind && this.consumeExpectedSynthetic(ev.viewId, syntheticKind)) return;
-      if (this.activeOps.has(ev.viewId) || this.agentControlledViews.has(ev.viewId)) {
+      if (this.activeOps.has(ev.viewId) || this.startingOps.has(ev.viewId) || this.agentControlledViews.has(ev.viewId)) {
         this.takeOver(ev.viewId, 'user_input');
       }
     }
@@ -565,10 +568,18 @@ export class BrowserCdpController {
   /** Clears a user-takeover lockout after explicit user re-authorization. */
   reauthorize(viewId: string): CdpTakeoverStatusResult {
     const tracked = this.opts.host.getTrackedView(viewId);
-    const wasLocked = this.takenOver.delete(viewId);
     if (!tracked) {
-      return { status: 'unavailable', code: 'not_found', viewId, takenOver: false };
+      const lock = this.takenOver.get(viewId);
+      return {
+        status: 'unavailable',
+        code: 'not_found',
+        viewId,
+        takenOver: Boolean(lock?.takenOver),
+        ...(lock?.reason ? { reason: lock.reason } : {}),
+        ...(lock?.takenOverAt !== undefined ? { takenOverAt: lock.takenOverAt } : {}),
+      };
     }
+    const wasLocked = this.takenOver.delete(viewId);
     if (wasLocked) {
       this.emitEvent({ kind: 'takeover_cleared', viewId, reason: 'reauthorized', at: this.now() });
     }
@@ -661,7 +672,7 @@ export class BrowserCdpController {
         action,
       };
     }
-    if (this.activeOps.has(viewId)) {
+    if (this.activeOps.has(viewId) || this.startingOps.has(viewId)) {
       return {
         status: 'error',
         code: 'view_busy',
@@ -670,61 +681,90 @@ export class BrowserCdpController {
         action,
       };
     }
-    if (tracked.state === 'frozen') {
-      await tracked.ensureUnfrozen();
-    }
-    // Re-check lockout and live WebContents after potential async unfreeze.
-    if (this.takenOver.get(viewId)?.takenOver) {
-      return {
-        status: 'user_takeover',
-        code: 'user_takeover',
-        message: 'user took control of browser view; re-authorization required',
+
+    this.startingOps.add(viewId);
+    let wc: BrowserWebContentsLike | undefined;
+    let op: ActiveCdpOp;
+    let opAbort: AbortController;
+    let requestedTimeout: number;
+    try {
+      if (tracked.state === 'frozen') {
+        try {
+          await tracked.ensureUnfrozen();
+        } catch (err) {
+          return {
+            status: 'error',
+            code: 'action_failed',
+            message: err instanceof Error ? err.message : 'failed to unfreeze browser view',
+            viewId,
+            action,
+          };
+        }
+      }
+      // Re-check busy, lockout, and live WebContents after potential async unfreeze.
+      if (this.activeOps.has(viewId)) {
+        return {
+          status: 'error',
+          code: 'view_busy',
+          message: 'another CDP action is already running on this view',
+          viewId,
+          action,
+        };
+      }
+      if (this.takenOver.get(viewId)?.takenOver) {
+        return {
+          status: 'user_takeover',
+          code: 'user_takeover',
+          message: 'user took control of browser view; re-authorization required',
+          viewId,
+          action,
+        };
+      }
+      const fresh = this.opts.host.getTrackedView(viewId);
+      wc = fresh?.webContents;
+      if (!fresh || !wc || wc.isDestroyed()) {
+        return {
+          status: 'error',
+          code: 'not_found',
+          message: 'browser view has no live WebContents',
+          viewId,
+          action,
+        };
+      }
+
+      // Refuse automation on any view currently showing an unsafe or Hub origin.
+      const currentUrl = wc.getURL() || fresh.url;
+      if (currentUrl && !safeWebUrl(currentUrl, this.opts.origin)) {
+        return {
+          status: 'error',
+          code: 'invalid_url',
+          message: 'refused automation on unsafe or Hub-origin view',
+          viewId,
+          action,
+        };
+      }
+
+      requestedTimeout =
+        action === 'wait_for_selector' && typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs)
+          ? Math.min(MAX_CDP_WAIT_TIMEOUT_MS, Math.max(50, Math.round(params.timeoutMs)))
+          : typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
+            ? Math.min(MAX_CDP_ACTION_TIMEOUT_MS, Math.max(50, Math.round(opts.timeoutMs)))
+            : this.defaultActionTimeoutMs;
+
+      opAbort = new AbortController();
+      op = {
         viewId,
         action,
+        wc,
+        abortController: opAbort,
+        expectedSynthetic: new Map(),
       };
+      this.activeOps.set(viewId, op);
+      this.agentControlledViews.add(viewId);
+      this.opts.host.setAutomationActive?.(viewId, true);
+    } finally {
+      this.startingOps.delete(viewId);
     }
-    const fresh = this.opts.host.getTrackedView(viewId);
-    const wc = fresh?.webContents;
-    if (!fresh || !wc || wc.isDestroyed()) {
-      return {
-        status: 'error',
-        code: 'not_found',
-        message: 'browser view has no live WebContents',
-        viewId,
-        action,
-      };
-    }
-
-    // Refuse automation on any view currently showing an unsafe or Hub origin.
-    const currentUrl = wc.getURL() || fresh.url;
-    if (currentUrl && !safeWebUrl(currentUrl, this.opts.origin)) {
-      return {
-        status: 'error',
-        code: 'invalid_url',
-        message: 'refused automation on unsafe or Hub-origin view',
-        viewId,
-        action,
-      };
-    }
-
-    const requestedTimeout =
-      action === 'wait_for_selector' && typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs)
-        ? Math.min(MAX_CDP_WAIT_TIMEOUT_MS, Math.max(50, Math.round(params.timeoutMs)))
-        : typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
-          ? Math.min(MAX_CDP_ACTION_TIMEOUT_MS, Math.max(50, Math.round(opts.timeoutMs)))
-          : this.defaultActionTimeoutMs;
-
-    const opAbort = new AbortController();
-    const op: ActiveCdpOp = {
-      viewId,
-      action,
-      wc,
-      abortController: opAbort,
-      expectedSynthetic: new Map(),
-    };
-    this.activeOps.set(viewId, op);
-    this.agentControlledViews.add(viewId);
-    this.opts.host.setAutomationActive?.(viewId, true);
 
     const onExternalAbort = () => {
       opAbort.abort(opts?.signal?.reason ?? new CdpOpError('action_failed', 'operation aborted'));
@@ -808,6 +848,7 @@ export class BrowserCdpController {
       this.detachSafely(op.wc);
       this.opts.host.setAutomationActive?.(viewId, false);
     }
+    this.startingOps.clear();
     this.takenOver.clear();
     this.agentControlledViews.clear();
     this.snapshotRefs.clear();

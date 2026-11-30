@@ -275,18 +275,19 @@ export function sanitizeBrowserCdpResult(result: BrowserCdpActionResult): Browse
 }
 
 /** Default bridge when no desktop extractor is attached:
- * - browser WebUI -> `unsupported` (cross-origin iframe cannot be read)
- * - desktop/remote when offline -> `unavailable` */
+ * - plain browser WebUI -> `unsupported` (cross-origin iframe cannot be read)
+ * - desktop/remote/Node-relayed when offline -> `unavailable` */
 export function defaultBrowserExtractorBridge(): BrowserExtractorBridge {
+  const isPlainWebUi = (ctx: { client: 'desktop' | 'browser'; viaNode?: boolean }) => ctx.client === 'browser' && !ctx.viaNode;
   return {
     async listViews(ctx) {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', views: [] };
       }
       return { status: 'unavailable', code: 'unavailable', views: [] };
     },
     async readView(_viewId, ctx) {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return {
           status: 'unsupported',
           code: 'unsupported',
@@ -303,12 +304,13 @@ export function defaultBrowserExtractorBridge(): BrowserExtractorBridge {
 }
 
 /** Default CDP automation bridge when no desktop client is attached:
- * - browser WebUI -> `unsupported`
- * - desktop/remote when offline -> `unavailable` */
+ * - plain browser WebUI -> `unsupported`
+ * - desktop/remote/Node-relayed when offline -> `unavailable` */
 export function defaultBrowserCdpBridge(): BrowserCdpBridge {
+  const isPlainWebUi = (ctx: { client: 'desktop' | 'browser'; viaNode?: boolean }) => ctx.client === 'browser' && !ctx.viaNode;
   return {
     async act(req, ctx) {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return {
           status: 'unsupported',
           code: 'unsupported',
@@ -326,19 +328,19 @@ export function defaultBrowserCdpBridge(): BrowserCdpBridge {
       };
     },
     async takeOver(viewId, ctx) {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
       return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
     },
     async reauthorize(viewId, ctx) {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
       return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
     },
     async takeoverStatus(viewId, ctx) {
-      if (ctx.client === 'browser') {
+      if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
       return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
