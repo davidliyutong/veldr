@@ -435,4 +435,100 @@ describe('hubs UI components & remote settings split', () => {
     expect(useSettings.getState().values['appearance.theme']?.value).toBe('system');
     expect(useSettings.getState().values['machines.autoConnect']?.value).toBe(true);
   });
+
+  it('remote loadSettings returns false & stays view-only when /api/backend/settings fails transiently, and /ws backend pushes never overwrite ui keys before defs load', async () => {
+    const { shell } = makeDesktopShellWithHubs({
+      mode: 'remote',
+      snapshot: { activeHubId: 'lab', devicePubkey: 'aa'.repeat(32), hubs: [] },
+    });
+    setHostForTest(createDesktopHost(shell));
+
+    // Reset settings store to fresh boot state (empty defs).
+    useSettings.setState({
+      loaded: false,
+      sections: [],
+      defs: [],
+      values: { 'appearance.theme': { value: 'light', source: 'global' } },
+      problems: [],
+      viewOnly: false,
+      level: 'operate',
+      file: '',
+      client: 'browser',
+    });
+
+    // 1. Even with defs === [], a /ws backend push containing BOTH ui and backend
+    //    keys must NOT overwrite ui-owned `appearance.theme` (falls back to registry.settingOwners).
+    applySettings(
+      {
+        values: {
+          'appearance.theme': { value: 'dark', source: 'global' },
+          'machines.download': { value: false, source: 'global' },
+        },
+        problems: [],
+      },
+      'backend',
+    );
+    expect(useSettings.getState().values['appearance.theme']?.value).toBe('light');
+    expect(useSettings.getState().values['machines.download']?.value).toBe(false);
+
+    // 2. Partial remote load: /api/ui/settings returns 200 (local desktop `admin`),
+    //    while /api/backend/settings returns 503 while SSH is still connecting.
+    let backendOnline = false;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/ui/settings' && (!init?.method || init.method === 'GET')) {
+        return Response.json({
+          sections: [{ id: 'appearance', order: 1 }],
+          definitions: [
+            { key: 'appearance.theme', section: 'appearance', order: 1, owner: 'ui', scope: 'app', type: 'string', default: 'dark' },
+          ],
+          values: { 'appearance.theme': { value: 'light', source: 'global' } },
+          problems: [],
+          level: 'admin',
+          file: '/local/settings.json',
+          client: 'desktop',
+        });
+      }
+      if (url === '/api/backend/settings' && (!init?.method || init.method === 'GET')) {
+        if (!backendOnline) return Response.json({ error: 'hub_disconnected' }, { status: 503 });
+        return Response.json({
+          sections: [{ id: 'machines', order: 2 }],
+          definitions: [
+            { key: 'machines.download', section: 'machines', order: 1, owner: 'backend', scope: 'app', type: 'bool', default: true },
+          ],
+          values: { 'machines.download': { value: true, source: 'global' } },
+          problems: [],
+          level: 'operate',
+          file: '/remote/settings.json',
+          client: 'desktop',
+        });
+      }
+      if (url === '/api/ui/settings' && init?.method === 'PUT') {
+        return Response.json({ values: { 'appearance.theme': { value: 'dark', source: 'global' } }, problems: [] });
+      }
+      return Response.json({ error: 'unexpected' }, { status: 404 });
+    });
+
+    const firstOk = await loadSettings();
+    // Must return false so retryFailedBootstrap() retries once /ws connects!
+    expect(firstOk).toBe(false);
+    // UI settings applied immediately for theme/locale rendering...
+    expect(useSettings.getState().values['appearance.theme']?.value).toBe('light');
+    // ...but local `ui.level === 'admin'` MUST NOT be promoted to remote backend authorization!
+    expect(useSettings.getState().level).toBe('view');
+    expect(useSettings.getState().viewOnly).toBe(true);
+
+    // Once backend comes online, retry succeeds and populates backend defs & actual remote level.
+    backendOnline = true;
+    const secondOk = await loadSettings();
+    expect(secondOk).toBe(true);
+    expect(useSettings.getState().defs.some((d) => d.key === 'machines.download')).toBe(true);
+    expect(useSettings.getState().level).toBe('operate');
+    expect(useSettings.getState().viewOnly).toBe(false);
+
+    // Even with defs cleared again, setSetting('appearance.theme', ...) routes to /api/ui/settings via registry fallback.
+    useSettings.setState({ defs: [] });
+    const err = await setSetting('appearance.theme', 'dark');
+    expect(err).toBeUndefined();
+    expect(useSettings.getState().values['appearance.theme']?.value).toBe('dark');
+  });
 });

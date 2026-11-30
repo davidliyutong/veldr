@@ -97,7 +97,7 @@ import {
   resolveDevMode,
   watchBackendSources,
 } from './devMode';
-import { isKnownAddressKind, RemoteHubManager } from './hubs';
+import { formatRemoteAgentNotification, isKnownAddressKind, RemoteHubManager } from './hubs';
 import { serveApp, serveRemoteHub, windowChannelHead } from './protocol';
 import { RemoteForwardsManager } from './remoteForwards';
 import { RemoteWindowRouter } from './remoteRouter';
@@ -1089,6 +1089,17 @@ function materialOptions(): Pick<BrowserWindowConstructorOptions, 'visualEffectS
 }
 
 function createWindow(opts?: { bounds?: Electron.Rectangle; maximized?: boolean }) {
+  // When reopening on macOS (`showMain()`), verify the selected remote Hub still
+  // exists and re-attach this window so its hublink session resumes/stays active.
+  if (mainHubId !== DEFAULT_LOCAL_HUB_ID) {
+    const rec = remoteHubs?.store.get(mainHubId);
+    if (!rec || !isKnownAddressKind(rec.address)) {
+      mainHubId = DEFAULT_LOCAL_HUB_ID;
+    } else {
+      ensureRemoteHubRouter(mainHubId);
+      remoteHubs?.attachWindow(MAIN_WINDOW_ID, mainHubId);
+    }
+  }
   const winOrigin = windowOriginFor(mainHubId);
   const winPartition = windowPartitionFor(mainHubId);
   const win = new BrowserWindow({
@@ -1538,13 +1549,18 @@ if (debugPort.kind === 'rejected') {
           remoteVault?.invalidate(hubId);
           remoteForwards?.onHubRevoked(hubId);
         },
-        onRemoved: (hubId) => {
+        onRemoved: async (hubId) => {
           remoteVault?.invalidate(hubId);
           remoteForwards?.onHubRemoved(hubId);
           for (const entry of [...detachedWindows.values()]) {
             if (entry.hubId === hubId && !entry.win.isDestroyed()) entry.win.destroy();
           }
-          if (mainHubId === hubId) switchMainWindowHub(DEFAULT_LOCAL_HUB_ID);
+          const switched = mainHubId === hubId && switchMainWindowHub(DEFAULT_LOCAL_HUB_ID);
+          if (switched) {
+            // Let the replaced remote window's scheduled `setImmediate` destruction
+            // finish before `removeHub()` clears and deletes `persist:hub-<hubId>`.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
           remoteRouters.delete(hubId);
           const hubSes = session.fromPartition(remoteHubPartition(hubId));
           if (configuredHubSessions.has(hubSes)) {
@@ -1556,16 +1572,18 @@ if (debugPort.kind === 'rejected') {
             configuredHubSessions.delete(hubSes);
           }
         },
-        onAgentEvent: ({ hubId, hubName, machine, data, sound }) => {
-          if (hubId === mainHubId) return;
-          const state = typeof data.state === 'string' ? data.state : '';
-          if (state !== 'blocked' && state !== 'done' && state !== 'error') return;
-          const body = typeof data.summary === 'string' && data.summary ? data.summary : state;
+        onAgentEvent: (ev) => {
+          if (ev.hubId === mainHubId) return;
+          const formatted = formatRemoteAgentNotification(ev, (status, who) =>
+            t(status === 'blocked' ? 'notify.blocked' : 'notify.done', { who }),
+          );
+          if (!formatted) return;
           notifications.show({
-            title: `${hubName} · ${machine}`,
-            body,
-            tag: `remote:${hubId}:${machine}`,
-            silent: !sound,
+            title: formatted.title,
+            body: formatted.body,
+            tag: formatted.tag,
+            urgency: formatted.urgency,
+            silent: formatted.silent,
           });
         },
       });

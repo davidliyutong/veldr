@@ -25,8 +25,64 @@ import { waitFor } from '../harness/wait';
 
 test.use({
   instanceOptions: { settings: { 'plugins.browser.enabled': true } },
-  desktopOptions: { settings: { 'plugins.browser.enabled': true } },
+  desktopOptions: {
+    settings: {
+      'plugins.browser.enabled': true,
+      // Enable local AI dictation on the desktop's built-in Hub (while leaving
+      // it off on the remote Hub) so `/api/p/ai/speech/ws` positively opens on
+      // the local built-in Hub both before and after remote revocation.
+      'plugins.ai.enabled': true,
+      'purpose.ai.speech': 'local/sensevoice-int8',
+    },
+  },
 });
+
+/** Opens a channel through the desktop app's `desktopChannels` IPC MessagePort
+ * bridge (same path as `openChannel()` in `web/src/lib/transport.ts`) and waits
+ * for either `{ t: 'open' }` or `{ t: 'close' }`. */
+async function probeDesktopChannel(page: Page, path: string): Promise<{ opened: boolean; closeCode?: number; closeReason?: string }> {
+  return page.evaluate(
+    (p) =>
+      new Promise<{ opened: boolean; closeCode?: number; closeReason?: string }>((resolve) => {
+        const channels = (window as unknown as { desktopChannels: { open(path: string, protocols: string[]): string } }).desktopChannels;
+        const id = channels.open(p, []);
+        let settled = false;
+        const finish = (res: { opened: boolean; closeCode?: number; closeReason?: string }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          resolve(res);
+        };
+        const timer = setTimeout(() => finish({ opened: false, closeReason: 'timeout' }), 10_000);
+        const onMsg = (ev: MessageEvent) => {
+          if ((ev.data as Record<string, unknown> | null)?.desktopChannelPort !== id) return;
+          const port = ev.ports[0];
+          if (!port) {
+            finish({ opened: false, closeReason: 'no_port' });
+            return;
+          }
+          port.onmessage = (e) => {
+            const d = e.data as { t?: string; code?: number; reason?: string } | null;
+            if (d && typeof d === 'object' && d.t === 'open') {
+              try {
+                port.postMessage({ t: 'close', code: 1000, reason: '' });
+              } catch {
+                // ignore
+              }
+              port.close();
+              finish({ opened: true });
+            } else if (d && typeof d === 'object' && d.t === 'close') {
+              port.close();
+              finish({ opened: false, closeCode: d.code, closeReason: d.reason ?? '' });
+            }
+          };
+        };
+        window.addEventListener('message', onMsg);
+      }),
+    path,
+  );
+}
 
 /** Installs an isolated `ssh` wrapper in the desktop test home's `bin/` (first
  * on PATH) that executes `<slug> pair` / `<slug> dial` inside the isolated
@@ -60,9 +116,12 @@ function installRemoteSshShim(desktopBinDir: string, remoteHomeDir: string): voi
   chmodSync(sshPath, 0o755);
 }
 
+// Fixture order: `instance` first, `desktop` second so Playwright tears down
+// `desktop` (stopping any SSH shim child) BEFORE `remoteHub.stop()` checks
+// `processesOf(remoteHub.home)` for lingering processes.
 test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accurately, and disconnects immediately on revoke', async ({
-  desktop,
   instance: remoteHub,
+  desktop,
 }) => {
   test.setTimeout(180_000);
 
@@ -213,31 +272,11 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
     expect(proxiedRes.status).toBe(200);
     expect(await proxiedRes.json()).toEqual({ ok: true, from: remoteHub.name, path: '/hello-remote' });
 
-    // 6. Speech WebSocket (/api/p/ai/speech/ws) routes to the local built-in Hub (reachable even
-    //    when verified independently of backend routes, never returning hub_disconnected).
-    const speechCheck = await remoteWin.evaluate(
-      () =>
-        new Promise<{ opened: boolean; closeReason: string }>((resolve) => {
-          const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/p/ai/speech/ws`);
-          let opened = false;
-          const timer = setTimeout(() => {
-            ws.close();
-            resolve({ opened, closeReason: 'timeout' });
-          }, 5000);
-          ws.onopen = () => {
-            opened = true;
-            clearTimeout(timer);
-            ws.close();
-            resolve({ opened: true, closeReason: '' });
-          };
-          ws.onclose = (ev) => {
-            clearTimeout(timer);
-            resolve({ opened, closeReason: ev.reason || String(ev.code) });
-          };
-        }),
-    );
-    expect(speechCheck.closeReason).not.toContain('hub_disconnected');
-    expect(speechCheck.closeReason).not.toContain('device_revoked');
+    // 6. Speech WebSocket (/api/p/ai/speech/ws) routes strictly to the local
+    //    built-in Hub through `desktopChannels` and receives `{ t: 'open' }`
+    //    (even though AI is disabled on the remote Hub).
+    const speechCheck = await probeDesktopChannel(remoteWin, '/api/p/ai/speech/ws');
+    expect(speechCheck).toEqual({ opened: true });
 
     // 7. Revoking the paired device on the remote Hub disconnects immediately,
     //    surfaces the revoked disconnect banner, and closes local loopback forwards!
@@ -262,28 +301,9 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
     const uiStillAlive = await remoteWin.evaluate(async () => (await fetch('/api/ui/config')).status);
     expect(uiStillAlive).toBe(200);
 
-    // Speech WS STILL reaches the local built-in Hub after remote revocation.
-    const speechAfterRevoke = await remoteWin.evaluate(
-      () =>
-        new Promise<string>((resolve) => {
-          const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/p/ai/speech/ws`);
-          const timer = setTimeout(() => {
-            ws.close();
-            resolve('timeout');
-          }, 5000);
-          ws.onopen = () => {
-            clearTimeout(timer);
-            ws.close();
-            resolve('opened');
-          };
-          ws.onclose = (ev) => {
-            clearTimeout(timer);
-            resolve(ev.reason || String(ev.code));
-          };
-        }),
-    );
-    expect(speechAfterRevoke).not.toContain('device_revoked');
-    expect(speechAfterRevoke).not.toContain('hub_disconnected');
+    // Speech WS STILL opens on the local built-in Hub after remote revocation.
+    const speechAfterRevoke = await probeDesktopChannel(remoteWin, '/api/p/ai/speech/ws');
+    expect(speechAfterRevoke).toEqual({ opened: true });
 
     await expect(remoteWin.getByTestId('remote-disconnect-banner')).toBeVisible({ timeout: 15_000 });
     await expect(remoteWin.getByTestId('remote-disconnect-banner')).toHaveAttribute('data-hub-state', 'revoked');

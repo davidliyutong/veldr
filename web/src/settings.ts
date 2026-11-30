@@ -83,6 +83,15 @@ interface SettingsStore {
 /** The built-in defaults: what the UI uses before the hub answers. */
 export const builtinDefaults = registry.settings as Record<string, SettingValue>;
 
+/** Static owner map from the same build's registry (`'ui'` vs `'backend'`),
+ * used as fallback before `/api/ui/settings` or `/api/backend/settings` load
+ * so remote `/ws` pushes can never overwrite local UI settings. */
+export const builtinSettingOwners = registry.settingOwners as Record<string, 'ui' | 'backend'>;
+
+function lookupOwner(key: string, defsByKey: ReadonlyMap<string, 'ui' | 'backend' | undefined>): 'ui' | 'backend' | undefined {
+  return defsByKey.get(key) ?? builtinSettingOwners[key];
+}
+
 function defaultValues(): Record<string, SettingState> {
   const out: Record<string, SettingState> = {};
   for (const [k, v] of Object.entries(builtinDefaults)) out[k] = { value: v, source: 'default' };
@@ -124,11 +133,11 @@ export function applySettings(m: { values?: unknown; problems?: unknown }, owner
   const defsByKey = new Map(prev.defs.map((d) => [d.key, d.owner]));
   const nextValues: Record<string, SettingState> = { ...prev.values };
   for (const [k, v] of Object.entries(incoming)) {
-    const defOwner = defsByKey.get(k);
-    if (!defOwner || defOwner === owner) nextValues[k] = v;
+    const defOwner = lookupOwner(k, defsByKey);
+    if (defOwner === undefined || defOwner === owner) nextValues[k] = v;
   }
   const keepProblems = prev.problems.filter((p) => {
-    const pOwner = p.key ? defsByKey.get(p.key) : undefined;
+    const pOwner = p.key ? lookupOwner(p.key, defsByKey) : undefined;
     return pOwner !== undefined && pOwner !== owner;
   });
   useSettings.setState({
@@ -147,7 +156,11 @@ function mergeSections(a: Section[], b: Section[]): Section[] {
 
 /** Reads the definitions and values. In remote mode, reads UI-owned settings
  * from the local built-in Hub (`/api/ui/settings`) and backend-owned settings
- * from the remote Hub (`/api/backend/settings`) in parallel and merges them. */
+ * from the remote Hub (`/api/backend/settings`) in parallel and merges them.
+ * Applies partial UI results immediately so theme/locale render, never promotes
+ * local `ui.level` to backend `level`/`viewOnly`, and returns `true` only once
+ * BOTH halves have loaded so `retryFailedBootstrap()` retries until the remote
+ * Hub connects. */
 export async function loadSettings(): Promise<boolean> {
   if (hostCaps().mode === 'remote') {
     const readJson = async (url: string) => {
@@ -160,27 +173,61 @@ export async function loadSettings(): Promise<boolean> {
     };
     const [ui, be] = await Promise.all([readJson('/api/ui/settings'), readJson('/api/backend/settings')]);
     if (!ui && !be) return false;
-    const sections = mergeSections(ui?.sections ?? [], be?.sections ?? []);
-    const defs: SettingDef[] = [...(ui?.definitions ?? []), ...(be?.definitions ?? [])];
-    const values: Record<string, SettingState> = {
-      ...useSettings.getState().values,
-      ...(be?.values ?? {}),
-      ...(ui?.values ?? {}),
-    };
-    const problems: SettingProblem[] = [...(ui?.problems ?? []), ...(be?.problems ?? [])];
-    const levelSource = be ?? ui;
+    const prev = useSettings.getState();
+    const prevHadBackend = prev.defs.some((d) => (d.owner ?? builtinSettingOwners[d.key]) === 'backend');
+    const uiDefs: SettingDef[] = ui ? (ui.definitions ?? []) : prev.defs.filter((d) => (d.owner ?? builtinSettingOwners[d.key]) === 'ui');
+    const beDefs: SettingDef[] = be
+      ? (be.definitions ?? [])
+      : prev.defs.filter((d) => (d.owner ?? builtinSettingOwners[d.key]) === 'backend');
+    const defs: SettingDef[] = [...uiDefs, ...beDefs];
+    const defsByKey = new Map(defs.map((d) => [d.key, d.owner]));
+
+    const sections = mergeSections(ui ? (ui.sections ?? []) : prev.sections, be ? (be.sections ?? []) : prev.sections);
+
+    const values: Record<string, SettingState> = { ...prev.values };
+    if (be?.values && typeof be.values === 'object') {
+      for (const [k, v] of Object.entries(be.values as Record<string, SettingState>)) {
+        const o = lookupOwner(k, defsByKey);
+        if (o === undefined || o === 'backend') values[k] = v;
+      }
+    }
+    if (ui?.values && typeof ui.values === 'object') {
+      for (const [k, v] of Object.entries(ui.values as Record<string, SettingState>)) {
+        const o = lookupOwner(k, defsByKey);
+        if (o === undefined || o === 'ui') values[k] = v;
+      }
+    }
+
+    const uiProblems: SettingProblem[] = ui
+      ? (ui.problems ?? [])
+      : prev.problems.filter((p) => (p.key ? lookupOwner(p.key, defsByKey) : undefined) === 'ui');
+    const beProblems: SettingProblem[] = be
+      ? (be.problems ?? [])
+      : prev.problems.filter((p) => (p.key ? lookupOwner(p.key, defsByKey) : undefined) !== 'ui');
+    const problems: SettingProblem[] = [...uiProblems, ...beProblems];
+
+    // Never promote local built-in Hub's `ui.level` (`admin`) to remote backend authorization.
+    const nextLevel: Level = be
+      ? be.level === 'admin' || be.level === 'operate'
+        ? be.level
+        : 'view'
+      : prevHadBackend
+        ? prev.level
+        : 'view';
+    const nextViewOnly = be ? !canOperate(be.level) : prevHadBackend ? prev.viewOnly : true;
+
     useSettings.setState({
       loaded: true,
       sections,
       defs,
       values,
       problems,
-      viewOnly: !canOperate(levelSource?.level),
-      level: levelSource?.level === 'admin' || levelSource?.level === 'operate' ? levelSource.level : 'view',
-      file: be?.file ?? ui?.file ?? '',
-      client: ui?.client === 'desktop' ? 'desktop' : be?.client === 'desktop' ? 'desktop' : 'browser',
+      viewOnly: nextViewOnly,
+      level: nextLevel,
+      file: be?.file ?? (prevHadBackend ? prev.file : (ui?.file ?? '')),
+      client: ui?.client === 'desktop' ? 'desktop' : be?.client === 'desktop' ? 'desktop' : prev.client,
     });
-    return true;
+    return Boolean(ui && be);
   }
   try {
     const r = await fetch('/api/settings');
@@ -243,7 +290,8 @@ async function change(
 
 function remoteOwnerFor(key: string): 'ui' | 'backend' {
   const def = useSettings.getState().defs.find((d) => d.key === key);
-  return def?.owner === 'ui' ? 'ui' : 'backend';
+  const owner = def?.owner ?? builtinSettingOwners[key];
+  return owner === 'ui' ? 'ui' : 'backend';
 }
 
 /** Saves a value, globally or as a machine's own; resolves to an error

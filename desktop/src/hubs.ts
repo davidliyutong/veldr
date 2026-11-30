@@ -600,6 +600,53 @@ export interface RemoteHubAgentEvent {
   readonly sound: boolean;
 }
 
+export interface FormattedRemoteAgentNotification {
+  readonly status: 'blocked' | 'done';
+  readonly who: string;
+  readonly title: string;
+  readonly body: string;
+  readonly tag: string;
+  readonly urgency: 'critical' | 'normal';
+  readonly silent: boolean;
+}
+
+/** Formats a backend `/ws` `agent` `AgentStatusEvent` from a background remote
+ * Hub into desktop notification options, or returns `undefined` for non-notifiable
+ * states (`working`, `idle`, `unknown`). Matches `web/src/notify.ts`. */
+export function formatRemoteAgentNotification(
+  ev: RemoteHubAgentEvent,
+  formatTitle: (status: 'blocked' | 'done', who: string) => string,
+): FormattedRemoteAgentNotification | undefined {
+  const status = typeof ev.data.agent_status === 'string' ? ev.data.agent_status : '';
+  if (status !== 'blocked' && status !== 'done') return undefined;
+  const who =
+    (typeof ev.data.display_agent === 'string' && ev.data.display_agent.trim()) ||
+    (typeof ev.data.agent === 'string' && ev.data.agent.trim()) ||
+    'agent';
+  const eventTitle = typeof ev.data.title === 'string' ? ev.data.title.trim() : '';
+  const terminal = typeof ev.data.terminal === 'string' ? ev.data.terminal.trim() : '';
+  const chat = typeof ev.data.chat === 'string' ? ev.data.chat.trim() : '';
+  const sourceKey = terminal || (chat ? `chat:${chat}` : 'agent');
+  return {
+    status,
+    who,
+    title: `${ev.hubName} · ${formatTitle(status, who)}`,
+    body: eventTitle ? `${ev.machine}\n${eventTitle}` : ev.machine,
+    tag: `remote:${ev.hubId}:${ev.machine}:${sourceKey}`,
+    urgency: status === 'blocked' ? 'critical' : 'normal',
+    silent: !ev.sound,
+  };
+}
+
+/** Matches exact or `goaway(code): ...`-prefixed revocation close reasons. */
+export function parseRevokedCloseReason(reason: string): 'device_revoked' | 'user_disabled' | undefined {
+  const r = reason.trim();
+  if (!r) return undefined;
+  if (r === 'device_revoked' || /(?:^|[\s:(])device_revoked(?:$|[\s)])/.test(r)) return 'device_revoked';
+  if (r === 'user_disabled' || /(?:^|[\s:(])user_disabled(?:$|[\s)])/.test(r)) return 'user_disabled';
+  return undefined;
+}
+
 export type HubTransportDialer = (
   address: KnownHubAddress,
   opts: {
@@ -629,8 +676,9 @@ export interface RemoteHubManagerOptions {
   readonly onDisconnected?: (hubId: string, reason: string) => void;
   /** Called when device is revoked or user disabled (remote forwards MUST close immediately!). */
   readonly onRevoked?: (hubId: string, reason: string) => void;
-  /** Called when a paired hub is deleted (close forwards, switch windows back to local, etc.). */
-  readonly onRemoved?: (hubId: string) => void;
+  /** Called when a paired hub is deleted (close forwards, switch windows back to local, etc.).
+   * Awaited before clearing and deleting the hub's session partition directory. */
+  readonly onRemoved?: (hubId: string) => void | Promise<void>;
   /** Called when a background-subscribed hub delivers an agent status event on `/ws`. */
   readonly onAgentEvent?: (ev: RemoteHubAgentEvent) => void;
   /** Optional API version compatibility window (defaults to `[SUPPORTED_API_MIN, SUPPORTED_API_MAX]`). */
@@ -942,6 +990,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
       return this.snapshot(rec.id);
     }
 
+    let boundSession: HublinkSession | undefined;
+    let earlyCloseReason: string | undefined;
     let session: HublinkSession;
     try {
       session = await openClientSession(transport, {
@@ -950,7 +1000,13 @@ export class RemoteHubManager implements RemoteSessionProvider {
         serverStaticPubKey: pinnedBytes,
         handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
         mux: {
-          onClose: (reason) => this.handleSessionClosed(rec.id, session, reason),
+          onClose: (reason) => {
+            if (boundSession) {
+              this.handleSessionClosed(rec.id, boundSession, reason);
+            } else {
+              earlyCloseReason = reason;
+            }
+          },
         },
       });
     } catch (err) {
@@ -988,6 +1044,11 @@ export class RemoteHubManager implements RemoteSessionProvider {
     }
 
     rt.session = session;
+    boundSession = session;
+    if (earlyCloseReason !== undefined || session.mux.closed) {
+      this.handleSessionClosed(rec.id, session, earlyCloseReason ?? 'connection closed');
+      return this.snapshot(rec.id);
+    }
     rt.state = 'connected';
     rt.backoffMs = this.reconnectMinMs;
     rt.error = undefined;
@@ -995,6 +1056,10 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
     if (rec.build !== session.peerBuild || rec.apiVersion !== session.api) {
       await this.store.patchMetadata(rec.id, { build: session.peerBuild, apiVersion: session.api }).catch(() => undefined);
+    }
+    // Re-check in case the session closed (or hub was removed) while persisting metadata.
+    if (rt.session !== session || this.disposed || !this.store.get(rec.id)) {
+      return this.snapshot(rec.id);
     }
 
     this.opts.onConnected?.(rec.id, session, rec.deviceId);
@@ -1046,12 +1111,12 @@ export class RemoteHubManager implements RemoteSessionProvider {
     rt.wsChannel?.close();
     rt.wsChannel = undefined;
 
-    const revoked = reason === 'device_revoked' || reason === 'user_disabled';
-    if (revoked) {
+    const revokedCode = parseRevokedCloseReason(reason);
+    if (revokedCode) {
       rt.state = 'revoked';
-      rt.errorCode = reason;
-      rt.error = reason === 'user_disabled' ? 'User account disabled on remote Hub.' : 'Device has been revoked by remote Hub.';
-      this.opts.onRevoked?.(hubId, reason);
+      rt.errorCode = revokedCode;
+      rt.error = revokedCode === 'user_disabled' ? 'User account disabled on remote Hub.' : 'Device has been revoked by remote Hub.';
+      this.opts.onRevoked?.(hubId, revokedCode);
       this.emitStatus(hubId);
       return;
     }
@@ -1338,9 +1403,12 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   /** Deletes a paired hub:
    *  1. Best-effort revokes this device on the remote backend over its session;
-   *  2. Closes active sessions, notification channels, and remote forwards;
-   *  3. Clears `persist:hub-<hubId>` session storage/cache and deletes its directory;
-   *  4. Removes the local entry from `hubs.json`. */
+   *  2. Closes active sessions and notification channels;
+   *  3. Removes the local entry from `hubs.json` BEFORE switching windows so
+   *     the replacement window's `hubs.list()` never sees the deleted hub;
+   *  4. Awaits `onRemoved` (closes forwards, switches/closes windows using the
+   *     hub's partition);
+   *  5. Clears `persist:hub-<hubId>` session storage/cache and deletes its dir. */
   async removeHub(hubId: string): Promise<boolean> {
     const rec = this.store.get(hubId);
     if (!rec) return false;
@@ -1355,7 +1423,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
       await this.bestEffortSelfRevoke(rt.session, rec.deviceId).catch(() => {});
     }
 
-    // 2. Close notification channel, hublink session, and notify forwards/windows.
+    // 2. Close notification channel and hublink session.
     if (rt) {
       rt.wsChannel?.close();
       rt.wsChannel = undefined;
@@ -1364,9 +1432,15 @@ export class RemoteHubManager implements RemoteSessionProvider {
       sess?.close('removed');
       this.runtimes.delete(hubId);
     }
-    this.opts.onRemoved?.(hubId);
 
-    // 3. Clear Electron partition storage/cache and remove partition dir on disk.
+    // 3. Remove from hubs.json BEFORE invoking onRemoved (which may spawn the
+    //    replacement local window immediately).
+    const removed = await this.store.remove(hubId);
+
+    // 4. Close forwards, switch/destroy windows referencing this hub's partition.
+    await this.opts.onRemoved?.(hubId);
+
+    // 5. Clear Electron partition storage/cache and remove partition dir on disk.
     try {
       await this.opts.clearHubSession?.(remoteHubPartition(hubId));
     } catch {
@@ -1374,8 +1448,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
     }
     removeHubPartitionDir(this.opts.userDataDir, hubId);
 
-    // 4. Remove from hubs.json.
-    return await this.store.remove(hubId);
+    return removed;
   }
 
   private async bestEffortSelfRevoke(session: HublinkSession, knownDeviceId?: string): Promise<void> {

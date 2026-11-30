@@ -28,7 +28,16 @@ import {
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
 import type { SafeStorage } from './unlockStore';
-import { cleanupOrphanedHubDirs, DEVICE_KEY_FILE, DeviceKeyStore, HubKeyMismatchError, HubsStore, RemoteHubManager } from './hubs';
+import {
+  cleanupOrphanedHubDirs,
+  DEVICE_KEY_FILE,
+  DeviceKeyStore,
+  formatRemoteAgentNotification,
+  HubKeyMismatchError,
+  HubsStore,
+  parseRevokedCloseReason,
+  RemoteHubManager,
+} from './hubs';
 import { channels } from './bridge';
 import { createIpcRouter, type IpcEventLike, type IpcWebContentsLike } from './ipcContract';
 import { APP_ORIGIN, remoteHubOrigin } from './origin';
@@ -460,7 +469,8 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     let dialMitm = false;
     let revokedOnServer = false;
     const clearedPartitions: string[] = [];
-    const agentEvents: Array<{ hubId: string; machine: string }> = [];
+    const removeOrder: string[] = [];
+    const agentEvents: Array<{ hubId: string; machine: string; data: Record<string, unknown>; sound: boolean }> = [];
 
     await mkdir(join(dir, 'Partitions', `${HUB_DIR_PREFIX}orphan-1`), { recursive: true });
     const seedStore = new HubsStore(dir);
@@ -517,10 +527,18 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
         return client;
       },
       clearHubSession: (partition) => {
+        removeOrder.push(`clearSession:${partition}`);
         clearedPartitions.push(partition);
       },
+      onRemoved: async (hubId) => {
+        // Store must ALREADY have removed `hubId` before `onRemoved` spawns a replacement window.
+        assert.equal(mgr.store.get(hubId), undefined);
+        removeOrder.push(`onRemoved:start:${hubId}`);
+        await new Promise((r) => setTimeout(r, 15));
+        removeOrder.push(`onRemoved:end:${hubId}`);
+      },
       onAgentEvent: (ev) => {
-        agentEvents.push({ hubId: ev.hubId, machine: ev.machine });
+        agentEvents.push({ hubId: ev.hubId, machine: ev.machine, data: ev.data, sound: ev.sound });
       },
     });
 
@@ -541,14 +559,35 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     assert.equal(mgr.snapshot('lab-hub').state, 'connected');
     assert.equal(mgr.store.get('lab-hub')?.pubkey, remote.pubkeyHex);
 
-    // Enable multi-hub background notifications and verify /ws agent events propagate!
+    // Enable multi-hub background notifications and verify real /ws AgentStatusEvent payloads propagate!
     await mgr.setNotifications('lab-hub', true);
     await new Promise((r) => setTimeout(r, 40));
     const wsChan = remote.channels.find((c) => c.path === '/ws');
     assert.ok(wsChan, 'background notifications should open /ws on the remote hub');
-    wsChan.send({ t: 'agent', m: 'gpu-1', data: { state: 'attention', title: 'Build done' }, sound: true });
+    wsChan.send({
+      t: 'agent',
+      m: 'gpu-1',
+      data: {
+        agent_status: 'blocked',
+        agent: 'claude',
+        display_agent: 'Claude Code',
+        title: 'Approve shell command',
+        terminal: 't1',
+      },
+      sound: true,
+    });
     await new Promise((r) => setTimeout(r, 30));
-    assert.deepEqual(agentEvents, [{ hubId: 'lab-hub', machine: 'gpu-1' }]);
+    assert.equal(agentEvents.length, 1);
+    const formatted = formatRemoteAgentNotification({ ...agentEvents[0]!, hubName: 'Lab Box' }, (status, who) => `${who} ${status}`);
+    assert.deepEqual(formatted, {
+      status: 'blocked',
+      who: 'Claude Code',
+      title: 'Lab Box · Claude Code blocked',
+      body: 'gpu-1\nApprove shell command',
+      tag: 'remote:lab-hub:gpu-1:t1',
+      urgency: 'critical',
+      silent: false,
+    });
 
     // Now simulate MITM presenting a DIFFERENT static key on reconnect: Noise handshake MUST fail closed!
     dialMitm = true;
@@ -583,12 +622,14 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     }
     assert.equal(remote.pairRequests.length, 1);
 
-    // Remove hub: must revoke device on backend, clear partition, remove hub-* dir, and remove entry.
+    // Remove hub: must revoke device on backend, remove from store BEFORE onRemoved,
+    // await onRemoved BEFORE clearing/deleting partition dir.
     await mkdir(join(dir, 'Partitions', `${HUB_DIR_PREFIX}lab-hub`), { recursive: true });
     const removed = await mgr.removeHub('lab-hub');
     assert.equal(removed, true);
     assert.equal(revokedOnServer, true);
     assert.deepEqual(clearedPartitions, [hubPartition('lab-hub')]);
+    assert.deepEqual(removeOrder, ['onRemoved:start:lab-hub', 'onRemoved:end:lab-hub', `clearSession:${hubPartition('lab-hub')}`]);
     assert.equal(mgr.store.get('lab-hub'), undefined);
     await assert.rejects(() => stat(join(dir, 'Partitions', `${HUB_DIR_PREFIX}lab-hub`)));
 
@@ -1042,5 +1083,137 @@ test('RemoteVaultRouter signs proofs & relays with Noise-derived session verifyK
   } finally {
     cSession.close('done');
     sSession.close('done');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Background agent notification formatting & early post-handshake close / GOAWAY
+// ---------------------------------------------------------------------------
+test('formatRemoteAgentNotification parses AgentStatusEvent payloads with per-pane/chat tags and filters non-notifiable states', () => {
+  const fmt = (status: 'blocked' | 'done', who: string) => `${who}:${status}`;
+  // Non-notifiable states are ignored.
+  assert.equal(
+    formatRemoteAgentNotification(
+      { hubId: 'h1', hubName: 'Lab', machine: 'm1', data: { agent_status: 'working', agent: 'claude', terminal: 't1' }, sound: true },
+      fmt,
+    ),
+    undefined,
+  );
+  assert.equal(
+    formatRemoteAgentNotification(
+      { hubId: 'h1', hubName: 'Lab', machine: 'm1', data: { state: 'blocked', summary: 'legacy' }, sound: true },
+      fmt,
+    ),
+    undefined,
+  );
+
+  // Distinct terminals and chats on the same machine get distinct tags.
+  const t1 = formatRemoteAgentNotification(
+    {
+      hubId: 'h1',
+      hubName: 'Lab',
+      machine: 'm1',
+      data: { agent_status: 'blocked', agent: 'codex', display_agent: 'Codex', title: 'Run tests?', terminal: 'term-1' },
+      sound: true,
+    },
+    fmt,
+  );
+  const t2 = formatRemoteAgentNotification(
+    {
+      hubId: 'h1',
+      hubName: 'Lab',
+      machine: 'm1',
+      data: { agent_status: 'done', agent: 'claude', terminal: 'term-2' },
+      sound: false,
+    },
+    fmt,
+  );
+  const chatEv = formatRemoteAgentNotification(
+    {
+      hubId: 'h1',
+      hubName: 'Lab',
+      machine: 'm1',
+      data: { agent_status: 'done', agent: 'claude', chat: 'c-42', title: 'Refactored' },
+      sound: true,
+    },
+    fmt,
+  );
+  assert.equal(t1?.tag, 'remote:h1:m1:term-1');
+  assert.equal(t1?.urgency, 'critical');
+  assert.equal(t1?.silent, false);
+  assert.equal(t2?.tag, 'remote:h1:m1:term-2');
+  assert.equal(t2?.urgency, 'normal');
+  assert.equal(t2?.silent, true);
+  assert.equal(t2?.body, 'm1');
+  assert.equal(chatEv?.tag, 'remote:h1:m1:chat:c-42');
+  assert.equal(chatEv?.body, 'm1\nRefactored');
+});
+
+test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocation without leaving a dead connected session', async () => {
+  assert.equal(parseRevokedCloseReason('device_revoked'), 'device_revoked');
+  assert.equal(parseRevokedCloseReason('goaway(4): device_revoked'), 'device_revoked');
+  assert.equal(parseRevokedCloseReason('goaway(0): user_disabled'), 'user_disabled');
+  assert.equal(parseRevokedCloseReason('EOF'), undefined);
+
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-early-close-'));
+  try {
+    const remote = createMockRemoteHub('early-hub');
+    let mode: 'goaway_revoked' | 'eof' = 'goaway_revoked';
+    const revokedEvents: string[] = [];
+    const disconnectedEvents: string[] = [];
+
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      reconnectMinMs: 60_000,
+      dialTransport: async () => {
+        const { client, server } = createMemoryTransportPair();
+        void remote
+          .acceptTransport(server)
+          .then((serverSession) => {
+            if (mode === 'goaway_revoked') {
+              // Simulate backend post-handshake revocation sending GOAWAY + closing immediately.
+              serverSession.mux.goaway(4, 'device_revoked');
+              serverSession.close('device_revoked');
+            } else {
+              serverSession.close('EOF');
+            }
+          })
+          .catch(() => {});
+        return client;
+      },
+      onRevoked: (hubId, reason) => revokedEvents.push(`${hubId}:${reason}`),
+      onDisconnected: (hubId, reason) => disconnectedEvents.push(`${hubId}:${reason}`),
+    });
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'Early Hub',
+      address: { kind: 'ssh', target: 'dev@early' },
+      pubkey: remote.pubkeyHex,
+    });
+
+    // Case 1: immediate post-handshake GOAWAY device_revoked -> transitions to 'revoked', never stuck 'connected'.
+    mode = 'goaway_revoked';
+    await mgr.connect(remote.hubId);
+    await new Promise((r) => setTimeout(r, 40));
+    const snap1 = mgr.snapshot(remote.hubId);
+    assert.equal(snap1.state, 'revoked');
+    assert.equal(snap1.session, undefined);
+    assert.deepEqual(revokedEvents, ['early-hub:device_revoked']);
+
+    // Case 2: immediate post-handshake EOF -> transitions to 'disconnected' (not stuck 'connected') & fires onDisconnected.
+    mode = 'eof';
+    await mgr.reconnect(remote.hubId);
+    await new Promise((r) => setTimeout(r, 40));
+    const snap2 = mgr.snapshot(remote.hubId);
+    assert.equal(snap2.state, 'disconnected');
+    assert.equal(snap2.session, undefined);
+    assert.ok(disconnectedEvents.length >= 1);
+
+    mgr.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
