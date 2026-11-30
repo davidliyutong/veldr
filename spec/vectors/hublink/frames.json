@@ -1,0 +1,175 @@
+{
+  "about": "Hublink proto v1 L1 wire frame vectors (10-byte big-endian header + payload) and L0 length-prefixed framing + dial relay marker.",
+  "constants": {
+    "headerLen": 10,
+    "maxWireFrame": 65535,
+    "encryptedOverhead": 17,
+    "maxPlaintextFrame": 65518,
+    "maxFramePayload": 65508,
+    "dialRelayMagicHex": "484c524c59010000"
+  },
+  "openFrames": [
+    {
+      "name": "open_request",
+      "type": 1,
+      "flags": 2,
+      "streamId": 1,
+      "aux": 0,
+      "kind": "request",
+      "lanes": {
+        "init": "control",
+        "resp": "control"
+      },
+      "payloadHex": "6f70656e3a72657175657374",
+      "frameHex": "010200000001000000006f70656e3a72657175657374",
+      "lengthPrefixedHex": "00000016010200000001000000006f70656e3a72657175657374"
+    },
+    {
+      "name": "open_upload",
+      "type": 1,
+      "flags": 0,
+      "streamId": 3,
+      "aux": 18,
+      "kind": "upload",
+      "lanes": {
+        "init": "bulk",
+        "resp": "control"
+      },
+      "payloadHex": "6f70656e3a75706c6f6164",
+      "frameHex": "010000000003000000126f70656e3a75706c6f6164",
+      "lengthPrefixedHex": "00000015010000000003000000126f70656e3a75706c6f6164"
+    },
+    {
+      "name": "open_download",
+      "type": 1,
+      "flags": 0,
+      "streamId": 5,
+      "aux": 40,
+      "kind": "download",
+      "lanes": {
+        "init": "control",
+        "resp": "bulk"
+      },
+      "payloadHex": "6f70656e3a646f776e6c6f6164",
+      "frameHex": "010000000005000000286f70656e3a646f776e6c6f6164",
+      "lengthPrefixedHex": "00000017010000000005000000286f70656e3a646f776e6c6f6164"
+    },
+    {
+      "name": "open_channel",
+      "type": 1,
+      "flags": 0,
+      "streamId": 7,
+      "aux": 52,
+      "kind": "channel",
+      "lanes": {
+        "init": "control",
+        "resp": "events"
+      },
+      "payloadHex": "6f70656e3a6368616e6e656c",
+      "frameHex": "010000000007000000346f70656e3a6368616e6e656c",
+      "lengthPrefixedHex": "00000016010000000007000000346f70656e3a6368616e6e656c"
+    },
+    {
+      "name": "open_forward",
+      "type": 1,
+      "flags": 0,
+      "streamId": 9,
+      "aux": 74,
+      "kind": "forward",
+      "lanes": {
+        "init": "bulk",
+        "resp": "bulk"
+      },
+      "payloadHex": "6f70656e3a666f7277617264",
+      "frameHex": "0100000000090000004a6f70656e3a666f7277617264",
+      "lengthPrefixedHex": "000000160100000000090000004a6f70656e3a666f7277617264"
+    }
+  ],
+  "frames": [
+    {
+      "name": "data_single",
+      "type": 2,
+      "flags": 0,
+      "streamId": 1,
+      "aux": 2,
+      "payloadHex": "deadbeef01020304",
+      "frameHex": "02000000000100000002deadbeef01020304"
+    },
+    {
+      "name": "data_more",
+      "type": 2,
+      "flags": 1,
+      "streamId": 3,
+      "aux": 0,
+      "payloadHex": "aabbcc",
+      "frameHex": "02010000000300000000aabbcc"
+    },
+    {
+      "name": "data_fin_empty",
+      "type": 2,
+      "flags": 2,
+      "streamId": 5,
+      "aux": 0,
+      "payloadHex": "",
+      "frameHex": "02020000000500000000"
+    },
+    {
+      "name": "cancel_overflow",
+      "type": 3,
+      "flags": 0,
+      "streamId": 7,
+      "aux": 1,
+      "reason": "receive buffer overflow",
+      "payloadHex": "7265636569766520627566666572206f766572666c6f77",
+      "frameHex": "030000000007000000017265636569766520627566666572206f766572666c6f77"
+    },
+    {
+      "name": "credit_u64",
+      "type": 4,
+      "flags": 0,
+      "streamId": 9,
+      "aux": 0,
+      "cumulative": "4294979641",
+      "payloadHex": "0000000100003039",
+      "frameHex": "040000000009000000000000000100003039"
+    },
+    {
+      "name": "ping",
+      "type": 5,
+      "flags": 0,
+      "streamId": 0,
+      "aux": 42,
+      "payloadHex": "01020304",
+      "frameHex": "0500000000000000002a01020304"
+    },
+    {
+      "name": "pong",
+      "type": 5,
+      "flags": 4,
+      "streamId": 0,
+      "aux": 42,
+      "payloadHex": "01020304",
+      "frameHex": "0504000000000000002a01020304"
+    },
+    {
+      "name": "goaway",
+      "type": 6,
+      "flags": 0,
+      "streamId": 0,
+      "aux": 11,
+      "goawayCode": 1,
+      "goawayReason": "shutting down",
+      "payloadHex": "00017368757474696e6720646f776e",
+      "frameHex": "0600000000000000000b00017368757474696e6720646f776e"
+    },
+    {
+      "name": "session_msg",
+      "type": 7,
+      "flags": 0,
+      "streamId": 0,
+      "aux": 0,
+      "payloadHex": "7b2274223a227265616479227d",
+      "frameHex": "070000000000000000007b2274223a227265616479227d"
+    }
+  ]
+}
