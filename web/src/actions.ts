@@ -1266,7 +1266,7 @@ export const actions = {
   async openView(
     m: string,
     view: { plugin: string; kind: string } & Record<string, unknown>,
-    opts: { from?: string; reuse?: (v: L.PluginView) => boolean; tab?: boolean; focus?: boolean } = {},
+    opts: { from?: string; reuse?: (v: L.PluginView) => boolean; tab?: boolean; focus?: boolean; id?: string } = {},
   ) {
     await whenLoaded(m);
     const layout = terms.layout(m)!;
@@ -1281,7 +1281,7 @@ export const actions = {
       if (opts.focus !== false) focusDom(m, found.key);
       return found.key;
     }
-    const id = L.newId();
+    const id = opts.id || L.newId();
     if (opts.tab) terms.mutate(m, (l) => L.openPane(l, { view: { ...view, id } }, o.ws?.id));
     else openBeside(m, { view: { ...view, id } }, o.ws, o.from);
     if (opts.focus !== false) focusDom(m, L.viewKey(id));

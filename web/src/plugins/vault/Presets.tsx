@@ -331,7 +331,7 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
   };
 
   return createPortal(
-    <div className="modal-backdrop" {...backdrop}>
+    <div className="modal-backdrop" data-float="" {...backdrop}>
       <form
         className="modal dialog vault-editor"
         role="dialog"
@@ -609,7 +609,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
   };
 
   return createPortal(
-    <div className="modal-backdrop" {...backdrop}>
+    <div className="modal-backdrop" data-float="" {...backdrop}>
       <form
         className="modal dialog vault-editor"
         role="dialog"

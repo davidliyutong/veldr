@@ -93,7 +93,7 @@ export function AuthDialog() {
 
   if (!m) return null;
   return (
-    <div className="modal-backdrop" onMouseDown={close}>
+    <div className="modal-backdrop" data-float="" onMouseDown={close}>
       <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-head">
           {t('auth.title', { machine: label ?? '' })}

@@ -6,7 +6,7 @@
 
 import { useTerms, type MachineTerms } from '../state/terms';
 import * as L from '../term/layout';
-import { bindWindow, frameKey, frameOfWindow, framesShowing, useFrames, windowFocused } from '../codeFrames';
+import { bindWindow, frameKey, frameOfWindow, framesShowing, hasWindowFocus, useFrames, windowFocused } from '../codeFrames';
 import { agentOf, agentStatus } from './machine';
 
 export interface BridgeCommand {
@@ -114,7 +114,7 @@ export interface SendTarget {
 export function sendingFrame(m: string, window?: string, folders?: string[]): string | undefined {
   const known = window ? frameOfWindow(m, window) : undefined;
   if (known) return known;
-  if (typeof document === 'undefined' || !document.hasFocus()) return undefined;
+  if (!hasWindowFocus()) return undefined;
   if (window) {
     const k = windowFocused(m, window, folders);
     if (k) return k;
@@ -148,7 +148,7 @@ export function sendTarget(m: string, window?: string, folders?: string[]): Send
       (last && L.workspaceTerminals(ws).includes(last) ? last : undefined);
     return terminal ? { terminal } : { workspace: ws.id };
   }
-  if (!k && (typeof document === 'undefined' || !document.hasFocus())) return undefined;
+  if (!k && !hasWindowFocus()) return undefined;
   const focused = layout ? L.focusedTerminal(layout) : undefined;
   const terminal = focused ?? bestAgent(mt, layout ? L.layoutTerminals(layout) : Object.keys(mt?.terminals ?? {}));
   return terminal ? { terminal } : {};

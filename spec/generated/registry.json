@@ -400,6 +400,11 @@
       "when": "terminal"
     },
     {
+      "id": "browser.focusAddress",
+      "section": "tab",
+      "when": "editor"
+    },
+    {
       "id": "chat.new",
       "section": "tab",
       "when": "terminal"
@@ -565,6 +570,11 @@
       "when": "terminal"
     },
     {
+      "id": "browser.forwards",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
       "id": "find.open",
       "section": "find",
       "when": "terminal"
@@ -607,6 +617,8 @@
     "command.app.fullDiskAccess",
     "command.app.keyboardShortcuts",
     "command.app.settings",
+    "command.browser.focusAddress",
+    "command.browser.forwards",
     "command.browser.open",
     "command.browser.reload",
     "command.chat.new",
@@ -1145,6 +1157,11 @@
         "when": "terminal"
       },
       {
+        "key": "ctrl+l",
+        "command": "browser.focusAddress",
+        "when": "editor"
+      },
+      {
         "key": "ctrl+shift+d",
         "command": "pane.splitRight",
         "when": "terminal"
@@ -1382,6 +1399,11 @@
         "key": "cmd+shift+w",
         "command": "tab.close",
         "when": "terminal"
+      },
+      {
+        "key": "cmd+l",
+        "command": "browser.focusAddress",
+        "when": "editor"
       },
       {
         "key": "cmd+d",
@@ -1636,6 +1658,11 @@
         "key": "ctrl+shift+w",
         "command": "tab.close",
         "when": "terminal"
+      },
+      {
+        "key": "ctrl+l",
+        "command": "browser.focusAddress",
+        "when": "editor"
       },
       {
         "key": "alt+shift+equal",

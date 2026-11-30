@@ -68,7 +68,7 @@ export function GitPrompt() {
   const errors = req.fields.map((f) => (f.check || !f.validate ? undefined : f.validate(String(values[f.key] ?? ''))));
   const valid = errors.every((e) => !e);
   return createPortal(
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && done(false)}>
+    <div className="modal-backdrop" data-float="" onMouseDown={(e) => e.target === e.currentTarget && done(false)}>
       <div
         className="modal dialog"
         role="dialog"

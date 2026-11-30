@@ -39,6 +39,8 @@ export interface CorePage {
   /** The hub's sections it shows itself (with `section`), which the
    * navigation leaves out. */
   sections?: readonly string[];
+  /** Optional dynamic visibility predicate (defaults to true). */
+  visible?(): boolean;
 }
 
 /** The core pages registered, in the order of registration. */
@@ -107,7 +109,7 @@ export function settingsPages(o: {
   core: readonly CorePage[];
   machine: boolean;
 }): Page[] {
-  const core = o.machine ? [] : o.core;
+  const core = o.machine ? [] : o.core.filter((p) => p.visible?.() ?? true);
   const claimed = new Set(core.flatMap((p) => p.sections ?? []));
   const shown = o.shown.filter((s) => !claimed.has(s.id));
   const own = (s: Section) => !s.advanced && s.id !== PLUGINS_PAGE && !sectionPlugin(s.id, o.all);

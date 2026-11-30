@@ -177,7 +177,7 @@ export function PathInput({ m, value, onChange, onEnter, className, inputClassNa
         }}
       />
       {offered.length > 0 && (
-        <div className="path-input-menu" role="listbox">
+        <div className="path-input-menu" data-float="" role="listbox">
           {offered.map((d, i) => (
             <div
               key={d}

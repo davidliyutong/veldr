@@ -19,6 +19,7 @@ import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 /** Where the keyboard is: a dialog, a VS Code pane or the main UI. */
 function menuContext(): KeyContext {
   if (keyContext() === 'dialog') return 'dialog';
+  if (focusedFrame()) return 'vscode';
   return document.activeElement?.classList.contains('code-frame') ? 'vscode' : 'terminal';
 }
 

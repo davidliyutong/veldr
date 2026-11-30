@@ -138,6 +138,7 @@ export function MonitorStatusItem() {
           ref={card}
           id={id}
           className="gui-menu monitor-popover"
+          data-float=""
           role="dialog"
           aria-label={t('monitor.statusTitle', { machine: machine.label })}
         >
@@ -416,6 +417,7 @@ export function MachineHoverMonitor() {
     <div
       ref={cardRef}
       className={`monitor-hover-card ${pos?.bridgeLeft === false ? 'no-bridge' : ''}`}
+      data-float=""
       role="dialog"
       aria-label={t('monitor.title')}
       style={pos ? { left: pos.left, top: pos.top } : { left: shown.rect.right, top: shown.rect.top, visibility: 'hidden' }}

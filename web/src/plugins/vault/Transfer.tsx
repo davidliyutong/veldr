@@ -44,7 +44,7 @@ export function VaultDialogs() {
 /** A modal of the vault's. */
 function Modal({ title, wide, children, onSubmit }: { title: string; wide?: boolean; children: ReactNode; onSubmit(): void }) {
   return createPortal(
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && closeVaultDialog()}>
+    <div className="modal-backdrop" data-float="" onMouseDown={(e) => e.target === e.currentTarget && closeVaultDialog()}>
       <form
         className={`modal dialog vault-transfer${wide ? ' wide' : ''}`}
         role="dialog"

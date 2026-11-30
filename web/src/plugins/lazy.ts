@@ -16,7 +16,9 @@ import type {
   PluginSettingsLayoutProps,
   PluginSettingsProps,
   SettingControlProps,
+  SidebarSectionDef,
   StatusItemDef,
+  TabIndicator,
 } from './api';
 import { t, type MessageKey } from '../i18n';
 import { DETACHED_ALLOWED_COMMANDS, isDetachedWindow } from '../detachedWindow';
@@ -35,6 +37,12 @@ export interface LazyPanelStub {
   command?: string;
 }
 
+export interface LazySidebarStub {
+  id: string;
+  /** Optional predicate checked before lazily loading the plugin for this sidebar section. */
+  visible?(): boolean;
+}
+
 export interface LazyPaneViewStub {
   icon: IconComponent;
   iconFor?(m: string, view: PluginView): IconComponent | undefined;
@@ -42,6 +50,7 @@ export interface LazyPaneViewStub {
   path?(m: string, view: PluginView): string | undefined;
   directory?(m: string, view: PluginView): string | undefined;
   preview?(m: string, view: PluginView): boolean;
+  useTabIndicator?(m: string, view: PluginView): TabIndicator | undefined;
 }
 
 export interface LazySettingsStub {
@@ -69,6 +78,7 @@ export interface LazyPluginStub {
   icon: IconComponent;
   enableSetting?: string | null;
   panels?: readonly LazyPanelStub[];
+  sidebar?: readonly LazySidebarStub[];
   paneViews?: Record<string, LazyPaneViewStub>;
   commands?: Record<string, { enabled?(): boolean }>;
   settings?: LazySettingsStub;
@@ -136,6 +146,19 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     };
   });
 
+  const sidebar: SidebarSectionDef[] | undefined = stub.sidebar?.map((s) => {
+    const LazySection = lazy(async () => {
+      const real = await ensure();
+      const found = real.sidebar?.find((x) => x.id === s.id);
+      return { default: found?.component ?? Empty };
+    });
+    const Guarded: ComponentType = () => {
+      if (s.visible && !s.visible()) return null;
+      return createElement(LazySection);
+    };
+    return { id: s.id, component: Guarded };
+  });
+
   const paneViews: Record<string, PaneViewDef> | undefined = stub.paneViews
     ? Object.fromEntries(
         Object.entries(stub.paneViews).map(([kind, v]) => {
@@ -151,6 +174,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
             ...(v.path ? { path: (m, view) => loaded?.paneViews?.[kind]?.path?.(m, view) ?? v.path!(m, view) } : {}),
             ...(v.directory ? { directory: (m, view) => loaded?.paneViews?.[kind]?.directory?.(m, view) ?? v.directory!(m, view) } : {}),
             ...(v.preview ? { preview: (m, view) => loaded?.paneViews?.[kind]?.preview?.(m, view) ?? v.preview!(m, view) } : {}),
+            ...(v.useTabIndicator ? { useTabIndicator: (m, view) => v.useTabIndicator!(m, view) } : {}),
             menu: (m, view) => {
               if (loaded) return loaded.paneViews?.[kind]?.menu?.(m, view) ?? [];
               void ensure().catch((err) => reportLoadFailure(err, false));
@@ -270,6 +294,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     icon: stub.icon,
     ...(stub.enableSetting !== undefined ? { enableSetting: stub.enableSetting } : {}),
     ...(panels ? { panels } : {}),
+    ...(sidebar ? { sidebar } : {}),
     ...(paneViews ? { paneViews } : {}),
     ...(commands ? { commands } : {}),
     ...(settings ? { settings } : {}),

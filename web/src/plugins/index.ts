@@ -25,9 +25,11 @@ import {
   TextSearch,
 } from 'lucide-react';
 import { actions, current } from '../actions';
+import { hostCaps } from '../host';
 import { t } from '../i18n';
 import { useStore } from '../state/store';
 import * as L from '../term/layout';
+import { registerCorePage } from '../components/settings/pages';
 import { definePlugins, ensurePluginLoaded, setPanelCommand } from './registry';
 import { lazyPlugin } from './lazy';
 import { togglePanel } from '../components/RightBar';
@@ -35,6 +37,8 @@ import { transfersPlugin } from './transfers';
 import { guiPlugin } from './gui';
 import { vscodePlugin } from './vscode';
 import { agentsPlugin } from './agents';
+import { browserMessage } from './browser/api';
+import { resolveApp, useBrowserTabIndicator, WEBAPPS_PAGE } from './browser/webApps';
 import { vaultMessage } from './vault/api';
 import { collabMessage } from './collab/api';
 // The AI providers' registry: its settings page and messages (always on).
@@ -87,6 +91,15 @@ function gitDiffTitle(v: L.PluginView): string {
   }
 }
 
+// Desktop-only Settings core page: Web Apps & Profiles (GET/PUT /api/web-apps).
+registerCorePage({
+  id: WEBAPPS_PAGE,
+  order: 75,
+  label: () => t('browser.webApps.settingsTitle'),
+  visible: () => hostCaps().webApps,
+  component: lazy(() => import('./browser/WebAppsSettings').then((m) => ({ default: m.WebAppsSettings }))),
+});
+
 const browserPlugin = lazyPlugin(
   {
     id: 'browser',
@@ -94,18 +107,29 @@ const browserPlugin = lazyPlugin(
     description: 'browser.description',
     icon: Globe,
     settings: { section: 'browser' },
+    panels: [{ id: 'browser.forwards', title: 'browser.forwardsPanel.title', icon: Network, command: 'browser.forwards' }],
+    sidebar: [{ id: 'web-apps', visible: () => hostCaps().webApps }],
     paneViews: {
       page: {
         icon: Globe,
         title: (_m, v) =>
-          typeof v.title === 'string' && v.title ? v.title : typeof v.url === 'string' && v.url ? urlHost(v.url) : t('browser.title'),
+          typeof v.app === 'string' && v.app
+            ? (resolveApp(v.app)?.name ?? t('browser.webApps.unknownAppTitle'))
+            : typeof v.title === 'string' && v.title
+              ? v.title
+              : typeof v.url === 'string' && v.url
+                ? urlHost(v.url)
+                : t('browser.title'),
+        useTabIndicator: useBrowserTabIndicator,
       },
     },
     commands: {
       'browser.open': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
       'browser.reload': { enabled: focusedBrowser },
+      'browser.focusAddress': { enabled: focusedBrowser },
     },
     newTabItems: [{ id: 'browser', title: 'browser.title', icon: Globe }],
+    onMessage: browserMessage,
   },
   () => import('./browser').then((m) => m.browserPlugin),
 );

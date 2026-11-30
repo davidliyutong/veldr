@@ -308,6 +308,7 @@ export function ConfigSelect({
             ref={menuRef}
             id={popupId}
             className="conv-select-menu"
+            data-float=""
             role="listbox"
             tabIndex={-1}
             data-config={option.category}
@@ -689,6 +690,7 @@ function ModelEffortMenu({
             ref={menuRef}
             id={popupId}
             className="conv-select-menu conv-me-menu"
+            data-float=""
             role="listbox"
             tabIndex={-1}
             data-config="model"
@@ -776,6 +778,7 @@ function ModelEffortMenu({
             ref={subRef}
             id={subId}
             className="conv-select-menu conv-me-effort-sub"
+            data-float=""
             role="listbox"
             tabIndex={-1}
             data-config="thought_level"
@@ -913,6 +916,7 @@ export function PlusMenu({
             ref={menuRef}
             id={menuId}
             className="conv-select-menu conv-plus-menu"
+            data-float=""
             role="menu"
             data-placement={place?.placement}
             style={
@@ -1344,6 +1348,7 @@ export function UsageLine({
           <div
             ref={popRef}
             className="conv-compact-popover conv-ctx-popover"
+            data-float=""
             role="dialog"
             data-placement={place?.placement}
             aria-label={t('conversation.usage.sessionTitle')}

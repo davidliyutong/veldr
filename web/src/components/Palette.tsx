@@ -170,7 +170,7 @@ export function Palette() {
   };
 
   return (
-    <div className="palette-backdrop" onMouseDown={close}>
+    <div className="palette-backdrop" data-float="" onMouseDown={close}>
       <div className="palette" onMouseDown={(e) => e.stopPropagation()}>
         <input
           ref={inputRef}

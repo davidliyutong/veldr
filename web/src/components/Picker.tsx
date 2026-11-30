@@ -363,6 +363,7 @@ function PickerList<V extends string>(p: ListProps<V>) {
     <div
       ref={box}
       className="picker"
+      data-float=""
       style={place ? { ...place } : { visibility: 'hidden' }}
       onKeyDown={onKeyDown}
       onBlur={(e) => {

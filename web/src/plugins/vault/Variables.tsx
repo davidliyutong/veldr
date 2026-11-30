@@ -737,7 +737,7 @@ function GroupEditor({ group, onDone }: { group?: VaultGroup; onDone(): void }) 
   };
 
   return createPortal(
-    <div className="modal-backdrop" {...backdrop}>
+    <div className="modal-backdrop" data-float="" {...backdrop}>
       <form
         className="modal dialog vault-editor"
         role="dialog"
@@ -838,7 +838,7 @@ function BulkGroup({ names, onDone }: { names: string[]; onDone(err?: string): v
   };
 
   return createPortal(
-    <div className="modal-backdrop" {...backdrop}>
+    <div className="modal-backdrop" data-float="" {...backdrop}>
       <form
         className="modal dialog vault-editor"
         role="dialog"
@@ -940,7 +940,7 @@ function BulkAccess({ names, onDone }: { names: string[]; onDone(err?: string): 
     onDone(err);
   };
   return createPortal(
-    <div className="modal-backdrop" {...backdrop}>
+    <div className="modal-backdrop" data-float="" {...backdrop}>
       <form
         className="modal dialog vault-editor"
         role="dialog"
@@ -1110,7 +1110,7 @@ function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVariable; 
     }
   };
   return createPortal(
-    <div className="modal-backdrop" {...backdrop}>
+    <div className="modal-backdrop" data-float="" {...backdrop}>
       <form
         className="modal dialog vault-editor"
         role="dialog"

@@ -1,22 +1,20 @@
-// The windows of VS Code panes (term/layout.ts CodeLeaf): one same-origin
-// iframe per VS Code view a page shows, kept in a layer over the panes
-// (components/CodeLayer.tsx) and placed over the pane's body (its slot)
-// while the pane is on screen. Moving an iframe in the document reloads it,
-// so the layer never moves one: moving its pane, switching tabs, workspaces
-// or machines only places it elsewhere or hides it. A window off screen
-// stays loaded for a while, so coming back is instant; then it is
-// unmounted, which closes its connection and lets the hub stop that
-// machine's idle code-server (docs/features/05-vscode-panes.md).
+// The windows of VS Code panes (term/layout.ts CodeLeaf):
 //
-// Each iframe is a VS Code window of its own. The page learns which window
-// an iframe shows when the window reports the keyboard (bridge.focus) while
-// that iframe has it, or from the reply to a command; commands for the pane
-// then name that window (lib/bridge.ts).
+// In desktop mode (`hostCaps().isolatedVscode`), each VS Code pane runs in an
+// isolated-origin Electron `WebContentsView` (`plugins/vscode/native.ts`,
+// `desktop/src/vscodeHost.ts`), positioned over its slot with rAF sync and
+// `[data-float]` occlusion (`lib/nativeViews.ts`). Keyboard focus is reported
+// by main process (`host().vscode.onFocus`) so bridge window matching works
+// without touching iframe DOM.
+//
+// In a browser client (`!hostCaps().isolatedVscode`), each pane is a
+// same-origin iframe kept in `.code-layer` over its slot.
 
 import { create } from 'zustand';
 import * as L from './term/layout';
 import { terms } from './state/terms';
 import { withView } from './state/panes';
+import { host, hostCaps } from './host';
 
 /** A VS Code view's window in the page. */
 export interface Frame {
@@ -26,7 +24,7 @@ export interface Frame {
   folder: string;
   /** When it went off screen; none while shown. */
   hidden?: number;
-  /** Counts the reloads asked for: each is a new iframe. */
+  /** Counts the reloads asked for: each is a new iframe or reopened native view. */
   load: number;
 }
 
@@ -39,11 +37,9 @@ export interface ShownView {
 
 export const frameKey = (m: string, id: string) => `${m}|${id}`;
 
-/** A window off screen is unmounted after this long, which closes its
- * connection and lets the hub stop that machine's idle code-server. */
+/** A window off screen is unmounted after this long (browser iframe mode). */
 export const FRAME_TTL = 10 * 60_000;
-/** At most this many windows off screen stay mounted (each is a whole VS Code
- * workbench); the ones hidden longest go first. */
+/** At most this many windows off screen stay mounted (browser iframe mode). */
 export const MAX_HIDDEN_FRAMES = 3;
 
 interface FramesState {
@@ -55,6 +51,8 @@ interface FramesState {
   stopped: Record<string, true>;
   /** The VS Code window each frame shows, by frameKey, once known. */
   windows: Record<string, string>;
+  /** Currently focused isolated native VS Code view (`viewId` === `frameKey`). */
+  nativeFocused?: string;
 }
 
 export const useFrames = create<FramesState>(() => ({ frames: {}, shown: {}, stopped: {}, windows: {} }));
@@ -63,9 +61,10 @@ export const useFrames = create<FramesState>(() => ({ frames: {}, shown: {}, sto
  * The frames to keep: one for each pane on screen whose machine has
  * VS Code (off says which have none: disabled, stopped, read-only), and the
  * others off screen, without those whose view left its layout (alive says
- * false; undefined while its machine's layout is unknown), expired ones and
- * the oldest beyond MAX_HIDDEN_FRAMES. Frames keep their order: moving an
- * iframe in the document reloads it.
+ * false; undefined while its machine's layout is unknown). In iframe mode,
+ * hidden frames expire after `FRAME_TTL` and cap at `MAX_HIDDEN_FRAMES`. In
+ * isolated native view mode (`opts.keepHidden = true`), alive hidden frames
+ * stay registered so main-process `VscodeHost` manages freeze/unload.
  */
 export function nextFrames(
   frames: Record<string, Frame>,
@@ -73,15 +72,16 @@ export function nextFrames(
   alive: (fr: Frame) => boolean | undefined,
   off: (m: string) => boolean,
   now: number,
+  opts: { keepHidden?: boolean } = {},
 ): Record<string, Frame> {
   const hidden: [string, number][] = [];
   for (const [k, fr] of Object.entries(frames)) {
     if (shown[k] || off(fr.m) || alive(fr) === false) continue;
     const h = fr.hidden ?? now;
-    if (now - h < FRAME_TTL) hidden.push([k, h]);
+    if (opts.keepHidden || now - h < FRAME_TTL) hidden.push([k, h]);
   }
   hidden.sort((a, b) => b[1] - a[1]);
-  const keep = new Map(hidden.slice(0, MAX_HIDDEN_FRAMES));
+  const keep = new Map(opts.keepHidden ? hidden : hidden.slice(0, MAX_HIDDEN_FRAMES));
   const next: Record<string, Frame> = {};
   for (const [k, fr] of Object.entries(frames)) {
     if (shown[k] && !off(fr.m)) next[k] = fr.hidden === undefined ? fr : { m: fr.m, id: fr.id, folder: fr.folder, load: fr.load };
@@ -103,6 +103,9 @@ export function codeUrl(m: string, folder?: string) {
 
 const slots = new Map<string, HTMLElement>();
 const iframes = new Map<string, HTMLIFrameElement>();
+
+/** Returns the currently mounted slot element for frameKey `k`. */
+export const slotElement = (k: string): HTMLElement | undefined => slots.get(k);
 
 /** Places a frame's iframe over its pane's slot, or hides it. */
 export function place(k: string) {
@@ -129,17 +132,19 @@ export function placeAll() {
   for (const k of iframes.keys()) place(k);
 }
 
-/** A VS Code pane on screen: its iframe is placed over el (and follows its
- * size). Returns a function that takes the pane off screen. */
+/** A VS Code pane on screen: registers its slot element (iframe placement in
+ * browser mode, or native WebContentsView placement in desktop mode). Returns
+ * a function that takes the pane off screen. */
 export function showSlot(view: ShownView, el: HTMLElement): () => void {
   const k = frameKey(view.m, view.id);
   slots.set(k, el);
-  const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => place(k));
-  ro?.observe(el);
-  useFrames.setState((s) => ({ shown: { ...s.shown, [k]: view } }));
+  const ro = !hostCaps().isolatedVscode && typeof ResizeObserver === 'undefined' ? undefined : undefined;
+  const iframeRo = !hostCaps().isolatedVscode && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => place(k)) : ro;
+  iframeRo?.observe(el);
+  useFrames.setState((s) => ({ shown: { ...s.shown, [k]: { m: view.m, id: view.id, folder: view.folder } } }));
   place(k);
   return () => {
-    ro?.disconnect();
+    iframeRo?.disconnect();
     if (slots.get(k) !== el) return;
     slots.delete(k);
     useFrames.setState((s) => {
@@ -171,6 +176,24 @@ function wanted(k: string, now = Date.now()): boolean {
   return now - (asked.get(k) ?? -Infinity) < ASK_MS || now - (loaded.get(k) ?? -Infinity) > SETTLE_MS;
 }
 
+/** Records when an isolated native VS Code view finished opening. */
+export function markNativeLoaded(k: string) {
+  loaded.set(k, Date.now());
+}
+
+/** Clears native focus tracking (e.g. when the host window regains focus). */
+export function setNativeFocused(k: string | undefined) {
+  if (useFrames.getState().nativeFocused === k) return;
+  useFrames.setState({ nativeFocused: k });
+}
+
+/** Records keyboard focus entering an isolated native VS Code view (from
+ * `host().vscode.onFocus`) and synchronizes layout focus. */
+export function nativeViewFocused(k: string) {
+  setNativeFocused(k);
+  frameFocused(k);
+}
+
 /** An iframe of the layer; returns a function that forgets it. */
 export function mountFrame(k: string, el: HTMLIFrameElement): () => void {
   iframes.set(k, el);
@@ -187,9 +210,32 @@ export function mountFrame(k: string, el: HTMLIFrameElement): () => void {
   };
 }
 
-/** Gives a VS Code pane's window the keyboard once its iframe is placed (a
- * new pane's is made after its slot shows), within about two seconds. */
+/** Gives a VS Code pane's window the keyboard once its iframe or native view
+ * is placed, within about two seconds. */
 export function focusFrame(k: string) {
+  if (hostCaps().isolatedVscode) {
+    const run = ++focusRun;
+    focusing.set(k, run);
+    const attempt = (tries: number) => {
+      if (focusing.get(k) !== run) return;
+      ask(k);
+      requestAnimationFrame(() => {
+        if (focusing.get(k) !== run) return;
+        const shown = useFrames.getState().shown[k];
+        if (!shown) {
+          if (tries > 0) attempt(tries - 1);
+          else focusing.delete(k);
+          return;
+        }
+        focusing.delete(k);
+        setNativeFocused(k);
+        host().vscode.focus(k);
+      });
+    };
+    attempt(120);
+    return;
+  }
+
   const run = ++focusRun;
   focusing.set(k, run);
   const attempt = (tries: number) => {
@@ -235,10 +281,7 @@ function frameFocused(k: string) {
   else (document.activeElement as HTMLElement | null)?.blur();
 }
 
-/** Follows the keyboard into a frame's document, after each load (the
- * loading page, then VS Code). Its keys are VS Code's: the app takes none
- * of them there (in the desktop app on macOS, the menu gets those VS Code
- * leaves). */
+/** Follows the keyboard into a frame's document, after each load (iframe mode). */
 export function frameLoaded(k: string, el: HTMLIFrameElement) {
   loaded.set(k, Date.now());
   try {
@@ -251,30 +294,45 @@ export function frameLoaded(k: string, el: HTMLIFrameElement) {
   }
 }
 
-/** The frame of the iframe that has the keyboard, when the page has it. */
+/** The frame that has the keyboard: reported by `host().vscode.onFocus` in
+ * isolated native mode (never touching iframe DOM), or the active iframe when
+ * the page has focus in browser mode. */
 export function focusedFrame(): string | undefined {
+  if (hostCaps().isolatedVscode) return useFrames.getState().nativeFocused;
   if (typeof document === 'undefined' || !document.hasFocus()) return undefined;
   const a = document.activeElement as HTMLElement | null;
   return a?.classList.contains('code-frame') ? a.dataset.frame : undefined;
 }
 
-// Focus moving from the page into a frame, also into a webview inside
-// VS Code, whose window then gets no focus event of its own.
+/** True when this host window (or one of its isolated native VS Code views)
+ * currently holds keyboard focus. */
+export function hasWindowFocus(): boolean {
+  if (typeof document !== 'undefined' && document.hasFocus()) return true;
+  return hostCaps().isolatedVscode && !!useFrames.getState().nativeFocused;
+}
+
+// Focus moving from the page into a frame (browser iframe mode only).
 if (typeof window !== 'undefined')
-  window.addEventListener('blur', () =>
+  window.addEventListener('blur', () => {
+    if (hostCaps().isolatedVscode) return;
     setTimeout(() => {
       const k = focusedFrame();
       if (k) frameFocused(k);
-    }),
-  );
+    });
+  });
 
 // The windows frames show.
 
-function unbind(k: string) {
-  if (!(k in useFrames.getState().windows)) return;
-  useFrames.setState((s) => {
-    const { [k]: _, ...windows } = s.windows;
-    return { windows };
+export function unbind(k: string) {
+  const s = useFrames.getState();
+  const clearFocus = s.nativeFocused === k;
+  if (!(k in s.windows) && !clearFocus) return;
+  useFrames.setState((st) => {
+    const { [k]: _, ...windows } = st.windows;
+    return {
+      windows,
+      nativeFocused: st.nativeFocused === k ? undefined : st.nativeFocused,
+    };
   });
 }
 
@@ -299,9 +357,9 @@ const showsFolder = (fr: Frame, folders?: string[]) =>
 
 /**
  * A VS Code window of machine m with these folders got the keyboard
- * (bridge.focus, or a message it sent): when this page has the keyboard in
- * a frame of m showing one of them, that frame shows the window. Returns the
- * frame.
+ * (bridge.focus, or a message it sent): when this page (or one of its isolated
+ * native VS Code views) has the keyboard in a frame of m showing one of them,
+ * that frame shows the window. Returns the frame.
  */
 export function windowFocused(m: string, window: string, folders?: string[]): string | undefined {
   const k = focusedFrame();
@@ -322,7 +380,7 @@ export function framesShowing(m: string, folders?: string[]): string[] {
 
 // Reloading and stopping.
 
-/** Loads a VS Code pane's window again (a new iframe). */
+/** Loads a VS Code pane's window again (a new iframe or reopened native view). */
 export function reloadFrame(m: string, id: string) {
   const k = frameKey(m, id);
   const fr = useFrames.getState().frames[k];
@@ -341,6 +399,20 @@ export function setStopped(m: string, stopped: boolean) {
   });
 }
 
+/** Cleans up metadata for frames that left the active set. */
+export function forgetNativeFrames(keep: Record<string, Frame>) {
+  const s = useFrames.getState();
+  for (const k of Object.keys(s.windows)) {
+    if (!(k in keep)) {
+      loaded.delete(k);
+      unbind(k);
+    }
+  }
+  if (s.nativeFocused && !(s.nativeFocused in keep)) {
+    setNativeFocused(undefined);
+  }
+}
+
 /** Resets the frames (tests). */
 export function resetFrames() {
   slots.clear();
@@ -348,5 +420,5 @@ export function resetFrames() {
   asked.clear();
   loaded.clear();
   focusing.clear();
-  useFrames.setState({ frames: {}, shown: {}, stopped: {}, windows: {} });
+  useFrames.setState({ frames: {}, shown: {}, stopped: {}, windows: {}, nativeFocused: undefined });
 }

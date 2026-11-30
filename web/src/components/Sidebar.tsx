@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useRef, useState } from 'react';
 import { BellOff, ChevronDown, ChevronRight, Ellipsis, FolderPlus, KeyRound, ServerPlus, Settings } from 'lucide-react';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
@@ -25,7 +25,8 @@ import {
   shortPath,
   type MachineState,
 } from '../lib/machine';
-import { useViewStatusOf } from '../plugins/registry';
+import { useSidebarSections, useViewStatusOf } from '../plugins/registry';
+import { PluginBoundary } from './PluginBoundary';
 import { StatusDot, statusLabel } from './StatusDot';
 import { t, type MessageKey } from '../i18n';
 import { withKey } from '../keymap';
@@ -244,10 +245,32 @@ export const Sidebar = memo(function Sidebar() {
       >
         {order.map((id) => machines[id] && <MachineItem key={id} m={machines[id]} />)}
       </div>
+      <SidebarPluginSections />
       <SidebarSwitcher root={root} />
       {dropOn && <div className="sidebar-drop">{t('sidebar.dropFolders', { machine: dropOn })}</div>}
       <SidebarResizer />
     </aside>
+  );
+});
+
+/** Collapsible plugin sections rendered at the bottom of the left sidebar
+ * (`PluginDef.sidebar`). */
+const SidebarPluginSections = memo(function SidebarPluginSections() {
+  const sections = useSidebarSections();
+  if (!sections.length) return null;
+  return (
+    <div className="sidebar-plugins">
+      {sections.map(({ plugin, section }) => {
+        const Section = section.component;
+        return (
+          <PluginBoundary key={`${plugin.id}:${section.id}`} plugin={t(plugin.title)} compact>
+            <Suspense fallback={null}>
+              <Section />
+            </Suspense>
+          </PluginBoundary>
+        );
+      })}
+    </div>
   );
 });
 
@@ -277,7 +300,7 @@ function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }
   const key = isMac ? '⌘' : 'Alt';
   const done = agent && attentionList().find((i) => i.m === agent.m && i.terminal === agent.pane)?.status === 'done';
   return (
-    <div className="sidebar-switcher" role="status">
+    <div className="sidebar-switcher" data-float="" role="status">
       <span className="sidebar-switcher-at">
         {agent
           ? t('sidebar.agentSwitcher', { n: index + 1, total: agents })

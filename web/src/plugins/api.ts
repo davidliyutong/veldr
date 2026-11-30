@@ -14,6 +14,19 @@ import type { PluginView, TerminalLeaf } from '../term/layout';
 /** An icon: lucide's, or one drawn the same way (components/icons.tsx). */
 export type IconComponent = ComponentType<{ className?: string }>;
 
+/** A collapsible section a plugin adds at the bottom of the left sidebar. */
+export interface SidebarSectionDef {
+  /** Unique among all sidebar sections: <plugin> or <plugin>.<name>. */
+  id: string;
+  component: ComponentType;
+}
+
+/** A colored indicator shown on a plugin pane's tab header (e.g. browser profile color). */
+export interface TabIndicator {
+  color: string;
+  title?: string;
+}
+
 /** A panel of the right sidebar. */
 export interface PanelDef {
   /** Unique among all panels: <plugin> or <plugin>.<name>. */
@@ -72,6 +85,8 @@ export interface PaneViewDef {
   /** Optional rename trigger called by PaneHeader keyboard shortcuts (F2 /
    * Enter on the header or editable title) when the pane supports inline rename. */
   startRename?(m: string, view: PluginView): void;
+  /** Optional React hook returning a colored indicator for the pane's tab header. */
+  useTabIndicator?(m: string, view: PluginView): TabIndicator | undefined;
   /** Entries the menus of the pane's header and tab start with. */
   menu?(m: string, view: PluginView): MenuEntry[];
   component: ComponentType<PaneViewProps>;
@@ -247,6 +262,8 @@ export interface PluginDef {
   /** Its settings page. */
   settings?: PluginSettingsDef;
   panels?: PanelDef[];
+  /** Collapsible sections rendered at the bottom of the left sidebar. */
+  sidebar?: SidebarSectionDef[];
   /** By kind. */
   paneViews?: Record<string, PaneViewDef>;
   /** By command id. */

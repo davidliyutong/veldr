@@ -1184,7 +1184,7 @@ function DailyBars({ rows, days, stacked, metric = 'spend' }: { rows: CostRow[];
         })}
       </svg>
       {hovered && activeIdx !== undefined && (
-        <div className="usage-daily-tooltip" role="tooltip" style={tipPosition(activeIdx, chart.details.length)}>
+        <div className="usage-daily-tooltip" data-float="" role="tooltip" style={tipPosition(activeIdx, chart.details.length)}>
           <div className="usage-daily-tip-head">
             <span className="usage-daily-tip-date">{hovered.day}</span>
             <span className="usage-daily-tip-total">{isTokens ? tokens(hovered.kinds.total) : money(hovered.cost)}</span>

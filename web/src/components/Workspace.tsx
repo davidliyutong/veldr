@@ -9,7 +9,7 @@ import { TerminalView } from './TerminalView';
 import { TerminalTabAgentIcon } from './terminalPreview/TerminalTabAgentIcon';
 import { PaneHeader } from './PaneHeader';
 import { CodeSlot } from './CodeLayer';
-import { FileTitle, LeafIcon, PluginPane, ViewTitle } from './PluginPane';
+import { FileTitle, LeafIcon, PluginPane, TabIndicatorMark, ViewTitle } from './PluginPane';
 
 const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
 const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
@@ -357,6 +357,7 @@ const TabItem = memo(function TabItem({
       data-m={m}
     >
       {st && <StatusDot status={st} />}
+      {leafView && L.isPluginLeaf(leafView) && <TabIndicatorMark m={m} view={leafView.view} />}
       {editing ? (
         <InlineEdit
           value={name}

@@ -44,6 +44,8 @@ export const DETACHED_ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
   'find.open',
   'find.next',
   'find.previous',
+  'browser.reload',
+  'browser.focusAddress',
   'view.zoomIn',
   'view.zoomOut',
   'view.zoomReset',
