@@ -538,7 +538,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
                 prf[id] = b64url(unb64(e.prf.salt));
               } else if (isDesktop(e)) desktop = v.desktopCan(c);
             }
-            const [nonce] = v.gate.issue(pu, true);
+            const [nonce] = v.gate.issue(pu, true, v.nonceSessionKey(c));
             return { nonce, rpId, credentials, desktop, ttl: PROOF_TTL / 1000, prf };
           }
           const g = await s.guard();
@@ -547,7 +547,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
             if (a.kind === KIND_WEBAUTHN && origin && a.origin === origin) credentials.push(b64url(unb64(a.credential)));
             else if (a.kind === KIND_DESKTOP) desktop = v.desktopCan(c);
           }
-          const [nonce, n] = v.gate.issue(pu, false);
+          const [nonce, n] = v.gate.issue(pu, false, v.nonceSessionKey(c));
           return {
             nonce,
             rpId,
@@ -564,7 +564,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
       // in the system's prompt, whatever the page said.
       api.get('/proof/:nonce', async (c) => {
         const n = v.gate.peek(c.req.param('nonce'));
-        if (!n || !v.desktopCan(c)) throw notFound('no such nonce');
+        if (!n || !v.desktopCan(c) || !v.nonceSessionMatches(c, n)) throw notFound('no such nonce');
         const pu = n.purpose;
         const out: Record<string, unknown> = { for: pu.for, answer: pu.answer ?? '' };
         if (pu.for === For.Reveal || pu.for === For.Change) out.name = pu.request;
@@ -619,7 +619,9 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
           const a: Authenticator = { id: randomBytes(8).toString('hex'), kind: b.kind, label, created: formatRFC3339(v.now()) };
           if (b.kind === KIND_DESKTOP) {
             const mac = /^(?:[0-9a-fA-F]{2})*$/.test(b.mac) ? Buffer.from(b.mac, 'hex') : null;
-            if (!mac || !v.desktopCan(c) || !v.desktop!.proof(proofMessage(b.nonce, want), mac)) v.refuseProof(c, proofError(), want);
+            const verifier = v.desktopVerifier(c);
+            if (!mac || !verifier || !v.nonceSessionMatches(c, n) || !verifier.proof(proofMessage(b.nonce, want), mac))
+              v.refuseProof(c, proofError(), want);
             await v.addDesktop(c, s, a, b.nonce, b.relay, n, b.passphrase);
           } else {
             const { origin, rpId } = v.originOf(c);

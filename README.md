@@ -213,7 +213,7 @@ Quitting the app stops its hub; the machines' terminals keep running. See [deskt
 
 ## Remote access
 
-veldr has no login of its own: keep it on `127.0.0.1` and put an authenticating reverse proxy with HTTPS in front (Tailscale, Caddy, nginx), then pass its origin with `--allowed-origin`. Several users can use one hub at once: each is the user the proxy names, and what each may do (view, operate, admin) comes from the grants kept in the hub's database, never from a flag; a new database gives every user full access. Optional guardrails: a proxy secret header and an audit log. See [docs/deployment.md](docs/deployment.md) and [SECURITY.md](SECURITY.md).
+For browser access, veldr has no login of its own: keep it on `127.0.0.1` and put an authenticating reverse proxy with HTTPS in front (Tailscale, Caddy, nginx), then pass its origin with `--allowed-origin` and single identity header with `--user-header`. For remote desktop access without exposing a TCP port, `veldr serve` on Linux and macOS also listens on a `0600` Unix socket (`client.sock`) for end-to-end encrypted Noise IK hublink sessions over SSH (`veldr pair`, `veldr dial`, `veldr devices`, including restricted SSH `command="veldr dial --instance X",restrict` keys for non-owner users). Several users can use one hub at once: what each may do (view, operate, admin) comes from tag-based grants in the hub's database, never from a flag; a new database gives every user full access. Optional guardrails: a proxy secret header and an audit log. See [docs/deployment.md](docs/deployment.md), [46](docs/features/46-remote-mode.md) and [SECURITY.md](SECURITY.md).
 
 ## Air-gapped networks
 

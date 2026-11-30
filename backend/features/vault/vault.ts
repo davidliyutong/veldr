@@ -441,9 +441,40 @@ export class Vault {
     return { origin: '', rpId: '' };
   }
 
-  /** The desktop shell's word is taken from the desktop client only. */
+  /** Returns the desktop proof/relay verifier for request c:
+   * - built-in desktop windows (`client === 'desktop'`) use the launch stdio verify key;
+   * - authenticated paired desktop hublink sessions (`deviceId` + `verifyKey`,
+   *   `deviceClass === 'desktop'`) use their Noise handshake-derived per-session
+   *   verify key (PLAN.md §6.8);
+   * - browsers and unauthenticated callers receive none. */
+  desktopVerifier(c: Ctx): Desktop | undefined {
+    if (c.var.client === 'desktop') return this.desktop;
+    if (c.env.deviceId && c.env.verifyKey && c.var.deviceClass === 'desktop') {
+      return desktopOf(c.env.verifyKey);
+    }
+    return undefined;
+  }
+
+  /** Session scope key for binding issued proof nonces to the issuing desktop
+   * launch or remote hublink session. */
+  nonceSessionKey(c: Ctx): string | undefined {
+    if (c.var.client === 'desktop') return 'desktop';
+    if (c.env.deviceId && c.env.verifyKey && c.var.deviceClass === 'desktop') return c.env.verifyKey;
+    return undefined;
+  }
+
+  /** Whether request c belongs to the same desktop launch or remote hublink
+   * session that issued nonce n. Fails closed for browser-issued nonces
+   * (where n.sessionKey is undefined). */
+  nonceSessionMatches(c: Ctx, n: Nonce): boolean {
+    const key = this.nonceSessionKey(c);
+    return !!key && n.sessionKey === key;
+  }
+
+  /** The desktop shell's word is taken from the built-in desktop client or an
+   * authenticated paired desktop hublink session with a session verify key. */
   desktopCan(c: Ctx): boolean {
-    return c.var.client === 'desktop' && !!this.desktop;
+    return !!this.desktopVerifier(c);
   }
 
   /** Checks pb as a proof for want and returns the kind of authenticator
@@ -484,7 +515,8 @@ export class Vault {
     const g = await readGuard();
     if (pb.mac) {
       const mac = /^[0-9a-fA-F]*$/.test(pb.mac) && pb.mac.length % 2 === 0 ? Buffer.from(pb.mac, 'hex') : null;
-      if (!mac || !this.desktopCan(c) || !this.desktop!.proof(proofMessage(pb.nonce, want), mac)) throw proofError();
+      const verifier = this.desktopVerifier(c);
+      if (!mac || !verifier || !this.nonceSessionMatches(c, n) || !verifier.proof(proofMessage(pb.nonce, want), mac)) throw proofError();
       const a = g.authenticators?.findLast((x) => x.kind === KIND_DESKTOP);
       if (!a) throw proofError();
       await markUsed(a.id);
@@ -724,14 +756,15 @@ export class Vault {
         output.fill(0);
       }
     }
-    if (!this.desktopCan(c)) return { ...res, err: proofError() };
+    const verifier = this.desktopVerifier(c);
+    if (!verifier || !this.nonceSessionMatches(c, n)) return { ...res, err: proofError() };
     const e = s.unlockEntries().find((x) => x.id === ub.id);
     if (!e) return { ...res, err: new VaultError('unlock_stale', 'the unlock entry or its authenticator is gone') };
     if (!isDesktop(e)) return { ...res, err: proofError() };
     res.id = e.id;
     res.kind = e.kind;
     const relay = unb64url(ub.relay);
-    const plain = relay.length ? this.desktop!.relay(relayAD(For.Session, ub.nonce, e.id), relay) : null;
+    const plain = relay.length ? verifier.relay(relayAD(For.Session, ub.nonce, e.id), relay) : null;
     if (!plain) return { ...res, err: proofError() };
     let r: { z?: unknown; signature?: unknown; shellSecret?: unknown; invalidated?: unknown };
     try {
@@ -784,7 +817,8 @@ export class Vault {
     let reg: Record<string, unknown> = {};
     if (relay) {
       const raw = unb64url(relay);
-      const plain = this.desktopCan(c) && raw.length ? this.desktop!.relay(relayAD(For.Register, nonce, ''), raw) : null;
+      const verifier = this.desktopVerifier(c);
+      const plain = verifier && this.nonceSessionMatches(c, n) && raw.length ? verifier.relay(relayAD(For.Register, nonce, ''), raw) : null;
       if (!plain) this.refuseProof(c, proofError(), n.purpose);
       try {
         reg = JSON.parse(plain.toString('utf8')) ?? {};

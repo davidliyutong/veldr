@@ -200,15 +200,32 @@ export class Guard {
     return '';
   }
 
-  /** Why the guard refuses a request, or null when it passes. */
-  check(r: RequestFacts): 'proxy_secret' | 'host' | 'origin' | null {
-    if (!this.proxySecretOK(r)) return 'proxy_secret';
+  /** Why the guard refuses a request, or null when it passes.
+   * authenticatedTransport is true only for Noise-IK authenticated hublink
+   * sessions (where proxySecret does not apply and `.localhost` HTTPS remote
+   * window origins match their own host). */
+  check(r: RequestFacts, opts?: { authenticatedTransport?: boolean }): 'proxy_secret' | 'host' | 'origin' | null {
+    const authTransport = opts?.authenticatedTransport === true;
+    if (!authTransport && !this.proxySecretOK(r)) return 'proxy_secret';
     if (!this.hostAllowed(r.host)) return 'host';
     const origin = r.headers.get('Origin');
     // Same-origin GETs of static assets never carry a foreign Origin;
     // anything that does is refused.
-    if (origin && !this.originAllowed(origin, r.host)) return 'origin';
+    if (origin && !this.originAllowed(origin, r.host)) {
+      if (authTransport && this.remoteLocalhostOriginAllowed(origin, r.host)) return null;
+      return 'origin';
+    }
     return null;
+  }
+
+  /** Allows `https://<hub>.localhost` matching Host `<hub>.localhost` on
+   * Noise-authenticated hublink sessions (remote desktop windows). */
+  private remoteLocalhostOriginAllowed(origin: string, host: string): boolean {
+    if (origin === 'null') return false;
+    const u = parseOrigin(origin);
+    if (!u || u.protocol !== 'https:') return false;
+    const h = hostOnly(host).toLowerCase();
+    return h.endsWith('.localhost') && u.host.toLowerCase() === host.toLowerCase();
   }
 }
 

@@ -1,0 +1,732 @@
+// Hub-side hublink server (PLAN.md §6.3, §6.5, §6.7, §6.8, §7):
+//
+//   - Listens on `client.sock` in the host's Doc 40 runtime directory (0600,
+//     Linux & macOS only) with DIAL_RELAY_MAGIC detection.
+//   - Direct local connections (without DIAL_RELAY_MAGIC) sending JSON execute
+//     `socket-owner` commands strictly limited to `pair` and `devices`.
+//   - Relayed connections (starting with DIAL_RELAY_MAGIC from `<slug> dial`)
+//     NEVER receive `socket-owner` and MUST complete a Noise IK handshake.
+//   - Enforces max 8 concurrent sessions, per-session concurrent request /
+//     channel / forward / reassembly limits, and immediate teardown on device
+//     revocation or user disablement.
+//   - Unknown devices connecting over dial enter `mode: 'pairing'`, allowing
+//     ONLY `pair_request` submission to `Access.submitPairRequest` (max 16
+//     pending, 24h TTL) and refusing all normal Hub routes/channels/forwards.
+//   - Authenticated sessions dispatch HTTP requests and WebSocket channels
+//     through `Hub.fetch` with `Peer.user`, `Peer.deviceClass`, `Peer.deviceId`,
+//     and session-derived `Peer.verifyKey`, and serve `forward` streams on `bulk`.
+import { dirname } from 'node:path';
+import { z } from 'zod';
+import { makeRun } from '#shared/host/hostdirs.ts';
+import type { Logger } from '#shared/lib/log.ts';
+import { VERSION } from '#shared/proto/agentproto/index.ts';
+import { CancelCode } from '#shared/proto/hublink/frame.ts';
+import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
+import type { MuxStream } from '#shared/proto/hublink/mux.ts';
+import { acceptServerSession, type DeviceLookupResult, type HublinkSession } from '#shared/proto/hublink/session.ts';
+import { listenSocket, type SocketServer } from '#shared/proto/hublink/socket.ts';
+import { isSinglePipe, type Lane, type Transport } from '#shared/proto/hublink/transport.ts';
+import { DEVICE_CLASSES, type Access, type AccessChangeEvent, type DeviceClass } from '../access/index.ts';
+import type { Audit } from '../audit.ts';
+import type { Store as Settings } from '../config/settings/index.ts';
+import { normalizeX25519Pubkey, type HubIdentity, type PairedDevice, type PairedDevices } from '../devices/index.ts';
+import { failOf } from '../fail.ts';
+import type { Peer } from '../http/env.ts';
+import type { Hub } from '../hub.ts';
+import { HublinkStreamPort, parseChannelHead, parseRequestHead, serveHublinkChannel, serveHublinkRequest } from './bridge.ts';
+import { FORWARD_CAPABILITY, serveForwardStream, type ActiveForward, type ForwardDialer } from './forward.ts';
+import { handleSocketOwnerCommand } from './socket-owner.ts';
+
+export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
+export const VAULT_PROOF_CAPABILITY = 'vault.proof';
+
+/** Capabilities advertised by the backend Hub in Noise IK hello. */
+export const HUBLINK_SERVER_CAPS: readonly string[] = [FORWARD_CAPABILITY, PAIRING_REQUEST_CAPABILITY, VAULT_PROOF_CAPABILITY];
+
+export const DEFAULT_MAX_SESSIONS = 8;
+export const DEFAULT_MAX_CONCURRENT_REQUESTS = 64;
+export const DEFAULT_MAX_CONCURRENT_CHANNELS = 32;
+export const DEFAULT_MAX_CONCURRENT_FORWARDS = 128;
+export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_PAIRING_IDLE_MS = 30_000;
+const SOCKET_PEEK_TIMEOUT_MS = 5_000;
+
+const pairRequestEnvelopeSchema = z.object({
+  t: z.literal('pair_request'),
+  deviceName: z.string().min(1).max(128).optional(),
+  name: z.string().min(1).max(128).optional(),
+  deviceClass: z.enum(DEVICE_CLASSES).optional(),
+  remote: z.string().max(128).optional(),
+});
+
+export interface HublinkServerOptions {
+  readonly hub: Hub;
+  readonly identity: HubIdentity;
+  readonly devices: PairedDevices;
+  readonly access: Access;
+  readonly audit: Audit;
+  readonly settings?: Settings;
+  readonly logger: Logger;
+  readonly build?: string;
+  /** Allow unknown devices to enter `mode: 'pairing'` to submit a pending pair request. Default: true. */
+  readonly allowPairing?: boolean;
+  /** Maximum concurrent hublink sessions (PLAN.md §6.5). Default: 8. */
+  readonly maxSessions?: number;
+  /** Maximum concurrent HTTP requests per session. Default: 64. */
+  readonly maxConcurrentRequests?: number;
+  /** Maximum concurrent WebSocket channels per session. Default: 32. */
+  readonly maxConcurrentChannels?: number;
+  /** Maximum concurrent forward streams per session. Default: 128. */
+  readonly maxConcurrentForwards?: number;
+  /** Maximum reassembly bytes per session. Default: 16 MiB. */
+  readonly maxSessionReassemblyBytes?: number;
+  /** Noise handshake timeout in ms. Default: 15000. */
+  readonly handshakeTimeoutMs?: number;
+  /** Idle timeout for unapproved pairing-only sessions in ms. Default: 30000. */
+  readonly pairingIdleMs?: number;
+  /** Dials machine loopback TCP ports for `forward` streams. */
+  readonly dialForward?: ForwardDialer;
+}
+
+interface ActiveSession {
+  readonly session: HublinkSession;
+  readonly device?: PairedDevice;
+  readonly peerPubkeyHex: string;
+  readonly abort: AbortController;
+  readonly remote?: string;
+  readonly forwards: Set<ActiveForward>;
+  activeRequests: number;
+  activeChannels: number;
+  activeForwards: number;
+  pairingTimer?: ReturnType<typeof setTimeout>;
+  closed: boolean;
+}
+
+/** Peeks the very first control-lane message on a Transport (with timeout)
+ * and returns both the message and a wrapped Transport that replays it if the
+ * caller hands the connection to Noise IK instead of socket-owner. */
+function peekFirstMessage(transport: Transport, timeoutMs: number): Promise<{ readonly message: Uint8Array; replay(): Transport } | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const overflow: Uint8Array[] = [];
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      transport.close('peek timeout');
+      resolve(null);
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+
+    const finish = (msg: Uint8Array | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!msg) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        message: msg,
+        replay(): Transport {
+          const single = isSinglePipe(transport);
+          const wrapLane = (base: Lane): Lane => ({
+            send: (m) => base.send(m),
+            onDrain: (fn) => base.onDrain(fn),
+            onMessage(fn) {
+              base.onMessage(fn);
+              fn(msg);
+              while (overflow.length > 0) fn(overflow.shift()!);
+            },
+          });
+          const control = wrapLane(transport.lanes.control);
+          return {
+            kind: transport.kind,
+            maxMessage: transport.maxMessage,
+            lanes: single
+              ? { control, events: control, bulk: control }
+              : { control, events: transport.lanes.events, bulk: transport.lanes.bulk },
+            close: (reason) => transport.close(reason),
+            onClose: (fn) => transport.onClose(fn),
+          };
+        },
+      });
+    };
+
+    transport.onClose(() => finish(null));
+    transport.lanes.control.onMessage((msg) => {
+      if (!settled) finish(msg);
+      else overflow.push(msg);
+    });
+  });
+}
+
+function isJsonObjectMessage(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 2 || bytes.byteLength > 16 * 1024) return false;
+  // Fast check: trim leading ASCII whitespace and look for '{'
+  let i = 0;
+  while (i < bytes.byteLength && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) i++;
+  if (i >= bytes.byteLength || bytes[i] !== 0x7b) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'));
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+export class HublinkServer {
+  private readonly opts: HublinkServerOptions;
+  private readonly maxSessions: number;
+  private readonly maxConcurrentRequests: number;
+  private readonly maxConcurrentChannels: number;
+  private readonly maxConcurrentForwards: number;
+  private readonly maxSessionReassemblyBytes: number;
+  private readonly pairingIdleMs: number;
+  private readonly sessions = new Set<ActiveSession>();
+  private readonly unsubs: Array<() => void> = [];
+  private socketServer?: SocketServer;
+  private handshaking = 0;
+  private closed = false;
+
+  constructor(opts: HublinkServerOptions) {
+    this.opts = opts;
+    this.maxSessions = opts.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    this.maxConcurrentRequests = opts.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS;
+    this.maxConcurrentChannels = opts.maxConcurrentChannels ?? DEFAULT_MAX_CONCURRENT_CHANNELS;
+    this.maxConcurrentForwards = opts.maxConcurrentForwards ?? DEFAULT_MAX_CONCURRENT_FORWARDS;
+    this.maxSessionReassemblyBytes = opts.maxSessionReassemblyBytes ?? DEFAULT_MAX_SESSION_REASSEMBLY_BYTES;
+    this.pairingIdleMs = opts.pairingIdleMs ?? DEFAULT_PAIRING_IDLE_MS;
+
+    // Revoking a device immediately closes all of its active hublink sessions.
+    this.unsubs.push(opts.devices.onRevoke((dev) => this.disconnectDevice(dev.id, 'device_revoked')));
+
+    // Live access changes immediately tear down sessions of disabled users and
+    // active forward streams whose user lost operate access on that machine.
+    this.unsubs.push(opts.access.onChange((ev) => this.reconcileAccess(ev)));
+  }
+
+  get activeSessionCount(): number {
+    return this.sessions.size;
+  }
+
+  get socketPath(): string | undefined {
+    return this.socketServer?.path;
+  }
+
+  private serverHello(): Hello {
+    return {
+      proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+      api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+      caps: [...HUBLINK_SERVER_CAPS],
+      build: this.opts.build ?? VERSION,
+    };
+  }
+
+  /** Listens on `client.sock` (mode 0600 inside a 0700 runtime dir; Linux & macOS only). */
+  async listen(socketPath: string): Promise<SocketServer> {
+    if (process.platform === 'win32') {
+      throw new Error('client.sock is supported on Linux and macOS only');
+    }
+    if (this.closed) throw new Error('HublinkServer is closed');
+    if (this.socketServer) throw new Error('HublinkServer is already listening');
+    makeRun(dirname(socketPath));
+    const server = await listenSocket(
+      socketPath,
+      (transport, info) => {
+        void this.acceptTransport(transport, { relayed: info.relayed });
+      },
+      { detectRelay: true },
+    );
+    this.socketServer = server;
+    return server;
+  }
+
+  /** Accepts an incoming L0 Transport (from `client.sock`, `memory`, or future L0 transports). */
+  async acceptTransport(transport: Transport, info: { relayed?: boolean; remote?: string } = {}): Promise<void> {
+    if (this.closed) {
+      transport.close('server closed');
+      return;
+    }
+    const relayed = info.relayed === true;
+
+    // Direct non-relayed connections on client.sock may invoke `socket-owner`
+    // commands (`pair` and `devices` ONLY). Relayed connections (`<slug> dial`
+    // sending DIAL_RELAY_MAGIC) NEVER reach this branch.
+    if (!relayed && transport.kind === 'socket') {
+      const peeked = await peekFirstMessage(transport, SOCKET_PEEK_TIMEOUT_MS);
+      if (!peeked) return;
+      if (isJsonObjectMessage(peeked.message)) {
+        const reply = handleSocketOwnerCommand(peeked.message, {
+          identity: this.opts.identity,
+          devices: this.opts.devices,
+          access: this.opts.access,
+          audit: this.opts.audit,
+          relayed: false,
+        });
+        const wire = Buffer.from(JSON.stringify(reply), 'utf8');
+        transport.lanes.control.send(new Uint8Array(wire.buffer, wire.byteOffset, wire.byteLength));
+        // Allow reply frame to flush before tearing down socket.
+        const t = setTimeout(() => transport.close('socket-owner done'), 100);
+        (t as { unref?: () => void }).unref?.();
+        return;
+      }
+      await this.acceptNoiseSession(peeked.replay(), info.remote);
+      return;
+    }
+
+    await this.acceptNoiseSession(transport, info.remote);
+  }
+
+  private async acceptNoiseSession(transport: Transport, remote?: string): Promise<void> {
+    if (this.closed) {
+      transport.close('server closed');
+      return;
+    }
+    if (this.sessions.size >= this.maxSessions || this.handshaking >= this.maxSessions) {
+      transport.close('max_sessions');
+      return;
+    }
+
+    this.handshaking++;
+    let activeRef: ActiveSession | undefined;
+    const earlyStreams: MuxStream[] = [];
+    let earlyCloseReason: string | undefined;
+
+    const lookupDevice = (clientStaticPubKey: Uint8Array): DeviceLookupResult => {
+      const pubkeyHex = normalizeX25519Pubkey(clientStaticPubKey);
+      if (!pubkeyHex) return { status: 'unknown', allowPairing: false };
+      const dev = this.opts.devices.findByPubkey(pubkeyHex);
+      if (dev) {
+        this.opts.devices.touchLastSeen(dev.id);
+        return { status: 'ok', deviceId: dev.id, principal: dev };
+      }
+      if (this.opts.devices.isRevoked(pubkeyHex)) {
+        return { status: 'revoked' };
+      }
+      return { status: 'unknown', allowPairing: this.opts.allowPairing !== false };
+    };
+
+    let session: HublinkSession;
+    try {
+      session = await acceptServerSession(transport, {
+        hello: this.serverHello(),
+        staticKeyPair: this.opts.identity.staticKeyPair,
+        lookupDevice,
+        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+        mux: {
+          maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+          maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
+          onStream: (stream) => {
+            if (activeRef) this.handleStream(activeRef, stream);
+            else earlyStreams.push(stream);
+          },
+          onClose: (reason) => {
+            if (activeRef) this.finishSession(activeRef, reason);
+            else earlyCloseReason = reason;
+          },
+        },
+      });
+    } catch {
+      this.handshaking--;
+      return;
+    }
+    this.handshaking--;
+
+    if (this.closed || this.sessions.size >= this.maxSessions) {
+      session.close(this.closed ? 'server closed' : 'max_sessions');
+      return;
+    }
+
+    const device = session.mode === 'normal' ? (session.principal as PairedDevice | undefined) : undefined;
+    const peerPubkeyHex = session.peerStaticPubKey ? (normalizeX25519Pubkey(session.peerStaticPubKey) ?? '') : '';
+
+    // Re-check device and user status after async handshake completion to prevent races.
+    if (session.mode === 'normal') {
+      if (!device || !this.opts.devices.get(device.id)) {
+        session.close('device_revoked');
+        return;
+      }
+      if (this.opts.access.isUserDisabled({ user: device.user })) {
+        session.close('user_disabled');
+        return;
+      }
+    }
+
+    const active: ActiveSession = {
+      session,
+      device,
+      peerPubkeyHex,
+      abort: new AbortController(),
+      remote,
+      forwards: new Set(),
+      activeRequests: 0,
+      activeChannels: 0,
+      activeForwards: 0,
+      closed: false,
+    };
+    activeRef = active;
+    this.sessions.add(active);
+
+    if (session.mode === 'pairing' && this.pairingIdleMs > 0) {
+      active.pairingTimer = setTimeout(() => {
+        if (!active.closed) active.session.close('pairing_timeout');
+      }, this.pairingIdleMs);
+      (active.pairingTimer as { unref?: () => void }).unref?.();
+    }
+
+    this.opts.audit.log(
+      device ? { user: device.user, ...(remote ? { remote } : {}) } : remote ? { remote } : null,
+      'hublink.session_open',
+      {
+        subject: device?.user ?? null,
+        device: device?.id ?? null,
+        device_class: device?.deviceClass ?? null,
+        transport: session.transportKind,
+        build: session.peerBuild,
+        mode: session.mode,
+      },
+    );
+
+    for (const s of earlyStreams.splice(0)) {
+      if (active.closed) break;
+      this.handleStream(active, s);
+    }
+    if (earlyCloseReason !== undefined) {
+      this.finishSession(active, earlyCloseReason);
+    }
+  }
+
+  private finishSession(active: ActiveSession, reason: string): void {
+    if (active.closed) return;
+    active.closed = true;
+    if (active.pairingTimer !== undefined) {
+      clearTimeout(active.pairingTimer);
+      active.pairingTimer = undefined;
+    }
+    this.sessions.delete(active);
+    active.abort.abort();
+    for (const fw of [...active.forwards]) fw.close(reason);
+    active.forwards.clear();
+
+    const { device, session, remote } = active;
+    this.opts.audit.log(
+      device ? { user: device.user, ...(remote ? { remote } : {}) } : remote ? { remote } : null,
+      'hublink.session_close',
+      {
+        subject: device?.user ?? null,
+        device: device?.id ?? null,
+        device_class: device?.deviceClass ?? null,
+        transport: session.transportKind,
+        build: session.peerBuild,
+        mode: session.mode,
+        reason,
+      },
+    );
+  }
+
+  private handleStream(active: ActiveSession, stream: MuxStream): void {
+    if (active.closed) {
+      stream.cancel(CancelCode.CANCELLED, 'session closed');
+      return;
+    }
+
+    // P6 Restricted SSH / unknown-device pairing-only mode:
+    // ONLY submitting a pending pair request is permitted; everything else is refused.
+    if (active.session.mode === 'pairing') {
+      this.handlePairingStream(active, stream);
+      return;
+    }
+
+    const device = active.device;
+    if (!device) {
+      stream.cancel(CancelCode.REFUSED, 'unauthenticated');
+      return;
+    }
+    this.opts.devices.touchLastSeen(device.id);
+
+    if (stream.kind === 'forward') {
+      if (active.activeForwards >= this.maxConcurrentForwards) {
+        stream.cancel(CancelCode.REFUSED, 'too_many_forwards');
+        return;
+      }
+      active.activeForwards++;
+      void serveForwardStream(stream, {
+        device,
+        access: this.opts.access,
+        audit: this.opts.audit,
+        machines: this.opts.hub.machines,
+        settings: this.opts.settings,
+        dialForward: this.opts.dialForward,
+        sessionSignal: active.abort.signal,
+        onTrack: (entry) => {
+          active.forwards.add(entry);
+          return () => {
+            active.forwards.delete(entry);
+          };
+        },
+      }).finally(() => {
+        active.activeForwards = Math.max(0, active.activeForwards - 1);
+      });
+      return;
+    }
+
+    let envelope: { t?: unknown; head?: unknown };
+    try {
+      envelope = JSON.parse(
+        Buffer.from(stream.openPayload.buffer, stream.openPayload.byteOffset, stream.openPayload.byteLength).toString('utf8'),
+      ) as { t?: unknown; head?: unknown };
+    } catch {
+      stream.cancel(CancelCode.PROTOCOL_ERROR, 'invalid stream open envelope');
+      return;
+    }
+    if (typeof envelope !== 'object' || envelope === null || typeof envelope.t !== 'string') {
+      stream.cancel(CancelCode.PROTOCOL_ERROR, 'invalid stream open envelope');
+      return;
+    }
+
+    const peerBase: Peer = {
+      desktop: false,
+      user: device.user,
+      deviceClass: device.deviceClass,
+      deviceId: device.id,
+      verifyKey: active.session.verifyKey,
+      ...(active.remote ? { remote: active.remote } : {}),
+    };
+
+    if (stream.kind === 'channel') {
+      if (envelope.t !== 'channel') {
+        stream.cancel(CancelCode.PROTOCOL_ERROR, 'expected channel envelope');
+        return;
+      }
+      const head = parseChannelHead(envelope.head);
+      if (!head) {
+        stream.cancel(CancelCode.PROTOCOL_ERROR, 'invalid channel head');
+        return;
+      }
+      if (active.activeChannels >= this.maxConcurrentChannels) {
+        stream.cancel(CancelCode.REFUSED, 'too_many_channels');
+        return;
+      }
+      active.activeChannels++;
+      const port = new HublinkStreamPort('server', stream);
+      void serveHublinkChannel(port, head, (req, upgrade) => this.opts.hub.fetch(req, { ...peerBase, upgrade }), {
+        sessionSignal: active.abort.signal,
+        onDone: () => {
+          active.activeChannels = Math.max(0, active.activeChannels - 1);
+        },
+      }).catch((err) => {
+        this.opts.logger(`hublink channel: ${(err as Error).message}`);
+      });
+      return;
+    }
+
+    // request | upload | download
+    if (envelope.t !== 'request') {
+      stream.cancel(CancelCode.PROTOCOL_ERROR, 'expected request envelope');
+      return;
+    }
+    const head = parseRequestHead(envelope.head);
+    if (!head) {
+      stream.cancel(CancelCode.PROTOCOL_ERROR, 'invalid request head');
+      return;
+    }
+    if (active.activeRequests >= this.maxConcurrentRequests) {
+      stream.cancel(CancelCode.REFUSED, 'too_many_requests');
+      return;
+    }
+    active.activeRequests++;
+    const port = new HublinkStreamPort('server', stream);
+    void serveHublinkRequest(port, head, (req) => this.opts.hub.fetch(req, peerBase), active.abort.signal)
+      .catch((err) => {
+        this.opts.logger(`hublink request: ${(err as Error).message}`);
+      })
+      .finally(() => {
+        active.activeRequests = Math.max(0, active.activeRequests - 1);
+      });
+  }
+
+  private handlePairingStream(active: ActiveSession, stream: MuxStream): void {
+    if (stream.kind !== 'request') {
+      stream.cancel(CancelCode.REFUSED, 'pairing_only');
+      return;
+    }
+    if (active.activeRequests >= 4) {
+      stream.cancel(CancelCode.REFUSED, 'too_many_requests');
+      return;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(
+        Buffer.from(stream.openPayload.buffer, stream.openPayload.byteOffset, stream.openPayload.byteLength).toString('utf8'),
+      );
+    } catch {
+      stream.cancel(CancelCode.REFUSED, 'pairing_only');
+      return;
+    }
+    const parsed = pairRequestEnvelopeSchema.safeParse(raw);
+    if (!parsed.success) {
+      // Any normal HTTP request (`{ t: 'request', ... }`) or malformed envelope
+      // is strictly refused in pairing-only mode.
+      stream.cancel(CancelCode.REFUSED, 'pairing_only');
+      return;
+    }
+
+    active.activeRequests++;
+    try {
+      const deviceName = (parsed.data.deviceName ?? parsed.data.name ?? '').trim();
+      const deviceClass: DeviceClass = parsed.data.deviceClass ?? 'desktop';
+      if (!active.peerPubkeyHex) {
+        const wire = Buffer.from(JSON.stringify({ ok: false, error: 'handshake_failed', message: 'missing peer public key' }), 'utf8');
+        stream.trySend(wire, { fin: true });
+        return;
+      }
+      // Bind pubkey strictly to the Noise-authenticated peerStaticPubKey.
+      const request = this.opts.access.submitPairRequest({
+        pubkey: active.peerPubkeyHex,
+        deviceName,
+        deviceClass,
+        remote: active.remote ?? parsed.data.remote,
+      });
+      this.opts.audit.log(active.remote ? { remote: active.remote } : null, 'access.pair_request', {
+        request_id: request.id,
+        device_class: request.deviceClass,
+        transport: active.session.transportKind,
+        build: active.session.peerBuild,
+      });
+      const wire = Buffer.from(
+        JSON.stringify({
+          ok: true,
+          hubId: this.opts.identity.hubId,
+          request,
+        }),
+        'utf8',
+      );
+      stream.trySend(wire, { fin: true });
+    } catch (err) {
+      const f = failOf(err);
+      const wire = Buffer.from(JSON.stringify({ ok: false, error: f.code, message: f.message }), 'utf8');
+      stream.trySend(wire, { fin: true });
+    } finally {
+      active.activeRequests = Math.max(0, active.activeRequests - 1);
+    }
+  }
+
+  /** Disconnects every active hublink session belonging to deviceId immediately. */
+  disconnectDevice(deviceId: string, reason = 'device_revoked'): number {
+    let closed = 0;
+    for (const active of [...this.sessions]) {
+      if (active.device?.id === deviceId) {
+        active.session.close(reason);
+        this.finishSession(active, reason);
+        closed++;
+      }
+    }
+    return closed;
+  }
+
+  private reconcileAccess(_ev: AccessChangeEvent): void {
+    for (const active of [...this.sessions]) {
+      if (!active.device) continue;
+      const who = { user: active.device.user };
+      if (this.opts.access.isUserDisabled(who)) {
+        active.session.close('user_disabled');
+        this.finishSession(active, 'user_disabled');
+        continue;
+      }
+      // Close any active forward streams whose user lost operate access on that machine.
+      for (const fw of [...active.forwards]) {
+        const tags = [...new Set([...this.opts.access.tagsFor('machine', fw.machineId), ...this.opts.access.tagsFor('plugin', 'browser')])];
+        const dec = this.opts.access.evaluate({
+          user: who,
+          client: 'browser',
+          deviceClass: fw.deviceClass,
+          resourceTags: tags,
+          requiredLevel: 'operate',
+          operation: 'forward',
+        });
+        if (!dec.allowed) fw.close(dec.reason ?? 'forbidden');
+      }
+    }
+  }
+
+  /** Stops accepting connections and closes all active hublink sessions. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const fn of this.unsubs.splice(0)) fn();
+    for (const active of [...this.sessions]) {
+      active.session.close('server_shutdown');
+      this.finishSession(active, 'server_shutdown');
+    }
+    const srv = this.socketServer;
+    this.socketServer = undefined;
+    if (srv) await srv.close();
+  }
+}
+
+/** Client helper: submits a pairing request over a `mode === 'pairing'` HublinkSession. */
+export function submitHublinkPairRequest(
+  session: HublinkSession,
+  req: { deviceName: string; deviceClass?: DeviceClass; remote?: string },
+  timeoutMs = 5000,
+): Promise<
+  | {
+      ok: true;
+      hubId: string;
+      request: {
+        id: string;
+        pubkey: string;
+        deviceName: string;
+        deviceClass: DeviceClass;
+        remote?: string;
+        createdAt: number;
+        expiresAt: number;
+      };
+    }
+  | { ok: false; error: string; message: string }
+> {
+  const payload = Buffer.from(
+    JSON.stringify({
+      t: 'pair_request',
+      deviceName: req.deviceName,
+      deviceClass: req.deviceClass ?? 'desktop',
+      ...(req.remote ? { remote: req.remote } : {}),
+    }),
+    'utf8',
+  );
+  const stream = session.openStream({ kind: 'request', payload, fin: true });
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      stream.cancel(CancelCode.CANCELLED, 'timeout');
+      reject(new Error(`pair request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+
+    const finish = (err: Error | null, res?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res as never);
+    };
+
+    stream.onMessage((msg) => {
+      try {
+        finish(null, JSON.parse(Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength).toString('utf8')));
+      } catch (e) {
+        finish(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+    stream.onCancel((code, reason) => finish(new Error(`pair request cancelled (${code}): ${reason}`)));
+    stream.onEnd(() => finish(new Error('pair request ended without reply')));
+  });
+}
+
+/** Client helper: opens a `forward` stream on the `bulk` lane for machine `m`, loopback `port`. */
+export function openHublinkForward(session: HublinkSession, m: string, port: number): MuxStream {
+  const payload = Buffer.from(JSON.stringify({ t: 'forward', m, port }), 'utf8');
+  return session.openStream({ kind: 'forward', payload });
+}

@@ -116,11 +116,11 @@ export function requestTarget(method: string, path: string, access: Access): Req
     };
   }
 
-  // Access API
+  // Access API & paired devices
   if (path === '/api/access/capabilities') {
     return { tags: [], isBootstrapRead: isRead };
   }
-  if (path === '/api/access' || path.startsWith('/api/access/')) {
+  if (path === '/api/access' || path.startsWith('/api/access/') || path === '/api/devices' || path.startsWith('/api/devices/')) {
     return { tags: [], operation: 'access', isBootstrapRead: false };
   }
 

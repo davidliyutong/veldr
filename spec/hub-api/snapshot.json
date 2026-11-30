@@ -1,0 +1,1700 @@
+{
+  "schemaVersion": 1,
+  "api": 1,
+  "proto": 1,
+  "capabilities": [
+    "forward.stream",
+    "pairing.request",
+    "vault.proof"
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/access",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/access/capabilities",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/access/grants",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/access/grants",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/access/grants",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/access/pair-requests",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/access/pair-requests/:rid",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/access/pair-requests/:rid/approve",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/access/tags",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/access/tags",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/access/tags",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/access/users",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/access/users",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/access/users/:uid",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/access/users/:uid",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/backend/config",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/backend/settings",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/backend/settings",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/backend/settings",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/backend/settings/unknown",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/config",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/devices",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/devices/:did",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/gui",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/auth",
+      "kind": "ws"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/bridge",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/code/start",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/code/status",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/code/stop",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/download",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/enabled",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/file",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/gui/enable",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/hc",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/hc/:action",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/label",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/list",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/agents/resolve",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/browser/forwards",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/browser/forwards/:port",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/p/browser/forwards/:port",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/browser/listening",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/agents",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/agents",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/archive",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/chat/chat",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/chats",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/close",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/events",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/export",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/fork",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/handoff",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/host/stop",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/new",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/seen",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/sessions",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/switch",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/trust",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/chat/trusted",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/trusted",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/unarchive",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/untrust",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/databases/sqlite/rows",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/m/:id/p/databases/sqlite/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/rows/delete",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/databases/sqlite/schema",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/databases/sqlite/session",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/copy",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/create",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/files/find",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/mkdir",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/mkdirs",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/move",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/remove",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/rename",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/files/reveal",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/reveal",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/stat",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/trash",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/upload",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/write",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/abort",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/applyPatch",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/blob",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/branchCreate",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/branchDelete",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/branchRename",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/branches",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/checkout",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/cherryPick",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/commit",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/continue",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/diffStat",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/discard",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/fetch",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/log",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/merge",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/pull",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/push",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/rebase",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/repo",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/repos",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/reset",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/revert",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/show",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/stage",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/stashApply",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/stashDrop",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/stashPop",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/stashPush",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/stashes",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/status",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/summaries",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/tagCreate",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/tagDelete",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/tags",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/unstage",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/git/watch",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/history",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/history",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/history/adopt",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/history/read",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/monitor/metrics",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/monitor/processes",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/monitor/signal",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/search/search",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/p/usage/deepseek-key",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/usage/session",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/privacy",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/m/:id/target",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/upload",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/machines",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/machines",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/machines/order",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/cache",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/cache",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/complete/warm",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/dictation/habits",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/dictation/habits",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/dictation/habits",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/events",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/models",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/models/:id",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/models/:id/install",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/models/:id/install",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/run",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/runtime",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/ai/runtime/install",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/ai/runtime/install",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/stats",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/status",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/ai/usage",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/browser/forwards",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/chat/hosts",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/chat/states",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/chat/ws",
+      "kind": "ws"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/approvals",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/approvals/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/config",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/activate",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/publish",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/mailbox/:sessionId",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/mcp",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/questions",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/questions/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/sessions",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/sessions",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/collab/sessions/:sessionId",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/collab/sessions/:sessionId/permissions",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/collab/sessions/:sessionId/wake",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/workspaces",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/collab/workspaces/:node/:workspace",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/databases/connections",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/databases/connections/:connId",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/p/databases/connections/:connId",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/databases/connections/:connId/rows",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/p/databases/connections/:connId/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/rows",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/rows/delete",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/databases/connections/:connId/schema",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/databases/connections/:connId/session",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/test",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/providers",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/providers",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/providers/:pid",
+      "kind": "http"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/p/providers/:pid",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/providers/:pid/key",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/providers/:pid/key",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/providers/:pid/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/providers/:pid/models",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/providers/:pid/test",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/usage",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/usage/cost",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/usage/refresh",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/vault",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/authenticators",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/authenticators/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/exempt",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/exempt/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/export",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/groups",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/groups/:id",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/groups/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/groups/assign",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/guard",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/import",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/import/preview",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/lock",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/vault/log",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/passphrase",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/presets",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/presets/:id",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/presets/:id",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/proof",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/vault/proof/:nonce",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/vault/requests",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/requests/:id",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/session",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/session",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/vault/vars/:name",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/vars/:name",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/vars/:name/reveal",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/vault/workspaces/:machine/:workspace",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/whiteboard/boards",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/whiteboard/boards",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/whiteboard/boards/:boardId",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/whiteboard/boards/:boardId",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/whiteboard/boards/:boardId",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/whiteboard/boards/:boardId/workspaces",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/perf",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/settings",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/settings",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/settings",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/settings/unknown",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/ssh/hosts",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/term",
+      "kind": "ws"
+    },
+    {
+      "method": "ALL",
+      "path": "/m/:id/code",
+      "kind": "proxy"
+    },
+    {
+      "method": "ALL",
+      "path": "/m/:id/code/*",
+      "kind": "proxy"
+    },
+    {
+      "method": "POST",
+      "path": "/m/:id/gui/:win/close",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/m/:id/gui/:win/ws",
+      "kind": "ws"
+    },
+    {
+      "method": "GET",
+      "path": "/ws",
+      "kind": "ws"
+    }
+  ],
+  "proxies": [
+    {
+      "method": "ALL",
+      "path": "/m/:id/code",
+      "kind": "proxy"
+    },
+    {
+      "method": "ALL",
+      "path": "/m/:id/code/*",
+      "kind": "proxy"
+    }
+  ],
+  "wsEvents": {
+    "in": [
+      "active",
+      "download.cancel",
+      "download.watch",
+      "ping",
+      "retry",
+      "stop",
+      "theme"
+    ],
+    "out": [
+      "access",
+      "agent",
+      "bridge.close",
+      "bridge.download",
+      "bridge.focus",
+      "bridge.leave",
+      "bridge.send",
+      "download",
+      "gui",
+      "machine",
+      "machines",
+      "plugin",
+      "pong",
+      "settings"
+    ]
+  },
+  "protocols": {
+    "term": {
+      "path": "/api/v1/term",
+      "inboundTypes": [
+        "ack",
+        "attach",
+        "call",
+        "detach",
+        "facts",
+        "focus",
+        "ping",
+        "resize",
+        "sub",
+        "unsub"
+      ],
+      "outboundTypes": [
+        "attached",
+        "backend",
+        "closed",
+        "event",
+        "pong",
+        "res",
+        "snapshot"
+      ],
+      "inboundFields": [
+        "cols",
+        "display",
+        "focused",
+        "history",
+        "m",
+        "method",
+        "n",
+        "observe",
+        "params",
+        "rid",
+        "rows",
+        "s",
+        "t",
+        "terminal"
+      ],
+      "readMethods": [
+        "doc.get",
+        "templates.list",
+        "terminal.get",
+        "terminal.list",
+        "terminal.read"
+      ],
+      "writeMethods": [
+        "doc.set",
+        "terminal.interrupt",
+        "terminal.keep",
+        "terminal.kill",
+        "terminal.label",
+        "terminal.rm",
+        "terminal.run"
+      ],
+      "binaryFrameKinds": {
+        "Automatic": 6,
+        "Data": 0,
+        "Resize": 3
+      },
+      "errorCodes": [
+        "busy",
+        "connect_failed",
+        "disconnected",
+        "forbidden",
+        "install_failed",
+        "machine_offline",
+        "not_bundled",
+        "not_found",
+        "refused",
+        "start_failed",
+        "stopped",
+        "unavailable",
+        "usage"
+      ]
+    },
+    "chat": {
+      "path": "/api/p/chat/ws",
+      "inboundOps": [
+        "attach",
+        "command",
+        "detach"
+      ],
+      "commandOps": [
+        "answer",
+        "cancel",
+        "cancel_queued",
+        "compact",
+        "handoff",
+        "permission",
+        "prompt",
+        "rename",
+        "rewind",
+        "set_config",
+        "steer_queued",
+        "stop_task"
+      ],
+      "inboundFields": [
+        "around",
+        "chat",
+        "cmd",
+        "from",
+        "id",
+        "m",
+        "op",
+        "sub",
+        "tail"
+      ],
+      "outboundTypes": [
+        "ack",
+        "attached",
+        "detached",
+        "event"
+      ],
+      "stateFields": [
+        "archived",
+        "cwd",
+        "id",
+        "kind",
+        "seen",
+        "seq",
+        "sessionId",
+        "stale",
+        "state",
+        "status",
+        "title",
+        "unread",
+        "updated"
+      ],
+      "errorCodes": [
+        "auth_required",
+        "bad_request",
+        "busy",
+        "ended",
+        "failed",
+        "forbidden",
+        "handed_off",
+        "in_terminal",
+        "lost",
+        "not_allowed",
+        "not_attached",
+        "not_found",
+        "offline",
+        "plugin_disabled",
+        "probe_busy",
+        "protocol",
+        "sdk_unavailable",
+        "sleeping",
+        "start_failed",
+        "timeout",
+        "too_large",
+        "too_many",
+        "unknown_chat",
+        "unknown_sub",
+        "unsafe_folder",
+        "unsupported"
+      ]
+    },
+    "gui": {
+      "path": "/m/:id/gui/:win/ws",
+      "viewerCommands": [
+        "ack",
+        "button",
+        "clipboard",
+        "clipboard_request",
+        "close",
+        "control",
+        "focus",
+        "key",
+        "keyframe",
+        "pause",
+        "pointer",
+        "refresh",
+        "release",
+        "resume",
+        "text",
+        "wheel"
+      ],
+      "viewerCommandFields": [
+        "button",
+        "cmd",
+        "codecs",
+        "down",
+        "dx",
+        "dy",
+        "id",
+        "keycode",
+        "mode",
+        "seq",
+        "text",
+        "x",
+        "y"
+      ],
+      "outboundEvents": [
+        "caps",
+        "child",
+        "clipboard",
+        "cursor",
+        "gone",
+        "layer",
+        "layer_gone",
+        "role",
+        "stats",
+        "video",
+        "window"
+      ],
+      "statusFields": [
+        "display",
+        "display_minor",
+        "error",
+        "error_detail",
+        "gpu",
+        "gpu_display",
+        "gpus",
+        "installable",
+        "kind",
+        "pick",
+        "procs",
+        "running",
+        "supported",
+        "vgl",
+        "vgl_preload",
+        "video",
+        "video_encoders",
+        "xauthority",
+        "xvfb"
+      ],
+      "codecs": [
+        "avc1",
+        "vp8"
+      ]
+    },
+    "hublinkForward": {
+      "lane": "bulk",
+      "capability": "forward.stream",
+      "openFields": [
+        "m",
+        "port"
+      ]
+    }
+  },
+  "errorCodes": [
+    "already_downloading",
+    "already_exists",
+    "already_resolved",
+    "api_mismatch",
+    "app_generic",
+    "app_too_long",
+    "approval_already_used",
+    "approval_expired",
+    "approval_mismatch",
+    "approval_not_found",
+    "approval_not_granted",
+    "auth_failed",
+    "bad_file",
+    "bad_hello",
+    "bad_params",
+    "bad_regex",
+    "bad_reply",
+    "bad_request",
+    "bad_window",
+    "busy",
+    "cancelled",
+    "chat_unavailable",
+    "checksum_mismatch",
+    "code_server_unavailable",
+    "collab_mcp_disabled",
+    "config_bundle_too_large",
+    "config_file_too_large",
+    "config_not_found",
+    "config_repo_unavailable",
+    "config_too_many_files",
+    "conflict",
+    "connect_failed",
+    "constraint",
+    "corrupt",
+    "credential_corrupt",
+    "credential_key_invalid",
+    "credential_key_unsafe",
+    "credentials_forbidden",
+    "database_read_only",
+    "denied",
+    "device_class_denied",
+    "device_revoked",
+    "device_unknown",
+    "duplicate_config_path",
+    "engine_unavailable",
+    "executable_mcp_confirmation_required",
+    "exists",
+    "failed",
+    "file_passphrase",
+    "file_version",
+    "forbidden",
+    "forward_local_only",
+    "full",
+    "handshake_failed",
+    "has_passphrase",
+    "host_not_allowed",
+    "hub_not_running",
+    "internal",
+    "invalid",
+    "invalid_config_path",
+    "invalid_key",
+    "invalid_mcp_json",
+    "invalid_name",
+    "invalid_node",
+    "invalid_params",
+    "invalid_path",
+    "invalid_pid",
+    "invalid_result",
+    "invalid_session",
+    "invalid_session_id",
+    "invalid_target",
+    "invalid_terminal",
+    "invalid_timeout",
+    "invalid_url",
+    "invalid_view",
+    "invalid_workspace",
+    "io",
+    "is_dir",
+    "label_taken",
+    "limit_exceeded",
+    "listen",
+    "local",
+    "local_machine",
+    "machine_exists",
+    "machine_offline",
+    "machines_changed",
+    "message_not_found",
+    "message_too_large",
+    "model_not_installed",
+    "model_unavailable",
+    "no_passphrase",
+    "no_primary_key",
+    "no_terminals",
+    "node_push_unavailable",
+    "non_transferable_data",
+    "not_configured",
+    "not_found",
+    "not_ready",
+    "not_sqlite",
+    "not_ssh",
+    "nothing_staged",
+    "notification_too_large",
+    "off",
+    "offline",
+    "origin_not_allowed",
+    "pair_requests_full",
+    "parse",
+    "passphrase_due",
+    "passphrase_required",
+    "payload_too_large",
+    "permission_denied",
+    "plugin_disabled",
+    "port_in_use",
+    "port_proxy_disabled",
+    "prf_required",
+    "proto_mismatch",
+    "provider_disabled",
+    "provider_error",
+    "provider_missing",
+    "provider_off",
+    "provider_unavailable",
+    "proxy_secret",
+    "query_failed",
+    "question_cancelled",
+    "question_too_large",
+    "read_only",
+    "recipient_not_found",
+    "refused",
+    "save",
+    "scope",
+    "service_unavailable",
+    "session_closed",
+    "session_not_found",
+    "ssh_login_unsupported",
+    "starting",
+    "stat",
+    "terminal_node_mismatch",
+    "terminals_unavailable",
+    "text_too_large",
+    "timeout",
+    "too_large",
+    "too_many",
+    "too_many_approvals",
+    "too_many_questions",
+    "too_many_sessions",
+    "transport",
+    "unavailable",
+    "unknown",
+    "unknown_action",
+    "unknown_machine",
+    "unknown_tool",
+    "unknown_user",
+    "unlock_stale",
+    "unsupported",
+    "unsupported_agent_kind",
+    "upgrade_required",
+    "user_disabled",
+    "value_required",
+    "vault_changed",
+    "vault_locked",
+    "vault_passphrase",
+    "vault_proof",
+    "vault_session",
+    "version",
+    "wait",
+    "weak_export_passphrase",
+    "weak_passphrase",
+    "webauthn_origin",
+    "workspace_hub_mismatch",
+    "wrong_passphrase"
+  ]
+}

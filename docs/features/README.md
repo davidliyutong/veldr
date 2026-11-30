@@ -44,6 +44,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 43 | [AI Assistant](43-ai-assistant.md) | Default-off AI helpers (commit descriptions, hunk/batch diff review with a visible cache, explain and translate, inline completion with tuning and statistics, voice dictation in chats, terminals and editors with polish, undo and statistics), each task on the model its purpose names. |
 | 44 | [AI providers](44-ai-providers.md) | Every way to reach a model in one list (API endpoints with keys kept on the hub, coding agents, the local engine) and the purposes features assign to them; shared model visibility. |
 | 45 | [Desktop Web Apps and identity pools](45-web-apps.md) | Native `WebContentsView` browser panes, whitelisted per-profile persistent sessions, UI-side Web Apps definitions, OAuth popups, DevTools, and tiered tab lifecycle. |
+| 46 | [Remote mode and hublink](46-remote-mode.md) | Hub UI/backend halves, Noise IK multiplexed sessions over `client.sock` and `veldr dial`, paired devices, restricted SSH pairing, remote port forwarding, remote vault proofs, and the versioned backend API contract. |
 | 47 | [Agent collaboration](47-agent-collab.md) | Workspace-scoped agent interconnect MCP (25 tools), default-off per-workspace switches, strict approval binding, SQLite mailbox and wake controller, and Git-backed managed config distribution activated atomically into chat sessions only. |
 
 ## Writing a feature document
