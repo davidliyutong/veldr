@@ -1,0 +1,244 @@
+{
+  "about": "Hublink L2 hello canonical JSON byte vectors and version/capability negotiation cases.",
+  "prologueHex": "6875626c696e6b2f31",
+  "hellos": [
+    {
+      "name": "normal",
+      "hello": {
+        "proto": {
+          "min": 1,
+          "max": 2
+        },
+        "api": {
+          "min": 1,
+          "max": 3
+        },
+        "caps": [
+          "forward.stream",
+          "vault.proof"
+        ],
+        "build": "0.9.0-dev"
+      },
+      "bytesHex": "7b2270726f746f223a7b226d696e223a312c226d6178223a327d2c22617069223a7b226d696e223a312c226d6178223a337d2c2263617073223a5b22666f72776172642e73747265616d222c227661756c742e70726f6f66225d2c226275696c64223a22302e392e302d646576227d"
+    },
+    {
+      "name": "stdio_with_verify_key",
+      "hello": {
+        "proto": {
+          "min": 1,
+          "max": 1
+        },
+        "api": {
+          "min": 1,
+          "max": 1
+        },
+        "caps": [
+          "stdio"
+        ],
+        "build": "0.9.0-desktop",
+        "verifyKey": "01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da"
+      },
+      "bytesHex": "7b2270726f746f223a7b226d696e223a312c226d6178223a317d2c22617069223a7b226d696e223a312c226d6178223a317d2c2263617073223a5b22737464696f225d2c226275696c64223a22302e392e302d6465736b746f70222c227665726966794b6579223a2230313038306631363164323432623332333934303437346535353563363336613731373837663836386439343962613261396230623762656335636364336461227d"
+    }
+  ],
+  "replies": [
+    {
+      "name": "accept_normal",
+      "reply": {
+        "ok": true,
+        "proto": 1,
+        "api": 2,
+        "caps": [
+          "forward.stream"
+        ],
+        "build": "0.9.0-hub",
+        "mode": "normal",
+        "peer": {
+          "proto": {
+            "min": 1,
+            "max": 1
+          },
+          "api": {
+            "min": 1,
+            "max": 2
+          }
+        }
+      },
+      "bytesHex": "7b226f6b223a747275652c2270726f746f223a312c22617069223a322c2263617073223a5b22666f72776172642e73747265616d225d2c226275696c64223a22302e392e302d687562222c226d6f6465223a226e6f726d616c222c2270656572223a7b2270726f746f223a7b226d696e223a312c226d6178223a317d2c22617069223a7b226d696e223a312c226d6178223a327d7d7d"
+    },
+    {
+      "name": "accept_pairing",
+      "reply": {
+        "ok": true,
+        "proto": 1,
+        "api": 1,
+        "caps": [],
+        "build": "0.9.0-hub",
+        "mode": "pairing"
+      },
+      "bytesHex": "7b226f6b223a747275652c2270726f746f223a312c22617069223a312c2263617073223a5b5d2c226275696c64223a22302e392e302d687562222c226d6f6465223a2270616972696e67227d"
+    },
+    {
+      "name": "reject_proto_mismatch",
+      "reply": {
+        "ok": false,
+        "error": "proto_mismatch",
+        "proto": {
+          "min": 2,
+          "max": 3
+        },
+        "api": {
+          "min": 1,
+          "max": 1
+        },
+        "build": "0.9.0-hub"
+      },
+      "bytesHex": "7b226f6b223a66616c73652c226572726f72223a2270726f746f5f6d69736d61746368222c2270726f746f223a7b226d696e223a322c226d6178223a337d2c22617069223a7b226d696e223a312c226d6178223a317d2c226275696c64223a22302e392e302d687562227d"
+    },
+    {
+      "name": "reject_api_mismatch",
+      "reply": {
+        "ok": false,
+        "error": "api_mismatch",
+        "proto": {
+          "min": 1,
+          "max": 1
+        },
+        "api": {
+          "min": 3,
+          "max": 4
+        },
+        "build": "0.9.0-hub"
+      },
+      "bytesHex": "7b226f6b223a66616c73652c226572726f72223a226170695f6d69736d61746368222c2270726f746f223a7b226d696e223a312c226d6178223a317d2c22617069223a7b226d696e223a332c226d6178223a347d2c226275696c64223a22302e392e302d687562227d"
+    },
+    {
+      "name": "reject_device_unknown",
+      "reply": {
+        "ok": false,
+        "error": "device_unknown",
+        "build": "0.9.0-hub"
+      },
+      "bytesHex": "7b226f6b223a66616c73652c226572726f72223a226465766963655f756e6b6e6f776e222c226275696c64223a22302e392e302d687562227d"
+    },
+    {
+      "name": "reject_device_revoked",
+      "reply": {
+        "ok": false,
+        "error": "device_revoked",
+        "build": "0.9.0-hub"
+      },
+      "bytesHex": "7b226f6b223a66616c73652c226572726f72223a226465766963655f7265766f6b6564222c226275696c64223a22302e392e302d687562227d"
+    }
+  ],
+  "negotiation": [
+    {
+      "name": "highest_common",
+      "client": {
+        "proto": {
+          "min": 1,
+          "max": 3
+        },
+        "api": {
+          "min": 2,
+          "max": 5
+        },
+        "caps": [
+          "a",
+          "b",
+          "c"
+        ],
+        "build": "c1"
+      },
+      "server": {
+        "proto": {
+          "min": 2,
+          "max": 4
+        },
+        "api": {
+          "min": 1,
+          "max": 4
+        },
+        "caps": [
+          "c",
+          "a",
+          "d"
+        ],
+        "build": "s1"
+      },
+      "expected": {
+        "ok": true,
+        "negotiated": {
+          "proto": 3,
+          "api": 4,
+          "caps": [
+            "c",
+            "a"
+          ]
+        }
+      }
+    },
+    {
+      "name": "proto_mismatch",
+      "client": {
+        "proto": {
+          "min": 1,
+          "max": 1
+        },
+        "api": {
+          "min": 1,
+          "max": 1
+        },
+        "caps": [],
+        "build": "c1"
+      },
+      "server": {
+        "proto": {
+          "min": 2,
+          "max": 2
+        },
+        "api": {
+          "min": 1,
+          "max": 1
+        },
+        "caps": [],
+        "build": "s1"
+      },
+      "expected": {
+        "ok": false,
+        "error": "proto_mismatch"
+      }
+    },
+    {
+      "name": "api_mismatch",
+      "client": {
+        "proto": {
+          "min": 1,
+          "max": 2
+        },
+        "api": {
+          "min": 1,
+          "max": 1
+        },
+        "caps": [],
+        "build": "c1"
+      },
+      "server": {
+        "proto": {
+          "min": 1,
+          "max": 2
+        },
+        "api": {
+          "min": 2,
+          "max": 3
+        },
+        "caps": [],
+        "build": "s1"
+      },
+      "expected": {
+        "ok": false,
+        "error": "api_mismatch"
+      }
+    }
+  ]
+}

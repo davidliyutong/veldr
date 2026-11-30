@@ -1,0 +1,71 @@
+{
+  "about": "Hublink proto v1 L1 message fragmentation & reassembly byte vectors.",
+  "cases": [
+    {
+      "name": "empty_no_fin",
+      "type": 2,
+      "streamId": 1,
+      "aux": 0,
+      "maxPayload": 16,
+      "fin": false,
+      "messageHex": "",
+      "framesHex": [
+        "02000000000100000000"
+      ]
+    },
+    {
+      "name": "exact_boundary",
+      "type": 2,
+      "streamId": 1,
+      "aux": 1,
+      "maxPayload": 16,
+      "fin": false,
+      "messageHex": "030a11181f262d343b424950575e656c",
+      "framesHex": [
+        "02000000000100000001030a11181f262d343b424950575e656c"
+      ]
+    },
+    {
+      "name": "boundary_plus_one",
+      "type": 2,
+      "streamId": 3,
+      "aux": 2,
+      "maxPayload": 16,
+      "fin": true,
+      "messageHex": "030a11181f262d343b424950575e656c73",
+      "framesHex": [
+        "02010000000300000002030a11181f262d343b424950575e656c",
+        "0202000000030000000273"
+      ]
+    },
+    {
+      "name": "four_fragments_fin",
+      "type": 2,
+      "streamId": 5,
+      "aux": 0,
+      "maxPayload": 32,
+      "fin": true,
+      "messageHex": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8",
+      "framesHex": [
+        "02010000000500000000030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc",
+        "02010000000500000000e3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
+        "02010000000500000000c3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959c",
+        "02020000000500000000a3aab1b8"
+      ]
+    },
+    {
+      "name": "open_fragmented",
+      "type": 1,
+      "streamId": 7,
+      "aux": 52,
+      "maxPayload": 16,
+      "fin": false,
+      "messageHex": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d14",
+      "framesHex": [
+        "01010000000700000034030a11181f262d343b424950575e656c",
+        "01010000000700000034737a81888f969da4abb2b9c0c7ced5dc",
+        "01000000000700000034e3eaf1f8ff060d14"
+      ]
+    }
+  ]
+}

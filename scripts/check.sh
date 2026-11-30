@@ -32,6 +32,9 @@
 #      event and setting carries an explicit owner ('ui' | 'backend'),
 #      UI-owned settings have scope 'app', and UI-side modules do not
 #      import backend internal modules (backend/scripts/ownership.ts)
+#  16. hublink (`backend/shared/proto/hublink`) uses Node built-in modules
+#      only, and L1+ modules depend only on the L0 `Transport` interface
+#      (no concrete transports, no backend app imports)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -146,6 +149,63 @@ bun backend/scripts/fetch-deps.ts --check || fail=1
 
 echo "==> CLI installer shell syntax"
 sh -n scripts/install.sh || fail=1
+
+echo "==> hublink L1+ import boundary"
+# L0 files (and the top-level barrel index.ts) may use Node built-ins and
+# zero-import shared constants (brand, bunenv). Every other non-test module in
+# backend/shared/proto/hublink/ is L1+ and may import ONLY node:* built-ins,
+# ./transport, and other L1+ modules (never concrete L0 transports or app code).
+hl_dir="backend/shared/proto/hublink"
+if [[ -d "$hl_dir" ]]; then
+  for f in "$hl_dir"/*.ts; do
+    base=$(basename "$f")
+    case "$base" in
+      *.test.ts) continue ;;
+    esac
+    # Extract module specifiers from single-line, multi-line, side-effect, and dynamic imports/exports (ignoring comments).
+    specs=$(grep -nE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]+|import\(|require\()[[:space:]]*['\"][^'\"]+['\"]" "$f" \
+      | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' \
+      | sed -E "s/^([0-9]+):.*(from[[:space:]]+|import[[:space:]]+|import\(|require\()[[:space:]]*['\"]([^'\"]+)['\"].*/\1:\3/" || true)
+    while IFS= read -r entry; do
+      [[ -z "$entry" ]] && continue
+      line=${entry%%:*}
+      spec=${entry#*:}
+      case "$base" in
+        transport.ts|framing.ts|stdio.ts|socket.ts|ssh.ts|memory.ts|index.ts)
+          # L0 + barrel: allow node:*, relative ./*, and (for ssh.ts) zero-import brand/bunenv only.
+          if [[ "$spec" == node:* || "$spec" == ./* ]]; then
+            continue
+          fi
+          if [[ "$base" == "ssh.ts" && ( "$spec" == "../../lib/brand" || "$spec" == "../../lib/bunenv" ) ]]; then
+            continue
+          fi
+          echo "$f:$line: forbidden import '$spec' in hublink L0 (Node built-ins only)"
+          fail=1
+          ;;
+        *)
+          # L1+ modules: allow node:* and ./transport or peer L1+ modules only (no concrete L0 transports).
+          if [[ "$spec" == node:* ]]; then
+            continue
+          fi
+          if [[ "$spec" == ./* ]]; then
+            target=${spec#./}
+            target=${target%.ts}
+            case "$target" in
+              framing|stdio|socket|ssh|memory|rtc|wss|index)
+                echo "$f:$line: hublink L1+ module imports concrete L0 transport '$spec' (must depend only on ./transport)"
+                fail=1
+                ;;
+              *) ;;
+            esac
+            continue
+          fi
+          echo "$f:$line: forbidden import '$spec' in hublink L1+ (must depend only on node:* and ./transport)"
+          fail=1
+          ;;
+      esac
+    done <<< "$specs"
+  done
+fi
 
 echo "==> shared test vectors"
 # The web UI's tests, or the desktop shell's for vectors the hub shares

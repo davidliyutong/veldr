@@ -12,6 +12,7 @@ const tests = [
   'devMode',
   'hub',
   'hubBridge',
+  'hublink',
   'enclave',
   'folders',
   'follow',
