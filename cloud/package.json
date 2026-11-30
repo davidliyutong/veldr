@@ -1,0 +1,26 @@
+{
+  "name": "veldr-cloud",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Cloud account, directory, signaling Worker (D1 + Durable Objects), QR pairing, push relay, and local debug server",
+  "license": "MIT",
+  "packageManager": "pnpm@12.8.1",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:local": "bun run local/server.ts",
+    "debug:client": "bun run local/client.ts",
+    "deploy": "wrangler deploy",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "4.20250906.0",
+    "@types/bun": "1.4.5",
+    "prettier": "3.9.10",
+    "typescript": "7.0.2",
+    "wrangler": "4.87.0"
+  }
+}
