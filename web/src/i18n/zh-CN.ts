@@ -11,6 +11,7 @@ import { zhCN as agentsZhCN } from '../plugins/agents/i18n/zh-CN';
 import { zhCN as chatZhCN } from '../plugins/chat/i18n/zh-CN';
 import { zhCN as historyZhCN } from '../plugins/history/i18n/zh-CN';
 import { zhCN as aiZhCN } from '../plugins/ai/i18n/zh-CN';
+import { zhCN as collabZhCN } from '../plugins/collab/i18n/zh-CN';
 import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
 
@@ -994,6 +995,9 @@ export const zhCN: Messages = {
   'settings.plugins.vault.enabled.desc':
     '在服务器所在电脑上加密保存 API 密钥等变量，经你批准后，各机器上的编程智能体（Claude Code、Codex 等）可通过 MCP 服务器读取。',
   'command.view.panel.vault': '显示变量库',
+  'settings.plugins.collab.enabled': 'Agent 协作',
+  'settings.plugins.collab.enabled.desc': '按工作区隔离的 Agent 互联 MCP、信箱、唤醒规则、审批与托管配置分发。',
+  'command.view.panel.collab': '显示 Agent 协作面板',
   'settings.plugins.usage.enabled': 'AI 用量',
   'command.view.panel.usage': '显示 AI 用量',
   'settings.plugins.browser.enabled': '浏览器窗格',
@@ -1136,6 +1140,7 @@ export const zhCN: Messages = {
   ...chatZhCN,
   ...historyZhCN,
   ...aiZhCN,
+  ...collabZhCN,
   ...aiProvidersZhCN,
   ...conversationZhCN,
 };

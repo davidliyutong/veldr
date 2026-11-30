@@ -308,6 +308,25 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('DELETE', '/api/p/ai/runtime', 'backend'),
   // Realtime speech runs on the client's local built-in Hub even in remote mode.
   r('GET', '/api/p/ai/speech/ws', 'ui', 'ws'),
+
+  // Agent collaboration MCP, workspace toggles, approvals, mailbox, wake & managed config.
+  r('GET', '/api/p/collab', 'backend'),
+  r('POST', '/api/p/collab/mcp', 'backend'),
+  r('GET', '/api/p/collab/workspaces', 'backend'),
+  r('PUT', '/api/p/collab/workspaces/:node/:workspace', 'backend'),
+  r('GET', '/api/p/collab/sessions', 'backend'),
+  r('POST', '/api/p/collab/sessions', 'backend'),
+  r('DELETE', '/api/p/collab/sessions/:sessionId', 'backend'),
+  r('PUT', '/api/p/collab/sessions/:sessionId/wake', 'backend'),
+  r('PUT', '/api/p/collab/sessions/:sessionId/permissions', 'backend'),
+  r('GET', '/api/p/collab/approvals', 'backend'),
+  r('POST', '/api/p/collab/approvals/:id', 'backend'),
+  r('GET', '/api/p/collab/questions', 'backend'),
+  r('POST', '/api/p/collab/questions/:id', 'backend'),
+  r('GET', '/api/p/collab/mailbox/:sessionId', 'backend'),
+  r('GET', '/api/p/collab/config', 'backend'),
+  r('POST', '/api/p/collab/config/publish', 'backend'),
+  r('POST', '/api/p/collab/config/activate', 'backend'),
 ];
 
 /** Every WebSocket-capable endpoint (explicit WS upgrades and HTTP+WS proxies). */

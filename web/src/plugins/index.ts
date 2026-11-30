@@ -14,6 +14,7 @@ import {
   Globe,
   History,
   KeyRound,
+  Network,
   Sparkles,
   StickyNote,
   TextSearch,
@@ -33,6 +34,7 @@ import { agentsPlugin } from './agents';
 import { makeChatPlugin } from './chat/plugin';
 import { useChats } from './chat/state';
 import { vaultMessage } from './vault/api';
+import { collabMessage } from './collab/api';
 // The AI providers' registry: its settings page and messages (always on).
 import '../ai';
 import { registerProviderPanel } from '../ai/panels';
@@ -251,6 +253,20 @@ const aiPlugin = lazyPlugin(
   () => import('./ai').then((m) => m.aiPlugin),
 );
 
+const collabPlugin = lazyPlugin(
+  {
+    id: 'collab',
+    title: 'plugins.collab.title',
+    description: 'plugins.collab.description',
+    icon: Network,
+    settings: { section: 'collab' },
+    panels: [{ id: 'collab', title: 'plugins.collab.title', icon: Network, command: 'view.panel.collab' }],
+    hasBackgroundStatus: true,
+    onMessage: collabMessage,
+  },
+  () => import('./collab').then((m) => m.collabPlugin),
+);
+
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
 definePlugins([
   transfersPlugin,
@@ -267,4 +283,5 @@ definePlugins([
   chatPlugin,
   historyPlugin,
   aiPlugin,
+  collabPlugin,
 ]);

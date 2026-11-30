@@ -57,6 +57,7 @@
 - **AI 用量**：显示各机器上已登录的 AI 订阅还剩多少（Claude、Codex、Grok、Antigravity、Kimi Code、DeepSeek），支持按价值加权的多账号合并与提醒，按 API 价格折算本地日志的费用，并显示当前窗格里各编程智能体会话到目前为止的费用（[29](docs/features/29-ai-usage.md)）。
 - **AI 提供方**：在「设置 › AI」中统一管理应用调用模型的所有方式：OpenAI、Anthropic 以及任意 OpenAI 兼容端点（每种可添加多个，密钥保存在 hub 主机上且不再显示）、各机器上已登录的编程智能体和本地模型；各功能的用途（与各智能体的对话、AI 助手的每项任务）用同一个选择器选定提供方和模型，模型的显示与屏蔽在各处一致（[44](docs/features/44-ai-providers.md)）。
 - **AI 助手**：默认关闭的插件，支持根据暂存区变更生成 Git 提交描述、可查看可清除缓存的逐段与批量差异审查（暂存或移动后仍命中缓存）、代码选区与对话消息的解释和翻译、可选本地或 API 模型且可调参并带统计的行内补全、在终端、对话和编辑器中的语音听写（一直收音直到你结束，每句话追加到光标处；长按 Option/Alt 说话、会参考你输入习惯的润色与撤销，带统计）以及长期用量统计（[43](docs/features/43-ai-assistant.md)）。
+- **Agent 协作**：按工作区启用（默认关闭）的 Agent 互联 MCP，支持 Claude Code、Codex、Antigravity、Kimi Code 与 Grok，提供 25 个按工作区隔离的工具、严格绑定 `(会话, 对象, 动作)` 的审批、有界 SQLite 信箱与唤醒控制，以及基于 Git 的托管配置（`skills`、`agents`、`rules`、`MCP`），在节点上原子激活并仅注入到对话会话、不修改 `$HOME`（[47](docs/features/47-agent-collab.md)）。
 - **设置**：界面语言（中文、英文）、主题、终端字体和配色、通知以及所有快捷键，集中在一个与 VS Code 布局相同、可搜索的标签页里；它在每个浏览器里各自打开、位于终端旁边，不会改变其他客户端看到的布局。
   保存在 hub 所在主机上的两个 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
   macOS 和 Windows 11 上的桌面应用可以把窗口设为玻璃材质，模糊地透出后面的桌面。
