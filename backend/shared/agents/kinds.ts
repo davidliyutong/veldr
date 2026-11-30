@@ -154,10 +154,37 @@ const rows: readonly Row[] = [
     { adapter: Adapter.ACP, argv: argv('agy acp --stdio') },
   ),
   row({ id: 'gemini', title: 'Gemini CLI', start: argv('gemini') }),
-  row({ id: 'opencode', title: 'OpenCode', usageProvider: 'opencode', start: argv('opencode') }),
-  row({ id: 'kimi', title: 'Kimi Code', usageProvider: 'kimi', start: argv('kimi') }, { adapter: Adapter.ACP, argv: argv('kimi acp') }),
+  row({
+    id: 'opencode',
+    title: 'OpenCode',
+    usageProvider: 'opencode',
+    start: argv('opencode'),
+    continueLatest: argv('opencode --continue'),
+    resumeById: argv('opencode --session ' + PLACEHOLDER),
+    transcript: 'opencode',
+  }),
   row(
-    { id: 'grok', title: 'Grok', usageProvider: 'grok', start: argv('grok') },
+    {
+      id: 'kimi',
+      title: 'Kimi Code',
+      usageProvider: 'kimi',
+      start: argv('kimi'),
+      continueLatest: argv('kimi --continue'),
+      resumeById: argv('kimi --session ' + PLACEHOLDER),
+      transcript: 'kimi',
+    },
+    { adapter: Adapter.ACP, argv: argv('kimi acp') },
+  ),
+  row(
+    {
+      id: 'grok',
+      title: 'Grok',
+      usageProvider: 'grok',
+      start: argv('grok'),
+      continueLatest: argv('grok --continue'),
+      resumeById: argv('grok --resume ' + PLACEHOLDER),
+      transcript: 'grok',
+    },
     { adapter: Adapter.ACP, argv: argv('grok agent --no-leader stdio'), newSessionMeta: { yoloMode: false } },
   ),
   row({ id: 'cursor', title: 'Cursor', start: argv('cursor') }),
@@ -206,7 +233,15 @@ export function chatSpec(id: string): ChatSpec | undefined {
 
 const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** OpenCode's session identifiers in opencode.db (e.g. ses_abc123). */
+export const OPENCODE_SESSION_ID = /^ses_[A-Za-z0-9_-]{4,128}$/;
+
 /** Whether s is a session id as the agents write them: a UUID in
  * lower-case hexadecimal, nothing else. Only such an id is ever put into a
  * command line. */
 export const validSessionId = (s: string): boolean => sessionId.test(s);
+
+/** Whether s is a valid session id for agent kind: a lower-case UUID for all
+ * agents, plus OpenCode's ses_* format for opencode. */
+export const validSessionIdFor = (kind: string, s: string): boolean =>
+  validSessionId(s) || (kind === 'opencode' && OPENCODE_SESSION_ID.test(s));

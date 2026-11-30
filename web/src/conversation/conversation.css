@@ -707,6 +707,22 @@ button.conv-path:hover .conv-path-name {
   border: 1px solid var(--line);
   border-radius: var(--radius);
 }
+.conv-image-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-soft, var(--surface-2, rgba(128, 128, 128, 0.08)));
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.conv-image-placeholder .lucide {
+  width: var(--ic-md, 16px);
+  height: var(--ic-md, 16px);
+  flex: none;
+}
 
 /* ---- the plan ---- */
 .conv-plan {

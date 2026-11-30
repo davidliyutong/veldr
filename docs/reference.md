@@ -526,6 +526,7 @@ Plugin routes answer `404 plugin_disabled` while their plugin is off; changes ar
 | `PUT /api/m/{id}/p/usage/deepseek-key` | writes | Writes the machine's DeepSeek key (`{"key"}`, `""` removes); never read back. |
 | `GET /api/m/{id}/p/usage/session` | – | One agent session's use at API prices (`?kind=claude\|codex\|grok\|kimi\|agy\|opencode`, `&session=` UUID or OpenCode `ses_*`, or unambiguous `&cwd=` and optional `&pid=`). |
 | `GET /api/m/{id}/p/agents/resolve` | – | Whether a session's transcript exists and ran in a directory (`?kind=&session=&cwd=`): `{ok}` or `{ok: false, code}` ([33](features/33-workspace-restore.md)). |
+| `GET /api/m/{id}/p/agents/tail` | – | Bounded read-only transcript pages for up to 8 unambiguous sessions (`?s=<kind>~<session>~<from>[~b]&wait=<ms>`): `{tails}` ([35](features/35-agent-native-view.md)). |
 | `GET /api/m/{id}/p/history` | – | The machine's terminal output snapshots and whether herdr-core restores screens itself ([36](features/36-terminal-history.md)). |
 | `GET /api/m/{id}/p/history/read` | – | One generation's bytes (`?terminal=&generation=current\|previous`), ≤ 2 MiB, as a sandboxed attachment. |
 | `DELETE /api/m/{id}/p/history` | writes | Removes one terminal's (`?terminal=`) or all snapshots. |

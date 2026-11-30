@@ -6,6 +6,7 @@ import * as L from '../term/layout';
 import { agentOf, agentStatus, paneName, shortPath, terminalTitle } from '../lib/machine';
 import { actions, dirname, paneTitle } from '../actions';
 import { StatusDot } from './StatusDot';
+import { AgentIcon } from './AgentIcon';
 import { InlineEdit } from './InlineEdit';
 import { CodeIcon } from './icons';
 import { startPaneDrag } from '../paneDrag';
@@ -171,6 +172,7 @@ function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; h
   return (
     <>
       {status && <StatusDot status={status} />}
+      {agent && <AgentIcon kind={agent} className="pane-kind" />}
       <PaneTitle m={m} terminal={terminal} title={terminalTitle(record, terminal)} name={paneName(record)} />
       {agent && <span className="pane-agent">{agent}</span>}
       <span className="pane-cwd" title={cwd}>

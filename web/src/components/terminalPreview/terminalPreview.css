@@ -1,0 +1,328 @@
+/* Terminal Advanced Preview Roll-Down Curtain (PLAN.md §11.1).
+   Renders as an absolute overlay inside .term-host so the underlying terminal's
+   dimensions and PTY cols/rows are ALWAYS preserved untouched. */
+
+.tp-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+  overflow: hidden;
+}
+
+.tp-pull-pill {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--fg);
+  font-size: var(--fs-xs, 11px);
+  font-weight: 500;
+  cursor: ns-resize;
+  user-select: none;
+  touch-action: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.tp-pull-pill:hover {
+  border-color: var(--accent);
+  background: var(--bg);
+}
+
+.tp-pull-pill .lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--fg-dim);
+}
+
+.tp-curtain {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  will-change: height;
+}
+
+.tp-curtain[data-curtain-mode='fullscreen'] {
+  border-bottom: none;
+  box-shadow: none;
+}
+
+.tp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface, var(--bg));
+  flex: none;
+}
+
+.tp-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tp-bar-title {
+  font-size: var(--fs-sm, 12px);
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tp-bar-badge {
+  font-size: var(--fs-xs, 11px);
+  color: var(--fg-dim);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-soft, rgba(128, 128, 128, 0.12));
+  white-space: nowrap;
+}
+
+.tp-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.tp-seg {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 6px);
+  overflow: hidden;
+}
+
+.tp-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs, 11px);
+  padding: 3px 8px;
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.tp-seg-btn:hover {
+  color: var(--fg);
+  background: var(--bg-hover, rgba(128, 128, 128, 0.1));
+}
+
+.tp-seg-btn[aria-pressed='true'] {
+  color: var(--fg);
+  background: var(--bg-active, rgba(128, 128, 128, 0.18));
+  font-weight: 600;
+}
+
+.tp-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 6px);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-xs, 11px);
+  cursor: pointer;
+}
+
+.tp-action-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.tp-action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.tp-action-btn .lucide {
+  width: 12px;
+  height: 12px;
+}
+
+.tp-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tp-notice {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px 24px;
+  text-align: center;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm, 12px);
+}
+
+.tp-notice-title {
+  color: var(--fg);
+  font-weight: 600;
+  font-size: var(--fs-md, 13px);
+}
+
+.tp-notice-body {
+  max-width: 420px;
+  line-height: 1.5;
+}
+
+.tp-notice .lucide {
+  width: 22px;
+  height: 22px;
+  color: var(--warn, #e5a93c);
+}
+
+.tp-send-bar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--surface, var(--bg));
+}
+
+.tp-send-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.tp-send-input {
+  flex: 1 1 auto;
+  min-height: 32px;
+  max-height: 120px;
+  resize: none;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 6px);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--fs-sm, 12px);
+  line-height: 1.4;
+}
+
+.tp-send-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.tp-send-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius, 6px);
+  background: var(--accent);
+  color: var(--accent-fg, #fff);
+  font-size: var(--fs-sm, 12px);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tp-send-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tp-send-btn .lucide {
+  width: 13px;
+  height: 13px;
+}
+
+.tp-send-error {
+  font-size: var(--fs-xs, 11px);
+  color: var(--danger, #e5534b);
+}
+
+.tp-handle {
+  flex: none;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  user-select: none;
+  touch-action: none;
+  background: var(--surface, var(--bg));
+}
+
+.tp-handle-grip {
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line-strong, var(--line));
+  transition:
+    background-color 0.12s ease,
+    width 0.12s ease;
+}
+
+.tp-handle:hover .tp-handle-grip,
+.tp-handle[data-dragging='true'] .tp-handle-grip {
+  background: var(--accent);
+  width: 56px;
+}
+
+.tp-blocked-toast {
+  position: absolute;
+  top: 32px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--warn, #e5a93c);
+  background: color-mix(in srgb, var(--bg) 94%, var(--warn, #e5a93c) 6%);
+  color: var(--fg);
+  font-size: var(--fs-xs, 11px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-pull-pill,
+  .tp-handle-grip {
+    transition: none;
+  }
+}

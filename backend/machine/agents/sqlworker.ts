@@ -11,6 +11,51 @@
 // entrypoints) and auto-terminates after a short idle period so tests and
 // long-lived resolvers never leak threads.
 
+import { pathToFileURL } from 'node:url';
+import type { Files } from './files.ts';
+
+const SIDE_FILES = ['-wal', '-shm', '-journal'] as const;
+
+/** Validates that a SQLite DB and any side files beside it are regular
+ * user-owned files (never symlinks or FIFOs) and returns the read-only
+ * worker open spec (immutable URI when no -wal is present). */
+export async function safeDbTarget(files: Files, dbPath: string): Promise<{ path?: string; url?: string; real: string } | null> {
+  const directSt = await files.lstatOwn(dbPath);
+  if (!directSt) return null;
+  for (const suffix of SIDE_FILES) {
+    const st = await files.lstat(dbPath + suffix);
+    if (!st) continue;
+    if (!st.isFile() || (files.uid >= 0 && Number(st.uid) !== files.uid)) return null;
+  }
+  const real = await files.realpath(dbPath);
+  if (!real) return null;
+  const mainSt = await files.lstatOwn(real);
+  if (!mainSt || mainSt.dev !== directSt.dev || mainSt.ino !== directSt.ino) return null;
+  let wal = false;
+  for (const suffix of SIDE_FILES) {
+    const st = await files.lstat(real + suffix);
+    if (!st) continue;
+    if (!st.isFile() || (files.uid >= 0 && Number(st.uid) !== files.uid)) return null;
+    if (suffix === '-wal') wal = true;
+  }
+  if (!wal) {
+    const u = pathToFileURL(real);
+    u.searchParams.set('immutable', '1');
+    return { url: u.href, real };
+  }
+  return { path: real, real };
+}
+
+/** Returns column names of `table` via PRAGMA table_info; empty set when absent. */
+export async function tableColumns(
+  all: (sql: string, params?: (string | number)[]) => Promise<SQLRow[] | null>,
+  table: string,
+): Promise<Set<string>> {
+  const rows = await all('SELECT name FROM pragma_table_info(?)', [table]);
+  if (!rows) return new Set();
+  return new Set(rows.map((r) => String(r.name ?? '')));
+}
+
 const SOURCE = `
 const { DatabaseSync } = require('node:sqlite');
 let db = null;

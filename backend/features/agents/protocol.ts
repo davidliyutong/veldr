@@ -1,14 +1,18 @@
-// The agents feature's action on a machine, as the machine side serves it
-// (features/agents/machine): whether a coding agent's session is one to
-// resume in a directory. The machine looks for the session's transcript in
-// the agent's session directories (by kind and id, never by a path the hub
-// names) and compares the directory it ran in with cwd.
+// The agents feature's actions on a machine, as the machine side serves them
+// (features/agents/machine):
+// - resolve: whether a coding agent's session is one to resume in a directory.
+// - tail: reads bounded pages of up to maxTailRefs transcripts (all 6 supported
+//   agents, including read-only SQLite for OpenCode), with optional long-poll wait.
 import { z } from 'zod';
+import { TranscriptLimits } from '#shared/proto/agentproto/index.ts';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
 /** How long a resolve may take: a search of the machine's session
  * directories for an id it does not know. */
 export const RESOLVE_MS = 15_000;
+
+/** How long a tail call (including maxTailWaitMs long-poll) may take. */
+export const TAIL_MS = 45_000;
 
 /** The machine's answer (agentproto.ResolveReply): ok, or a code
  * (not_found, bad_request, other_cwd when the session ran elsewhere). Only
@@ -19,10 +23,55 @@ export const resolveReply = z
   .transform((r) => ({ ok: r.ok ?? false, ...(r.code ? { code: r.code } : {}) }));
 export type ResolveReply = z.output<typeof resolveReply>;
 
+export const transcriptRefSchema = z.object({
+  kind: z.string(),
+  session: z.string(),
+  from: z.number().int().min(0),
+  back: z.boolean().optional(),
+});
+
+export const transcriptEventSchema = z.object({
+  seq: z.number().int().min(0).optional(),
+  t: z.string(),
+  at: z.string().optional(),
+  update: z.unknown().optional(),
+  content: z.array(z.unknown()).optional(),
+  state: z.string().optional(),
+  stopReason: z.string().optional(),
+  method: z.string().optional(),
+  params: z.unknown().optional(),
+});
+
+export const transcriptTailSchema = z.object({
+  kind: z.string(),
+  session: z.string(),
+  file: z.string().optional(),
+  first: z.number().int().min(0),
+  next: z.number().int().min(0),
+  more: z.boolean().optional(),
+  unknown: z.number().int().min(0).optional(),
+  title: z.string().optional(),
+  code: z.string().optional(),
+  events: z.array(transcriptEventSchema),
+});
+
+export const tailReply = z.object({
+  tails: z.array(transcriptTailSchema),
+});
+export type TailReplyResult = z.output<typeof tailReply>;
+
 export const agentsProtocol = defineProtocol('agents', {
   resolve: {
     params: z.object({ kind: z.string(), session: z.string(), cwd: z.string() }),
     result: resolveReply,
     timeoutMs: RESOLVE_MS,
+  },
+  tail: {
+    params: z.object({
+      refs: z.array(transcriptRefSchema).min(1).max(TranscriptLimits.maxTailRefs),
+      waitMs: z.number().int().min(0).max(TranscriptLimits.maxTailWaitMs).optional(),
+    }),
+    result: tailReply,
+    timeoutMs: TAIL_MS,
   },
 });

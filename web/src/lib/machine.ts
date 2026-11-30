@@ -3,7 +3,7 @@
 
 import { hasMessage, t, type MessageKey } from '../i18n';
 import { displayName, statusOf, type TerminalRecord } from '../term/protocol';
-import { isSessionId } from '../conversation/kinds';
+import { agentKind, isSessionId, isSessionIdFor } from '../conversation/kinds';
 import { formatSize } from './files';
 
 /** What a coding agent in a terminal is doing (docs/features/25-agent-detection.md). */
@@ -122,6 +122,9 @@ export function agentOf(r: TerminalRecord | undefined): string | undefined {
   return typeof r?.agent === 'string' && r.agent ? r.agent : undefined;
 }
 
+/** Session sources that unambiguously identify the terminal's session. */
+export const UNAMBIGUOUS_SESSION_SOURCES: ReadonlySet<string> = new Set(['argv', 'pid', 'fd', 'start', 'hook']);
+
 /** The session of the agent detected in a terminal, and how the machine
  * found it (agentproto's session sources: argv, pid, fd, start, hook,
  * guess); undefined when none is known or the id is not a session id. */
@@ -130,6 +133,34 @@ export function agentSession(r: TerminalRecord | undefined): { id: string; sourc
   if (!isSessionId(id)) return undefined;
   const source = r?.agent_session_source;
   return { id, source: typeof source === 'string' ? source : '' };
+}
+
+/** Like agentSession, also accepting agent-specific native IDs (e.g. OpenCode `ses_*`). */
+export function agentSessionFor(r: TerminalRecord | undefined): { id: string; source: string } | undefined {
+  const kind = agentOf(r);
+  const id = r?.agent_session;
+  if (!isSessionIdFor(kind, id)) return undefined;
+  const source = r?.agent_session_source;
+  return { id, source: typeof source === 'string' ? source : '' };
+}
+
+/** True when the terminal's session is explicitly ambiguous (multiple competing
+ * sessions or peer terminals in the same cwd without PID/argv/FD disambiguation). */
+export function isAmbiguousSession(r: TerminalRecord | undefined): boolean {
+  if (!r) return false;
+  if (r.agent_session_status === 'ambiguous') return true;
+  if (r.agent_session_source === 'guess') return true;
+  return false;
+}
+
+/** Returns `{ kind, session, source }` ONLY when the terminal runs a transcript-capable
+ * agent whose session was unambiguously identified (never on guess or ambiguous). */
+export function confirmedAgentSession(r: TerminalRecord | undefined): { kind: string; session: string; source: string } | undefined {
+  const kind = agentOf(r);
+  if (!kind || !agentKind(kind)?.transcript || isAmbiguousSession(r)) return undefined;
+  const sess = agentSessionFor(r);
+  if (!sess || !UNAMBIGUOUS_SESSION_SOURCES.has(sess.source)) return undefined;
+  return { kind, session: sess.id, source: sess.source };
 }
 
 /** What a terminal's agent is doing: the detected state, else what the

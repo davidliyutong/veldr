@@ -13,6 +13,16 @@ import { isSessionId } from '../term/layout';
  * session. */
 export { isSessionId };
 
+/** OpenCode's native SQLite session id format (`ses_<id>`). */
+export const OPENCODE_SESSION_ID = /^ses_[A-Za-z0-9_-]{4,128}$/;
+
+/** Whether s is a valid session id for the given agent kind (UUID for all
+ * agents, plus `ses_*` for OpenCode). */
+export function isSessionIdFor(kind: string | undefined, s: unknown): s is string {
+  if (isSessionId(s)) return true;
+  return kind === 'opencode' && typeof s === 'string' && OPENCODE_SESSION_ID.test(s);
+}
+
 export interface AgentKind {
   /** The detector's id ("claude"). */
   id: string;
@@ -75,11 +85,11 @@ export function usageProvider(id: string | undefined): string | undefined {
 
 /** Tokens with each placeholder replaced by session; undefined when they
  * hold one and session is not a session id. */
-function fill(tokens: readonly string[], session: string | undefined): string[] | undefined {
+function fill(tokens: readonly string[], session: string | undefined, kind?: string): string[] | undefined {
   const out: string[] = [];
   for (const tok of tokens) {
     if (!tok.includes(PLACEHOLDER)) out.push(tok);
-    else if (isSessionId(session)) out.push(tok.split(PLACEHOLDER).join(session));
+    else if (isSessionIdFor(kind, session)) out.push(tok.split(PLACEHOLDER).join(session));
     else return undefined;
   }
   return out;
@@ -92,8 +102,8 @@ function fill(tokens: readonly string[], session: string | undefined): string[] 
 export function resumeCommand(id: string | undefined, session?: string): string | undefined {
   const k = agentKind(id);
   if (!k) return undefined;
-  const byId = k.resumeById?.length && isSessionId(session) ? fill(k.resumeById, session) : undefined;
-  const tokens = byId ?? (k.continueLatest?.length ? fill(k.continueLatest, undefined) : undefined);
+  const byId = k.resumeById?.length && isSessionIdFor(id, session) ? fill(k.resumeById, session, id) : undefined;
+  const tokens = byId ?? (k.continueLatest?.length ? fill(k.continueLatest, undefined, id) : undefined);
   return tokens?.join(' ');
 }
 

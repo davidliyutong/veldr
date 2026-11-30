@@ -15,10 +15,10 @@
 // Every event of an agent carries the session last found, so an event
 // changes either the status or the session, and the hub tells a new
 // session from news that way. Events leave in the order they were made.
-import { byId, validSessionId } from '#shared/agents/kinds.ts';
+import { byId, validSessionIdFor } from '#shared/agents/kinds.ts';
 import { HIDDEN_LABEL, hidden, type DetectEvent } from '#shared/proto/agentproto/index.ts';
 import type { AttachParams, Foreground, Notification, Output, Status, Terminal } from '#shared/proto/hc/index.ts';
-import { NO_SESSION, clean, type Found, type Proc } from '#machine/agents/sessions.ts';
+import { NO_SESSION, clean, isUnambiguousSource, type Found, type Proc, type ResolutionResult } from '#machine/agents/sessions.ts';
 import { identify } from './detect/identify.ts';
 import { manifestFor } from './detect/manifests.ts';
 import { TRACKER_TIMING, Tracker, type TrackerTiming } from './detect/tracker.ts';
@@ -38,6 +38,7 @@ export interface ObservedStream {
 /** Finds the sessions of agents (#machine/agents/sessions.ts Resolver). */
 export interface SessionResolver {
   resolve(kind: string, p: Proc, signal: AbortSignal): Promise<Found | null>;
+  resolveStatus?(kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult>;
   stamp(kind: string, p: Proc, last: Found): Promise<string>;
   close?(): void;
 }
@@ -103,6 +104,9 @@ interface Watched {
   concealed?: boolean;
   /** The session last found; every event of the agent carries it. */
   session: Found;
+  /** Set to 'ambiguous' when multiple sessions or peer terminals compete in
+   * the same cwd without PID/argv/FD disambiguation. */
+  sessionStatus?: 'ambiguous';
   /** Tells the agent's session follower that its status or its process
    * changed. */
   wake: Wake | null;
@@ -301,6 +305,8 @@ export class Detector {
     if (w.session.id) {
       ev.session = w.session.id;
       ev.session_source = w.session.source;
+    } else if (w.sessionStatus === 'ambiguous') {
+      ev.session_status = 'ambiguous';
     }
     return ev;
   }
@@ -326,6 +332,7 @@ export class Detector {
     w.wake = null;
     w.screenWake = undefined;
     w.session = NO_SESSION;
+    w.sessionStatus = undefined;
     if (clear) this.send({ terminal: addr, agent: '', status: '' });
   }
 
@@ -494,7 +501,7 @@ export class Detector {
     const kind = w.agent;
     if ((await this.sleep(tracker.graceLeft(this.clock.now()), 'session', signal)) === 'abort') return;
     const t = this.timing;
-    const poll = byId(kind)?.transcript === 'codex' ? t.codexStampMs : t.claudeStampMs;
+    const poll = byId(kind)?.transcript === 'claude' ? t.claudeStampMs : t.codexStampMs;
     let last: Found = NO_SESSION; // the session of proc, as last found
     let proc: Proc | null = null; // the process resolve last ran for
     let stamp = ''; // the stamp taken before that resolve
@@ -522,10 +529,19 @@ export class Detector {
       if (s !== stamp) force = true;
       if (force) {
         stamp = s;
-        let found = await this.resolve(addr, kind, p, signal);
+        const res = await this.resolve(addr, kind, p, signal);
         if (signal.aborted) return;
-        if (found) fails = 0;
-        else {
+        let found: Found;
+        let status: 'ambiguous' | undefined;
+        if (res.status === 'resolved' && res.found) {
+          fails = 0;
+          found = res.found;
+        } else if (res.status === 'ambiguous') {
+          fails++;
+          due = this.clock.now() + retryDelay(fails);
+          found = NO_SESSION;
+          status = 'ambiguous';
+        } else {
           fails++;
           due = this.clock.now() + retryDelay(fails);
           // The same process keeps the session it was found to have (its
@@ -534,7 +550,7 @@ export class Detector {
         }
         proc = p;
         last = found;
-        if (!this.setSession(addr, w, tracker, found)) return;
+        if (!this.setSession(addr, w, tracker, found, status)) return;
         force = false;
       }
       let wait = poll;
@@ -554,10 +570,11 @@ export class Detector {
   /** Records the session found for tracker's agent in terminal addr and,
    * when it changed, sends the agent's event with its status; false once
    * the agent left. */
-  private setSession(addr: string, w: Watched, tracker: Tracker, found: Found): boolean {
+  private setSession(addr: string, w: Watched, tracker: Tracker, found: Found, status?: 'ambiguous'): boolean {
     if (w.tracker !== tracker) return false;
-    if (w.session.id !== found.id || w.session.source !== found.source) {
+    if (w.session.id !== found.id || w.session.source !== found.source || w.sessionStatus !== status) {
       w.session = found;
+      w.sessionStatus = status;
       this.send(this.eventOf(addr, w, tracker.status()));
     }
     return true;
@@ -566,15 +583,26 @@ export class Detector {
   /** Resolves the session of the agent of kind in terminal addr, one at a
    * time and within resolveMs. A session that is not a session id with a
    * source counts as none. */
-  private resolve(addr: string, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
-    const run = async (): Promise<Found | null> => {
-      if (signal.aborted) return null;
+  private resolve(addr: string, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult> {
+    const run = async (): Promise<ResolutionResult> => {
+      if (signal.aborted) return { status: 'none', found: null };
       this.resolving = addr;
       try {
-        const f = await this.resolver!.resolve(kind, p, AbortSignal.any([signal, AbortSignal.timeout(this.timing.resolveMs)]));
-        return f && validSessionId(f.id) && f.source ? f : null;
+        const sig = AbortSignal.any([signal, AbortSignal.timeout(this.timing.resolveMs)]);
+        if (this.resolver!.resolveStatus) {
+          const res = await this.resolver!.resolveStatus(kind, p, sig);
+          if (res.status === 'resolved') {
+            if (res.found && validSessionIdFor(kind, res.found.id) && isUnambiguousSource(res.found.source)) {
+              return res;
+            }
+            return { status: 'none', found: null };
+          }
+          return res;
+        }
+        const f = await this.resolver!.resolve(kind, p, sig);
+        return f && validSessionIdFor(kind, f.id) && f.source ? { status: 'resolved', found: f } : { status: 'none', found: null };
       } catch {
-        return null;
+        return { status: 'none', found: null };
       } finally {
         this.resolving = '';
       }

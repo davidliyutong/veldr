@@ -20,6 +20,7 @@ export const timelineEn = {
   'conversation.showLess': 'Show less',
   'conversation.truncated': 'Shortened: the entry is longer than shown here.',
   'conversation.image': 'Image',
+  'conversation.imagePlaceholder': 'Image (not shown in preview)',
   // Permissions.
   'conversation.ask.command': '{agent} wants to run a command',
   'conversation.ask.file': '{agent} wants to change files',
@@ -152,6 +153,8 @@ export const timelineEn = {
   'conversation.notice.command': 'Command',
   'conversation.notice.error': 'The agent reported an error.',
   'conversation.notice.skipped': 'An entry too long to show was passed over.',
+  'conversation.notice.model': 'Switched model to {model}.',
+  'conversation.notice.modelUnknown': 'Switched model.',
   'conversation.notice.output': 'Output',
   'conversation.notice.retrying': 'Trying again: {message}',
   'conversation.notice.retryingNoMessage': 'The agent is trying again.',

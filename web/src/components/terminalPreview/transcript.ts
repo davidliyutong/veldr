@@ -1,0 +1,343 @@
+// ChatSource adapter that tails an unambiguous CLI agent session transcript
+// through GET /api/m/:id/p/agents/tail and feeds Conversation.tsx directly.
+// Read-only: all mutating ChatSource methods reject with 'view_only'.
+import type { SourceEvent } from '../../conversation/model';
+import type { ChatSource, WindowState } from '../../conversation/source';
+
+interface TailWireEvent {
+  seq?: number;
+  t: string;
+  at?: string;
+  update?: unknown;
+  content?: unknown[];
+  state?: string;
+  stopReason?: string;
+  method?: string;
+  params?: unknown;
+}
+
+interface TranscriptTailWire {
+  kind: string;
+  session: string;
+  file?: string;
+  first: number;
+  next: number;
+  more?: boolean;
+  unknown?: number;
+  title?: string;
+  code?: string;
+  events: TailWireEvent[];
+}
+
+interface TailResponseWire {
+  tails: TranscriptTailWire[];
+}
+
+export interface TranscriptSource extends ChatSource {
+  readonly kind: string;
+  readonly session: string;
+  getError(): string | undefined;
+  subscribeError(fn: (code: string | undefined) => void): () => void;
+  dispose(): void;
+}
+
+export interface TranscriptSourceOptions {
+  /** Long-poll wait duration in ms (default 10_000). */
+  waitMs?: number;
+  /** Optional fetch override for unit tests. */
+  fetchTail?: (url: string, signal: AbortSignal) => Promise<TailResponseWire>;
+}
+
+const DEFAULT_WAIT_MS = 10_000;
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 10_000;
+/** Error codes that are permanent for this session/request and must stop polling. */
+const TERMINAL_ERROR_CODES = new Set(['compressed', 'bad_request', 'too_large']);
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function viewOnlyReject(): Promise<never> {
+  const err = new Error('view_only') as Error & { code: string };
+  err.code = 'view_only';
+  return Promise.reject(err);
+}
+
+async function defaultFetchTail(url: string, signal: AbortSignal): Promise<TailResponseWire> {
+  const res = await fetch(url, { cache: 'no-store', signal });
+  if (!res.ok) throw new Error(`tail_http_${res.status}`);
+  return (await res.json()) as TailResponseWire;
+}
+
+function toSourceEvent(ev: TailWireEvent, fallbackSeq: number, live: boolean): SourceEvent {
+  return {
+    seq: typeof ev.seq === 'number' ? ev.seq : fallbackSeq,
+    t: ev.t,
+    ...(ev.at !== undefined ? { at: ev.at } : {}),
+    ...(ev.update !== undefined ? { update: ev.update } : {}),
+    ...(ev.content !== undefined ? { content: ev.content } : {}),
+    ...(ev.state !== undefined ? { state: ev.state } : {}),
+    ...(ev.stopReason !== undefined ? { stopReason: ev.stopReason } : {}),
+    ...(ev.method !== undefined ? { method: ev.method } : {}),
+    ...(ev.params !== undefined ? { params: ev.params } : {}),
+    ...(live ? { live: true } : {}),
+  } as SourceEvent;
+}
+
+/** Creates a read-only ChatSource that loads the latest page of a confirmed
+ * CLI session transcript and streams new events via long-polling. */
+export function createTranscriptSource(m: string, kind: string, session: string, opts: TranscriptSourceOptions = {}): TranscriptSource {
+  const fetchTail = opts.fetchTail ?? defaultFetchTail;
+  const waitMs = opts.waitMs ?? DEFAULT_WAIT_MS;
+  const listeners = new Set<(ev: SourceEvent) => void>();
+  const winListeners = new Set<(w: WindowState) => void>();
+  const errListeners = new Set<(code: string | undefined) => void>();
+
+  let disposed = false;
+  let pollController: AbortController | null = null;
+  let earlierController: AbortController | null = null;
+  let running = false;
+  let initialized = false;
+  let fileId: string | undefined;
+  let firstCursor = 0;
+  let nextCursor = 0;
+  let hasEarlier = false;
+  let errorCode: string | undefined;
+  let history: SourceEvent[] = [];
+  let seenSeqs = new Set<number>();
+  let synthSeq = 1;
+  let winState: WindowState = { loading: true, hasEarlier: false, hasLater: false };
+
+  const emit = (ev: SourceEvent) => {
+    for (const fn of listeners) fn(ev);
+  };
+
+  const setWin = (next: WindowState) => {
+    if (winState.loading === next.loading && winState.hasEarlier === next.hasEarlier && winState.hasLater === next.hasLater) return;
+    winState = next;
+    for (const fn of winListeners) fn(winState);
+  };
+
+  const setErr = (code: string | undefined) => {
+    if (errorCode === code) return;
+    errorCode = code;
+    for (const fn of errListeners) fn(code);
+  };
+
+  const tailUrl = (from: number, back: boolean, wait = 0) => {
+    const ref = `${encodeURIComponent(kind)}~${encodeURIComponent(session)}~${from}${back ? '~b' : ''}`;
+    const suffix = wait > 0 && !back ? `&wait=${wait}` : '';
+    return `/api/m/${encodeURIComponent(m)}/p/agents/tail?s=${ref}${suffix}`;
+  };
+
+  const resetHistory = () => {
+    history = [];
+    seenSeqs = new Set();
+    fileId = undefined;
+    firstCursor = 0;
+    nextCursor = 0;
+    hasEarlier = false;
+    initialized = false;
+    emit({ t: 'reset' });
+  };
+
+  const ingest = (tail: TranscriptTailWire, mode: 'initial' | 'live' | 'earlier') => {
+    if (tail.code) {
+      setErr(tail.code);
+      setWin({ loading: false, hasEarlier, hasLater: false });
+      return;
+    }
+    setErr(undefined);
+
+    if (tail.file && fileId && tail.file !== fileId) {
+      resetHistory();
+    }
+    if (tail.file) fileId = tail.file;
+
+    const mapped: SourceEvent[] = [];
+    for (const raw of tail.events) {
+      const ev = toSourceEvent(raw, synthSeq++, mode === 'live');
+      const seq = 'seq' in ev && typeof ev.seq === 'number' ? ev.seq : -1;
+      if (seq >= 0 && seenSeqs.has(seq)) continue;
+      if (seq >= 0) seenSeqs.add(seq);
+      mapped.push(ev);
+    }
+
+    if (mode === 'initial') {
+      firstCursor = tail.first;
+      nextCursor = tail.next;
+      hasEarlier = Boolean(tail.more);
+      initialized = true;
+      history = mapped;
+      for (const ev of mapped) emit(ev);
+    } else if (mode === 'earlier') {
+      firstCursor = tail.first;
+      hasEarlier = Boolean(tail.more);
+      if (mapped.length > 0) {
+        history = [...mapped, ...history];
+        for (const ev of mapped) emit(ev);
+      }
+    } else {
+      if (tail.next < nextCursor) {
+        // Underlying transcript shrank / rotated.
+        resetHistory();
+        firstCursor = tail.first;
+        nextCursor = tail.next;
+        history = mapped;
+        initialized = true;
+        for (const ev of mapped) emit(ev);
+      } else {
+        nextCursor = tail.next;
+        if (mapped.length > 0) {
+          history = [...history, ...mapped];
+          for (const ev of mapped) emit(ev);
+        }
+      }
+    }
+    setWin({ loading: false, hasEarlier, hasLater: false });
+  };
+
+  const stopLoop = () => {
+    running = false;
+    pollController?.abort();
+    pollController = null;
+    earlierController?.abort();
+    earlierController = null;
+  };
+
+  const runLoop = async () => {
+    if (running || disposed) return;
+    running = true;
+    let retryMs = RETRY_BASE_MS;
+
+    const backoff = async (signal: AbortSignal) => {
+      const wait = retryMs;
+      retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+      await sleepWithAbort(wait, signal);
+    };
+
+    while (running && !disposed && listeners.size > 0) {
+      const ac = new AbortController();
+      pollController = ac;
+      try {
+        if (!initialized) {
+          setWin({ loading: true, hasEarlier: false, hasLater: false });
+          const res = await fetchTail(tailUrl(0, true, 0), ac.signal);
+          if (ac.signal.aborted || disposed) break;
+          const tail = res.tails?.[0];
+          if (!tail) {
+            setWin({ loading: false, hasEarlier, hasLater: false });
+            await backoff(ac.signal);
+            continue;
+          }
+          ingest(tail, 'initial');
+          if (tail.code) {
+            if (TERMINAL_ERROR_CODES.has(tail.code)) break;
+            await backoff(ac.signal);
+            continue;
+          }
+          retryMs = RETRY_BASE_MS;
+          continue;
+        }
+
+        const res = await fetchTail(tailUrl(nextCursor, false, waitMs), ac.signal);
+        if (ac.signal.aborted || disposed) break;
+        const tail = res.tails?.[0];
+        if (!tail) {
+          await backoff(ac.signal);
+          continue;
+        }
+        ingest(tail, 'live');
+        if (tail.code) {
+          if (TERMINAL_ERROR_CODES.has(tail.code)) break;
+          await backoff(ac.signal);
+          continue;
+        }
+        retryMs = RETRY_BASE_MS;
+      } catch {
+        if (ac.signal.aborted || disposed) break;
+        setWin({ loading: false, hasEarlier, hasLater: false });
+        await backoff(ac.signal);
+      }
+    }
+    running = false;
+  };
+
+  return {
+    id: `preview:${m}:${kind}:${session}`,
+    kind,
+    session,
+    viewOnly: true,
+
+    subscribe(fn) {
+      listeners.add(fn);
+      // Replay already-loaded events to the new subscriber.
+      for (const ev of history) fn(ev);
+      void runLoop();
+      return () => {
+        listeners.delete(fn);
+        if (listeners.size === 0) stopLoop();
+      };
+    },
+
+    subscribeWindow(fn) {
+      winListeners.add(fn);
+      fn(winState);
+      return () => winListeners.delete(fn);
+    },
+
+    async loadEarlier() {
+      if (disposed || !initialized || !hasEarlier || firstCursor <= 0) return false;
+      earlierController?.abort();
+      const ac = new AbortController();
+      earlierController = ac;
+      try {
+        const res = await fetchTail(tailUrl(firstCursor, true, 0), ac.signal);
+        if (disposed || ac.signal.aborted) return false;
+        const tail = res.tails?.[0];
+        if (tail) ingest(tail, 'earlier');
+        return hasEarlier;
+      } catch {
+        return hasEarlier;
+      } finally {
+        if (earlierController === ac) earlierController = null;
+      }
+    },
+
+    getError: () => errorCode,
+
+    subscribeError(fn) {
+      errListeners.add(fn);
+      fn(errorCode);
+      return () => errListeners.delete(fn);
+    },
+
+    dispose() {
+      disposed = true;
+      stopLoop();
+      listeners.clear();
+      winListeners.clear();
+      errListeners.clear();
+    },
+
+    send: viewOnlyReject,
+    cancel: viewOnlyReject,
+    respond: viewOnlyReject,
+    answer: viewOnlyReject,
+    setConfig: viewOnlyReject,
+    cancelQueued: viewOnlyReject,
+    compact: viewOnlyReject,
+  };
+}

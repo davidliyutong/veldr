@@ -111,6 +111,8 @@ export interface DetectEvent {
   status: string;
   session?: string;
   session_source?: string;
+  /** Explicit 'ambiguous' status when multiple active sessions match in the same directory without PID/argv/FD disambiguation. */
+  session_status?: 'ambiguous';
 }
 
 /** How a DetectEvent's session was found. */
@@ -121,6 +123,7 @@ export const SessionFrom = {
   Start: 'start',
   Hook: 'hook',
   Guess: 'guess',
+  Ambiguous: 'ambiguous',
 } as const;
 
 /** The first line a client writes on a node's socket. */

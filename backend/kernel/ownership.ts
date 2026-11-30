@@ -257,6 +257,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
 
   // Agent session resolution.
   r('GET', '/api/m/:id/p/agents/resolve', 'backend'),
+  r('GET', '/api/m/:id/p/agents/tail', 'backend'),
 
   // Agent chats.
   r('GET', '/api/p/chat/hosts', 'backend'),

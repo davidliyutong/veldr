@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ADAPTERS, Adapter, PLACEHOLDER, all, byId, chatKinds, chatSpec, validSessionId, type Kind } from './kinds.ts';
+import { ADAPTERS, Adapter, PLACEHOLDER, all, byId, chatKinds, chatSpec, validSessionId, validSessionIdFor, type Kind } from './kinds.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { PROVIDERS } from '#features/usage/settings.ts';
 
@@ -64,7 +64,14 @@ test('kinds keep the UI’s commands', () => {
       expect(k.start).toEqual([k.id]);
     }
   }
-  expect(cont).toEqual({ claude: 'claude --continue', codex: 'codex resume --last', agy: 'agy --continue' });
+  expect(cont).toEqual({
+    claude: 'claude --continue',
+    codex: 'codex resume --last',
+    agy: 'agy --continue',
+    opencode: 'opencode --continue',
+    kimi: 'kimi --continue',
+    grok: 'grok --continue',
+  });
   expect(started).toEqual(['claude', 'codex', 'agy', 'gemini', 'opencode', 'kimi', 'grok', 'cursor', 'copilot', 'qwen', 'amp']);
   const claude = byId('claude')!;
   expect(claude.resumeById).toEqual(['claude', '--resume', PLACEHOLDER]);
@@ -75,6 +82,9 @@ test('kinds keep the UI’s commands', () => {
   const agy = byId('agy')!;
   expect(agy.resumeById).toEqual(['agy', '--resume', PLACEHOLDER]);
   expect(agy.newSession).toBeUndefined();
+  expect(byId('kimi')?.resumeById).toEqual(['kimi', '--session', PLACEHOLDER]);
+  expect(byId('grok')?.resumeById).toEqual(['grok', '--resume', PLACEHOLDER]);
+  expect(byId('opencode')?.resumeById).toEqual(['opencode', '--session', PLACEHOLDER]);
   expect(byId('nobody')).toBeUndefined();
 });
 
@@ -101,7 +111,13 @@ test('session ids', () => {
     '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7g',
   ]) {
     expect(validSessionId(bad)).toBe(false);
+    expect(validSessionIdFor('claude', bad)).toBe(false);
+    expect(validSessionIdFor('opencode', bad)).toBe(false);
   }
+  expect(validSessionIdFor('opencode', 'ses_abc12345')).toBe(true);
+  expect(validSessionIdFor('opencode', good)).toBe(true);
+  expect(validSessionIdFor('claude', 'ses_abc12345')).toBe(false);
+  expect(validSessionIdFor('opencode', 'ses_../bad')).toBe(false);
 });
 
 // The registry cannot be changed through what all, byId, chatKinds and
@@ -183,7 +199,13 @@ describe('JSON', () => {
     // A chat's command, environment and session metadata stay on the
     // machine's side.
     expect(JSON.stringify(byId('grok'))).toBe(
-      '{"id":"grok","title":"Grok","usageProvider":"grok","start":["grok"],"chat":{"adapter":"acp"}}',
+      '{"id":"grok","title":"Grok","usageProvider":"grok","start":["grok"],"continueLatest":["grok","--continue"],"resumeById":["grok","--resume","{id}"],"transcript":"grok","chat":{"adapter":"acp"}}',
+    );
+    expect(JSON.stringify(byId('kimi'))).toBe(
+      '{"id":"kimi","title":"Kimi Code","usageProvider":"kimi","start":["kimi"],"continueLatest":["kimi","--continue"],"resumeById":["kimi","--session","{id}"],"transcript":"kimi","chat":{"adapter":"acp"}}',
+    );
+    expect(JSON.stringify(byId('opencode'))).toBe(
+      '{"id":"opencode","title":"OpenCode","usageProvider":"opencode","start":["opencode"],"continueLatest":["opencode","--continue"],"resumeById":["opencode","--session","{id}"],"transcript":"opencode"}',
     );
     expect(JSON.stringify(byId('droid'))).toBe('{"id":"droid","title":"Droid"}');
   });

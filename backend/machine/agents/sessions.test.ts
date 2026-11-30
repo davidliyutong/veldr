@@ -485,7 +485,7 @@ test('kinds without sessions', async () => {
   const e = newEnv();
   e.procs.set(100, { ppid: 1, pgid: 100, start: e.now });
   e.record('', 100, sid(1), cwd, e.now);
-  for (const k of ['gemini', 'opencode', '', 'nope', 'Claude']) {
+  for (const k of ['gemini', 'qwen', '', 'nope', 'Claude']) {
     expect(await e.r.resolve(k, { pid: 100, argv: ['claude', '--session-id', sid(1)], cwd })).toBeNull();
     expect(await e.r.stamp(k, { pid: 100, argv: [], cwd: '' }, found('', ''))).toBe('');
   }
@@ -774,7 +774,7 @@ describe('locate', () => {
         expect([id, kind, await code(e.r.locate(kind, id))]).toEqual([id, kind, 'bad_id']);
         expect([id, kind, await code(e.r.describe(kind, id))]).toEqual([id, kind, 'bad_id']);
       }
-    for (const kind of ['gemini', 'opencode', '', 'Claude']) expect(await code(e.r.locate(kind, sid(1)))).toBe('unknown_kind');
+    for (const kind of ['gemini', 'qwen', '', 'Claude']) expect(await code(e.r.locate(kind, sid(1)))).toBe('unknown_kind');
     expect(e.take().length).toBe(0);
   });
 

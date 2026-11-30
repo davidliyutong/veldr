@@ -2,11 +2,14 @@
 // and transcript location (sessions.ts). Each supported transcript format
 // registers one SessionDriver entry in SESSION_DRIVERS.
 import type { FileHandle } from 'node:fs/promises';
-import { agyInfo, agyStamp, resolveAgy, searchAgy } from './agy.ts';
+import { agyInfo, agyStamp, resolveAgy, searchAgy, searchAgyTranscript } from './agy.ts';
 import { claudeInfoOf, claudeStamp, claudeSubagents, resolveClaude, searchClaude } from './claude.ts';
 import { codexStamp, codexSubagents, decodeSessionMeta, resolveCodex, searchCodex } from './codex.ts';
-import { Format, LIMITS, type Found, type Info, type Location, type Proc, type Search } from './common.ts';
+import { Format, LIMITS, type Found, type Info, type Location, type Proc, type ResolutionResult, type Search } from './common.ts';
 import { readMetadata, type FileId } from './files.ts';
+import { grokInfo, grokStamp, resolveGrok, resolveGrokStatus, searchGrok } from './grok.ts';
+import { kimiInfo, kimiStamp, kimiSubagents, resolveKimi, resolveKimiStatus, searchKimi } from './kimi.ts';
+import { openCodeInfo, openCodeStamp, resolveOpenCode, resolveOpenCodeStatus, searchOpenCode } from './opencode.ts';
 import type { Resolver } from './sessions.ts';
 
 export interface SessionSearchOptions {
@@ -21,8 +24,15 @@ export interface SessionSearchOptions {
 export interface SessionDriver {
   readonly format: Format;
   resolve(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null>;
+  /** Optional strict ambiguity-aware resolution; when omitted, Resolver.resolveStatus
+   * derives ambiguity from peers > 0 and SessionFrom.Guess. */
+  resolveStatus?(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult>;
   stamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void>;
   search(r: Resolver, s: Search, id: string, o: SessionSearchOptions): Promise<void>;
+  /** Optional separate transcript file locator when the session's metadata store
+   * differs from its JSONL transcript (Antigravity: conversations/<id>.db vs
+   * brain/<id>/.system_generated/logs/transcript.jsonl). */
+  searchTranscript?(r: Resolver, s: Search, id: string): Promise<void>;
   describe(
     r: Resolver,
     id: string,
@@ -77,9 +87,51 @@ const agyDriver: SessionDriver = {
   resolve: (r, kind, p, signal) => resolveAgy(r, kind, p, signal),
   stamp: (r, p, last, out) => agyStamp(r, p, last, out),
   search: (r, s, id) => searchAgy(r, s, id),
+  searchTranscript: (r, s, id) => searchAgyTranscript(r, s, id),
   describe: async (r, id, _openFile, locate) => {
     const loc = await locate();
     return agyInfo(r, id, loc.file);
+  },
+};
+
+const kimiDriver: SessionDriver = {
+  format: Format.Kimi,
+  resolve: (r, kind, p, signal) => resolveKimi(r, kind, p, signal),
+  resolveStatus: (r, kind, p, signal) => resolveKimiStatus(r, kind, p, signal),
+  stamp: (r, p, last, out) => kimiStamp(r, p, last, out),
+  search: (r, s, id) => searchKimi(r, s, id),
+  describe: async (r, _id, _openFile, locate) => {
+    const loc = await locate();
+    return kimiInfo(r, loc);
+  },
+  subagents: (r, loc) => kimiSubagents(r, loc),
+};
+
+const grokDriver: SessionDriver = {
+  format: Format.Grok,
+  resolve: (r, kind, p, signal) => resolveGrok(r, kind, p, signal),
+  resolveStatus: (r, kind, p, signal) => resolveGrokStatus(r, kind, p, signal),
+  stamp: (r, p, last, out) => grokStamp(r, p, last, out),
+  search: (r, s, id) => searchGrok(r, s, id),
+  describe: async (_r, _id, openFile) => {
+    const { fh, loc } = await openFile();
+    try {
+      return await grokInfo(fh, loc);
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  },
+};
+
+const openCodeDriver: SessionDriver = {
+  format: Format.OpenCode,
+  resolve: (r, kind, p, signal) => resolveOpenCode(r, kind, p, signal),
+  resolveStatus: (r, kind, p, signal) => resolveOpenCodeStatus(r, kind, p, signal),
+  stamp: (r, p, last, out) => openCodeStamp(r, p, last, out),
+  search: (r, s, id) => searchOpenCode(r, s, id),
+  describe: async (r, id, _openFile, locate) => {
+    const loc = await locate();
+    return openCodeInfo(r, id, loc.file);
   },
 };
 
@@ -87,6 +139,9 @@ export const SESSION_DRIVERS: ReadonlyMap<Format, SessionDriver> = new Map<Forma
   [Format.Claude, claudeDriver],
   [Format.Codex, codexDriver],
   [Format.Agy, agyDriver],
+  [Format.Kimi, kimiDriver],
+  [Format.Grok, grokDriver],
+  [Format.OpenCode, openCodeDriver],
 ]);
 
 export const driverOf = (format: Format | null): SessionDriver | undefined => (format ? SESSION_DRIVERS.get(format) : undefined);

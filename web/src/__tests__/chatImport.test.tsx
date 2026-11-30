@@ -480,7 +480,7 @@ describe('Continue in Chat in a terminal’s header', () => {
   const quit = { agent: 'claude', pid: 100, session: S1 };
 
   it('belongs to the agents plugin', () => {
-    expect(agentsPlugin.headerActions).toEqual([ContinueInChat]);
+    expect(agentsPlugin.headerActions).toContain(ContinueInChat);
   });
 
   it('shows while the leaf remembers an agent with chats and its session, and no agent runs', async () => {

@@ -127,7 +127,9 @@ describe('an agent as a terminal’s program', () => {
   it('resumes a session by the kind’s own command, only with a session id', () => {
     expect(resumeArgv('claude', S)).toEqual(['claude', '--resume', S]);
     expect(resumeArgv('codex', S)).toEqual(['codex', 'resume', S]);
-    expect(resumeArgv('kimi', S)).toBeUndefined();
+    expect(resumeArgv('kimi', S)).toEqual(['kimi', '--session', S]);
+    expect(resumeArgv('grok', S)).toEqual(['grok', '--resume', S]);
+    expect(resumeArgv('gemini', S)).toBeUndefined();
     expect(resumeArgv('claude', '--dangerously-skip-permissions')).toBeUndefined();
     expect(resumeArgv('claude', 'ABCDEF01-5555-4555-8555-555555555555')).toBeUndefined();
     expect(resumeArgv(undefined, S)).toBeUndefined();
@@ -178,7 +180,7 @@ describe('an agent as a terminal’s program', () => {
   it('takes only a session id and a kind that resumes by it, and starts nothing on a read-only page', async () => {
     const { hub } = await setup();
     expect(await resumeInTerminal('m', 'codex', 'nope')).toBeUndefined();
-    expect(await resumeInTerminal('m', 'kimi', S)).toBeUndefined();
+    expect(await resumeInTerminal('m', 'gemini', S)).toBeUndefined();
     useStore.getState().setViewOnly(true);
     expect(await resumeInTerminal('m', 'codex', S)).toBeUndefined();
     expect(runs(hub)).toHaveLength(0);
@@ -236,7 +238,7 @@ describe('a chat continued in a terminal', () => {
       { state: 'starting' },
       { sessionId: '' },
       { sessionId: 'not-a-uuid' },
-      { kind: 'kimi' },
+      { kind: 'gemini' },
     ]) {
       expect(offered(o), JSON.stringify(o)).toBe(false);
     }
@@ -362,7 +364,7 @@ describe('a chat continued in a terminal', () => {
     await continueInTerminal('m', VIEW);
     chats.chats = [{ id: CHAT, kind: 'claude', cwd: DIR, sessionId: '', state: 'starting' }];
     await continueInTerminal('m', VIEW);
-    chats.chats = [{ id: CHAT, kind: 'kimi', cwd: DIR, sessionId: S, state: 'idle' }];
+    chats.chats = [{ id: CHAT, kind: 'gemini', cwd: DIR, sessionId: S, state: 'idle' }];
     await continueInTerminal('m', VIEW);
     vi.stubGlobal('fetch', async () => new Response('{"error":"offline","message":"down"}', { status: 409 }));
     await continueInTerminal('m', VIEW);

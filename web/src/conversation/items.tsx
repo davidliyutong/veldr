@@ -646,6 +646,11 @@ function Notice({ item, ctx }: { item: NoticeItem; ctx: ItemContext }) {
     case NOTICES.skipped:
       text = t('conversation.notice.skipped');
       break;
+    case NOTICES.model: {
+      const model = str(p.model);
+      text = model ? t('conversation.notice.model', { model }) : t('conversation.notice.modelUnknown');
+      break;
+    }
     case NOTICES.error: {
       const message = str(p.message) ?? str(p.text) ?? str(p.error);
       if (p.willRetry === true)

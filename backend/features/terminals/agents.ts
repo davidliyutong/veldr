@@ -7,7 +7,7 @@
 // ended (done) counts as seen (idle) once a client has the terminal
 // focused, and that outlives the terminal core through a label.
 import { setTimeout as delay } from 'node:timers/promises';
-import { validSessionId } from '#shared/agents/kinds.ts';
+import { validSessionIdFor } from '#shared/agents/kinds.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
 import { Op, readLine, SessionFrom, type DetectEvent } from '#shared/proto/agentproto/index.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
@@ -39,15 +39,17 @@ export interface AgentHost {
   notify(data: object): void;
 }
 
-const SOURCES: ReadonlySet<string> = new Set(Object.values(SessionFrom));
+const SOURCES: ReadonlySet<string> = new Set(Object.values(SessionFrom).filter((s) => s !== SessionFrom.Ambiguous));
 
 /** ev without a session that is not a session id with a known source, for
  * an agent. */
 export function checkSession(ev: DetectEvent): DetectEvent {
   const out: DetectEvent = { terminal: ev.terminal, agent: ev.agent, status: ev.status };
-  if (ev.agent && validSessionId(ev.session ?? '') && SOURCES.has(ev.session_source ?? '')) {
+  if (ev.agent && validSessionIdFor(ev.agent, ev.session ?? '') && SOURCES.has(ev.session_source ?? '')) {
     out.session = ev.session;
     out.session_source = ev.session_source;
+  } else if (ev.agent && ev.session_status === 'ambiguous') {
+    out.session_status = 'ambiguous';
   }
   return out;
 }
@@ -58,6 +60,7 @@ export function detectEvent(v: unknown): DetectEvent | undefined {
   if (!isObject(v)) return v === null ? { terminal: '', agent: '', status: '' } : undefined;
   const s = (k: string): string | undefined =>
     v[k] === undefined || v[k] === null ? '' : typeof v[k] === 'string' ? (v[k] as string) : undefined;
+  const sessionStatus = s('session_status');
   const ev = {
     terminal: s('terminal'),
     agent: s('agent'),
@@ -65,8 +68,10 @@ export function detectEvent(v: unknown): DetectEvent | undefined {
     session: s('session'),
     session_source: s('session_source'),
   };
-  if (Object.values(ev).some((x) => x === undefined)) return undefined;
-  return ev as DetectEvent;
+  if (sessionStatus === undefined || Object.values(ev).some((x) => x === undefined)) return undefined;
+  const out: DetectEvent = ev as DetectEvent;
+  if (sessionStatus === 'ambiguous') out.session_status = 'ambiguous';
+  return out;
 }
 
 /** Whether an agent message of the status makes the pages notify (a
@@ -78,7 +83,8 @@ const same = (a: DetectEvent, b: DetectEvent) =>
   a.agent === b.agent &&
   a.status === b.status &&
   (a.session ?? '') === (b.session ?? '') &&
-  (a.session_source ?? '') === (b.session_source ?? '');
+  (a.session_source ?? '') === (b.session_source ?? '') &&
+  (a.session_status ?? '') === (b.session_status ?? '');
 
 /** The agents of one machine's terminals, by address. */
 export class Agents {
@@ -148,7 +154,9 @@ export class Agents {
     const sessionChanged =
       !!prev &&
       prev.agent === ev.agent &&
-      ((prev.session ?? '') !== (ev.session ?? '') || (prev.session_source ?? '') !== (ev.session_source ?? ''));
+      ((prev.session ?? '') !== (ev.session ?? '') ||
+        (prev.session_source ?? '') !== (ev.session_source ?? '') ||
+        (prev.session_status ?? '') !== (ev.session_status ?? ''));
     const sameOrSeenStatus = !!prev && (ev.status === prev.status || (prev.status === 'idle' && ev.status === 'done'));
     if (!ev.agent) {
       if (!prev) return;
@@ -159,7 +167,9 @@ export class Agents {
       const next: DetectEvent = { ...prev };
       delete next.session;
       delete next.session_source;
+      delete next.session_status;
       if (ev.session) Object.assign(next, { session: ev.session, session_source: ev.session_source });
+      else if (ev.session_status === 'ambiguous') next.session_status = 'ambiguous';
       this.byTerminal.set(ev.terminal, next);
       this.merge(ev.terminal);
       h.broadcast(this.message(next));
@@ -239,10 +249,14 @@ export class Agents {
       delete t.agent;
       delete t.agent_status;
     }
-    if (ev?.session) Object.assign(t, { agent_session: ev.session, agent_session_source: ev.session_source });
-    else {
+    if (ev?.session) {
+      Object.assign(t, { agent_session: ev.session, agent_session_source: ev.session_source });
+      delete t.agent_session_status;
+    } else {
       delete t.agent_session;
       delete t.agent_session_source;
+      if (ev?.session_status === 'ambiguous') t.agent_session_status = 'ambiguous';
+      else delete t.agent_session_status;
     }
   }
 
@@ -255,6 +269,7 @@ export class Agents {
       agent_status: null as string | null,
       agent_session: null as string | null,
       agent_session_source: null as string | null,
+      agent_session_status: null as string | null,
     };
     if (ev.agent) {
       data.agent = ev.agent;
@@ -262,6 +277,8 @@ export class Agents {
       if (ev.session) {
         data.agent_session = ev.session;
         data.agent_session_source = ev.session_source ?? '';
+      } else if (ev.session_status === 'ambiguous') {
+        data.agent_session_status = 'ambiguous';
       }
     }
     return { t: 'event', m: this.host.id, type: 'agent', terminal: ev.terminal, data };

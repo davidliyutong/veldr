@@ -12,10 +12,11 @@
 // agent (Codex, ACP agents), a change the hub takes only from a page that
 // may make changes: a read-only page lists none.
 import { useProviders } from '../../ai/providers';
-import { Archive, History, MessageSquareShare, MessagesSquare, RefreshCw } from 'lucide-react';
+import { Archive, MessageSquareShare, MessagesSquare, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { paneDirectory } from '../../actions';
+import { AgentIcon } from '../../components/AgentIcon';
 import { Section, TreeRow } from '../../components/tree';
 import { relativeTime } from '../../conversation/format';
 import { agentKind } from '../../conversation/kinds';
@@ -276,7 +277,10 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         const title = agentKind(kind)?.title ?? kind;
         return (
           <div key={kind} className="agent-sessions-kind" role="tree" aria-label={title}>
-            <div className="agent-sessions-kind-title">{title}</div>
+            <div className="agent-sessions-kind-title">
+              <AgentIcon kind={kind} />
+              <span>{title}</span>
+            </div>
             {list.sessions.map((s) => {
               const label = s.title || t('chat.sessions.untitled', { id: s.sessionId.slice(0, 8) });
               const when = s.updated ? relativeTime(s.updated / 1000, now, locale) : undefined;
@@ -291,15 +295,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
                   depth={0}
                   className="agent-session"
                   data-session={s.sessionId}
-                  icon={
-                    archived ? (
-                      <Archive className="agent-session-icon" />
-                    ) : chat ? (
-                      <MessagesSquare className="agent-session-icon" />
-                    ) : (
-                      <History className="agent-session-icon" />
-                    )
-                  }
+                  icon={archived ? <Archive className="agent-session-icon" /> : <AgentIcon kind={kind} className="agent-session-icon" />}
                   label={label}
                   description={[when, note].filter(Boolean).join(' · ') || undefined}
                   title={[label, s.sessionId, s.updated ? new Date(s.updated).toLocaleString() : ''].filter(Boolean).join('\n')}

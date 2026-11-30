@@ -69,7 +69,10 @@ describe('agent kinds', () => {
     expect(resumeCommand('claude')).toBe('claude --continue');
     expect(resumeCommand('codex')).toBe('codex resume --last');
     expect(resumeCommand('agy')).toBe('agy --continue');
-    expect(AGENT_KINDS.filter((k) => k.continueLatest).map((k) => k.id)).toEqual(['claude', 'codex', 'agy']);
+    expect(resumeCommand('opencode')).toBe('opencode --continue');
+    expect(resumeCommand('kimi')).toBe('kimi --continue');
+    expect(resumeCommand('grok')).toBe('grok --continue');
+    expect(AGENT_KINDS.filter((k) => k.continueLatest).map((k) => k.id)).toEqual(['claude', 'codex', 'agy', 'opencode', 'kimi', 'grok']);
     // The agents the palette starts.
     expect(AGENT_KINDS.filter((k) => k.start).map((k) => k.id)).toEqual([
       'claude',
