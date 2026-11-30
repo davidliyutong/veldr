@@ -239,43 +239,49 @@ export class SqliteDriver implements DbDriver {
   async updateRow(input: UpdateRowInput): Promise<UpdateRowResult> {
     this.#assertWritable();
     const db = this.#conn();
-    const meta = this.#introspectTable(input.table);
-    if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot update a view');
-    const built = buildUpdateQuery('sqlite', {
-      table: meta.name,
-      knownColumns: meta.knownColumns,
-      primaryKeys: meta.primaryKeys,
-      key: input.key,
-      original: input.original,
-      changes: input.changes,
-      returning: true,
-      includeSqliteRowId: meta.useSyntheticRowId,
-    });
-    const byKey = buildSelectByKeyQuery('sqlite', {
-      table: meta.name,
-      knownColumns: meta.knownColumns,
-      key: input.key,
-      includeSqliteRowId: meta.useSyntheticRowId,
-    });
-
-    db.exec('BEGIN IMMEDIATE');
+    let inTx = false;
     try {
+      const meta = this.#introspectTable(input.table);
+      if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot update a view');
+      const built = buildUpdateQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        primaryKeys: meta.primaryKeys,
+        key: input.key,
+        original: input.original,
+        changes: input.changes,
+        returning: true,
+        includeSqliteRowId: meta.useSyntheticRowId,
+      });
+      const byKey = buildSelectByKeyQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        key: input.key,
+        includeSqliteRowId: meta.useSyntheticRowId,
+      });
+
+      db.exec('BEGIN IMMEDIATE');
+      inTx = true;
       const updated = db.prepare(built.sql).all(...asSqlParams(built.params)) as Record<string, unknown>[];
       if (updated.length === 0) {
         const cur = db.prepare(byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
         db.exec('ROLLBACK');
+        inTx = false;
         throw new ConflictFail(cur ? normalizeRow(cur) : null);
       }
       db.exec('COMMIT');
+      inTx = false;
       return {
         updated: updated.length,
         row: normalizeRow(updated[0]!),
       };
     } catch (e) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // already rolled back
+      if (inTx) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // already rolled back
+        }
       }
       throw mapSqliteError(e);
     }
@@ -284,37 +290,43 @@ export class SqliteDriver implements DbDriver {
   async deleteRow(input: DeleteRowInput): Promise<DeleteRowResult> {
     this.#assertWritable();
     const db = this.#conn();
-    const meta = this.#introspectTable(input.table);
-    if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
-    const built = buildDeleteQuery('sqlite', {
-      table: meta.name,
-      knownColumns: meta.knownColumns,
-      primaryKeys: meta.primaryKeys,
-      key: input.key,
-      original: input.original,
-    });
-    const byKey = buildSelectByKeyQuery('sqlite', {
-      table: meta.name,
-      knownColumns: meta.knownColumns,
-      key: input.key,
-      includeSqliteRowId: meta.useSyntheticRowId,
-    });
-
-    db.exec('BEGIN IMMEDIATE');
+    let inTx = false;
     try {
+      const meta = this.#introspectTable(input.table);
+      if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
+      const built = buildDeleteQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        primaryKeys: meta.primaryKeys,
+        key: input.key,
+        original: input.original,
+      });
+      const byKey = buildSelectByKeyQuery('sqlite', {
+        table: meta.name,
+        knownColumns: meta.knownColumns,
+        key: input.key,
+        includeSqliteRowId: meta.useSyntheticRowId,
+      });
+
+      db.exec('BEGIN IMMEDIATE');
+      inTx = true;
       const res = db.prepare(built.sql).run(...asSqlParams(built.params));
       if (Number(res.changes) === 0) {
         const cur = db.prepare(byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
         db.exec('ROLLBACK');
+        inTx = false;
         throw new ConflictFail(cur ? normalizeRow(cur) : null);
       }
       db.exec('COMMIT');
+      inTx = false;
       return { deleted: Number(res.changes) };
     } catch (e) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // already rolled back
+      if (inTx) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // already rolled back
+        }
       }
       throw mapSqliteError(e);
     }

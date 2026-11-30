@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ObjectId } from 'mongodb';
+import { Fail } from '#kernel/fail.ts';
 import { MongoDriver, buildMongoUri, type MongoClientLike } from './drivers/mongodb.ts';
 import { MysqlDriver, type MysqlConnLike, type MysqlPoolLike } from './drivers/mysql.ts';
 import { PostgresDriver, type PgClientLike, type PgPoolLike } from './drivers/postgres.ts';
@@ -166,6 +167,55 @@ describe('SqliteDriver (real node:sqlite)', () => {
       });
       expect(updated.row?.body).toBe('alpha-edited');
     } finally {
+      await rw.close();
+    }
+  });
+
+  test('maps SQLITE_BUSY during BEGIN IMMEDIATE in updateRow and deleteRow to 503 busy', async () => {
+    const path = tempSqlite(`
+      CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+      INSERT INTO kv VALUES ('a', '1');
+    `);
+    const locker = new DatabaseSync(path);
+    const rw = new SqliteDriver(path, { readOnly: false, timeoutMs: 1 });
+    try {
+      locker.exec('BEGIN IMMEDIATE');
+
+      let updErr: unknown;
+      try {
+        await rw.updateRow({
+          table: 'kv',
+          key: { k: 'a' },
+          original: { k: 'a', v: '1' },
+          changes: { v: '2' },
+        });
+      } catch (e) {
+        updErr = e;
+      }
+      expect(updErr).toBeInstanceOf(Fail);
+      expect((updErr as Fail).code).toBe('busy');
+      expect((updErr as Fail).status).toBe(503);
+
+      let delErr: unknown;
+      try {
+        await rw.deleteRow({
+          table: 'kv',
+          key: { k: 'a' },
+          original: { k: 'a', v: '1' },
+        });
+      } catch (e) {
+        delErr = e;
+      }
+      expect(delErr).toBeInstanceOf(Fail);
+      expect((delErr as Fail).code).toBe('busy');
+      expect((delErr as Fail).status).toBe(503);
+    } finally {
+      try {
+        locker.exec('ROLLBACK');
+      } catch {
+        // already rolled back
+      }
+      locker.close();
       await rw.close();
     }
   });

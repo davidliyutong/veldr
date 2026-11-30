@@ -2,10 +2,10 @@
 //
 //   databases.json              connection metadata (0600, no secrets)
 //   databases-credentials.json  AES-256-GCM sealed credentials per connId (0600)
-//   databases-key               32-byte Hub private key sealing credentials (0600)
+//   databases.key               32-byte Hub private key sealing credentials (0600)
 //
 // All three live beside settings.json in the hub's namespace data directory.
-// Both databases-credentials.json and databases-key are blocked from generic
+// Both databases-credentials.json and databases.key are blocked from generic
 // local-machine file routes at all authorization levels (files/guard.ts).
 import { randomBytes } from 'node:crypto';
 import { read as readUserFile, write as writeUserFile } from '#shared/host/userfile.ts';

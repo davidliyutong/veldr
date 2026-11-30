@@ -1,6 +1,6 @@
 // Authenticated encryption at rest for saved database connection credentials
 // (PLAN.md §11.2, SECURITY.md): AES-256-GCM with per-entry HKDF-SHA256 key
-// derivation from the Hub's private key file (`databases-key`, 0600) and
+// derivation from the Hub's private key file (`databases.key`, 0600) and
 // additional authenticated data binding each ciphertext to its connection's
 // metadata (id, engine, host, port, database, username) so credentials cannot
 // be swapped or redirected to another host.
