@@ -23,7 +23,9 @@ export {
   ensureAccountDeviceKeys,
   finalizeConfirmedPairing,
   parseQrPairingPayload,
+  waitForPairingConfirmation,
   type ClaimQrPairingInput,
   type ClaimedQrPairingResult,
   type QrPairingPayload,
+  type WaitForPairingConfirmationOptions,
 } from './pairing.ts';

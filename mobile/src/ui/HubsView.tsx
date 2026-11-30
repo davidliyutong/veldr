@@ -14,7 +14,11 @@ export interface HubsViewProps {
   readonly onSendOtp: (email: string) => Promise<void>;
   readonly onVerifyOtp: (email: string, code: string) => Promise<void>;
   readonly onLogout: () => Promise<void>;
-  readonly onClaimQr: (rawQr: string, deviceName: string) => Promise<void>;
+  readonly onClaimQr: (
+    rawQr: string,
+    deviceName: string,
+    onProgress?: (stage: 'claiming' | 'waiting_confirm' | 'confirmed') => void,
+  ) => Promise<void>;
   readonly onSelectHub: (hubId: string) => void;
   readonly onConnectHub: (pairing: HubPairingRecord) => Promise<void>;
   readonly onDisconnectHub: () => void;
@@ -86,9 +90,12 @@ export function HubsView({
     setPairStatus(t('pair.claiming'));
     setBusy(true);
     try {
-      await onClaimQr(qrInput, deviceName);
+      await onClaimQr(qrInput, deviceName, (stage) => {
+        if (stage === 'claiming') setPairStatus(t('pair.claiming'));
+        else if (stage === 'waiting_confirm') setPairStatus(t('pair.waitingConfirm'));
+        else if (stage === 'confirmed') setPairStatus(t('pair.confirmed'));
+      });
       setQrInput('');
-      setPairStatus(t('pair.waitingConfirm'));
     } catch (err) {
       setPairStatus(null);
       setError(err instanceof Error ? err.message : String(err));

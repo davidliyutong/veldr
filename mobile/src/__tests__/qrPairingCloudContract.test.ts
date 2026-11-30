@@ -9,6 +9,7 @@ import {
   claimQrPairing,
   finalizeConfirmedPairing,
   parseQrPairingPayload,
+  waitForPairingConfirmation,
 } from '../auth/index.ts';
 import { APP_DOMAIN } from '../brand.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
@@ -177,5 +178,113 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
     expect(pinned.directEndpoints.length).toBe(1);
     const persisted = await store.getPairing('acc_1', 'hub_studio');
     expect(persisted?.hubPubkey).toBe(hubPubkey);
+  });
+
+  it('polls GET /v1/pairing/sessions/:id until confirmed and stops cleanly on expired, cancelled, or AbortSignal', async () => {
+    const now = 1_700_000_000_000;
+    const hubPubkey = base64UrlEncode(new Uint8Array(32).fill(0x33));
+
+    // 1. Polls claimed -> claimed -> confirmed
+    let pollCount = 0;
+    const cloudConfirm = new MobileCloudClient({
+      baseUrl: 'https://api.example.test',
+      fetchImpl: async () => {
+        pollCount++;
+        const status = pollCount >= 3 ? 'confirmed' : 'claimed';
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: 'pair_poll_1',
+              hubId: 'hub_poll',
+              accountId: 'acc_1',
+              hubPubkey,
+              challenge: 'ch',
+              status,
+              claimedDeviceId: null,
+              claimedDevicePubkey: 'devpub',
+              claimedPushPubkey: 'pushpub',
+              claimedPopVerified: true,
+              confirmedDeviceId: status === 'confirmed' ? 'dev_confirmed_1' : null,
+              confirmedBy: status === 'confirmed' ? 'alice@example.com' : null,
+              confirmedAt: status === 'confirmed' ? now + 100 : null,
+              expiresAt: now + 60_000,
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const confirmed = await waitForPairingConfirmation({
+      cloud: cloudConfirm,
+      sessionId: 'pair_poll_1',
+      expiresAt: now + 60_000,
+      pollIntervalMs: 10,
+      now: () => now,
+    });
+    expect(pollCount).toBe(3);
+    expect(confirmed.status).toBe('confirmed');
+    expect(confirmed.confirmedDeviceId).toBe('dev_confirmed_1');
+
+    // 2. Stops cleanly on cancelled
+    const cloudCancelled = new MobileCloudClient({
+      baseUrl: 'https://api.example.test',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            session: {
+              id: 'pair_poll_2',
+              hubId: 'hub_poll',
+              accountId: 'acc_1',
+              hubPubkey,
+              challenge: 'ch',
+              status: 'cancelled',
+              claimedDeviceId: null,
+              claimedDevicePubkey: null,
+              claimedPushPubkey: null,
+              claimedPopVerified: false,
+              confirmedDeviceId: null,
+              confirmedBy: null,
+              confirmedAt: null,
+              expiresAt: now + 60_000,
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    await expect(
+      waitForPairingConfirmation({
+        cloud: cloudCancelled,
+        sessionId: 'pair_poll_2',
+        expiresAt: now + 60_000,
+        pollIntervalMs: 10,
+        now: () => now,
+      }),
+    ).rejects.toMatchObject({ code: 'pairing_cancelled' });
+
+    // 3. Stops cleanly on expiry deadline
+    await expect(
+      waitForPairingConfirmation({
+        cloud: cloudConfirm,
+        sessionId: 'pair_poll_3',
+        expiresAt: now - 1,
+        pollIntervalMs: 10,
+        now: () => now,
+      }),
+    ).rejects.toMatchObject({ code: 'pairing_expired' });
+
+    // 4. Stops immediately on AbortSignal
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      waitForPairingConfirmation({
+        cloud: cloudConfirm,
+        sessionId: 'pair_poll_4',
+        expiresAt: now + 60_000,
+        pollIntervalMs: 10,
+        now: () => now,
+        signal: ac.signal,
+      }),
+    ).rejects.toMatchObject({ code: 'pairing_aborted' });
   });
 });

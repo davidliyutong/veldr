@@ -159,6 +159,29 @@ export class MobileOpsClient {
   }
 
   /**
+   * Synchronously replaces the quarantined uncertain-action map when switching
+   * `(accountId, hubId)` namespaces or hydrating persisted session state from IndexedDB.
+   * Does NOT emit `onUncertainChange` so switching namespaces never writes stale
+   * records across `(accountId, hubId)` boundaries.
+   */
+  replaceUncertainActions(items: readonly UncertainActionRecord[]): void {
+    this.uncertain.clear();
+    this.uncertainMeta.clear();
+    for (const item of items) {
+      this.uncertain.set(item.id, item);
+      const op: MobileAllowedOp =
+        item.kind === 'chat'
+          ? 'chat.send'
+          : item.kind === 'terminal'
+            ? 'terminal.input'
+            : item.payload.decision === 'deny'
+              ? 'chat.deny'
+              : 'chat.approve';
+      this.uncertainMeta.set(item.id, { op });
+    }
+  }
+
+  /**
    * Attaches a live Noise-encrypted Transport.
    * NEVER resends any `uncertain` actions from a prior disconnected session!
    */

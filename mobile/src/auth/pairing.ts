@@ -234,6 +234,72 @@ export async function claimQrPairing(input: ClaimQrPairingInput): Promise<Claime
   return { session, deviceKeys, pushKey, popSignature };
 }
 
+export interface WaitForPairingConfirmationOptions {
+  readonly cloud: MobileCloudClient;
+  readonly sessionId: string;
+  readonly expiresAt: number;
+  readonly pollIntervalMs?: number;
+  readonly maxPolls?: number;
+  readonly now?: () => number;
+  readonly signal?: AbortSignal;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Step 3 (mobile side): bounded poll of `GET /v1/pairing/sessions/:id` until the
+ * Hub operator confirms the claimed device, or until expiry / cancellation / abort.
+ */
+export async function waitForPairingConfirmation(opts: WaitForPairingConfirmationOptions): Promise<CloudPairingSession> {
+  const nowFn = opts.now ?? (() => Date.now());
+  const intervalMs = Math.max(10, opts.pollIntervalMs ?? 1_500);
+  const maxPolls = Math.max(1, Math.min(300, opts.maxPolls ?? 200));
+
+  for (let attempt = 0; attempt < maxPolls; attempt++) {
+    if (opts.signal?.aborted) {
+      throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
+    }
+    if (nowFn() >= opts.expiresAt) {
+      throw new QrPairingError('pairing_expired', 'QR pairing session expired before Hub confirmation');
+    }
+
+    const session = await opts.cloud.getPairingSession(opts.sessionId);
+    if (session.status === 'confirmed') {
+      return session;
+    }
+    if (session.status === 'expired') {
+      throw new QrPairingError('pairing_expired', 'QR pairing session has expired');
+    }
+    if (session.status === 'cancelled') {
+      throw new QrPairingError('pairing_cancelled', 'QR pairing session was cancelled');
+    }
+
+    if (attempt + 1 >= maxPolls) break;
+    const remainingMs = opts.expiresAt - nowFn();
+    if (remainingMs <= 0) {
+      throw new QrPairingError('pairing_expired', 'QR pairing session expired before Hub confirmation');
+    }
+    await sleepAbortable(Math.min(intervalMs, remainingMs), opts.signal);
+  }
+
+  throw new QrPairingError('pairing_timeout', 'Timed out waiting for Hub operator confirmation');
+}
+
 /**
  * Finalizes a confirmed pairing session by pinning the Hub's static X25519 public key
  * into the isolated `(accountId, hubId)` namespace in IndexedDB.

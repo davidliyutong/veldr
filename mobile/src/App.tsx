@@ -6,6 +6,7 @@ import {
   ensureAccountDeviceKeys,
   finalizeConfirmedPairing,
   parseQrPairingPayload,
+  waitForPairingConfirmation,
 } from './auth/index.ts';
 import { APP_NAME } from './brand.ts';
 import { t, type Locale } from './i18n/index.ts';
@@ -29,9 +30,17 @@ export interface MobileAppProps {
   readonly cloud?: MobileCloudClient;
   readonly store?: MobileNamespaceStore;
   readonly vapidPublicKey?: string;
+  readonly pairingPollIntervalMs?: number;
+  readonly onOpsClientReady?: (client: MobileOpsClient) => void;
 }
 
-export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey }: MobileAppProps) {
+export function App({
+  cloud: injectedCloud,
+  store: injectedStore,
+  vapidPublicKey,
+  pairingPollIntervalMs,
+  onOpsClientReady,
+}: MobileAppProps) {
   const cloud = useMemo(() => injectedCloud ?? new MobileCloudClient(), [injectedCloud]);
   const storage = useMemo(() => injectedStore ?? new MobileNamespaceStore(), [injectedStore]);
 
@@ -74,6 +83,7 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
 
   const [queueError, setQueueError] = useState<string | null>(null);
   const sessionRef = useRef<MobileNoiseSession | null>(null);
+  const pairingAbortRef = useRef<AbortController | null>(null);
 
   const opsRef = useRef<MobileOpsClient | null>(null);
   if (!opsRef.current) {
@@ -81,13 +91,15 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
       onUncertainChange(items) {
         setUncertainActions(items);
         const state = useMobileStore.getState();
-        if (state.account && state.activeHubId) {
+        const targetAccountId = state.account?.id;
+        const targetHubId = state.activeHubId;
+        if (targetAccountId && targetHubId) {
           void storage
-            .getSession(state.account.id, state.activeHubId)
+            .getSession(targetAccountId, targetHubId)
             .then((existing) =>
               storage.saveSession({
-                accountId: state.account!.id,
-                hubId: state.activeHubId!,
+                accountId: targetAccountId,
+                hubId: targetHubId,
                 leaseId: existing?.leaseId ?? null,
                 leaseToken: existing?.leaseToken ?? null,
                 leaseExpiresAt: existing?.leaseExpiresAt ?? null,
@@ -116,6 +128,17 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
     });
   }
 
+  useEffect(() => {
+    if (opsRef.current) onOpsClientReady?.(opsRef.current);
+  }, [onOpsClientReady]);
+
+  useEffect(() => {
+    return () => {
+      pairingAbortRef.current?.abort();
+      pairingAbortRef.current = null;
+    };
+  }, []);
+
   // Bootstrap cookie session on mount.
   useEffect(() => {
     let active = true;
@@ -123,6 +146,7 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
       .getSession()
       .then(async (auth) => {
         if (!active || !auth) return;
+        opsRef.current?.replaceUncertainActions([]);
         setAccount(auth.account);
         const saved = await storage.listPairingsForAccount(auth.account.id);
         if (!active) return;
@@ -139,13 +163,21 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
 
   // Hydrate isolated `(accountId, hubId)` session & UI state whenever active account/Hub changes.
   useEffect(() => {
-    if (!account || !activeHubId) return;
+    // Synchronously clear previous namespace's uncertain actions so switching
+    // (accountId, hubId) can NEVER leak actions across namespace boundaries.
+    opsRef.current?.replaceUncertainActions([]);
+    if (!account || !activeHubId) {
+      setUncertainActions([]);
+      return;
+    }
+    const accountId = account.id;
+    const hubId = activeHubId;
     let active = true;
-    void Promise.all([storage.getSession(account.id, activeHubId), storage.getUiState(account.id, activeHubId)]).then(([sess, ui]) => {
+    void Promise.all([storage.getSession(accountId, hubId), storage.getUiState(accountId, hubId)]).then(([sess, ui]) => {
       if (!active) return;
-      if (sess?.uncertainActions) {
-        setUncertainActions(sess.uncertainActions);
-      }
+      const hydrated = sess?.uncertainActions ?? [];
+      opsRef.current?.replaceUncertainActions(hydrated);
+      setUncertainActions(hydrated);
       if (ui) {
         if (ui.selectedChatId) selectChat(ui.selectedChatId);
         if (ui.selectedTerminalId) selectTerminal(ui.selectedTerminalId);
@@ -167,7 +199,10 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
     async (pairing: HubPairingRecord) => {
       if (!account) return;
       disconnectActiveHub();
-      setActiveHub(pairing.hubId);
+      if (pairing.hubId !== useMobileStore.getState().activeHubId) {
+        opsRef.current?.replaceUncertainActions([]);
+        setActiveHub(pairing.hubId);
+      }
       setConnection({ status: 'connecting', noiseVerified: false });
       setStatusMessage(null);
 
@@ -237,6 +272,8 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
 
   const handleVerifyOtp = async (email: string, code: string) => {
     const auth = await cloud.verifyEmailOtp(email, code);
+    disconnectActiveHub();
+    opsRef.current?.replaceUncertainActions([]);
     setAccount(auth.account);
     const saved = await storage.listPairingsForAccount(auth.account.id);
     setPairings(saved);
@@ -244,7 +281,10 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
   };
 
   const handleLogout = async () => {
+    pairingAbortRef.current?.abort();
+    pairingAbortRef.current = null;
     disconnectActiveHub();
+    opsRef.current?.replaceUncertainActions([]);
     try {
       await cloud.logout();
     } catch {
@@ -253,34 +293,68 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
     setAccount(null);
   };
 
-  const handleClaimQr = async (rawQr: string, deviceName: string) => {
+  const handleClaimQr = async (
+    rawQr: string,
+    deviceName: string,
+    onProgress?: (stage: 'claiming' | 'waiting_confirm' | 'confirmed') => void,
+  ) => {
     if (!account) return;
-    const qr = parseQrPairingPayload(rawQr);
-    const claimed = await claimQrPairing({
-      cloud,
-      store: storage,
-      accountId: account.id,
-      qr,
-      deviceName,
-    });
-    if (claimed.session.status === 'confirmed') {
+    pairingAbortRef.current?.abort();
+    const ac = new AbortController();
+    pairingAbortRef.current = ac;
+
+    try {
+      onProgress?.('claiming');
+      const qr = parseQrPairingPayload(rawQr);
+      const claimed = await claimQrPairing({
+        cloud,
+        store: storage,
+        accountId: account.id,
+        qr,
+        deviceName,
+      });
+
+      let confirmedSession = claimed.session;
+      if (confirmedSession.status !== 'confirmed') {
+        onProgress?.('waiting_confirm');
+        confirmedSession = await waitForPairingConfirmation({
+          cloud,
+          sessionId: qr.sessionId,
+          expiresAt: qr.expiresAt,
+          ...(pairingPollIntervalMs !== undefined ? { pollIntervalMs: pairingPollIntervalMs } : {}),
+          signal: ac.signal,
+        });
+      }
+
       await finalizeConfirmedPairing({
         store: storage,
         accountId: account.id,
         qr,
-        confirmedSession: claimed.session,
+        confirmedSession,
         deviceName,
         pushPubkey: claimed.pushKey.publicKeyB64Url,
       });
       const updated = await storage.listPairingsForAccount(account.id);
       setPairings(updated);
-      setActiveHub(qr.hubId);
+      if (qr.hubId !== useMobileStore.getState().activeHubId) {
+        disconnectActiveHub();
+        opsRef.current?.replaceUncertainActions([]);
+        setActiveHub(qr.hubId);
+      }
+      onProgress?.('confirmed');
+    } finally {
+      if (pairingAbortRef.current === ac) {
+        pairingAbortRef.current = null;
+      }
     }
   };
 
   const handleRemovePairing = async (hubId: string) => {
     if (!account) return;
-    if (activeHubId === hubId) disconnectActiveHub();
+    if (activeHubId === hubId) {
+      disconnectActiveHub();
+      opsRef.current?.replaceUncertainActions([]);
+    }
     await storage.purgeHubNamespace(account.id, hubId);
     const updated = await storage.listPairingsForAccount(account.id);
     setPairings(updated);
@@ -489,7 +563,10 @@ export function App({ cloud: injectedCloud, store: injectedStore, vapidPublicKey
           onLogout={handleLogout}
           onClaimQr={handleClaimQr}
           onSelectHub={(hubId) => {
-            if (hubId !== activeHubId) disconnectActiveHub();
+            if (hubId !== activeHubId) {
+              disconnectActiveHub();
+              opsRef.current?.replaceUncertainActions([]);
+            }
             setActiveHub(hubId);
           }}
           onConnectHub={connectToHub}

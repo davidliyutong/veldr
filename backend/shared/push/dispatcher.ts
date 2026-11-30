@@ -15,6 +15,7 @@ import {
   assertOpaqueCloudRelayPayload,
   buildCloudPushRelayPayload,
   buildDeclarativeWebPushFallback,
+  sanitizeEventId,
   sealPushNotification,
   type AgentPushKind,
   type CloudPushRelayPayload,
@@ -143,21 +144,26 @@ export async function prepareDevicePush(input: {
   readonly appBadge?: number;
   readonly ephemeralIkm?: Uint8Array;
 }): Promise<PreparedDevicePush> {
+  // Normalize eventId BEFORE sealing so inner payload.eventId, HPKE AEAD AAD,
+  // outer relayPayload.eventId, and declarativeFallback.data.eventId always match.
+  const eventId = sanitizeEventId(input.payload.eventId);
+  const normalizedPayload: PushNotificationPayload = eventId === input.payload.eventId ? input.payload : { ...input.payload, eventId };
+
   const ciphertext = await sealPushNotification({
     recipientPublicKey: input.target.pushPubkey,
-    payload: input.payload,
+    payload: normalizedPayload,
     aeadId: input.aeadId ?? DEFAULT_HPKE_AEAD_ID,
     ephemeralIkm: input.ephemeralIkm,
   });
 
   const relayPayload = buildCloudPushRelayPayload({
     routingId: input.target.routingId,
-    eventId: input.payload.eventId,
+    eventId,
     ciphertext,
   });
 
   const declarativeFallback = buildDeclarativeWebPushFallback({
-    eventId: relayPayload.eventId,
+    eventId,
     ciphertext: relayPayload.ciphertext,
     navigateUrl: input.navigateUrl,
     appBadge: input.appBadge,

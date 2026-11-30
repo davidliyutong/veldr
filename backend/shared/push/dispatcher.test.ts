@@ -7,6 +7,7 @@ import {
   assertOpaqueCloudRelayPayload,
   generateHpkeKeyPair,
   openPushNotification,
+  prepareDevicePush,
   type HubAgentStatusEvent,
   type MobilePushTarget,
 } from './index.ts';
@@ -396,5 +397,42 @@ describe('HubPushDispatcher', () => {
     expect(rev.shouldDisableTarget).toBe(true);
     expect(exp.status).toBe('disabled');
     expect(exp.shouldDisableTarget).toBe(true);
+  });
+
+  test('normalizes unsanitized eventId before sealing in prepareDevicePush so outer eventId matches HPKE AAD', async () => {
+    const phone = await generateHpkeKeyPair();
+    const unsanitizedEventId = 'chat/hub 1/machine#alpha/weird event id with spaces!';
+    const prepared = await prepareDevicePush({
+      target: {
+        deviceId: 'dev_1',
+        routingId: 'rt_1',
+        pushPubkey: phone.publicKeyB64Url,
+      },
+      payload: {
+        v: 1,
+        eventId: unsanitizedEventId,
+        hubId: 'hub_1',
+        machineId: 'm1',
+        kind: 'approval',
+        agent: 'claude',
+        title: 'Approval required',
+        body: 'Run deploy?',
+        tag: 'hub_1|chat:m1:c1',
+        timestamp: 1_700_000_000_000,
+      },
+    });
+
+    expect(prepared.eventId).not.toBe(unsanitizedEventId);
+    expect(prepared.relayPayload.eventId).toBe(prepared.eventId);
+    expect(prepared.declarativeFallback.data.eventId).toBe(prepared.eventId);
+
+    // Decrypting with outer relayPayload.eventId MUST succeed (AAD & inner eventId aligned).
+    const opened = await openPushNotification({
+      recipient: { privateKey: phone.privateKey, publicKey: phone.publicKeyRaw },
+      eventId: prepared.relayPayload.eventId,
+      ciphertext: prepared.relayPayload.ciphertext,
+    });
+    expect(opened.eventId).toBe(prepared.relayPayload.eventId);
+    expect(opened.title).toBe('Approval required');
   });
 });

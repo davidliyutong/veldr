@@ -285,4 +285,69 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     expect(t2.sentControl.length).toBe(0);
     expect(client.getUncertainActions().length).toBe(2);
   });
+
+  it('supports reload hydration & namespace replacement via replaceUncertainActions without leaking across namespaces', async () => {
+    const emitted: Array<readonly unknown[]> = [];
+    const client = new MobileOpsClient({
+      onUncertainChange: (items) => emitted.push(items),
+    });
+
+    // Hydrate persisted uncertain actions from IndexedDB (e.g. after PWA reload).
+    client.replaceUncertainActions([
+      {
+        id: 'u_reload_approve',
+        kind: 'approval',
+        targetId: 'ap_reload',
+        summary: 'Approve migration',
+        payload: { machineId: 'm1', chatId: 'c1', approvalId: 'ap_reload', decision: 'approve' },
+        sentAt: 1000,
+        disconnectedAt: 1050,
+      },
+      {
+        id: 'u_reload_dismiss',
+        kind: 'chat',
+        targetId: 'c1',
+        summary: 'Hello after reload',
+        payload: { machineId: 'm1', chatId: 'c1', text: 'Hello after reload' },
+        sentAt: 1010,
+        disconnectedAt: 1050,
+      },
+    ]);
+
+    // Replacing on hydration/switch must NOT emit a stale write callback.
+    expect(emitted.length).toBe(0);
+    expect(client.getUncertainActions().length).toBe(2);
+
+    // Dismissing a hydrated action works cleanly and emits updated list.
+    expect(client.dismissUncertainAction('u_reload_dismiss')).toBe(true);
+    expect(emitted.length).toBe(1);
+    expect(client.getUncertainActions().map((u) => u.id)).toEqual(['u_reload_approve']);
+
+    // Explicitly resending a hydrated approval works cleanly over a live transport.
+    const t = createMockTransport();
+    client.attachTransport(t.transport);
+    expect(t.sentControl.length).toBe(0);
+    const resent = client.explicitlyResendUncertainAction('u_reload_approve');
+    expect(t.sentControl.length).toBe(1);
+    expect(t.sentControl[0]!.op).toBe('chat.approve');
+    t.deliverControl({ v: 1, id: resent.action.id, ok: true });
+    await expect(resent.promise).resolves.toMatchObject({ ok: true });
+
+    // Clearing via replaceUncertainActions([]) on namespace switch prevents old actions from leaking.
+    const tA = createMockTransport();
+    client.attachTransport(tA.transport);
+    const inFlightA = client.sendTerminalInput('m1', '%1', 'echo A\r');
+    tA.disconnect('switch');
+    await expect(inFlightA.promise).rejects.toThrow(MobileActionUncertainError);
+    expect(client.getUncertainActions().length).toBe(1);
+
+    // Switch namespace -> replace with empty list -> disconnect on Hub B only records Hub B's action!
+    client.replaceUncertainActions([]);
+    const tB = createMockTransport();
+    client.attachTransport(tB.transport);
+    const inFlightB = client.sendChatMessage('cB', 'msg B', 'mB');
+    tB.disconnect('drop');
+    await expect(inFlightB.promise).rejects.toThrow(MobileActionUncertainError);
+    expect(client.getUncertainActions().map((u) => u.summary)).toEqual(['msg B']);
+  });
 });
