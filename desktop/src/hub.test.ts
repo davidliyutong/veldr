@@ -480,3 +480,39 @@ test('HubHost.restart stops the old child before spawning a new one, skips crash
   await assert.rejects(abortedRestart, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubLost');
   assert.equal(children.length, beforeStopCount);
 });
+
+test('HubHost.restart cancels a pending crash-backoff retry without forking a duplicate child', async () => {
+  let seq = 0;
+  const children: FakeChild[] = [];
+  const s: HubSpawner = {
+    fork() {
+      const id = ++seq;
+      const child = new FakeChild('ready', async () => Response.json({ id }));
+      children.push(child);
+      return child;
+    },
+    pair() {
+      const { port1, port2 } = new MessageChannel();
+      port1.unref();
+      port2.unref();
+      return [port1, port2];
+    },
+    port: (end) => nodePort(end as NodePort),
+  };
+
+  const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost'), maxRestarts: 3, restartWindowMs: 60_000 });
+  await host.start();
+  assert.equal(children.length, 1);
+
+  // Crash schedules a backoff timer (~80-120 ms). Trigger restart() immediately while that timer is pending.
+  children[0].exit(9);
+  const waitingReq = host.fetch('/id');
+  await host.restart();
+  // Give the cancelled backoff microtask / timer window a chance to misfire if broken.
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(children.length, 2, 'only one replacement child should be forked');
+  assert.deepEqual(await (await waitingReq).json(), { id: 2 });
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 2 });
+
+  await host.stop();
+});

@@ -308,6 +308,7 @@ export class HubHost {
     this.o.log?.(`hub exited (${code}); starting it again\n`);
     this.child = undefined;
     const delay = Math.min(100 * 2 ** (this.crashes.length - 1), 2000) * (0.8 + Math.random() * 0.4);
+    let retryCancelled = false;
     this.ready = new Promise<void>((resolve) => {
       const finish = () => {
         clearTimeout(timer);
@@ -315,9 +316,12 @@ export class HubHost {
         resolve();
       };
       const timer = setTimeout(finish, delay);
-      this.cancelRetry = finish;
+      this.cancelRetry = () => {
+        retryCancelled = true;
+        finish();
+      };
     }).then(() => {
-      if (this.stopping || this.gone) throw new DesktopError('desktop.hubLost');
+      if (retryCancelled || this.stopping || this.gone) throw new DesktopError('desktop.hubLost');
       return this.launch();
     });
     this.ready.catch(() => {});
