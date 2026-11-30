@@ -17,7 +17,7 @@ export const LIMITS = {
 } as const satisfies Record<string, readonly [number, number]>;
 
 const number = (key: keyof typeof LIMITS, def: number, step: number, order: number) =>
-  int({ default: def, min: LIMITS[key][0], max: LIMITS[key][1], step, scope: 'machine', section, order });
+  int({ owner: 'backend', default: def, min: LIMITS[key][0], max: LIMITS[key][1], step, scope: 'machine', section, order });
 
 export const settings = defineModule({
   sections: [{ id: section, order: 71, plugin: 'history' }],
@@ -25,6 +25,7 @@ export const settings = defineModule({
     /** The machine writes snapshots of its terminals' output. Off by
      * default: the output can hold secrets. */
     'history.capture': bool({
+      owner: 'backend',
       default: false,
       scope: 'machine',
       section,

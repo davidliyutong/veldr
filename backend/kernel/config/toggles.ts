@@ -22,8 +22,10 @@ export function toggles(features: readonly Switchable[]): Module {
     .filter((f) => f.toggle !== false)
     .forEach((f, i) => {
       const order = 10 * (i + 1);
-      if (f.toggle === undefined) settings[`plugins.${f.id}.enabled`] = bool({ default: !f.defaultOff, section: 'plugins', order });
-      if (f.browserRisk) settings[`plugins.${f.id}.browser`] = bool({ default: false, section: 'plugins', order: order + 5 });
+      if (f.toggle === undefined)
+        settings[`plugins.${f.id}.enabled`] = bool({ owner: 'backend', default: !f.defaultOff, section: 'plugins', order });
+      if (f.browserRisk)
+        settings[`plugins.${f.id}.browser`] = bool({ owner: 'backend', default: false, section: 'plugins', order: order + 5 });
     });
   return Object.keys(settings).length > 0 ? defineModule({ sections: [{ id: 'plugins', order: 65 }], settings }) : {};
 }

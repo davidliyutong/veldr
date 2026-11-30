@@ -46,16 +46,16 @@ const validModel = (s: string): string | undefined =>
   s === '' || (s.trim() !== '' && Buffer.byteLength(s) <= 256) ? undefined : 'a model id of at most 256 bytes';
 
 const number = (def: number, min: number, max: number, step: number, order: number) =>
-  int({ default: def, min, max, step, scope: 'machine', section, order });
+  int({ owner: 'backend', default: def, min, max, step, scope: 'machine', section, order });
 
 export const settings = defineModule({
   sections: [{ id: section, order: 72, plugin: 'chat' }, PURPOSES_SECTION],
   settings: {
     /** The permission mode a new chat starts in; full only with
      * chat.allowFullAccess. */
-    'chat.permissionMode': enumOf(chat.MODES, { default: chat.Mode.Default, scope: 'machine', section, order: 10 }),
+    'chat.permissionMode': enumOf(chat.MODES, { owner: 'backend', default: chat.Mode.Default, scope: 'machine', section, order: 10 }),
     /** The machine's chats may give their agents full access. */
-    'chat.allowFullAccess': bool({ default: false, scope: 'machine', section, order: 15 }),
+    'chat.allowFullAccess': bool({ owner: 'backend', default: false, scope: 'machine', section, order: 15 }),
     /** Minutes an agent with nothing to do keeps running. */
     'chat.idleStopMinutes': number(chat.IDLE_STOP_MINUTES_DEFAULT, chat.IDLE_STOP_MINUTES_MIN, chat.IDLE_STOP_MINUTES_MAX, 5, 20),
     /** The most agents running at once on the machine. */
@@ -69,15 +69,22 @@ export const settings = defineModule({
     /** The most megabytes of one chat's log. */
     'chat.maxChatMB': number(chat.MAX_CHAT_MB_DEFAULT, chat.MAX_CHAT_MB_MIN, chat.MAX_CHAT_MB_MAX, 8, 70),
     /** Default UTF-8 byte budget (in KiB) for Markdown exports and cross-agent handoff digests. */
-    'chat.handoffMaxKB': int({ default: 96, min: 16, max: 512, step: 16, scope: 'app', section, order: 75 }),
+    'chat.handoffMaxKB': int({ owner: 'ui', default: 96, min: 16, max: 512, step: 16, scope: 'app', section, order: 75 }),
     /** Show the focus-instructions input and confirmation before compacting
      * from the context ring popover (off: clicking compacts immediately). */
-    'chat.compactOptions': bool({ default: false, scope: 'app', section, order: 78 }),
+    'chat.compactOptions': bool({ owner: 'ui', default: false, scope: 'app', section, order: 78 }),
     /** Per-provider permission mode overrides for new chats (`inherit` follows `chat.permissionMode`). */
     ...Object.fromEntries(
       CHAT_PROVIDERS.map((k, i): [string, Setting] => [
         `chat.permissionMode.${k}`,
-        enumOf(PROVIDER_PERMISSION_MODES[k], { default: 'inherit', scope: 'machine', section, group: 'chatModels', order: 80 + i }),
+        enumOf(PROVIDER_PERMISSION_MODES[k], {
+          owner: 'backend',
+          default: 'inherit',
+          scope: 'machine',
+          section,
+          group: 'chatModels',
+          order: 80 + i,
+        }),
       ]),
     ),
     /** Each agent's chats: on, and the model they start with. */
@@ -87,7 +94,7 @@ export const settings = defineModule({
     ...Object.fromEntries(
       CHAT_PROVIDERS.map((k, i): [string, Setting] => [
         `chat.lastModel.${k}`,
-        text({ default: '', scope: 'app', section, group: 'chatModels', order: 120 + i, check: validModel }),
+        text({ owner: 'backend', default: '', scope: 'app', section, group: 'chatModels', order: 120 + i, check: validModel }),
       ]),
     ),
   },

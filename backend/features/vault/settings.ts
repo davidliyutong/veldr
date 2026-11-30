@@ -3,7 +3,7 @@
 import { defineModule, int } from '#kernel/config/settings/index.ts';
 
 const number = (def: number, min: number, max: number, order: number, group?: string) =>
-  int({ default: def, min, max, section: 'vault', order, ...(group ? { group } : {}) });
+  int({ owner: 'backend', default: def, min, max, section: 'vault', order, ...(group ? { group } : {}) });
 
 export const settings = defineModule({
   sections: [{ id: 'vault', order: 69, plugin: 'vault' }],

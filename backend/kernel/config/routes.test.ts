@@ -9,6 +9,7 @@ import { Http } from '../http/app.ts';
 import { Guard } from '../http/guard.ts';
 import type { Machine } from '../machines/machine.ts';
 import { Pages } from '../pages.ts';
+import { uiRoutes } from '../ui/routes.ts';
 import { Keybindings } from './keybindings/index.ts';
 import { besideSettings, settingsPath } from './paths.ts';
 import { settingsRoutes } from './routes.ts';
@@ -22,9 +23,9 @@ afterAll(() => {
 const MODULE = defineModule({
   sections: [{ id: 's', order: 1 }],
   settings: {
-    's.mode': enumOf(['x', 'y'], { default: 'x', section: 's' }),
-    's.remote': bool({ default: true, scope: 'remote-machine', section: 's' }),
-    's.flagged': bool({ default: false, section: 's', flag: 'flagged' }),
+    's.mode': enumOf(['x', 'y'], { owner: 'ui', default: 'x', section: 's' }),
+    's.remote': bool({ owner: 'backend', default: true, scope: 'remote-machine', section: 's' }),
+    's.flagged': bool({ owner: 'backend', default: false, section: 's', flag: 'flagged' }),
   },
 });
 
@@ -45,13 +46,24 @@ function setup(o: { level?: Level } = {}) {
     machine: (id) => machines[id] as Machine | undefined,
   });
   const pages = new Pages({ logger: discard, audit });
+  const uiPages = new Pages({ logger: discard, audit, trackActive: false });
   const pushed: { t: string }[] = [];
+  const uiPushed: { t: string }[] = [];
   pages.connect(
     { send: (d) => void pushed.push(JSON.parse(d as string)), buffered: 0, close() {} },
     { client: 'browser', level: 'admin', who: {} },
   );
-  const stop = settingsRoutes(http, { settings, keybindings, pages });
-  const call = async (method: string, path: string, body?: unknown) => {
+  uiPages.connect(
+    { send: (d) => void uiPushed.push(JSON.parse(d as string)), buffered: 0, close() {} },
+    { client: 'desktop', level: 'admin', who: {} },
+  );
+  const stopSettings = settingsRoutes(http, { settings, pages });
+  const stopUi = uiRoutes(http, { settings, keybindings, version: '1.2.3-test', uiPages, legacyPages: pages });
+  const stop = () => {
+    stopSettings();
+    stopUi();
+  };
+  const call = async (method: string, path: string, body?: unknown, desktop = false) => {
     const res = await http.app.request(
       path,
       {
@@ -59,11 +71,11 @@ function setup(o: { level?: Level } = {}) {
         headers: { Host: 'localhost:7780', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
       },
-      { desktop: false, remote: '127.0.0.1' },
+      { desktop, remote: desktop ? undefined : '127.0.0.1' },
     );
     return { status: res.status, body: (await res.json()) as Record<string, any> };
   };
-  return { dir, settings, keybindings, call, audited, pushed, stop };
+  return { dir, settings, keybindings, http, pages, uiPages, call, audited, pushed, uiPushed, stop };
 }
 
 describe('settings routes', () => {
@@ -78,6 +90,7 @@ describe('settings routes', () => {
       type: 'enum',
       default: 'x',
       enum: ['x', 'y'],
+      owner: 'ui',
       scope: 'app',
       section: 's',
       order: 0,
@@ -219,5 +232,111 @@ describe('keybindings routes', () => {
     r = await call('PUT', '/api/keybindings', [{ key: 'x', command: 'tab.new' }]);
     expect(r).toMatchObject({ status: 400, body: { error: 'invalid', detail: 'invalid keybindings: rule 1: key: typing: x' } });
     expect((await call('PUT', '/api/keybindings', { key: 'x' })).body.error).toBe('invalid');
+  });
+});
+
+describe('split UI and backend routes', () => {
+  test('GET /api/ui/config returns UI-side identity without backend fields', async () => {
+    const { call } = setup({ level: 'view' });
+    const r = await call('GET', '/api/ui/config');
+    expect(r.status).toBe(200);
+    expect(Object.keys(r.body).sort()).toEqual(['client', 'name', 'slug', 'version']);
+    expect(r.body.version).toBe('1.2.3-test');
+    expect(r.body.client).toBe('browser');
+    expect(r.body.level).toBeUndefined();
+    expect(r.body.ssh_login).toBeUndefined();
+
+    const desktop = await call('GET', '/api/ui/config', undefined, true);
+    expect(desktop.body.client).toBe('desktop');
+  });
+
+  test('UI settings endpoints isolate owner=ui and push ui.settings only for UI changes', async () => {
+    const { call, uiPushed, settings, stop } = setup();
+    const get = await call('GET', '/api/ui/settings');
+    expect(get.status).toBe(200);
+    expect(get.body.definitions.map((d: { key: string }) => d.key)).toEqual(['s.mode']);
+    expect(Object.keys(get.body.values)).toEqual(['s.mode']);
+
+    // Modifying a UI setting succeeds and pushes ui.settings to /api/ui/ws.
+    const put = await call('PUT', '/api/ui/settings', { key: 's.mode', value: 'y' });
+    expect(put.status).toBe(200);
+    expect(Object.keys(put.body.values)).toEqual(['s.mode']);
+    expect(put.body.values['s.mode']).toEqual({ value: 'y', source: 'global' });
+    expect(uiPushed.at(-1)).toEqual({ t: 'ui.settings', ...settings.state('ui') } as never);
+
+    // Rejects backend-owned settings, unknown settings, and per-machine overrides.
+    expect(await call('PUT', '/api/ui/settings', { key: 's.remote', value: false })).toMatchObject({
+      status: 400,
+      body: { error: 'owner' },
+    });
+    expect(await call('PUT', '/api/ui/settings', { key: 's.mode', value: 'x', machine: 'm1' })).toMatchObject({
+      status: 400,
+      body: { error: 'scope' },
+    });
+    expect(await call('PUT', '/api/ui/settings', { key: 'nope', value: 1 })).toMatchObject({ status: 404, body: { error: 'unknown' } });
+    expect(await call('DELETE', '/api/ui/settings?key=s.remote')).toMatchObject({ status: 400, body: { error: 'owner' } });
+    expect(await call('DELETE', '/api/ui/settings?key=s.mode&machine=m1')).toMatchObject({ status: 400, body: { error: 'scope' } });
+
+    const del = await call('DELETE', '/api/ui/settings?key=s.mode');
+    expect(del.status).toBe(200);
+    expect(del.body.values['s.mode']).toEqual({ value: 'x', source: 'default' });
+    stop();
+  });
+
+  test('backend settings endpoints isolate owner=backend and do not spam /api/ui/ws', async () => {
+    const { call, uiPushed, pushed, stop } = setup();
+    const get = await call('GET', '/api/backend/settings');
+    expect(get.status).toBe(200);
+    expect(get.body.definitions.map((d: { key: string }) => d.key)).toEqual(['s.remote', 's.flagged']);
+    expect(Object.keys(get.body.values)).toEqual(['s.flagged', 's.remote']);
+
+    const beforeUi = uiPushed.length;
+    const put = await call('PUT', '/api/backend/settings', { key: 's.remote', value: false, machine: 'm1' });
+    expect(put.status).toBe(200);
+    expect(put.body.values['s.remote']).toEqual({ value: true, source: 'default', machines: { m1: false } });
+    expect(uiPushed.length).toBe(beforeUi);
+    expect(pushed.at(-1)?.t).toBe('settings');
+
+    // Rejects UI-owned settings on backend endpoints.
+    expect(await call('PUT', '/api/backend/settings', { key: 's.mode', value: 'y' })).toMatchObject({
+      status: 400,
+      body: { error: 'owner' },
+    });
+    expect(await call('DELETE', '/api/backend/settings?key=s.mode')).toMatchObject({ status: 400, body: { error: 'owner' } });
+    expect(await call('PUT', '/api/backend/settings', { key: 'nope', value: 1 })).toMatchObject({
+      status: 404,
+      body: { error: 'unknown' },
+    });
+
+    const del = await call('DELETE', '/api/backend/settings?key=s.remote&machine=m1');
+    expect(del.status).toBe(200);
+    expect(del.body.values['s.remote']).toEqual({ value: true, source: 'default' });
+    expect(uiPushed.length).toBe(beforeUi);
+    stop();
+  });
+
+  test('GET /api/ui/ws requires upgrade and handles only UI events', async () => {
+    const { call, http, uiPages, stop } = setup();
+    expect(await call('GET', '/api/ui/ws')).toMatchObject({ status: 426, body: { error: 'upgrade_required' } });
+    expect(uiPages.handledTypes()).toEqual(['ping']);
+
+    const sent: Record<string, unknown>[] = [];
+    let onMessage!: (data: string) => void;
+    const res = await http.app.request(
+      '/api/ui/ws',
+      { method: 'GET', headers: { Host: 'localhost:7780' } },
+      {
+        desktop: true,
+        upgrade: (open) => {
+          const handlers = open({ send: (d) => void sent.push(JSON.parse(d as string)), buffered: 0, close() {} });
+          onMessage = (d) => handlers.message?.(d);
+          return new Response(null, { status: 200 });
+        },
+      },
+    );
+    expect(res.status).toBe(200);
+    onMessage(JSON.stringify({ t: 'ping', rid: 7 }));
+    expect(sent).toEqual([{ t: 'pong', rid: 7 }]);
+    stop();
   });
 });

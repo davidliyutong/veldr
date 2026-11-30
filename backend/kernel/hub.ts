@@ -34,6 +34,9 @@ export interface HubOptions {
 export interface Hub {
   readonly http: Http;
   readonly pages: Pages;
+  /** The UI-side event channel (/api/ui/ws): UI settings and keybindings
+   * only, with no backend feature events. */
+  readonly uiPages: Pages;
   readonly machines: Machines;
   /** Answers a request. */
   fetch(req: Request, peer: Peer): Promise<Response>;
@@ -86,6 +89,7 @@ export function createHub(o: HubOptions): Hub {
     machine: (id) => o.machines.get(id),
   });
   const pages = new Pages({ logger: o.logger, audit: o.audit });
+  const uiPages = new Pages({ logger: o.logger, audit: o.audit, trackActive: false });
   const services: Array<{ name: string; fn: (signal: AbortSignal) => Promise<void> }> = [];
   const forgetters: Array<(id: string) => void> = [];
   const streams = new Map<string, { feature: FeatureDef; serve: AgentServe }>();
@@ -190,6 +194,7 @@ export function createHub(o: HubOptions): Hub {
   return {
     http,
     pages,
+    uiPages,
     machines: o.machines,
     fetch: (req, peer) => Promise.resolve(http.app.fetch(req, peer)),
     async run(signal) {

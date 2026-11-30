@@ -76,20 +76,21 @@ function validThresholds(list: string[]): string | undefined {
 export const settings = defineModule({
   sections: [{ id: section, order: 68, plugin: 'usage' }],
   settings: {
-    'usage.refresh': enumOf(REFRESH_MODES, { default: 'adaptive', section, group: 'usageRefresh', order: 10 }),
+    'usage.refresh': enumOf(REFRESH_MODES, { owner: 'backend', default: 'adaptive', section, group: 'usageRefresh', order: 10 }),
     /** The adaptive cadences, in minutes: while a panel is open, while a
      * coding agent works, otherwise. */
-    'usage.refreshOpen': int({ default: 5, min: 1, max: 60, section, group: 'usageRefresh', order: 11 }),
-    'usage.refreshWorking': int({ default: 10, min: 1, max: 120, section, group: 'usageRefresh', order: 12 }),
-    'usage.refreshIdle': int({ default: 30, min: 5, max: 240, section, group: 'usageRefresh', order: 13 }),
+    'usage.refreshOpen': int({ owner: 'backend', default: 5, min: 1, max: 60, section, group: 'usageRefresh', order: 11 }),
+    'usage.refreshWorking': int({ owner: 'backend', default: 10, min: 1, max: 120, section, group: 'usageRefresh', order: 12 }),
+    'usage.refreshIdle': int({ owner: 'backend', default: 30, min: 5, max: 240, section, group: 'usageRefresh', order: 13 }),
     /** Read by the pages: how old the spend may get while the panel is
      * open, and the status bar item. */
-    'usage.costRefresh': int({ default: 15, min: 1, max: 1440, section, group: 'usageRefresh', order: 15 }),
-    'usage.statusBar': bool({ default: true, section, group: 'usageAlerts', order: 18 }),
-    'usage.statusBarWindow': enumOf(STATUS_BAR_WINDOWS, { default: 'auto', section, group: 'usageAlerts', order: 19 }),
-    'usage.statusBarProvider': enumOf(STATUS_BAR_PROVIDERS, { default: 'auto', section, group: 'usageAlerts', order: 20 }),
-    'usage.alerts': bool({ default: true, section, group: 'usageAlerts', order: 21 }),
+    'usage.costRefresh': int({ owner: 'ui', default: 15, min: 1, max: 1440, section, group: 'usageRefresh', order: 15 }),
+    'usage.statusBar': bool({ owner: 'ui', default: true, section, group: 'usageAlerts', order: 18 }),
+    'usage.statusBarWindow': enumOf(STATUS_BAR_WINDOWS, { owner: 'ui', default: 'auto', section, group: 'usageAlerts', order: 19 }),
+    'usage.statusBarProvider': enumOf(STATUS_BAR_PROVIDERS, { owner: 'ui', default: 'auto', section, group: 'usageAlerts', order: 20 }),
+    'usage.alerts': bool({ owner: 'backend', default: true, section, group: 'usageAlerts', order: 21 }),
     'usage.thresholds': stringList({
+      owner: 'backend',
       default: ['80', '95'],
       options: ['50', '80', '90', '95'],
       section,
@@ -99,16 +100,16 @@ export const settings = defineModule({
     }),
     /** The user's prices, for models the price table does not know yet or
      * prices it has wrong (parsePrices). */
-    'usage.prices': stringList({ default: [], section, group: 'usageSpend', order: 24, check: validPrices }),
+    'usage.prices': stringList({ owner: 'backend', default: [], section, group: 'usageSpend', order: 24, check: validPrices }),
     // One group per provider: its switch, then its own options.
     ...Object.fromEntries(
       PROVIDERS.flatMap((p, i): [string, Setting][] => {
         const group = 'usage' + p[0]!.toUpperCase() + p.slice(1);
         const order = 30 + 4 * i;
-        const own: [string, Setting][] = [[`usage.providers.${p}`, bool({ default: true, section, group, order })]];
-        if (p === 'claude') own.push(['usage.claudeKeychain', bool({ default: true, section, group, order: order + 1 })]);
-        if (p === 'codex') own.push(['usage.codexHomes', stringList({ default: [], section, group, order: order + 1 })]);
-        if (p === 'kimi') own.push(['usage.kimiRefresh', bool({ default: true, section, group, order: order + 1 })]);
+        const own: [string, Setting][] = [[`usage.providers.${p}`, bool({ owner: 'backend', default: true, section, group, order })]];
+        if (p === 'claude') own.push(['usage.claudeKeychain', bool({ owner: 'backend', default: true, section, group, order: order + 1 })]);
+        if (p === 'codex') own.push(['usage.codexHomes', stringList({ owner: 'backend', default: [], section, group, order: order + 1 })]);
+        if (p === 'kimi') own.push(['usage.kimiRefresh', bool({ owner: 'backend', default: true, section, group, order: order + 1 })]);
         return own;
       }),
     ),

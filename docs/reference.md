@@ -102,167 +102,167 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 
 <!-- make tokens: settings -->
 
-| Setting | Values | Default | Flag | Scope |
-| --- | --- | --- | --- | --- |
-| `appearance.theme` | `system`, `light`, `dark` | `"system"` | – | – |
-| `appearance.colorTheme` | `blue`, `vscode`, `teal`, `violet`, `rose`, `amber`, `graphite` | `"blue"` | – | – |
-| `appearance.language` | `auto`, `en`, `zh-CN` | `"auto"` | – | – |
-| `appearance.uiFontSize` | integer, 11–20 | `13` | – | – |
-| `appearance.uiFontFamily` | string | `""` | – | – |
-| `appearance.uiCjkFontFamily` | string | `""` | – | – |
-| `window.zoom` | integer, 50–300 | `100` | – | – |
-| `window.material` | `opaque`, `glass` | `"opaque"` | – | – |
-| `window.opacity` | integer, 30–100 | `80` | – | – |
-| `layout.undoClose` | integer, 3–120 | `5` | – | – |
-| `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – |
-| `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – |
-| `terminal.fontFamily` | string | `""` | – | – |
-| `terminal.cjkFontFamily` | string | `""` | – | – |
-| `terminal.fontSize` | number, 6–40 | `13` | – | – |
-| `terminal.fontWeight` | `regular`, `medium` | `"regular"` | – | – |
-| `terminal.lineHeight` | number, 0.8–2 | `1.05` | – | – |
-| `terminal.cursorStyle` | `block`, `bar`, `underline` | `"bar"` | – | – |
-| `terminal.cursorWidth` | number, 0.5–4 | `1` | – | – |
-| `terminal.cursorBlink` | `true`, `false` | `true` | – | – |
-| `terminal.scrollback` | integer, 0–100000 | `10000` | – | – |
-| `terminal.bell` | `none`, `sound`, `visual` | `"visual"` | – | – |
-| `terminal.optionIsMeta` | `true`, `false` | `false` | – | – |
-| `terminal.mathHover` | `true`, `false` | `true` | – | – |
-| `terminal.sshEnv` | `true`, `false` | `true` | – | per remote machine |
-| `terminal.copyOnSelect` | `true`, `false` | `false` | – | – |
-| `terminal.programClipboard` | `auto`, `ask`, `off` | `"auto"` | – | – |
-| `terminal.colorScheme.dark` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – |
-| `terminal.colorScheme.light` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – |
-| `terminal.boldIsBright` | `true`, `false` | `false` | – | – |
-| `terminal.colors.dark.foreground` | color `#rrggbb` | `"#f0f0f0"` | – | – |
-| `terminal.colors.dark.background` | color `#rrggbb` | `"#0a0a0a"` | – | – |
-| `terminal.colors.dark.cursor` | color `#rrggbb` | `"#f0f0f0"` | – | – |
-| `terminal.colors.dark.selection` | color `#rrggbb` | `"#3b4a6b"` | – | – |
-| `terminal.colors.dark.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – |
-| `terminal.colors.light.foreground` | color `#rrggbb` | `"#0a0a0a"` | – | – |
-| `terminal.colors.light.background` | color `#rrggbb` | `"#ffffff"` | – | – |
-| `terminal.colors.light.cursor` | color `#rrggbb` | `"#0a0a0a"` | – | – |
-| `terminal.colors.light.selection` | color `#rrggbb` | `"#b6d4fe"` | – | – |
-| `terminal.colors.light.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – |
-| `notifications.sound` | `true`, `false` | `true` | – | – |
-| `notifications.system` | `true`, `false` | `true` | – | – |
-| `notifications.badge` | `true`, `false` | `true` | – | – |
-| `notifications.mutedAgents` | list of strings | `["droid"]` | – | – |
-| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine |
-| `codeServer.path` | string | `""` | `--code-server-path` | per machine |
-| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – |
-| `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – |
-| `plugins.vscode.browser` | `true`, `false` | `false` | – | – |
-| `plugins.browser.enabled` | `true`, `false` | `true` | – | – |
-| `browser.forwardIdle` | integer, 0–1440 | `30` | – | – |
-| `plugins.files.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.search.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.git.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.monitor.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.usage.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.vault.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.agents.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.chat.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.history.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.ai.enabled` | `true`, `false` | `false` | – | – |
-| `files.showHidden` | `true`, `false` | `false` | – | – |
-| `files.exclude` | list of strings | `[".git",".svn",".hg","CVS",".DS_Store","Thumbs.db"]` | – | – |
-| `files.sortOrder` | `default`, `mixed`, `filesFirst`, `type`, `modified` | `"default"` | – | – |
-| `files.followFocus` | `true`, `false` | `true` | – | – |
-| `files.confirmTrash` | `true`, `false` | `false` | – | – |
-| `files.openLinks` | `editor`, `vscode` | `"editor"` | – | – |
-| `files.wordWrap` | `true`, `false` | `false` | – | – |
-| `git.mixedLineEndings` | `keep`, `unify`, `readOnly` | `"keep"` | – | – |
-| `git.changesView` | `list`, `tree` | `"list"` | – | – |
-| `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – |
-| `git.autoFetch` | integer, 0–240 | `0` | – | – |
-| `git.confirmSync` | `true`, `false` | `false` | – | – |
-| `git.graphPageSize` | integer, 50–1000 | `300` | – | – |
-| `monitor.refreshSeconds` | integer, 1–30 | `2` | – | – |
-| `usage.refresh` | `manual`, `1`, `2`, `5`, `15`, `30`, `60`, `adaptive` | `"adaptive"` | – | – |
-| `usage.refreshOpen` | integer, 1–60 | `5` | – | – |
-| `usage.refreshWorking` | integer, 1–120 | `10` | – | – |
-| `usage.refreshIdle` | integer, 5–240 | `30` | – | – |
-| `usage.costRefresh` | integer, 1–1440 | `15` | – | – |
-| `usage.statusBar` | `true`, `false` | `true` | – | – |
-| `usage.statusBarWindow` | `auto`, `5h`, `7d`, `both` | `"auto"` | – | – |
-| `monitor.statusBar` | `true`, `false` | `true` | – | – |
-| `usage.statusBarProvider` | `auto`, `claude`, `codex`, `grok`, `antigravity`, `kimi` | `"auto"` | – | – |
-| `usage.alerts` | `true`, `false` | `true` | – | – |
-| `usage.thresholds` | list of strings | `["80","95"]` | – | – |
-| `usage.prices` | list of strings | `[]` | – | – |
-| `monitor.confirmKill` | `true`, `false` | `true` | – | – |
-| `usage.providers.claude` | `true`, `false` | `true` | – | – |
-| `usage.claudeKeychain` | `true`, `false` | `true` | – | – |
-| `usage.providers.codex` | `true`, `false` | `true` | – | – |
-| `usage.codexHomes` | list of strings | `[]` | – | – |
-| `usage.providers.grok` | `true`, `false` | `true` | – | – |
-| `usage.providers.antigravity` | `true`, `false` | `true` | – | – |
-| `usage.providers.kimi` | `true`, `false` | `true` | – | – |
-| `usage.kimiRefresh` | `true`, `false` | `true` | – | – |
-| `usage.providers.deepseek` | `true`, `false` | `true` | – | – |
-| `usage.providers.opencode` | `true`, `false` | `true` | – | – |
-| `vault.approvalTimeout` | integer, 10–600 | `60` | – | – |
-| `vault.autoLock` | integer, 0–1440 | `60` | – | – |
-| `vault.passphraseDays` | integer, 1–90 | `14` | – | – |
-| `vault.sessionIdle` | integer, 1–240 | `30` | – | – |
-| `vault.sessionMax` | integer, 1–24 | `12` | – | – |
-| `vault.runTimeout` | integer, 5–3600 | `120` | – | – |
-| `vault.runMaxTimeout` | integer, 5–3600 | `600` | – | – |
-| `vault.runOutput` | integer, 4–1024 | `64` | – | – |
-| `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine |
-| `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine |
-| `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine |
-| `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine |
-| `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine |
-| `history.capture` | `true`, `false` | `false` | `--history-capture` | per machine |
-| `history.interval` | integer, 10–600 | `30` | – | per machine |
-| `history.lines` | integer, 100–10000 | `2000` | – | per machine |
-| `history.maxTerminals` | integer, 1–128 | `32` | – | per machine |
-| `history.maxTotalMB` | integer, 1–512 | `64` | – | per machine |
-| `history.days` | integer, 1–30 | `7` | – | per machine |
-| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `full` | `"default"` | – | per machine |
-| `chat.allowFullAccess` | `true`, `false` | `false` | – | per machine |
-| `chat.idleStopMinutes` | integer, 5–1440 | `30` | – | per machine |
-| `chat.maxLive` | integer, 1–32 | `8` | – | per machine |
-| `chat.maxChats` | integer, 50–2000 | `500` | – | per machine |
-| `chat.retentionDays` | integer, 1–365 | `30` | – | per machine |
-| `chat.maxTotalMB` | integer, 64–2048 | `512` | – | per machine |
-| `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine |
-| `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – |
-| `chat.compactOptions` | `true`, `false` | `false` | – | – |
-| `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine |
-| `chat.lastModel.claude` | string | `""` | – | – |
-| `chat.lastModel.codex` | string | `""` | – | – |
-| `chat.lastModel.agy` | string | `""` | – | – |
-| `chat.lastModel.kimi` | string | `""` | – | – |
-| `chat.lastModel.grok` | string | `""` | – | – |
-| `purpose.chat.claude` | string | `"claude/"` | – | – |
-| `purpose.chat.codex` | string | `"codex/"` | – | – |
-| `purpose.chat.agy` | string | `"agy/"` | – | – |
-| `purpose.chat.kimi` | string | `"kimi/"` | – | – |
-| `purpose.chat.grok` | string | `"grok/"` | – | – |
-| `purpose.ai.commit` | string | `""` | – | – |
-| `purpose.ai.review` | string | `""` | – | – |
-| `purpose.ai.explain` | string | `""` | – | – |
-| `purpose.ai.translate` | string | `""` | – | – |
-| `purpose.ai.polish` | string | `""` | – | – |
-| `purpose.ai.complete` | string | `""` | – | – |
-| `purpose.ai.speech` | string | `""` | – | – |
-| `ai.translate.defaultLanguage` | string | `""` | – | – |
-| `ai.speech.pushToTalk` | `option`, `off` | `"option"` | – | – |
-| `ai.speech.autoPolish` | `true`, `false` | `false` | – | – |
-| `ai.complete.debounceMs` | integer, 100–1500 | `300` | – | – |
-| `ai.complete.prefixLines` | integer, 10–200 | `40` | – | – |
-| `ai.complete.suffixLines` | integer, 0–100 | `15` | – | – |
-| `ai.complete.maxTokens` | integer, 16–256 | `64` | – | – |
-| `ai.complete.multiline` | `auto`, `never`, `always` | `"auto"` | – | – |
-| `performance.keptTerminals` | integer, 0–64 | `12` | – | – |
-| `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine |
+| Setting | Values | Default | Flag | Scope | Owner |
+| --- | --- | --- | --- | --- | --- |
+| `appearance.theme` | `system`, `light`, `dark` | `"system"` | – | – | `ui` |
+| `appearance.colorTheme` | `blue`, `vscode`, `teal`, `violet`, `rose`, `amber`, `graphite` | `"blue"` | – | – | `ui` |
+| `appearance.language` | `auto`, `en`, `zh-CN` | `"auto"` | – | – | `ui` |
+| `appearance.uiFontSize` | integer, 11–20 | `13` | – | – | `ui` |
+| `appearance.uiFontFamily` | string | `""` | – | – | `ui` |
+| `appearance.uiCjkFontFamily` | string | `""` | – | – | `ui` |
+| `window.zoom` | integer, 50–300 | `100` | – | – | `ui` |
+| `window.material` | `opaque`, `glass` | `"opaque"` | – | – | `ui` |
+| `window.opacity` | integer, 30–100 | `80` | – | – | `ui` |
+| `layout.undoClose` | integer, 3–120 | `5` | – | – | `ui` |
+| `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
+| `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
+| `terminal.fontFamily` | string | `""` | – | – | `ui` |
+| `terminal.cjkFontFamily` | string | `""` | – | – | `ui` |
+| `terminal.fontSize` | number, 6–40 | `13` | – | – | `ui` |
+| `terminal.fontWeight` | `regular`, `medium` | `"regular"` | – | – | `ui` |
+| `terminal.lineHeight` | number, 0.8–2 | `1.05` | – | – | `ui` |
+| `terminal.cursorStyle` | `block`, `bar`, `underline` | `"bar"` | – | – | `ui` |
+| `terminal.cursorWidth` | number, 0.5–4 | `1` | – | – | `ui` |
+| `terminal.cursorBlink` | `true`, `false` | `true` | – | – | `ui` |
+| `terminal.scrollback` | integer, 0–100000 | `10000` | – | – | `ui` |
+| `terminal.bell` | `none`, `sound`, `visual` | `"visual"` | – | – | `ui` |
+| `terminal.optionIsMeta` | `true`, `false` | `false` | – | – | `ui` |
+| `terminal.mathHover` | `true`, `false` | `true` | – | – | `ui` |
+| `terminal.sshEnv` | `true`, `false` | `true` | – | per remote machine | `backend` |
+| `terminal.copyOnSelect` | `true`, `false` | `false` | – | – | `ui` |
+| `terminal.programClipboard` | `auto`, `ask`, `off` | `"auto"` | – | – | `ui` |
+| `terminal.colorScheme.dark` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – | `ui` |
+| `terminal.colorScheme.light` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – | `ui` |
+| `terminal.boldIsBright` | `true`, `false` | `false` | – | – | `ui` |
+| `terminal.colors.dark.foreground` | color `#rrggbb` | `"#f0f0f0"` | – | – | `ui` |
+| `terminal.colors.dark.background` | color `#rrggbb` | `"#0a0a0a"` | – | – | `ui` |
+| `terminal.colors.dark.cursor` | color `#rrggbb` | `"#f0f0f0"` | – | – | `ui` |
+| `terminal.colors.dark.selection` | color `#rrggbb` | `"#3b4a6b"` | – | – | `ui` |
+| `terminal.colors.dark.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – | `ui` |
+| `terminal.colors.light.foreground` | color `#rrggbb` | `"#0a0a0a"` | – | – | `ui` |
+| `terminal.colors.light.background` | color `#rrggbb` | `"#ffffff"` | – | – | `ui` |
+| `terminal.colors.light.cursor` | color `#rrggbb` | `"#0a0a0a"` | – | – | `ui` |
+| `terminal.colors.light.selection` | color `#rrggbb` | `"#b6d4fe"` | – | – | `ui` |
+| `terminal.colors.light.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – | `ui` |
+| `notifications.sound` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.system` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.badge` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.mutedAgents` | list of strings | `["droid"]` | – | – | `ui` |
+| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine | `backend` |
+| `codeServer.path` | string | `""` | `--code-server-path` | per machine | `backend` |
+| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |
+| `plugins.vscode.browser` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `browser.forwardIdle` | integer, 0–1440 | `30` | – | – | `backend` |
+| `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.search.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.git.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.monitor.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.usage.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.vault.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.agents.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.chat.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.history.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.ai.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `files.showHidden` | `true`, `false` | `false` | – | – | `ui` |
+| `files.exclude` | list of strings | `[".git",".svn",".hg","CVS",".DS_Store","Thumbs.db"]` | – | – | `ui` |
+| `files.sortOrder` | `default`, `mixed`, `filesFirst`, `type`, `modified` | `"default"` | – | – | `ui` |
+| `files.followFocus` | `true`, `false` | `true` | – | – | `ui` |
+| `files.confirmTrash` | `true`, `false` | `false` | – | – | `ui` |
+| `files.openLinks` | `editor`, `vscode` | `"editor"` | – | – | `ui` |
+| `files.wordWrap` | `true`, `false` | `false` | – | – | `ui` |
+| `git.mixedLineEndings` | `keep`, `unify`, `readOnly` | `"keep"` | – | – | `ui` |
+| `git.changesView` | `list`, `tree` | `"list"` | – | – | `ui` |
+| `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – | `ui` |
+| `git.autoFetch` | integer, 0–240 | `0` | – | – | `ui` |
+| `git.confirmSync` | `true`, `false` | `false` | – | – | `ui` |
+| `git.graphPageSize` | integer, 50–1000 | `300` | – | – | `ui` |
+| `monitor.refreshSeconds` | integer, 1–30 | `2` | – | – | `ui` |
+| `usage.refresh` | `manual`, `1`, `2`, `5`, `15`, `30`, `60`, `adaptive` | `"adaptive"` | – | – | `backend` |
+| `usage.refreshOpen` | integer, 1–60 | `5` | – | – | `backend` |
+| `usage.refreshWorking` | integer, 1–120 | `10` | – | – | `backend` |
+| `usage.refreshIdle` | integer, 5–240 | `30` | – | – | `backend` |
+| `usage.costRefresh` | integer, 1–1440 | `15` | – | – | `ui` |
+| `usage.statusBar` | `true`, `false` | `true` | – | – | `ui` |
+| `usage.statusBarWindow` | `auto`, `5h`, `7d`, `both` | `"auto"` | – | – | `ui` |
+| `monitor.statusBar` | `true`, `false` | `true` | – | – | `ui` |
+| `usage.statusBarProvider` | `auto`, `claude`, `codex`, `grok`, `antigravity`, `kimi` | `"auto"` | – | – | `ui` |
+| `usage.alerts` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.thresholds` | list of strings | `["80","95"]` | – | – | `backend` |
+| `usage.prices` | list of strings | `[]` | – | – | `backend` |
+| `monitor.confirmKill` | `true`, `false` | `true` | – | – | `ui` |
+| `usage.providers.claude` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.claudeKeychain` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.codex` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.codexHomes` | list of strings | `[]` | – | – | `backend` |
+| `usage.providers.grok` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.antigravity` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.kimi` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.kimiRefresh` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.deepseek` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.opencode` | `true`, `false` | `true` | – | – | `backend` |
+| `vault.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
+| `vault.autoLock` | integer, 0–1440 | `60` | – | – | `backend` |
+| `vault.passphraseDays` | integer, 1–90 | `14` | – | – | `backend` |
+| `vault.sessionIdle` | integer, 1–240 | `30` | – | – | `backend` |
+| `vault.sessionMax` | integer, 1–24 | `12` | – | – | `backend` |
+| `vault.runTimeout` | integer, 5–3600 | `120` | – | – | `backend` |
+| `vault.runMaxTimeout` | integer, 5–3600 | `600` | – | – | `backend` |
+| `vault.runOutput` | integer, 4–1024 | `64` | – | – | `backend` |
+| `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine | `backend` |
+| `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
+| `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
+| `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine | `backend` |
+| `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine | `backend` |
+| `history.capture` | `true`, `false` | `false` | `--history-capture` | per machine | `backend` |
+| `history.interval` | integer, 10–600 | `30` | – | per machine | `backend` |
+| `history.lines` | integer, 100–10000 | `2000` | – | per machine | `backend` |
+| `history.maxTerminals` | integer, 1–128 | `32` | – | per machine | `backend` |
+| `history.maxTotalMB` | integer, 1–512 | `64` | – | per machine | `backend` |
+| `history.days` | integer, 1–30 | `7` | – | per machine | `backend` |
+| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `full` | `"default"` | – | per machine | `backend` |
+| `chat.allowFullAccess` | `true`, `false` | `false` | – | per machine | `backend` |
+| `chat.idleStopMinutes` | integer, 5–1440 | `30` | – | per machine | `backend` |
+| `chat.maxLive` | integer, 1–32 | `8` | – | per machine | `backend` |
+| `chat.maxChats` | integer, 50–2000 | `500` | – | per machine | `backend` |
+| `chat.retentionDays` | integer, 1–365 | `30` | – | per machine | `backend` |
+| `chat.maxTotalMB` | integer, 64–2048 | `512` | – | per machine | `backend` |
+| `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine | `backend` |
+| `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – | `ui` |
+| `chat.compactOptions` | `true`, `false` | `false` | – | – | `ui` |
+| `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.lastModel.claude` | string | `""` | – | – | `backend` |
+| `chat.lastModel.codex` | string | `""` | – | – | `backend` |
+| `chat.lastModel.agy` | string | `""` | – | – | `backend` |
+| `chat.lastModel.kimi` | string | `""` | – | – | `backend` |
+| `chat.lastModel.grok` | string | `""` | – | – | `backend` |
+| `purpose.chat.claude` | string | `"claude/"` | – | – | `backend` |
+| `purpose.chat.codex` | string | `"codex/"` | – | – | `backend` |
+| `purpose.chat.agy` | string | `"agy/"` | – | – | `backend` |
+| `purpose.chat.kimi` | string | `"kimi/"` | – | – | `backend` |
+| `purpose.chat.grok` | string | `"grok/"` | – | – | `backend` |
+| `purpose.ai.commit` | string | `""` | – | – | `backend` |
+| `purpose.ai.review` | string | `""` | – | – | `backend` |
+| `purpose.ai.explain` | string | `""` | – | – | `backend` |
+| `purpose.ai.translate` | string | `""` | – | – | `backend` |
+| `purpose.ai.polish` | string | `""` | – | – | `backend` |
+| `purpose.ai.complete` | string | `""` | – | – | `backend` |
+| `purpose.ai.speech` | string | `""` | – | – | `backend` |
+| `ai.translate.defaultLanguage` | string | `""` | – | – | `ui` |
+| `ai.speech.pushToTalk` | `option`, `off` | `"option"` | – | – | `ui` |
+| `ai.speech.autoPolish` | `true`, `false` | `false` | – | – | `ui` |
+| `ai.complete.debounceMs` | integer, 100–1500 | `300` | – | – | `ui` |
+| `ai.complete.prefixLines` | integer, 10–200 | `40` | – | – | `ui` |
+| `ai.complete.suffixLines` | integer, 0–100 | `15` | – | – | `ui` |
+| `ai.complete.maxTokens` | integer, 16–256 | `64` | – | – | `backend` |
+| `ai.complete.multiline` | `auto`, `never`, `always` | `"auto"` | – | – | `ui` |
+| `performance.keptTerminals` | integer, 0–64 | `12` | – | – | `ui` |
+| `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
 
 <!-- end of make tokens: settings -->
 
@@ -390,10 +390,20 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
-| `GET /ws` | – | Event channel (WebSocket): machines, agents, settings, keybindings, program windows, downloads. |
+| `GET /ws` | – | Backend event channel (WebSocket): machines, agents, program windows, downloads, VS Code bridge, plugin events, and legacy settings/keybindings pushes. |
+| `GET /api/ui/ws` | – | UI-side event channel (WebSocket): `ping`/`pong`, `ui.settings`, and `keybindings` pushes only. |
 | `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)). |
-| `GET /api/config` | – | Name, slug, version, `level` (the user's: `view`, `operate` or `admin`), `ssh_login` (false on Windows), `client` (`desktop` with the app's launch token cookie, else `browser`). |
-| `GET /api/settings` | – | Setting definitions, values (per machine too), problems, the user's `level`, and `client`. |
+| `GET /api/ui/config` | – | UI-side identity: `name`, `slug`, `version`, and `client` (`desktop` or `browser`). |
+| `GET /api/backend/config` | – | Backend runtime info: `version`, `level` (`view`, `operate` or `admin`), and `ssh_login` (false on Windows). |
+| `GET /api/config` | – | Combined config: name, slug, version, `level` (the user's: `view`, `operate` or `admin`), `ssh_login` (false on Windows), `client` (`desktop` with the app's launch token cookie, else `browser`). |
+| `GET /api/ui/settings` | – | UI-owned setting definitions (`owner: "ui"`, `scope: "app"`), values, problems, `level`, `file`, and `client`. |
+| `PUT /api/ui/settings` | writes | Sets one UI-owned value (`{"key", "value"}`); refuses backend-owned keys (`400 owner`) and per-machine scopes (`400 scope`). |
+| `DELETE /api/ui/settings` | writes | Removes one UI-owned value (`?key=`). |
+| `GET /api/backend/settings` | – | Backend-owned setting definitions (`owner: "backend"`), values (per machine too), problems, `level`, `file`, and `client`. |
+| `PUT /api/backend/settings` | writes | Sets one backend-owned value (`{"key", "value", "machine"?}`); refuses UI-owned keys (`400 owner`). |
+| `DELETE /api/backend/settings` | writes | Removes one backend-owned value (`?key=&machine=`). |
+| `DELETE /api/backend/settings/unknown` | writes | Removes unknown keys from the settings file, returning backend settings state. |
+| `GET /api/settings` | – | Setting definitions (with `owner` and `scope`), values (per machine too), problems, the user's `level`, and `client`. |
 | `PUT /api/settings` | writes | Sets one value (`{"key", "value", "machine"?}`). |
 | `DELETE /api/settings` | writes | Removes one value. |
 | `DELETE /api/settings/unknown` | writes | Removes the keys of the settings file no setting has (an earlier or later version's), globally and in machines' entries. |

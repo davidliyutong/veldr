@@ -24,7 +24,7 @@ import { Settings } from '#kernel/config/settings/index.ts';
 import type { FeatureDef } from '#kernel/feature.ts';
 import { createHub, type Hub } from '#kernel/hub.ts';
 import type { Guard } from '#kernel/http/guard.ts';
-import { serveUI } from '#kernel/http/static.ts';
+import { serveUI, uiRoutes } from '#kernel/ui/index.ts';
 import { payloads as payloadsOf, type Files, type Payloads } from '#kernel/payloads.ts';
 import type { SpawnPty } from '#kernel/pty.ts';
 import { Machines } from '#kernel/machines/manager.ts';
@@ -135,12 +135,25 @@ export function hostRoutes(
   hub: Hub,
   o: { settings: Settings; keybindings: Keybindings; sshLogin: boolean; web: Files | null },
 ): () => void {
-  const stop = settingsRoutes(hub.http, { settings: o.settings, keybindings: o.keybindings, pages: hub.pages });
+  const stopSettings = settingsRoutes(hub.http, { settings: o.settings, pages: hub.pages });
+  const stopUi = uiRoutes(hub.http, {
+    settings: o.settings,
+    keybindings: o.keybindings,
+    version: VERSION,
+    uiPages: hub.uiPages,
+    legacyPages: hub.pages,
+  });
+  // Backend-only runtime config (build version, authorization level, SSH login support).
+  hub.http.app.get('/api/backend/config', (c) => c.json({ version: VERSION, level: c.var.level, ssh_login: o.sshLogin }));
+  // Combined legacy config kept for all-in-one callers; UI-side info lives at GET /api/ui/config.
   hub.http.app.get('/api/config', (c) =>
     c.json({ name: NAME, slug: SLUG, version: VERSION, level: c.var.level, ssh_login: o.sshLogin, client: c.var.client }),
   );
   serveUI(hub.http.app, o.web);
-  return stop;
+  return () => {
+    stopSettings();
+    stopUi();
+  };
 }
 
 /** The grants in the hub's database beside the settings file; without

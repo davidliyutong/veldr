@@ -25,6 +25,10 @@
 #      backend/scripts/codex-schema.ts)
 #  13. Anthropic's Agent SDK is imported for its types only outside the
 #      tests, and is no production dependency: no executable carries it
+#  14. hub UI vs backend split: every HTTP route, WebSocket endpoint, /ws
+#      event and setting carries an explicit owner ('ui' | 'backend'),
+#      UI-owned settings have scope 'app', and UI-side modules do not
+#      import backend internal modules (backend/scripts/ownership.ts)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -83,6 +87,12 @@ echo "==> flags and endpoints documented"
 # Every flag of the command line and every route of the hub, composed as
 # serve composes it (backend/scripts/reference.ts).
 (cd backend && bun scripts/reference.ts) || fail=1
+
+echo "==> hub UI vs backend ownership and dependency direction"
+# Every HTTP route, WebSocket endpoint, /ws event and setting carries an
+# explicit owner, UI settings have scope 'app', and UI-side modules do not
+# import backend internals (backend/scripts/ownership.ts).
+(cd backend && bun scripts/ownership.ts) || fail=1
 
 echo "==> third-party notices"
 scripts/notices.sh --check || fail=1

@@ -38,6 +38,9 @@ export interface PagesOptions {
   maxBuffered?: number;
   /** Bounds the idle time a page reports. */
   maxIdleMs?: number;
+  /** Whether to handle client "active" reports (true on /ws for
+   * notification sound selection; false on /api/ui/ws). */
+  trackActive?: boolean;
 }
 
 class PageImpl implements Page {
@@ -92,7 +95,12 @@ export class Pages {
     this.options = o;
     this.maxBuffered = o.maxBuffered ?? 8 << 20;
     this.on('ping', (p, m) => p.send({ t: 'pong', rid: m.rid }));
-    this.on('active', (p, m) => this.markActive(p, typeof m.idle === 'number' ? m.idle : 0));
+    if (o.trackActive !== false) this.on('active', (p, m) => this.markActive(p, typeof m.idle === 'number' ? m.idle : 0));
+  }
+
+  /** Inbound message types currently registered via on(), sorted. */
+  handledTypes(): readonly string[] {
+    return [...this.handlers.keys()].sort();
   }
 
   /** Handles the messages of type t. */

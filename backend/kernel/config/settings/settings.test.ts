@@ -36,19 +36,20 @@ const MODULE = defineModule({
     { id: 'a', order: 10 },
   ],
   settings: {
-    'a.mode': enumOf(['x', 'y'], { default: 'x', section: 'a', order: 2, flag: 'mode' }),
-    'a.size': number({ default: 13, min: 8, max: 32, section: 'a', order: 1 }),
-    'a.lines': int({ default: 100, section: 'a', order: 3 }),
-    'b.on': bool({ default: true, scope: 'remote-machine', section: 'b', flag: 'on' }),
+    'a.mode': enumOf(['x', 'y'], { owner: 'backend', default: 'x', section: 'a', order: 2, flag: 'mode' }),
+    'a.size': number({ owner: 'ui', default: 13, min: 8, max: 32, section: 'a', order: 1 }),
+    'a.lines': int({ owner: 'ui', default: 100, section: 'a', order: 3 }),
+    'b.on': bool({ owner: 'backend', default: true, scope: 'remote-machine', section: 'b', flag: 'on' }),
     'b.path': text({
+      owner: 'backend',
       default: '',
       scope: 'machine',
       section: 'b',
       order: 1,
       check: (v) => (v !== '' && !isAbsolute(v) ? 'not absolute' : undefined),
     }),
-    'b.color': color({ default: '#000000', section: 'b', order: 2 }),
-    'b.palette': colorList({ default: ['#000000', '#ffffff'], length: 2, section: 'b', order: 3 }),
+    'b.color': color({ owner: 'ui', default: '#000000', section: 'b', order: 2 }),
+    'b.palette': colorList({ owner: 'ui', default: ['#000000', '#ffffff'], length: 2, section: 'b', order: 3 }),
   },
 });
 
@@ -92,13 +93,30 @@ describe('settings', () => {
     expect(s.definitions().map((d) => d.key)).toEqual(['a.size', 'a.mode', 'a.lines', 'b.on', 'b.path', 'b.color', 'b.palette']);
     expect(s.sections()[0]!.id).toBe('a');
     const bad: Module[] = [
-      defineModule({ settings: { x: enumOf(['a'], { default: 'z' as 'a', section: 'a' }) } }),
-      defineModule({ settings: { x: number({ default: 1, section: 'nope' }) } }),
-      defineModule({ settings: { 'a.mode': bool({ default: true, section: 'a' }) } }),
-      defineModule({ settings: { '[x]': bool({ default: true, section: 'a' }) } }),
+      defineModule({ settings: { x: enumOf(['a'], { owner: 'ui', default: 'z' as 'a', section: 'a' }) } }),
+      defineModule({ settings: { x: number({ owner: 'ui', default: 1, section: 'nope' }) } }),
+      defineModule({ settings: { 'a.mode': bool({ owner: 'ui', default: true, section: 'a' }) } }),
+      defineModule({ settings: { '[x]': bool({ owner: 'ui', default: true, section: 'a' }) } }),
       { sections: [{ id: 'a', order: 2 }] },
     ];
     for (const m of bad) expect(() => new Settings('', { modules: [MODULE, m] }), JSON.stringify(m)).toThrow();
+    // UI-owned settings must have scope 'app'; machine-overridable settings belong to backend.
+    expect(() => bool({ owner: 'ui', default: true, scope: 'machine', section: 'a' })).toThrow(/scope 'app'/);
+    expect(() => bool({ owner: 'ui', default: true, scope: 'remote-machine', section: 'a' })).toThrow(/scope 'app'/);
+    expect(() => bool({ owner: 'other' as 'ui', default: true, section: 'a' })).toThrow(/invalid owner/);
+    expect(
+      () =>
+        new Settings('', {
+          modules: [
+            MODULE,
+            {
+              settings: {
+                'a.badOwner': { ...MODULE.settings['b.on'], owner: 'ui' },
+              },
+            },
+          ],
+        }),
+    ).toThrow(/scope 'app'/);
   });
 
   // Command line, then the machine's own value, then the global value,
@@ -227,10 +245,10 @@ describe('settings', () => {
     const m = defineModule({
       sections: [{ id: 's', order: 1 }],
       settings: {
-        n: number({ default: 1.5, min: 0.5, max: 4, section: 's', flag: 'n', usage: 'a number' }),
-        l: stringList({ default: ['a', 'b'], section: 's', flag: 'l' }),
-        b: bool({ default: false, section: 's', flag: 'b' }),
-        x: text({ default: '', section: 's' }),
+        n: number({ owner: 'backend', default: 1.5, min: 0.5, max: 4, section: 's', flag: 'n', usage: 'a number' }),
+        l: stringList({ owner: 'backend', default: ['a', 'b'], section: 's', flag: 'l' }),
+        b: bool({ owner: 'backend', default: false, section: 's', flag: 'b' }),
+        x: text({ owner: 'ui', default: '', section: 's' }),
       },
     });
     expect(settingFlags([m])).toEqual([
@@ -440,15 +458,28 @@ describe('settings', () => {
     expect(JSON.stringify(s.state().values['b.on'])).toBe('{"value":true,"source":"default","machines":{"a":true,"z":false}}');
     expect(Object.keys(s.state().values)).toEqual(['a.lines', 'a.mode', 'a.size', 'b.color', 'b.on', 'b.palette', 'b.path']);
     const defs = Object.fromEntries(s.definitions().map((d) => [d.key, JSON.stringify(d)]));
-    expect(defs['a.size']).toBe('{"key":"a.size","type":"number","default":13,"min":8,"max":32,"scope":"app","section":"a","order":1}');
-    expect(defs['a.lines']).toBe('{"key":"a.lines","type":"number","default":100,"integer":true,"scope":"app","section":"a","order":3}');
+    expect(defs['a.size']).toBe(
+      '{"key":"a.size","type":"number","default":13,"min":8,"max":32,"owner":"ui","scope":"app","section":"a","order":1}',
+    );
+    expect(defs['a.lines']).toBe(
+      '{"key":"a.lines","type":"number","default":100,"integer":true,"owner":"ui","scope":"app","section":"a","order":3}',
+    );
     expect(defs['a.mode']).toBe(
-      '{"key":"a.mode","type":"enum","default":"x","enum":["x","y"],"scope":"app","section":"a","order":2,"flag":"mode"}',
+      '{"key":"a.mode","type":"enum","default":"x","enum":["x","y"],"owner":"backend","scope":"app","section":"a","order":2,"flag":"mode"}',
     );
     expect(defs['b.palette']).toBe(
-      '{"key":"b.palette","type":"list","default":["#000000","#ffffff"],"item":"color","length":2,"scope":"app","section":"b","order":3}',
+      '{"key":"b.palette","type":"list","default":["#000000","#ffffff"],"item":"color","length":2,"owner":"ui","scope":"app","section":"b","order":3}',
     );
-    expect(defs['b.on']).toBe('{"key":"b.on","type":"bool","default":true,"scope":"remote-machine","section":"b","order":0,"flag":"on"}');
+    expect(defs['b.on']).toBe(
+      '{"key":"b.on","type":"bool","default":true,"owner":"backend","scope":"remote-machine","section":"b","order":0,"flag":"on"}',
+    );
+    // Owner-filtered views return only the matching half's definitions, sections and values.
+    expect(s.definitions('ui').map((d) => d.key)).toEqual(['a.size', 'a.lines', 'b.color', 'b.palette']);
+    expect(s.definitions('backend').map((d) => d.key)).toEqual(['a.mode', 'b.on', 'b.path']);
+    expect(Object.keys(s.state('ui').values)).toEqual(['a.lines', 'a.size', 'b.color', 'b.palette']);
+    expect(Object.keys(s.state('backend').values)).toEqual(['a.mode', 'b.on', 'b.path']);
+    expect(s.sections('ui').map((sec) => sec.id)).toEqual(['a', 'b']);
+    expect(s.sections('backend').map((sec) => sec.id)).toEqual(['a', 'b']);
     const sec = new Settings('', { modules: [{ sections: [{ id: 'p', order: 66, advanced: false, plugin: 'usage' }] }] }).sections();
     expect(JSON.stringify(sec)).toBe('[{"id":"p","order":66,"plugin":"usage"}]');
   });

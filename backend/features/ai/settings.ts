@@ -40,18 +40,18 @@ function validLanguage(v: string): string | undefined {
 const section = 'ai';
 
 const own: Record<string, Setting> = {
-  'ai.translate.defaultLanguage': text({ default: '', section, group: 'aiTranslate', order: 30, check: validLanguage }),
-  'ai.speech.pushToTalk': enumOf(SPEECH_PUSH_TO_TALK, { default: 'option', section, group: 'aiSpeech', order: 42 }),
-  'ai.speech.autoPolish': bool({ default: false, section, group: 'aiSpeech', order: 43 }),
+  'ai.translate.defaultLanguage': text({ owner: 'ui', default: '', section, group: 'aiTranslate', order: 30, check: validLanguage }),
+  'ai.speech.pushToTalk': enumOf(SPEECH_PUSH_TO_TALK, { owner: 'ui', default: 'option', section, group: 'aiSpeech', order: 42 }),
+  'ai.speech.autoPolish': bool({ owner: 'ui', default: false, section, group: 'aiSpeech', order: 43 }),
   // Inline completion. The local engine evaluates the whole prompt for
   // every request, so the context is what latency follows: about 1k
   // tokens (40 lines before, 15 after) keeps small models' quality, and 64
   // tokens covers a few lines.
-  'ai.complete.debounceMs': int({ default: 300, min: 100, max: 1500, section, group: 'aiComplete', order: 50 }),
-  'ai.complete.prefixLines': int({ default: 40, min: 10, max: 200, section, group: 'aiComplete', order: 51 }),
-  'ai.complete.suffixLines': int({ default: 15, min: 0, max: 100, section, group: 'aiComplete', order: 52 }),
-  'ai.complete.maxTokens': int({ default: 64, min: 16, max: 256, section, group: 'aiComplete', order: 53 }),
-  'ai.complete.multiline': enumOf(COMPLETE_MULTILINE, { default: 'auto', section, group: 'aiComplete', order: 54 }),
+  'ai.complete.debounceMs': int({ owner: 'ui', default: 300, min: 100, max: 1500, section, group: 'aiComplete', order: 50 }),
+  'ai.complete.prefixLines': int({ owner: 'ui', default: 40, min: 10, max: 200, section, group: 'aiComplete', order: 51 }),
+  'ai.complete.suffixLines': int({ owner: 'ui', default: 15, min: 0, max: 100, section, group: 'aiComplete', order: 52 }),
+  'ai.complete.maxTokens': int({ owner: 'backend', default: 64, min: 16, max: 256, section, group: 'aiComplete', order: 53 }),
+  'ai.complete.multiline': enumOf(COMPLETE_MULTILINE, { owner: 'ui', default: 'auto', section, group: 'aiComplete', order: 54 }),
 };
 
 export const settings = defineModule({

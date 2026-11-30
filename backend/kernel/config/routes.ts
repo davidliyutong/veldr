@@ -1,18 +1,20 @@
-// Settings and keybindings over HTTP (docs/features/13-settings-and-appearance.md):
-// the definitions and values for every UI, changed through the API or by
-// editing the files, and pushed to every page after each change ("settings"
-// and "keybindings" messages on /ws carry the new state, so pages need not
-// ask again; a page reads both with GET when it starts).
+// Backend and combined settings routes over HTTP (docs/features/13-settings-and-appearance.md):
+//
+//   - /api/backend/settings (GET, PUT, DELETE, DELETE /unknown): backend-owned
+//     settings only (including per-machine overrides).
+//   - /api/settings (GET, PUT, DELETE, DELETE /unknown): combined compatibility
+//     endpoint serving all settings and pushing "settings" messages on /ws.
+//
+// UI-owned settings (/api/ui/settings) and keybindings (/api/keybindings) live
+// in kernel/ui/routes.ts.
 import { z } from 'zod';
 import { jsonBody, type Http } from '../http/app.ts';
 import type { Pages } from '../pages.ts';
 import { ConfigFail, detailed } from './fail.ts';
-import { SECTIONS, type Keybindings } from './keybindings/index.ts';
 import type { Settings } from './settings/index.ts';
 
 export interface SettingsRoutesDeps {
   settings: Settings;
-  keybindings: Keybindings;
   pages: Pages;
 }
 
@@ -22,9 +24,9 @@ const change = z
   .object({ key: z.string().default(''), value: z.unknown(), machine: z.string().default('') })
   .refine((b) => b.value !== undefined, { message: 'no value', path: ['value'] });
 
-/** Serves /api/settings and /api/keybindings on http and pushes their
- * changes to the pages; returns what stops the pushes. */
-export function settingsRoutes(http: Http, { settings, keybindings, pages }: SettingsRoutesDeps): () => void {
+/** Serves /api/backend/settings and legacy /api/settings on http and pushes
+ * setting changes to pages (/ws); returns what stops the pushes. */
+export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDeps): () => void {
   const { app } = http;
 
   /** A per-machine change names a machine the hub has, and not the
@@ -36,9 +38,51 @@ export function settingsRoutes(http: Http, { settings, keybindings, pages }: Set
     if (settings.lookup(key)?.scope === 'remote-machine' && m.local) throw detailed('scope', 400, `${key} applies to remote machines only`);
   };
 
-  // The sections, definitions and values, so the UIs render their forms
-  // without knowing the settings in advance, and which kind of client asks
-  // (which switch of a feature with one per kind of client applies).
+  /** Ensures key exists and belongs to the backend half. */
+  const requireBackendSetting = (key: string) => {
+    const d = settings.lookup(key);
+    if (!d) throw new ConfigFail('unknown', 404, `unknown setting: ${key}`);
+    if (d.owner !== 'backend') throw detailed('owner', 400, `setting belongs to ui: ${key}`);
+  };
+
+  // Backend-owned settings only (may vary per machine).
+  app.get('/api/backend/settings', (c) =>
+    c.json({
+      sections: settings.sections('backend'),
+      definitions: settings.definitions('backend'),
+      ...settings.state('backend'),
+      level: c.var.level,
+      file: settings.path,
+      client: c.var.client,
+    }),
+  );
+
+  app.put('/api/backend/settings', http.mutating('settings.set'), jsonBody(change, { code: 'invalid', limit: 64 << 10 }), (c) => {
+    const { key, value, machine } = c.req.valid('json');
+    Object.assign(c.var.audit, { key, value, machine });
+    requireBackendSetting(key);
+    target(key, machine);
+    settings.set(key, machine, value);
+    return c.json(settings.state('backend'));
+  });
+
+  app.delete('/api/backend/settings', http.mutating('settings.reset'), (c) => {
+    const key = c.req.query('key') ?? '';
+    const machine = c.req.query('machine') ?? '';
+    Object.assign(c.var.audit, { key, machine });
+    requireBackendSetting(key);
+    target(key, machine);
+    settings.reset(key, machine);
+    return c.json(settings.state('backend'));
+  });
+
+  app.delete('/api/backend/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
+    c.var.audit.removed = settings.removeUnknown();
+    return c.json(settings.state('backend'));
+  });
+
+  // Combined settings endpoints: sections, definitions and values for both halves,
+  // kept for existing web UI and all-in-one callers.
   app.get('/api/settings', (c) =>
     c.json({
       sections: settings.sections(),
@@ -76,37 +120,5 @@ export function settingsRoutes(http: Http, { settings, keybindings, pages }: Set
     return c.json(settings.state());
   });
 
-  // The commands, the default bindings, the user's rules and, per
-  // platform, the bindings in effect and their conflicts.
-  app.get('/api/keybindings', (c) =>
-    c.json({
-      sections: SECTIONS,
-      commands: keybindings.commands(),
-      defaults: keybindings.allDefaults(),
-      ...keybindings.state(),
-      level: c.var.level,
-      file: keybindings.path,
-    }),
-  );
-
-  // Replaces the user's rules with the array in the body.
-  app.put(
-    '/api/keybindings',
-    http.mutating('keybindings.set'),
-    jsonBody(z.array(z.unknown()), { code: 'invalid', limit: 256 << 10 }),
-    (c) => {
-      const user = c.req.valid('json');
-      Object.assign(c.var.audit, { rules: user.length });
-      keybindings.setUser(user);
-      return c.json(keybindings.state());
-    },
-  );
-
-  const stops = [
-    settings.onChange(() => pages.broadcast({ t: 'settings', ...settings.state() })),
-    keybindings.onChange(() => pages.broadcast({ t: 'keybindings', ...keybindings.state() })),
-  ];
-  return () => {
-    for (const stop of stops) stop();
-  };
+  return settings.onChange(() => pages.broadcast({ t: 'settings', ...settings.state() }));
 }

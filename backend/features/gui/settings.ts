@@ -22,6 +22,7 @@ export const settings = defineModule({
   sections: [{ id: section, order: 70, advanced: true }],
   settings: {
     [Key.GUI]: bool({
+      owner: 'backend',
       default: true,
       scope: 'remote-machine',
       section,
@@ -31,6 +32,7 @@ export const settings = defineModule({
         'show windows of programs on remote Linux machines: new panes get a virtual display (DISPLAY), Xvfb is fetched in user space when missing; true or false (on or off); also per machine in the UI',
     }),
     [Key.Display]: enumOf([GUIDisplay.Auto, GUIDisplay.Xvfb], {
+      owner: 'backend',
       default: GUIDisplay.Auto,
       scope: 'remote-machine',
       section,
@@ -40,6 +42,7 @@ export const settings = defineModule({
         'the virtual display: auto (Xwayland drawing with a GPU where the machine has one and an Xwayland, so that OpenGL and Vulkan programs render on the GPU; Xvfb elsewhere) or xvfb (always Xvfb); a display changes kind while no program uses it; also per machine in the UI',
     }),
     [Key.GPU]: enumOf([GPUMode.Vglrun, GPUMode.All], {
+      owner: 'backend',
       default: GPUMode.Vglrun,
       scope: 'remote-machine',
       section,
@@ -49,6 +52,7 @@ export const settings = defineModule({
         'OpenGL on machines with VirtualGL: vglrun (programs started with vglrun render on the GPU) or all (every program in new panes runs under VirtualGL); also per machine in the UI',
     }),
     [Key.GPUPick]: bool({
+      owner: 'backend',
       default: false,
       scope: 'remote-machine',
       section,
@@ -58,6 +62,7 @@ export const settings = defineModule({
         "on machines with several NVIDIA GPUs, preload a library into the programs of new panes that leaves a program started with CUDA_VISIBLE_DEVICES only the GPUs it names (indices are rewritten to count among those), so that a Vulkan program can show its window from the chosen GPU instead of only from the driver's first one; true or false; also per machine in the UI",
     }),
     [Key.Video]: bool({
+      owner: 'backend',
       default: true,
       scope: 'remote-machine',
       section,

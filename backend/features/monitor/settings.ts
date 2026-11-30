@@ -9,10 +9,10 @@ export const settings = defineModule({
   settings: {
     /** How often the dashboard popover and the task manager poll metrics
      * and processes while they are shown, in seconds. */
-    'monitor.refreshSeconds': int({ default: 2, min: 1, max: 30, section, order: 10 }),
+    'monitor.refreshSeconds': int({ owner: 'ui', default: 2, min: 1, max: 30, section, order: 10 }),
     /** The status bar shows the system monitor's button. */
-    'monitor.statusBar': bool({ default: true, section, order: 20 }),
+    'monitor.statusBar': bool({ owner: 'ui', default: true, section, order: 20 }),
     /** Ask before the task manager sends a process a signal that ends it. */
-    'monitor.confirmKill': bool({ default: true, section, order: 30 }),
+    'monitor.confirmKill': bool({ owner: 'ui', default: true, section, order: 30 }),
   },
 });

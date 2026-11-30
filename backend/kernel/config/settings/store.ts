@@ -26,6 +26,7 @@ import {
   type Scope,
   type Section,
   type Setting,
+  type SettingOwner,
   type SettingType,
   type SettingValue,
   type ValueOf,
@@ -67,6 +68,7 @@ export interface DefJSON {
   item?: SettingType;
   length?: number;
   options?: string[];
+  owner: SettingOwner;
   scope: Scope;
   section: string;
   group?: string;
@@ -170,6 +172,9 @@ function definitions(modules: readonly Module[]): { sections: Section[]; defs: D
   for (const m of modules) {
     for (const [key, s] of Object.entries(m.settings ?? {})) {
       if (keys.has(key) || key === '' || key.startsWith('[')) throw new Error(`settings: invalid or duplicate key ${key}`);
+      if (s.owner !== 'ui' && s.owner !== 'backend') throw new Error(`settings: ${key}: missing or invalid owner ${String(s.owner)}`);
+      if (s.owner === 'ui' && s.scope !== 'app')
+        throw new Error(`settings: ${key}: UI-owned setting must have scope 'app' (got ${s.scope})`);
       if (index(s.section) < 0) throw new Error(`settings: ${key} is in unknown section ${s.section}`);
       const r = validate(s, s.default);
       if (!r.ok) throw new Error(`settings: ${key}: default ${JSON.stringify(s.default)}: ${r.why}`);
@@ -270,14 +275,17 @@ export class Settings<S extends Defs = Defs> {
     return this as unknown as Settings<T>;
   }
 
-  /** The sections in UI order. */
-  sections(): Section[] {
-    return this.#sections.map((s) => ({ ...s }));
+  /** The sections in UI order (when owner is given, only those with at
+   * least one setting of that owner). */
+  sections(owner?: SettingOwner): Section[] {
+    if (!owner) return this.#sections.map((s) => ({ ...s }));
+    const used = new Set(this.#defs.filter((d) => d.owner === owner).map((d) => d.section));
+    return this.#sections.filter((s) => used.has(s.id)).map((s) => ({ ...s }));
   }
 
-  /** The definitions in UI order. */
-  defs(): readonly Def[] {
-    return this.#defs;
+  /** The definitions in UI order (optionally filtered by owner). */
+  defs(owner?: SettingOwner): readonly Def[] {
+    return owner ? this.#defs.filter((d) => d.owner === owner) : this.#defs;
   }
 
   /** A setting's definition. */
@@ -285,8 +293,8 @@ export class Settings<S extends Defs = Defs> {
     return this.#byKey.get(key);
   }
 
-  /** The definitions for the API, in UI order. */
-  definitions(): DefJSON[] {
+  /** The definitions for the API, in UI order (optionally filtered by owner). */
+  definitions(owner?: SettingOwner): DefJSON[] {
     this.#defsJSON ??= this.#defs.map((d) => ({
       key: d.key,
       type: d.type,
@@ -299,13 +307,15 @@ export class Settings<S extends Defs = Defs> {
       ...(d.item ? { item: d.item } : {}),
       ...(d.length ? { length: d.length } : {}),
       ...(d.options?.length ? { options: [...d.options] } : {}),
+      owner: d.owner,
       scope: d.scope,
       section: d.section,
       ...(d.group ? { group: d.group } : {}),
       order: d.order,
       ...(d.flag ? { flag: d.flag } : {}),
     }));
-    return structuredClone(this.#defsJSON);
+    const list = owner ? this.#defsJSON.filter((d) => d.owner === owner) : this.#defsJSON;
+    return structuredClone(list);
   }
 
   /** Reads the file (a missing one is empty); throws when it cannot be
@@ -424,11 +434,15 @@ export class Settings<S extends Defs = Defs> {
     return () => this.#subs.delete(fn);
   }
 
-  /** The current values (keys sorted) and the file's problems. */
-  state(): State {
+  /** The current values (keys sorted) and the file's problems; when owner
+   * is given, only that owner's settings and their problems (parse errors
+   * apply to both halves; unknown keys and invalid machine blocks belong
+   * to the backend half). */
+  state(owner?: SettingOwner): State {
     const values: Record<string, Value> = {};
     const machines = [...this.#values.machines.keys()].sort(byName);
     for (const d of this.#defsByName) {
+      if (owner && d.owner !== owner) continue;
       const [value, source] = this.#valueFor(d, '');
       const e: Value = { value: clone(value), source };
       if (d.scope !== 'app') {
@@ -440,7 +454,17 @@ export class Settings<S extends Defs = Defs> {
       if (source === 'flag') e.locked = true;
       values[d.key] = e;
     }
-    return { values, problems: this.#problems.map((p) => ({ ...p })) };
+    const problems = owner
+      ? this.#problems
+          .filter((p) => {
+            if (p.code === 'parse') return true;
+            const d = p.key !== undefined ? this.#byKey.get(p.key) : undefined;
+            if (d) return d.owner === owner;
+            return owner === 'backend';
+          })
+          .map((p) => ({ ...p }))
+      : this.#problems.map((p) => ({ ...p }));
+    return { values, problems };
   }
 
   #def(key: string): Def {

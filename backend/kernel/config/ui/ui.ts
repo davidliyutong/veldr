@@ -65,11 +65,11 @@ function themeColors(theme: 'dark' | 'light', base: number): Record<string, Sett
   const c = TOKEN_COLORS[theme];
   const p = `terminal.colors.${theme}.`;
   return {
-    [p + 'foreground']: color({ default: c.foreground, section: 'colors', order: base + 1 }),
-    [p + 'background']: color({ default: c.background, section: 'colors', order: base + 2 }),
-    [p + 'cursor']: color({ default: c.cursor, section: 'colors', order: base + 3 }),
-    [p + 'selection']: color({ default: c.selection, section: 'colors', order: base + 4 }),
-    [p + 'palette']: colorList({ default: [...c.palette], length: 16, section: 'colors', order: base + 5 }),
+    [p + 'foreground']: color({ owner: 'ui', default: c.foreground, section: 'colors', order: base + 1 }),
+    [p + 'background']: color({ owner: 'ui', default: c.background, section: 'colors', order: base + 2 }),
+    [p + 'cursor']: color({ owner: 'ui', default: c.cursor, section: 'colors', order: base + 3 }),
+    [p + 'selection']: color({ owner: 'ui', default: c.selection, section: 'colors', order: base + 4 }),
+    [p + 'palette']: colorList({ owner: 'ui', default: [...c.palette], length: 16, section: 'colors', order: base + 5 }),
   };
 }
 
@@ -86,27 +86,41 @@ export const UI = defineModule({
   settings: {
     // The terminals a page keeps attached while another tab, workspace or
     // machine is shown (the web UI's keptPanes.ts); 0 keeps none.
-    'performance.keptTerminals': int({ default: 12, min: 0, max: MAX_KEPT_TERMINALS, step: 1, section: 'performance', order: 10 }),
+    'performance.keptTerminals': int({
+      owner: 'ui',
+      default: 12,
+      min: 0,
+      max: MAX_KEPT_TERMINALS,
+      step: 1,
+      section: 'performance',
+      order: 10,
+    }),
 
-    'appearance.theme': enumOf(['system', 'light', 'dark'], { default: 'system', section: 'appearance', order: 10 }),
+    'appearance.theme': enumOf(['system', 'light', 'dark'], { owner: 'ui', default: 'system', section: 'appearance', order: 10 }),
     // The accent of the chrome (spec/tokens.json themes); the neutrals are
     // the same in every one.
-    'appearance.colorTheme': enumOf([firstTheme!, ...otherThemes], { default: firstTheme!, section: 'appearance', order: 15 }),
-    'appearance.language': enumOf(['auto', 'en', 'zh-CN'], { default: 'auto', section: 'appearance', order: 20 }),
-    'appearance.uiFontSize': int({ default: 13, min: 11, max: 20, section: 'appearance', order: 30 }),
-    'appearance.uiFontFamily': text({ default: '', section: 'appearance', order: 31 }),
-    'appearance.uiCjkFontFamily': text({ default: '', section: 'appearance', order: 32 }),
+    'appearance.colorTheme': enumOf([firstTheme!, ...otherThemes], { owner: 'ui', default: firstTheme!, section: 'appearance', order: 15 }),
+    'appearance.language': enumOf(['auto', 'en', 'zh-CN'], { owner: 'ui', default: 'auto', section: 'appearance', order: 20 }),
+    'appearance.uiFontSize': int({ owner: 'ui', default: 13, min: 11, max: 20, section: 'appearance', order: 30 }),
+    'appearance.uiFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 31 }),
+    'appearance.uiCjkFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 32 }),
     // The desktop app's windows, terminals included, in percent: its shell
     // applies it; browsers zoom pages themselves.
-    'window.zoom': int({ default: 100, min: MIN_ZOOM, max: MAX_ZOOM, step: 10, section: 'appearance', order: 35 }),
+    'window.zoom': int({ owner: 'ui', default: 100, min: MIN_ZOOM, max: MAX_ZOOM, step: 10, section: 'appearance', order: 35 }),
     // The desktop app's windows: their own opaque background, or a material
     // of the system the shell draws behind the page (spec/tokens.json
     // materials: macOS vibrancy, Windows 11 acrylic), which the terminals'
     // background lets through as much as the opacity, in percent, says and
     // the chrome more. Browsers, Linux and older Windows show the opaque
     // background.
-    'window.material': enumOf([firstMaterial!, ...otherMaterials], { default: firstMaterial!, section: 'appearance', order: 36 }),
+    'window.material': enumOf([firstMaterial!, ...otherMaterials], {
+      owner: 'ui',
+      default: firstMaterial!,
+      section: 'appearance',
+      order: 36,
+    }),
     'window.opacity': int({
+      owner: 'ui',
       default: 80,
       min: MIN_WINDOW_OPACITY,
       max: MAX_WINDOW_OPACITY,
@@ -117,28 +131,59 @@ export const UI = defineModule({
 
     // How long a close of a pane, tab or workspace can be undone, in
     // seconds (the web UI's Undo Close).
-    'layout.undoClose': int({ default: 5, min: MIN_UNDO_CLOSE, max: MAX_UNDO_CLOSE, step: 1, section: 'layout', order: 10 }),
+    'layout.undoClose': int({ owner: 'ui', default: 5, min: MIN_UNDO_CLOSE, max: MAX_UNDO_CLOSE, step: 1, section: 'layout', order: 10 }),
     // Which way a swipe with Cmd held (Alt on Windows and Linux) goes
     // through the sidebar's tools or, over the left sidebar, the workspaces
     // (up and down) and the tabs (left and right), the web UI's swipe.ts: "standard" picks the next one where a
     // page would scroll down or right, "reversed" the one before; "auto" is
     // standard on macOS and reversed on Windows and Linux, a value every
     // client of the hub can share.
-    'layout.swipeTools': enumOf(['auto', 'standard', 'reversed'], { default: 'auto', section: 'layout', order: 20 }),
-    'layout.swipeTabs': enumOf(['auto', 'standard', 'reversed'], { default: 'auto', section: 'layout', order: 30 }),
+    'layout.swipeTools': enumOf(['auto', 'standard', 'reversed'], { owner: 'ui', default: 'auto', section: 'layout', order: 20 }),
+    'layout.swipeTabs': enumOf(['auto', 'standard', 'reversed'], { owner: 'ui', default: 'auto', section: 'layout', order: 30 }),
 
-    'terminal.fontFamily': text({ default: '', section: 'terminal', group: 'text', order: 10 }),
-    'terminal.cjkFontFamily': text({ default: '', section: 'terminal', group: 'text', order: 15 }),
-    'terminal.fontSize': number({ default: 13, min: 6, max: 40, step: 1, section: 'terminal', group: 'text', order: 20 }),
-    'terminal.fontWeight': enumOf(['regular', 'medium'], { default: 'regular', section: 'terminal', group: 'text', order: 30 }),
-    'terminal.lineHeight': number({ default: 1.05, min: 0.8, max: 2, step: 0.05, section: 'terminal', group: 'text', order: 40 }),
+    'terminal.fontFamily': text({ owner: 'ui', default: '', section: 'terminal', group: 'text', order: 10 }),
+    'terminal.cjkFontFamily': text({ owner: 'ui', default: '', section: 'terminal', group: 'text', order: 15 }),
+    'terminal.fontSize': number({ owner: 'ui', default: 13, min: 6, max: 40, step: 1, section: 'terminal', group: 'text', order: 20 }),
+    'terminal.fontWeight': enumOf(['regular', 'medium'], {
+      owner: 'ui',
+      default: 'regular',
+      section: 'terminal',
+      group: 'text',
+      order: 30,
+    }),
+    'terminal.lineHeight': number({
+      owner: 'ui',
+      default: 1.05,
+      min: 0.8,
+      max: 2,
+      step: 0.05,
+      section: 'terminal',
+      group: 'text',
+      order: 40,
+    }),
     // A thin bar by default, as text fields and editors show it; programs
     // may ask for another shape (DECSCUSR).
-    'terminal.cursorStyle': enumOf(['block', 'bar', 'underline'], { default: 'bar', section: 'terminal', group: 'cursor', order: 50 }),
+    'terminal.cursorStyle': enumOf(['block', 'bar', 'underline'], {
+      owner: 'ui',
+      default: 'bar',
+      section: 'terminal',
+      group: 'cursor',
+      order: 50,
+    }),
     // The bar's and the underline's thickness, in CSS pixels.
-    'terminal.cursorWidth': number({ default: 1, min: 0.5, max: 4, step: 0.5, section: 'terminal', group: 'cursor', order: 55 }),
-    'terminal.cursorBlink': bool({ default: true, section: 'terminal', group: 'cursor', order: 60 }),
+    'terminal.cursorWidth': number({
+      owner: 'ui',
+      default: 1,
+      min: 0.5,
+      max: 4,
+      step: 0.5,
+      section: 'terminal',
+      group: 'cursor',
+      order: 55,
+    }),
+    'terminal.cursorBlink': bool({ owner: 'ui', default: true, section: 'terminal', group: 'cursor', order: 60 }),
     'terminal.scrollback': int({
+      owner: 'ui',
       default: 10000,
       min: 0,
       max: MAX_SCROLLBACK,
@@ -147,28 +192,40 @@ export const UI = defineModule({
       group: 'behavior',
       order: 70,
     }),
-    'terminal.bell': enumOf(['none', 'sound', 'visual'], { default: 'visual', section: 'terminal', group: 'behavior', order: 80 }),
-    'terminal.optionIsMeta': bool({ default: false, section: 'terminal', group: 'behavior', order: 90 }),
+    'terminal.bell': enumOf(['none', 'sound', 'visual'], {
+      owner: 'ui',
+      default: 'visual',
+      section: 'terminal',
+      group: 'behavior',
+      order: 80,
+    }),
+    'terminal.optionIsMeta': bool({ owner: 'ui', default: false, section: 'terminal', group: 'behavior', order: 90 }),
     // LaTeX formulas in panes shown rendered under the pointer.
-    'terminal.mathHover': bool({ default: true, section: 'terminal', group: 'behavior', order: 100 }),
-    [SSH_ENV]: bool({ default: true, scope: 'remote-machine', section: 'terminal', group: 'behavior', order: 105 }),
-    'terminal.copyOnSelect': bool({ default: false, section: 'terminal', group: 'clipboard', order: 110 }),
+    'terminal.mathHover': bool({ owner: 'ui', default: true, section: 'terminal', group: 'behavior', order: 100 }),
+    [SSH_ENV]: bool({ owner: 'backend', default: true, scope: 'remote-machine', section: 'terminal', group: 'behavior', order: 105 }),
+    'terminal.copyOnSelect': bool({ owner: 'ui', default: false, section: 'terminal', group: 'clipboard', order: 110 }),
     // What a program's clipboard write (OSC 52) does.
-    'terminal.programClipboard': enumOf(['auto', 'ask', 'off'], { default: 'auto', section: 'terminal', group: 'clipboard', order: 120 }),
+    'terminal.programClipboard': enumOf(['auto', 'ask', 'off'], {
+      owner: 'ui',
+      default: 'auto',
+      section: 'terminal',
+      group: 'clipboard',
+      order: 120,
+    }),
 
     // Terminal colors: a scheme per theme, then the user's own colors,
     // which replace the scheme's.
-    'terminal.colorScheme.dark': enumOf(SCHEMES, { default: 'default', section: 'colors', order: 10 }),
-    'terminal.colorScheme.light': enumOf(SCHEMES, { default: 'default', section: 'colors', order: 20 }),
-    'terminal.boldIsBright': bool({ default: false, section: 'colors', order: 30 }),
+    'terminal.colorScheme.dark': enumOf(SCHEMES, { owner: 'ui', default: 'default', section: 'colors', order: 10 }),
+    'terminal.colorScheme.light': enumOf(SCHEMES, { owner: 'ui', default: 'default', section: 'colors', order: 20 }),
+    'terminal.boldIsBright': bool({ owner: 'ui', default: false, section: 'colors', order: 30 }),
     ...themeColors('dark', 100),
     ...themeColors('light', 200),
 
     // Sounds, the system's notifications and the badge, each on by
     // default, with droid silent (sounds only).
-    'notifications.sound': bool({ default: true, section: 'notifications', order: 10 }),
-    'notifications.system': bool({ default: true, section: 'notifications', order: 20 }),
-    'notifications.badge': bool({ default: true, section: 'notifications', order: 30 }),
-    'notifications.mutedAgents': stringList({ default: ['droid'], options: AGENTS, section: 'notifications', order: 40 }),
+    'notifications.sound': bool({ owner: 'ui', default: true, section: 'notifications', order: 10 }),
+    'notifications.system': bool({ owner: 'ui', default: true, section: 'notifications', order: 20 }),
+    'notifications.badge': bool({ owner: 'ui', default: true, section: 'notifications', order: 30 }),
+    'notifications.mutedAgents': stringList({ owner: 'ui', default: ['droid'], options: AGENTS, section: 'notifications', order: 40 }),
   },
 });
