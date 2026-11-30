@@ -25,7 +25,7 @@ import {
 } from '../../web/src/host/contract';
 import { setUpFrame } from './frames';
 import { materialsFor } from './material';
-import { APP_ORIGIN } from './origin';
+import { APP_ORIGIN, isRemoteHubOrigin } from './origin';
 import { MAC_TITLEBAR_INSET, MAC_TITLEBAR_MIN_HEIGHT, MAC_TITLEBAR_TOP_SPACE } from './titlebar';
 
 /** The system's version (sandboxed preloads have process.getSystemVersion). */
@@ -202,6 +202,22 @@ const shared = {
     unlock: (nonce: string) => invokeValidated('vault.unlock', nonce),
     enroll: (nonce: string) => invokeValidated('vault.enroll', nonce),
   },
+  hubs: {
+    list: () => invokeVoid('hubs.list'),
+    pairSsh: (args: EndpointParams<'hubs.pairSsh'>) => invokeValidated('hubs.pairSsh', args),
+    remove: (hubId: string) => invokeValidated('hubs.remove', hubId),
+    switchWindowHub: (hubId: string) => invokeValidated('hubs.switchWindowHub', hubId),
+    reconnect: (hubId: string) => invokeValidated('hubs.reconnect', hubId),
+    setNotifications: (args: EndpointParams<'hubs.setNotifications'>) => invokeValidated('hubs.setNotifications', args),
+    onStatus: (fn: (ev: EndpointParams<'hubs.status'>) => void) => listenEndpoint('hubs.status', fn),
+  },
+  forwards: {
+    open: (args: EndpointParams<'forwards.open'>) => invokeValidated('forwards.open', args),
+    set: (args: EndpointParams<'forwards.set'>) => invokeValidated('forwards.set', args),
+    stop: (args: EndpointParams<'forwards.stop'>) => invokeValidated('forwards.stop', args),
+    list: () => invokeVoid('forwards.list'),
+    onChanged: (fn: (ev: EndpointParams<'forwards.changed'>) => void) => listenEndpoint('forwards.changed', fn),
+  },
 };
 
 export type { DetachedDesktopShell };
@@ -240,6 +256,7 @@ export function desktopShellFor(
       browser: shared.browser,
       profiles: shared.profilesDetached,
       vscode: shared.vscode,
+      ...(permits('forwards.list') && { forwards: shared.forwards }),
       materials,
     };
   }
@@ -257,6 +274,8 @@ export function desktopShellFor(
     browser: shared.browser,
     profiles: shared.profilesMain,
     vscode: shared.vscode,
+    ...(permits('hubs.list') && { hubs: shared.hubs }),
+    ...(permits('forwards.list') && { forwards: shared.forwards }),
     metrics: shared.metrics,
     notifications: shared.notifications,
     verifyUser: shared.verifyUser,
@@ -287,8 +306,15 @@ export function desktopShellFor(
   };
 }
 
-// The shell's bridge is the app window's top frame's (exact APP_ORIGIN only),
-// never its subframes' or isolated VS Code views'.
+// The shell's bridge is the app window's top frame's (exact APP_ORIGIN or a
+// remote hub origin `https://<hubId>.hub.<slug>.localhost`), never its
+// subframes' or isolated VS Code views'.
 const isDetachedPage = location.pathname === '/window/tab' || location.pathname === '/window/tab/';
-if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && self.origin === APP_ORIGIN && window.top === window)
-  contextBridge.exposeInMainWorld('desktopShell', desktopShellFor(process.platform, isDetachedPage));
+const isLocalApp = self.origin === APP_ORIGIN;
+const isRemoteApp = !isLocalApp && isRemoteHubOrigin(self.origin);
+if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && (isLocalApp || isRemoteApp) && window.top === window) {
+  contextBridge.exposeInMainWorld(
+    'desktopShell',
+    desktopShellFor(process.platform, isDetachedPage, undefined, isRemoteApp ? 'remote' : 'local'),
+  );
+}

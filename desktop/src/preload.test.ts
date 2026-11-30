@@ -10,6 +10,7 @@ const shell = exposed.desktopShell as DesktopShell;
 const common = [
   'answerClose',
   'browser',
+  'hubs',
   'materials',
   'metrics',
   'mode',
@@ -26,11 +27,41 @@ const common = [
   'windows',
 ];
 
+const remoteCommon = [
+  'answerClose',
+  'browser',
+  'forwards',
+  'hubs',
+  'materials',
+  'metrics',
+  'mode',
+  'notifications',
+  'onCloseRequest',
+  'onCommand',
+  'pathForFile',
+  'profiles',
+  'setDisabledCommands',
+  'setUnsaved',
+  'verifyUser',
+  'vscode',
+  'windows',
+];
+
 test('the page gets its channels and the desktopShell bridge, with these functions', () => {
   assert.deepEqual(Object.keys(exposed), ['desktopChannels', 'desktopShell']);
   assert.deepEqual(Object.keys(shell).sort(), process.platform === 'darwin' ? [...common, 'haptic', 'privacy', 'titlebar'].sort() : common);
   assert.deepEqual(Object.keys(desktopShellFor('darwin')).sort(), [...common, 'haptic', 'privacy', 'titlebar'].sort());
   for (const platform of ['win32', 'linux']) assert.deepEqual(Object.keys(desktopShellFor(platform)).sort(), common);
+
+  // Remote mode disables local-only folderQueue (onOpenFolders) & fullDiskAccess (privacy),
+  // exposes remote loopback forwards, and keeps hubs + verifyUser.
+  assert.deepEqual(
+    Object.keys(desktopShellFor('darwin', false, '15.5.0', 'remote')).sort(),
+    [...remoteCommon, 'haptic', 'titlebar'].sort(),
+  );
+  for (const platform of ['win32', 'linux']) {
+    assert.deepEqual(Object.keys(desktopShellFor(platform, false, '6.8.0', 'remote')).sort(), remoteCommon);
+  }
 });
 
 // The materials the page may let through are those the shell draws on the

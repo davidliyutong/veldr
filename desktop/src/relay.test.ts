@@ -3,7 +3,9 @@ import { createECDH, hkdfSync } from 'node:crypto';
 import test from 'node:test';
 import kek from '../../spec/vectors/vault-unlock/kek.json';
 import vectors from '../../spec/vectors/vault-unlock/relay.json';
+import { deriveSessionVerifyKey } from '../../backend/shared/proto/hublink/index';
 import { fromBase64url, openRelay, relayAD, relayKey, sealRelay, type RelayPurpose } from './relay';
+import { proofMac, type Purpose } from './verify';
 
 const b = (s: string) => Buffer.from(s, 'base64url');
 
@@ -83,4 +85,31 @@ test('base64url is read only unpadded, in its own alphabet, canonical and bounde
   assert.deepEqual(fromBase64url('AQID', 3), Buffer.from([1, 2, 3]));
   assert.equal(fromBase64url('AQIDBA', 3), null);
   assert.equal(fromBase64url('A'.repeat(1000), 3), null);
+});
+
+test('remote hublink session-derived verifyKey, proofs, and relays match the shared vectors', () => {
+  const sd = vectors.sessionDerived;
+  const h = new Uint8Array(Buffer.from(sd.handshakeHashHex, 'hex'));
+  const derivedVerifyKey = deriveSessionVerifyKey(h);
+  assert.equal(derivedVerifyKey, sd.verifyKey);
+
+  const key = relayKey(derivedVerifyKey);
+  assert.equal(key.toString('base64url'), sd.relayKey);
+
+  for (const p of sd.proofs) {
+    const raw = p.purpose as { for: Purpose['for']; request?: string; answer?: 'once' | 'always' };
+    const purpose: Purpose =
+      raw.for === 'reveal' || raw.for === 'change'
+        ? { for: raw.for, name: raw.request }
+        : raw.for === 'answer'
+          ? { for: 'answer', request: { id: raw.request ?? '', machine: '', target: '', tool: '', names: [] }, answer: raw.answer }
+          : { for: raw.for };
+    assert.equal(proofMac(derivedVerifyKey, p.nonce, purpose), p.mac);
+  }
+  for (const r of sd.relays) {
+    const purpose = r.purpose as RelayPurpose;
+    assert.equal(relayAD(purpose, r.nonce, r.id).toString('utf8'), r.ad);
+    assert.equal(openRelay(key, purpose, r.nonce, r.id, r.relay)?.toString('utf8'), r.plaintext);
+    assert.equal(sealRelay(key, purpose, r.nonce, r.id, Buffer.from(r.plaintext, 'utf8'), b(r.iv)), r.relay);
+  }
 });

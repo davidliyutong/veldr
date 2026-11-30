@@ -1,0 +1,372 @@
+/* Hub switcher popover, remote disconnect banner & Settings › Paired Devices. */
+
+.hub-switcher {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding: 0 8px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.hub-switcher-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 5px);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.hub-switcher-btn .hub-switcher-name {
+  flex: 1;
+  text-align: left;
+}
+
+.hub-switcher-btn:hover,
+.hub-switcher-btn[aria-expanded='true'] {
+  background: var(--bg-2);
+  border-color: var(--line);
+}
+
+.hub-switcher-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--fg-mute);
+  flex-shrink: 0;
+}
+
+.hub-switcher-dot.state-local,
+.hub-switcher-dot.state-connected {
+  background: var(--ok, #3fb950);
+}
+
+.hub-switcher-dot.state-connecting,
+.hub-switcher-dot.state-pairing {
+  background: var(--warn, #d29922);
+}
+
+.hub-switcher-dot.state-disconnected,
+.hub-switcher-dot.state-revoked,
+.hub-switcher-dot.state-upgrade_required,
+.hub-switcher-dot.state-unsupported_address,
+.hub-switcher-dot.state-key_mismatch,
+.hub-switcher-dot.state-error {
+  background: var(--err, #e5534b);
+}
+
+.hub-switcher-build {
+  color: var(--fg-mute);
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+}
+
+.hub-switcher-popover {
+  position: fixed;
+  top: calc(var(--h-header, 38px) + 34px);
+  left: 8px;
+  z-index: 950;
+  width: min(380px, calc(100vw - 16px));
+  max-height: min(520px, calc(100vh - var(--h-header, 38px) - 56px));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-1);
+  color: var(--fg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.hub-switcher-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hub-switcher-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.hub-switcher-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hub-switcher-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.hub-switcher-row.active {
+  border-color: var(--accent);
+}
+
+.hub-switcher-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hub-switcher-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+}
+
+.hub-switcher-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.hub-switcher-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-switcher-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--fg-mute);
+}
+
+.hub-switcher-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hub-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--fg);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.hub-badge.warn {
+  border-color: var(--warn, #d29922);
+  color: var(--warn, #d29922);
+}
+
+.hub-badge.err {
+  border-color: var(--err, #e5534b);
+  color: var(--err, #e5534b);
+}
+
+.hub-badge.ok {
+  border-color: var(--ok, #3fb950);
+  color: var(--ok, #3fb950);
+}
+
+.hub-pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.hub-pair-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hub-pair-field label {
+  font-size: 11px;
+  color: var(--fg-mute);
+}
+
+.hub-pair-field input {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.hub-pair-stderr,
+.remote-banner-stderr {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg-mute);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow: auto;
+}
+
+/* ---------- Remote disconnect / status banner ---------- */
+.remote-banner {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 900;
+  width: min(560px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--err, #e5534b);
+  border-radius: 8px;
+  background: var(--bg-1);
+  color: var(--fg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.remote-banner.warn {
+  border-color: var(--warn, #d29922);
+}
+
+.remote-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.remote-banner-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+}
+
+.remote-banner-title {
+  font-weight: 600;
+}
+
+.remote-banner-detail {
+  color: var(--fg-mute);
+  margin-top: 2px;
+}
+
+.remote-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ---------- Settings › Paired Devices ---------- */
+.devices-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.devices-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg-1);
+}
+
+.devices-identity-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.devices-mono {
+  font-family: var(--font-mono, monospace);
+  word-break: break-all;
+}
+
+.devices-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.devices-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.devices-section-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.devices-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.devices-table th,
+.devices-table td {
+  padding: 7px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+
+.devices-table th {
+  font-weight: 500;
+  color: var(--fg-mute);
+}
+
+.devices-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}

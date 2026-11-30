@@ -77,7 +77,7 @@ import { DEFAULT_MATERIAL, materialsFor, TRANSPARENT, windowMaterial } from './m
 import { hapticPath, hapticsFor, loadHaptic } from './haptics';
 import { menuCommands, menuTemplate, parseDisabled, type Binding } from './menu';
 import { createNotifications } from './notifications';
-import { APP_ORIGIN } from './origin';
+import { APP_ORIGIN, parseRemoteHubOrigin, remoteHubOrigin, remoteHubPartition } from './origin';
 import { APP_ID, hubResources, foldersOf, keyPlatform, quitsWithLastWindow, type Platform } from './platform';
 import {
   allowPermission,
@@ -89,6 +89,7 @@ import {
   hostResolver,
   isExternal,
   isInternal,
+  isTrustedTopFrame,
   mainWindowPreferences,
 } from './policy';
 import {
@@ -99,7 +100,11 @@ import {
   resolveDevMode,
   watchBackendSources,
 } from './devMode';
-import { serveApp } from './protocol';
+import { formatRemoteAgentNotification, isKnownAddressKind, RemoteHubManager } from './hubs';
+import { serveApp, serveRemoteHub, windowChannelHead } from './protocol';
+import { RemoteForwardsManager } from './remoteForwards';
+import { RemoteWindowRouter } from './remoteRouter';
+import { RemoteVaultRouter } from './remoteVault';
 import { bundleOf, privacyActions, terminalCoreExecutable } from './privacy';
 import { sameBindings, startupGate, type StartupGate } from './startup';
 import { macTrafficLightPosition, windowFrameOptions } from './titlebar';
@@ -156,8 +161,15 @@ let browserHost: BrowserHost | undefined;
 let browserCdp: BrowserCdpController | undefined;
 let desktopBrowserBridge: DesktopBrowserBridge | undefined;
 let vscodeHost: VscodeHost | undefined;
+let remoteHubs: RemoteHubManager | undefined;
+let remoteForwards: RemoteForwardsManager | undefined;
+let remoteVault: RemoteVaultRouter | undefined;
+let devViteOrigin: string | undefined;
+const remoteRouters = new Map<string, RemoteWindowRouter>();
 const managedBrowserSessions = new WeakSet<Session>();
 const managedVscodeSessions = new WeakSet<Session>();
+const configuredHubSessions = new WeakSet<Session>();
+const sessionOrigins = new WeakMap<Session, { origin: string; partition: string }>();
 const rawViews = new WeakMap<object, WebContentsView>();
 const windowAdapters = new WeakMap<BrowserWindow, BrowserHostWindowLike & VscodeHostWindowLike>();
 const browserSessionAdapters = new WeakMap<Session, BrowserSessionLike>();
@@ -166,10 +178,13 @@ const browserContentsAdapters = new WeakMap<WebContents, BrowserWebContentsLike>
 const vscodeContentsAdapters = new WeakMap<WebContents, VscodeWebContentsLike>();
 
 let mainWindow: BrowserWindow | undefined;
+let mainHubId: string = DEFAULT_LOCAL_HUB_ID;
+let switchingMainWindow = false;
 // The main window's page asks about unsaved changes before it closes.
 let guard: CloseGuard | undefined;
 interface DetachedEntry {
   key: string;
+  hubId: string;
   win: BrowserWindow;
   guard: CloseGuard;
   docking: boolean;
@@ -180,6 +195,133 @@ const detachedWindows = new Map<string, DetachedEntry>();
 
 const MAIN_WINDOW_ID = 'main';
 const detachedWindowId = (key: string) => `detached:${key}`;
+
+function windowOriginFor(hubId: string): string {
+  return hubId === DEFAULT_LOCAL_HUB_ID ? origin : remoteHubOrigin(hubId);
+}
+
+function windowPartitionFor(hubId: string): string {
+  return hubId === DEFAULT_LOCAL_HUB_ID ? APP_PARTITION : remoteHubPartition(hubId);
+}
+
+function windowModeFor(hubId: string): 'local' | 'remote' {
+  return hubId === DEFAULT_LOCAL_HUB_ID ? 'local' : 'remote';
+}
+
+function hubIdOf(ctx: ResolvedIpcSender<DetachedEntry>): string {
+  return ctx.window === 'detached' && ctx.detached ? ctx.detached.hubId : mainHubId;
+}
+
+function installWindowPermissions(ses: Session, winOrigin: string): void {
+  ses.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const ok = allowPermission(permission, details.requestingUrl, contents.getURL(), winOrigin, details);
+    if (!ok) {
+      callback(false);
+      return;
+    }
+    if (permission === 'media' && platform === 'darwin') {
+      void systemPreferences
+        .askForMediaAccess('microphone')
+        .then((granted) => callback(granted))
+        .catch(() => callback(false));
+      return;
+    }
+    callback(true);
+  });
+  ses.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+    return allowPermission(permission, details.requestingUrl || requestingOrigin, contents?.getURL() || '', winOrigin, details);
+  });
+}
+
+function ensureRemoteHubRouter(hubId: string): RemoteWindowRouter | undefined {
+  if (!hub || !remoteHubs || hubId === DEFAULT_LOCAL_HUB_ID) return undefined;
+  let router = remoteRouters.get(hubId);
+  if (!router) {
+    router = new RemoteWindowRouter({
+      hubId,
+      localHub: hub,
+      remote: remoteHubs,
+      portOf: (end) => electronPort(end as ElectronPort),
+    });
+    remoteRouters.set(hubId, router);
+  }
+  const part = remoteHubPartition(hubId);
+  const ses = session.fromPartition(part);
+  if (!configuredHubSessions.has(ses)) {
+    configuredHubSessions.add(ses);
+    const hubOrigin = remoteHubOrigin(hubId);
+    sessionOrigins.set(ses, { origin: hubOrigin, partition: part });
+    serveRemoteHub(ses, router, hubOrigin, devViteOrigin ? { devProxy: createViteProxy(devViteOrigin) } : undefined);
+    installWindowPermissions(ses, hubOrigin);
+  }
+  return router;
+}
+
+function broadcastHubStatus(ev: Parameters<NonNullable<ConstructorParameters<typeof RemoteHubManager>[0]['onStatus']>>[0]): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channels.hubsStatus, { ...ev, activeHubId: mainHubId });
+  }
+}
+
+function broadcastForwardsChanged(
+  ev: Parameters<NonNullable<ConstructorParameters<typeof RemoteForwardsManager>[0]['onChanged']>>[0],
+): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && mainHubId === ev.hubId) {
+    mainWindow.webContents.send(channels.forwardsChanged, ev);
+  }
+  for (const entry of detachedWindows.values()) {
+    if (!entry.win.isDestroyed() && !entry.win.webContents.isDestroyed() && entry.hubId === ev.hubId) {
+      entry.win.webContents.send(channels.forwardsChanged, ev);
+    }
+  }
+}
+
+function switchMainWindowHub(targetHubId: string): boolean {
+  if (!serving || quitting || reportingError) return false;
+  if (targetHubId !== DEFAULT_LOCAL_HUB_ID) {
+    const rec = remoteHubs?.store.get(targetHubId);
+    if (!rec || !isKnownAddressKind(rec.address)) return false;
+    ensureRemoteHubRouter(targetHubId);
+  }
+  if (targetHubId === mainHubId && mainWindow && !mainWindow.isDestroyed()) return true;
+
+  // Close detached windows belonging to the previous Hub before switching partitions.
+  for (const entry of [...detachedWindows.values()]) {
+    if (!entry.win.isDestroyed()) entry.win.destroy();
+  }
+  const prevWin = mainWindow;
+  const prevBounds = prevWin && !prevWin.isDestroyed() ? prevWin.getBounds() : undefined;
+  const prevMax = prevWin && !prevWin.isDestroyed() ? prevWin.isMaximized() : false;
+
+  // Release native views and session attachment owned by the previous main window
+  // before overwriting `mainWindow` with the new partition's window.
+  browserHost?.destroyWindow(MAIN_WINDOW_ID);
+  vscodeHost?.destroyWindow(MAIN_WINDOW_ID);
+  folders.takenBy(undefined);
+  notifications.takenBy(undefined);
+  notifications.setBadgeCount(0);
+  remoteHubs?.detachWindow(MAIN_WINDOW_ID);
+
+  mainHubId = targetHubId;
+  if (targetHubId !== DEFAULT_LOCAL_HUB_ID) {
+    remoteHubs?.attachWindow(MAIN_WINDOW_ID, targetHubId);
+  }
+
+  switchingMainWindow = true;
+  try {
+    createWindow({ bounds: prevBounds, maximized: prevMax });
+  } finally {
+    switchingMainWindow = false;
+  }
+  // Destroy the replaced window on the next turn so an active `ipcMain.handle`
+  // (`hubs.switchWindowHub`) resolves cleanly back to the caller first.
+  if (prevWin && !prevWin.isDestroyed()) {
+    setImmediate(() => {
+      if (!prevWin.isDestroyed()) prevWin.destroy();
+    });
+  }
+  return true;
+}
 
 function windowIdOf(ctx: ResolvedIpcSender<DetachedEntry>): string {
   return ctx.window === 'detached' && ctx.detached ? detachedWindowId(ctx.detached.key) : MAIN_WINDOW_ID;
@@ -505,6 +647,8 @@ async function fail(error: unknown) {
   stopFollowing();
   desktopBrowserBridge?.dispose();
   browserCdp?.dispose();
+  remoteForwards?.closeAll();
+  remoteHubs?.dispose();
   browserHost?.dispose();
   vscodeHost?.dispose();
   if (!serving && mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
@@ -529,20 +673,24 @@ function openExternal(url: string) {
 // own stricter handlers in browserHost.ts / vscodeHost.ts.
 app.on('web-contents-created', (_event, contents) => {
   if (managedBrowserSessions.has(contents.session) || managedVscodeSessions.has(contents.session)) return;
+  const info = sessionOrigins.get(contents.session) ?? { origin, partition: APP_PARTITION };
   contents.on('will-navigate', (event, url) => {
-    if (!isInternal(url, origin)) {
+    if (!isInternal(url, info.origin)) {
       event.preventDefault();
       openExternal(url);
     }
   });
   contents.on('will-redirect', (event, url, _inPlace, isMainFrame) => {
-    if (isMainFrame && !isInternal(url, origin)) event.preventDefault();
+    if (isMainFrame && !isInternal(url, info.origin)) event.preventDefault();
   });
   contents.setWindowOpenHandler(({ url }) => {
     // The app's other windows (program windows, standalone windows): its
     // session, and the channels to the hub in each frame.
-    if (isInternal(url, origin)) {
-      return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: appWindowPreferences(join(__dirname, 'frames.cjs')) } };
+    if (isInternal(url, info.origin)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: { webPreferences: appWindowPreferences(join(__dirname, 'frames.cjs'), info.partition) },
+      };
     }
     openExternal(url);
     return { action: 'deny' };
@@ -671,10 +819,13 @@ const ipc = createIpcRouter<DetachedEntry>(ipcMain, {
   platform,
   resolveWindow(sender) {
     if (mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents) {
-      return { window: 'main', mode: 'local' };
+      return { window: 'main', mode: windowModeFor(mainHubId) };
     }
     const det = detachedForContents(sender as WebContents);
-    return det ? { window: 'detached', mode: 'local', detached: det } : undefined;
+    return det ? { window: 'detached', mode: windowModeFor(det.hubId), detached: det } : undefined;
+  },
+  allowOrigin(frame, mainFrame, resolved) {
+    return isTrustedTopFrame(frame, mainFrame, windowOriginFor(hubIdOf(resolved)));
   },
 });
 
@@ -693,7 +844,7 @@ ipc.on('closeConfirm.answer', (ctx, value) => {
   else ctx.detached?.guard.answer(value);
 });
 
-ipc.handle('windows.openTab', (_ctx, req) => openDetachedTabWindow(req));
+ipc.handle('windows.openTab', (ctx, req) => openDetachedTabWindow(req, hubIdOf(ctx)));
 
 ipc.on('windows.focusMain', (ctx) => {
   const det = ctx.detached;
@@ -785,15 +936,25 @@ ipc.handle('metrics.sample', () =>
   })),
 );
 
-// The system's prompt for the variable vault (verify.ts). The verifier
-// exists once the hub runs, with the key of this launch, which only this
-// process holds.
+// The system's prompt for the variable vault (verify.ts, remoteVault.ts).
+// Local mode uses the launch stdio-hello verify key; remote mode derives the
+// verify key from the active hublink Noise IK handshake hash per session.
 let verify: Verifier | undefined;
-ipc.handle('vault.available', async () => (verify ? await verify.available() : null));
-ipc.handle('vault.prove', async (_ctx, nonce) => (verify ? await verify.prove(nonce) : null));
-ipc.handle('vault.canUnlock', async () => (verify ? await verify.canUnlock() : false));
-ipc.handle('vault.unlock', async (_ctx, nonce) => (verify ? await verify.unlock(nonce) : null));
-ipc.handle('vault.enroll', async (_ctx, nonce) => (verify ? await verify.enroll(nonce) : null));
+ipc.handle('vault.available', async (ctx) =>
+  remoteVault ? await remoteVault.available(hubIdOf(ctx)) : verify ? await verify.available() : null,
+);
+ipc.handle('vault.prove', async (ctx, nonce) =>
+  remoteVault ? await remoteVault.prove(hubIdOf(ctx), nonce) : verify ? await verify.prove(nonce) : null,
+);
+ipc.handle('vault.canUnlock', async (ctx) =>
+  remoteVault ? await remoteVault.canUnlock(hubIdOf(ctx)) : verify ? await verify.canUnlock() : false,
+);
+ipc.handle('vault.unlock', async (ctx, nonce) =>
+  remoteVault ? await remoteVault.unlock(hubIdOf(ctx), nonce) : verify ? await verify.unlock(nonce) : null,
+);
+ipc.handle('vault.enroll', async (ctx, nonce) =>
+  remoteVault ? await remoteVault.enroll(hubIdOf(ctx), nonce) : verify ? await verify.enroll(nonce) : null,
+);
 
 // Native browser WebContentsView endpoints (browserHost.ts)
 ipc.handle('browser.create', (ctx, opts) =>
@@ -823,8 +984,10 @@ ipc.handle('profiles.deletePartition', async (_ctx, profileId) =>
 );
 ipc.handle('profiles.sync', async () => (profileWhitelist ? await profileWhitelist.sync() : { ok: false, profiles: [] }));
 
-// Isolated-origin VS Code WebContentsView endpoints (vscodeHost.ts)
-ipc.handle('vscode.open', (ctx, opts) => (vscodeHost ? vscodeHost.open(windowIdOf(ctx), opts) : false));
+// Isolated-origin VS Code WebContentsView endpoints (vscodeHost.ts):
+// strictly bind each view to the calling window's active hubId so remote
+// windows route VS Code panes over their remote hublink session only.
+ipc.handle('vscode.open', (ctx, opts) => (vscodeHost ? vscodeHost.open(windowIdOf(ctx), { ...opts, hubId: hubIdOf(ctx) }) : false));
 ipc.on('vscode.place', (ctx, { viewId, rect }) => vscodeHost?.place(windowIdOf(ctx), viewId, rect));
 ipc.on('vscode.destroy', (ctx, viewId) => vscodeHost?.destroy(windowIdOf(ctx), viewId));
 ipc.on('vscode.focus', (ctx, viewId) => vscodeHost?.focus(windowIdOf(ctx), viewId));
@@ -832,6 +995,32 @@ ipc.handle('vscode.reparent', (ctx, { viewId, target }) => {
   const caller = windowIdOf(ctx);
   return vscodeHost ? vscodeHost.reparent(caller, viewId, resolveTargetWindowId(caller, target)) : false;
 });
+
+// Paired remote Hubs management & window switching (hubs.ts)
+ipc.handle('hubs.list', async () =>
+  remoteHubs ? await remoteHubs.listSnapshot(mainHubId) : { activeHubId: mainHubId, devicePubkey: '', hubs: [] },
+);
+ipc.handle('hubs.pairSsh', async (_ctx, args) =>
+  remoteHubs ? await remoteHubs.pairSsh(args) : ({ ok: false, error: 'unavailable' } as const),
+);
+ipc.handle('hubs.remove', async (_ctx, hubId) => (remoteHubs ? await remoteHubs.removeHub(hubId) : false));
+ipc.handle('hubs.switchWindowHub', (_ctx, hubId) => switchMainWindowHub(hubId));
+ipc.handle('hubs.reconnect', async (_ctx, hubId) => (remoteHubs ? await remoteHubs.reconnect(hubId) : false));
+ipc.handle('hubs.setNotifications', async (_ctx, { hubId, enabled }) =>
+  remoteHubs ? await remoteHubs.setNotifications(hubId, enabled) : false,
+);
+
+// Remote loopback port forwarding (remoteForwards.ts, remote windows only)
+ipc.handle('forwards.open', async (ctx, args) =>
+  remoteForwards ? await remoteForwards.open(hubIdOf(ctx), args) : ({ ok: false, error: 'unavailable' } as const),
+);
+ipc.handle('forwards.set', async (ctx, args) =>
+  remoteForwards ? await remoteForwards.set(hubIdOf(ctx), args) : ({ ok: false, error: 'unavailable' } as const),
+);
+ipc.handle('forwards.stop', (ctx, { m, port }) => (remoteForwards ? remoteForwards.stop(hubIdOf(ctx), m, port) : false));
+ipc.handle('forwards.list', (ctx) =>
+  remoteForwards ? remoteForwards.list(hubIdOf(ctx)) : { ok: false, available: false, rev: 0, forwards: [], error: 'unavailable' as const },
+);
 
 const unwiredIpc = ipc.missingEndpoints();
 if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
@@ -852,20 +1041,39 @@ async function proofPurpose(nonce: string): Promise<unknown> {
   return res.ok ? await res.json() : undefined;
 }
 
-// A channel to the hub for a frame of the app's origin or an isolated VS Code
-// view's origin (frames.ts): the main process checks the frame (and for VS Code
-// views restricts paths strictly to that bound machine's `/m/<id>/code/*`),
-// hands one end to the hub and the other to the frame. A request it refuses
-// gets a channel that is closed at once.
+// A channel to the hub for a frame of the app's origin, a remote hub's origin,
+// or an isolated VS Code view's origin (frames.ts): the main process checks the
+// frame (and for remote windows dispatches `ui` WS to local Hub and `backend`
+// WS over hublink; for VS Code views restricts paths strictly to that bound
+// machine's `/m/<id>/code/*`). A request it refuses gets a channel closed at once.
 ipcMain.on(channels.openChannel, (event, id: unknown, path: unknown, protocols: unknown) => {
   const frame = event.senderFrame;
   if (!frame || !isChannelId(id)) return;
-  const appHead = channelHead(frame.origin, path, protocols);
-  const codeResolved = appHead ? undefined : vscodeHost?.resolveChannelHead(frame.origin, path, protocols);
-  const head = appHead ?? codeResolved?.head;
   const { port1, port2 } = new MessageChannelMain();
-  if (head && hub) void hub.connect(head, port1);
-  else refuseChannel(electronPort(port1), 'refused');
+  const appHead = channelHead(frame.origin, path, protocols);
+  if (appHead && hub) {
+    void hub.connect(appHead, port1);
+  } else {
+    const remoteParsed = parseRemoteHubOrigin(frame.origin);
+    if (remoteParsed) {
+      const remoteOrigin = remoteHubOrigin(remoteParsed.hubId);
+      const remoteHead = windowChannelHead(frame.origin, remoteOrigin, path, protocols);
+      const router = remoteHead ? ensureRemoteHubRouter(remoteParsed.hubId) : undefined;
+      if (remoteHead && router) void router.connectChannel(remoteHead, port1);
+      else refuseChannel(electronPort(port1), 'refused');
+    } else {
+      const codeResolved = vscodeHost?.resolveChannelHead(frame.origin, path, protocols);
+      if (codeResolved && codeResolved.hubId === DEFAULT_LOCAL_HUB_ID && hub) {
+        void hub.connect(codeResolved.head, port1);
+      } else if (codeResolved) {
+        const router = ensureRemoteHubRouter(codeResolved.hubId);
+        if (router) void router.dispatchBackendChannel(codeResolved.head, port1);
+        else refuseChannel(electronPort(port1), 'refused');
+      } else {
+        refuseChannel(electronPort(port1), 'refused');
+      }
+    }
+  }
   frame.postMessage(channels.channelPort, id, [port2]);
 });
 
@@ -898,11 +1106,26 @@ function materialOptions(): Pick<BrowserWindowConstructorOptions, 'visualEffectS
   return platform === 'darwin' ? { visualEffectState: 'active' } : {};
 }
 
-function createWindow() {
+function createWindow(opts?: { bounds?: Electron.Rectangle; maximized?: boolean }) {
+  // When reopening on macOS (`showMain()`), verify the selected remote Hub still
+  // exists and re-attach this window so its hublink session resumes/stays active.
+  if (mainHubId !== DEFAULT_LOCAL_HUB_ID) {
+    const rec = remoteHubs?.store.get(mainHubId);
+    if (!rec || !isKnownAddressKind(rec.address)) {
+      mainHubId = DEFAULT_LOCAL_HUB_ID;
+    } else {
+      ensureRemoteHubRouter(mainHubId);
+      remoteHubs?.attachWindow(MAIN_WINDOW_ID, mainHubId);
+    }
+  }
+  const winOrigin = windowOriginFor(mainHubId);
+  const winPartition = windowPartitionFor(mainHubId);
   const win = new BrowserWindow({
     title: APP_NAME,
-    width: 1440,
-    height: 900,
+    x: opts?.bounds?.x,
+    y: opts?.bounds?.y,
+    width: opts?.bounds?.width ?? 1440,
+    height: opts?.bounds?.height ?? 900,
     minWidth: 800,
     minHeight: 500,
     show: false,
@@ -912,8 +1135,9 @@ function createWindow() {
     // Linux takes the window's icon from the window (macOS and Windows from
     // the application).
     ...(platform === 'linux' && { icon: join(app.getAppPath(), 'assets', 'icon.png') }),
-    webPreferences: mainWindowPreferences(join(__dirname, 'preload.cjs')),
+    webPreferences: mainWindowPreferences(join(__dirname, 'preload.cjs'), winPartition),
   });
+  if (opts?.maximized) win.maximize();
   mainWindow = win;
   if (drawnMaterial()) applyMaterial(win);
   const g = closeGuard({
@@ -1001,20 +1225,26 @@ function createWindow() {
     else if (!reportingError && !quitting && !win.isDestroyed()) win.show();
   });
   win.on('closed', () => {
-    browserHost?.destroyWindow(MAIN_WINDOW_ID);
-    vscodeHost?.destroyWindow(MAIN_WINDOW_ID);
+    const isCurrentMain = mainWindow === win;
+    if (isCurrentMain) {
+      browserHost?.destroyWindow(MAIN_WINDOW_ID);
+      vscodeHost?.destroyWindow(MAIN_WINDOW_ID);
+      remoteHubs?.detachWindow(MAIN_WINDOW_ID);
+    }
     g.reset();
     if (guard === g) guard = undefined;
     nativeTheme.off('updated', onTheme);
-    folders.takenBy(undefined);
-    notifications.takenBy(undefined);
-    notifications.setBadgeCount(0);
-    mainWindow = undefined;
+    if (isCurrentMain) {
+      folders.takenBy(undefined);
+      notifications.takenBy(undefined);
+      notifications.setBadgeCount(0);
+      mainWindow = undefined;
+    }
     if (quitTarget === win) quitTarget = undefined;
     syncMenuEnabled();
     // Program windows do not keep the app open; on Windows/Linux closing the
     // main window quits the app (closing detached windows cleanly as part of quit).
-    if (!reportingError) {
+    if (!reportingError && !switchingMainWindow && isCurrentMain) {
       if (quitAfterClose) {
         advanceQuit();
       } else if (quitsWithLastWindow(platform)) {
@@ -1022,13 +1252,13 @@ function createWindow() {
       }
     }
   });
-  void win.loadURL(`${origin}/`).catch(fail);
+  void win.loadURL(`${winOrigin}/`).catch(fail);
 }
 
 /** Opens (or focuses) a standalone native-frame window showing only the core
  * pane(s) of a detached tab. Closing it directly asks its page to check
  * unsaved changes and close the tab; quitting the app preserves tabs. */
-function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
+function openDetachedTabWindow(req: OpenTabWindowOptions, callerHubId: string = mainHubId): boolean {
   if (!serving || quitting || reportingError) return false;
   const key = `${req.m}\n${req.pane}`;
   const existing = detachedWindows.get(key);
@@ -1042,6 +1272,9 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
   const display =
     req.x !== undefined && req.y !== undefined ? screen.getDisplayNearestPoint({ x: req.x, y: req.y }) : screen.getPrimaryDisplay();
   const bounds = clampWindowBounds(req, display.workArea);
+  const detOrigin = windowOriginFor(callerHubId);
+  const detPartition = windowPartitionFor(callerHubId);
+  if (callerHubId !== DEFAULT_LOCAL_HUB_ID) ensureRemoteHubRouter(callerHubId);
   const win = new BrowserWindow({
     title: req.title || APP_NAME,
     x: bounds.x,
@@ -1054,7 +1287,7 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
     backgroundColor: windowBackground(),
     ...materialOptions(),
     ...(platform === 'linux' && { icon: join(app.getAppPath(), 'assets', 'icon.png') }),
-    webPreferences: detachedWindowPreferences(join(__dirname, 'preload.cjs')),
+    webPreferences: detachedWindowPreferences(join(__dirname, 'preload.cjs'), detPartition),
   });
   if (drawnMaterial()) applyMaterial(win);
   const g = closeGuard({
@@ -1078,8 +1311,11 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
       return () => clearTimeout(t);
     },
   });
-  const entry: DetachedEntry = { key, win, guard: g, docking: false };
+  const entry: DetachedEntry = { key, hubId: callerHubId, win, guard: g, docking: false };
   detachedWindows.set(key, entry);
+  if (callerHubId !== DEFAULT_LOCAL_HUB_ID) {
+    remoteHubs?.attachWindow(detachedWindowId(key), callerHubId);
+  }
   const onTheme = () => {
     if (!win.isDestroyed()) win.setBackgroundColor(windowBackground());
   };
@@ -1122,6 +1358,7 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
     const winId = detachedWindowId(key);
     browserHost?.destroyWindow(winId);
     vscodeHost?.destroyWindow(winId);
+    remoteHubs?.detachWindow(winId);
     clearTimeout(entry.dockTimer);
     g.reset();
     nativeTheme.off('updated', onTheme);
@@ -1130,7 +1367,7 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
     syncMenuEnabled();
     if (!reportingError && quitAfterClose) advanceQuit();
   });
-  void win.loadURL(detachedWindowUrl(origin, req.m, req.pane)).catch(() => {
+  void win.loadURL(detachedWindowUrl(detOrigin, req.m, req.pane)).catch(() => {
     if (!win.isDestroyed()) win.destroy();
   });
   return true;
@@ -1155,6 +1392,8 @@ app.on('before-quit', (event) => {
   stopFollowing();
   desktopBrowserBridge?.dispose();
   browserCdp?.dispose();
+  remoteForwards?.closeAll();
+  remoteHubs?.dispose();
   browserHost?.dispose();
   vscodeHost?.dispose();
   notifications.closeAll();
@@ -1295,31 +1534,88 @@ if (debugPort.kind === 'rejected') {
       // The app's windows live in a session of their own, where the app's
       // origin is the hub's: protocol and permission handlers are installed
       // before any window is created.
+      devViteOrigin = devMode.viteOrigin;
       const ses = session.fromPartition(APP_PARTITION);
+      sessionOrigins.set(ses, { origin, partition: APP_PARTITION });
       serveApp(ses, host, devMode.viteOrigin ? { devProxy: createViteProxy(devMode.viteOrigin) } : undefined);
-      ses.setPermissionRequestHandler((contents, permission, callback, details) => {
-        const ok = allowPermission(permission, details.requestingUrl, contents.getURL(), origin, details);
-        if (!ok) {
-          callback(false);
-          return;
-        }
-        if (permission === 'media' && platform === 'darwin') {
-          void systemPreferences
-            .askForMediaAccess('microphone')
-            .then((granted) => callback(granted))
-            .catch(() => callback(false));
-          return;
-        }
-        callback(true);
-      });
-      ses.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
-        return allowPermission(permission, details.requestingUrl || requestingOrigin, contents?.getURL() || '', origin, details);
-      });
+      installWindowPermissions(ses, origin);
       // Native browser views live in isolated partitions (`persist:browser` and
       // whitelisted `persist:profile-<id>`), configured uniformly with fullscreen
       // permission only, system DNS/proxy, default Chromium cert checks, no preload,
       // and User-Agent stripping (preserving `Electron/` on accounts.google.com).
       const userDataDir = app.getPath('userData');
+      const prepareKeychain = keychainStep();
+      const hubsManager = new RemoteHubManager({
+        userDataDir,
+        safeStorage,
+        appVersion: app.getVersion(),
+        platform,
+        prepareKeychain,
+        clearHubSession: async (part) => {
+          const hubSes = session.fromPartition(part);
+          await hubSes.clearStorageData();
+          await hubSes.clearCache();
+        },
+        onStatus: broadcastHubStatus,
+        onConnected: (hubId, sess) => {
+          remoteVault?.invalidate(hubId);
+          remoteForwards?.onHubReconnected(hubId, sess);
+        },
+        onDisconnected: (hubId) => {
+          remoteVault?.invalidate(hubId);
+          remoteForwards?.onHubDisconnected(hubId);
+        },
+        onRevoked: (hubId) => {
+          remoteVault?.invalidate(hubId);
+          remoteForwards?.onHubRevoked(hubId);
+        },
+        onRemoved: async (hubId) => {
+          remoteVault?.invalidate(hubId);
+          remoteForwards?.onHubRemoved(hubId);
+          for (const entry of [...detachedWindows.values()]) {
+            if (entry.hubId === hubId && !entry.win.isDestroyed()) entry.win.destroy();
+          }
+          const switched = mainHubId === hubId && switchMainWindowHub(DEFAULT_LOCAL_HUB_ID);
+          if (switched) {
+            // Let the replaced remote window's scheduled `setImmediate` destruction
+            // finish before `removeHub()` clears and deletes `persist:hub-<hubId>`.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          remoteRouters.delete(hubId);
+          const hubSes = session.fromPartition(remoteHubPartition(hubId));
+          if (configuredHubSessions.has(hubSes)) {
+            try {
+              hubSes.protocol.unhandle('https');
+            } catch {
+              // ignore if protocol was not registered
+            }
+            configuredHubSessions.delete(hubSes);
+          }
+        },
+        onAgentEvent: (ev) => {
+          if (ev.hubId === mainHubId) return;
+          const formatted = formatRemoteAgentNotification(ev, (status, who) =>
+            t(status === 'blocked' ? 'notify.blocked' : 'notify.done', { who }),
+          );
+          if (!formatted) return;
+          notifications.show({
+            title: formatted.title,
+            body: formatted.body,
+            tag: formatted.tag,
+            urgency: formatted.urgency,
+            silent: formatted.silent,
+          });
+        },
+      });
+      remoteHubs = hubsManager;
+      const forwardsManager = new RemoteForwardsManager({
+        sessions: hubsManager,
+        getDeviceId: (hubId) => hubsManager.store.get(hubId)?.deviceId || hubsManager.deviceKeys.cachedPublicKeyHex(),
+        onChanged: broadcastForwardsChanged,
+      });
+      forwardsManager.startReaper();
+      remoteForwards = forwardsManager;
+
       const profiles = new ProfileWhitelist({
         hub: host,
         userDataDir,
@@ -1348,19 +1644,18 @@ if (debugPort.kind === 'rejected') {
       desktopBrowserBridge.attachLocalHub(host);
       vscodeHost = new VscodeHost({
         framePreloadPath: join(__dirname, 'frames.cjs'),
-        getHub: (hubId) => (hubId === DEFAULT_LOCAL_HUB_ID ? host : undefined),
+        getHub: (hubId) => (hubId === DEFAULT_LOCAL_HUB_ID ? host : ensureRemoteHubRouter(hubId)?.asVscodeHubEndpoint()),
         getWindow: getHostWindow,
         getSession: (part) => adaptVscodeSession(session.fromPartition(part)),
         createView: (webPreferences) => adaptVscodeView(new WebContentsView({ webPreferences })),
         openExternal,
         getZoomFactor: () => zoomFactor,
       });
-      verify = verifier(key, {
+      const sharedVerifyDeps = {
         platform,
         canPromptTouchID: () => platform === 'darwin' && systemPreferences.canPromptTouchID(),
-        promptTouchID: (reason) => systemPreferences.promptTouchID(reason),
+        promptTouchID: (reason: string) => systemPreferences.promptTouchID(reason),
         hello: helloFor(runPowerShell),
-        purpose: proofPurpose,
         t,
         // The vault's unlock key: the Secure Enclave helper inside the app
         // on macOS, Hello keys on Windows, and this install's secret in the
@@ -1369,7 +1664,16 @@ if (debugPort.kind === 'rejected') {
           enclave: enclaveFor(helperRunner(helperPath(app.isPackaged ? process.resourcesPath : undefined, app.getAppPath()))),
         }),
         ...(platform === 'win32' && { helloKeys: helloKeysFor(runPowerShell) }),
-        unlockStore: unlockStore(userDataDir, safeStorage, { prepare: keychainStep() }),
+        unlockStore: unlockStore(userDataDir, safeStorage, { prepare: prepareKeychain }),
+      };
+      verify = verifier(key, {
+        ...sharedVerifyDeps,
+        purpose: proofPurpose,
+      });
+      remoteVault = new RemoteVaultRouter({
+        localVerifier: () => verify,
+        sessions: hubsManager,
+        baseDeps: sharedVerifyDeps,
       });
       if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'assets', 'icon.png'));
       // Windows and Linux show these in About (macOS reads its bundle).
@@ -1389,8 +1693,9 @@ if (debugPort.kind === 'rejected') {
       serving = true;
       if (quitting || reportingError) return;
       // Sync whitelisted profile partitions from the built-in Hub and sweep
-      // orphaned `profile-*` directories on startup.
+      // orphaned `profile-*` and `hub-*` directories on startup.
       void profiles.sync();
+      void hubsManager.start();
       if (debugPort.kind === 'enabled') {
         const endpoint = readDevToolsEndpoint(userDataDir);
         if (endpoint) process.stderr.write(`[dev] CDP endpoint: ${endpoint.httpUrl}\n`);

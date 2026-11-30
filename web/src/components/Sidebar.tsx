@@ -33,6 +33,7 @@ import { withKey } from '../keymap';
 import { APP_NAME, storage } from '../brand';
 import { InlineEdit } from './InlineEdit';
 import { DeployProgress } from './DeployProgress';
+import { HubSwitcher } from './hubs/HubSwitcher';
 import { startMachineDrag, startWorkspaceDrag } from '../reorderDrag';
 import { openMenu } from '../contextMenu';
 import { machineMenu, machinesMenu, sidebarMenu, workspaceMenu, workspacesMenu } from '../menus';
@@ -226,6 +227,7 @@ export const Sidebar = memo(function Sidebar() {
           <Settings />
         </button>
       </div>
+      <HubSwitcher />
       <Inbox />
       {/* Right-clicking free space (or a part of a machine without its own
           menu) offers to add a machine. */}

@@ -12,7 +12,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import { installPortSocket } from '../../web/src/lib/portSocket';
 import { CHANNEL_PORT, type DesktopChannels } from '../../web/src/host/contract';
 import { channels } from './bridge';
-import { APP_ORIGIN, isCodeOrigin } from './origin';
+import { APP_ORIGIN, isCodeOrigin, isRemoteHubOrigin } from './origin';
 
 /** VS Code's frames: below /m/<machine>/code. */
 export const isCodeFrame = (path: string): boolean => /^\/m\/[^/]+\/code(?:\/|$)/.test(path);
@@ -34,7 +34,7 @@ export const desktopChannels: DesktopChannels = {
  * where.origin is the document's origin (self.origin), not its URL's: a
  * sandboxed document at a URL of the app's is of an opaque origin. */
 export function setUpFrame(where: { origin: string; pathname: string }): boolean {
-  const isApp = where.origin === APP_ORIGIN;
+  const isApp = where.origin === APP_ORIGIN || isRemoteHubOrigin(where.origin);
   const isCode = isCodeOrigin(where.origin);
   if (!isApp && !isCode) return false;
   contextBridge.exposeInMainWorld('desktopChannels', desktopChannels);

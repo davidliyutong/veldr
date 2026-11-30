@@ -30,6 +30,10 @@ import {
 import { applySettings, loadSettings, useSettings } from './settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from './access';
 import './components/settings/accessRegister';
+import './components/hubs/pairedDevicesRegister';
+import { RemoteDisconnectBanner } from './components/hubs';
+import { hostCaps } from './host';
+import { openChannel } from './lib/transport';
 import { followSettingsFile } from './settingsFile';
 import { applyKeybindings, loadKeybindings, useKeys } from './keybindings';
 import { t } from './i18n';
@@ -51,7 +55,6 @@ import './plugins';
 import './commands';
 import { actions, current, workspaceTitle } from './actions';
 import { initMainWindowSync } from './detachedWindow';
-import { hostCaps } from './host';
 import { loadWebApps } from './plugins/browser/webApps';
 import { noteFocus } from './paneHistory';
 import { followSwipe } from './swipe';
@@ -153,6 +156,7 @@ export function App() {
     const boot = startBootstrap();
     if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
+    const isRemote = hostCaps().mode === 'remote';
     conn.start({
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => {
@@ -183,8 +187,10 @@ export function App() {
       onBridgeLeave: (m, window, folders) => leaveWindowPane(m, window, folders),
       onDownload: (ev) => downloadEvent(ev),
       onGui: (st) => useGui.getState().setState(st),
-      onSettings: (m) => applySettings(m),
-      onKeybindings: (m) => applyKeybindings(m),
+      onSettings: (m) => applySettings(m, isRemote ? 'backend' : undefined),
+      onKeybindings: (m) => {
+        if (!isRemote) applyKeybindings(m);
+      },
       onAccess: (m) => {
         notifyAccessChanged(m);
         void loadCapabilities().then((caps) => {
@@ -199,6 +205,36 @@ export function App() {
         if (hostCaps().webApps) void loadWebApps();
       },
     });
+    // In remote mode, subscribe to the local built-in Hub's /api/ui/ws so UI
+    // settings and keybindings stay synchronized locally even when the remote
+    // Hub pushes its own backend settings.
+    let uiWs: WebSocket | undefined;
+    let uiReconnect: ReturnType<typeof setTimeout> | undefined;
+    let uiClosed = false;
+    const connectUiWs = () => {
+      if (!isRemote || uiClosed) return;
+      try {
+        const ws = openChannel('/api/ui/ws');
+        uiWs = ws;
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            if (msg.t === 'ui.settings') applySettings(msg, 'ui');
+            else if (msg.t === 'keybindings') applyKeybindings(msg);
+            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps();
+          } catch {
+            // Ignore malformed UI channel frames.
+          }
+        };
+        ws.onclose = () => {
+          if (uiWs === ws) uiWs = undefined;
+          if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
+        };
+      } catch {
+        if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
+      }
+    };
+    connectUiWs();
     const offTerms = followTerms();
     const offDesktop = initDesktop();
     const offNotify = initNotifications();
@@ -253,6 +289,9 @@ export function App() {
       offWindows();
       offSwipe();
       gone = true;
+      uiClosed = true;
+      if (uiReconnect) clearTimeout(uiReconnect);
+      uiWs?.close();
       offScratch?.();
       window.removeEventListener('keydown', onCaptureKey, true);
       window.removeEventListener('keydown', onKey);
@@ -283,6 +322,7 @@ export function App() {
       )}
       <RightBar />
       <PanelSwitcher />
+      <RemoteDisconnectBanner />
       <StatusBar connected={connected} chord={chord} />
       {paletteOpen && (
         <Suspense fallback={null}>

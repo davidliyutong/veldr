@@ -254,6 +254,148 @@ export interface VscodeViewFocus {
   machineId: string;
 }
 
+/** Known paired Hub transport address variants (PLAN.md §6.6, §8.1). */
+export type KnownHubAddress =
+  | { kind: 'ssh'; target: string; instance?: string }
+  | { kind: 'wss'; url: string; spkiPin?: string }
+  | { kind: 'rtc'; hubId: string; cloudUrl?: string };
+
+/** Preserved future address kind from a newer desktop build. */
+export type UnknownHubAddress = { kind: string; [key: string]: unknown };
+
+/** Discriminated Hub address union preserving unknown future kinds untouched. */
+export type HubAddress = KnownHubAddress | UnknownHubAddress;
+
+/** Connection lifecycle state for a paired remote Hub. */
+export type HubConnectionState =
+  | 'local'
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'pairing'
+  | 'revoked'
+  | 'upgrade_required'
+  | 'unsupported_address'
+  | 'key_mismatch'
+  | 'error';
+
+/** Summary of one paired remote Hub presented to the UI. */
+export interface PairedHubSummary {
+  id: string;
+  name: string;
+  address: HubAddress;
+  pubkey: string;
+  notifications: boolean;
+  build?: string;
+  apiVersion?: number;
+  caps?: string[];
+  supportedAddress: boolean;
+  state: HubConnectionState;
+  error?: string;
+  errorCode?: string;
+  stderr?: string;
+}
+
+/** Snapshot of paired Hubs and the window's active Hub. */
+export interface HubListSnapshot {
+  activeHubId: string;
+  devicePubkey: string;
+  hubs: PairedHubSummary[];
+}
+
+/** Parameters for pairing a remote Hub over SSH (or submitting a P6 dial-only pair request). */
+export interface PairSshArgs {
+  target: string;
+  instance?: string;
+  name?: string;
+  deviceName?: string;
+  /** Optional pinned backend static X25519 pubkey (64-char hex) for P6 restricted-SSH dial-only pairing requests. */
+  serverPubkey?: string;
+}
+
+/** Result of an SSH pairing attempt. */
+export type PairSshResult =
+  | { ok: true; status: 'paired'; hub: PairedHubSummary }
+  | { ok: true; status: 'pending_approval'; hubId: string; requestId: string; expiresAt: number }
+  | { ok: false; error: string; message?: string; stderr?: string };
+
+/** Parameters for toggling background notifications for a paired Hub. */
+export interface HubNotificationsArgs {
+  hubId: string;
+  enabled: boolean;
+}
+
+/** Live status update pushed by the desktop shell when a paired Hub changes state. */
+export interface HubStatusEvent {
+  hubId: string;
+  state: HubConnectionState;
+  build?: string;
+  apiVersion?: number;
+  caps?: string[];
+  error?: string;
+  errorCode?: string;
+  stderr?: string;
+  activeHubId?: string;
+}
+
+/** Forward persistence mode matching P3a ('auto' idle-expires, 'manual' stays until stopped). */
+export type RemoteForwardMode = 'auto' | 'manual';
+
+/** Desktop-managed local loopback forward to a remote Hub's machine (PLAN.md §6.7). */
+export interface RemoteForward {
+  hubId: string;
+  m: string;
+  port: number;
+  local: number;
+  mode: RemoteForwardMode;
+  label?: string;
+  created: string;
+  connections: number;
+  suspended?: boolean;
+}
+
+export interface RemoteForwardOpenArgs {
+  m: string;
+  port: number;
+  local?: number;
+  label?: string;
+  mode?: RemoteForwardMode;
+}
+
+export interface RemoteForwardSetArgs {
+  m: string;
+  port: number;
+  local?: number;
+  label?: string | null;
+  mode?: RemoteForwardMode;
+}
+
+export interface RemoteForwardStopArgs {
+  m: string;
+  port: number;
+}
+
+export type RemoteForwardError =
+  'upgrade_required' | 'port_in_use' | 'too_many' | 'bad_request' | 'not_found' | 'disconnected' | 'revoked' | 'listen' | 'unavailable';
+
+export type RemoteForwardResult = { ok: true; forward: RemoteForward } | { ok: false; error: RemoteForwardError; message?: string };
+
+export interface RemoteForwardListResult {
+  ok: boolean;
+  available: boolean;
+  rev: number;
+  forwards: RemoteForward[];
+  upgradeRequired?: boolean;
+  error?: RemoteForwardError;
+}
+
+export interface RemoteForwardsChangedEvent {
+  hubId: string;
+  rev: number;
+  forwards: RemoteForward[];
+  stopped?: Array<{ m: string; port: number }>;
+}
+
 // ---- Contract parameter limits ----
 
 export const CONTRACT_LIMITS = {
@@ -296,6 +438,16 @@ export const CONTRACT_LIMITS = {
   maxViewDim: 16_384,
   maxMachineIdLen: 128,
   maxHubIdLen: 64,
+  maxHubs: 64,
+  maxHubNameLen: 128,
+  maxSshTargetLen: 256,
+  maxInstanceLen: 32,
+  maxHubBuildLen: 128,
+  maxHubErrorLen: 512,
+  maxHubStderrLen: 4096,
+  maxHubCaps: 128,
+  maxForwardLabelLen: 64,
+  maxForwards: 32,
 } as const;
 
 // ---- Schema & decoder primitives ----
@@ -1160,6 +1312,434 @@ const vscodeViewFocusSchema: Schema<VscodeViewFocus> = {
   },
 };
 
+const HUB_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const INSTANCE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const HUB_CONN_STATES: ReadonlySet<string> = new Set([
+  'local',
+  'disconnected',
+  'connecting',
+  'connected',
+  'pairing',
+  'revoked',
+  'upgrade_required',
+  'unsupported_address',
+  'key_mismatch',
+  'error',
+]);
+const REMOTE_FORWARD_ERRORS: ReadonlySet<string> = new Set([
+  'upgrade_required',
+  'port_in_use',
+  'too_many',
+  'bad_request',
+  'not_found',
+  'disconnected',
+  'revoked',
+  'listen',
+  'unavailable',
+]);
+const PAIR_SSH_KEYS: ReadonlySet<string> = new Set(['target', 'instance', 'name', 'deviceName', 'serverPubkey']);
+const FORWARD_OPEN_KEYS: ReadonlySet<string> = new Set(['m', 'port', 'local', 'label', 'mode']);
+const FORWARD_SET_KEYS: ReadonlySet<string> = new Set(['m', 'port', 'local', 'label', 'mode']);
+
+function decodeHubAddress(raw: unknown): HubAddress | undefined {
+  if (!isPlainObject(raw) || typeof raw.kind !== 'string' || !raw.kind || raw.kind.length > 32 || CONTROL_CHARS.test(raw.kind)) {
+    return undefined;
+  }
+  if (raw.kind === 'ssh') {
+    if (
+      typeof raw.target !== 'string' ||
+      !raw.target ||
+      raw.target.length > CONTRACT_LIMITS.maxSshTargetLen ||
+      CONTROL_CHARS.test(raw.target)
+    ) {
+      return undefined;
+    }
+    const out: { kind: 'ssh'; target: string; instance?: string } = { kind: 'ssh', target: raw.target };
+    if (raw.instance !== undefined && raw.instance !== '') {
+      if (typeof raw.instance !== 'string' || !INSTANCE_RE.test(raw.instance)) return undefined;
+      out.instance = raw.instance;
+    }
+    return out;
+  }
+  if (raw.kind === 'wss') {
+    if (typeof raw.url !== 'string' || !raw.url || raw.url.length > CONTRACT_LIMITS.maxWebUrlLen || CONTROL_CHARS.test(raw.url)) {
+      return undefined;
+    }
+    const out: { kind: 'wss'; url: string; spkiPin?: string } = { kind: 'wss', url: raw.url };
+    if (raw.spkiPin !== undefined && raw.spkiPin !== '') {
+      if (typeof raw.spkiPin !== 'string' || raw.spkiPin.length > 256 || CONTROL_CHARS.test(raw.spkiPin)) return undefined;
+      out.spkiPin = raw.spkiPin;
+    }
+    return out;
+  }
+  if (raw.kind === 'rtc') {
+    if (typeof raw.hubId !== 'string' || !HUB_ID_RE.test(raw.hubId)) return undefined;
+    const out: { kind: 'rtc'; hubId: string; cloudUrl?: string } = { kind: 'rtc', hubId: raw.hubId };
+    if (raw.cloudUrl !== undefined && raw.cloudUrl !== '') {
+      if (typeof raw.cloudUrl !== 'string' || raw.cloudUrl.length > CONTRACT_LIMITS.maxWebUrlLen || CONTROL_CHARS.test(raw.cloudUrl)) {
+        return undefined;
+      }
+      out.cloudUrl = raw.cloudUrl;
+    }
+    return out;
+  }
+  // Preserve unknown future address kinds untouched (bounded copy).
+  const keys = Object.keys(raw);
+  if (keys.length > 32) return undefined;
+  return { ...raw, kind: raw.kind } as UnknownHubAddress;
+}
+
+function decodePairedHubSummary(raw: unknown): PairedHubSummary | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (typeof raw.id !== 'string' || !HUB_ID_RE.test(raw.id)) return undefined;
+  if (typeof raw.name !== 'string' || !raw.name || raw.name.length > CONTRACT_LIMITS.maxHubNameLen) return undefined;
+  const address = decodeHubAddress(raw.address);
+  if (!address) return undefined;
+  if (typeof raw.pubkey !== 'string' || !HEX64_RE.test(raw.pubkey)) return undefined;
+  if (typeof raw.notifications !== 'boolean') return undefined;
+  if (typeof raw.supportedAddress !== 'boolean') return undefined;
+  if (typeof raw.state !== 'string' || !HUB_CONN_STATES.has(raw.state)) return undefined;
+  const out: PairedHubSummary = {
+    id: raw.id,
+    name: raw.name,
+    address,
+    pubkey: raw.pubkey,
+    notifications: raw.notifications,
+    supportedAddress: raw.supportedAddress,
+    state: raw.state as HubConnectionState,
+  };
+  if (raw.build !== undefined) {
+    if (typeof raw.build !== 'string' || raw.build.length > CONTRACT_LIMITS.maxHubBuildLen) return undefined;
+    out.build = raw.build;
+  }
+  if (raw.apiVersion !== undefined) {
+    if (typeof raw.apiVersion !== 'number' || !Number.isInteger(raw.apiVersion) || raw.apiVersion < 1) return undefined;
+    out.apiVersion = raw.apiVersion;
+  }
+  if (raw.caps !== undefined) {
+    if (!Array.isArray(raw.caps) || raw.caps.length > CONTRACT_LIMITS.maxHubCaps) return undefined;
+    const caps: string[] = [];
+    for (const c of raw.caps) {
+      if (typeof c !== 'string' || c.length === 0 || c.length > 64) return undefined;
+      caps.push(c);
+    }
+    out.caps = caps;
+  }
+  if (raw.error !== undefined) {
+    if (typeof raw.error !== 'string' || raw.error.length > CONTRACT_LIMITS.maxHubErrorLen) return undefined;
+    out.error = raw.error;
+  }
+  if (raw.errorCode !== undefined) {
+    if (typeof raw.errorCode !== 'string' || raw.errorCode.length > 64) return undefined;
+    out.errorCode = raw.errorCode;
+  }
+  if (raw.stderr !== undefined) {
+    if (typeof raw.stderr !== 'string' || raw.stderr.length > CONTRACT_LIMITS.maxHubStderrLen) return undefined;
+    out.stderr = raw.stderr;
+  }
+  return out;
+}
+
+const hubIdSchema: Schema<string> = {
+  description: 'paired hub id',
+  limits: { maxLen: CONTRACT_LIMITS.maxHubIdLen },
+  decode(raw) {
+    return typeof raw === 'string' && HUB_ID_RE.test(raw) ? ok(raw) : fail('invalid hubId');
+  },
+};
+
+const hubListSnapshotSchema: Schema<HubListSnapshot> = {
+  description: 'paired hubs snapshot',
+  limits: { maxHubs: CONTRACT_LIMITS.maxHubs },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['activeHubId', 'devicePubkey', 'hubs'])) return fail('expected {activeHubId, devicePubkey, hubs}');
+    if (typeof raw.activeHubId !== 'string' || !HUB_ID_RE.test(raw.activeHubId)) return fail('invalid activeHubId');
+    if (typeof raw.devicePubkey !== 'string' || (raw.devicePubkey !== '' && !HEX64_RE.test(raw.devicePubkey))) {
+      return fail('invalid devicePubkey');
+    }
+    if (!Array.isArray(raw.hubs) || raw.hubs.length > CONTRACT_LIMITS.maxHubs) return fail('invalid hubs array');
+    const hubs: PairedHubSummary[] = [];
+    for (const item of raw.hubs) {
+      const parsed = decodePairedHubSummary(item);
+      if (!parsed) return fail('invalid hub summary');
+      hubs.push(parsed);
+    }
+    return ok({ activeHubId: raw.activeHubId, devicePubkey: raw.devicePubkey, hubs });
+  },
+};
+
+const pairSshArgsSchema: Schema<PairSshArgs> = {
+  description: 'SSH pairing arguments',
+  limits: {
+    maxTargetLen: CONTRACT_LIMITS.maxSshTargetLen,
+    maxInstanceLen: CONTRACT_LIMITS.maxInstanceLen,
+    maxNameLen: CONTRACT_LIMITS.maxHubNameLen,
+  },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!PAIR_SSH_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (
+      typeof raw.target !== 'string' ||
+      !raw.target.trim() ||
+      raw.target.length > CONTRACT_LIMITS.maxSshTargetLen ||
+      CONTROL_CHARS.test(raw.target)
+    ) {
+      return fail('invalid target');
+    }
+    const out: PairSshArgs = { target: raw.target.trim() };
+    if (raw.instance !== undefined && raw.instance !== '') {
+      if (typeof raw.instance !== 'string' || !INSTANCE_RE.test(raw.instance)) return fail('invalid instance');
+      out.instance = raw.instance;
+    }
+    if (raw.name !== undefined && raw.name !== '') {
+      if (typeof raw.name !== 'string' || raw.name.length > CONTRACT_LIMITS.maxHubNameLen || CONTROL_CHARS.test(raw.name)) {
+        return fail('invalid name');
+      }
+      out.name = raw.name.trim();
+    }
+    if (raw.deviceName !== undefined && raw.deviceName !== '') {
+      if (
+        typeof raw.deviceName !== 'string' ||
+        raw.deviceName.length > CONTRACT_LIMITS.maxHubNameLen ||
+        CONTROL_CHARS.test(raw.deviceName)
+      ) {
+        return fail('invalid deviceName');
+      }
+      out.deviceName = raw.deviceName.trim();
+    }
+    if (raw.serverPubkey !== undefined && raw.serverPubkey !== '') {
+      if (typeof raw.serverPubkey !== 'string' || !/^[0-9a-fA-F]{64}$/.test(raw.serverPubkey.trim())) {
+        return fail('invalid serverPubkey');
+      }
+      out.serverPubkey = raw.serverPubkey.trim().toLowerCase();
+    }
+    return ok(out);
+  },
+};
+
+const pairSshResultSchema: Schema<PairSshResult> = {
+  description: 'SSH pairing result',
+  decode(raw) {
+    if (!isPlainObject(raw) || typeof raw.ok !== 'boolean') return fail('invalid pair result');
+    if (raw.ok) {
+      if (raw.status === 'paired') {
+        const hub = decodePairedHubSummary(raw.hub);
+        return hub ? ok({ ok: true, status: 'paired', hub }) : fail('invalid paired hub');
+      }
+      if (raw.status === 'pending_approval') {
+        if (typeof raw.hubId !== 'string' || !HUB_ID_RE.test(raw.hubId)) return fail('invalid hubId');
+        if (typeof raw.requestId !== 'string' || !raw.requestId || raw.requestId.length > 128) return fail('invalid requestId');
+        if (typeof raw.expiresAt !== 'number' || !Number.isFinite(raw.expiresAt)) return fail('invalid expiresAt');
+        return ok({ ok: true, status: 'pending_approval', hubId: raw.hubId, requestId: raw.requestId, expiresAt: raw.expiresAt });
+      }
+      return fail('invalid pair status');
+    }
+    if (typeof raw.error !== 'string' || !raw.error || raw.error.length > 64) return fail('invalid error');
+    const out: Extract<PairSshResult, { ok: false }> = { ok: false, error: raw.error };
+    if (typeof raw.message === 'string') out.message = raw.message.slice(0, CONTRACT_LIMITS.maxHubErrorLen);
+    if (typeof raw.stderr === 'string') out.stderr = raw.stderr.slice(0, CONTRACT_LIMITS.maxHubStderrLen);
+    return ok(out);
+  },
+};
+
+const hubNotificationsArgsSchema: Schema<HubNotificationsArgs> = {
+  description: 'set hub background notifications',
+  decode(raw) {
+    if (!hasExactKeys(raw, ['hubId', 'enabled'])) return fail('expected {hubId, enabled}');
+    if (typeof raw.hubId !== 'string' || !HUB_ID_RE.test(raw.hubId)) return fail('invalid hubId');
+    if (typeof raw.enabled !== 'boolean') return fail('invalid enabled');
+    return ok({ hubId: raw.hubId, enabled: raw.enabled });
+  },
+};
+
+const hubStatusEventSchema: Schema<HubStatusEvent> = {
+  description: 'hub connection status update',
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    if (typeof raw.hubId !== 'string' || !HUB_ID_RE.test(raw.hubId)) return fail('invalid hubId');
+    if (typeof raw.state !== 'string' || !HUB_CONN_STATES.has(raw.state)) return fail('invalid state');
+    const out: HubStatusEvent = { hubId: raw.hubId, state: raw.state as HubConnectionState };
+    if (typeof raw.build === 'string' && raw.build.length <= CONTRACT_LIMITS.maxHubBuildLen) out.build = raw.build;
+    if (typeof raw.apiVersion === 'number' && Number.isInteger(raw.apiVersion) && raw.apiVersion >= 1) out.apiVersion = raw.apiVersion;
+    if (
+      Array.isArray(raw.caps) &&
+      raw.caps.length <= CONTRACT_LIMITS.maxHubCaps &&
+      raw.caps.every((c) => typeof c === 'string' && c.length <= 64)
+    ) {
+      out.caps = [...raw.caps];
+    }
+    if (typeof raw.error === 'string' && raw.error.length <= CONTRACT_LIMITS.maxHubErrorLen) out.error = raw.error;
+    if (typeof raw.errorCode === 'string' && raw.errorCode.length <= 64) out.errorCode = raw.errorCode;
+    if (typeof raw.stderr === 'string' && raw.stderr.length <= CONTRACT_LIMITS.maxHubStderrLen) out.stderr = raw.stderr;
+    if (typeof raw.activeHubId === 'string' && HUB_ID_RE.test(raw.activeHubId)) out.activeHubId = raw.activeHubId;
+    return ok(out);
+  },
+};
+
+function decodeRemoteForward(raw: unknown): RemoteForward | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (typeof raw.hubId !== 'string' || !HUB_ID_RE.test(raw.hubId)) return undefined;
+  if (typeof raw.m !== 'string' || !SAFE_TAB_ID_RE.test(raw.m)) return undefined;
+  if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) return undefined;
+  if (typeof raw.local !== 'number' || !Number.isInteger(raw.local) || raw.local < 1 || raw.local > 65535) return undefined;
+  if (raw.mode !== 'auto' && raw.mode !== 'manual') return undefined;
+  if (typeof raw.created !== 'string' || raw.created.length > 64) return undefined;
+  if (typeof raw.connections !== 'number' || !Number.isInteger(raw.connections) || raw.connections < 0) return undefined;
+  const out: RemoteForward = {
+    hubId: raw.hubId,
+    m: raw.m,
+    port: raw.port,
+    local: raw.local,
+    mode: raw.mode,
+    created: raw.created,
+    connections: raw.connections,
+  };
+  if (raw.label !== undefined) {
+    if (typeof raw.label !== 'string' || raw.label.length > CONTRACT_LIMITS.maxForwardLabelLen) return undefined;
+    out.label = raw.label;
+  }
+  if (raw.suspended !== undefined) {
+    if (typeof raw.suspended !== 'boolean') return undefined;
+    out.suspended = raw.suspended;
+  }
+  return out;
+}
+
+const remoteForwardOpenSchema: Schema<RemoteForwardOpenArgs> = {
+  description: 'open remote loopback port forward',
+  limits: { maxMachineIdLen: CONTRACT_LIMITS.maxMachineIdLen, maxLabelLen: CONTRACT_LIMITS.maxForwardLabelLen },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!FORWARD_OPEN_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.m !== 'string' || !SAFE_TAB_ID_RE.test(raw.m)) return fail('invalid machine');
+    if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) return fail('invalid port');
+    const out: RemoteForwardOpenArgs = { m: raw.m, port: raw.port };
+    if (raw.local !== undefined) {
+      if (typeof raw.local !== 'number' || !Number.isInteger(raw.local) || raw.local < 1024 || raw.local > 65535) {
+        return fail('invalid local port');
+      }
+      out.local = raw.local;
+    }
+    if (raw.label !== undefined) {
+      if (typeof raw.label !== 'string' || raw.label.length > CONTRACT_LIMITS.maxForwardLabelLen) return fail('invalid label');
+      out.label = raw.label;
+    }
+    if (raw.mode !== undefined) {
+      if (raw.mode !== 'auto' && raw.mode !== 'manual') return fail('invalid mode');
+      out.mode = raw.mode;
+    }
+    return ok(out);
+  },
+};
+
+const remoteForwardSetSchema: Schema<RemoteForwardSetArgs> = {
+  description: 'update remote loopback port forward',
+  limits: { maxMachineIdLen: CONTRACT_LIMITS.maxMachineIdLen, maxLabelLen: CONTRACT_LIMITS.maxForwardLabelLen },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!FORWARD_SET_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.m !== 'string' || !SAFE_TAB_ID_RE.test(raw.m)) return fail('invalid machine');
+    if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) return fail('invalid port');
+    const out: RemoteForwardSetArgs = { m: raw.m, port: raw.port };
+    if (raw.local !== undefined) {
+      if (typeof raw.local !== 'number' || !Number.isInteger(raw.local) || raw.local < 1024 || raw.local > 65535) {
+        return fail('invalid local port');
+      }
+      out.local = raw.local;
+    }
+    if ('label' in raw) {
+      if (raw.label !== null && (typeof raw.label !== 'string' || raw.label.length > CONTRACT_LIMITS.maxForwardLabelLen)) {
+        return fail('invalid label');
+      }
+      out.label = raw.label;
+    }
+    if (raw.mode !== undefined) {
+      if (raw.mode !== 'auto' && raw.mode !== 'manual') return fail('invalid mode');
+      out.mode = raw.mode;
+    }
+    return ok(out);
+  },
+};
+
+const remoteForwardStopSchema: Schema<RemoteForwardStopArgs> = {
+  description: 'stop remote loopback port forward',
+  decode(raw) {
+    if (!hasExactKeys(raw, ['m', 'port'])) return fail('expected {m, port}');
+    if (typeof raw.m !== 'string' || !SAFE_TAB_ID_RE.test(raw.m)) return fail('invalid machine');
+    if (typeof raw.port !== 'number' || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) return fail('invalid port');
+    return ok({ m: raw.m, port: raw.port });
+  },
+};
+
+const remoteForwardResultSchema: Schema<RemoteForwardResult> = {
+  description: 'remote loopback forward operation result',
+  decode(raw) {
+    if (!isPlainObject(raw) || typeof raw.ok !== 'boolean') return fail('invalid forward result');
+    if (raw.ok) {
+      const forward = decodeRemoteForward(raw.forward);
+      return forward ? ok({ ok: true, forward }) : fail('invalid forward');
+    }
+    if (typeof raw.error !== 'string' || !REMOTE_FORWARD_ERRORS.has(raw.error)) return fail('invalid forward error');
+    const out: Extract<RemoteForwardResult, { ok: false }> = { ok: false, error: raw.error as RemoteForwardError };
+    if (typeof raw.message === 'string') out.message = raw.message.slice(0, CONTRACT_LIMITS.maxHubErrorLen);
+    return ok(out);
+  },
+};
+
+const remoteForwardListSchema: Schema<RemoteForwardListResult> = {
+  description: 'remote loopback forward list result',
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    if (typeof raw.ok !== 'boolean' || typeof raw.available !== 'boolean') return fail('invalid flags');
+    if (typeof raw.rev !== 'number' || !Number.isInteger(raw.rev) || raw.rev < 0) return fail('invalid rev');
+    if (!Array.isArray(raw.forwards) || raw.forwards.length > CONTRACT_LIMITS.maxForwards) return fail('invalid forwards array');
+    const forwards: RemoteForward[] = [];
+    for (const item of raw.forwards) {
+      const fw = decodeRemoteForward(item);
+      if (!fw) return fail('invalid forward item');
+      forwards.push(fw);
+    }
+    const out: RemoteForwardListResult = { ok: raw.ok, available: raw.available, rev: raw.rev, forwards };
+    if (typeof raw.upgradeRequired === 'boolean') out.upgradeRequired = raw.upgradeRequired;
+    if (typeof raw.error === 'string' && REMOTE_FORWARD_ERRORS.has(raw.error)) out.error = raw.error as RemoteForwardError;
+    return ok(out);
+  },
+};
+
+const remoteForwardsChangedSchema: Schema<RemoteForwardsChangedEvent> = {
+  description: 'remote loopback forwards changed event',
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    if (typeof raw.hubId !== 'string' || !HUB_ID_RE.test(raw.hubId)) return fail('invalid hubId');
+    if (typeof raw.rev !== 'number' || !Number.isInteger(raw.rev) || raw.rev < 0) return fail('invalid rev');
+    if (!Array.isArray(raw.forwards) || raw.forwards.length > CONTRACT_LIMITS.maxForwards) return fail('invalid forwards array');
+    const forwards: RemoteForward[] = [];
+    for (const item of raw.forwards) {
+      const fw = decodeRemoteForward(item);
+      if (!fw) return fail('invalid forward item');
+      forwards.push(fw);
+    }
+    const out: RemoteForwardsChangedEvent = { hubId: raw.hubId, rev: raw.rev, forwards };
+    if (raw.stopped !== undefined) {
+      if (!Array.isArray(raw.stopped) || raw.stopped.length > CONTRACT_LIMITS.maxForwards) return fail('invalid stopped array');
+      const stopped: Array<{ m: string; port: number }> = [];
+      for (const s of raw.stopped) {
+        if (!hasExactKeys(s, ['m', 'port']) || typeof s.m !== 'string' || !SAFE_TAB_ID_RE.test(s.m)) return fail('invalid stopped item');
+        if (typeof s.port !== 'number' || !Number.isInteger(s.port) || s.port < 1 || s.port > 65535) return fail('invalid stopped port');
+        stopped.push({ m: s.m, port: s.port });
+      }
+      out.stopped = stopped;
+    }
+    return ok(out);
+  },
+};
+
 // ---- Endpoint table ----
 
 export interface EndpointSpec<P = unknown, R = unknown> {
@@ -1179,6 +1759,7 @@ const MAIN_ONLY: readonly HostWindow[] = ['main'];
 const DETACHED_ONLY: readonly HostWindow[] = ['detached'];
 const ALL_MODES: readonly HostMode[] = ['local', 'remote'];
 const LOCAL_ONLY: readonly HostMode[] = ['local'];
+const REMOTE_ONLY: readonly HostMode[] = ['remote'];
 const MAC_ONLY: readonly HostPlatform[] = ['darwin'];
 
 /** Authoritative IPC endpoint table for window.desktopShell. Both the preload's
@@ -1700,6 +2281,126 @@ export const HOST_ENDPOINTS = {
     result: booleanSchema,
     fallback: false,
   },
+
+  // Paired remote Hubs (Step 3: local & remote main windows)
+  'hubs.list': {
+    name: 'hubs.list',
+    channel: 'desktop:hubs-list',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: voidSchema,
+    result: hubListSnapshotSchema,
+    fallback: { activeHubId: 'local', devicePubkey: '', hubs: [] } as HubListSnapshot,
+  },
+  'hubs.pairSsh': {
+    name: 'hubs.pairSsh',
+    channel: 'desktop:hubs-pair-ssh',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: pairSshArgsSchema,
+    result: pairSshResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as PairSshResult,
+  },
+  'hubs.remove': {
+    name: 'hubs.remove',
+    channel: 'desktop:hubs-remove',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: hubIdSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'hubs.switchWindowHub': {
+    name: 'hubs.switchWindowHub',
+    channel: 'desktop:hubs-switch-window',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: hubIdSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'hubs.reconnect': {
+    name: 'hubs.reconnect',
+    channel: 'desktop:hubs-reconnect',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: hubIdSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'hubs.setNotifications': {
+    name: 'hubs.setNotifications',
+    channel: 'desktop:hubs-set-notifications',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: hubNotificationsArgsSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'hubs.status': {
+    name: 'hubs.status',
+    channel: 'desktop:hubs-status',
+    kind: 'event',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: hubStatusEventSchema,
+  },
+
+  // Remote loopback port forwards (Step 3: desktop-managed loopback listeners, remote windows only)
+  'forwards.open': {
+    name: 'forwards.open',
+    channel: 'desktop:forwards-open',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: REMOTE_ONLY,
+    params: remoteForwardOpenSchema,
+    result: remoteForwardResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as RemoteForwardResult,
+  },
+  'forwards.set': {
+    name: 'forwards.set',
+    channel: 'desktop:forwards-set',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: REMOTE_ONLY,
+    params: remoteForwardSetSchema,
+    result: remoteForwardResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as RemoteForwardResult,
+  },
+  'forwards.stop': {
+    name: 'forwards.stop',
+    channel: 'desktop:forwards-stop',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: REMOTE_ONLY,
+    params: remoteForwardStopSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'forwards.list': {
+    name: 'forwards.list',
+    channel: 'desktop:forwards-list',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: REMOTE_ONLY,
+    params: voidSchema,
+    result: remoteForwardListSchema,
+    fallback: { ok: false, available: false, rev: 0, forwards: [], error: 'unavailable' } as RemoteForwardListResult,
+  },
+  'forwards.changed': {
+    name: 'forwards.changed',
+    channel: 'desktop:forwards-changed',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: REMOTE_ONLY,
+    params: remoteForwardsChangedSchema,
+  },
 } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;
 
 export type EndpointTable = typeof HOST_ENDPOINTS;
@@ -1819,6 +2520,24 @@ export interface DesktopTitlebar extends DesktopTitlebarMeta {
   onFullScreen: EventMethod<'titlebar.fullScreen'>;
 }
 
+export interface DesktopHubs {
+  list: CallMethod<'hubs.list'>;
+  pairSsh: CallMethod<'hubs.pairSsh'>;
+  remove: CallMethod<'hubs.remove'>;
+  switchWindowHub: CallMethod<'hubs.switchWindowHub'>;
+  reconnect: CallMethod<'hubs.reconnect'>;
+  setNotifications: CallMethod<'hubs.setNotifications'>;
+  onStatus: EventMethod<'hubs.status'>;
+}
+
+export interface DesktopForwards {
+  open: CallMethod<'forwards.open'>;
+  set: CallMethod<'forwards.set'>;
+  stop: CallMethod<'forwards.stop'>;
+  list: CallMethod<'forwards.list'>;
+  onChanged: EventMethod<'forwards.changed'>;
+}
+
 /** Preload bridge exposed on window.desktopShell in the main window (derived
  * from HOST_ENDPOINTS). Only web/src/host/desktop/ may access this directly. */
 export interface DesktopShell {
@@ -1841,6 +2560,8 @@ export interface DesktopShell {
   browser?: DesktopBrowser;
   profiles?: DesktopProfiles;
   vscode?: DesktopVscode;
+  hubs?: DesktopHubs;
+  forwards?: DesktopForwards;
   metrics?: CallMethod<'metrics.sample'>;
   notifications?: DesktopNotifications;
   windows?: DesktopWindows;
@@ -1850,7 +2571,8 @@ export interface DesktopShell {
 
 /** Narrow per-window bridge exposed to detached tab windows (least privilege:
  * omits main-window-only privacy, titlebar, vault biometric, notifications,
- * metrics, opened-folder queue, profile partition deletion, and menu-state controls). */
+ * metrics, opened-folder queue, profile partition deletion, hubs management,
+ * and menu-state controls). */
 export type DetachedDesktopShell = Pick<
   DesktopShell,
   | 'detached'
@@ -1864,5 +2586,6 @@ export type DetachedDesktopShell = Pick<
   | 'browser'
   | 'profiles'
   | 'vscode'
+  | 'forwards'
   | 'materials'
 >;

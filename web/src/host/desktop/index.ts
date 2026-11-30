@@ -1,7 +1,15 @@
 // Desktop (Electron) implementation of HostPorts backed by window.desktopShell.
 // Only files under web/src/host/desktop/ may reference DesktopShell / desktopShell.
 import { openChannel } from '../../lib/transport';
-import type { BrowserViewResult, DesktopShell, HostMode } from '../contract';
+import type {
+  BrowserViewResult,
+  DesktopShell,
+  HostMode,
+  HubListSnapshot,
+  PairSshResult,
+  RemoteForwardListResult,
+  RemoteForwardResult,
+} from '../contract';
 import { SPEECH_WS_PATH, type HostPorts } from '../ports';
 import { readDesktopShell } from './bridge';
 
@@ -10,6 +18,16 @@ export { readDesktopShell } from './bridge';
 const noop = () => {};
 const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
 const UNAVAILABLE_BROWSER: BrowserViewResult = { ok: false, error: 'unavailable' };
+const EMPTY_HUBS: HubListSnapshot = { activeHubId: 'local', devicePubkey: '', hubs: [] };
+const UNAVAILABLE_PAIR: PairSshResult = { ok: false, error: 'unavailable' };
+const UNAVAILABLE_FORWARD: RemoteForwardResult = { ok: false, error: 'unavailable' };
+const UNAVAILABLE_FORWARD_LIST: RemoteForwardListResult = {
+  ok: false,
+  available: false,
+  rev: 0,
+  forwards: [],
+  error: 'unavailable',
+};
 
 /** Adapts an Electron preload DesktopShell bridge into domain-split HostPorts.
  * In `remote` mode, local-machine-only ports (fileDrop, folderQueue,
@@ -293,7 +311,53 @@ export function createDesktopHost(shell: DesktopShell): HostPorts {
       },
     },
 
-    forwards: { available: false },
+    hubs: {
+      get available() {
+        return Boolean(shell.hubs);
+      },
+      list() {
+        return shell.hubs ? shell.hubs.list() : Promise.resolve(EMPTY_HUBS);
+      },
+      pairSsh(args) {
+        return shell.hubs ? shell.hubs.pairSsh(args) : Promise.resolve(UNAVAILABLE_PAIR);
+      },
+      remove(hubId) {
+        return shell.hubs ? shell.hubs.remove(hubId) : Promise.resolve(false);
+      },
+      switchWindowHub(hubId) {
+        return shell.hubs ? shell.hubs.switchWindowHub(hubId) : Promise.resolve(false);
+      },
+      reconnect(hubId) {
+        return shell.hubs ? shell.hubs.reconnect(hubId) : Promise.resolve(false);
+      },
+      setNotifications(hubId, enabled) {
+        return shell.hubs ? shell.hubs.setNotifications({ hubId, enabled }) : Promise.resolve(false);
+      },
+      onStatus(fn) {
+        return shell.hubs ? shell.hubs.onStatus(fn) : noop;
+      },
+    },
+
+    forwards: {
+      get available() {
+        return !isLocal() && Boolean(shell.forwards);
+      },
+      open(args) {
+        return !isLocal() && shell.forwards ? shell.forwards.open(args) : Promise.resolve(UNAVAILABLE_FORWARD);
+      },
+      set(args) {
+        return !isLocal() && shell.forwards ? shell.forwards.set(args) : Promise.resolve(UNAVAILABLE_FORWARD);
+      },
+      stop(args) {
+        return !isLocal() && shell.forwards ? shell.forwards.stop(args) : Promise.resolve(false);
+      },
+      list() {
+        return !isLocal() && shell.forwards ? shell.forwards.list() : Promise.resolve(UNAVAILABLE_FORWARD_LIST);
+      },
+      onChanged(fn) {
+        return !isLocal() && shell.forwards ? shell.forwards.onChanged(fn) : noop;
+      },
+    },
   };
 }
 

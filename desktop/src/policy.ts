@@ -115,30 +115,60 @@ export const webPreferences = {
 };
 
 /** The session partition of the app's own windows, where the app's origin
- * is intercepted (protocol.ts); browser views and isolated VS Code views
- * each live in their own partitions. */
+ * is intercepted (protocol.ts); remote hub windows use `persist:hub-<hubId>`,
+ * browser views and isolated VS Code views each live in their own partitions. */
 export const APP_PARTITION = 'persist:app';
+
+/** Prefix for remote hub window partitions (`persist:hub-<hubId>`). */
+export const HUB_PARTITION_PREFIX = 'persist:hub-';
+
+/** On-disk partition directory prefix under `<userData>/Partitions/`. */
+export const HUB_DIR_PREFIX = 'hub-';
+
+/** Strict DNS-label hub identifier matching backend/kernel/devices/identity.ts. */
+export const HUB_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function isValidHubId(id: string): boolean {
+  return typeof id === 'string' && HUB_ID_RE.test(id);
+}
+
+/** Returns `persist:hub-<id>` for a valid hub id, or undefined otherwise. */
+export function hubPartition(id: string): string | undefined {
+  return isValidHubId(id) ? `${HUB_PARTITION_PREFIX}${id}` : undefined;
+}
+
+/** Whether `partition` is a syntactically valid remote hub partition. */
+export function isRemoteHubPartition(partition: string): boolean {
+  if (!partition.startsWith(HUB_PARTITION_PREFIX)) return false;
+  return isValidHubId(partition.slice(HUB_PARTITION_PREFIX.length));
+}
+
+/** Whether `partition` is allowed for an app main or detached window. */
+export function isAppWindowPartition(partition: string): boolean {
+  return partition === APP_PARTITION || isRemoteHubPartition(partition);
+}
 
 /** A window of the app: its session, and its preload in each of its frames
  * (nodeIntegrationInSubFrames runs the preload in subframes; with the
  * sandbox it gives them no Node), which gives the frames of the app's
  * origin their channels to the hub (frames.ts). */
-export function appWindowPreferences(preload: string) {
-  return { ...webPreferences, nodeIntegrationInSubFrames: true, partition: APP_PARTITION, preload };
+export function appWindowPreferences(preload: string, partition: string = APP_PARTITION) {
+  if (!isAppWindowPartition(partition)) throw new Error(`refused app window partition: ${partition}`);
+  return { ...webPreferences, nodeIntegrationInSubFrames: true, partition, preload };
 }
 
 // The main window may play notification sounds before the first click
 // (after a restart, for example); other windows keep the default policy.
 // Native WebContentsView replaces <webview>, so webviewTag stays disabled.
-export function mainWindowPreferences(preload: string) {
-  return { ...appWindowPreferences(preload), autoplayPolicy: 'no-user-gesture-required' as const };
+export function mainWindowPreferences(preload: string, partition: string = APP_PARTITION) {
+  return { ...appWindowPreferences(preload, partition), autoplayPolicy: 'no-user-gesture-required' as const };
 }
 
-/** Detached tab windows: app session, sandboxed preload, default autoplay
- * policy, and webviewTag disabled (native WebContentsViews are attached by
- * the main process). */
-export function detachedWindowPreferences(preload: string) {
-  return { ...appWindowPreferences(preload) };
+/** Detached tab windows: app or remote hub session, sandboxed preload, default
+ * autoplay policy, and webviewTag disabled (native WebContentsViews are
+ * attached by the main process). */
+export function detachedWindowPreferences(preload: string, partition: string = APP_PARTITION) {
+  return { ...appWindowPreferences(preload, partition) };
 }
 
 /** The default session partition of browser views; its cookies, storage and
