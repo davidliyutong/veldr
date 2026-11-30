@@ -255,10 +255,7 @@ ARCH=x64 make desktop-dist       # 其他架构；默认使用当前 Node 的架
 
 ## 远程访问
 
-veldr 本身不带登录：让它只监听 `127.0.0.1`，前面放一个负责登录和 HTTPS 的反向代理（Tailscale、Caddy、nginx），再用 `--allowed-origin` 告诉它代理的对外地址。
-多个用户可以同时使用同一个 hub：每个用户就是代理认证出的用户，能做什么（查看、操作、管理）由 hub 数据库中保存的授权决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。
-另外还有几项可选的安全围栏：反代密钥头、审计日志。
-详见 [docs/deployment.md](docs/deployment.md) 和 [SECURITY.md](SECURITY.md)。
+浏览器访问时，veldr 本身不带登录：让它只监听 `127.0.0.1`，前面放一个负责登录和 HTTPS 的反向代理（Tailscale、Caddy、nginx），再用 `--allowed-origin` 告诉它代理的对外地址、用 `--user-header` 指定单一身份头。远程桌面模式则无需暴露 TCP 端口：Linux 与 macOS 上的 `veldr serve` 会在 `0600` Unix socket（`client.sock`）上接受经 SSH 转发的端到端 Noise IK hublink 会话（`veldr pair`、`veldr dial`、`veldr devices`，非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）。多个用户可以同时使用同一个 hub，能做什么（查看、操作、管理）由 hub 数据库中的标签授权决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。另外还有反代密钥头、审计日志等安全围栏。详见 [docs/deployment.md](docs/deployment.md)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。
 
 ## 离线（air-gap）环境
 

@@ -31,6 +31,8 @@ export interface Peer {
   deviceClass?: DeviceClass;
   /** Paired device id when the request arrived over a paired hublink session. */
   deviceId?: string;
+  /** Session-derived 64-char hex vault verify key for authenticated paired-device hublink sessions (PLAN.md §6.8). */
+  verifyKey?: string;
   /** Present on a WebSocket upgrade: adopts the connection as a channel
    * and gives the answer the host expects. compress asks for messages
    * compressed (permessage-deflate) where the client offers it. */

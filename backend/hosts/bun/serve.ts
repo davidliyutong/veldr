@@ -20,6 +20,7 @@ import { settingFlags } from '#kernel/config/settings/index.ts';
 import { Guard, isLoopbackHost } from '#kernel/http/guard.ts';
 import type { Peer } from '#kernel/http/env.ts';
 import { isBreakable } from '#kernel/http/breakable.ts';
+import { clientSocketPath } from '#kernel/hublink/socket-owner.ts';
 import { validTarget, MAX_TARGET_LEN } from '#kernel/machines/spec.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
 import { composeHub, hubFeatures } from '#hosts/common/compose.ts';
@@ -208,7 +209,7 @@ export async function serve(argv: string[]): Promise<void> {
   const userHeader = f['user-header'].trim();
   const audit = f['audit-log'] ? await auditFile(f['audit-log'], logger) : undefined;
   const guard = new Guard({ allowedOrigins: f['allowed-origin'], proxySecret: secret, logger });
-  const { hub, specs, run } = composeHub({
+  const { hub, specs, hublink, run } = composeHub({
     nodeInstance,
     features,
     flags: settingValues,
@@ -294,8 +295,20 @@ export async function serve(argv: string[]): Promise<void> {
   }
   if (o.owned) guard.ownLocalhost(String(server.port));
 
+  // Listen on client.sock in the Doc 40 runtime directory (0600, Linux & macOS only).
+  let clientSock = '';
+  if (process.platform !== 'win32') {
+    try {
+      clientSock = clientSocketPath(nodeInstance);
+      await hublink.listen(clientSock);
+    } catch (e) {
+      logger(`client.sock (${clientSock || 'unavailable'}): ${(e as Error).message}`);
+      clientSock = '';
+    }
+  }
+
   const running = run(stop.signal);
-  logger(`${NAME} ${VERSION} listening on http://${address} (${specs.length} machines)`);
+  logger(`${NAME} ${VERSION} listening on http://${address}${clientSock ? ` and ${clientSock}` : ''} (${specs.length} machines)`);
   if (f['parent-stdio']) process.stdout.write(JSON.stringify({ event: 'ready', url: `http://${address}` }) + '\n');
 
   await new Promise<void>((r) => (stop.signal.aborted ? r() : stop.signal.addEventListener('abort', () => r(), { once: true })));

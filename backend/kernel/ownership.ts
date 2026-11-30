@@ -96,6 +96,10 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('POST', '/api/access/pair-requests/:rid/approve', 'backend'),
   r('DELETE', '/api/access/pair-requests/:rid', 'backend'),
 
+  // Paired remote devices (hublink).
+  r('GET', '/api/devices', 'backend'),
+  r('DELETE', '/api/devices/:did', 'backend'),
+
   // AI provider registry.
   r('GET', '/api/p/providers', 'backend'),
   r('POST', '/api/p/providers', 'backend'),

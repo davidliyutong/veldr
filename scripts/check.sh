@@ -35,6 +35,10 @@
 #  16. hublink (`backend/shared/proto/hublink`) uses Node built-in modules
 #      only, and L1+ modules depend only on the L0 `Transport` interface
 #      (no concrete transports, no backend app imports)
+#  17. backend API contract snapshot (`spec/hub-api/snapshot.json`,
+#      `backend/scripts/hub-api.ts`) stays in sync with live backend routes,
+#      WS protocols and error codes, requiring an `api` version bump on
+#      breaking removals or changes
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -122,6 +126,12 @@ echo "==> hub UI vs backend ownership and dependency direction"
 # explicit owner, UI settings have scope 'app', and UI-side modules do not
 # import backend internals (backend/scripts/ownership.ts).
 (cd backend && bun scripts/ownership.ts) || fail=1
+
+echo "==> backend API contract snapshot"
+# Every backend-owned route, /api/v1/term, chat WS, GUI WS, /ws backend event,
+# proxy subtree, capability and error code matches spec/hub-api/snapshot.json;
+# breaking removals or changes require bumping HUBLINK_API_VERSION.
+(cd backend && bun scripts/hub-api.ts --check) || fail=1
 
 echo "==> third-party notices"
 scripts/notices.sh --check || fail=1

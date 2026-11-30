@@ -4,8 +4,9 @@ import { createECDH, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { deriveSessionVerifyKey, SESSION_VERIFY_KEY_INFO } from '#shared/proto/hublink/verify.ts';
 import { b64, unb64 } from './crypto.ts';
-import { desktopOf, relayKey } from './desktop.ts';
+import { desktopOf, proofMessage, relayKey } from './desktop.ts';
 import { openExport, sealExport } from './exportfile.ts';
 import { checkApp, KIND_DESKTOP, KIND_WEBAUTHN, Store, type Window } from './store.ts';
 import { enclaveKEK, helloKEK, helloKeyName, MAX_DESKTOP_UNLOCKS, prfKEK, type UnlockEntry } from './unlock.ts';
@@ -54,6 +55,29 @@ describe('vectors', () => {
       expect(d.relay(x.ad + 'x', u(x.relay))).toBeNull();
     }
     expect(desktopOf('')).toBeUndefined();
+
+    // Session-derived verify key vectors for remote hublink sessions (PLAN.md §6.8).
+    const s = r.sessionDerived;
+    expect(s.verifyKeyInfo).toBe(SESSION_VERIFY_KEY_INFO);
+    const derived = deriveSessionVerifyKey(new Uint8Array(Buffer.from(s.handshakeHashHex, 'hex')));
+    expect(derived).toBe(s.verifyKey);
+    expect(relayKey(derived).equals(u(s.relayKey))).toBe(true);
+    const sd = desktopOf(derived)!;
+    const other = desktopOf(r.verifyKey)!;
+    for (const p of s.proofs) {
+      const msg = proofMessage(p.nonce, p.purpose);
+      expect(msg.toString('utf8')).toBe(p.message);
+      const mac = Buffer.from(p.mac, 'hex');
+      expect(sd.proof(msg, mac)).toBe(true);
+      // Reject wrong purpose and wrong session key.
+      expect(sd.proof(proofMessage(p.nonce, { for: p.purpose.for === 'session' ? 'register' : 'session' }), mac)).toBe(false);
+      expect(other.proof(msg, mac)).toBe(false);
+    }
+    for (const x of s.relays) {
+      expect(sd.relay(x.ad, u(x.relay))?.toString()).toBe(x.plaintext);
+      expect(sd.relay(x.ad + 'x', u(x.relay))).toBeNull();
+      expect(other.relay(x.ad, u(x.relay))).toBeNull();
+    }
   });
 });
 

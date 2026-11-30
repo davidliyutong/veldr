@@ -52,6 +52,8 @@ export const FORBIDDEN_BACKEND_IMPORTS: readonly string[] = [
   'backend/shared/store/',
   'backend/kernel/machines/',
   'backend/kernel/access/',
+  'backend/kernel/devices/',
+  'backend/kernel/hublink/',
   'backend/kernel/agent.ts',
   'backend/kernel/hub.ts',
   'backend/kernel/feature.ts',

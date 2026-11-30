@@ -39,5 +39,69 @@
       "plaintext": "{\"kind\":\"enclave\",\"install\":\"install-0123456789ab\",\"sePub\":\"BAUMExohKC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz-gEIDxYdJCsyOUBHTlVcY2pxeH-GjZSboqmwt74\",\"blob\":\"CxIZICcuNTxDSlFYX2ZtdHuCiZCXnqWss7rByM_W3eTr8vkABw4VHCMqMTg_Rk1UW2JpcHd-hYyTmqGor7a9xMvS2eDn7vX8AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dzj6vH4_wYNFBsiKTA3PkVMU1phaG92fYSLkpmgp661vMPK0djf5u30-wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL_GzdTb4unw9_4FDBMaISgvNj1ES1JZYGdudXyDipGYn6attLvCydDX3uXs8_oBCA8WHSQrMjlAR05VXGNqcXh_ho2Um6KpsLe-xczT2uHo7_b9BAsSGSAnLjU8Q0pRWF9mbXR7gomQl56lrLO6wcjP1t3k6_L5AAcOFRwjKjE4P0ZNVFtiaXB3foWMk5qhqK-2vcTL0tng5-71_AMKERgfJi00O0JJUFdeZWxzeoGIj5adpKuyucDHztXc4-rx-P8GDRQbIikwNz5FTFNaYWhvdn2Ei5KZoKeutbzDytHY3-bt9PsCCRAXHiUsMzpBSE9WXWRrcnmAh46VnKOqsbi_xs3U2-Lp8Pf-BQwTGiEoLzY9REtSWWBnbnV8g4qRmJ-mrbS7wsnQ197l7PP6AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09rh6O_2_QQLEhkgJy41PENKUVhfZm10e4KJkJeepayzusHIz9bd5Ovy-QAHDhUcIyoxOD9GTVRbYmlwd36FjJM\",\"shellSecret\":\"KC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz-gE\"}",
       "relay": "CA8WHSQrMjlAR05VWiAxxYDLUNs9X_Mnwx7vZiqCVAoQjP1I4KQfnvyBNnGM04QeE1xdC0QsOJ4iKCuvPsBH8kaDuiaXeR35eyx1eOqCt83H4BWZxwHj8TC4LUcMJ_3O694tykehGSOG3rd3WW5pkulGzpKE0s4kNup1_xUn8SUtuFvZ1K1_YHBioSkCaLT9_s_DbxOfyDfwPk6b7MKeZEbhviPSnDbY_T-HPSrsNT8YJybWvB2yc1dLDxw3ZMZzhcZnIdxp9g4McSSrzadaX8rOBGNt8EbR9oEjv13QRzsTTR7wcZ1hIcaVq_0qamPenZTqHqjjsTzZxL2rS8t8AuaiOUZ2rwu5rj0ENp87werAKxX4_7ggsEke1joFuVy-EfO_PQKi9ao9Xay3301be9yl4igQ5p2yYDaZtIpNhDWFz5qVAUlnyRiOcyvEP6LK3zsVtmFu2pfh727R5fgMjiniLTZQdAlgJhV2dY7B3nJs8uRy6yu-n-cZy1njuCK6gam_QpOatAjJIG9SX8NOLoJR8_4a4QLzzVCr9DGTev1LFo4HYURNjZhz5DfG98SNy_yd7QuhjkfhyGF4pCDgRXLRIhNXEvIUBfmpPrObpbxebYr1sLw5M-DVqObW1PYmgVN2PZBiXDb0CpmPm5_7bVR351FjBJboLzRxdL48PNczoNVUICQQjLcRht_58YQtqWgHgc4P49pBYv50-p6qMP9B2YwzAK6qC5WGTsLXRl4ebLvVmv7L5U2vMZ0uzk5ERxb4YZoytak_fO6kzb420Ni9BBl00Is0iIV0D2w52fFwNhY_D6M0pf8zQP9AmgiXmv7-67G1gJFaKplTyEBg4iHrZgtWwA-LTRMa5Web5xwWRro7tDRIJ_miMu43D0JKQy8R0AWVO0ZhhIZ48WifCWR61MAMFexR6GIbexwaFbEbzc7N9NwfuEyktgK_zs1Iev7NMEBHSrzBg9ORaYtCPbr8-kBoP8wyuTbe9QWzlAjXKsZOOqnw1fmwRZ_kb6PE8JiX_sEHfHUQG1XB0YNXnr33gFwNunqWmzhuACw-6JINQ3_V5VohkVgUf62uchz68sLpKxyOoRhrMYanMOqrFApwtEkBGAO7LOpdIX7Ia5btnlDXyUvKfiSUiuqb0lQTvEGjkeTCc38dq0dlawPu73wgqYA-3VQ9HLdzYpjTQ6hTSAXmpnvaX83q9f9nGuJFTlyFgCQAVUYSjBDL2aGVta0acm4INjESozIOx77Vi4dIqbquaL99WrddPSJCfkm46Mxx7VMqlCQixrbQqn-CuftLBF2-KYZbiOUkMOg40i55VYbpzA697AivcXQHTw"
     }
-  ]
+  ],
+  "sessionDerived": {
+    "about": "Session-derived vault verify key for remote hublink sessions (PLAN.md §6.8): verifyKey = hex(HKDF-SHA256(ikm = 32-byte Noise IK handshake hash h, salt = empty, info = \"hublink-vault-verify-key v1\", 32 bytes)); relayKey and HMAC proofs derive from this verifyKey identically to built-in mode.",
+    "handshakeHashHex": "caae4506003577804d19492c789831cca5f4cce33b87537464f7cf52ddfac51c",
+    "verifyKeyInfo": "hublink-vault-verify-key v1",
+    "verifyKey": "18c6cf7dbc6810e0d7cce0055a0b23830f2fa5c100d5aa62a5aad4b799a37cbf",
+    "relayKey": "x6gCJXBpZLoCQBmTL_GV4J4wu1BmIFVdCbUCvLhPycg",
+    "proofs": [
+      {
+        "nonce": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+        "purpose": {
+          "for": "session"
+        },
+        "message": "vault-proof\nEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE\nsession\n\n",
+        "mac": "ad816a04e3e52b7321059e3a3933895a7d231e0826f4583ccf127f1dad29436d"
+      },
+      {
+        "nonce": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        "purpose": {
+          "for": "reveal",
+          "request": "GITHUB_TOKEN"
+        },
+        "message": "vault-proof\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\nreveal\nGITHUB_TOKEN\n",
+        "mac": "63de8117046cbba51de7b169c79c1d37b86019b4ebda78a7e1aacacd06fa3c75"
+      },
+      {
+        "nonce": "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+        "purpose": {
+          "for": "answer",
+          "request": "req-1",
+          "answer": "once"
+        },
+        "message": "vault-proof\nGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\nanswer\nreq-1\nonce",
+        "mac": "97f9a71a307356a084807e09e177f6a80d350b9709f59326bf7d9eb1dee83794"
+      },
+      {
+        "nonce": "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH",
+        "purpose": {
+          "for": "register"
+        },
+        "message": "vault-proof\nHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH\nregister\n\n",
+        "mac": "0074ebff893c688b3ad0d09b1ce8d353c09816697998ab9c3f4f4629d733eeb5"
+      }
+    ],
+    "relays": [
+      {
+        "purpose": "session",
+        "nonce": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+        "id": "u1",
+        "ad": "vault-relay\nsession\nEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE\nu1",
+        "iv": "CRAXHiUsMzpBSE9W",
+        "plaintext": "{\"z\":\"CRAXHiUsMzpBSE9WXWRrcnmAh46VnKOqsbi_xs3U2-I\",\"shellSecret\":\"KC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz-gE\"}",
+        "relay": "CRAXHiUsMzpBSE9WP_-R21KycNzAQ_zhPaB3hBS3EEWNWJrOQpsPD-3HMuTJM5JM0zDZrXxFIYLpP01Sg3WeQsHdSqgqarge4xyrGMK2Ld3p8FsGygdrkoYhaPUA71Jj0kDBK8yzO_x6AXeHyW7aBTZheuDhCC4dsd04cwbklKXrAZGkzFsWvGK9Zg"
+      },
+      {
+        "purpose": "register",
+        "nonce": "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH",
+        "id": "",
+        "ad": "vault-relay\nregister\nHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH\n",
+        "iv": "CA8WHSQrMjlAR05V",
+        "plaintext": "{\"kind\":\"enclave\",\"install\":\"install-0123456789ab\",\"sePub\":\"BAUMExohKC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz-gEIDxYdJCsyOUBHTlVcY2pxeH-GjZSboqmwt74\",\"blob\":\"AQIDBA\",\"shellSecret\":\"KC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz-gE\"}",
+        "relay": "CA8WHSQrMjlAR05VjAOJldZmCRgYTFZr8UuVT54mjMzyi5aScSDwAR4Psc5dpnzxP_JksyM_6NiJ51eFN5YWi6FkYZiLcObYYHdMKprD9IR_9n21k7XYwf4QUrA56BioQb_JfmjfXiTsfwg5h615xsRAO_R0CFTTmiqihtWoxajGWtaGCmG9u9Bx76Q589nvQOYk6LeaZB6YT8GdZDqOc_B3usbOrInqqI3qRzSQDlMSPtAtwqEzAhwCgmZotUMXWPuEA1Bo3v_1_eg2aeNe0cWVJaSO4_bWbm4YPrVX2zhZ04roVgRlrkAOFHJSSzariumHok-8mk-eu2iMXw"
+      }
+    ]
+  }
 }

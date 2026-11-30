@@ -10,7 +10,12 @@ import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
 import { accessRoutes } from '#kernel/access/routes.ts';
+import { open as openAgent } from '#kernel/agent.ts';
 import type { Audit } from '#kernel/audit.ts';
+import { ephemeralHubIdentity, loadOrCreateHubIdentity, PairedDevices, type HubIdentity } from '#kernel/devices/index.ts';
+import { deviceRoutes } from '#kernel/devices/routes.ts';
+import { HublinkServer } from '#kernel/hublink/index.ts';
+import { closeStream } from '#kernel/machines/transport/session.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { WebApps, webAppsRoutes } from '#kernel/webapps/index.ts';
@@ -39,6 +44,7 @@ import { machinesFeature } from '#features/machines/hub.ts';
 import { terminalsFeature } from '#features/terminals/hub.ts';
 import { guiFeature } from '#features/gui/hub.ts';
 import { browserFeature } from '#features/browser/hub.ts';
+import { browserProtocol } from '#features/browser/protocol.ts';
 import { searchFeature } from '#features/search/hub.ts';
 import { gitFeature } from '#features/git/hub.ts';
 import { monitorFeature } from '#features/monitor/hub.ts';
@@ -139,11 +145,15 @@ export function hostRoutes(
     settings: Settings;
     keybindings: Keybindings;
     webApps?: WebApps;
+    identity?: HubIdentity;
+    devices?: PairedDevices;
     sshLogin: boolean;
     web: Files | null;
     pluginIds?: readonly string[];
   },
 ): () => void {
+  const identity = o.identity ?? ephemeralHubIdentity();
+  const devices = o.devices ?? new PairedDevices();
   const stopSettings = settingsRoutes(hub.http, { settings: o.settings, pages: hub.pages });
   const stopWebApps = webAppsRoutes(hub.http, {
     webApps: o.webApps ?? new WebApps(''),
@@ -163,6 +173,8 @@ export function hostRoutes(
     machines: hub.machines,
     pluginIds: () => o.pluginIds ?? [],
   });
+  deviceRoutes(hub.http, { identity, devices });
+  const stopPairApproval = o.devices ? devices.wireAccessApproval(hub.http.options.access, hub.http.options.audit) : () => {};
   const capabilitiesOf = (c: Ctx) =>
     hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
       deviceClass: c.var.deviceClass,
@@ -196,11 +208,25 @@ export function hostRoutes(
   );
   serveUI(hub.http.app, o.web);
   return () => {
+    stopPairApproval();
     stopAccess();
     stopSettings();
     stopWebApps();
     stopUi();
   };
+}
+
+/** The live PairedDevices registry backed by the hub's database beside the
+ * settings file; empty in-memory when none or unreadable (fail closed). */
+function devicesOf(settingsFile: string, logger: Logger): PairedDevices {
+  const db = hubDBBeside(settingsFile, 'settings');
+  if (!db) return new PairedDevices();
+  try {
+    return PairedDevices.open(db);
+  } catch (e) {
+    logger(`paired devices: ${(e as Error).message}; remote devices cannot authenticate until readable`);
+    return new PairedDevices();
+  }
 }
 
 /** The live Access model backed by the hub's database beside the settings file;
@@ -256,6 +282,9 @@ export interface Composed {
   readonly hub: Hub;
   readonly settings: Settings;
   readonly specs: readonly Spec[];
+  readonly identity: HubIdentity;
+  readonly devices: PairedDevices;
+  readonly hublink: HublinkServer;
   /** Connects the machines and runs the features' services until signal
    * ends, then waits for the machines' sessions to end (so that the local
    * agent stops what it started) for at most 15 s. */
@@ -342,6 +371,10 @@ export function composeHub(o: ComposeOptions): Composed {
     },
   });
 
+  const identityFile = settingsFile && besideSettings(settingsFile, 'hub-identity');
+  const identity = identityFile ? loadOrCreateHubIdentity(identityFile) : ephemeralHubIdentity();
+  const devices = devicesOf(settingsFile, logger);
+
   const hub = createHub({
     guard: o.guard,
     audit: o.audit,
@@ -352,10 +385,33 @@ export function composeHub(o: ComposeOptions): Composed {
     settings,
     features: o.features,
   });
+  const hublink = new HublinkServer({
+    hub,
+    identity,
+    devices,
+    access: hub.http.options.access,
+    audit: o.audit,
+    settings,
+    logger,
+    dialForward: async (mc, port, signal) => {
+      const { conn } = await openAgent(mc, browserProtocol, 'dial', { port }, { signal });
+      const readable = conn.reader.release();
+      return {
+        readable,
+        writable: conn.stream,
+        close: () => {
+          closeStream(conn.stream);
+          if (readable !== conn.stream) readable.destroy();
+        },
+      };
+    },
+  });
   const stopSettingsPush = hostRoutes(hub, {
     settings,
     keybindings,
     webApps,
+    identity,
+    devices,
     sshLogin: controlDir !== '',
     web: payloads.web,
     pluginIds: o.features.map((f) => f.id),
@@ -365,6 +421,9 @@ export function composeHub(o: ComposeOptions): Composed {
     hub,
     settings,
     specs,
+    identity,
+    devices,
+    hublink,
     async run(signal) {
       // Defer one-off database maintenance so spawning a worker thread and
       // scanning SQLite files does not compete with initial UI hydration.
@@ -412,6 +471,7 @@ export function composeHub(o: ComposeOptions): Composed {
       if (late) logger('machines did not disconnect within 15s');
       await tidying;
       await watching;
+      await hublink.close();
       stopSettingsPush();
       lock?.release();
     },

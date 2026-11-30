@@ -61,9 +61,14 @@ export class Http {
     const { app } = this;
     app.use(async (c, next) => {
       const facts = factsOf(c);
-      const who = whoOf(facts.headers, facts.remote, o.userHeader);
-      if (!c.env.desktop && c.env.user) who.user = c.env.user;
-      const refused = o.guard.check(facts);
+      const isHublink = !c.env.desktop && !!c.env.deviceId;
+      // On an authenticated hublink session, identity comes exclusively from
+      // the paired device's mapped user (never from proxy headers).
+      const who = isHublink
+        ? { ...(c.env.remote ? { remote: c.env.remote } : {}), ...(c.env.user ? { user: c.env.user } : {}) }
+        : whoOf(facts.headers, facts.remote, o.userHeader);
+      if (!isHublink && !c.env.desktop && c.env.user) who.user = c.env.user;
+      const refused = o.guard.check(facts, { authenticatedTransport: isHublink });
       if (refused) {
         if (refused === 'proxy_secret') o.audit.log(who, 'denied.proxy_secret', { path: c.req.path });
         const [code, why] = {
@@ -119,8 +124,9 @@ export class Http {
       c.set('level', level!);
       c.set('hubLevel', hubLevel);
       c.set('resourceTags', target.tags);
-      // A request in process is the desktop app's window, on this host.
-      c.set('sameHost', c.env.remote === undefined ? c.env.desktop : sameHost(facts));
+      // A request in process is the desktop app's window, on this host; a
+      // paired hublink session is always remote (never sameHost).
+      c.set('sameHost', isHublink ? false : c.env.remote === undefined ? c.env.desktop : sameHost(facts));
       c.set('trustedOrigin', o.guard.trustedOrigin(facts));
       c.set('who', who);
       c.set('audit', {});

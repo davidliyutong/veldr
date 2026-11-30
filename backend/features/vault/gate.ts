@@ -28,6 +28,9 @@ export interface Nonce {
   seq: number;
   /** Issued while the vault was locked: for an unlock only. */
   locked: boolean;
+  /** Session scope binding the nonce to either built-in 'desktop' or a remote
+   * hublink session's derived verifyKey (undefined for browser WebAuthn). */
+  sessionKey?: string;
   /** A registration's: the salt a new credential's PRF is evaluated with,
    * the challenge the desktop app's Windows Hello key signs. */
   prfSalt?: Buffer;
@@ -111,7 +114,7 @@ export class Gate {
 
   /** A nonce for purpose, issued while the vault is locked or not; the
    * oldest waiting gives way past the bound. */
-  issue(purpose: Purpose, locked: boolean): [string, Nonce] {
+  issue(purpose: Purpose, locked: boolean, sessionKey?: string): [string, Nonce] {
     const challenge = randomBytes(32);
     const now = this.at();
     let oldest: string | undefined;
@@ -126,7 +129,7 @@ export class Gate {
       }
     }
     if (this.#proofs.size >= MAX_PROOFS && oldest) this.#proofs.delete(oldest);
-    const n: Nonce = { purpose, challenge, issued: now, seq: ++this.#seq, locked };
+    const n: Nonce = { purpose, challenge, issued: now, seq: ++this.#seq, locked, ...(sessionKey ? { sessionKey } : {}) };
     if (purpose.for === 'register') {
       n.prfSalt = randomBytes(32);
       n.register = randomBytes(32);
