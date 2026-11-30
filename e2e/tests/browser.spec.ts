@@ -56,8 +56,8 @@ async function startMultiIdentitySite(): Promise<IdentitySite> {
     res.end(html);
   };
 
-  const server: Server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
     if (req.method === 'GET' && url.pathname === '/') {
       const user = userOf(req);
       const userNotes = user ? (notes.get(user) ?? []) : [];
@@ -154,37 +154,72 @@ async function startMultiIdentitySite(): Promise<IdentitySite> {
     }
 
     res.writeHead(404).end('not found');
-  });
+  };
 
+  const server: Server = createServer(handler);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
+
+  // Also listen on ::1 on the same port when IPv6 loopback is available so
+  // `http://localhost:${port}/` connects cleanly regardless of OS resolver order.
+  let server6: Server | undefined;
+  try {
+    const s6 = createServer(handler);
+    await new Promise<void>((resolve, reject) => {
+      s6.once('error', reject);
+      s6.listen(port, '::1', () => {
+        s6.off('error', reject);
+        resolve();
+      });
+    });
+    server6 = s6;
+  } catch {
+    // IPv4-only environment or ::1 port unavailable; Chromium falls back to 127.0.0.1.
+  }
+
   return {
     port,
-    baseUrl: `http://127.0.0.1:${port}/`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    baseUrl: `http://localhost:${port}/`,
+    close: async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (server6) await new Promise<void>((resolve) => server6!.close(() => resolve()));
+    },
   };
 }
 
-/** Finds all guest Electron WebContents whose current URL starts with `prefix`. */
-async function guestViews(desktop: Desktop, urlPrefix: string) {
-  return desktop.app.evaluate(async ({ webContents }, prefix) => {
-    const out: Array<{ id: number; url: string; partition: string; user: string; notes: string[] }> = [];
-    for (const wc of webContents.getAllWebContents()) {
-      const u = wc.getURL();
-      if (!u.startsWith(prefix)) continue;
-      const partition = wc.session.storagePath ?? '';
-      const info = await wc
-        .executeJavaScript(
-          `(() => ({
+/** Finds all guest Electron WebContents whose URL targets loopback `port`
+ * (`localhost` or `127.0.0.1`) with pathname starting with `pathPrefix`. */
+async function guestViews(desktop: Desktop, port: number, pathPrefix = '/') {
+  return desktop.app.evaluate(
+    async ({ webContents }, [targetPort, prefix]) => {
+      const out: Array<{ id: number; url: string; partition: string; user: string; notes: string[] }> = [];
+      for (const wc of webContents.getAllWebContents()) {
+        const raw = wc.getURL();
+        let parsed: URL;
+        try {
+          parsed = new URL(raw);
+        } catch {
+          continue;
+        }
+        const host = parsed.hostname.toLowerCase();
+        if (host !== 'localhost' && host !== '127.0.0.1') continue;
+        if (Number(parsed.port) !== targetPort) continue;
+        if (!parsed.pathname.startsWith(prefix)) continue;
+        const partition = wc.session.storagePath ?? '';
+        const info = await wc
+          .executeJavaScript(
+            `(() => ({
               user: document.querySelector('#user')?.textContent?.trim() ?? '',
               notes: [...document.querySelectorAll('#notes li')].map((li) => li.textContent?.trim() ?? ''),
             }))()`,
-        )
-        .catch(() => ({ user: '', notes: [] }));
-      out.push({ id: wc.id, url: u, partition, ...info });
-    }
-    return out;
-  }, urlPrefix);
+          )
+          .catch(() => ({ user: '', notes: [] }));
+        out.push({ id: wc.id, url: raw, partition, ...info });
+      }
+      return out;
+    },
+    [port, pathPrefix] as const,
+  );
 }
 
 /** Runs `script` inside a specific Electron WebContents by ID. */
@@ -253,7 +288,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
     // Wait for Alice's native WebContentsView to finish loading.
     const aliceView = await waitFor(
       async () => {
-        const list = await guestViews(desktop, site.baseUrl);
+        const list = await guestViews(desktop, site.port);
         return list.find((v) => v.partition.includes('profile-alice') && v.user === 'anonymous');
       },
       { what: 'Alice view to load', timeout: 30_000 },
@@ -264,7 +299,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
 
     const popupView = await waitFor(
       async () => {
-        const list = await guestViews(desktop, `${site.baseUrl}oauth`);
+        const list = await guestViews(desktop, site.port, '/oauth');
         return list.find((v) => v.partition.includes('profile-alice'));
       },
       { what: 'OAuth popup view to open in Alice profile', timeout: 20_000 },
@@ -275,7 +310,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
 
     await waitFor(
       async () => {
-        const list = await guestViews(desktop, site.baseUrl);
+        const list = await guestViews(desktop, site.port);
         const main = list.find((v) => v.id === aliceView.id);
         const pop = list.find((v) => v.id === popupView.id);
         return main?.user === 'alice' && !pop;
@@ -291,7 +326,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
     );
     await waitFor(
       async () => {
-        const list = await guestViews(desktop, site.baseUrl);
+        const list = await guestViews(desktop, site.port);
         const main = list.find((v) => v.id === aliceView.id);
         return main?.user === 'alice' && main.notes.includes('alice-daily-note');
       },
@@ -305,7 +340,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
 
     const bobView = await waitFor(
       async () => {
-        const list = await guestViews(desktop, site.baseUrl);
+        const list = await guestViews(desktop, site.port);
         return list.find((v) => v.partition.includes('profile-bob') && v.user === 'anonymous');
       },
       { what: 'Bob view to load unauthenticated (isolated from Alice)', timeout: 30_000 },
@@ -317,7 +352,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
       bobView.id,
       `document.querySelector('#direct-user').value = 'bob'; document.querySelector('#direct-submit').click();`,
     );
-    await waitFor(async () => (await guestViews(desktop, site.baseUrl)).some((v) => v.id === bobView.id && v.user === 'bob'), {
+    await waitFor(async () => (await guestViews(desktop, site.port)).some((v) => v.id === bobView.id && v.user === 'bob'), {
       what: 'Bob logged in',
       timeout: 20_000,
     });
@@ -328,7 +363,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
     );
     await waitFor(
       async () => {
-        const list = await guestViews(desktop, site.baseUrl);
+        const list = await guestViews(desktop, site.port);
         const a = list.find((v) => v.id === aliceView.id);
         const b = list.find((v) => v.id === bobView.id);
         return (
@@ -354,7 +389,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
     await desktop.win.getByTestId('webapp-launch-multisite').click();
     await waitFor(
       async () => {
-        const list = await guestViews(desktop, site.baseUrl);
+        const list = await guestViews(desktop, site.port);
         return list.some((v) => v.partition.includes('profile-alice') && v.user === 'alice' && v.notes.includes('alice-daily-note'));
       },
       { what: 'Alice login persisted across restart', timeout: 30_000 },
@@ -366,7 +401,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
     await desktop.win.getByRole('menuitem', { name: 'Bob' }).click();
     await waitFor(
       async () => {
-        const list = await guestViews(desktop, site.baseUrl);
+        const list = await guestViews(desktop, site.port);
         return list.some((v) => v.partition.includes('profile-bob') && v.user === 'bob' && v.notes.includes('bob-daily-note'));
       },
       { what: 'Bob login persisted across restart', timeout: 30_000 },

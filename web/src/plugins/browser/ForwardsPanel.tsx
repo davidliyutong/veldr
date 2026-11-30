@@ -255,13 +255,13 @@ export function ForwardsPanel() {
     const labelText = addLabel.trim();
     setAdding(true);
     try {
-      // Adding a forward from the panel grants that port for this client.
-      grantForward(addMachine, remotePort);
       const created = await browserApi.set(addMachine, remotePort, {
         mode: 'manual',
         ...(localPort !== undefined ? { local: localPort } : {}),
         ...(labelText ? { label: labelText } : {}),
       });
+      // Grant this port only after the hub accepts the forward.
+      grantForward(addMachine, remotePort);
       noteForward(created);
       setAddRemotePort('');
       setAddLocalPort('');

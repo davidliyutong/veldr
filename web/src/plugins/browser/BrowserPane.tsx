@@ -160,7 +160,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
 
     // 3. Deleted or unknown profile IDs (desktop mode only; browser client runs dev pages with a note).
     if (caps.webApps && profileId) {
-      if (deletedProfiles[profileId] || viewError === 'deleted_profile') {
+      if ((!profileDef && deletedProfiles[profileId]) || viewError === 'deleted_profile') {
         return fail({ s: 'deletedProfile', profileId });
       }
       if (!profileDef || viewError === 'unknown_profile') {

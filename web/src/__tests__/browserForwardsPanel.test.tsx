@@ -206,8 +206,23 @@ describe('Port Forwards right panel', () => {
     expect(el.querySelector('[data-testid="forward-row-a-3000"]')).toBeNull();
   });
 
-  it('adds a manual forward from the panel and grants that port on this client', async () => {
-    const calls = fakeBrowserApi({ forwards: () => json({ forwards: [], available: true, rev: 1 }) });
+  it('adds a manual forward from the panel and grants that port only after the hub accepts it', async () => {
+    let failAdd = true;
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards: [], available: true, rev: 1 }),
+      setForward: (port, body) =>
+        failAdd
+          ? json({ error: 'port_in_use', message: 'busy' }, 409)
+          : json({
+              m: 'a',
+              port,
+              local: (body.local as number | undefined) ?? port,
+              mode: 'manual',
+              label: body.label,
+              created: '',
+              connections: 0,
+            }),
+    });
     const el = await mountPanel();
 
     expect(forwardGranted('a', 8080)).toBe(false);
@@ -215,6 +230,17 @@ describe('Port Forwards right panel', () => {
     setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.remotePort')}"]`)!, '8080');
     setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.localPort')}"]`)!, '18080');
     setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.label')}"]`)!, 'Dashboard');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    // Failed forward must NOT prematurely grant the port.
+    expect(forwardGranted('a', 8080)).toBe(false);
+    expect(el.querySelector('[data-testid="forwards-add-error"]')?.textContent).toBe(t('browser.error.port_in_use', { port: 18080 }));
+
+    // Once accepted by the hub, the port is granted and shown.
+    failAdd = false;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });

@@ -120,8 +120,10 @@ export interface FakeDesktopHost {
   vscodePlaces: Array<{ viewId: string; rect: ViewRect | null }>;
   vscodeDestroys: string[];
   vscodeFocuses: string[];
+  /** Live native browser views currently registered in this window (mirrors BrowserHost). */
+  liveBrowserViews: Set<string>;
   createResult: (opts: BrowserCreateOptions) => BrowserViewResult;
-  reparentResult: boolean;
+  reparentResult: boolean | ((args: { viewId: string; target: unknown }) => boolean);
   emitNavState(st: BrowserNavState): void;
   emitPopupOpen(ev: BrowserPopupOpen): void;
   emitPopupClosed(ev: BrowserPopupClosed): void;
@@ -159,8 +161,11 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     vscodePlaces: [],
     vscodeDestroys: [],
     vscodeFocuses: [],
+    liveBrowserViews: new Set<string>(),
     createResult: () => ({ ok: true }),
-    reparentResult: false,
+    // Mirror real desktop/src/browserHost.ts:495: reparent({ window: 'self' })
+    // returns true whenever `viewId` is still registered in this window.
+    reparentResult: (args) => fake.liveBrowserViews.has(args.viewId),
     emitNavState(st) {
       for (const fn of navListeners) fn(st);
     },
@@ -198,11 +203,15 @@ export function createFakeDesktopHost(): FakeDesktopHost {
       canTrackKeyUp: true,
       async create(opts) {
         fake.browserCreates.push(opts);
-        return fake.createResult(opts);
+        const res = fake.createResult(opts);
+        if (res.ok) fake.liveBrowserViews.add(opts.viewId);
+        return res;
       },
       async open(opts) {
         fake.browserCreates.push(opts);
-        return fake.createResult(opts);
+        const res = fake.createResult(opts);
+        if (res.ok) fake.liveBrowserViews.add(opts.viewId);
+        return res;
       },
       place(viewId, rect) {
         fake.browserPlaces.push({ viewId, rect });
@@ -224,13 +233,15 @@ export function createFakeDesktopHost(): FakeDesktopHost {
       },
       async reparent(args) {
         fake.browserReparents.push(args);
-        return fake.reparentResult;
+        return typeof fake.reparentResult === 'function' ? fake.reparentResult(args) : fake.reparentResult;
       },
       destroy(viewId) {
         fake.browserDestroys.push(viewId);
+        fake.liveBrowserViews.delete(viewId);
       },
       closePopup(viewId) {
         fake.browserClosePopups.push(viewId);
+        fake.liveBrowserViews.delete(viewId);
       },
       focus(viewId) {
         fake.browserFocuses.push(viewId);

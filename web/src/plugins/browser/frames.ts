@@ -354,9 +354,20 @@ export function showPage(k: string, page: Page) {
   else setNav(k, { url: page.url, error: undefined });
 }
 
-/** Takes the page off a frame (its pane shows a start page, placeholder, or error). */
+/** Takes the page off a frame (its pane shows a start page, placeholder, or error).
+ * In desktop native mode, also destroys the underlying WebContentsView so any
+ * subsequent recovery ("Re-forward", "Open with default profile") creates a
+ * fresh view with the new URL/profile instead of adopting the stale view via
+ * same-window reparent. */
 export function clearPage(k: string) {
   if (!(k in useFrames.getState().pages)) return;
+  if (hostCaps().nativeBrowser) {
+    const vid = nativeViewId(k);
+    const b = host().browser;
+    if (isPopupFrame(k)) b.closePopup(vid);
+    else b.destroy(vid);
+    unbindPopupView(k);
+  }
   trails.delete(k);
   useFrames.setState((s) => {
     const { [k]: _, ...pages } = s.pages;

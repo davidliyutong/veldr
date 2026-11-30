@@ -235,17 +235,20 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
     expect(desktop!.browserFocuses).toContain('a|p1');
   });
 
-  it('handles stopped broadcast on native views: revokes grant, shows Re-forward, and keeps keepalive from rebuilding', async () => {
+  it('handles stopped broadcast on native views: destroys stale view, revokes grant, and Re-forward recreates on a new local port', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       let stopped = false;
+      let nextLocal = 3000;
       const calls = fakeBrowserApi({
         forwards: () =>
-          json({ forwards: stopped ? [] : [{ m: 'a', port: 3000, local: 3000, created: '', connections: 0 }], available: true }),
+          json({ forwards: stopped ? [] : [{ m: 'a', port: 3000, local: nextLocal, created: '', connections: 0 }], available: true }),
+        forward: () => json({ m: 'a', port: 3000, local: nextLocal, created: '', connections: 0 }),
       });
       h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
       await flush();
-      expect(desktop!.browserCreates).toHaveLength(1);
+      expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:3000/', isApp: false }]);
+      expect(desktop!.liveBrowserViews.has('a|p1')).toBe(true);
       const posts = calls.filter((c) => c.method === 'POST').length;
 
       stopped = true;
@@ -254,21 +257,52 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
 
       expect(forwardGranted('a', 3000)).toBe(false);
       expect(useFrames.getState().pages).toEqual({});
+      // clearPage destroyed the native view so stateful reparent will not adopt a stale view.
+      expect(desktop!.browserDestroys).toContain('a|p1');
+      expect(desktop!.liveBrowserViews.has('a|p1')).toBe(false);
       expect(h.host.querySelector('[data-testid="browser-reforward"]')).not.toBeNull();
 
       await act(async () => void vi.advanceTimersByTime(15 * 60_000));
       await flush();
       expect(calls.filter((c) => c.method === 'POST').length).toBe(posts);
 
-      // Clicking Re-forward re-grants and rebuilds the forward.
+      // Clicking Re-forward allocates a new local port (41000) and calls browser.create with it.
       stopped = false;
+      nextLocal = 41000;
       await click(h.host.querySelector('[data-testid="browser-reforward"]'));
       await flush();
       expect(forwardGranted('a', 3000)).toBe(true);
       expect(calls.filter((c) => c.method === 'POST').length).toBe(posts + 1);
+      expect(desktop!.browserCreates.at(-1)).toEqual({ viewId: 'a|p1', url: 'http://localhost:41000/', isApp: false });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('destroys stale native view on deleted/unknown profile so "Open with default profile" creates fresh in Default partition', async () => {
+    fakeBrowserApi();
+    h = await mountPane(
+      { url: 'https://example.com/', profile: 'work' },
+      { webApps: { profiles: [{ id: 'work', name: 'Work', color: '#3b82f6' }] } },
+    );
+    await flush();
+    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'https://example.com/', profile: 'work', isApp: false }]);
+    expect(desktop!.liveBrowserViews.has('a|p1')).toBe(true);
+
+    // Profile deleted -> clearPage destroys old partition's native view.
+    await act(async () => {
+      useWebApps.setState((s) => ({ ...s, profiles: [], deletedProfiles: { work: true } }));
+    });
+    await flush();
+    expect(desktop!.browserDestroys).toContain('a|p1');
+    expect(desktop!.liveBrowserViews.has('a|p1')).toBe(false);
+    expect(h.host.querySelector('[data-testid="browser-deleted-profile"]')).not.toBeNull();
+
+    // "Open with default profile" -> stateful reparent returns false, so browser.create
+    // creates fresh in the Default partition (no `profile` field).
+    await click(h.host.querySelector('[data-testid="browser-open-default-profile"]'));
+    await flush();
+    expect(desktop!.browserCreates.at(-1)).toEqual({ viewId: 'a|p1', url: 'https://example.com/', isApp: false });
   });
 });
 

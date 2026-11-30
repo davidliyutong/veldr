@@ -88,6 +88,18 @@ export const useWebApps = create<StoreState>(() => ({
 
 let inflight: Promise<boolean> | undefined;
 
+function pruneDeletedProfiles(prev: Record<string, true>, profiles: readonly WebProfile[]): Record<string, true> {
+  if (!profiles.length) return prev;
+  let next: Record<string, true> | undefined;
+  for (const p of profiles) {
+    if (prev[p.id]) {
+      next ??= { ...prev };
+      delete next[p.id];
+    }
+  }
+  return next ?? prev;
+}
+
 /** Loads Web Apps & Profiles from the built-in Hub (/api/web-apps).
  * No-ops cleanly in browser clients where `hostCaps().webApps` is false. */
 export function loadWebApps(): Promise<boolean> {
@@ -102,12 +114,14 @@ export function loadWebApps(): Promise<boolean> {
         return false;
       }
       const data = await answer<WebAppsState>(r, failure);
-      useWebApps.setState({
+      const nextProfiles = Array.isArray(data.profiles) ? data.profiles : [];
+      useWebApps.setState((s) => ({
         apps: Array.isArray(data.apps) ? data.apps : [],
-        profiles: Array.isArray(data.profiles) ? data.profiles : [],
+        profiles: nextProfiles,
         rev: typeof data.rev === 'number' ? data.rev : 0,
         loaded: true,
-      });
+        deletedProfiles: pruneDeletedProfiles(s.deletedProfiles, nextProfiles),
+      }));
       return true;
     })
     .catch(() => false)
@@ -122,12 +136,14 @@ export function loadWebApps(): Promise<boolean> {
 export async function saveWebApps(doc: WebAppsDoc): Promise<WebAppsState> {
   const r = await fetch('/api/web-apps', jsonInit('PUT', doc));
   const next = await answer<WebAppsState>(r, failure);
-  useWebApps.setState({
+  const nextProfiles = Array.isArray(next.profiles) ? next.profiles : [];
+  useWebApps.setState((s) => ({
     apps: Array.isArray(next.apps) ? next.apps : [],
-    profiles: Array.isArray(next.profiles) ? next.profiles : [],
+    profiles: nextProfiles,
     rev: typeof next.rev === 'number' ? next.rev : 0,
     loaded: true,
-  });
+    deletedProfiles: pruneDeletedProfiles(s.deletedProfiles, nextProfiles),
+  }));
   const profilesPort = host().profiles;
   if (profilesPort.available) {
     try {

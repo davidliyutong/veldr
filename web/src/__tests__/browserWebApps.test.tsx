@@ -316,6 +316,31 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     // Step 4: open tab using deleted profile shows "This profile was deleted." state.
     expect(h.host.querySelector('[data-testid="browser-deleted-profile"]')?.textContent).toContain(t('browser.profile.deleted'));
     expect(h.host.querySelector('[data-testid="browser-open-default-profile"]')).not.toBeNull();
+
+    // Re-creating a profile with the same ID ('work') clears stale deletedProfiles
+    // and allows tabs using 'work' to load cleanly again.
+    await click(extraHost.querySelector('[data-testid="webapps-add-profile"]'));
+    const form = extraHost.querySelector<HTMLFormElement>('[data-testid="webapps-profile-form"]')!;
+    const nameInput = form.querySelector<HTMLInputElement>('input[type="text"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(nameInput, 'Work');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      nameInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    expect(useWebApps.getState().deletedProfiles['work']).toBeUndefined();
+    expect(h.host.querySelector('[data-testid="browser-deleted-profile"]')).toBeNull();
+    expect(desktop!.browserCreates.at(-1)).toEqual({
+      viewId: 'a|p1',
+      url: 'https://console.example.com/',
+      profile: 'work',
+      isApp: true,
+    });
   });
 
   it('enforces 64/64 limits for profiles and Web Apps', async () => {
