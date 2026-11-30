@@ -128,6 +128,8 @@ describe('route, WebSocket and /ws event ownership', () => {
     expect(routeOwner('POST', '/m/m1/code/remote/workbench')).toBe('backend');
     expect(routeOwner('POST', '/api/m/m1/p/git/commit')).toBe('backend');
     expect(routeOwner('PUT', '/api/m/m1/p/browser/forwards/3000')).toBe('backend');
+    expect(routeOwner('GET', '/api/access/capabilities')).toBe('backend');
+    expect(routeOwner('POST', '/api/access/users')).toBe('backend');
     expect(routeOwner('GET', '/api/p/vault')).toBe('backend');
 
     // Unknown /api/* paths must never fall through to static UI ownership.
@@ -154,6 +156,7 @@ describe('route, WebSocket and /ws event ownership', () => {
     expect(wsEventOwner('webApps', 'out', '/ws')).toBe('ui');
     expect(wsEventOwner('ping', 'in', '/api/ui/ws')).toBe('ui');
     expect(wsEventOwner('machines', 'out', '/ws')).toBe('backend');
+    expect(wsEventOwner('access', 'out', '/ws')).toBe('backend');
     expect(wsEventOwner('retry', 'in', '/ws')).toBe('backend');
     expect(wsEventOwner('bridge.send', 'out', '/ws')).toBe('backend');
     expect(wsEventOwner('unknown_event')).toBeUndefined();
@@ -196,13 +199,23 @@ describe('route, WebSocket and /ws event ownership', () => {
 
       const be = await call('/api/backend/config');
       expect(be.status).toBe(200);
-      expect(Object.keys(be.body).sort()).toEqual(['level', 'ssh_login', 'version']);
+      expect(Object.keys(be.body).sort()).toEqual(['capabilities', 'device_class', 'level', 'ssh_login', 'user', 'version']);
       expect(be.body.level).toBe('view');
       expect(be.body.ssh_login).toBe(false);
 
       const legacy = await call('/api/config');
       expect(legacy.status).toBe(200);
-      expect(Object.keys(legacy.body).sort()).toEqual(['client', 'level', 'name', 'slug', 'ssh_login', 'version']);
+      expect(Object.keys(legacy.body).sort()).toEqual([
+        'capabilities',
+        'client',
+        'device_class',
+        'level',
+        'name',
+        'slug',
+        'ssh_login',
+        'user',
+        'version',
+      ]);
       expect(legacy.body.level).toBe('view');
       expect(legacy.body.ssh_login).toBe(false);
       expect(legacy.body.client).toBe('browser');

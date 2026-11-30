@@ -8,8 +8,8 @@ import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { Access, DEFAULT_GRANTS, type Grant } from '#kernel/access/index.ts';
-import { loadGrants } from '#kernel/access/store.ts';
+import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
+import { accessRoutes } from '#kernel/access/routes.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
@@ -24,6 +24,7 @@ import { settingsRoutes } from '#kernel/config/routes.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import type { FeatureDef } from '#kernel/feature.ts';
 import { createHub, type Hub } from '#kernel/hub.ts';
+import type { Ctx } from '#kernel/http/env.ts';
 import type { Guard } from '#kernel/http/guard.ts';
 import { serveUI, uiRoutes } from '#kernel/ui/index.ts';
 import { payloads as payloadsOf, type Files, type Payloads } from '#kernel/payloads.ts';
@@ -134,7 +135,14 @@ export function describedFeatures(): FeatureDef[] {
  * subscriptions. */
 export function hostRoutes(
   hub: Hub,
-  o: { settings: Settings; keybindings: Keybindings; webApps?: WebApps; sshLogin: boolean; web: Files | null },
+  o: {
+    settings: Settings;
+    keybindings: Keybindings;
+    webApps?: WebApps;
+    sshLogin: boolean;
+    web: Files | null;
+    pluginIds?: readonly string[];
+  },
 ): () => void {
   const stopSettings = settingsRoutes(hub.http, { settings: o.settings, pages: hub.pages });
   const stopWebApps = webAppsRoutes(hub.http, {
@@ -149,32 +157,64 @@ export function hostRoutes(
     uiPages: hub.uiPages,
     legacyPages: hub.pages,
   });
-  // Backend-only runtime config (build version, authorization level, SSH login support).
-  hub.http.app.get('/api/backend/config', (c) => c.json({ version: VERSION, level: c.var.level, ssh_login: o.sshLogin }));
+  const stopAccess = accessRoutes(hub.http, {
+    access: hub.http.options.access,
+    pages: hub.pages,
+    machines: hub.machines,
+    pluginIds: () => o.pluginIds ?? [],
+  });
+  const capabilitiesOf = (c: Ctx) =>
+    hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
+      deviceClass: c.var.deviceClass,
+      machineIds: hub.machines.states().map((m) => m.id),
+      pluginIds: o.pluginIds ?? [],
+    });
+  // Backend-only runtime config (build version, authorization level, capabilities, SSH login support).
+  hub.http.app.get('/api/backend/config', (c) =>
+    c.json({
+      version: VERSION,
+      level: c.var.hubLevel ?? null,
+      ssh_login: o.sshLogin,
+      device_class: c.var.deviceClass,
+      user: c.var.who.user ?? null,
+      capabilities: capabilitiesOf(c),
+    }),
+  );
   // Combined legacy config kept for all-in-one callers; UI-side info lives at GET /api/ui/config.
   hub.http.app.get('/api/config', (c) =>
-    c.json({ name: NAME, slug: SLUG, version: VERSION, level: c.var.level, ssh_login: o.sshLogin, client: c.var.client }),
+    c.json({
+      name: NAME,
+      slug: SLUG,
+      version: VERSION,
+      level: c.var.hubLevel ?? null,
+      ssh_login: o.sshLogin,
+      client: c.var.client,
+      device_class: c.var.deviceClass,
+      user: c.var.who.user ?? null,
+      capabilities: capabilitiesOf(c),
+    }),
   );
   serveUI(hub.http.app, o.web);
   return () => {
+    stopAccess();
     stopSettings();
     stopWebApps();
     stopUi();
   };
 }
 
-/** The grants in the hub's database beside the settings file; without
- * one (no settings file) the default grants. Grants that cannot be read
- * give nobody access but the desktop app's windows: authorization fails
- * closed. */
-function grantsOf(settingsFile: string, logger: Logger): readonly Grant[] {
+/** The live Access model backed by the hub's database beside the settings file;
+ * without one (no settings file) the default grants in memory. A database that
+ * cannot be read gives nobody access but the desktop app's windows: authorization
+ * fails closed. */
+function accessOf(settingsFile: string, logger: Logger): Access {
   const db = hubDBBeside(settingsFile, 'settings');
-  if (!db) return DEFAULT_GRANTS;
+  if (!db) return new Access(DEFAULT_GRANTS);
   try {
-    return loadGrants(db);
+    return Access.open(db);
   } catch (e) {
     logger(`grants: ${(e as Error).message}; browsers have no access until the hub can read them`);
-    return [];
+    return new Access([]);
   }
 }
 
@@ -305,7 +345,7 @@ export function composeHub(o: ComposeOptions): Composed {
   const hub = createHub({
     guard: o.guard,
     audit: o.audit,
-    access: new Access(grantsOf(settingsFile, logger)),
+    access: accessOf(settingsFile, logger),
     userHeader: o.userHeader,
     logger,
     machines,
@@ -318,6 +358,7 @@ export function composeHub(o: ComposeOptions): Composed {
     webApps,
     sshLogin: controlDir !== '',
     web: payloads.web,
+    pluginIds: o.features.map((f) => f.id),
   });
 
   return {

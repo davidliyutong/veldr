@@ -4,7 +4,7 @@
 // have their own channel (/api/v1/term). Messages are JSON objects with a
 // type t; what arrives is dispatched by t to whoever handles it.
 import type { Logger } from '#shared/lib/log.ts';
-import type { Level } from './access/index.ts';
+import type { Access, AccessChangeEvent, Level } from './access/index.ts';
 import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
 import type { Client } from './http/env.ts';
@@ -45,7 +45,7 @@ export interface PagesOptions {
 
 class PageImpl implements Page {
   readonly client: Client;
-  readonly level: Level;
+  private _level: Level;
   readonly who: Who;
   /** When the user last used this page (ms); 0 before it reported. */
   active = 0;
@@ -57,9 +57,17 @@ class PageImpl implements Page {
   constructor(ch: Channel, info: PageInfo, pages: Pages) {
     this.ch = ch;
     this.client = info.client;
-    this.level = info.level;
+    this._level = info.level;
     this.who = info.who;
     this.pages = pages;
+  }
+
+  get level(): Level {
+    return this._level;
+  }
+
+  setLevel(level: Level): void {
+    this._level = level;
   }
 
   send(msg: object): void {
@@ -149,6 +157,21 @@ export class Pages {
   broadcast(msg: object, to?: (p: Page) => boolean): void {
     const text = JSON.stringify(msg);
     for (const p of this.pages) if (!to || to(p)) p.sendText(text);
+  }
+
+  /** Re-evaluates live authorization for every connected page immediately
+   * after an access mutation: revoked or disabled users are closed at once,
+   * while remaining pages receive an updated live level and {t: 'access'} push. */
+  reconcileAccess(access: Access, ev: AccessChangeEvent): void {
+    for (const p of [...this.pages]) {
+      if (!access.hasAnyGrant(p.who, p.client)) {
+        p.close(CloseCode.PolicyViolation);
+        continue;
+      }
+      const next = access.levelOf(p.who, p.client, []);
+      p.setLevel(next ?? 'view');
+      p.send({ t: 'access', rev: ev.rev, kind: ev.kind, level: next ?? null });
+    }
   }
 
   /** Records that the user used page p idleMs ago. Pages report durations

@@ -2,7 +2,7 @@
 // middleware works out from it for the handlers (Hono's bindings and
 // variables).
 import type { Context } from 'hono';
-import type { Level } from '../access/index.ts';
+import type { DeviceClass, Level } from '../access/index.ts';
 import type { AuditFields, Who } from '../audit.ts';
 import type { ChannelOpen } from '../channel.ts';
 import type { Machine } from '../machines/machine.ts';
@@ -24,6 +24,13 @@ export interface Peer {
    * requests of its windows (hosts/electron). The command line's clients
    * are browsers. */
   desktop: boolean;
+  /** Authenticated user id from a paired hublink session (takes precedence
+   * over proxy headers when set by an authenticated transport). */
+  user?: string;
+  /** Caller device class (P6/P7: 'desktop' | 'mobile'; defaults to 'desktop'). */
+  deviceClass?: DeviceClass;
+  /** Paired device id when the request arrived over a paired hublink session. */
+  deviceId?: string;
   /** Present on a WebSocket upgrade: adopts the connection as a channel
    * and gives the answer the host expects. compress asks for messages
    * compressed (permessage-deflate) where the client offers it. */
@@ -32,9 +39,15 @@ export interface Peer {
 
 export interface Vars {
   client: Client;
-  /** The user's level (../access): on every resource, as none carries
-   * tags of its own. */
+  /** Caller device class ('desktop' for built-in desktop windows). */
+  deviceClass: DeviceClass;
+  /** The user's effective level (../access) on the request's target resource. */
   level: Level;
+  /** The user's untagged global hub level (undefined for tag-only users on
+   * discovery bootstrap reads). */
+  hubLevel: Level | undefined;
+  /** Resource tags evaluated for this request. */
+  resourceTags: readonly string[];
   /** A program of the hub's own host talking to its loopback address
    * directly, not through a proxy (guard.ts sameHost). */
   sameHost: boolean;

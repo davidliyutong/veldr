@@ -18,6 +18,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Copy as CopyIcon, Ellipsis, FileJson, Lock, Minus, Plus, Search, Server, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
+import { canOperateResource, useAccess } from '../access';
 import { useStore, type SettingsView } from '../state/store';
 import { GuiEnableButton, GuiMachineStatus } from '../gui/GuiMenus';
 import { hasMessage, t } from '../i18n';
@@ -167,6 +168,7 @@ const pageOf = (view: SettingsView) => view.page ?? (view.machine ? MACHINE_PAGE
 function SettingsBody({ view }: { view: SettingsView }) {
   const setView = useStore((s) => s.setSettingsView);
   const st = useSettings();
+  const caps = useAccess((s) => s.capabilities);
   const viewOnly = useStore((s) => s.viewOnly) || st.viewOnly;
   const machines = useStore(useShallow((s) => s.order.map((id) => s.machines[id]).filter(Boolean)));
   const page = pageOf(view);
@@ -184,6 +186,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
   // A scope of a machine that is gone (or not listed yet) is the user's.
   const machine = view.machine ? machines.find((m) => m.id === view.machine) : undefined;
   const scope = machine?.id ?? '';
+  const effectiveViewOnly = machine && caps ? !canOperateResource(caps, 'machine', machine.id) : viewOnly;
   const defs = useMemo(
     () =>
       st.defs.filter((d) => shownInRows(d) || d.key.startsWith('terminal.colors.')).filter((d) => !machine || machineScoped(d, machine)),
@@ -245,7 +248,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
       defs={defs.filter((d) => d.section === id)}
       heading
       machine={machine}
-      viewOnly={viewOnly}
+      viewOnly={effectiveViewOnly}
       fullDiskAccess={id === 'terminal' && !machine}
     />
   );
@@ -340,7 +343,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
         </nav>
         <div className="settings-body">
           <div className="settings-content">
-            {viewOnly && <p className="settings-note">{t('settings.viewOnly')}</p>}
+            {effectiveViewOnly && <p className="settings-note">{t('settings.viewOnly')}</p>}
             {!st.loaded && <p className="error small">{t('settings.error.network')}</p>}
             {fileProblems.length > 0 && current !== KEYS_PAGE && (
               <div className="settings-problems">
@@ -369,7 +372,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
                       defs={matching.filter((d) => d.section === s.id)}
                       heading
                       machine={machine}
-                      viewOnly={viewOnly}
+                      viewOnly={effectiveViewOnly}
                       fullDiskAccess={s.id === 'terminal' && fdaFound}
                     />
                   ))}
@@ -377,7 +380,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 {matching.length === 0 && !fdaFound && <p className="muted pad">{t('settings.noMatch')}</p>}
               </>
             ) : current === MACHINE_PAGE && machine ? (
-              <MachinePage m={machine} viewOnly={viewOnly} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
+              <MachinePage m={machine} viewOnly={effectiveViewOnly} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
             ) : current === PLUGINS_PAGE && !machine ? (
               <PluginsPage viewOnly={viewOnly} onOpen={go} />
             ) : Core ? (
@@ -390,7 +393,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 title={pageLabel(current)}
                 defs={defs.filter((d) => d.section === current)}
                 machine={machine}
-                viewOnly={viewOnly}
+                viewOnly={effectiveViewOnly}
                 fullDiskAccess={current === 'terminal' && !machine}
                 layout={currentLayout}
                 visit={visit}

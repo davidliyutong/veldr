@@ -391,11 +391,11 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
 | `GET /ws` | – | Backend event channel (WebSocket): machines, agents, program windows, downloads, VS Code bridge, plugin events, and legacy settings/keybindings pushes. |
-| `GET /api/ui/ws` | – | UI-side event channel (WebSocket): `ping`/`pong`, `ui.settings`, and `keybindings` pushes only. |
+| `GET /api/ui/ws` | – | UI-side event channel (WebSocket): `ping`/`pong`, `ui.settings`, `keybindings`, and `webApps` pushes only. |
 | `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)). |
 | `GET /api/ui/config` | – | UI-side identity: `name`, `slug`, `version`, and `client` (`desktop` or `browser`). |
-| `GET /api/backend/config` | – | Backend runtime info: `version`, `level` (`view`, `operate` or `admin`), and `ssh_login` (false on Windows). |
-| `GET /api/config` | – | Combined config: name, slug, version, `level` (the user's: `view`, `operate` or `admin`), `ssh_login` (false on Windows), `client` (`desktop` with the app's launch token cookie, else `browser`). |
+| `GET /api/backend/config` | – | Backend runtime info: `version`, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
+| `GET /api/config` | – | Combined config: name, slug, version, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `client` (`desktop` for the built-in desktop app, else `browser`), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
 | `GET /api/ui/settings` | – | UI-owned setting definitions (`owner: "ui"`, `scope: "app"`), values, problems, `level`, `file`, and `client`. |
 | `PUT /api/ui/settings` | writes | Sets one UI-owned value (`{"key", "value"}`); refuses backend-owned keys (`400 owner`) and per-machine scopes (`400 scope`). |
 | `DELETE /api/ui/settings` | writes | Removes one UI-owned value (`?key=`). |
@@ -413,6 +413,28 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 | `PUT /api/web-apps` | writes | Replaces UI-side Web Apps and Profile definitions (`max 64 apps`, `max 64 profiles`, `safeWebUrl`, stored in `web-apps.json` mode `0600`); desktop client only (`404` for browsers), audited as `webapps.set` without logging URLs, broadcasts `{t: "webApps", rev}` to desktop windows. |
 | `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "goroutines" (the event loop's active resources), "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
 | `/` | – | The web UI (`/licenses.md`: its bundle's notices); other paths get the app shell, except unknown `/api/…` paths (404). |
+
+### Access
+
+Backend-owned authorization endpoints ([08](features/08-web-access-and-security.md#users-and-authorization)); management endpoints require `admin` (and a `desktop` device class), audit every mutation (`access.*`), take effect immediately without restart, and reconcile open `/ws` pages via `{t: "access"}`.
+
+| Endpoint | Writes | Purpose |
+| --- | --- | --- |
+| `GET /api/access/capabilities` | – | Effective global level, `deviceClass`, allowed `operations`, and per-resource capabilities (`machines`, `workspaces`, `plugins`, plus optional `?tags=` and `?machine=`) for the authenticated caller. |
+| `GET /api/access` | – | Full authorization management snapshot (`users`, `grants`, `resourceTags`, `pendingPairRequests`, `limits`); `admin` only. |
+| `GET /api/access/users` | – | Lists users in `access_users`; `admin` only. |
+| `POST /api/access/users` | writes | Creates a user (`{"id", "name"?, "defaultLevel"?, "disabled"?}`); `admin` only. |
+| `PATCH /api/access/users/{uid}` | writes | Updates a user's display name, default level or `disabled` flag (disabling revokes access and closes open `/ws` sessions immediately); `admin` only. |
+| `DELETE /api/access/users/{uid}` | writes | Deletes a user and their named grants (`?keepGrants=1` keeps grants); `admin` only. |
+| `GET /api/access/grants` | – | Lists tag-based grant rules in `access_grants`; `admin` only. |
+| `PUT /api/access/grants` | writes | Upserts a grant rule (`{"subject", "tag", "level"}`); `tag` accepts `*`, a single tag, or comma-separated multi-tag conjunctions (`gpu,prod`); `admin` only. |
+| `DELETE /api/access/grants` | writes | Deletes a grant rule (`?subject=&tag=`); `admin` only. |
+| `GET /api/access/tags` | – | Lists custom resource tags (`?kind=&resourceId=`); `admin` only. |
+| `PUT /api/access/tags` | writes | Replaces custom tags on a machine, workspace or plugin (`{"kind", "resourceId", "tags"}`); `admin` only. |
+| `DELETE /api/access/tags` | writes | Removes one tag (`&tag=`) or all custom tags from a resource (`?kind=&resourceId=`); `admin` only. |
+| `GET /api/access/pair-requests` | – | Lists non-expired pending device pairing requests (prunes entries past the 24-hour TTL); `admin` only. |
+| `POST /api/access/pair-requests/{rid}/approve` | writes | Approves a pending pairing request, binds it to an active user (`{"user"}`), invokes the `paired_devices` hook and removes the pending entry; `admin` only. |
+| `DELETE /api/access/pair-requests/{rid}` | writes | Rejects and deletes a pending pairing request; `admin` only. |
 
 ### Machines
 

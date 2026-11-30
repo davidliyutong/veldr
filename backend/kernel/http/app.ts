@@ -10,7 +10,8 @@ import type { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
-import { atLeast, type Access, type Level } from '../access/index.ts';
+import { atLeast, type Access, type DeviceClass, type Level } from '../access/index.ts';
+import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
 import { SECURITY_HEADERS, sameHost, type Guard, type RequestFacts } from './guard.ts';
@@ -61,6 +62,7 @@ export class Http {
     app.use(async (c, next) => {
       const facts = factsOf(c);
       const who = whoOf(facts.headers, facts.remote, o.userHeader);
+      if (!c.env.desktop && c.env.user) who.user = c.env.user;
       const refused = o.guard.check(facts);
       if (refused) {
         if (refused === 'proxy_secret') o.audit.log(who, 'denied.proxy_secret', { path: c.req.path });
@@ -75,16 +77,48 @@ export class Http {
         return;
       }
       const client = c.env.desktop ? 'desktop' : 'browser';
-      const level = o.access.levelOf(who, client);
-      if (!level) {
-        o.audit.log(who, 'denied.access', { path: c.req.path });
-        c.header('Cache-Control', 'no-store');
-        c.res = c.json(forbidden().body(), 403);
-        secure(c);
-        return;
+      const deviceClass: DeviceClass = c.env.desktop ? 'desktop' : (c.env.deviceClass ?? 'desktop');
+      const target = requestTarget(c.req.method, c.req.path, o.access);
+      const decision = o.access.evaluate({
+        user: who,
+        client,
+        deviceClass,
+        resourceTags: target.tags,
+        requiredLevel: 'view',
+        operation: target.operation,
+      });
+      const hubLevel = o.access.levelOf(who, client, []);
+      let level: Level | undefined = decision.allowed ? decision.level : undefined;
+      if (!decision.allowed) {
+        if (decision.reason === 'device_class_denied') {
+          o.audit.log(who, 'denied.device_class', {
+            path: c.req.path,
+            device_class: deviceClass,
+            operation: target.operation,
+          });
+          c.header('Cache-Control', 'no-store');
+          c.res = c.json(new Fail('device_class_denied', 403, 'operation not allowed for this device class').body(), 403);
+          secure(c);
+          return;
+        }
+        if (decision.reason === 'no_grant' && target.isBootstrapRead && o.access.hasAnyGrant(who, client)) {
+          level = 'view';
+        } else {
+          o.audit.log(who, 'denied.access', {
+            path: c.req.path,
+            ...(decision.reason === 'user_disabled' ? { reason: 'user_disabled' } : {}),
+          });
+          c.header('Cache-Control', 'no-store');
+          c.res = c.json(forbidden().body(), 403);
+          secure(c);
+          return;
+        }
       }
       c.set('client', client);
-      c.set('level', level);
+      c.set('deviceClass', deviceClass);
+      c.set('level', level!);
+      c.set('hubLevel', hubLevel);
+      c.set('resourceTags', target.tags);
       // A request in process is the desktop app's window, on this host.
       c.set('sameHost', c.env.remote === undefined ? c.env.desktop : sameHost(facts));
       c.set('trustedOrigin', o.guard.trustedOrigin(facts));

@@ -79,6 +79,23 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('DELETE', '/api/settings', 'backend'),
   r('DELETE', '/api/settings/unknown', 'backend'),
 
+  // Authorization management and caller capabilities.
+  r('GET', '/api/access/capabilities', 'backend'),
+  r('GET', '/api/access', 'backend'),
+  r('GET', '/api/access/users', 'backend'),
+  r('POST', '/api/access/users', 'backend'),
+  r('PATCH', '/api/access/users/:uid', 'backend'),
+  r('DELETE', '/api/access/users/:uid', 'backend'),
+  r('GET', '/api/access/grants', 'backend'),
+  r('PUT', '/api/access/grants', 'backend'),
+  r('DELETE', '/api/access/grants', 'backend'),
+  r('GET', '/api/access/tags', 'backend'),
+  r('PUT', '/api/access/tags', 'backend'),
+  r('DELETE', '/api/access/tags', 'backend'),
+  r('GET', '/api/access/pair-requests', 'backend'),
+  r('POST', '/api/access/pair-requests/:rid/approve', 'backend'),
+  r('DELETE', '/api/access/pair-requests/:rid', 'backend'),
+
   // AI provider registry.
   r('GET', '/api/p/providers', 'backend'),
   r('POST', '/api/p/providers', 'backend'),
@@ -316,6 +333,7 @@ export const WS_EVENTS: readonly WsEventOwnership[] = [
 
   // /ws outbound (hub -> client).
   ev('pong', 'out', 'backend', '/ws'),
+  ev('access', 'out', 'backend', '/ws'),
   ev('machines', 'out', 'backend', '/ws'),
   ev('machine', 'out', 'backend', '/ws'),
   ev('agent', 'out', 'backend', '/ws'),
