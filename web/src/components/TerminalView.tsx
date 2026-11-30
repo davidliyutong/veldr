@@ -3,7 +3,7 @@
 // the pointer, where dropped files go, the scrollbar, and the end of the
 // program.
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
@@ -11,7 +11,7 @@ import { markTerminalDictationActive, notifyTerminalUserInput, registerTerminalD
 import { isLive } from '../term/protocol';
 import { registerPane } from '../state/panes';
 import { usePrefs, getPrefs } from '../prefs';
-import { appearanceOf, useThemeKind } from '../appearance';
+import { appearanceOf, terminalAppearanceKey, useThemeKind } from '../appearance';
 import { handleKey, shellKeyContext } from '../keymap';
 import { uploadPasted } from '../transfers';
 import { droppedItems, droppedPaths, filesAreOn } from '../drop';
@@ -53,33 +53,35 @@ function closedText(reason: string): string {
   return hasMessage(key) ? t(key) : t('term.closed.other', { reason });
 }
 
-export function TerminalView({ m, terminal, focused, onActivate, shown = true }: Props) {
+export const TerminalView = memo(function TerminalView({ m, terminal, focused, onActivate, shown = true }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const scrollbarRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<{ total: number; offset: number; len: number }>(undefined);
   const paneRef = useRef<TermPane>(undefined);
-  const prefs = usePrefs((s) => s.prefs);
-  // The "system" theme changes without the settings changing.
+  // Subscribe ONLY to visual appearance settings so unrelated pref changes
+  // never re-render terminals, flush the glyph atlas, or redraw screens.
   const theme = useThemeKind();
+  const appearanceKey = usePrefs((s) => terminalAppearanceKey(s.prefs, theme));
   const [closed, setClosed] = useState<{ reason: string; code?: number }>();
   const [math, setMath] = useState<ShownMath>();
-  const [title, setTitle] = useState('');
   const [drop, setDrop] = useState<'files' | 'paths'>();
   const [flash, setFlash] = useState(false);
   const [cell, setCell] = useState({ cw: 8, ch: 16 });
-  const [bar, setBar] = useState<{ total: number; offset: number; len: number }>();
-  const [renderer, setRenderer] = useState<string>();
   const findHere = useFind((s) => s.m === m && s.terminal === terminal);
   /** Ends a drag along the scrollbar, if one is under way. */
   const endScrollDrag = useRef<() => void>(undefined);
   const activate = useRef(onActivate);
   activate.current = onActivate;
+  const titleRef = useRef('');
 
   useEffect(() => {
     let flashTimer: number | undefined;
+    const host = hostRef.current!;
     const pane = new TermPane(
-      hostRef.current!,
-      canvasRef.current!,
+      host,
+      null,
       inputRef.current!,
       {
         m,
@@ -123,7 +125,10 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
         takesPaths: (dt) => takesPaths(dt, m),
         onDropPaths: (dt) => draggedPathsText(dt, m),
         onDropTarget: setDrop,
-        setTitle,
+        setTitle: (nextTitle) => {
+          titleRef.current = nextTitle;
+          if (host.title !== nextTitle) host.title = nextTitle;
+        },
         onMath: setMath,
         onFind: (text) => openFind(m, terminal, text),
         onClosed: (reason, code) => setClosed({ reason, code }),
@@ -137,9 +142,24 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
           window.clearTimeout(flashTimer);
           flashTimer = window.setTimeout(() => setFlash(false), 150);
         },
-        onScroll: setBar,
-        onCell: (cw, ch) => setCell({ cw, ch }),
-        onRenderer: setRenderer,
+        // Imperatively update the scrollbar DOM so scrollback growth never triggers React re-renders.
+        onScroll: (bar) => {
+          barRef.current = bar;
+          const track = scrollbarRef.current;
+          const thumbEl = thumbRef.current;
+          if (!track || !thumbEl) return;
+          if (bar.total > bar.len) {
+            track.style.display = '';
+            thumbEl.style.top = `${(bar.offset / bar.total) * 100}%`;
+            thumbEl.style.height = `${Math.max((bar.len / bar.total) * 100, 3)}%`;
+          } else {
+            track.style.display = 'none';
+          }
+        },
+        onCell: (cw, ch) => setCell((prev) => (prev.cw === cw && prev.ch === ch ? prev : { cw, ch })),
+        onRenderer: (kind) => {
+          host.dataset.renderer = kind;
+        },
         // A terminal that lost its agent with its core gets it back (restore.ts).
         onAttached: () => terms.resumeAgent(m, terminal, pane),
         remoteSize: () => {
@@ -150,6 +170,20 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
       appearanceOf(getPrefs()),
     );
     paneRef.current = pane;
+    // Sync non-visual terminal prefs imperatively (zero re-render, zero atlas flush).
+    let prevScrollback = getPrefs().scrollback;
+    let prevOptionIsMeta = getPrefs().optionIsMeta;
+    const offNonVisualPrefs = usePrefs.subscribe((s) => {
+      const p = s.prefs;
+      if (p.scrollback !== prevScrollback) {
+        prevScrollback = p.scrollback;
+        pane.setScrollback?.(p.scrollback);
+      }
+      if (p.optionIsMeta !== prevOptionIsMeta) {
+        prevOptionIsMeta = p.optionIsMeta;
+        pane.setOptionIsMeta?.(p.optionIsMeta);
+      }
+    });
     const off = registerPane(m, terminal, {
       focus: () => pane.focus(),
       type: (text) => pane.type(text),
@@ -158,6 +192,7 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
       screenText: () => pane.screenText(),
     });
     return () => {
+      offNonVisualPrefs();
       off();
       window.clearTimeout(flashTimer);
       endScrollDrag.current?.();
@@ -188,14 +223,14 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
     if (resumeKey && pane?.attached) terms.resumeAgent(m, terminal, pane);
   }, [resumeKey, m, terminal]);
 
-  // Appearance: colors, font and size, cursor, scrollback.
+  // Appearance: colors, font and size, cursor, window opacity.
   useEffect(() => {
     const pane = paneRef.current;
     if (!pane) return;
-    const a = appearanceOf(prefs);
+    const a = appearanceOf(getPrefs());
     pane.setAppearance(a);
-    return whenTermFont(a.fontWeight, () => pane.setAppearance(appearanceOf(getPrefs())));
-  }, [prefs, theme]);
+    return whenTermFont(a.fontWeight, () => pane.setAppearance(appearanceOf(getPrefs()), { forceMetrics: true }));
+  }, [appearanceKey, m, terminal]);
 
   // Register this terminal as a voice-dictation target ONLY while visible and
   // live (never let hidden keptPanes tabs or exited terminals hijack dictation
@@ -203,8 +238,6 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
   const focusedAtRef = useRef(0);
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
-  const titleRef = useRef(title);
-  titleRef.current = title;
   const closedLive = Boolean(closed);
 
   useEffect(() => {
@@ -268,14 +301,8 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
     if (!a || a === document.body || a.closest('.term-host')) paneRef.current?.focus();
   }, [focused, shown, closedLive, m, terminal]);
 
-  const thumb =
-    bar && bar.total > bar.len
-      ? { top: `${(bar.offset / bar.total) * 100}%`, height: `${Math.max((bar.len / bar.total) * 100, 3)}%` }
-      : undefined;
-
   return (
-    <div className={`term-host ${flash ? 'bell' : ''}`} ref={hostRef} title={title} data-renderer={renderer}>
-      <canvas ref={canvasRef} className="term-canvas" />
+    <div className={`term-host ${flash ? 'bell' : ''}`} ref={hostRef}>
       <textarea
         ref={inputRef}
         className="term-input"
@@ -286,33 +313,34 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
         spellCheck={false}
         tabIndex={0}
       />
-      {thumb && (
-        <div
-          className="term-scrollbar"
-          onMouseDown={(e) => {
-            // Click or drag along the bar: the view follows the pointer.
-            e.preventDefault();
-            const track = e.currentTarget.getBoundingClientRect();
-            const move = (y: number) => {
-              if (!bar) return;
-              const f = Math.min(Math.max((y - track.top) / track.height, 0), 1);
-              paneRef.current?.scrollTo(Math.round(f * bar.total - bar.len / 2));
-            };
-            move(e.clientY);
-            const onMove = (ev: MouseEvent) => move(ev.clientY);
-            const onUp = () => {
-              window.removeEventListener('mousemove', onMove);
-              window.removeEventListener('mouseup', onUp);
-              endScrollDrag.current = undefined;
-            };
-            endScrollDrag.current = onUp;
-            window.addEventListener('mousemove', onMove);
-            window.addEventListener('mouseup', onUp);
-          }}
-        >
-          <div className="term-scrollbar-thumb" style={thumb} />
-        </div>
-      )}
+      <div
+        ref={scrollbarRef}
+        className="term-scrollbar"
+        style={{ display: 'none' }}
+        onMouseDown={(e) => {
+          // Click or drag along the bar: the view follows the pointer.
+          e.preventDefault();
+          const track = e.currentTarget.getBoundingClientRect();
+          const move = (y: number) => {
+            const bar = barRef.current;
+            if (!bar) return;
+            const f = Math.min(Math.max((y - track.top) / track.height, 0), 1);
+            paneRef.current?.scrollTo(Math.round(f * bar.total - bar.len / 2));
+          };
+          move(e.clientY);
+          const onMove = (ev: MouseEvent) => move(ev.clientY);
+          const onUp = () => {
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onUp);
+            endScrollDrag.current = undefined;
+          };
+          endScrollDrag.current = onUp;
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onUp);
+        }}
+      >
+        <div ref={thumbRef} className="term-scrollbar-thumb" />
+      </div>
       {math && <MathPopover math={math} cw={cell.cw} ch={cell.ch} />}
       {findHere && <FindBar m={m} terminal={terminal} />}
       {drop && (
@@ -327,4 +355,4 @@ export function TerminalView({ m, terminal, focused, onActivate, shown = true }:
       )}
     </div>
   );
-}
+});

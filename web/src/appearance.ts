@@ -103,6 +103,61 @@ export function appearanceOf(p: Prefs): Appearance {
   };
 }
 
+/** Stable primitive key covering ONLY settings that affect terminal visual appearance.
+ * TerminalView subscribes to this key so unrelated setting changes never re-render
+ * terminals, flush the glyph atlas, or redraw screens. */
+export function terminalAppearanceKey(p: Prefs, theme: ThemeKind): string {
+  const c = p.colors[theme];
+  const alpha = backgroundAlpha(p.material, p.windowOpacity);
+  return [
+    theme,
+    c.foreground,
+    c.background,
+    c.cursor,
+    c.selection,
+    c.palette.join(','),
+    p.termFontFamily,
+    p.termCjkFontFamily,
+    p.termFontSize,
+    p.termFontWeight,
+    p.termLineHeight,
+    p.boldIsBright ? 1 : 0,
+    p.cursorStyle,
+    p.cursorWidth,
+    p.cursorBlink ? 1 : 0,
+    alpha,
+  ].join('\0');
+}
+
+/** True when two Appearances produce identical terminal visuals (ignores optionIsMeta). */
+export function sameAppearanceVisual(a: Appearance, b: Appearance): boolean {
+  if (a === b) return true;
+  if (
+    a.theme !== b.theme ||
+    a.fontFamily !== b.fontFamily ||
+    a.cjkFontFamily !== b.cjkFontFamily ||
+    a.fontSize !== b.fontSize ||
+    a.fontWeight !== b.fontWeight ||
+    a.lineHeight !== b.lineHeight ||
+    a.boldIsBright !== b.boldIsBright ||
+    a.cursorStyle !== b.cursorStyle ||
+    a.cursorWidth !== b.cursorWidth ||
+    a.cursorBlink !== b.cursorBlink ||
+    a.backgroundAlpha !== b.backgroundAlpha ||
+    a.colors.foreground !== b.colors.foreground ||
+    a.colors.background !== b.colors.background ||
+    a.colors.cursor !== b.colors.cursor ||
+    a.colors.selection !== b.colors.selection ||
+    a.colors.palette.length !== b.colors.palette.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.colors.palette.length; i++) {
+    if (a.colors.palette[i] !== b.colors.palette[i]) return false;
+  }
+  return true;
+}
+
 /** The terminal appearance the settings ask for. */
 export function currentAppearance(): Appearance {
   return appearanceOf(getPrefs());

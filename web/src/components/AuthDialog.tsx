@@ -83,6 +83,7 @@ export function AuthDialog() {
         // The hub connects the machine again when the terminal ends.
         onClosed: () => setEnded(true),
         onBell: () => {},
+        standalone: true,
       },
       currentAppearance(),
     );

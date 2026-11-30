@@ -441,6 +441,31 @@
   flex: none;
   margin-top: -4px;
 }
+/* Shared WebGL2 canvas layered behind pane DOM (one per window, vt/sharedCanvas.ts).
+ * Transparent terminal interiors expose the composited terminal FBOs below. */
+.term-shared-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-term-layer='shared'] #root {
+  position: relative;
+  background: transparent;
+}
+:root[data-term-layer='shared'] .tab-panes {
+  background: transparent;
+}
+:root[data-term-layer='shared'] .tab-panes:not(.alone) > .pane {
+  padding: 0;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+:root[data-term-layer='shared'] .term-host[data-renderer='webgl'] {
+  background: transparent;
+}
 .term-canvas {
   position: absolute;
   left: 0;

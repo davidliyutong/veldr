@@ -241,6 +241,13 @@ export class Terminal {
   private cellH = 1;
   private boldIsBright = false;
   private disposed = false;
+  /** True when cells, colors, cursor, or viewport may have changed since last update(). */
+  private contentDirty = true;
+  /** True when selection changed since last update(). */
+  private selectionDirty = false;
+  private lastFrame?: Frame;
+  /** Reused per-row style cache to avoid per-row Map allocations. */
+  private readonly rowStyles = new Map<number, StyleInfo>();
   private readonly bits: Record<string, { lsb: number; width: number }>;
   private readonly flagBits: Array<[number, { lsb: number; width: number }]>;
   private readonly ulBits: { lsb: number; width: number };
@@ -367,6 +374,7 @@ export class Terminal {
     }
     this.vt.u8().set(data, this.inBuf);
     this.x('ghostty_terminal_vt_write')(this.t, this.inBuf, data.length);
+    this.contentDirty = true;
   }
 
   /** Feeds text (tests). */
@@ -383,6 +391,7 @@ export class Terminal {
     this.rows = rows;
     this.x('ghostty_terminal_resize')(this.t, cols, rows, this.cellW, this.cellH);
     this.mouseSize();
+    this.contentDirty = true;
   }
 
   /** The colors programs see and use by default (OSC 10/11/4 answer them). */
@@ -397,10 +406,12 @@ export class Terminal {
     this.setWith('COLOR_CURSOR', 3, (dv, p) => rgb(dv, p, c.cursor));
     const pal = palette256(c.palette);
     this.setWith('COLOR_PALETTE', 256 * 3, (dv, p) => pal.forEach((v, i) => rgb(dv, p + i * 3, v)));
+    this.contentDirty = true;
   }
 
   setBoldIsBright(on: boolean) {
     this.boldIsBright = on;
+    this.contentDirty = true;
   }
 
   /** Lines kept above the screen; the library bounds history by bytes too. */
@@ -409,6 +420,7 @@ export class Terminal {
     this.setWith('SCROLLBACK_MAX_LINES', 4, (dv, p) => dv.setUint32(p, n, true));
     // About 2 KiB a line.
     this.setWith('SCROLLBACK_MAX_BYTES', 4, (dv, p) => dv.setUint32(p, Math.min(0xffffffff, Math.max(1, n) * 2048), true));
+    this.contentDirty = true;
   }
 
   /** The cursor a program's reset (CSI 0 q) returns to. */
@@ -416,6 +428,7 @@ export class Terminal {
     const v = this.vt.enumValue('GhosttyCursorStyle', style === 'bar' ? 'BAR' : style === 'underline' ? 'UNDERLINE' : 'BLOCK');
     this.setWith('DEFAULT_CURSOR_STYLE', 4, (dv, p) => dv.setInt32(p, v, true));
     this.setWith('DEFAULT_CURSOR_BLINK', 1, (dv, p) => dv.setUint8(p, blink ? 1 : 0));
+    this.contentDirty = true;
   }
 
   get title(): string {
@@ -505,6 +518,7 @@ export class Terminal {
     dv.setInt32(p + vt.off(T, 'tag'), vt.enumValue('GhosttyTerminalScrollViewportTag', tag), true);
     if (typeof by === 'number') dv.setInt32(p + vt.off(T, 'value'), Math.trunc(by), true);
     this.x('ghostty_terminal_scroll_viewport')(this.t, p);
+    this.contentDirty = true;
   }
 
   /** The view shows the newest rows. */
@@ -518,6 +532,12 @@ export class Terminal {
   /** Brings a frame up to date: the rows that changed, the cursor, the colors.
    * Returns whether anything changed. */
   update(frame: Frame): boolean {
+    // Fast path for selection drag/press/clear when terminal content has not changed:
+    // diff ONLY per-row selection bounds so unaffected rows stay clean.
+    if (!this.contentDirty && this.selectionDirty && this.lastFrame === frame && frame.cols === this.cols && frame.rows === this.rows) {
+      this.selectionDirty = false;
+      return this.updateSelectionOnly(frame);
+    }
     const vt = this.vt;
     const x = (n: string) => vt.fn(n);
     x('ghostty_render_state_update')(this.rs, this.t);
@@ -557,31 +577,40 @@ export class Terminal {
       }
     }
     if (paletteChanged || colors.fg !== fg || colors.bg !== bg || colors.cursor !== cursor) {
-      frame.colors = { fg, bg, cursor, palette: pal };
+      colors.fg = fg;
+      colors.bg = bg;
+      colors.cursor = cursor;
+      colors.palette = pal;
       changed = true;
     }
-    // Cursor.
+    // Cursor (update in place to avoid per-frame object allocation).
     const K = 'GhosttyRenderStateCursor';
     vt.u8().fill(0, p, p + vt.size(K));
     dv().setUint32(p + vt.off(K, 'size'), vt.size(K), true);
     x('ghostty_render_state_get')(this.rs, RD('CURSOR'), p);
     const d = dv();
     const inView = d.getUint8(p + vt.off(K, 'viewport_has_value')) !== 0;
-    const next: Cursor = {
-      x: inView ? d.getUint16(p + vt.off(K, 'viewport_x'), true) : 0,
-      y: inView ? d.getUint16(p + vt.off(K, 'viewport_y'), true) : 0,
-      visible: inView && d.getUint8(p + vt.off(K, 'visible')) !== 0,
-      blinking: d.getUint8(p + vt.off(K, 'blinking')) !== 0,
-      style: cursorStyles[d.getInt32(p + vt.off(K, 'visual_style'), true)] ?? 'block',
-      wideTail: inView && d.getUint8(p + vt.off(K, 'wide_tail')) !== 0,
-    };
+    const nx = inView ? d.getUint16(p + vt.off(K, 'viewport_x'), true) : 0;
+    const ny = inView ? d.getUint16(p + vt.off(K, 'viewport_y'), true) : 0;
+    const nVis = inView && d.getUint8(p + vt.off(K, 'visible')) !== 0;
+    const nBlink = d.getUint8(p + vt.off(K, 'blinking')) !== 0;
+    const nStyle = cursorStyles[d.getInt32(p + vt.off(K, 'visual_style'), true)] ?? 'block';
+    const nWideTail = inView && d.getUint8(p + vt.off(K, 'wide_tail')) !== 0;
     const c = frame.cursor;
-    if (c.x !== next.x || c.y !== next.y || c.visible !== next.visible || c.blinking !== next.blinking || c.style !== next.style) {
+    if (c.x !== nx || c.y !== ny || c.visible !== nVis || c.blinking !== nBlink || c.style !== nStyle || c.wideTail !== nWideTail) {
       if (c.y < frame.rows) frame.dirty.add(c.y);
-      if (next.y < frame.rows) frame.dirty.add(next.y);
-      frame.cursor = next;
+      if (ny < frame.rows) frame.dirty.add(ny);
+      c.x = nx;
+      c.y = ny;
+      c.visible = nVis;
+      c.blinking = nBlink;
+      c.style = nStyle;
+      c.wideTail = nWideTail;
       changed = true;
     }
+    this.contentDirty = false;
+    this.selectionDirty = false;
+    this.lastFrame = frame;
     if (!changed) return false;
     // Rows.
     const slot = this.scratch + 64;
@@ -599,6 +628,57 @@ export class Terminal {
     return true;
   }
 
+  /** Diffs ONLY selection bounds per row so selection drags mark only affected rows dirty. */
+  private updateSelectionOnly(frame: Frame): boolean {
+    const vt = this.vt;
+    const x = (n: string) => vt.fn(n);
+    x('ghostty_render_state_update')(this.rs, this.t);
+    const slot = this.scratch + 64;
+    vt.dv().setUint32(slot, this.iter, true);
+    x('ghostty_render_state_get')(this.rs, vt.enumValue('GhosttyRenderStateData', 'ROW_ITERATOR'), slot);
+    const nextRow = x('ghostty_render_state_row_iterator_next');
+    const rowGet = x('ghostty_render_state_row_get');
+    const rrSel = vt.enumValue('GhosttyRenderStateRowData', 'SELECTION');
+    const S = 'GhosttyRenderStateRowSelection';
+    const selSize = vt.size(S);
+    const offSize = vt.off(S, 'size');
+    const offStart = vt.off(S, 'start_x');
+    const offEnd = vt.off(S, 'end_x');
+    const base = this.scratch + 128;
+    let changed = false;
+    let y = 0;
+    while (nextRow(this.iter)) {
+      if (y < frame.rows) {
+        vt.u8().fill(0, base, base + selSize);
+        vt.dv().setUint32(base + offSize, selSize, true);
+        const has = rowGet(this.iter, rrSel, base) === SUCCESS;
+        const row = frame.lines[y];
+        if (has) {
+          const d = vt.dv();
+          const sx = d.getUint16(base + offStart, true);
+          const ex = d.getUint16(base + offEnd, true);
+          if (!row.sel) {
+            row.sel = [sx, ex];
+            frame.dirty.add(y);
+            changed = true;
+          } else if (row.sel[0] !== sx || row.sel[1] !== ex) {
+            row.sel[0] = sx;
+            row.sel[1] = ex;
+            frame.dirty.add(y);
+            changed = true;
+          }
+        } else if (row.sel !== null) {
+          row.sel = null;
+          frame.dirty.add(y);
+          changed = true;
+        }
+      }
+      y++;
+    }
+    x('ghostty_render_state_clean')(this.rs);
+    return changed;
+  }
+
   private readRow(row: Row, pal: number[]) {
     const vt = this.vt;
     const x = (n: string) => vt.fn(n);
@@ -610,7 +690,14 @@ export class Terminal {
     vt.dv().setUint32(base + vt.off(S, 'size'), vt.size(S), true);
     if (x('ghostty_render_state_row_get')(this.iter, RR('SELECTION'), base) === SUCCESS) {
       const d = vt.dv();
-      row.sel = [d.getUint16(base + vt.off(S, 'start_x'), true), d.getUint16(base + vt.off(S, 'end_x'), true)];
+      const sx = d.getUint16(base + vt.off(S, 'start_x'), true);
+      const ex = d.getUint16(base + vt.off(S, 'end_x'), true);
+      if (row.sel) {
+        row.sel[0] = sx;
+        row.sel[1] = ex;
+      } else {
+        row.sel = [sx, ex];
+      }
     } else row.sel = null;
     // Soft wrap.
     row.wrap = false;
@@ -630,7 +717,8 @@ export class Terminal {
     const tagCp = vt.enumValue('GhosttyCellContentTag', 'CODEPOINT');
     const tagGrapheme = vt.enumValue('GhosttyCellContentTag', 'CODEPOINT_GRAPHEME');
     const tagBgPal = vt.enumValue('GhosttyCellContentTag', 'BG_COLOR_PALETTE');
-    const styles = new Map<number, StyleInfo>();
+    const styles = this.rowStyles;
+    styles.clear();
     const select = (col: number) => {
       if (!cellsReady) {
         x('ghostty_render_state_row_get')(this.iter, RR('CELLS'), cellsSlot);
@@ -983,6 +1071,7 @@ export class Terminal {
     this.gestureSet(ev, 'REPEAT_DISTANCE', 8, (d, p) => d.setFloat64(p, Math.max(4, this.cellW / 2), true));
     // A single press only anchors; it ends the previous selection.
     if (!this.applyGesture(ev)) this.setOpt('SELECTION', 0);
+    this.selectionDirty = true;
   }
 
   selectDrag(col: number, row: number, px: number, py: number) {
@@ -991,6 +1080,7 @@ export class Terminal {
     this.position(ev, px, py);
     this.geometry(ev);
     this.applyGesture(ev);
+    this.selectionDirty = true;
   }
 
   selectRelease(col: number, row: number) {
@@ -1019,6 +1109,7 @@ export class Terminal {
   /** One autoscroll step of a drag past an edge, continuing at the cell. */
   selectAutoscroll(col: number, row: number, px: number, py: number) {
     const vt = this.vt;
+    const beforeOffset = this.scrollbar().offset;
     const ev = this.gestureEvent('AUTOSCROLL_TICK');
     this.position(ev, px, py);
     this.geometry(ev);
@@ -1028,18 +1119,24 @@ export class Terminal {
       d.setUint32(p + vt.off(C, 'y'), Math.max(0, Math.min(row, this.rows - 1)), true);
     });
     this.applyGesture(ev);
+    if (this.scrollbar().offset !== beforeOffset) this.contentDirty = true;
+    else this.selectionDirty = true;
   }
 
   selectAll() {
     const vt = this.vt;
     const sel = this.scratch + 576;
     vt.u8().fill(0, sel, sel + vt.size('GhosttySelection'));
-    if (vt.fn('ghostty_terminal_select_all')(this.t, sel) === SUCCESS) this.setOpt('SELECTION', sel);
+    if (vt.fn('ghostty_terminal_select_all')(this.t, sel) === SUCCESS) {
+      this.setOpt('SELECTION', sel);
+      this.selectionDirty = true;
+    }
   }
 
   clearSelection() {
     this.setOpt('SELECTION', 0);
     if (this.gesture) this.vt.fn('ghostty_selection_gesture_reset')(this.gesture, this.t);
+    this.selectionDirty = true;
   }
 
   get hasSelection(): boolean {
@@ -1078,9 +1175,10 @@ export class Terminal {
 
   // ---- find ----
 
-  /** Looks for text (ASCII letters ignore case) in the screen and the
-   * scrollback; an empty needle ends the search. */
-  find(needle: string) {
+  /** Starts a search for text (ASCII letters ignore case) without running a
+   * blocking full-scrollback scan; advance with findTick() or findFeed().
+   * An empty needle ends the search. */
+  findStart(needle: string) {
     const vt = this.vt;
     const x = (n: string) => vt.fn(n);
     if (!needle) {
@@ -1104,7 +1202,64 @@ export class Terminal {
     } finally {
       vt.free(p, Math.max(1, bytes.length));
     }
-    x('ghostty_search_run')(this.search);
+  }
+
+  /** Whether the active search has finished scanning all scrollback pages. */
+  findComplete(): boolean {
+    if (!this.search) return true;
+    const vt = this.vt;
+    const p = this.scratch;
+    vt.fn('ghostty_search_get')(this.search, vt.enumValue('GhosttySearchData', 'STATUS'), p);
+    return vt.dv().getInt32(p, true) === vt.enumValue('GhosttySearchStatus', 'COMPLETE');
+  }
+
+  /** Advances an incremental search within `budgetMs` (and at least one step,
+   * up to `maxPages` scrollback pages per call). Returns true when complete. */
+  findTick(budgetMs = 4, maxPages = 8): boolean {
+    if (!this.search) return true;
+    const vt = this.vt;
+    const x = (n: string) => vt.fn(n);
+    const get = x('ghostty_search_get');
+    const feed = x('ghostty_search_feed');
+    const tick = x('ghostty_search_tick');
+    const stData = vt.enumValue('GhosttySearchData', 'STATUS');
+    const stFeed = vt.enumValue('GhosttySearchStatus', 'FEED_REQUIRED');
+    const stComplete = vt.enumValue('GhosttySearchStatus', 'COMPLETE');
+    const p = this.scratch;
+    const status = () => {
+      get(this.search, stData, p);
+      return vt.dv().getInt32(p, true);
+    };
+    const deadline = performance.now() + budgetMs;
+    let pages = 0;
+    while (pages < maxPages) {
+      let st = status();
+      if (st === stComplete) return true;
+      if (st === stFeed) {
+        feed(this.search);
+        st = status();
+        if (st === stComplete) return true;
+      }
+      tick(this.search, 64);
+      pages++;
+      if (performance.now() >= deadline) break;
+    }
+    return status() === stComplete;
+  }
+
+  /** Incrementally feeds newly written terminal output into the active search
+   * and advances within `budgetMs`. Returns true when complete. */
+  findFeed(budgetMs = 4, maxPages = 4): boolean {
+    if (!this.search) return true;
+    this.vt.fn('ghostty_search_feed')(this.search);
+    return this.findTick(budgetMs, maxPages);
+  }
+
+  /** Looks for text (ASCII letters ignore case) in the screen and the
+   * scrollback synchronously; an empty needle ends the search. */
+  find(needle: string) {
+    this.findStart(needle);
+    if (this.search) this.vt.fn('ghostty_search_run')(this.search);
   }
 
   /** Brings the search up to date with new output. */
@@ -1116,6 +1271,7 @@ export class Terminal {
   findStep(dir: 1 | -1): boolean {
     if (!this.search) return false;
     const r = this.vt.fn(dir > 0 ? 'ghostty_search_select_next' : 'ghostty_search_select_prev')(this.search);
+    if (r === SUCCESS) this.contentDirty = true;
     return r === SUCCESS;
   }
 
