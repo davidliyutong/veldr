@@ -163,18 +163,10 @@ if [[ -n "$darch" ]]; then
 fi
 
 pnpm -C e2e install --frozen-lockfile >/dev/null
-# The Chromium of the pinned Playwright, installed only when it is missing:
-# an install also removes the browsers of other Playwright versions it
-# deems unused from the shared cache.
-chromium=$(pnpm -C e2e exec playwright install --dry-run --no-shell chromium | sed -n 's/^ *Install location: *//p' | head -1)
-if [[ ! -f "$chromium/INSTALLATION_COMPLETE" ]]; then
-  echo "==> Chromium for Playwright"
-  pnpm -C e2e exec playwright install --no-shell chromium
-fi
 if [[ "$os" == linux && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
   if command -v xvfb-run >/dev/null 2>&1; then
     echo "==> headless Linux: wrapping Playwright in xvfb-run"
-    exec xvfb-run -a -s "-screen 0 2000x1200x24" pnpm -C e2e exec playwright test "$@"
+    exec xvfb-run -a -s "-screen 0 2200x1300x24" pnpm -C e2e exec playwright test "$@"
   fi
   echo "note: no DISPLAY/WAYLAND_DISPLAY and no xvfb-run; desktop Electron tests will skip" >&2
 fi
