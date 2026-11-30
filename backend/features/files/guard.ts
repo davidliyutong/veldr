@@ -3,14 +3,14 @@
 // /upload and /api/m/local/p/files/*) must enforce the same permission
 // boundary as provider/hub admin routes.
 //
-//   - ai-credentials.json (plaintext API keys) is never readable or writable
-//     through generic file APIs at any level (matching /api/p/providers,
-//     which never returns keys).
+//   - ai-credentials.json (plaintext API keys) and hub-identity.json (Hub
+//     X25519 static private key) are never readable or writable through generic
+//     file APIs at any level.
 //   - Non-admin users (view, operate) cannot read, download, list, search,
 //     write, upload or mutate anything inside the hub's state directory
-//     (ai-credentials.json, ai-providers.json, vault.json, hub-*.db*,
-//     settings.json, keybindings.json, machines.json, etc.), nor download
-//     an ancestor directory (e.g. ~ or /) whose archive would sweep it up.
+//     (ai-credentials.json, hub-identity.json, ai-providers.json, vault.json,
+//     hub-*.db*, settings.json, keybindings.json, machines.json, etc.), nor
+//     download an ancestor directory (e.g. ~ or /) whose archive would sweep it up.
 //   - Generic /api/m/local/upload (fs.write) cannot write into the hub's
 //     state directory at any level, matching files/machine/guard.ts.
 //   - Checks both normalized path names (case-insensitively on darwin/win32)
@@ -26,7 +26,7 @@ import { userHomeDir } from '#shared/host/hostdirs.ts';
 
 /** Files inside the hub's data directory whose contents must never be served
  * or altered via generic file routes at any authorization level. */
-const HUB_SECRET_FILES: ReadonlySet<string> = new Set(['ai-credentials.json']);
+const HUB_SECRET_FILES: ReadonlySet<string> = new Set(['ai-credentials.json', 'hub-identity.json']);
 
 const CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';
 const MAX_SYMLINK_HOPS = 40;

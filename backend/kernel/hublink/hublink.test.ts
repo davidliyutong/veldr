@@ -70,6 +70,7 @@ function makeTestRig(
     dialForward?: ForwardDialer;
     serverOpts?: Partial<HublinkServerOptions>;
     specs?: Array<{ id: string; label: string; kind: 'local' | 'ssh'; target?: string; enabled: boolean }>;
+    beforeRoutes?: (hub: ReturnType<typeof createHub>) => void;
   } = {},
 ) {
   const records: Array<Record<string, unknown>> = [];
@@ -98,6 +99,7 @@ function makeTestRig(
     settings,
     features,
   });
+  opts.beforeRoutes?.(hub);
   const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
   const server = new HublinkServer({
     hub,
@@ -383,7 +385,23 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
   });
 
   test('enforces max 8 concurrent hublink sessions and per-session stream limits', async () => {
-    const rig = makeTestRig({ serverOpts: { maxConcurrentRequests: 2 } });
+    const releases: Array<() => void> = [];
+    let arrived = 0;
+    let notifyTwo!: () => void;
+    const twoInFlight = new Promise<void>((r) => {
+      notifyTwo = r;
+    });
+    const rig = makeTestRig({
+      serverOpts: { maxConcurrentRequests: 2 },
+      beforeRoutes: (hub) => {
+        hub.http.app.get('/api/test-slow', async (c) => {
+          arrived++;
+          if (arrived === 2) notifyTwo();
+          await new Promise<void>((r) => releases.push(r));
+          return c.json({ ok: true });
+        });
+      },
+    });
     const kp = generateX25519KeyPair();
     rig.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner' });
 
@@ -430,6 +448,36 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
     await acc10;
     opened.push(sess10);
     expect(rig.server.activeSessionCount).toBe(8);
+
+    // Exercise per-session maxConcurrentRequests=2 using the slow route registered before hostRoutes.
+    const host = `${rig.identity.hubId}.hub.veldr.localhost`;
+    const slowReq = () =>
+      sendHublinkRequest(sess10, {
+        method: 'GET',
+        url: `https://${host}/api/test-slow`,
+        headers: { Host: host },
+      });
+    const r1 = slowReq();
+    const r2 = slowReq();
+    await twoInFlight;
+
+    // 3rd concurrent request exceeds maxConcurrentRequests=2 and is refused.
+    await expect(slowReq()).rejects.toThrow(/too_many_requests/);
+
+    // Release in-flight requests and consume their bodies; slots free up and a new request succeeds.
+    for (const rel of releases.splice(0)) rel();
+    const res1 = await r1;
+    const res2 = await r2;
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    expect(await res1.json()).toEqual({ ok: true });
+    expect(await res2.json()).toEqual({ ok: true });
+    const r4 = sendHublinkRequest(sess10, {
+      method: 'GET',
+      url: `https://${host}/api/backend/config`,
+      headers: { Host: host },
+    });
+    expect((await r4).status).toBe(200);
   });
 });
 
@@ -470,12 +518,18 @@ describe('P6 restricted SSH unknown-device pairing-only mode', () => {
     expect(fwCancel.code).toBe(CancelCode.REFUSED);
     expect(fwCancel.reason).toBe('pairing_only');
 
-    // Submitting a pairing request succeeds and binds pubkey to Noise peerStaticPubKey.
-    const pr = await submitHublinkPairRequest(pairingSess, { deviceName: 'Alice MacBook', deviceClass: 'desktop' });
+    // Submitting a pairing request succeeds, binds pubkey to Noise peerStaticPubKey,
+    // and keeps server-observed remote even if the peer claims another remote.
+    const pr = await submitHublinkPairRequest(pairingSess, {
+      deviceName: 'Alice MacBook',
+      deviceClass: 'desktop',
+      remote: 'spoofed:attacker',
+    });
     expect(pr.ok).toBe(true);
     if (!pr.ok) throw new Error('expected ok');
     expect(pr.request.pubkey).toBe(Buffer.from(aliceKp.publicKey).toString('hex'));
     expect(pr.request.deviceName).toBe('Alice MacBook');
+    expect(pr.request.remote).toBe('ssh:alice');
     expect(access.listPendingPairRequests()).toHaveLength(1);
     pairingSess.close();
 
@@ -630,5 +684,70 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     rig.devices.revoke(opDev.id);
     await new Promise((r) => setTimeout(r, 15));
     expect(lastSignal?.aborted).toBe(true);
+  });
+
+  test('enforces live maxConcurrentForwards cap while tunnels remain open and frees slots on close', async () => {
+    const access = new Access([{ subject: 'op', tag: 'machine:m1', level: 'operate' }]);
+    let dialCalls = 0;
+    const dialForward: ForwardDialer = async () => {
+      dialCalls++;
+      const echo = new PassThrough();
+      return {
+        readable: echo,
+        writable: echo,
+        close: () => echo.destroy(),
+      };
+    };
+
+    const rig = makeTestRig({ access, dialForward, serverOpts: { maxConcurrentForwards: 2 } });
+    const kp = generateX25519KeyPair();
+    rig.devices.register({ pubkey: kp.publicKey, name: 'Op Mac', user: 'op', deviceClass: 'desktop' });
+
+    const [c, s] = memoryTransportPair();
+    const acc = rig.server.acceptTransport(s, { relayed: true });
+    const sess = await openClientSession(c, {
+      hello: clientHello(),
+      staticKeyPair: kp,
+      serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
+    });
+    await acc;
+    cleanups.push(() => sess.close());
+
+    const echoOnce = async (stream: ReturnType<typeof openHublinkForward>, text: string) => {
+      const got = new Promise<string>((resolve) => {
+        const chunks: Buffer[] = [];
+        stream.onMessage((chunk) => {
+          chunks.push(Buffer.from(chunk));
+          const str = Buffer.concat(chunks).toString('utf8');
+          if (str.length >= text.length) resolve(str);
+        });
+      });
+      await stream.send(Buffer.from(text, 'utf8'));
+      expect(await got).toBe(text);
+    };
+
+    // Open 2 live forward tunnels and confirm both stay active after dial completes.
+    const fw1 = openHublinkForward(sess, 'm1', 5173);
+    const fw2 = openHublinkForward(sess, 'm1', 5174);
+    await echoOnce(fw1, 'one');
+    await echoOnce(fw2, 'two');
+    expect(dialCalls).toBe(2);
+
+    // 3rd live forward exceeds maxConcurrentForwards=2 and is refused without dialing.
+    const fw3 = openHublinkForward(sess, 'm1', 5175);
+    const cancel3 = await new Promise<{ code: number; reason: string }>((r) => fw3.onCancel((code, reason) => r({ code, reason })));
+    expect(cancel3.code).toBe(CancelCode.REFUSED);
+    expect(cancel3.reason).toBe('too_many_forwards');
+    expect(dialCalls).toBe(2);
+
+    // Closing fw1 frees a slot so a new forward succeeds.
+    fw1.cancel(CancelCode.CANCELLED, 'client done');
+    await new Promise((r) => setTimeout(r, 15));
+    const fw4 = openHublinkForward(sess, 'm1', 5176);
+    await echoOnce(fw4, 'four');
+    expect(dialCalls).toBe(3);
+
+    fw2.cancel(CancelCode.CANCELLED, 'done');
+    fw4.cancel(CancelCode.CANCELLED, 'done');
   });
 });

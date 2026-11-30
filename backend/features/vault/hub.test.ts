@@ -1269,6 +1269,24 @@ describe('remote hublink session verify key (PLAN.md §6.8)', () => {
     );
     expect(crossSessRes.status).toBe(401);
 
+    // Browser-issued nonce (sessionKey === undefined) MUST fail closed for paired hublink desktop sessions.
+    const browserRevealP = await callAs('POST', '/proof', { for: 'reveal', request: 'TOKEN' }, browser);
+    expect(browserRevealP.status).toBe(200);
+    expect((await callAs('GET', `/proof/${browserRevealP.json.nonce}`, undefined, sessA)).status).toBe(404);
+    const hijackBrowserRes = await callAs(
+      'POST',
+      '/vars/TOKEN/reveal',
+      {
+        proof: {
+          nonce: browserRevealP.json.nonce,
+          mac: macWith(sessionKeyA, browserRevealP.json.nonce, { for: 'reveal', request: 'TOKEN' }),
+        },
+      },
+      sessA,
+    );
+    expect(hijackBrowserRes.status).toBe(401);
+    expect(hijackBrowserRes.json.error).toBe('vault_proof');
+
     const okRevealP = await callAs('POST', '/proof', { for: 'reveal', request: 'TOKEN' }, sessA);
     const okReveal = await callAs(
       'POST',
@@ -1282,10 +1300,11 @@ describe('remote hublink session verify key (PLAN.md §6.8)', () => {
     // 4. Lock vault and unlock via remote relay under sessionKeyA (rejecting sessionKeyB relay).
     expect((await callAs('POST', '/lock', {}, sessA)).status).toBe(200);
 
-    // Browser gets desktop=false on locked proof request.
+    // Browser gets desktop=false on locked proof request, and its nonce cannot be peeked or used by sessA.
     const brUnlockP = await callAs('POST', '/proof', { for: 'session' }, browser, '');
     expect(brUnlockP.status).toBe(200);
     expect(brUnlockP.json.desktop).toBe(false);
+    expect((await callAs('GET', `/proof/${brUnlockP.json.nonce}`, undefined, sessA, '')).status).toBe(404);
 
     const unlockP1 = await callAs('POST', '/proof', { for: 'session' }, sessA, '');
     expect(unlockP1.status).toBe(200);

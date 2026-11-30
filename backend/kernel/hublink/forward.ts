@@ -140,6 +140,10 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   const abort = new AbortController();
   let closed = false;
   let remoteConn: ForwardTargetStream | undefined;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
 
   const cleanup = (cancelStream: boolean, code: (typeof CancelCode)[keyof typeof CancelCode] = CancelCode.CANCELLED, reason = '') => {
     if (closed) return;
@@ -155,6 +159,7 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     if (cancelStream && !stream.closed) {
       stream.cancel(code, reason);
     }
+    resolveDone();
   };
 
   const onSessionAbort = () => cleanup(true, CancelCode.CANCELLED, 'session closed');
@@ -262,4 +267,5 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
 
   stream.resume();
   void pumpOutbound();
+  await done;
 }

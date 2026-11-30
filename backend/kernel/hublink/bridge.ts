@@ -112,6 +112,7 @@ export class HublinkStreamPort implements StreamPort {
   private localClosed = false;
   private remoteClosed = false;
   private closeDelivered = false;
+  private _closeReason = '';
 
   constructor(role: 'client' | 'server', stream: MuxStream, maxMessage: number = MAX_MESSAGE) {
     this.role = role;
@@ -119,7 +120,14 @@ export class HublinkStreamPort implements StreamPort {
     this.maxMessage = maxMessage;
     stream.onMessage((payload, aux) => this.deliver(aux, payload));
     stream.onEnd(() => this.remoteClose());
-    stream.onCancel(() => this.remoteClose());
+    stream.onCancel((_code, reason) => {
+      if (reason) this._closeReason = reason;
+      this.remoteClose();
+    });
+  }
+
+  get closeReason(): string {
+    return this._closeReason;
   }
 
   post(msg: unknown): void {
@@ -747,7 +755,8 @@ export function sendHublinkRequest(
       },
       () => {
         if (finished) return;
-        const e = new Error('hublink stream closed');
+        const reason = port.closeReason;
+        const e = new Error(reason ? `hublink stream closed: ${reason}` : 'hublink stream closed');
         inbound?.fail(e);
         if (!settled) {
           settled = true;

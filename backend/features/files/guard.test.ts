@@ -39,6 +39,7 @@ function makeLocalFixture() {
   const settingsPath = join(dataDir, 'settings.json');
   const providersPath = join(dataDir, 'ai-providers.json');
   const credsPath = join(dataDir, 'ai-credentials.json');
+  const identityPath = join(dataDir, 'hub-identity.json');
   const vaultPath = join(dataDir, 'vault.json');
   const dbPath = join(dataDir, 'hub-local.db');
   const userFile = join(proj, 'hello.txt');
@@ -46,11 +47,15 @@ function makeLocalFixture() {
   writeFileSync(settingsPath, '{"plugins.files.enabled":true}\n');
   writeFileSync(providersPath, '{"version":1,"providers":[]}\n');
   writeFileSync(credsPath, '{"version":1,"keys":{"openai":{"apiKey":"sk-top-secret-123456","baseUrl":"https://api.openai.com/v1"}}}\n');
+  writeFileSync(
+    identityPath,
+    '{"version":1,"hubId":"0123456789abcdef0123456789abcdef","publicKey":"aa","privateKey":"hub-priv-secret-999"}\n',
+  );
   writeFileSync(vaultPath, '{"version":1,"sealed":"cipher"}\n');
   writeFileSync(dbPath, 'sqlite-bytes');
   writeFileSync(userFile, 'hello world');
 
-  return { root, home, dataDir, proj, uploads, settingsPath, providersPath, credsPath, vaultPath, dbPath, userFile };
+  return { root, home, dataDir, proj, uploads, settingsPath, providersPath, credsPath, identityPath, vaultPath, dbPath, userFile };
 }
 
 async function startFixtureHub(o: {
@@ -134,6 +139,24 @@ describe('guard path matching (cross-platform)', () => {
         level: 'view',
         action: 'read',
         paths: [fx.credsPath],
+        settingsPath: fx.settingsPath,
+      }),
+    ).toBe(true);
+    expect(
+      isLocalHubPathDenied({
+        machine: fakeLocal,
+        level: 'admin',
+        action: 'read',
+        paths: [fx.identityPath],
+        settingsPath: fx.settingsPath,
+      }),
+    ).toBe(true);
+    expect(
+      isLocalHubPathDenied({
+        machine: fakeLocal,
+        level: 'admin',
+        action: 'write',
+        paths: [fx.identityPath],
         settingsPath: fx.settingsPath,
       }),
     ).toBe(true);
@@ -347,10 +370,17 @@ describe('hub state file API permission boundary', () => {
         remoteMachine: true,
       });
 
-      // Even admin never reads ai-credentials.json via generic file/download routes.
-      expect((await h.req('GET', `/api/m/local/file?path=${enc(fx.credsPath)}`)).status).toBe(403);
-      expect((await h.req('GET', `/api/m/local/download?path=${enc(fx.credsPath)}`)).status).toBe(403);
+      // Even admin never reads, downloads, writes, or deletes ai-credentials.json or hub-identity.json via generic file routes.
+      for (const secretFile of [fx.credsPath, fx.identityPath]) {
+        const readRes = await h.req('GET', `/api/m/local/file?path=${enc(secretFile)}`);
+        expect([secretFile, readRes.status]).toEqual([secretFile, 403]);
+        expect(await readRes.text()).not.toContain('hub-priv-secret');
+        expect((await h.req('GET', `/api/m/local/download?path=${enc(secretFile)}`)).status).toBe(403);
+        expect((await h.req('POST', `/api/m/local/p/files/write?path=${enc(secretFile)}&force=1`, '{}')).status).toBe(403);
+        expect((await h.req('POST', '/api/m/local/p/files/remove', JSON.stringify({ paths: [secretFile] }))).status).toBe(403);
+      }
       expect((await h.req('GET', `/api/m/local/download?path=${enc(fx.dataDir)}`)).status).toBe(403);
+      expect(h.audit.text()).not.toContain('hub-priv-secret');
       // Generic upload (fs.write) into hub state dir is blocked for all levels.
       expect((await h.req('POST', `/api/m/local/upload?dir=${enc(fx.dataDir)}&name=x.json`, '{}')).status).toBe(403);
 

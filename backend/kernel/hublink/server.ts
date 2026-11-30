@@ -585,7 +585,7 @@ export class HublinkServer {
         pubkey: active.peerPubkeyHex,
         deviceName,
         deviceClass,
-        remote: parsed.data.remote ?? active.remote,
+        remote: active.remote ?? parsed.data.remote,
       });
       this.opts.audit.log(active.remote ? { remote: active.remote } : null, 'access.pair_request', {
         request_id: request.id,

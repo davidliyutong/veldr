@@ -464,10 +464,11 @@ export class Vault {
   }
 
   /** Whether request c belongs to the same desktop launch or remote hublink
-   * session that issued nonce n. */
+   * session that issued nonce n. Fails closed for browser-issued nonces
+   * (where n.sessionKey is undefined). */
   nonceSessionMatches(c: Ctx, n: Nonce): boolean {
-    if (!n.sessionKey) return true;
-    return this.nonceSessionKey(c) === n.sessionKey;
+    const key = this.nonceSessionKey(c);
+    return !!key && n.sessionKey === key;
   }
 
   /** The desktop shell's word is taken from the built-in desktop client or an
