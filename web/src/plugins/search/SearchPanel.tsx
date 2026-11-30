@@ -57,8 +57,8 @@ export function SearchPanel() {
   const dir = scoped ?? followed;
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement | null>(null);
-  const view = useScrollView();
   const ROW_HEIGHT = useSize('row');
+  const view = useScrollView(0, ROW_HEIGHT);
 
   // The query field has the keyboard when the panel shows.
   useEffect(() => {
@@ -151,52 +151,6 @@ export function SearchPanel() {
   };
 
   const [first, last] = visibleRange(rows.length, ROW_HEIGHT, view.top, view.height || rows.length * ROW_HEIGHT);
-  const drawRow = (row: Row, index: number) => {
-    const style = { top: index * ROW_HEIGHT, height: ROW_HEIGHT };
-    const cursor = row.id === s.cursor;
-    const pick = () => setSearch({ cursor: row.id });
-    if (row.kind === 'file') {
-      const { name, folder } = splitPath(row.file.path);
-      return (
-        <TreeRow
-          key={row.id}
-          className="search-row search-file"
-          style={style}
-          depth={0}
-          expanded={row.open}
-          onToggle={() => toggleFile(row.file.path)}
-          icon={<FileIcon name={name} kind="file" />}
-          label={name}
-          description={folder || undefined}
-          decoration={{ badge: String(matchesOf(row.file)) }}
-          title={row.file.path}
-          cursor={cursor}
-          selected={cursor}
-          onClick={() => {
-            pick();
-            toggleFile(row.file.path);
-          }}
-        />
-      );
-    }
-    return (
-      <TreeRow
-        key={row.id}
-        className="search-row search-match"
-        style={style}
-        depth={1}
-        label={row.match.preview}
-        highlight={row.match.ranges}
-        title={t('search.line', { line: row.match.line })}
-        cursor={cursor}
-        selected={cursor}
-        onClick={() => {
-          pick();
-          open(row);
-        }}
-      />
-    );
-  };
 
   const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
     <button
@@ -358,10 +312,79 @@ export function SearchPanel() {
         }}
       >
         <div className="search-rows" style={{ height: rows.length * ROW_HEIGHT }}>
-          {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
+          {rows.slice(first, last).map((r, i) => (
+            <SearchResultRow
+              key={r.id}
+              row={r}
+              index={first + i}
+              rowHeight={ROW_HEIGHT}
+              cursor={r.id === s.cursor}
+              onToggleFile={toggleFile}
+              onOpen={open}
+            />
+          ))}
         </div>
       </div>
     </div>
+  );
+}
+
+/** One search result row (file header or line match). Compiled by React
+ * Compiler so unchanged rows skip TreeRow reconciliation without manual memo. */
+function SearchResultRow({
+  row,
+  index,
+  rowHeight,
+  cursor,
+  onToggleFile,
+  onOpen,
+}: {
+  row: Row;
+  index: number;
+  rowHeight: number;
+  cursor: boolean;
+  onToggleFile: (path: string) => void;
+  onOpen: (row: Row) => void;
+}) {
+  const style = { top: index * rowHeight, height: rowHeight };
+  if (row.kind === 'file') {
+    const { name, folder } = splitPath(row.file.path);
+    return (
+      <TreeRow
+        className="search-row search-file"
+        style={style}
+        depth={0}
+        expanded={row.open}
+        onToggle={() => onToggleFile(row.file.path)}
+        icon={<FileIcon name={name} kind="file" />}
+        label={name}
+        description={folder || undefined}
+        decoration={{ badge: String(matchesOf(row.file)) }}
+        title={row.file.path}
+        cursor={cursor}
+        selected={cursor}
+        onClick={() => {
+          setSearch({ cursor: row.id });
+          onToggleFile(row.file.path);
+        }}
+      />
+    );
+  }
+  return (
+    <TreeRow
+      className="search-row search-match"
+      style={style}
+      depth={1}
+      label={row.match.preview}
+      highlight={row.match.ranges}
+      title={t('search.line', { line: row.match.line })}
+      cursor={cursor}
+      selected={cursor}
+      onClick={() => {
+        setSearch({ cursor: row.id });
+        onOpen(row);
+      }}
+    />
   );
 }
 

@@ -19,7 +19,10 @@
 
 import {
   cloneElement,
+  createContext,
   isValidElement,
+  memo,
+  useContext,
   useEffect,
   useMemo,
   useState,
@@ -168,19 +171,48 @@ function extractAlert(children: ReactNode): { kind: AlertKind; body: ReactNode }
   return { kind, body: nextList };
 }
 
-function MathView({ tex, display }: { tex: string; display: boolean }) {
-  const [html, setHtml] = useState<string | null>(null);
+const MAX_MATH_CACHE = 256;
+const mathHtmlCache = new Map<string, string>();
+
+function cachedMathHtml(tex: string, display: boolean): string | null {
+  const key = `${display ? '1' : '0'}\0${tex}`;
+  const hit = mathHtmlCache.get(key);
+  if (hit !== undefined) {
+    mathHtmlCache.delete(key);
+    mathHtmlCache.set(key, hit);
+    return hit;
+  }
+  return null;
+}
+
+function storeMathHtml(tex: string, display: boolean, html: string) {
+  const key = `${display ? '1' : '0'}\0${tex}`;
+  if (mathHtmlCache.has(key)) mathHtmlCache.delete(key);
+  else if (mathHtmlCache.size >= MAX_MATH_CACHE) {
+    const oldest = mathHtmlCache.keys().next().value;
+    if (oldest !== undefined) mathHtmlCache.delete(oldest);
+  }
+  mathHtmlCache.set(key, html);
+}
+
+const MathView = memo(function MathView({ tex, display }: { tex: string; display: boolean }) {
+  const syncHtml = cachedMathHtml(tex, display);
+  const [asyncResult, setAsyncResult] = useState<{ tex: string; display: boolean; html: string } | null>(null);
   useEffect(() => {
+    if (syncHtml !== null) return;
     let live = true;
-    setHtml(null);
     renderMath(tex, display).then(
-      (h) => live && setHtml(h),
+      (h) => {
+        if (h !== null) storeMathHtml(tex, display, h);
+        if (live && h !== null) setAsyncResult({ tex, display, html: h });
+      },
       () => {},
     );
     return () => {
       live = false;
     };
-  }, [tex, display]);
+  }, [tex, display, syncHtml]);
+  const html = syncHtml ?? (asyncResult && asyncResult.tex === tex && asyncResult.display === display ? asyncResult.html : null);
   const Tag = display ? 'div' : 'span';
   const cls = display ? 'md-math md-math-display' : 'md-math';
   // KaTeX's own markup, made with trust off (terminal/mathRender.ts).
@@ -190,9 +222,9 @@ function MathView({ tex, display }: { tex: string; display: boolean }) {
       <code>{tex}</code>
     </Tag>
   );
-}
+});
 
-function CodeBlock({ text, info, copyable }: { text: string; info: string; copyable: boolean }) {
+const CodeBlock = memo(function CodeBlock({ text, info, copyable }: { text: string; info: string; copyable: boolean }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -226,7 +258,7 @@ function CodeBlock({ text, info, copyable }: { text: string; info: string; copya
       <Code text={text} lang={languageByAlias(info)} />
     </div>
   );
-}
+});
 
 type NodeWithPos = { position?: { start?: { offset?: number } } };
 
@@ -244,197 +276,220 @@ function jumpTo(from: HTMLElement, fragment: string) {
   el?.scrollIntoView({ block: 'start' });
 }
 
-interface ComponentOptions {
+interface SlugTracker {
+  seenOffsets: Map<number, string>;
+  slugCounts: Map<string, number>;
+}
+
+interface MarkdownContextValue {
   base?: MarkdownBase;
   onOpenPath?: (path: string) => void;
   resolveImage?: (src: string, base?: MarkdownBase) => string | undefined;
   resolveLink?: (href: string, base?: MarkdownBase) => string | undefined;
   headingAnchors: boolean;
   codeCopy: boolean;
+  slugs: SlugTracker;
 }
 
-function components(opts: ComponentOptions): Components {
-  const { base, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy } = opts;
-  // Deterministic, StrictMode-safe heading slug deduplication keyed by source offset.
-  const seenOffsets = new Map<number, string>();
-  const slugCounts = new Map<string, number>();
-  const headingId = (node: unknown, children: ReactNode): string | undefined => {
-    const baseSlug = slug(textOf(children));
-    if (!baseSlug) return undefined;
-    const off = (node as NodeWithPos | undefined)?.position?.start?.offset;
-    if (off !== undefined) {
-      const existing = seenOffsets.get(off);
-      if (existing !== undefined) return existing;
-    }
-    const n = slugCounts.get(baseSlug) ?? 0;
-    slugCounts.set(baseSlug, n + 1);
-    const id = ID_PREFIX + (n === 0 ? baseSlug : `${baseSlug}-${n}`);
-    if (off !== undefined) seenOffsets.set(off, id);
-    return id;
-  };
-  const heading =
-    (Tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') =>
-    ({ node, children, id, ...rest }: ComponentProps<'h1'> & { node?: unknown }) => (
-      <Tag {...rest} id={id ?? (headingAnchors ? headingId(node, children) : undefined)}>
+const DEFAULT_CONTEXT: MarkdownContextValue = {
+  headingAnchors: true,
+  codeCopy: true,
+  slugs: { seenOffsets: new Map(), slugCounts: new Map() },
+};
+
+const MarkdownContext = createContext<MarkdownContextValue>(DEFAULT_CONTEXT);
+
+function headingIdFor(slugs: SlugTracker, node: unknown, children: ReactNode): string | undefined {
+  const baseSlug = slug(textOf(children));
+  if (!baseSlug) return undefined;
+  const off = (node as NodeWithPos | undefined)?.position?.start?.offset;
+  if (off !== undefined) {
+    const existing = slugs.seenOffsets.get(off);
+    if (existing !== undefined) return existing;
+  }
+  const n = slugs.slugCounts.get(baseSlug) ?? 0;
+  slugs.slugCounts.set(baseSlug, n + 1);
+  const id = ID_PREFIX + (n === 0 ? baseSlug : `${baseSlug}-${n}`);
+  if (off !== undefined) slugs.seenOffsets.set(off, id);
+  return id;
+}
+
+// A click on a web link of a machine's document: it opens as a link in
+// one of that machine's terminals does, but a port forward waits for the
+// user's word in the pane.
+function openWebHandler(base: MarkdownBase | undefined, url: string) {
+  const m = base && !url.startsWith('mailto:') ? base.m : undefined;
+  return m === undefined
+    ? undefined
+    : (e: { preventDefault(): void }) => {
+        e.preventDefault();
+        openWebLink(url, m, { ask: true });
+      };
+}
+
+function makeHeading(Tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') {
+  return function MdHeading({ node, children, id, ...rest }: ComponentProps<'h1'> & { node?: unknown }) {
+    const { headingAnchors, slugs } = useContext(MarkdownContext);
+    return (
+      <Tag {...rest} id={id ?? (headingAnchors ? headingIdFor(slugs, node, children) : undefined)}>
         {children}
       </Tag>
     );
-
-  // A click on a web link of a machine's document: it opens as a link in
-  // one of that machine's terminals does, but a port forward waits for the
-  // user's word in the pane.
-  const openWeb = (url: string) => {
-    const m = base && !url.startsWith('mailto:') ? base.m : undefined;
-    return m === undefined
-      ? undefined
-      : (e: { preventDefault(): void }) => {
-          e.preventDefault();
-          openWebLink(url, m, { ask: true });
-        };
-  };
-  return {
-    h1: heading('h1'),
-    h2: heading('h2'),
-    h3: heading('h3'),
-    h4: heading('h4'),
-    h5: heading('h5'),
-    h6: heading('h6'),
-    blockquote({ node: _node, children, ...rest }) {
-      const alert = extractAlert(children);
-      if (alert) {
-        const meta = ALERT_META[alert.kind];
-        const Icon = meta.icon;
-        return (
-          <div className={`md-alert md-alert-${alert.kind}`} role="note">
-            <div className="md-alert-title">
-              <Icon className="md-alert-icon" aria-hidden="true" />
-              <span>{t(meta.label)}</span>
-            </div>
-            <div className="md-alert-body">{alert.body}</div>
-          </div>
-        );
-      }
-      return <blockquote {...rest}>{children}</blockquote>;
-    },
-    a({ node: _node, href, title, id, className, children, ...rest }) {
-      const raw = rest as Record<string, unknown>;
-      const safeMeta = {
-        id,
-        className,
-        'aria-label': typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined,
-        'aria-describedby': typeof rest['aria-describedby'] === 'string' ? rest['aria-describedby'] : undefined,
-        'aria-labelledby': typeof rest['aria-labelledby'] === 'string' ? rest['aria-labelledby'] : undefined,
-        ...(raw['data-footnote-ref'] !== undefined ? { 'data-footnote-ref': raw['data-footnote-ref'] } : undefined),
-        ...(raw['data-footnote-backref'] !== undefined ? { 'data-footnote-backref': raw['data-footnote-backref'] } : undefined),
-      };
-      if (href === undefined) return <span id={id}>{children}</span>;
-      if (href.startsWith('#')) {
-        return (
-          <a
-            {...safeMeta}
-            href={href}
-            title={title}
-            onClick={(e) => {
-              e.preventDefault();
-              jumpTo(e.currentTarget, href.slice(1));
-            }}
-          >
-            {children}
-          </a>
-        );
-      }
-      const safe = safeLink(href);
-      if (safe !== undefined) {
-        const tip = title && title !== safe ? `${title} — ${safe}` : safe;
-        return (
-          <a {...safeMeta} href={safe} title={tip} target="_blank" rel="noopener noreferrer" onClick={openWeb(safe)}>
-            {children}
-          </a>
-        );
-      }
-      const path = onOpenPath ? (resolveLink ? resolveLink(href, base) : base ? relativePath(href, base.dir) : undefined) : undefined;
-      if (path !== undefined && onOpenPath) {
-        const tip = title && title !== path ? `${title} — ${path}` : path;
-        return (
-          <a
-            {...safeMeta}
-            href="#"
-            title={tip}
-            onClick={(e) => {
-              e.preventDefault();
-              onOpenPath(path);
-            }}
-          >
-            {children}
-          </a>
-        );
-      }
-      return <span id={id}>{children}</span>;
-    },
-    img({ node: _node, src, alt, title, width, height, ...rest }) {
-      const rawAlign = (rest as { align?: unknown }).align;
-      const rawSource = typeof src === 'string' ? (resolveImage ? resolveImage(src, base) : imageSource(src, base)) : undefined;
-      const source = rawSource !== undefined && (!resolveImage || isSafeResolvedImage(rawSource)) ? rawSource : undefined;
-      if (source !== undefined) {
-        const w = parseImageDimension(width);
-        const h = parseImageDimension(height);
-        const safeAlign = typeof rawAlign === 'string' && /^(?:left|center|right)$/i.test(rawAlign) ? rawAlign.toLowerCase() : undefined;
-        let style: CSSProperties | undefined;
-        if (w.pct || h.pct) {
-          style = {};
-          if (w.pct) style.width = w.pct;
-          if (h.pct) style.height = h.pct;
-        }
-        return (
-          <img
-            src={source}
-            alt={alt ?? ''}
-            title={title}
-            width={w.attr}
-            height={h.attr}
-            style={style}
-            data-align={safeAlign}
-            loading="lazy"
-          />
-        );
-      }
-      const remote = typeof src === 'string' && /^https?:/i.test(src.trim()) ? safeLink(src) : undefined;
-      if (remote !== undefined) {
-        const tip = title && title !== remote ? `${title} — ${remote}` : remote;
-        return (
-          <a href={remote} title={tip} target="_blank" rel="noopener noreferrer" onClick={openWeb(remote)}>
-            {alt || remote}
-          </a>
-        );
-      }
-      return <span>{alt}</span>;
-    },
-    pre({ node: _node, children }) {
-      const child = (Array.isArray(children) ? children[0] : children) as
-        ReactElement<{ className?: string; children?: ReactNode }> | undefined;
-      const cls = isValidElement(child) ? (child.props.className ?? '') : '';
-      const text = textOf(isValidElement(child) ? child.props.children : children).replace(/\n$/, '');
-      if (/\blanguage-math\b/.test(cls)) return <MathView tex={text} display />;
-      return <CodeBlock text={text} info={/\blanguage-(\S+)/.exec(cls)?.[1] ?? ''} copyable={codeCopy} />;
-    },
-    code({ node: _node, className, children }) {
-      if (/\blanguage-math\b/.test(className ?? '')) {
-        return <MathView tex={textOf(children)} display={/\bmath-display\b/.test(className ?? '')} />;
-      }
-      return <code className={className}>{children}</code>;
-    },
-    input({ node: _node, type, checked }) {
-      return type === 'checkbox' ? <input type="checkbox" checked={!!checked} disabled readOnly /> : null;
-    },
-    table({ node: _node, children, ...rest }) {
-      return (
-        <div className="md-table">
-          <table {...rest}>{children}</table>
-        </div>
-      );
-    },
   };
 }
+
+function MdBlockquote({ node: _node, children, ...rest }: ComponentProps<'blockquote'> & { node?: unknown }) {
+  const alert = extractAlert(children);
+  if (alert) {
+    const meta = ALERT_META[alert.kind];
+    const Icon = meta.icon;
+    return (
+      <div className={`md-alert md-alert-${alert.kind}`} role="note">
+        <div className="md-alert-title">
+          <Icon className="md-alert-icon" aria-hidden="true" />
+          <span>{t(meta.label)}</span>
+        </div>
+        <div className="md-alert-body">{alert.body}</div>
+      </div>
+    );
+  }
+  return <blockquote {...rest}>{children}</blockquote>;
+}
+
+function MdAnchor({ node: _node, href, title, id, className, children, ...rest }: ComponentProps<'a'> & { node?: unknown }) {
+  const { base, onOpenPath, resolveLink } = useContext(MarkdownContext);
+  const raw = rest as Record<string, unknown>;
+  const safeMeta = {
+    id,
+    className,
+    'aria-label': typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined,
+    'aria-describedby': typeof rest['aria-describedby'] === 'string' ? rest['aria-describedby'] : undefined,
+    'aria-labelledby': typeof rest['aria-labelledby'] === 'string' ? rest['aria-labelledby'] : undefined,
+    ...(raw['data-footnote-ref'] !== undefined ? { 'data-footnote-ref': raw['data-footnote-ref'] } : undefined),
+    ...(raw['data-footnote-backref'] !== undefined ? { 'data-footnote-backref': raw['data-footnote-backref'] } : undefined),
+  };
+  if (href === undefined) return <span id={id}>{children}</span>;
+  if (href.startsWith('#')) {
+    return (
+      <a
+        {...safeMeta}
+        href={href}
+        title={title}
+        onClick={(e) => {
+          e.preventDefault();
+          jumpTo(e.currentTarget, href.slice(1));
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+  const safe = safeLink(href);
+  if (safe !== undefined) {
+    const tip = title && title !== safe ? `${title} — ${safe}` : safe;
+    return (
+      <a {...safeMeta} href={safe} title={tip} target="_blank" rel="noopener noreferrer" onClick={openWebHandler(base, safe)}>
+        {children}
+      </a>
+    );
+  }
+  const path = onOpenPath ? (resolveLink ? resolveLink(href, base) : base ? relativePath(href, base.dir) : undefined) : undefined;
+  if (path !== undefined && onOpenPath) {
+    const tip = title && title !== path ? `${title} — ${path}` : path;
+    return (
+      <a
+        {...safeMeta}
+        href="#"
+        title={tip}
+        onClick={(e) => {
+          e.preventDefault();
+          onOpenPath(path);
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+  return <span id={id}>{children}</span>;
+}
+
+function MdImage({ node: _node, src, alt, title, width, height, ...rest }: ComponentProps<'img'> & { node?: unknown }) {
+  const { base, resolveImage } = useContext(MarkdownContext);
+  const rawAlign = (rest as { align?: unknown }).align;
+  const rawSource = typeof src === 'string' ? (resolveImage ? resolveImage(src, base) : imageSource(src, base)) : undefined;
+  const source = rawSource !== undefined && (!resolveImage || isSafeResolvedImage(rawSource)) ? rawSource : undefined;
+  if (source !== undefined) {
+    const w = parseImageDimension(width);
+    const h = parseImageDimension(height);
+    const safeAlign = typeof rawAlign === 'string' && /^(?:left|center|right)$/i.test(rawAlign) ? rawAlign.toLowerCase() : undefined;
+    let style: CSSProperties | undefined;
+    if (w.pct || h.pct) {
+      style = {};
+      if (w.pct) style.width = w.pct;
+      if (h.pct) style.height = h.pct;
+    }
+    return (
+      <img src={source} alt={alt ?? ''} title={title} width={w.attr} height={h.attr} style={style} data-align={safeAlign} loading="lazy" />
+    );
+  }
+  const remote = typeof src === 'string' && /^https?:/i.test(src.trim()) ? safeLink(src) : undefined;
+  if (remote !== undefined) {
+    const tip = title && title !== remote ? `${title} — ${remote}` : remote;
+    return (
+      <a href={remote} title={tip} target="_blank" rel="noopener noreferrer" onClick={openWebHandler(base, remote)}>
+        {alt || remote}
+      </a>
+    );
+  }
+  return <span>{alt}</span>;
+}
+
+function MdPre({ node: _node, children }: ComponentProps<'pre'> & { node?: unknown }) {
+  const { codeCopy } = useContext(MarkdownContext);
+  const child = (Array.isArray(children) ? children[0] : children) as
+    ReactElement<{ className?: string; children?: ReactNode }> | undefined;
+  const cls = isValidElement(child) ? (child.props.className ?? '') : '';
+  const text = textOf(isValidElement(child) ? child.props.children : children).replace(/\n$/, '');
+  if (/\blanguage-math\b/.test(cls)) return <MathView tex={text} display />;
+  return <CodeBlock text={text} info={/\blanguage-(\S+)/.exec(cls)?.[1] ?? ''} copyable={codeCopy} />;
+}
+
+function MdCode({ node: _node, className, children }: ComponentProps<'code'> & { node?: unknown }) {
+  if (/\blanguage-math\b/.test(className ?? '')) {
+    return <MathView tex={textOf(children)} display={/\bmath-display\b/.test(className ?? '')} />;
+  }
+  return <code className={className}>{children}</code>;
+}
+
+function MdInput({ node: _node, type, checked }: ComponentProps<'input'> & { node?: unknown }) {
+  return type === 'checkbox' ? <input type="checkbox" checked={!!checked} disabled readOnly /> : null;
+}
+
+function MdTable({ node: _node, children, ...rest }: ComponentProps<'table'> & { node?: unknown }) {
+  return (
+    <div className="md-table">
+      <table {...rest}>{children}</table>
+    </div>
+  );
+}
+
+/** Hoisted static component map so React reconciles Markdown subtrees in place
+ * across content updates without unmounting/remounting DOM or CodeBlocks. */
+const COMPONENTS: Components = {
+  h1: makeHeading('h1'),
+  h2: makeHeading('h2'),
+  h3: makeHeading('h3'),
+  h4: makeHeading('h4'),
+  h5: makeHeading('h5'),
+  h6: makeHeading('h6'),
+  blockquote: MdBlockquote,
+  a: MdAnchor,
+  img: MdImage,
+  pre: MdPre,
+  code: MdCode,
+  input: MdInput,
+  table: MdTable,
+};
 
 export interface MarkdownBodyProps {
   text: string;
@@ -450,6 +505,26 @@ export interface MarkdownBodyProps {
   codeCopy?: boolean;
 }
 
+export function sameMarkdownBodyProps(a: MarkdownBodyProps, b: MarkdownBodyProps): boolean {
+  return (
+    a.text === b.text &&
+    a.variant === b.variant &&
+    a.base?.m === b.base?.m &&
+    a.base?.dir === b.base?.dir &&
+    a.onOpenPath === b.onOpenPath &&
+    a.resolveImage === b.resolveImage &&
+    a.resolveLink === b.resolveLink &&
+    a.frontmatter === b.frontmatter &&
+    a.headingAnchors === b.headingAnchors &&
+    a.mathDelimiters === b.mathDelimiters &&
+    a.hardBreaks === b.hardBreaks &&
+    a.codeCopy === b.codeCopy
+  );
+}
+
+const MAX_PARSE_CACHE = 256;
+const MAX_PARSE_CACHE_TEXT = 200_000;
+
 /** The renderer made of react-markdown and its remark/rehype plugins (GFM,
  * maths, and strict HTML parsing + sanitization). */
 export function markdownBody(
@@ -457,7 +532,36 @@ export function markdownBody(
   remarkPlugins: NonNullable<Options['remarkPlugins']>,
   rehypePlugins: NonNullable<Options['rehypePlugins']>,
 ) {
-  return function MarkdownBody({
+  const hardBreakPlugins = [...remarkPlugins, remarkHardBreaks];
+  const parseCache = new Map<string, ReactNode>();
+
+  function renderCached(body: string, useHardBreaks: boolean): ReactNode {
+    const key = `${useHardBreaks ? '1' : '0'}\0${body}`;
+    const hit = parseCache.get(key);
+    if (hit !== undefined) {
+      parseCache.delete(key);
+      parseCache.set(key, hit);
+      return hit;
+    }
+    const element = Renderer({
+      remarkPlugins: useHardBreaks ? hardBreakPlugins : remarkPlugins,
+      rehypePlugins,
+      remarkRehypeOptions: REMARK_REHYPE_OPTIONS,
+      components: COMPONENTS,
+      urlTransform,
+      children: body,
+    });
+    if (body.length <= MAX_PARSE_CACHE_TEXT) {
+      if (parseCache.size >= MAX_PARSE_CACHE) {
+        const oldest = parseCache.keys().next().value;
+        if (oldest !== undefined) parseCache.delete(oldest);
+      }
+      parseCache.set(key, element);
+    }
+    return element;
+  }
+
+  return memo(function MarkdownBody({
     text,
     variant = 'document',
     base,
@@ -478,14 +582,15 @@ export function markdownBody(
       const raw = fm ? fm.body : text;
       return useMathDelimiters ? displayMath(raw) : raw;
     }, [fm, text, useMathDelimiters]);
-    const activeRemarkPlugins = useMemo(() => (useHardBreaks ? [...remarkPlugins, remarkHardBreaks] : remarkPlugins), [useHardBreaks]);
-    // Recreate components when body changes so deduplicated heading slugs reset cleanly.
-    const comps = useMemo(
-      () => components({ base, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy }),
-      [body, base?.m, base?.dir, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy],
+    // Reset deduplicated heading slugs whenever body changes without recreating component types.
+    const slugs = useMemo<SlugTracker>(() => ({ seenOffsets: new Map(), slugCounts: new Map() }), [body]);
+    const ctx = useMemo<MarkdownContextValue>(
+      () => ({ base, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs }),
+      [base?.m, base?.dir, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs],
     );
+    const rendered = useMemo(() => renderCached(body, useHardBreaks), [body, useHardBreaks]);
     return (
-      <>
+      <MarkdownContext.Provider value={ctx}>
         {fm && (
           <dl className="md-frontmatter">
             {fm.entries.map(([k, v], i) => (
@@ -496,16 +601,8 @@ export function markdownBody(
             ))}
           </dl>
         )}
-        <Renderer
-          remarkPlugins={activeRemarkPlugins}
-          rehypePlugins={rehypePlugins}
-          remarkRehypeOptions={REMARK_REHYPE_OPTIONS}
-          components={comps}
-          urlTransform={urlTransform}
-        >
-          {body}
-        </Renderer>
-      </>
+        {rendered}
+      </MarkdownContext.Provider>
     );
-  };
+  }, sameMarkdownBodyProps);
 }

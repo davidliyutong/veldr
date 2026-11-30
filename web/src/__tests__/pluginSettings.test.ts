@@ -132,7 +132,7 @@ describe("plugins' settings pages", () => {
     expect(host.querySelector('.plugins-page [data-plugin="git"] .plugin-settings')).toBeNull();
     await act(async () => open.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('usage.title'));
-    expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
+    await vi.waitFor(() => expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull());
     const header = host.querySelector<HTMLElement>('.plugin-header[data-plugin="usage"]')!;
     expect(header.querySelector('.plugin-off')).toBeNull();
     await act(async () => header.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());

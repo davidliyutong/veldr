@@ -6,9 +6,9 @@
 // chunks hold no module of the app and ship without source maps
 // (vite.config.ts).
 
-import { lazy, Suspense } from 'react';
+import { lazy, memo, Suspense } from 'react';
 import type { MarkdownBase } from './links';
-import { markdownBody, type MarkdownVariant } from './MarkdownBody';
+import { markdownBody, sameMarkdownBodyProps, type MarkdownVariant } from './MarkdownBody';
 import { safeHtmlPlugins } from './sanitize';
 import './markdown.css';
 
@@ -58,39 +58,42 @@ export interface MarkdownProps {
   className?: string;
 }
 
-export function Markdown({
-  text,
-  variant = 'document',
-  base,
-  onOpenPath,
-  resolveImage,
-  resolveLink,
-  frontmatter,
-  headingAnchors,
-  mathDelimiters,
-  hardBreaks,
-  codeCopy,
-  className,
-}: MarkdownProps) {
-  const variantClass = variant === 'compact' ? 'markdown-compact' : 'markdown-document';
-  const rootClass = className ? `markdown ${variantClass} ${className}` : `markdown ${variantClass}`;
-  return (
-    <div className={rootClass}>
-      <Suspense fallback={<pre className="markdown-plain">{text}</pre>}>
-        <MarkdownBody
-          text={text}
-          variant={variant}
-          base={base}
-          onOpenPath={onOpenPath}
-          resolveImage={resolveImage}
-          resolveLink={resolveLink}
-          frontmatter={frontmatter}
-          headingAnchors={headingAnchors}
-          mathDelimiters={mathDelimiters}
-          hardBreaks={hardBreaks}
-          codeCopy={codeCopy}
-        />
-      </Suspense>
-    </div>
-  );
-}
+export const Markdown = memo(
+  function Markdown({
+    text,
+    variant = 'document',
+    base,
+    onOpenPath,
+    resolveImage,
+    resolveLink,
+    frontmatter,
+    headingAnchors,
+    mathDelimiters,
+    hardBreaks,
+    codeCopy,
+    className,
+  }: MarkdownProps) {
+    const variantClass = variant === 'compact' ? 'markdown-compact' : 'markdown-document';
+    const rootClass = className ? `markdown ${variantClass} ${className}` : `markdown ${variantClass}`;
+    return (
+      <div className={rootClass}>
+        <Suspense fallback={<pre className="markdown-plain">{text}</pre>}>
+          <MarkdownBody
+            text={text}
+            variant={variant}
+            base={base}
+            onOpenPath={onOpenPath}
+            resolveImage={resolveImage}
+            resolveLink={resolveLink}
+            frontmatter={frontmatter}
+            headingAnchors={headingAnchors}
+            mathDelimiters={mathDelimiters}
+            hardBreaks={hardBreaks}
+            codeCopy={codeCopy}
+          />
+        </Suspense>
+      </div>
+    );
+  },
+  (a, b) => a.className === b.className && sameMarkdownBodyProps(a, b),
+);

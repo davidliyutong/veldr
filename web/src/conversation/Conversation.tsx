@@ -4,11 +4,13 @@
 // agent at the places it asked, an active background tasks bar, and a
 // composer (Composer.tsx) that hands the user's messages and commands to
 // the source.
-// The list draws the last SHOWN_ITEMS items; earlier ones, and then the
-// source's earlier pages, come on request. Stored events are drawn as they
-// come; live increments (text as the agent writes it) at most once a frame.
+// The list virtualizes items to viewport + overscan (with ResizeObserver
+// height caching and startTransition scroll updates); earlier/later pages from
+// the source load on demand. Stored events are drawn as they come; live
+// increments at most once a frame; hidden panes pause flushing and catch up in
+// one commit when shown again.
 
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { startTransition, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { ArrowDown, MessagesSquare } from 'lucide-react';
 import { t } from '../i18n';
 import type { MarkdownBase } from '../markdown/links';
@@ -28,14 +30,27 @@ import {
   take,
   waitingItems,
   type Conversation as State,
+  type QueuedMessage,
   type SourceEvent,
 } from './model';
 import { answeredOf, AnsweringContext, TimelineActionsContext, type Answering, type ItemContext, type TimelineActions } from './parts';
 import { clearSavedScrolls, deleteSavedScroll, getSavedScroll, setSavedScroll, type SavedScrollState } from './scrollState';
 import type { BackgroundTask, ChatSource, ConversationExtras, WindowState } from './source';
+import {
+  buildVirtualLayout,
+  computeVirtualRange,
+  DEFAULT_VIEWPORT_H,
+  estimateItemHeight,
+  rangeAroundIndex,
+  sameRange,
+  type VirtualLayout,
+  type VirtualRange,
+} from './virtual';
 import './conversation.css';
 
 export { clearSavedScrolls, type SavedScrollState };
+
+const EMPTY_QUEUED: readonly QueuedMessage[] = [];
 
 /** What a parent may do with the view. */
 export interface ConversationHandle {
@@ -130,8 +145,7 @@ function applySavedScroll(el: HTMLElement, list: HTMLElement | null, saved: Save
   return el.scrollTop;
 }
 
-/** The most items the list draws at first, and how many more each "Show
- * earlier" draws. */
+/** Legacy constant retained for saved-scroll compatibility. */
 export const SHOWN_ITEMS = 300;
 
 /** How close to the end (CSS pixels) the list counts as at its end. */
@@ -190,13 +204,18 @@ const EMPTY: State = Object.freeze({ ...emptyConversation(), items: Object.freez
 const isLive = (ev: SourceEvent) => typeof ev === 'object' && ev !== null && (ev as { live?: unknown }).live === true;
 
 /** The conversation of a source, taken a batch of events at a time: stored
- * events at once (a microtask), live increments at the next frame; onTaken
- * hears of a batch that put items before the others or started over,
- * before it is drawn. */
-function useConversation(source: ChatSource, onTaken: (what: Taken) => void) {
+ * events at once (a microtask), live increments at the next frame; when
+ * hidden (`isShown === false`), incoming events queue without re-rendering and
+ * flush together in a single commit when shown again. `onTaken` hears of a
+ * batch that put items before the others or started over, before it is drawn. */
+function useConversation(source: ChatSource, isShown: boolean, onTaken: (what: Taken) => void) {
   const state = useRef<State>(EMPTY);
   const [shown, setShown] = useState({ source, conv: EMPTY });
   const taken = useRef(onTaken);
+  const visible = useRef(isShown);
+  visible.current = isShown;
+  const flushNow = useRef<(() => void) | undefined>(undefined);
+  const cancelPending = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     taken.current = onTaken;
   });
@@ -208,14 +227,18 @@ function useConversation(source: ChatSource, onTaken: (what: Taken) => void) {
     let frame: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     state.current = EMPTY;
-    // The events a source gives at once (a page, a frame's increments) are
-    // reduced together: the list is copied once for them and drawn once.
-    const flush = () => {
+    const cancel = () => {
       micro = false;
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
       frame = timer = undefined;
-      if (!live || !queue.length) return;
+    };
+    // The events a source gives at once (a page, a frame's increments, or all
+    // events queued while the pane was hidden) are reduced together: the list
+    // is copied once for them and drawn once.
+    const flush = () => {
+      cancel();
+      if (!live || !queue.length || !visible.current) return;
       const batch = queue;
       queue = [];
       const cur = state.current;
@@ -231,11 +254,13 @@ function useConversation(source: ChatSource, onTaken: (what: Taken) => void) {
       state.current = next;
       setShown({ source, conv: next });
     };
+    flushNow.current = flush;
+    cancelPending.current = cancel;
     const off = source.subscribe((ev) => {
       // An event is an object: what else a machine sent is passed over.
       if (typeof ev !== 'object' || ev === null) return;
       queue.push(ev);
-      if (initializing) return;
+      if (initializing || !visible.current) return;
       if (!isLive(ev)) {
         if (!micro) {
           micro = true;
@@ -249,17 +274,27 @@ function useConversation(source: ChatSource, onTaken: (what: Taken) => void) {
       }
     });
     initializing = false;
-    // Synchronously flush initial replay so the list renders populated on its
-    // first paint instead of flashing EMPTY and chasing the bottom across frames.
-    if (queue.length) flush();
+    // Synchronously flush initial replay when visible so the list renders
+    // populated on its first paint instead of flashing EMPTY; if mounted
+    // hidden, keep queued until shown.
+    if (queue.length && visible.current) flush();
     else setShown({ source, conv: EMPTY });
     return () => {
       live = false;
-      if (frame !== undefined) cancelAnimationFrame(frame);
-      clearTimeout(timer);
+      cancel();
+      if (flushNow.current === flush) flushNow.current = undefined;
+      if (cancelPending.current === cancel) cancelPending.current = undefined;
       off();
     };
   }, [source]);
+  useLayoutEffect(() => {
+    visible.current = isShown;
+    if (!isShown) {
+      cancelPending.current?.();
+      return;
+    }
+    flushNow.current?.();
+  }, [isShown]);
   // Until the effect has run for a new source, the old one's items are not
   // its.
   return shown.source === source ? shown.conv : EMPTY;
@@ -319,10 +354,17 @@ export function Conversation({
     el.scrollTop = el.scrollHeight;
     followed.current = true;
   };
-  /** While the user reads away from the end, the first item shown then: the
-   * items that come do not push it out of the window of items drawn. */
-  const [pinned, setPinned] = useState<string | undefined>(undefined);
-  const [limit, setLimit] = useState(() => Math.max(SHOWN_ITEMS, initialSaved?.limit ?? SHOWN_ITEMS));
+  /** Virtual window slice when browsing away from the end (updated via startTransition on scroll). */
+  const [browseRange, setBrowseRange] = useState<VirtualRange | undefined>(undefined);
+  const browseRangeRef = useRef<VirtualRange | undefined>(browseRange);
+  browseRangeRef.current = browseRange;
+  /** Measured item heights (px, including top margin) keyed by item.id, refined by ResizeObserver. */
+  const measuredRef = useRef<Map<string, number>>(new Map());
+  const measureGenRef = useRef(0);
+  const layoutCacheRef = useRef<{ items: State['items']; gen: number; layout: VirtualLayout } | undefined>(undefined);
+  const viewportHRef = useRef(DEFAULT_VIEWPORT_H);
+  const renderedRangeRef = useRef<VirtualRange>({ start: 0, end: 0 });
+  const prependGrownRef = useRef(0);
   const [earlier, setEarlier] = useState<'idle' | 'loading' | 'none'>('idle');
   const [later, setLater] = useState<'idle' | 'loading'>('idle');
   const [win, setWin] = useState<WindowState>(() => ({
@@ -336,8 +378,6 @@ export function Conversation({
   const shownRef = useRef(isShown);
   shownRef.current = isShown;
   const prevShown = useRef(isShown);
-  const limitRef = useRef(limit);
-  limitRef.current = limit;
   const sourceIdRef = useRef(source.id);
   sourceIdRef.current = source.id;
   const convRef = useRef<State>(EMPTY);
@@ -386,7 +426,7 @@ export function Conversation({
     const next: SavedScrollState = {
       atEnd: end,
       scrollTop: el.scrollTop,
-      limit: limitRef.current,
+      limit: Math.max(SHOWN_ITEMS, convRef.current.items.length),
       ...anchorInfo,
       ...(anchorSeq !== undefined ? { anchorSeq } : {}),
     };
@@ -399,13 +439,15 @@ export function Conversation({
     const el = scrollRef.current;
     if (el) anchor.current = el.scrollHeight - el.scrollTop;
   };
-  // An earlier page is drawn whole: the user asked for it.
-  const conv = useConversation(source, (what) => {
+  const conv = useConversation(source, isShown, (what) => {
     if ('reset' in what) {
       deleteSavedScroll(sourceIdRef.current);
       lastKnownScroll.current = undefined;
       clearRestore();
-      setLimit(SHOWN_ITEMS);
+      measuredRef.current.clear();
+      measureGenRef.current++;
+      prependGrownRef.current = 0;
+      setBrowseRange(undefined);
       setEarlier('idle');
       setLater('idle');
       atEnd.current = true;
@@ -415,16 +457,26 @@ export function Conversation({
       return;
     }
     keep();
-    if (what.grown > 0) setLimit((l) => l + what.grown);
+    if (what.grown > 0) prependGrownRef.current += what.grown;
   });
   convRef.current = conv;
+
+  const getLayout = useCallback((): VirtualLayout => {
+    const items = convRef.current.items;
+    const gen = measureGenRef.current;
+    const cached = layoutCacheRef.current;
+    if (cached && cached.items === items && cached.gen === gen) return cached.layout;
+    const layout = buildVirtualLayout(items, measuredRef.current);
+    layoutCacheRef.current = { items, gen, layout };
+    return layout;
+  }, []);
 
   // The view starts over with another source (loading any saved browsing state).
   const [shownSource, setShownSource] = useState(source);
   if (shownSource !== source) {
     const nextSaved = getSavedScroll(source.id);
     setShownSource(source);
-    setLimit(Math.max(SHOWN_ITEMS, nextSaved?.limit ?? SHOWN_ITEMS));
+    setBrowseRange(undefined);
     setEarlier('idle');
     setLater('idle');
     setAway(nextSaved ? !nextSaved.atEnd : false);
@@ -435,6 +487,10 @@ export function Conversation({
     const prev = latestSource.current;
     if (prev !== source) {
       const nextSaved = getSavedScroll(source.id);
+      measuredRef.current.clear();
+      measureGenRef.current++;
+      layoutCacheRef.current = undefined;
+      prependGrownRef.current = 0;
       atEnd.current = nextSaved ? nextSaved.atEnd : true;
       leftByUser.current = false;
       restoreRef.current = nextSaved && !nextSaved.atEnd ? nextSaved : undefined;
@@ -452,7 +508,7 @@ export function Conversation({
         const next: SavedScrollState = {
           atEnd: end,
           scrollTop: el.scrollTop,
-          limit: limitRef.current,
+          limit: Math.max(SHOWN_ITEMS, convRef.current.items.length),
           ...anchorInfo,
           ...(anchorSeq !== undefined ? { anchorSeq } : {}),
         };
@@ -596,7 +652,17 @@ export function Conversation({
   );
 
   const activeTasks = useMemo(() => activeBackgroundTasks(conv, kind), [conv, kind]);
-  const delivered = useCallback((clientId: string) => hasClientMessage(conv, clientId), [conv]);
+  const deliveredIdsKey = useMemo(() => {
+    const ids: string[] = [];
+    for (const it of conv.items) if (it.id.startsWith('message:user:c:')) ids.push(it.id);
+    for (const q of conv.queued ?? EMPTY_QUEUED) if (q.clientId) ids.push(`q:${q.clientId}`);
+    return ids.join('\n');
+  }, [conv.items, conv.queued]);
+  const delivered = useCallback(
+    (clientId: string) => hasClientMessage(convRef.current, clientId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [deliveredIdsKey],
+  );
 
   useImperativeHandle(
     ref,
@@ -609,6 +675,7 @@ export function Conversation({
     leftByUser.current = false;
     atEnd.current = true;
     setAway(false);
+    setBrowseRange(undefined);
     if (winRef.current.hasLater && latestSource.current.jumpToLatest) {
       void latestSource.current.jumpToLatest();
       return;
@@ -643,6 +710,7 @@ export function Conversation({
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el || !shownRef.current || el.clientHeight === 0 || el.scrollHeight === 0) return;
+    viewportHRef.current = el.clientHeight;
     const movedUp = lastTop.current !== undefined && el.scrollTop < lastTop.current - 0.5;
     // Down by the user's move: not when the view followed the output since.
     const movedDown = lastTop.current !== undefined && el.scrollTop > lastTop.current + 0.5 && !followed.current;
@@ -667,16 +735,22 @@ export function Conversation({
     setAway(!end);
     recordScroll(el, end);
 
+    const n = convRef.current.items.length;
+    const curLayout = getLayout();
+    const nextRange = computeVirtualRange(curLayout.offsets, n, el.scrollTop, el.clientHeight, end);
+    if (end) {
+      if (browseRangeRef.current !== undefined) setBrowseRange(undefined);
+    } else if (!browseRangeRef.current || !sameRange(nextRange, browseRangeRef.current)) {
+      startTransition(() => setBrowseRange(nextRange));
+    }
+
     // Auto-load on demand when scrolling near top or bottom of a windowed log.
     if (movedUp && el.scrollTop < AUTO_LOAD_MARGIN) {
-      if (hiddenRef.current > 0) {
-        keep();
-        setLimit((l) => l + SHOWN_ITEMS);
-      } else if (source.loadEarlier && winRef.current.hasEarlier && earlier === 'idle') {
+      if (nextRange.start === 0 && source.loadEarlier && winRef.current.hasEarlier && earlier === 'idle') {
         loadEarlier();
       }
     } else if (movedDown && winRef.current.hasLater && source.loadLater && later === 'idle') {
-      if (el.scrollHeight - el.scrollTop - el.clientHeight < AUTO_LOAD_MARGIN) {
+      if (nextRange.end === n && el.scrollHeight - el.scrollTop - el.clientHeight < AUTO_LOAD_MARGIN) {
         loadLater();
       }
     }
@@ -692,6 +766,7 @@ export function Conversation({
     leftByUser.current = true;
     if (!atEnd.current) return;
     atEnd.current = false;
+    setBrowseRange(renderedRangeRef.current);
     setAway(true);
   };
   const onWheel = (e: React.WheelEvent) => {
@@ -712,22 +787,36 @@ export function Conversation({
     touchY.current = y;
   };
 
-  // The window of items drawn: the last `limit`, but while the user reads
-  // away from the end not past the item first shown then, which new items
-  // would otherwise push out from under the reader.
-  const pinnedAt = pinned === undefined ? -1 : conv.items.findIndex((it) => it.id === pinned);
-  const trimmed = Math.max(0, conv.items.length - limit);
-  const hidden = pinnedAt >= 0 ? Math.min(trimmed, pinnedAt) : trimmed;
-  const hiddenRef = useRef(hidden);
-  hiddenRef.current = hidden;
-  const visibleItems = hidden ? conv.items.slice(hidden) : conv.items;
-  const firstShown = visibleItems[0]?.id;
-  useLayoutEffect(() => {
-    // Away from the end the first item shown stays (earlier ones shown since
-    // move it up); at the end the window follows the newest again.
-    const next = away ? firstShown : undefined;
-    if (next !== pinned) setPinned(next);
-  }, [away, firstShown, pinned]);
+  // Virtualized window: O(viewport) items mounted with spacers holding the
+  // vertical footprint of unmounted items above and below. While following the
+  // end (`!away && !win.hasLater`), the window tracks the tail directly during
+  // render with no extra state commit; while browsing away, `browseRange` holds
+  // the viewport slice updated via `startTransition` on scroll.
+  const layout = getLayout();
+  const itemCount = conv.items.length;
+  let range: VirtualRange;
+  if (itemCount === 0) {
+    range = { start: 0, end: 0 };
+  } else if (!away && !win.hasLater && !browseRange) {
+    range = computeVirtualRange(layout.offsets, itemCount, 0, viewportHRef.current, true);
+  } else if (browseRange) {
+    const start = Math.max(0, Math.min(browseRange.start, itemCount));
+    const end = Math.max(start, Math.min(browseRange.end, itemCount));
+    range = { start, end };
+  } else if (restoreRef.current) {
+    const saved = restoreRef.current;
+    const anchorIdx = saved.anchorItemId ? conv.items.findIndex((it) => it.id === saved.anchorItemId) : -1;
+    range =
+      anchorIdx >= 0
+        ? rangeAroundIndex(layout.offsets, itemCount, anchorIdx, viewportHRef.current)
+        : computeVirtualRange(layout.offsets, itemCount, saved.scrollTop, viewportHRef.current, false);
+  } else {
+    range = computeVirtualRange(layout.offsets, itemCount, scrollRef.current?.scrollTop ?? 0, viewportHRef.current, false);
+  }
+  renderedRangeRef.current = range;
+  const visibleItems = range.start === 0 && range.end === itemCount ? conv.items : conv.items.slice(range.start, range.end);
+  const topSpacer = layout.offsets[range.start] ?? 0;
+  const bottomSpacer = Math.max(0, layout.totalHeight - (layout.offsets[range.end] ?? layout.totalHeight));
 
   const focusReveal = useCallback(() => {
     if (!shownRef.current) return;
@@ -742,15 +831,30 @@ export function Conversation({
     target.focus();
   }, []);
 
-  /** Shows and focuses an item in the timeline, expanding hidden items if needed. */
+  /** Shows and focuses an item in the timeline, mounting its virtual window slice if needed. */
   const jumpToItem = useCallback(
     (id: string) => {
-      const at = conv.items.findIndex((it) => it.id === id);
-      if (at >= 0 && at < hidden) setLimit(conv.items.length - at);
+      const items = convRef.current.items;
+      const at = items.findIndex((it) => it.id === id);
+      if (at >= 0) {
+        const cur = renderedRangeRef.current;
+        if (at < cur.start || at >= cur.end) {
+          const curLayout = getLayout();
+          const el = scrollRef.current;
+          const vh = el && el.clientHeight > 0 ? el.clientHeight : viewportHRef.current;
+          const next = rangeAroundIndex(curLayout.offsets, items.length, at, vh);
+          const targetTop = Math.max(0, curLayout.offsets[at] - vh / 3);
+          const nearEnd = !winRef.current.hasLater && next.end === items.length && curLayout.totalHeight - targetTop - vh <= END_SLACK;
+          atEnd.current = nearEnd;
+          setAway(!nearEnd);
+          setBrowseRange(nearEnd ? undefined : next);
+          if (el) el.scrollTop = targetTop;
+        }
+      }
       reveal.current = id;
       focusReveal();
     },
-    [conv.items, hidden, focusReveal],
+    [getLayout, focusReveal],
   );
 
   // External rewind request from the pane header turn picker: reveal the turn
@@ -765,12 +869,105 @@ export function Conversation({
     setRewindTarget(rewindRequest);
   }, [rewindRequest, canRewind, conv.items, clearRestore, jumpToItem]);
 
+  const waitingSetsRef = useRef({ blockingSet, waitingSet });
+  waitingSetsRef.current = { blockingSet, waitingSet };
+  const jumpToItemRef = useRef(jumpToItem);
+  jumpToItemRef.current = jumpToItem;
+
   /** Shows the card that waits for the user, and gives it the keyboard. */
-  const showWaiting = () => {
-    const id = Array.from(blockingSet).at(-1) ?? Array.from(waitingSet).at(-1);
+  const showWaiting = useCallback(() => {
+    const { blockingSet: b, waitingSet: w } = waitingSetsRef.current;
+    const id = Array.from(b).at(-1) ?? Array.from(w).at(-1);
     if (id === undefined) return;
-    jumpToItem(id);
-  };
+    jumpToItemRef.current(id);
+  }, []);
+
+  const stopTask = useCallback((taskId: string) => latest.current.source.stopTask!(taskId), []);
+  const hasConvItem = useCallback((id: string) => itemById(convRef.current, id) !== undefined, []);
+
+  // Measure mounted `.conv-item[data-item]` elements via a single shared
+  // ResizeObserver so spacer heights match real rendered geometry as items
+  // scroll out of the window, without forcing extra React renders while mounted.
+  const itemObserverRef = useRef<ResizeObserver | undefined>(undefined);
+  const observedElsRef = useRef<Set<Element>>(new Set());
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const el = scrollRef.current;
+      const viewTop = el && el.clientHeight > 0 ? el.getBoundingClientRect().top : 0;
+      let scrollAdjust = 0;
+      for (const entry of entries) {
+        const node = entry.target as HTMLElement;
+        const id = node.getAttribute('data-item');
+        if (!id) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.height <= 0) continue;
+        const mt = parseFloat(getComputedStyle(node).marginTop) || 0;
+        const h = rect.height + mt;
+        const prev = measuredRef.current.get(id);
+        const item = itemById(convRef.current, id);
+        const oldH = prev ?? (item ? estimateItemHeight(item) : h);
+        if (prev === undefined || Math.abs(h - prev) >= 1) {
+          measuredRef.current.set(id, h);
+          measureGenRef.current++;
+          if (el && !atEnd.current && shownRef.current && el.clientHeight > 0 && rect.bottom <= viewTop + 1) {
+            scrollAdjust += h - oldH;
+          }
+        }
+      }
+      if (scrollAdjust !== 0 && el && !atEnd.current && shownRef.current && !restoreRef.current) {
+        el.scrollTop = Math.max(0, el.scrollTop + scrollAdjust);
+      }
+    });
+    itemObserverRef.current = ro;
+    const observed = observedElsRef.current;
+    return () => {
+      ro.disconnect();
+      observed.clear();
+      if (itemObserverRef.current === ro) itemObserverRef.current = undefined;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const ro = itemObserverRef.current;
+    const observed = observedElsRef.current;
+    if (!list) return;
+    const nextEls = new Set<Element>();
+    const el = scrollRef.current;
+    const canMeasure = !!el && shownRef.current && el.clientHeight > 0;
+    const kids = list.children;
+    for (let i = 0; i < kids.length; i++) {
+      const node = kids[i] as HTMLElement;
+      const id = node.getAttribute('data-item');
+      if (!id) continue;
+      nextEls.add(node);
+      if (ro && !observed.has(node)) {
+        ro.observe(node);
+        observed.add(node);
+      }
+      if (canMeasure) {
+        const rect = node.getBoundingClientRect();
+        if (rect.height > 0) {
+          const mt = parseFloat(getComputedStyle(node).marginTop) || 0;
+          const h = rect.height + mt;
+          const prev = measuredRef.current.get(id);
+          if (prev === undefined || Math.abs(h - prev) >= 1) {
+            measuredRef.current.set(id, h);
+            measureGenRef.current++;
+          }
+        }
+      }
+    }
+    if (ro) {
+      for (const prevEl of observed) {
+        if (!nextEls.has(prevEl)) {
+          ro.unobserve(prevEl);
+          observed.delete(prevEl);
+        }
+      }
+    }
+  }, [range.start, range.end, conv.items]);
 
   // When a kept pane becomes visible again, synchronously restore its scroll
   // position before paint so returning to an active or paused chat never animates
@@ -785,6 +982,7 @@ export function Conversation({
     if (!isShown || wasShown) return;
     const el = scrollRef.current;
     if (el) {
+      if (el.clientHeight > 0) viewportHRef.current = el.clientHeight;
       if (atEnd.current && !winRef.current.hasLater) {
         follow(el);
       } else if (lastKnownScroll.current) {
@@ -802,9 +1000,17 @@ export function Conversation({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || !shownRef.current) return;
+    if (el.clientHeight > 0) viewportHRef.current = el.clientHeight;
     if (anchor.current !== undefined) {
-      el.scrollTop = el.scrollHeight - anchor.current;
+      const grown = prependGrownRef.current;
+      prependGrownRef.current = 0;
+      if (el.scrollHeight > 0) el.scrollTop = Math.max(0, el.scrollHeight - anchor.current);
       anchor.current = undefined;
+      if (grown > 0 && !atEnd.current && el.scrollHeight > 0 && el.scrollTop > 0) {
+        const curLayout = getLayout();
+        const next = computeVirtualRange(curLayout.offsets, conv.items.length, el.scrollTop, el.clientHeight, false);
+        if (!browseRangeRef.current || !sameRange(next, browseRangeRef.current)) setBrowseRange(next);
+      }
     } else if (restoreRef.current && conv.items.length > 0) {
       applyRestore();
       armSettle();
@@ -812,7 +1018,12 @@ export function Conversation({
       follow(el);
     }
     focusReveal();
-  }, [conv, limit, applyRestore, armSettle, focusReveal]);
+  }, [conv, getLayout, applyRestore, armSettle, focusReveal]);
+
+  // Focus any pending reveal once a programmatic browseRange jump mounts the target item.
+  useLayoutEffect(() => {
+    if (reveal.current) focusReveal();
+  }, [browseRange, focusReveal]);
 
   // What grows after it is drawn (Markdown, formulas and code as their
   // renderers load, a tool call opened, the pane resized) keeps the list at
@@ -823,6 +1034,16 @@ export function Conversation({
     if (!el || !list || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
       if (!shownRef.current || el.clientHeight === 0 || el.scrollHeight === 0) return;
+      if (el.clientHeight !== viewportHRef.current) {
+        viewportHRef.current = el.clientHeight;
+        if (!atEnd.current) {
+          const curLayout = getLayout();
+          const next = computeVirtualRange(curLayout.offsets, convRef.current.items.length, el.scrollTop, el.clientHeight, false);
+          if (!browseRangeRef.current || !sameRange(next, browseRangeRef.current)) {
+            startTransition(() => setBrowseRange(next));
+          }
+        }
+      }
       if (restoreRef.current) {
         applyRestore();
         armSettle();
@@ -833,7 +1054,7 @@ export function Conversation({
     ro.observe(list);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [applyRestore, armSettle]);
+  }, [getLayout, applyRestore, armSettle]);
 
   // What is read out: that the agent waits for an answer, else its last
   // message once it is whole.
@@ -872,29 +1093,17 @@ export function Conversation({
           onKeyDown={clearRestore}
         >
           <div ref={listRef} className="conv-list">
-            {conv.items.length > 0 && (hidden > 0 || (source.loadEarlier && win.hasEarlier && earlier !== 'none')) && (
+            {conv.items.length > 0 && range.start === 0 && source.loadEarlier && win.hasEarlier && earlier !== 'none' && (
               <div className="conv-earlier">
-                {hidden > 0 ? (
-                  <button
-                    type="button"
-                    className="ghost sm"
-                    onClick={() => {
-                      keep();
-                      setLimit((l) => l + SHOWN_ITEMS);
-                    }}
-                  >
-                    {t('conversation.loadEarlier')}
-                  </button>
-                ) : (
-                  <button type="button" className="ghost sm" disabled={earlier === 'loading'} onClick={loadEarlier}>
-                    {earlier === 'loading' ? t('conversation.loadingEarlier') : t('conversation.loadEarlier')}
-                  </button>
-                )}
+                <button type="button" className="ghost sm" disabled={earlier === 'loading'} onClick={loadEarlier}>
+                  {earlier === 'loading' ? t('conversation.loadingEarlier') : t('conversation.loadEarlier')}
+                </button>
               </div>
             )}
-            {conv.items.length > 0 && conv.unknown > 0 && hidden === 0 && (
+            {conv.items.length > 0 && conv.unknown > 0 && range.start === 0 && (
               <div className="conv-unknown">{t('conversation.unknown', { n: conv.unknown })}</div>
             )}
+            {topSpacer > 0 && <div className="conv-spacer conv-spacer-top" style={{ height: topSpacer }} aria-hidden="true" />}
             <AnsweringContext.Provider value={answering}>
               <TimelineActionsContext.Provider value={timelineActions}>
                 {visibleItems.map((it) => (
@@ -902,7 +1111,8 @@ export function Conversation({
                 ))}
               </TimelineActionsContext.Provider>
             </AnsweringContext.Provider>
-            {conv.items.length > 0 && win.hasLater && source.loadLater && (
+            {bottomSpacer > 0 && <div className="conv-spacer conv-spacer-bottom" style={{ height: bottomSpacer }} aria-hidden="true" />}
+            {conv.items.length > 0 && range.end === itemCount && win.hasLater && source.loadLater && (
               <div className="conv-later">
                 <button type="button" className="ghost sm" disabled={later === 'loading'} onClick={loadLater}>
                   {later === 'loading' ? t('conversation.loadingLater') : t('conversation.loadLater')}
@@ -945,9 +1155,9 @@ export function Conversation({
         agent={agent}
         viewOnly={viewOnly}
         canStop={canStopTask}
-        onStopTask={canStopTask ? (taskId) => latest.current.source.stopTask!(taskId) : undefined}
+        onStopTask={canStopTask ? stopTask : undefined}
         onJumpToItem={jumpToItem}
-        hasItem={(id) => itemById(conv, id) !== undefined}
+        hasItem={hasConvItem}
       />
       <Composer
         key={sourceKey(source)}
@@ -962,7 +1172,7 @@ export function Conversation({
         compactOptions={compactOptions}
         chat={conv.chat}
         usage={conv.usage}
-        queued={conv.queued ?? []}
+        queued={conv.queued ?? EMPTY_QUEUED}
         working={working}
         waiting={waiting}
         state={state}

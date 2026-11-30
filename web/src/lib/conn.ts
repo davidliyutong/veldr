@@ -48,6 +48,11 @@ class Conn {
   // Messages sent while disconnected, sent once connected.
   private queue: string[] = [];
   private queuedLength = 0;
+  // Incoming messages queued and dispatched once per animation frame so bursts
+  // coalesce into a single React commit.
+  private incoming: Record<string, unknown>[] = [];
+  private flushRaf?: number;
+  private flushTimer?: ReturnType<typeof setTimeout>;
   private theme?: string;
   // When the user last used the page (opening it counts) and when the hub
   // was last told; the hub lets the most recently used page play sounds.
@@ -80,6 +85,7 @@ class Conn {
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      this.flushIncoming();
       if (openedAt !== undefined && performance.now() - openedAt >= RETRY_RESET_MS) this.backoff = BACKOFF_MIN_MS;
       const was = this.connected;
       this.connected = false;
@@ -95,37 +101,69 @@ class Conn {
 
   private onMessage(e: MessageEvent) {
     if (typeof e.data !== 'string') return;
-    const m = JSON.parse(e.data);
+    const m = JSON.parse(e.data) as Record<string, unknown>;
+    this.incoming.push(m);
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush() {
+    if (this.flushRaf !== undefined || this.flushTimer !== undefined) return;
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    if (!hidden && typeof requestAnimationFrame === 'function') {
+      this.flushRaf = requestAnimationFrame(() => this.flushIncoming());
+      // Fallback if the page hides before the next animation frame fires.
+      this.flushTimer = setTimeout(() => this.flushIncoming(), 100);
+    } else {
+      this.flushTimer = setTimeout(() => this.flushIncoming(), 16);
+    }
+  }
+
+  /** Flushes any queued incoming /ws messages synchronously. */
+  flushIncoming() {
+    if (this.flushRaf !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.flushRaf);
+      this.flushRaf = undefined;
+    }
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (!this.incoming.length) return;
+    const batch = this.incoming.splice(0);
+    for (const m of batch) this.dispatch(m);
+  }
+
+  private dispatch(m: Record<string, unknown>) {
     switch (m.t) {
       case 'machines':
-        this.listener?.onMachines(m.list);
+        this.listener?.onMachines(m.list as MachineState[]);
         break;
       case 'machine':
-        this.listener?.onMachine(m.state);
+        this.listener?.onMachine(m.state as MachineState);
         break;
       case 'agent':
-        this.listener?.onAgent(m.m, m.data, m.sound === true);
+        this.listener?.onAgent(m.m as string, m.data as AgentStatusEvent, m.sound === true);
         break;
       case 'bridge.send':
-        this.listener?.onBridgeSend(m.m, m.text, text(m.window), strings(m.folders));
+        this.listener?.onBridgeSend(m.m as string, m.text as string, text(m.window), strings(m.folders));
         break;
       case 'bridge.download':
-        this.listener?.onBridgeDownload(m.m, m.paths, text(m.window));
+        this.listener?.onBridgeDownload(m.m as string, m.paths as string[], text(m.window));
         break;
       case 'bridge.focus':
-        if (text(m.window)) this.listener?.onBridgeFocus(m.m, m.window, strings(m.folders));
+        if (text(m.window)) this.listener?.onBridgeFocus(m.m as string, m.window as string, strings(m.folders));
         break;
       case 'bridge.close':
-        if (text(m.window)) this.listener?.onBridgeClose?.(m.m, m.window, strings(m.folders));
+        if (text(m.window)) this.listener?.onBridgeClose?.(m.m as string, m.window as string, strings(m.folders));
         break;
       case 'bridge.leave':
-        if (text(m.window)) this.listener?.onBridgeLeave?.(m.m, m.window, strings(m.folders));
+        if (text(m.window)) this.listener?.onBridgeLeave?.(m.m as string, m.window as string, strings(m.folders));
         break;
       case 'download':
-        this.listener?.onDownload(m);
+        this.listener?.onDownload(m as unknown as DownloadEvent);
         break;
       case 'gui':
-        this.listener?.onGui(m.state);
+        this.listener?.onGui(m.state as GuiState);
         break;
       case 'settings':
         this.listener?.onSettings?.(m);
@@ -134,7 +172,7 @@ class Conn {
         this.listener?.onKeybindings?.(m);
         break;
       case 'plugin':
-        if (text(m.plugin)) this.listener?.onPlugin?.(m.plugin, typeof m.m === 'string' ? m.m : '', m.data);
+        if (text(m.plugin)) this.listener?.onPlugin?.(m.plugin as string, typeof m.m === 'string' ? m.m : '', m.data);
         break;
     }
   }

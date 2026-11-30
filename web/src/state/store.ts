@@ -287,6 +287,7 @@ export const useStore = create<UIState>((set, get) => ({
   },
   setSidebarWidth: (w) => {
     const width = Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, w)));
+    if (width === get().sidebarWidth) return;
     savePref('sidebarWidth', width);
     set({ sidebarWidth: width });
   },
@@ -297,6 +298,7 @@ export const useStore = create<UIState>((set, get) => ({
   },
   setPanelWidth: (w) => {
     const width = Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
+    if (width === get().panelWidth) return;
     savePref('panelWidth', width);
     set({ panelWidth: width });
   },

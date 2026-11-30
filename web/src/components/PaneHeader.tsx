@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { Eye } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
@@ -80,14 +80,14 @@ function onHeaderKey(e: React.KeyboardEvent<HTMLElement>, m: string, pane: strin
  * keyboard), dragging it moves the pane, its menu has the pane's commands.
  * It is a toolbar, one stop of the Tab key (onHeaderKey); the keyboard on
  * it makes its pane the focused one, the pane's own keyboard staying put. */
-export function PaneHeader({ m, pane, leaf, ws, focused, zoomed }: Props) {
+export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused, zoomed }: Props) {
   const viewOnly = useStore((s) => s.viewOnly);
   const home = useStore((s) => s.machines[m]?.info?.home);
   const machine = useStore((s) => s.machines[m]?.label ?? m);
   // The terminal's record, for its title, agent and folder.
-  useTerms((s) => (L.isTerminalLeaf(leaf) ? s.machines[m]?.terminals[pane] : undefined));
+  const record = useTerms((s) => (L.isTerminalLeaf(leaf) ? s.machines[m]?.terminals[pane] : undefined));
   useActivePlugins();
-  const title = paneTitle(m, leaf, pane);
+  const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : paneTitle(m, leaf, pane);
   const ref = useRef<HTMLDivElement>(null);
   const onRename = viewOnly
     ? undefined
@@ -160,7 +160,7 @@ export function PaneHeader({ m, pane, leaf, ws, focused, zoomed }: Props) {
       <PaneActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} />
     </div>
   );
-}
+});
 
 /** A terminal's state, title (renamed by a double click), agent and folder. */
 function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; home?: string }) {

@@ -31,6 +31,9 @@ export class Viewer {
   needKey = false;
   /** When a key frame was last asked for it (ms). */
   keyAsked = -Infinity;
+  /** True while the viewer's browser tab or pane is hidden: receives no frames
+   * and does not keep machine-side encoding running. */
+  paused = false;
 
   constructor(send: ViewerSend, codecs: readonly string[] = []) {
     this.send = send;

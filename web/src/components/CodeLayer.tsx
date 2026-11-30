@@ -2,7 +2,7 @@
 // per page) and the body of each VS Code pane on screen (CodeSlot), which
 // the layer places its iframe over. See codeFrames.ts.
 
-import { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { Power } from 'lucide-react';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
@@ -82,7 +82,7 @@ export function useCodeOff(m: string): CodeOff | undefined {
 }
 
 /** The iframes of the VS Code panes, over the panes; once per page. */
-export function CodeLayer() {
+export const CodeLayer = memo(function CodeLayer() {
   const frames = useFrames((s) => s.frames);
   const shown = useFrames((s) => s.shown);
   const stopped = useFrames((s) => s.stopped);
@@ -136,7 +136,7 @@ export function CodeLayer() {
       ))}
     </div>
   );
-}
+});
 
 function CodeFrame({ k, frame }: { k: string; frame: Frame }) {
   const ref = useRef<HTMLIFrameElement>(null);
@@ -157,7 +157,7 @@ function CodeFrame({ k, frame }: { k: string; frame: Frame }) {
 
 /** The body of a VS Code pane on screen: the layer places the pane's
  * window over it, or it says why there is none. */
-export function CodeSlot({ m, pane, view }: { m: string; pane: string; view: L.CodeView }) {
+export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; pane: string; view: L.CodeView }) {
   const ref = useRef<HTMLDivElement>(null);
   const off = useCodeOff(m);
   const k = frameKey(m, view.id);
@@ -171,7 +171,7 @@ export function CodeSlot({ m, pane, view }: { m: string; pane: string; view: L.C
       {off && <CodeOffNote m={m} off={off} />}
     </div>
   );
-}
+});
 
 function CodeOffNote({ m, off }: { m: string; off: CodeOff }) {
   const label = useStore((s) => s.machines[m]?.label ?? m);

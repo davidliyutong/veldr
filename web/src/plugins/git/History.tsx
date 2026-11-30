@@ -73,7 +73,7 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
   const [files, setFiles] = useState<{ hash: string; files?: Change[]; error?: string } | undefined>(() =>
     mem.openedFiles && mem.openedFiles.hash === expanded ? mem.openedFiles : undefined,
   );
-  const scroll = useScrollView();
+  const scroll = useScrollView(0, rowH, 10);
   const list = useRef<HTMLDivElement>(null);
   const section = useRef<HTMLElement>(null);
   // The list's paging, replaced when the first page is read again: an

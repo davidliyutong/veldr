@@ -25,6 +25,22 @@ export interface Attachment {
   data: string;
   /** Its size in bytes. */
   size: number;
+  /** Optional local Blob for zero-copy object URL thumbnails (never sent on wire). */
+  blob?: Blob;
+}
+
+/** Converts an attachment into a Blob (reusing its original File/Blob when
+ * available, or decoding its base64 bytes) for URL.createObjectURL thumbnails. */
+export function attachmentBlob(a: Attachment): Blob {
+  if (a.blob) return a.blob;
+  try {
+    const bin = atob(a.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: a.mimeType });
+  } catch {
+    return new Blob([], { type: a.mimeType });
+  }
 }
 
 /** Why a file was not attached: not an image of a type the view takes,
@@ -53,7 +69,14 @@ export function readImage(file: File): Promise<Attachment> {
       const url = typeof r.result === 'string' ? r.result : '';
       const comma = url.indexOf(',');
       if (!url.startsWith('data:') || comma < 0) return reject(new AttachError('unreadable', file.name));
-      resolve({ id: `a${++nextId}`, name: file.name || 'image', mimeType: file.type, data: url.slice(comma + 1), size: file.size });
+      resolve({
+        id: `a${++nextId}`,
+        name: file.name || 'image',
+        mimeType: file.type,
+        data: url.slice(comma + 1),
+        size: file.size,
+        blob: file,
+      });
     };
     r.readAsDataURL(file);
   });

@@ -361,3 +361,25 @@ test('the helper learns the encoder before a stream starts', async () => {
   expect(sent.map((b) => b[4])).toEqual([In.Encoder, In.Capture]);
   expect(sent[0].subarray(5).toString()).toBe('/enc/encoder');
 });
+
+test('pause stops capture and video encoding on the machine side until resume', () => {
+  const { wm, m } = wmWith(640, 480, { tools: () => ({ bin: '/enc/encoder', kinds: ['vp8'] }) });
+  const c = testClient().c;
+  wm.clients.push(c);
+  wm.command(c, { cmd: 'watch', id: 1, codecs: ['vp8'] });
+  expect(m.watched).toBe(true);
+  const enc: Vid = { id: 42, w: 640, h: 480, kinds: ['vp8'], name: 'libvpx' };
+  m.vid = enc;
+  m.dirty = m.all();
+
+  wm.command(c, { cmd: 'pause', id: 1 });
+  expect(m.watched).toBe(false);
+  expect(m.vid).toBeNull();
+  expect(wm.retired).toContain(enc);
+  expect(wm.collect(1000)).toEqual([]);
+
+  wm.command(c, { cmd: 'resume', id: 1 });
+  expect(m.watched).toBe(true);
+  expect(m.keyWanted).toBe(true);
+  expect(wm.collect(1016).length).toBeGreaterThan(0);
+});

@@ -857,3 +857,12 @@ button.danger-text:not(:disabled) {
 .perf-facts dd {
   margin: 0;
 }
+.perf-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.perf-heading .settings-group {
+  margin-bottom: 0;
+}

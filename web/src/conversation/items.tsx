@@ -569,7 +569,7 @@ function Thought({ item, ctx }: { item: ThoughtItem; ctx: ItemContext }) {
     </>
   );
   return (
-    <div className="conv-item conv-quiet conv-thought">
+    <div className="conv-item conv-quiet conv-thought" data-item={item.id}>
       <div className="conv-row">
         {text ? (
           <button type="button" className="conv-toggle" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
@@ -593,7 +593,7 @@ const PLAN_ICONS = { pending: Circle, in_progress: CircleDot, completed: CircleC
 function Plan({ item }: { item: PlanItem }) {
   const done = item.entries.filter((e) => e.status === 'completed').length;
   return (
-    <div className="conv-item conv-plan" role="group" aria-label={t('conversation.plan')}>
+    <div className="conv-item conv-plan" data-item={item.id} role="group" aria-label={t('conversation.plan')}>
       <div className="conv-plan-head">
         <ListTodo aria-hidden />
         <span>{t('conversation.plan')}</span>
@@ -729,7 +729,7 @@ function Notice({ item, ctx }: { item: NoticeItem; ctx: ItemContext }) {
       text = item.method;
   }
   return (
-    <div className={error ? 'conv-item conv-notice error' : 'conv-item conv-notice'}>
+    <div className={error ? 'conv-item conv-notice error' : 'conv-item conv-notice'} data-item={item.id}>
       <div className="conv-notice-line">
         {command && <SquareSlash aria-hidden />}
         <span className={command ? 'conv-notice-text mono' : 'conv-notice-text'} title={text}>

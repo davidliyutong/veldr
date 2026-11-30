@@ -8,7 +8,7 @@
 // and events of shapes no parser makes.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement, createRef } from 'react';
+import { act, createElement, createRef, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   clearSavedScrolls,
@@ -940,7 +940,7 @@ const LONG_LIST_MS = 30_000;
 
 describe('the conversation view’s list', () => {
   it(
-    'draws the last items, then earlier ones, then asks the source for more',
+    'virtualizes long lists to viewport + overscan, scrolls up to earlier items, and asks the source for more',
     async () => {
       const s = new FakeSource();
       for (let i = 0; i < SHOWN_ITEMS + 10; i++) s.emit(prompt(`p${i}`));
@@ -950,17 +950,38 @@ describe('the conversation view’s list', () => {
         return (more = false);
       });
       await show(s);
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-      expect(q('.conv-user-text')?.textContent).toBe('p10');
-      await click(q('.conv-earlier button'));
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 10);
+      // Only a viewport + overscan slice mounts at the tail (far fewer than 300),
+      // with a top spacer representing unmounted earlier items.
+      const tailNodes = qa('.conv-item');
+      expect(tailNodes.length).toBeGreaterThan(0);
+      expect(tailNodes.length).toBeLessThan(60);
+      expect(q('.conv-spacer-top')).not.toBeNull();
+      expect(qa('.conv-user-text').at(-1)?.textContent).toBe(`p${SHOWN_ITEMS + 9}`);
       expect(s.loadEarlier).not.toHaveBeenCalled();
+
+      // Scrolling to the top mounts the first items and exposes the source's Load earlier button.
+      const log = q('[role="log"]')!;
+      let top = 0;
+      Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 26000 });
+      Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+      Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(qa('.conv-item').length).toBeLessThan(60);
+      expect(q('.conv-user-text')?.textContent).toBe('p0');
+      expect(q('.conv-spacer-top')).toBeNull();
+      expect(q('.conv-spacer-bottom')).not.toBeNull();
+      expect(s.loadEarlier).not.toHaveBeenCalled();
+
+      // Requesting earlier from the source prepends the older item and hides the button once exhausted.
       await click(q('.conv-earlier button'));
       await settle();
       expect(s.loadEarlier).toHaveBeenCalledTimes(1);
       expect(more).toBe(false);
+      // Re-anchor to top in jsdom where scrollHeight is mocked flat.
+      top = 0;
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
       expect(q('.conv-user-text')?.textContent).toBe('the very first');
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 11);
+      expect(qa('.conv-item').length).toBeLessThan(60);
       expect(q('.conv-earlier')).toBeNull();
     },
     LONG_LIST_MS,
@@ -1094,7 +1115,7 @@ describe('the conversation view’s list', () => {
   });
 
   it(
-    'keeps the item read away from the end drawn while items come past the window',
+    'keeps the item read away from the end mounted while new items arrive without growing DOM count',
     async () => {
       const s = new FakeSource();
       for (let i = 0; i < SHOWN_ITEMS; i++) s.emit(prompt(`p${i}`));
@@ -1107,17 +1128,61 @@ describe('the conversation view’s list', () => {
       await act(async () => void log.dispatchEvent(new Event('scroll')));
       expect(q('.conv-jump')).not.toBeNull();
       expect(q('.conv-user-text')?.textContent).toBe('p0');
+      const countBefore = qa('.conv-item').length;
+      expect(countBefore).toBeLessThan(60);
       for (let i = SHOWN_ITEMS; i < SHOWN_ITEMS + 5; i++) await emit(s, prompt(`p${i}`));
-      // The reader's item stays; the window grew instead.
+      // The reader's item stays anchored at the top and mounted DOM count stays bounded.
       expect(q('.conv-user-text')?.textContent).toBe('p0');
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 5);
-      // Back at the end the window holds the newest again.
+      expect(qa('.conv-item')).toHaveLength(countBefore);
+      // Back at the end the window holds the newest tail again.
       await click(q('.conv-jump'));
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-      expect(q('.conv-user-text')?.textContent).toBe('p5');
+      expect(qa('.conv-item').length).toBeLessThan(60);
+      expect(qa('.conv-user-text').at(-1)?.textContent).toBe(`p${SHOWN_ITEMS + 4}`);
     },
     LONG_LIST_MS,
   );
+
+  it('pauses event flushing while hidden and catches up in one commit when shown again', async () => {
+    const s = new FakeSource();
+    s.emit(prompt('initial'));
+    let commits = 0;
+    const render = async (shown: boolean) => {
+      await act(async () => {
+        root.render(
+          createElement(
+            Profiler,
+            { id: 'conv', onRender: () => void commits++ },
+            createElement(Conversation, { source: s, kind: 'claude', shown }),
+          ),
+        );
+      });
+    };
+    await render(true);
+    expect(qa('.conv-user-text').map((e) => e.textContent)).toEqual(['initial']);
+
+    // Hide the pane.
+    await render(false);
+    commits = 0;
+
+    // Stream stored and live events while hidden: zero React commits should occur.
+    await act(async () => {
+      for (let i = 0; i < 10; i++) s.emit(prompt(`queued-${i}`));
+      s.emit({ ...say('live-1'), live: true });
+      s.emit({ ...say('-2'), live: true });
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(commits).toBe(0);
+    // DOM still shows pre-hide content until shown again.
+    expect(qa('.conv-user-text').map((e) => e.textContent)).toEqual(['initial']);
+
+    // Show the pane again: catches up all queued events synchronously in one catch-up commit
+    // (1 commit for the prop change + 1 synchronous flush commit = <= 2 total).
+    await render(true);
+    expect(commits).toBeLessThanOrEqual(2);
+    expect(qa('.conv-user-text').at(-1)?.textContent).toBe('queued-9');
+    expect(host.textContent).toContain('live-1-2');
+  });
 
   it('starts over when its source starts over', async () => {
     const s = new FakeSource();

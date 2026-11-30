@@ -5,7 +5,7 @@
 // Escape hides it. Large content (diffs, editors, graphs) opens as panes,
 // and a panel itself can be a pane (panelPanes.ts): its rail button or its
 // title dragged onto the panes, or Open in Pane.
-import { useEffect } from 'react';
+import { memo, useEffect } from 'react';
 import { ArrowDown, ArrowUp, Check, SquareArrowOutUpLeft, X } from 'lucide-react';
 import { moveRailId, orderRailItems, PANEL_WIDTH, useStore } from '../state/store';
 import { usePanels } from '../plugins/registry';
@@ -30,7 +30,7 @@ export function togglePanel(id: string) {
   s.setPanel(s.panel === id ? undefined : id);
 }
 
-export function RightBar() {
+export const RightBar = memo(function RightBar() {
   const panels = usePanels();
   const id = useStore((s) => s.panel);
   const railOrder = useStore((s) => s.railOrder);
@@ -141,9 +141,9 @@ export function RightBar() {
       </nav>
     </>
   );
-}
+});
 
-function Panel({ panel }: { panel: PanelDef }) {
+const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
   const Body = panel.component;
   const viewOnly = useStore((s) => s.viewOnly);
   useEffect(() => {
@@ -187,33 +187,58 @@ function Panel({ panel }: { panel: PanelDef }) {
       </div>
     </aside>
   );
-}
+});
 
-/** The panel's left edge: dragging it sets the width (kept per browser),
- * dragging it far right hides the panel, a double click gives the default
- * width back. */
-function PanelResizer() {
-  const onPointerDown = (ev: React.PointerEvent) => {
+/** The panel's left edge: dragging updates --panel-w / --panel-px directly
+ * with zero React renders, committing width (or hiding when dragged far right)
+ * on pointerup; a double click gives the default width back. */
+const PanelResizer = memo(function PanelResizer() {
+  const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
     const s = useStore.getState();
     const start = ev.clientX;
     const startW = s.panelWidth;
     const panel = s.panel;
+    const appEl = ev.currentTarget.closest<HTMLElement>('.app');
+    let moved = false;
     document.body.classList.add('resizing');
-    const width = (e: PointerEvent) => startW - (e.clientX - start);
-    const move = (e: PointerEvent) => useStore.getState().setPanelWidth(width(e));
-    const up = (e: PointerEvent) => {
+    const rawWidth = (e: PointerEvent) => startW - (e.clientX - start);
+    const clamp = (w: number) => Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
+    const applyVar = (w: number) => {
+      if (!appEl) return;
+      appEl.style.setProperty('--panel-w', `${w}px`);
+      appEl.style.setProperty('--panel-px', `${w}px`);
+    };
+    const move = (e: PointerEvent) => {
+      moved = true;
+      applyVar(clamp(rawWidth(e)));
+    };
+    const finish = (e: PointerEvent, commit: boolean) => {
       document.body.classList.remove('resizing');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
-      if (width(e) < PANEL_WIDTH.min - 60) {
+      window.removeEventListener('pointercancel', cancel);
+      if (!moved) return;
+      if (!commit) {
+        applyVar(startW);
+        return;
+      }
+      if (rawWidth(e) < PANEL_WIDTH.min - 60) {
+        applyVar(startW);
         useStore.getState().setPanelWidth(startW);
         if (useStore.getState().panel === panel) useStore.getState().setPanel(undefined);
+        return;
       }
+      const nextW = clamp(rawWidth(e));
+      applyVar(nextW);
+      if (nextW !== startW) useStore.getState().setPanelWidth(nextW);
     };
+    const up = (e: PointerEvent) => finish(e, true);
+    const cancel = (e: PointerEvent) => finish(e, false);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
   };
   return (
     <div
@@ -225,4 +250,4 @@ function PanelResizer() {
       onDoubleClick={() => useStore.getState().setPanelWidth(PANEL_WIDTH.def)}
     />
   );
-}
+});

@@ -76,6 +76,10 @@ export class Router {
     return [...(this.viewers.get(id) ?? [])];
   }
 
+  private activeViewersOf(id: number): Viewer[] {
+    return this.viewersOf(id).filter((v) => !v.paused);
+  }
+
   private allViewers(): Viewer[] {
     return [...this.viewers.values()].flatMap((vs) => [...vs]);
   }
@@ -93,7 +97,7 @@ export class Router {
         const w = windowOf(ev.window);
         const isNew = !this.windows.has(w.id);
         // Viewers from before a reconnect.
-        if (isNew && this.viewers.get(w.id)?.size) this.d.send({ cmd: 'watch', id: w.id, codecs: this.updateCodecs(w.id) });
+        if (isNew && this.activeViewersOf(w.id).length) this.d.send({ cmd: 'watch', id: w.id, codecs: this.updateCodecs(w.id) });
         this.windows.set(w.id, w);
         text = windowEvent('window', w);
         if (isNew && w.transient) {
@@ -176,7 +180,7 @@ export class Router {
     const now = this.d.now();
     const acked = this.acked.get(h.window) ?? 0;
     let delivered = false;
-    for (const v of this.viewersOf(h.window)) {
+    for (const v of this.activeViewersOf(h.window)) {
       if (video && v.needKey && h.enc !== GUIEnc.VideoKey) {
         // Undecodable without the frames it missed.
         this.askKey(h.window, v, now);
@@ -206,11 +210,11 @@ export class Router {
     this.d.send({ cmd: 'keyframe', id });
   }
 
-  /** The video streams every viewer of window id decodes; none while the
-   * machine's windows are sent as pictures. */
+  /** The video streams every active (unpaused) viewer of window id decodes;
+   * none while the machine's windows are sent as pictures. */
   private codecsOf(id: number): string[] {
     if (!this.d.video()) return [];
-    return sharedCodecs(this.viewersOf(id).map((v) => v.codecs));
+    return sharedCodecs(this.activeViewersOf(id).map((v) => v.codecs));
   }
 
   /** Records what the viewers of window id decode, and returns it. */
@@ -223,8 +227,8 @@ export class Router {
   /** Tells the agent what the viewers of each window decode where that
    * changed (the setting gui.video changed). */
   videoChanged(): void {
-    for (const [id, vs] of this.viewers) {
-      if (!vs.size) continue;
+    for (const [id] of this.viewers) {
+      if (!this.activeViewersOf(id).length) continue;
       const old = this.codecs.get(id) ?? '';
       const c = this.updateCodecs(id);
       if (this.codecs.get(id) !== old) this.d.send({ cmd: 'codecs', id, codecs: c });
@@ -253,11 +257,11 @@ export class Router {
       v.needKey = true;
     }
     let vs = this.viewers.get(id);
-    const first = !vs?.size;
+    const hadActive = this.activeViewersOf(id).length > 0;
     if (!vs) this.viewers.set(id, (vs = new Set()));
     vs.add(v);
     // The whole window, and a key frame to start decoding with.
-    this.d.send({ cmd: first ? 'watch' : 'refresh', id, codecs: this.updateCodecs(id) });
+    if (!v.paused) this.d.send({ cmd: hadActive ? 'refresh' : 'watch', id, codecs: this.updateCodecs(id) });
     return true;
   }
 
@@ -266,6 +270,14 @@ export class Router {
     const vs = this.viewers.get(id);
     if (!vs?.delete(v)) return;
     if (vs.size > 0) {
+      const active = this.activeViewersOf(id);
+      if (active.length === 0) {
+        if (!v.paused) {
+          this.codecs.delete(id);
+          this.d.send({ cmd: 'unwatch', id });
+        }
+        return;
+      }
       // Those left may decode more.
       const old = this.codecs.get(id) ?? '';
       const c = this.updateCodecs(id);
@@ -327,6 +339,35 @@ export class Router {
           this.d.send({ cmd: 'refresh', id, codecs: this.updateCodecs(id) });
         }
         return;
+      case 'pause': {
+        if (v.paused) return;
+        v.paused = true;
+        v.sent = [];
+        v.sentBytes = 0;
+        v.stale = true;
+        v.needKey = true;
+        if (this.activeViewersOf(id).length === 0) {
+          this.codecs.delete(id);
+          this.d.send({ cmd: 'unwatch', id });
+        } else {
+          const old = this.codecs.get(id) ?? '';
+          const codecs = this.updateCodecs(id);
+          if (codecs.join(',') !== old) this.d.send({ cmd: 'codecs', id, codecs });
+        }
+        return;
+      }
+      case 'resume': {
+        if (!v.paused) return;
+        const hadActive = this.activeViewersOf(id).length > 0;
+        v.paused = false;
+        v.stale = false;
+        v.needKey = true;
+        const stream = this.video.get(id);
+        if (stream) v.send(stream);
+        const codecs = this.updateCodecs(id);
+        this.d.send({ cmd: hadActive ? 'refresh' : 'watch', id, codecs });
+        return;
+      }
       case 'control':
         // Taken at once from the hub in control, which then views.
         if (input && this.viewOnly) this.d.send({ cmd: 'control', id: 0 });

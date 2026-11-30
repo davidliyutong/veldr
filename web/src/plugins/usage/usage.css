@@ -130,6 +130,11 @@
     transform: rotate(360deg);
   }
 }
+@media (prefers-reduced-motion: reduce) {
+  .usage-refresh .spin {
+    animation: none;
+  }
+}
 
 /* ---- cards ---- */
 .usage-card {

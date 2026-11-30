@@ -1,7 +1,7 @@
 // The body of a plugin's pane (term/layout.ts PluginLeaf), drawn by the
 // plugin that made it (web/src/plugins); while that plugin is off or
 // unknown to this version the pane says so and keeps its place.
-import { useEffect, useRef, type ReactNode } from 'react';
+import { memo, useEffect, useRef, type ReactNode } from 'react';
 import { Eye, Puzzle } from 'lucide-react';
 import { registerPane } from '../state/panes';
 import * as L from '../term/layout';
@@ -26,7 +26,7 @@ export function pluginName(id: string): string {
   return p ? t(p.title) : id;
 }
 
-export function PluginPane({
+export const PluginPane = memo(function PluginPane({
   m,
   pane,
   view,
@@ -75,7 +75,7 @@ export function PluginPane({
       )}
     </div>
   );
-}
+});
 
 interface TitleProps {
   m: string;
