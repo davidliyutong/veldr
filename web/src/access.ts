@@ -14,6 +14,7 @@ export type AccessOperation =
   | 'chat'
   | 'terminal'
   | 'files'
+  | 'databases'
   | 'vault'
   | 'vscode'
   | 'gui'

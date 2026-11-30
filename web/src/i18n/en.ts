@@ -14,6 +14,7 @@ import { en as chatEn } from '../plugins/chat/i18n/en';
 import { en as historyEn } from '../plugins/history/i18n/en';
 import { en as aiEn } from '../plugins/ai/i18n/en';
 import { en as whiteboardEn } from '../plugins/whiteboard/i18n/en';
+import { en as databasesEn } from '../plugins/databases/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 
@@ -1076,6 +1077,10 @@ export const en = {
   // whiteboard plugin
   'settings.plugins.whiteboard.enabled': 'Whiteboard',
   'settings.plugins.whiteboard.enabled.desc': 'Excalidraw whiteboard tabs backed by the hub’s SQLite database.',
+  // database viewer plugin
+  'settings.plugins.databases.enabled': 'Database Viewer',
+  'settings.plugins.databases.enabled.desc':
+    'Inspect PostgreSQL, MySQL, MongoDB and machine SQLite databases from a Database Explorer tab (off by default).',
   // unsaved changes
   'unsaved.title': 'Unsaved Changes',
   'unsaved.one': 'Do you want to save the changes you made to {name}?',
@@ -1187,6 +1192,7 @@ export const en = {
   ...historyEn,
   ...aiEn,
   ...whiteboardEn,
+  ...databasesEn,
   ...aiProvidersEn,
   ...conversationEn,
 } as const;

@@ -30,6 +30,7 @@ export const OPERATIONS = [
   'history',
   'ai',
   'whiteboard',
+  'databases',
   'machines',
   'settings',
   'access',

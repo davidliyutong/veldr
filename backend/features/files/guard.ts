@@ -26,7 +26,7 @@ import { userHomeDir } from '#shared/host/hostdirs.ts';
 
 /** Files inside the hub's data directory whose contents must never be served
  * or altered via generic file routes at any authorization level. */
-const HUB_SECRET_FILES: ReadonlySet<string> = new Set(['ai-credentials.json']);
+const HUB_SECRET_FILES: ReadonlySet<string> = new Set(['ai-credentials.json', 'databases-credentials.json', 'databases.key']);
 
 const CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';
 const MAX_SYMLINK_HOPS = 40;

@@ -31,6 +31,7 @@ export const en = {
   'files.open': 'Open',
   'files.quickLook': 'Open Preview',
   'files.openInCode': 'Open in VS Code',
+  'files.openAsDatabase': 'Open as Database',
   'files.openInTerminal': 'Open in Terminal',
   'files.cut': 'Cut',
   'files.copy': 'Copy',

@@ -10,6 +10,7 @@ import { claudeAdapter } from '#features/chat/machine/claude/adapter.ts';
 import { installedSdk } from '#features/chat/machine/claude/load.ts';
 import type { Adapters } from '#features/chat/machine/adapter.ts';
 import { codexAdapter } from '#features/chat/machine/codex/adapter.ts';
+import { databasesMachine } from '#features/databases/machine.ts';
 import { Adapter } from '#shared/agents/kinds.ts';
 import { filesMachine } from '#features/files/machine.ts';
 import { gitMachine } from '#features/git/machine.ts';
@@ -33,6 +34,7 @@ export function machineFeatures(): MachineSide[] {
     usageMachine(),
     vscodeMachine(),
     chatMachine(),
+    databasesMachine(),
     guiMachine({
       helper: async () => {
         const h = await carriedGUIHelper();

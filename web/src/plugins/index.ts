@@ -7,6 +7,7 @@ import { lazy } from 'react';
 import {
   Activity,
   BotMessageSquare,
+  Database,
   FileDiff,
   FilePen,
   Files,
@@ -301,6 +302,29 @@ const whiteboardPlugin = lazyPlugin(
   () => import('./whiteboard').then((m) => m.whiteboardPlugin),
 );
 
+const databasesPlugin = lazyPlugin(
+  {
+    id: 'databases',
+    title: 'databases.title',
+    description: 'databases.description',
+    icon: Database,
+    settings: { section: 'databases' },
+    paneViews: {
+      explorer: {
+        icon: Database,
+        title: (_m, v) =>
+          v.source === 'sqlite' && typeof v.path === 'string' && v.path ? baseName(v.path) || t('databases.title') : t('databases.title'),
+        path: (_m, v) => (v.source === 'sqlite' && typeof v.path === 'string' && v.path ? v.path : undefined),
+      },
+    },
+    commands: {
+      'databases.open': { enabled: () => !!actions.focusedContext() },
+    },
+    newTabItems: [{ id: 'databases', title: 'databases.title', icon: Database }],
+  },
+  () => import('./databases').then((m) => m.databasesPlugin),
+);
+
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
 definePlugins([
   transfersPlugin,
@@ -318,4 +342,5 @@ definePlugins([
   historyPlugin,
   aiPlugin,
   whiteboardPlugin,
+  databasesPlugin,
 ]);

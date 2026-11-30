@@ -106,6 +106,7 @@ describe('plugins', () => {
       'history',
       'ai',
       'whiteboard',
+      'databases',
     ]);
     expect(pluginOn(git)).toBe(true);
     setValue('plugins.git.enabled', false);

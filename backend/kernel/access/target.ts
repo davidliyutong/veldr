@@ -29,6 +29,7 @@ const PLUGIN_OPS: Record<string, Operation> = {
   ai: 'ai',
   providers: 'ai',
   whiteboard: 'whiteboard',
+  databases: 'databases',
   transfers: 'files',
 };
 
