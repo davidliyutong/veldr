@@ -62,7 +62,8 @@ import { providersFeature } from '#features/providers/hub.ts';
 import { vscodeFeatures } from '#features/vscode/hub.ts';
 import { whiteboardFeature } from '#features/whiteboard/hub.ts';
 import { collabFeature } from '#features/collab/hub.ts';
-import { buildCollabChatBridge, buildCollabTerminalBridge } from './collab-bridge.ts';
+import type { DesktopControlChannel } from '#hosts/desktop/bridge.ts';
+import { buildCollabChatBridge, buildCollabDesktopBrowserBridge, buildCollabTerminalBridge } from './collab-bridge.ts';
 
 /** What the features take from the host. */
 export interface FeatureInputs {
@@ -80,6 +81,8 @@ export interface FeatureInputs {
   chatSdk?: { seedDirs?: readonly string[]; offline?: boolean; registry?: string };
   /** Host capabilities for the Hub AI Assistant (subscriptions, local runtime). */
   ai?: AiOptions;
+  /** Desktop control channel (local stdio or remote hublink) for P8/P9 browser bridges. */
+  desktopControl?: DesktopControlChannel;
 }
 
 /** The hub's features, as both hosts run them (also what
@@ -109,9 +112,12 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
     collabEnv: (m, ws) => collab.workspaceConfigEnv(m, ws),
   });
+  const desktopBrowser = buildCollabDesktopBrowserBridge(o.desktopControl);
   collab = collabFeature({
     terminals: () => buildCollabTerminalBridge(terminals),
     chats: () => buildCollabChatBridge(chat),
+    browser: desktopBrowser,
+    browserCdp: desktopBrowser,
   });
   return [
     providers,

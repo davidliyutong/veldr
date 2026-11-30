@@ -73,6 +73,7 @@ export const en = {
   'collab.approval.reason.protected_terminal': 'Operate protected terminal',
   'collab.approval.reason.ui_focus_change': 'Change UI focus',
   'collab.approval.reason.cross_workspace': 'Cross-workspace operation',
+  'collab.approval.reason.browser_automation': 'Browser CDP automation',
   'collab.approval.binding': 'Bound to session {session} · object {object} · action {action}',
   'collab.approval.approve': 'Approve once',
   'collab.approval.deny': 'Deny',

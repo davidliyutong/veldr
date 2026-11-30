@@ -1,13 +1,14 @@
-// MCP JSON-RPC 2.0 server surface for Agent Collaboration (PLAN.md §9.3).
-// Exposes all 25 collaboration tools with JSON Schemas and enforces verified
-// workspace session context before invoking CollabService.
+// MCP JSON-RPC 2.0 server surface for Agent Collaboration (PLAN.md §9.3, §10).
+// Exposes all 25 P8 collaboration tools plus P9 CDP browser automation tools
+// (`browser_act`, `browser_takeover_status`) with JSON Schemas and enforces
+// verified workspace session context before invoking CollabService.
 import type { Tool } from '@modelcontextprotocol/server';
 import { Fail } from '#kernel/fail.ts';
 import type { Client } from '#kernel/http/env.ts';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { CollabService } from './service.ts';
-import { FIRST_WAVE_AGENT_KINDS } from './types.ts';
+import { BROWSER_CDP_ACTIONS, FIRST_WAVE_AGENT_KINDS } from './types.ts';
 
 export const COLLAB_MCP_SERVER_NAME = `${SLUG}-collab`;
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -248,6 +249,51 @@ export const COLLAB_TOOLS: readonly Tool[] = [
       required: ['viewId'],
     },
   },
+  // Browser automation via Desktop CDP 1.3 (§10)
+  {
+    name: 'browser_act',
+    description:
+      'Execute a single user-approved CDP 1.3 automation action on a desktop BrowserHost view (navigate, snapshot, click, type, press_key, scroll, wait_for_selector, screenshot). Every action requires single-use user approval bound strictly to (agentSession, viewId, action). User can take over immediately at any time.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: STR,
+        workspaceId: STR,
+        viewId: STR,
+        action: { type: 'string', enum: [...BROWSER_CDP_ACTIONS] },
+        params: { type: 'object' },
+        url: STR,
+        selector: STR,
+        ref: STR,
+        text: STR,
+        clear: BOOL,
+        key: STR,
+        modifiers: { type: 'array', items: STR },
+        x: NUM,
+        y: NUM,
+        button: { type: 'string', enum: ['left', 'right', 'middle'] },
+        clickCount: INT,
+        deltaX: NUM,
+        deltaY: NUM,
+        visible: BOOL,
+        timeoutMs: INT,
+        format: { type: 'string', enum: ['png', 'jpeg'] },
+        quality: INT,
+        fullPage: BOOL,
+        approvalId: STR,
+      },
+      required: ['viewId', 'action'],
+    },
+  },
+  {
+    name: 'browser_takeover_status',
+    description: 'Check whether the user has taken over a desktop browser view (locking out agent automation until re-authorized).',
+    inputSchema: {
+      type: 'object',
+      properties: { nodeId: STR, workspaceId: STR, viewId: STR, approvalId: STR },
+      required: ['viewId'],
+    },
+  },
   // User communications
   {
     name: 'notify_user',
@@ -302,7 +348,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 export async function handleMcpJsonRpc(
   service: CollabService,
   raw: unknown,
-  ctx: { sessionId?: string; client: Client; signal?: AbortSignal },
+  ctx: { sessionId?: string; verifiedNodeId?: string; client: Client; signal?: AbortSignal },
 ): Promise<JsonRpcResponse | null> {
   if (!isObject(raw) || raw.jsonrpc !== '2.0' || typeof raw.method !== 'string') {
     return {
@@ -360,6 +406,7 @@ export async function handleMcpJsonRpc(
     try {
       const result = await service.callTool(sessionId, toolName, toolArgs, {
         client: ctx.client,
+        verifiedNodeId: ctx.verifiedNodeId,
         signal: ctx.signal,
       });
       return {

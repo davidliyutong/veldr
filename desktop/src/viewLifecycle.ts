@@ -20,6 +20,8 @@ export interface DebuggerLike {
   attach(protocolVersion?: string): void;
   detach(): void;
   sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown>;
+  on?(event: 'detach', listener: (event: unknown, reason: string) => void): void;
+  off?(event: 'detach', listener: (event: unknown, reason: string) => void): void;
 }
 
 /** Minimal WebContents surface shared by lifecycle helpers. */

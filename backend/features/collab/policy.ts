@@ -150,6 +150,8 @@ export interface PolicyCheckInput {
   changesFocus?: boolean;
   /** True when closing a terminal whose ownership is not proven agent-owned. */
   closingTerminal?: boolean;
+  /** True for P9 CDP browser automation actions (ALWAYS requires per-action user approval). */
+  browserAutomation?: boolean;
 }
 
 export type PolicyDecision =
@@ -191,6 +193,13 @@ export function evaluateActionPolicy(input: PolicyCheckInput): PolicyDecision {
       decision: 'approve',
       reason: 'ui_focus_change',
       message: 'changing UI focus requires user confirmation',
+    };
+  }
+  if (input.browserAutomation) {
+    return {
+      decision: 'approve',
+      reason: 'browser_automation',
+      message: `browser automation action '${input.action}' requires explicit user approval`,
     };
   }
 
@@ -432,6 +441,35 @@ export class ApprovalManager {
     }
     for (const rec of this.records.values()) {
       if (rec.agentSessionId === sessionId && rec.status === 'approved' && !rec.consumed) {
+        rec.status = 'cancelled';
+        rec.resolvedAt = this.now();
+        if (!cancelled.includes(rec.id)) cancelled.push(rec.id);
+      }
+    }
+    return cancelled;
+  }
+
+  /** Cancels all pending and unconsumed approvals for an object (e.g. a browser
+   * view taken over by the user). */
+  cancelObject(objectId: string, actionPrefix?: string): string[] {
+    const cancelled: string[] = [];
+    for (const [id, entry] of [...this.pending.entries()]) {
+      if (entry.record.objectId !== objectId) continue;
+      if (actionPrefix && !entry.record.action.startsWith(actionPrefix)) continue;
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.cleanupSignal?.();
+      entry.record.status = 'cancelled';
+      entry.record.resolvedAt = this.now();
+      cancelled.push(id);
+      const snap = { ...entry.record, detail: { ...entry.record.detail } };
+      this.onResolved?.(snap);
+      entry.resolve(snap);
+    }
+    for (const rec of this.records.values()) {
+      if (rec.objectId !== objectId) continue;
+      if (actionPrefix && !rec.action.startsWith(actionPrefix)) continue;
+      if (rec.status === 'approved' && !rec.consumed) {
         rec.status = 'cancelled';
         rec.resolvedAt = this.now();
         if (!cancelled.includes(rec.id)) cancelled.push(rec.id);

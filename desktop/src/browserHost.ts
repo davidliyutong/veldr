@@ -52,6 +52,38 @@ export interface BrowserInputEventLike {
   readonly shift: boolean;
 }
 
+export interface BrowserRawInputEventLike {
+  readonly type?: string;
+}
+
+export interface BrowserScriptSource {
+  readonly code: string;
+  readonly url?: string;
+}
+
+export type BrowserHostAutomationEvent =
+  | { readonly kind: 'before_input'; readonly viewId: string; readonly inputType: string; readonly key: string; readonly code: string }
+  | { readonly kind: 'input_event'; readonly viewId: string; readonly inputType: string }
+  | { readonly kind: 'devtools_opened'; readonly viewId: string }
+  | { readonly kind: 'view_destroyed'; readonly viewId: string };
+
+export interface TrackedBrowserViewSummary {
+  readonly windowId: string;
+  readonly viewId: string;
+  readonly url: string;
+  readonly title: string;
+  readonly profile?: string;
+  readonly isApp: boolean;
+  readonly state: ViewLifecycleState;
+  readonly visible: boolean;
+  readonly hasLiveView: boolean;
+}
+
+export interface TrackedBrowserViewHandle extends TrackedBrowserViewSummary {
+  readonly webContents?: BrowserWebContentsLike;
+  ensureUnfrozen(): Promise<void>;
+}
+
 export interface BrowserDownloadItemLike {
   once(event: 'done', listener: () => void): void;
 }
@@ -87,6 +119,7 @@ export interface BrowserWebContentsLike extends LifecycleWebContentsLike {
   close(): void;
   setUserAgent(ua: string): void;
   openDevTools(options: { mode: 'detach' }): void;
+  executeJavaScriptInIsolatedWorld?(worldId: number, scripts: ReadonlyArray<BrowserScriptSource>, userGesture?: boolean): Promise<unknown>;
   setWindowOpenHandler(handler: (details: { url: string; frameName: string; disposition: string }) => WindowOpenHandlerResponse): void;
   on(event: 'will-navigate', listener: (event: { preventDefault(): void }, url: string) => void): void;
   on(event: 'will-redirect', listener: (event: { preventDefault(): void }, url: string) => void): void;
@@ -101,12 +134,14 @@ export interface BrowserWebContentsLike extends LifecycleWebContentsLike {
     listener: (event: unknown, errorCode: number, errorDescription: string, validatedURL: string, isMainFrame: boolean) => void,
   ): void;
   on(event: 'before-input-event', listener: (event: { preventDefault(): void }, input: BrowserInputEventLike) => void): void;
+  on(event: 'input-event', listener: (event: unknown, inputEvent: BrowserRawInputEventLike) => void): void;
   on(event: 'focus', listener: () => void): void;
   on(event: 'media-started-playing', listener: () => void): void;
   on(event: 'media-paused', listener: () => void): void;
   on(event: 'devtools-opened', listener: () => void): void;
   on(event: 'devtools-closed', listener: () => void): void;
   on(event: 'destroyed', listener: () => void): void;
+  off?(event: string, listener: (...args: unknown[]) => void): void;
 }
 
 export interface BrowserWebContentsViewLike {
@@ -223,6 +258,10 @@ export class BrowserHost {
   private readonly sessionUserAgents = new WeakMap<BrowserSessionLike, { defaultUa: string; googleUa: string }>();
   /** Partition -> Session instances created during this process (for cleanup/isManagedSession). */
   private readonly sessionsByPartition = new Map<string, BrowserSessionLike>();
+  /** Views with an active agent CDP automation operation (exempt from background freeze). */
+  private readonly automationActive = new Set<string>();
+  /** Observers notified of tracked view input, DevTools, and destruction events (for P9 takeover). */
+  private readonly automationListeners = new Set<(ev: BrowserHostAutomationEvent) => void>();
   private readonly now: () => number;
   private readonly scheduler: LifecycleScheduler;
   private popupSeq = 0;
@@ -550,6 +589,79 @@ export class BrowserHost {
     return this.scheduler.sweep();
   }
 
+  /** Lists every browser view tracked by this host across all windows. */
+  listViews(): TrackedBrowserViewSummary[] {
+    const out: TrackedBrowserViewSummary[] = [];
+    for (const e of this.byViewId.values()) {
+      const live = Boolean(e.view && !e.view.webContents.isDestroyed());
+      const url = (live ? e.view!.webContents.getURL() : '') || e.url;
+      const title = (live ? e.view!.webContents.getTitle() : '') || e.title;
+      out.push({
+        windowId: e.windowId,
+        viewId: e.viewId,
+        url,
+        title,
+        ...(e.profile ? { profile: e.profile } : {}),
+        isApp: e.isApp,
+        state: e.state,
+        visible: e.visible,
+        hasLiveView: live,
+      });
+    }
+    return out;
+  }
+
+  /** Returns a handle to a view tracked by this host, or undefined for untracked views. */
+  getTrackedView(viewId: string): TrackedBrowserViewHandle | undefined {
+    const e = this.byViewId.get(viewId);
+    if (!e) return undefined;
+    const wc = e.view && !e.view.webContents.isDestroyed() ? e.view.webContents : undefined;
+    const url = (wc ? wc.getURL() : '') || e.url;
+    const title = (wc ? wc.getTitle() : '') || e.title;
+    return {
+      windowId: e.windowId,
+      viewId: e.viewId,
+      url,
+      title,
+      ...(e.profile ? { profile: e.profile } : {}),
+      isApp: e.isApp,
+      state: e.state,
+      visible: e.visible,
+      hasLiveView: Boolean(wc),
+      webContents: wc,
+      ensureUnfrozen: async () => {
+        if (this.byViewId.get(viewId) === e && e.state === 'frozen') {
+          await this.unfreezeEntry(e);
+        }
+      },
+    };
+  }
+
+  /** Subscribes to tracked-view user input, DevTools, and teardown events for CDP takeover. */
+  onAutomationEvent(listener: (ev: BrowserHostAutomationEvent) => void): () => void {
+    this.automationListeners.add(listener);
+    return () => {
+      this.automationListeners.delete(listener);
+    };
+  }
+
+  /** Marks a view as actively running a CDP operation so background lifecycle sweeps skip freezing it. */
+  setAutomationActive(viewId: string, active: boolean): void {
+    if (active) this.automationActive.add(viewId);
+    else this.automationActive.delete(viewId);
+    if (!active) this.scheduler.sweep();
+  }
+
+  private emitAutomation(ev: BrowserHostAutomationEvent): void {
+    for (const fn of [...this.automationListeners]) {
+      try {
+        fn(ev);
+      } catch {
+        // observer errors never disrupt browser host lifecycle
+      }
+    }
+  }
+
   /** Snapshot of a view's state (for tests and diagnostics). */
   inspect(viewId: string):
     | {
@@ -723,6 +835,13 @@ export class BrowserHost {
     });
 
     wc.on('before-input-event', (event, input) => {
+      this.emitAutomation({
+        kind: 'before_input',
+        viewId: entry.viewId,
+        inputType: input.type,
+        key: input.key,
+        code: input.code,
+      });
       const win = this.deps.getWindow(entry.windowId);
       if (!win || win.isDestroyed()) return;
       if (input.type === 'keyUp' && (input.key === 'Meta' || input.key === 'Alt')) {
@@ -756,6 +875,14 @@ export class BrowserHost {
       win.send(channels.browserShortcut, payload);
     });
 
+    wc.on('input-event', (_event, inputEvent) => {
+      this.emitAutomation({
+        kind: 'input_event',
+        viewId: entry.viewId,
+        inputType: typeof inputEvent?.type === 'string' ? inputEvent.type : '',
+      });
+    });
+
     wc.on('focus', () => {
       const win = this.deps.getWindow(entry.windowId);
       if (win && !win.isDestroyed()) {
@@ -776,6 +903,7 @@ export class BrowserHost {
     wc.on('devtools-opened', () => {
       entry.devtoolsOpen = true;
       if (entry.state === 'frozen') void this.unfreezeEntry(entry);
+      this.emitAutomation({ kind: 'devtools_opened', viewId: entry.viewId });
     });
 
     wc.on('devtools-closed', () => {
@@ -914,6 +1042,8 @@ export class BrowserHost {
   /** Destroys the underlying WebContentsView to release renderer memory while
    * keeping the registry entry in `'unloaded'` state for instant recreation. */
   private unloadEntry(entry: BrowserViewEntry): void {
+    this.automationActive.delete(entry.viewId);
+    this.emitAutomation({ kind: 'view_destroyed', viewId: entry.viewId });
     if (!entry.view) {
       entry.state = 'unloaded';
       return;
@@ -947,6 +1077,8 @@ export class BrowserHost {
 
   private cleanupEntryState(entry: BrowserViewEntry, closeWebContents: boolean): void {
     entry.tearingDown = true;
+    this.automationActive.delete(entry.viewId);
+    this.emitAutomation({ kind: 'view_destroyed', viewId: entry.viewId });
     this.registry.delete(regKey(entry.windowId, entry.viewId));
     if (this.byViewId.get(entry.viewId) === entry) this.byViewId.delete(entry.viewId);
     const view = entry.view;
@@ -1016,6 +1148,7 @@ export class BrowserHost {
           entry.activeDownloads = v;
         },
         isLiveExempt: () => {
+          if (this.automationActive.has(entry.viewId)) return true;
           const wc = entry.view?.webContents;
           return Boolean(wc && !wc.isDestroyed() && (wc.isCurrentlyAudible() || wc.isDevToolsOpened()));
         },

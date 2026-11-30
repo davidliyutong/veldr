@@ -829,6 +829,21 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/p/collab/browser/:viewId/reauthorize",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/collab/browser/:viewId/status",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/browser/:viewId/takeover",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/p/collab/config",
       "kind": "http"
@@ -1663,6 +1678,7 @@
     "scope",
     "service_unavailable",
     "session_closed",
+    "session_node_mismatch",
     "session_not_found",
     "ssh_login_unsupported",
     "starting",
@@ -1688,6 +1704,7 @@
     "unsupported_agent_kind",
     "upgrade_required",
     "user_disabled",
+    "user_takeover",
     "value_required",
     "vault_changed",
     "vault_locked",

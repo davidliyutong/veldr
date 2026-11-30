@@ -134,7 +134,7 @@ export interface MailboxMessage {
   createdAt: number;
 }
 
-export type ApprovalReason = 'close_user_terminal' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace';
+export type ApprovalReason = 'close_user_terminal' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace' | 'browser_automation';
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'cancelled' | 'expired';
 
 export interface ApprovalRecord {
@@ -283,9 +283,24 @@ export interface BrowserViewInfo {
   title: string;
 }
 
+export interface BrowserElementDescriptor {
+  ref?: string;
+  tag: string;
+  role?: string;
+  name?: string;
+  type?: string;
+  href?: string;
+  selector?: string;
+  x?: number;
+  y?: number;
+  disabled?: boolean;
+}
+
+export type BrowserReadCode = 'unavailable' | 'unsupported' | 'not_found' | 'invalid_url' | 'timeout' | 'extract_failed';
+
 export interface BrowserReadResult {
   status: 'ok' | 'unavailable' | 'unsupported';
-  code?: 'unavailable' | 'unsupported';
+  code?: BrowserReadCode;
   message?: string;
   viewId?: string;
   url?: string;
@@ -293,19 +308,108 @@ export interface BrowserReadResult {
   text?: string;
   headings?: string[];
   links?: Array<{ text: string; href: string }>;
+  elements?: BrowserElementDescriptor[];
   truncated?: boolean;
 }
 
 /** Desktop browser extractor bridge hook.
  * Returns `unavailable` when desktop is offline and `unsupported` in browser WebUI. */
 export interface BrowserExtractorBridge {
-  listViews(ctx: { client: 'desktop' | 'browser'; nodeId?: string; workspaceId?: string; signal?: AbortSignal }): Promise<{
+  listViews(ctx: {
+    client: 'desktop' | 'browser';
+    viaNode?: boolean;
+    nodeId?: string;
+    workspaceId?: string;
+    signal?: AbortSignal;
+  }): Promise<{
     status: 'ok' | 'unavailable' | 'unsupported';
     code?: 'unavailable' | 'unsupported';
     views: BrowserViewInfo[];
   }>;
   readView(
     viewId: string,
-    ctx: { client: 'desktop' | 'browser'; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
   ): Promise<BrowserReadResult>;
+}
+
+/** Structured CDP browser automation actions (PLAN.md §10). */
+export const BROWSER_CDP_ACTIONS = [
+  'navigate',
+  'snapshot',
+  'click',
+  'type',
+  'press_key',
+  'scroll',
+  'wait_for_selector',
+  'screenshot',
+] as const;
+export type BrowserCdpAction = (typeof BROWSER_CDP_ACTIONS)[number];
+
+export type BrowserCdpErrorCode =
+  | 'unavailable'
+  | 'unsupported'
+  | 'user_takeover'
+  | 'not_found'
+  | 'invalid_url'
+  | 'invalid_params'
+  | 'view_busy'
+  | 'timeout'
+  | 'debugger_attach_failed'
+  | 'screenshot_too_large'
+  | 'action_failed';
+
+export interface BrowserCdpActionRequest {
+  viewId: string;
+  action: BrowserCdpAction;
+  params: Record<string, unknown>;
+  sessionId?: string;
+}
+
+export interface BrowserCdpActionResult {
+  status: 'ok' | 'unavailable' | 'unsupported' | 'user_takeover' | 'error';
+  code?: BrowserCdpErrorCode;
+  message?: string;
+  viewId: string;
+  action: BrowserCdpAction;
+  data?: Record<string, unknown>;
+}
+
+export interface BrowserTakeoverStatus {
+  status: 'ok' | 'unavailable' | 'unsupported';
+  code?: 'unavailable' | 'unsupported' | 'not_found';
+  viewId: string;
+  takenOver: boolean;
+  reason?: 'user_input' | 'explicit' | 'devtools';
+  takenOverAt?: number;
+  activeAction?: string;
+}
+
+export interface BrowserTakeoverEvent {
+  kind: 'user_takeover' | 'takeover_cleared' | 'view_closed';
+  viewId: string;
+  reason?: 'user_input' | 'explicit' | 'devtools' | 'reauthorized' | 'destroyed';
+  at: number;
+}
+
+/** Desktop CDP automation bridge hook (PLAN.md §10).
+ * Reaches Desktop over the local stdio control channel or remote hublink;
+ * returns `unavailable` when desktop is offline and `unsupported` in WebUI. */
+export interface BrowserCdpBridge {
+  act(
+    req: BrowserCdpActionRequest,
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
+  ): Promise<BrowserCdpActionResult>;
+  takeOver(
+    viewId: string,
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; reason?: 'explicit' | 'user_input'; signal?: AbortSignal },
+  ): Promise<BrowserTakeoverStatus>;
+  reauthorize(
+    viewId: string,
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; signal?: AbortSignal },
+  ): Promise<BrowserTakeoverStatus>;
+  takeoverStatus(
+    viewId: string,
+    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; signal?: AbortSignal },
+  ): Promise<BrowserTakeoverStatus>;
+  onTakeoverEvent?(listener: (ev: BrowserTakeoverEvent) => void): () => void;
 }

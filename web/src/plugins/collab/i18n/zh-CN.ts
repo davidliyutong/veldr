@@ -70,6 +70,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'collab.approval.reason.protected_terminal': '操作受保护的终端',
   'collab.approval.reason.ui_focus_change': '改变界面焦点',
   'collab.approval.reason.cross_workspace': '跨工作区操作',
+  'collab.approval.reason.browser_automation': '浏览器 CDP 自动化操作',
   'collab.approval.binding': '绑定会话 {session} · 对象 {object} · 动作 {action}',
   'collab.approval.approve': '允许此次操作',
   'collab.approval.deny': '拒绝',

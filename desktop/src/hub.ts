@@ -19,6 +19,9 @@ import {
   request,
   type ChannelClient,
   type ChannelHead,
+  type DesktopRpcEvent,
+  type DesktopRpcRequest,
+  type DesktopRpcResponse,
   type HubStart,
   type FromHub,
   type Port,
@@ -227,9 +230,40 @@ export class HubHost {
   private restarting?: Promise<void>;
   private crashes: number[] = [];
   private stderr = '';
+  private readonly rpcListeners = new Set<(req: DesktopRpcRequest) => void>();
 
   constructor(private readonly o: HubHostOptions) {
     this.ready.catch(() => {});
+  }
+
+  /** Subscribes to hub->desktop RPC requests arriving on the stdio control channel. */
+  onRpc(fn: (req: DesktopRpcRequest) => void): () => void {
+    this.rpcListeners.add(fn);
+    return () => {
+      this.rpcListeners.delete(fn);
+    };
+  }
+
+  /** Sends an RPC reply back to the live hub child over the stdio control channel. */
+  sendRpcResponse(res: DesktopRpcResponse): boolean {
+    if (!this.child || this.ended.has(this.child) || this.stopping || this.gone) return false;
+    try {
+      this.child.postMessage({ t: 'rpc_res', res });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Sends an unsolicited desktop event (e.g. browser user takeover) to the live hub child. */
+  sendRpcEvent(event: DesktopRpcEvent): boolean {
+    if (!this.child || this.ended.has(this.child) || this.stopping || this.gone) return false;
+    try {
+      this.child.postMessage({ t: 'rpc_event', event });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** The running hub child's process id, when alive. */
@@ -271,12 +305,23 @@ export class HubHost {
       }, this.o.startMs ?? 30_000);
       child.on('message', (m) => {
         if (!isFromHub(m)) return;
-        clearTimeout(timer);
         if (m.t === 'ready') {
+          clearTimeout(timer);
           this.bootingFromRestart.delete(child);
           if (fromRestart) this.crashes = [];
           resolve();
-        } else if (m.t === 'failed') reject(new DesktopError('desktop.hubFailed', m.message));
+        } else if (m.t === 'failed') {
+          clearTimeout(timer);
+          reject(new DesktopError('desktop.hubFailed', m.message));
+        } else if (m.t === 'rpc') {
+          for (const fn of [...this.rpcListeners]) {
+            try {
+              fn(m.req);
+            } catch {
+              // listener errors never tear down hub host
+            }
+          }
+        }
       });
       child.on('exit', (code) => {
         this.ended.add(child);

@@ -8,7 +8,7 @@ Managed coding agents (Claude Code, Codex, Antigravity, Kimi Code, and Grok) run
 
 **Goals**
 
-- Workspace-scoped MCP JSON-RPC 2.0 server (`POST /api/p/collab/mcp`) with 25 collaboration tools covering identity/discovery, terminal operations, agent messaging/handoff, files/preview/browser access, and user prompts.
+- Workspace-scoped MCP JSON-RPC 2.0 server (`POST /api/p/collab/mcp`) with 27 collaboration tools covering identity/discovery, terminal operations, agent messaging/handoff, files/preview/browser access (including P9 CDP automation in [48](48-agent-browser-cdp.md)), and user prompts.
 - Per-workspace switches for **Collaboration MCP** and **Managed Config**, both **default OFF**; disabling Collaboration MCP immediately rejects calls and cancels pending wakes, approvals, questions, and waits for that workspace.
 - Backend-verified workspace identity `(Hub, Node, workspaceId)`, strict permission intersection across chains, low-to-high wake suppression, non-transferable approvals/credentials, and single-use `(agentSession, objectId, action)` approval binding.
 - SQLite-backed mailbox (`16 KiB`/message, `500` messages/mailbox, `7`-day retention) and bounded automatic wake controller (per-recipient opt-in, delivery ID deduplication, max `3` automatic wakes per chain, max `1` queued auto-turn per agent).
@@ -16,7 +16,7 @@ Managed coding agents (Claude Code, Codex, Antigravity, Kimi Code, and Grok) run
 
 **Non-goals**
 
-- Direct browser automation via CDP (handled separately).
+- Unapproved or permanent CDP browser control (structured, per-action approved CDP automation with immediate user takeover is documented in [48](48-agent-browser-cdp.md)).
 - Mutating or syncing the user's personal `$HOME` CLI configuration files (`~/.claude`, `~/.codex`, `~/.mcp.json`, etc.).
 - Passing credentials, vault variables, or approval tokens over inter-agent messages or handoffs.
 
@@ -37,12 +37,12 @@ All backend routes under `/api/p/collab/*` and all collaboration settings (`coll
 
 ### MCP tools (`mcp.ts`, `service.ts`, `browser.ts`)
 
-`POST /api/p/collab/mcp` speaks MCP JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) for 25 tools:
+`POST /api/p/collab/mcp` speaks MCP JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) for 27 tools:
 
 - **Identity & discovery**: `whoami`, `guide`, `list_node`, `read_node`, `list_terminal`, `read_terminal`, `list_agent`.
 - **Terminal operations**: `send_text`, `send_keys`, `wait_for` (default 30 s, max 120 s), `run_in_pane`, `close_terminal`. Background screen reads (`read_terminal` and `wait_for`) unconditionally pass `lines: 0` to `herdr-core` and skip hidden terminals (`buildCollabTerminalBridge` in `backend/hosts/common/collab-bridge.ts`).
 - **Agent collaboration**: `message_agent`, `inbox`, `reply`, `wait_for_reply` (default 30 s, max 120 s), `start_agent` (first-wave kinds: `claude`, `codex`, `agy`, `kimi`, `grok`), `handoff`.
-- **Files, preview & web**: `open_file`, `open_preview`, `open_browser`, `list_browser`, `read_browser`. `read_browser` delegates to a clean `BrowserExtractorBridge` hook returning `unavailable` when desktop is offline and `unsupported` in WebUI, and defensively strips form values, hidden elements, and auth/cookie/token data.
+- **Files, preview & web**: `open_file`, `open_preview`, `open_browser`, `list_browser`, `read_browser`, `browser_act`, `browser_takeover_status`. `read_browser` and `browser_act` route through `buildCollabDesktopBrowserBridge` (`backend/hosts/common/collab-bridge.ts`) over the desktop stdio or hublink control channel to `desktop/src/browserExtractor.ts` and `desktop/src/browserCdp.ts` ([48](48-agent-browser-cdp.md)), returning `unavailable` when desktop is offline and `unsupported` in WebUI, while defensively stripping form values, hidden elements, Hub origins, and auth/cookie/token data.
 - **User communications**: `notify_user`, `ask_user`.
 
 ### Mailbox, wake controller & managed config (`store.ts`, `wake.ts`, `managedConfig.ts`, `machine.ts`)
@@ -76,4 +76,5 @@ See the **Agent Collaboration** section in [SECURITY.md](../../SECURITY.md) for 
 - `backend/features/collab/mcp.test.ts` — all 25 MCP tools, default OFF gating, mid-flight cancellation on MCP disable, `lines: 0` background `terminal.read` and hidden-terminal filtering, `read_browser` offline/WebUI/sanitization, Hub HTTP routes, and view-only denial.
 - `backend/features/collab/managedConfig.test.ts` — Git versioning, path allowlist, credential rejection & scrubbing, digest-bound executable MCP publisher confirmation.
 - `backend/features/collab/machine.test.ts` — atomic symlink swap, 3-version retention, checksum/credential refusal without breaking active version, session-only env injection leaving `$HOME` untouched, and node protocol wire test.
+- `backend/features/collab/cdp.test.ts` & `desktop/src/browserCdp.test.ts` — isolated-world `read_browser` extraction, on-demand CDP 1.3 automation, strict per-action approval binding, immediate user takeover, and end-to-end stdio/hublink bridge wiring ([48](48-agent-browser-cdp.md)).
 - `web/src/__tests__/collab.test.tsx` — workspace toggles, live approval/`ask_user`/notification overlays, MCP-disable UI cancellation, wake opt-in, mailbox viewer, executable MCP confirmation UI, and complete `en`/`zh-CN` i18n parity.

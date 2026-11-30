@@ -143,10 +143,12 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     });
     expect(listResp.status).toBe(200);
     const listData = (await listResp.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(listData.result.tools).toHaveLength(25);
+    expect(listData.result.tools).toHaveLength(27);
     expect(listData.result.tools.map((t) => t.name).sort()).toEqual(
       [
         'ask_user',
+        'browser_act',
+        'browser_takeover_status',
         'close_terminal',
         'guide',
         'handoff',
@@ -173,7 +175,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
         'whoami',
       ].sort(),
     );
-    expect(COLLAB_TOOLS).toHaveLength(25);
+    expect(COLLAB_TOOLS).toHaveLength(27);
 
     // Register a session in default workspace (both MCP and Managed Config default OFF).
     const reg = await req('/api/p/collab/sessions', {
