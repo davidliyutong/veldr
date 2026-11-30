@@ -7,6 +7,7 @@ import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionFrom, TranscriptCode } from '#shared/proto/agentproto/index.ts';
+import { openCodeDbPaths } from './opencode.ts';
 import type { ProcEntry, ProcSource } from './procs.ts';
 import { Resolver, type Found } from './sessions.ts';
 import { tailOneTranscript } from './transcript.ts';
@@ -420,6 +421,31 @@ describe('OpenCode SessionDriver (Read-Only SQLite Worker)', () => {
     expect(res.status).toBe('none');
     const tail = await tailOneTranscript(e.r, { kind: 'opencode', session: 'ses_link12345', from: 0, back: true });
     expect(tail.code).toBe(TranscriptCode.NotFound);
+  });
+
+  test('ignores relative XDG_DATA_HOME and unexpanded ~/ paths without HOME', async () => {
+    const rRelative = new Resolver({
+      home: '/tmp/nonexistent-oc-home',
+      getenv: (k) => (k === 'XDG_DATA_HOME' ? 'relative/xdg' : k === 'HOME' ? '/tmp/nonexistent-oc-home' : undefined),
+    });
+    resolvers.push(rRelative);
+    expect(rRelative.openCodeDirs()).toEqual(['/tmp/nonexistent-oc-home/.local/share/opencode']);
+
+    // Also verify process-level relative XDG_DATA_HOME never resolves to relative "opencode".
+    const e = makeTempEnv();
+    e.envMap.set(302, new Map([['XDG_DATA_HOME', 'relative/xdg']]));
+    const dbs = await openCodeDbPaths(e.r, 302, e.work);
+    expect(dbs.every((p) => p.startsWith('/'))).toBe(true);
+
+    // When HOME is unavailable (non-absolute / empty), ~/data produces no relative "opencode" entry.
+    const rNoHome = new Resolver({
+      home: 'relative-home',
+      getenv: (k) => (k === 'XDG_DATA_HOME' ? '~/data' : undefined),
+    });
+    resolvers.push(rNoHome);
+    expect(rNoHome.home()).toBe('');
+    expect(rNoHome.openCodeDirs()).toEqual([]);
+    expect(await openCodeDbPaths(rNoHome)).toEqual([]);
   });
 });
 

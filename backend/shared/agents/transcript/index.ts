@@ -191,12 +191,15 @@ async function* linesBack(
   let tailEnd = pos;
   let foundTrailingNewline = false;
 
-  // Fast check: if `pos` is immediately after '\n', start cleanly from `pos`.
+  // Fast check: if `pos` is immediately after '\n', step past that trailing '\n'
+  // while keeping `tailEnd = end` so the final line's span includes its '\n'
+  // without emitting a phantom 0-byte line at EOF.
   if (pos > minPos) {
     const one = Buffer.alloc(1);
     const got = await readChecked(r, one, pos - 1, signal);
     if (got === 1 && one[0] === 0x0a) {
       foundTrailingNewline = true;
+      pos--;
     }
   }
 
@@ -410,6 +413,9 @@ export async function tailJsonlTranscript(
       firstOff = line.off;
       rawBudget += line.n;
       if (rawBudget >= maxRawScan) break;
+    }
+    if (rawLines.length === 0) {
+      return { events: [], first: 0, next: 0, more: false, unknown: 0, title: '' };
     }
     rawLines.reverse();
 

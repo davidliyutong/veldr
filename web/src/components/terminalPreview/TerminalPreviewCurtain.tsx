@@ -162,7 +162,8 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   }, [mode, shown, m, terminal]);
 
   // Auto-slide-up when the detected agent transitions into `blocked` state so
-  // the user immediately sees the CLI's confirmation prompt.
+  // the user immediately sees the CLI's confirmation prompt (without stealing
+  // focus from an active tab when this terminal lives in a background tab).
   const prevStatusRef = useRef(status);
   useEffect(() => {
     const prev = prevStatusRef.current;
@@ -171,11 +172,11 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
       setBlockedAutoHidden(true);
       setMode(m, terminal, 'cli');
       animateTo(0);
-      paneHandle(m, terminal)?.focus();
+      if (shown) paneHandle(m, terminal)?.focus();
     } else if (status !== 'blocked' && blockedAutoHidden) {
       setBlockedAutoHidden(false);
     }
-  }, [status, mode, m, terminal, setMode, animateTo, blockedAutoHidden]);
+  }, [status, mode, shown, m, terminal, setMode, animateTo, blockedAutoHidden]);
 
   // Create transcript source ONLY when the curtain is open AND session is
   // unambiguously confirmed (NEVER on ambiguous/guess or collapsed `cli`).

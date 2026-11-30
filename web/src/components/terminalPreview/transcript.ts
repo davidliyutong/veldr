@@ -51,6 +51,23 @@ export interface TranscriptSourceOptions {
 const DEFAULT_WAIT_MS = 10_000;
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 10_000;
+/** Error codes that are permanent for this session/request and must stop polling. */
+const TERMINAL_ERROR_CODES = new Set(['compressed', 'bad_request', 'too_large']);
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function viewOnlyReject(): Promise<never> {
   const err = new Error('view_only') as Error & { code: string };
@@ -90,6 +107,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
 
   let disposed = false;
   let pollController: AbortController | null = null;
+  let earlierController: AbortController | null = null;
   let running = false;
   let initialized = false;
   let fileId: string | undefined;
@@ -195,12 +213,20 @@ export function createTranscriptSource(m: string, kind: string, session: string,
     running = false;
     pollController?.abort();
     pollController = null;
+    earlierController?.abort();
+    earlierController = null;
   };
 
   const runLoop = async () => {
     if (running || disposed) return;
     running = true;
     let retryMs = RETRY_BASE_MS;
+
+    const backoff = async (signal: AbortSignal) => {
+      const wait = retryMs;
+      retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+      await sleepWithAbort(wait, signal);
+    };
 
     while (running && !disposed && listeners.size > 0) {
       const ac = new AbortController();
@@ -211,33 +237,39 @@ export function createTranscriptSource(m: string, kind: string, session: string,
           const res = await fetchTail(tailUrl(0, true, 0), ac.signal);
           if (ac.signal.aborted || disposed) break;
           const tail = res.tails?.[0];
-          if (tail) ingest(tail, 'initial');
-          else setWin({ loading: false, hasEarlier: false, hasLater: false });
-          retryMs = RETRY_BASE_MS;
-          // If transcript isn't created yet (not_found), back off before retrying.
-          if (tail?.code === 'not_found') {
-            await new Promise<void>((r) => {
-              const t = window.setTimeout(r, retryMs);
-              ac.signal.addEventListener('abort', () => (window.clearTimeout(t), r()), { once: true });
-            });
-            retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+          if (!tail) {
+            setWin({ loading: false, hasEarlier, hasLater: false });
+            await backoff(ac.signal);
+            continue;
           }
+          ingest(tail, 'initial');
+          if (tail.code) {
+            if (TERMINAL_ERROR_CODES.has(tail.code)) break;
+            await backoff(ac.signal);
+            continue;
+          }
+          retryMs = RETRY_BASE_MS;
           continue;
         }
 
         const res = await fetchTail(tailUrl(nextCursor, false, waitMs), ac.signal);
         if (ac.signal.aborted || disposed) break;
         const tail = res.tails?.[0];
-        if (tail) ingest(tail, 'live');
+        if (!tail) {
+          await backoff(ac.signal);
+          continue;
+        }
+        ingest(tail, 'live');
+        if (tail.code) {
+          if (TERMINAL_ERROR_CODES.has(tail.code)) break;
+          await backoff(ac.signal);
+          continue;
+        }
         retryMs = RETRY_BASE_MS;
       } catch {
         if (ac.signal.aborted || disposed) break;
         setWin({ loading: false, hasEarlier, hasLater: false });
-        await new Promise<void>((r) => {
-          const t = window.setTimeout(r, retryMs);
-          ac.signal.addEventListener('abort', () => (window.clearTimeout(t), r()), { once: true });
-        });
-        retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+        await backoff(ac.signal);
       }
     }
     running = false;
@@ -268,14 +300,19 @@ export function createTranscriptSource(m: string, kind: string, session: string,
 
     async loadEarlier() {
       if (disposed || !initialized || !hasEarlier || firstCursor <= 0) return false;
+      earlierController?.abort();
       const ac = new AbortController();
+      earlierController = ac;
       try {
         const res = await fetchTail(tailUrl(firstCursor, true, 0), ac.signal);
+        if (disposed || ac.signal.aborted) return false;
         const tail = res.tails?.[0];
         if (tail) ingest(tail, 'earlier');
         return hasEarlier;
       } catch {
         return hasEarlier;
+      } finally {
+        if (earlierController === ac) earlierController = null;
       }
     },
 

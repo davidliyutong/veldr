@@ -51,7 +51,8 @@ export async function openCodeDbPaths(r: Resolver, pid = 0, cwd = ''): Promise<s
   const dbs: string[] = [];
   const addEnv = async (dbEnv: string, xdgEnv: string, trustedCheck: boolean) => {
     const h = r.home();
-    const xdgDir = xdgEnv ? posix.join(r.expand(xdgEnv, h), 'opencode') : h ? posix.join(h, '.local/share/opencode') : '';
+    const xdgBase = xdgEnv ? r.expand(xdgEnv, '') : '';
+    const xdgDir = xdgEnv ? (xdgBase ? posix.join(xdgBase, 'opencode') : '') : h ? posix.join(h, '.local/share/opencode') : '';
     if (dbEnv && dbEnv !== ':memory:') {
       const p = posix.isAbsolute(dbEnv) || dbEnv.startsWith('~/') ? r.expand(dbEnv, cwd || h) : xdgDir ? posix.join(xdgDir, dbEnv) : '';
       if (p) {

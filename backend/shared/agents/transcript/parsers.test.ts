@@ -3,7 +3,7 @@
 // plus paged JSONL reading (forward & backward) and zero-base64 image hygiene.
 import { describe, expect, test } from 'bun:test';
 import { SLUG } from '#shared/lib/brand.ts';
-import { Notice, Transcript, Turn } from '#shared/proto/agentproto/index.ts';
+import { Notice, Transcript, Turn, seqOffset } from '#shared/proto/agentproto/index.ts';
 import {
   AgyRun,
   CodexForm,
@@ -352,5 +352,43 @@ describe('OpenCode session mapper', () => {
     expect(str).toContain('Answer one');
     expect(str).toContain('"image":true');
     expect(str).not.toContain('OC_SECRET');
+  });
+});
+
+describe('tailJsonlTranscript backward & partial-line cursor accuracy', () => {
+  test('unterminated partial first line returns cursor 0 and is read cleanly once newline arrives', async () => {
+    const partial = JSON.stringify({
+      timestamp: 1_760_000_001,
+      message: { type: 'TurnBegin', payload: { user_input: 'First line' } },
+    });
+    // No trailing '\n' yet!
+    const { r: r1, size: s1 } = bufReader(partial);
+    const p1 = await tailJsonlTranscript('kimi', r1, s1, 0, true);
+    expect(p1).toEqual({ events: [], first: 0, next: 0, more: false, unknown: 0, title: '' });
+
+    // Once '\n' finishes writing, polling forward from p1.next (0) delivers line 0 cleanly.
+    const { r: r2, size: s2 } = bufReader(partial + '\n');
+    const p2 = await tailJsonlTranscript('kimi', r2, s2, p1.next, false);
+    expect(p2.first).toBe(0);
+    expect(p2.next).toBe(s2);
+    expect(p2.more).toBe(false);
+    expect(p2.unknown).toBe(0);
+    expect(JSON.stringify(p2.events)).toContain('First line');
+  });
+
+  test('newline-terminated lines produce exact offsets with no phantom 0-byte EOF line', async () => {
+    const line1 = JSON.stringify({ timestamp: 1_760_000_001, message: { type: 'TurnBegin', payload: { user_input: 'One' } } }) + '\n';
+    const line2 =
+      JSON.stringify({ timestamp: 1_760_000_002, message: { type: 'ContentPart', payload: { type: 'text', text: 'Two' } } }) + '\n';
+    const full = line1 + line2;
+    const { r, size } = bufReader(full);
+
+    const page = await tailJsonlTranscript('kimi', r, size, 0, true);
+    expect(page.first).toBe(0);
+    expect(page.next).toBe(size);
+    expect(page.more).toBe(false);
+    expect(page.unknown).toBe(0);
+    // line1 -> Turn.Start + User (offset 0), line2 -> agent_message_chunk (offset Buffer.byteLength(line1)).
+    expect(page.events.map((e) => seqOffset(e.seq!))).toEqual([0, 0, Buffer.byteLength(line1)]);
   });
 });

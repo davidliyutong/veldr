@@ -447,7 +447,8 @@ export class Resolver {
   openCodeDirs(): string[] {
     const h = this.home();
     const xdg = this.getenv('XDG_DATA_HOME');
-    return uniq(xdg ? posix.join(this.expand(xdg, h), 'opencode') : '', under(h, '.local/share/opencode'));
+    const xdgBase = xdg ? this.expand(xdg, '') : '';
+    return uniq(xdgBase ? posix.join(xdgBase, 'opencode') : '', under(h, '.local/share/opencode'));
   }
 
   /** Whether a configuration directory a process's environment names

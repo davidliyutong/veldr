@@ -28,6 +28,7 @@ import {
   reloadTerminalPreviewState,
   useTerminalPreviewState,
 } from '../components/terminalPreview/state';
+import { createTranscriptSource } from '../components/terminalPreview/transcript';
 import { useSettings } from '../settings';
 import { registerPane, type PaneHandle } from '../state/panes';
 import { useStore } from '../state/store';
@@ -428,5 +429,117 @@ describe('TerminalPreviewCurtain component behavior', () => {
     });
     expect(host.querySelector('[data-preview-state="ambiguous"]')).not.toBeNull();
     expect(fetchTail).not.toHaveBeenCalled();
+  });
+
+  it('auto-folds on blocked without stealing focus when tab is hidden (shown=false)', async () => {
+    const fetchTail = vi.fn(() => new Promise<never>(() => {}));
+    useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: false,
+          shown: false,
+          sourceOptions: { fetchTail },
+        }),
+      );
+    });
+    focusMock.mockClear();
+
+    await act(async () => {
+      hub.event('m', 'agent', 't1', {
+        agent: 'opencode',
+        agent_status: 'blocked',
+        agent_session: 'ses_live1234',
+        agent_session_source: 'start',
+      });
+      await settle();
+    });
+
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+    expect(focusMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('createTranscriptSource polling, backoff, terminal error stop, and dispose safety', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('stops polling immediately on terminal error codes (compressed, bad_request) without looping', async () => {
+    vi.useFakeTimers();
+    for (const code of ['compressed', 'bad_request']) {
+      const fetchTail = vi.fn(async () => ({
+        tails: [{ kind: 'claude', session: S1, first: 0, next: 0, code, events: [] }],
+      }));
+      const src = createTranscriptSource('m', 'claude', S1, { fetchTail });
+      const errors: Array<string | undefined> = [];
+      src.subscribeError((e) => errors.push(e));
+      const unsub = src.subscribe(() => {});
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(fetchTail).toHaveBeenCalledTimes(1);
+      expect(errors.at(-1)).toBe(code);
+      unsub();
+      src.dispose();
+    }
+  });
+
+  it('backs off exponentially on not_found (1s -> 2s -> 4s) and aborts loadEarlier on dispose', async () => {
+    vi.useFakeTimers();
+    const fetchTail = vi.fn(async () => ({
+      tails: [{ kind: 'claude', session: S1, first: 0, next: 0, code: 'not_found', events: [] }],
+    }));
+    const src = createTranscriptSource('m', 'claude', S1, { fetchTail });
+    const unsub = src.subscribe(() => {});
+
+    // Initial attempt fires immediately.
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fetchTail).toHaveBeenCalledTimes(1);
+
+    // 1st retry after 1000ms (not yet at 900ms).
+    await vi.advanceTimersByTimeAsync(900);
+    expect(fetchTail).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(fetchTail).toHaveBeenCalledTimes(2);
+
+    // 2nd retry after 2000ms (not yet at 1500ms).
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(fetchTail).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(fetchTail).toHaveBeenCalledTimes(3);
+
+    unsub();
+    src.dispose();
+
+    // Verify loadEarlier aborts cleanly if dispose() runs in flight.
+    let earlierSignal: AbortSignal | undefined;
+    let resolveEarlier!: (v: { tails: Array<{ kind: string; session: string; first: number; next: number; events: never[] }> }) => void;
+    const fetchEarlier = vi.fn((url: string, signal: AbortSignal) => {
+      if (url.includes('~0~b')) {
+        return Promise.resolve({
+          tails: [{ kind: 'claude', session: S1, file: 'f1', first: 100, next: 200, more: true, events: [] }],
+        });
+      }
+      if (url.includes('~100~b')) {
+        earlierSignal = signal;
+        return new Promise<{ tails: Array<{ kind: string; session: string; first: number; next: number; events: never[] }> }>((r) => {
+          resolveEarlier = r;
+        });
+      }
+      return new Promise<never>(() => {});
+    });
+    const src2 = createTranscriptSource('m', 'claude', S1, { fetchTail: fetchEarlier });
+    const unsub2 = src2.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(10);
+    const pending = src2.loadEarlier!();
+    expect(earlierSignal?.aborted).toBe(false);
+    unsub2();
+    src2.dispose();
+    expect(earlierSignal?.aborted).toBe(true);
+    resolveEarlier({ tails: [{ kind: 'claude', session: S1, first: 0, next: 100, events: [] }] });
+    expect(await pending).toBe(false);
   });
 });
