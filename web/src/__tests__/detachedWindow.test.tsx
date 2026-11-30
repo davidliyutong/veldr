@@ -13,10 +13,8 @@ import { createRoot, type Root } from 'react-dom/client';
 const shellRef = vi.hoisted(() => ({ current: undefined as unknown }));
 const connHandlers = vi.hoisted(() => ({ current: undefined as Record<string, (...args: unknown[]) => unknown> | undefined }));
 
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shellRef.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shellRef.current,
 }));
 vi.mock('../lib/conn', () => ({
   conn: {

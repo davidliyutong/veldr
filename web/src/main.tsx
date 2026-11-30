@@ -10,7 +10,7 @@ import { useStore } from './state/store';
 import { APP_SLUG } from './brand';
 import { initAppearance } from './appearance';
 import { applyTitlebar } from './desktop';
-import { desktopShell } from './shell';
+import { hostCaps } from './host';
 import { initGuiAuto } from './gui/auto';
 import { initUpdateCheck } from './update';
 import { parseGuiPath, useGui } from './gui/state';
@@ -71,7 +71,7 @@ if (guiPage) {
   void settings.then(() => {
     createRoot(document.getElementById('root')!).render(<App />);
     // Notification permission needs a user gesture (browsers only; Electron uses native notifications).
-    if (!desktopShell?.notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
+    if (!hostCaps().notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });
   // Input tells the hub which page is in use (it plays the sounds), and
   // lets the page start audio.

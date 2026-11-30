@@ -7,7 +7,7 @@
 // none, the window closes without asking. Browsers have their own question
 // (unsaved.ts warnOnUnload).
 
-import { desktopShell, type DesktopShell } from './shell';
+import { host, type CloseConfirmPort } from './host';
 import { allUnsaved, onUnsavedChange } from './state/panes';
 import { quitDialog } from './dialog';
 import { actions, terminalPlace } from './actions';
@@ -24,9 +24,9 @@ function placeOf(m: string, pane: string): string {
  * failure as stay. Once the user let it close, the page withdraws its own
  * objection to unloading; another frame's (a VS Code window's) still gets
  * the shell's native question. */
-export async function answerClose(shell: Pick<DesktopShell, 'answerClose'>) {
+export async function answerClose(close: Pick<CloseConfirmPort, 'answerClose'>) {
   setLeaving(false);
-  shell.answerClose('asking');
+  close.answerClose('asking');
   let answer: 'close' | 'stay' = 'stay';
   let show: { m: string; pane: string } | undefined;
   try {
@@ -35,7 +35,7 @@ export async function answerClose(shell: Pick<DesktopShell, 'answerClose'>) {
     console.warn(e);
   }
   if (answer === 'close') setLeaving(true);
-  shell.answerClose(answer);
+  close.answerClose(answer);
   if (show) actions.focusPane(show.m, show.pane);
 }
 
@@ -56,16 +56,16 @@ async function decide(show: (f: { m: string; pane: string }) => void): Promise<'
 
 /** Follows the desktop shell's close requests and keeps it told how many
  * panes have unsaved changes; returns a function that stops it. */
-export function followDesktopClose(shell: DesktopShell | undefined = desktopShell): () => void {
-  if (!shell?.onCloseRequest || !shell.setUnsaved || !shell.answerClose) return () => {};
+export function followDesktopClose(close: CloseConfirmPort | undefined = host().closeConfirm): () => void {
+  if (!close?.available) return () => {};
   let told = -1;
   const tell = () => {
     const n = allUnsaved().length;
-    if (n !== told) shell.setUnsaved((told = n));
+    if (n !== told) close.setUnsaved((told = n));
   };
   tell();
   const offChange = onUnsavedChange(tell);
-  const offRequest = shell.onCloseRequest(() => void answerClose(shell));
+  const offRequest = close.onCloseRequest(() => void answerClose(close));
   return () => {
     offChange();
     offRequest();

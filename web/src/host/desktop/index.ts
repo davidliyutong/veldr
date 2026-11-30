@@ -1,0 +1,220 @@
+// Desktop (Electron) implementation of HostPorts backed by window.desktopShell.
+// Only files under web/src/host/desktop/ may reference DesktopShell / desktopShell.
+import { openChannel } from '../../lib/transport';
+import type { DesktopShell, HostMode } from '../contract';
+import { SPEECH_WS_PATH, type HostPorts } from '../ports';
+import { readDesktopShell } from './bridge';
+
+export { readDesktopShell } from './bridge';
+
+const noop = () => {};
+const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
+
+/** Adapts an Electron preload DesktopShell bridge into domain-split HostPorts.
+ * In `remote` mode, local-machine-only ports (fileDrop, folderQueue,
+ * fullDiskAccess) report unavailable while speech still delegates to the local
+ * built-in hub. */
+export function createDesktopHost(shell: DesktopShell): HostPorts {
+  const modeOf = (): HostMode => (shell.mode === 'remote' ? 'remote' : 'local');
+  const isLocal = () => modeOf() === 'local';
+
+  return {
+    kind: 'desktop',
+    get mode() {
+      return modeOf();
+    },
+
+    menu: {
+      get available() {
+        return typeof shell.onCommand === 'function';
+      },
+      get canSetDisabled() {
+        return typeof shell.setDisabledCommands === 'function';
+      },
+      onCommand(fn) {
+        return typeof shell.onCommand === 'function' ? shell.onCommand(fn) : noop;
+      },
+      setDisabledCommands(commands) {
+        shell.setDisabledCommands?.(commands);
+      },
+    },
+
+    closeConfirm: {
+      get available() {
+        return (
+          typeof shell.onCloseRequest === 'function' && typeof shell.setUnsaved === 'function' && typeof shell.answerClose === 'function'
+        );
+      },
+      setUnsaved(count) {
+        shell.setUnsaved?.(count);
+      },
+      onCloseRequest(fn) {
+        return typeof shell.onCloseRequest === 'function' ? shell.onCloseRequest(fn) : noop;
+      },
+      answerClose(answer) {
+        shell.answerClose?.(answer);
+      },
+    },
+
+    window: {
+      get detached() {
+        return shell.detached === true;
+      },
+      get canOpenTab() {
+        return Boolean(shell.windows);
+      },
+      canZoom: true,
+      get canSampleMetrics() {
+        return typeof shell.metrics === 'function';
+      },
+      get titlebar() {
+        return shell.titlebar;
+      },
+      openTab(opts) {
+        return shell.windows ? shell.windows.openTab(opts) : Promise.resolve(false);
+      },
+      focusMain() {
+        shell.windows?.focusMain();
+      },
+      isOverMain(screenX, screenY) {
+        return shell.windows ? shell.windows.isOverMain(screenX, screenY) : Promise.resolve(false);
+      },
+      metrics() {
+        return typeof shell.metrics === 'function' ? shell.metrics() : Promise.resolve(undefined);
+      },
+    },
+
+    notifications: {
+      get available() {
+        return Boolean(shell.notifications);
+      },
+      get canSetBadge() {
+        return typeof shell.notifications?.setBadgeCount === 'function';
+      },
+      supported() {
+        return shell.notifications ? shell.notifications.supported() : Promise.resolve(false);
+      },
+      show(opts) {
+        return shell.notifications ? shell.notifications.show(opts) : Promise.resolve(false);
+      },
+      close(tag) {
+        shell.notifications?.close(tag);
+      },
+      setBadgeCount(count) {
+        shell.notifications?.setBadgeCount?.(count);
+      },
+      onClick(fn) {
+        return shell.notifications ? shell.notifications.onClick(fn) : noop;
+      },
+    },
+
+    material: {
+      get available() {
+        return Boolean(shell.materials?.some((id) => id !== 'opaque'));
+      },
+      get materials() {
+        return shell.materials ?? EMPTY_MATERIALS;
+      },
+    },
+
+    haptics: {
+      get available() {
+        return typeof shell.haptic === 'function';
+      },
+      tick() {
+        shell.haptic?.();
+      },
+    },
+
+    fileDrop: {
+      get available() {
+        return isLocal() && typeof shell.pathForFile === 'function';
+      },
+      pathForFile(file) {
+        return isLocal() && typeof shell.pathForFile === 'function' ? shell.pathForFile(file) : '';
+      },
+    },
+
+    folderQueue: {
+      get available() {
+        return isLocal() && typeof shell.onOpenFolders === 'function';
+      },
+      onOpenFolders(fn) {
+        return isLocal() && typeof shell.onOpenFolders === 'function' ? shell.onOpenFolders(fn) : noop;
+      },
+    },
+
+    fullDiskAccess: {
+      get available() {
+        return isLocal() && Boolean(shell.privacy);
+      },
+      openFullDiskAccess() {
+        if (isLocal()) shell.privacy?.openFullDiskAccess();
+      },
+      revealTerminalCore() {
+        if (isLocal()) shell.privacy?.revealTerminalCore();
+      },
+      relaunch() {
+        if (isLocal()) shell.privacy?.relaunch();
+      },
+    },
+
+    vault: {
+      get available() {
+        return Boolean(shell.verifyUser);
+      },
+      get verifyUser() {
+        return shell.verifyUser;
+      },
+    },
+
+    speech: {
+      available: true,
+      target: 'local-hub',
+      openSocket(path = SPEECH_WS_PATH) {
+        // Desktop speech delegates to the local built-in hub through the shell's
+        // hub channel bridge (desktopChannels / PortSocket).
+        return openChannel(path);
+      },
+    },
+
+    browser: {
+      get available() {
+        return Boolean(shell.browser);
+      },
+      nativeView: false,
+      get canTrackKeyUp() {
+        return typeof shell.browser?.onKeyUp === 'function';
+      },
+      onOpen(fn) {
+        return shell.browser?.onOpen ? shell.browser.onOpen(fn) : noop;
+      },
+      onKeyUp(fn) {
+        return shell.browser?.onKeyUp ? shell.browser.onKeyUp(fn) : noop;
+      },
+    },
+
+    profiles: { available: false },
+    forwards: { available: false },
+  };
+}
+
+let cachedShell: DesktopShell | undefined;
+let cachedHost: HostPorts | undefined;
+
+/** Returns a cached desktop HostPorts for the active window.desktopShell, or
+ * undefined when running outside the Electron desktop shell. Re-adapts
+ * automatically if globalThis.desktopShell changes (e.g. in tests). */
+export function currentDesktopHost(): HostPorts | undefined {
+  const shell = readDesktopShell();
+  if (!shell) {
+    cachedShell = undefined;
+    cachedHost = undefined;
+    return undefined;
+  }
+  if (shell !== cachedShell || !cachedHost) {
+    cachedShell = shell;
+    cachedHost = createDesktopHost(shell);
+  }
+  return cachedHost;
+}

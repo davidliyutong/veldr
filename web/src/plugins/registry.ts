@@ -6,7 +6,7 @@ import { riskDialog } from '../dialog';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
 import { builtinDefaults, setSetting, useSettings, type Client, type Section } from '../settings';
-import type { NotificationTarget } from '../shell';
+import type { NotificationTarget } from '../host';
 import type { PluginView } from '../term/layout';
 import type { CommandDef, NewTabItem, PaletteItem, PanelDef, PaneViewDef, PluginDef, TerminalHeaderProps, UnopenedAgent } from './api';
 

@@ -15,8 +15,6 @@ import {
   systemPreferences,
   type BaseWindow,
   type BrowserWindowConstructorOptions,
-  type IpcMainEvent,
-  type IpcMainInvokeEvent,
   type WebContents,
 } from 'electron';
 import { spawn } from 'node:child_process';
@@ -26,11 +24,11 @@ import { electronPort, refuseChannel, type ElectronPort } from '../../backend/ho
 import registry from '../../spec/generated/registry.json';
 import tokens from '../../spec/tokens.json';
 import { APP_NAME, APP_SLUG } from '../../web/src/brand';
+import type { OpenedFolders, OpenTabWindowOptions } from '../../web/src/host/contract';
 import { detectLocale, translate } from '../../web/src/i18n';
 import type { MessageKey } from '../../web/src/i18n/en';
-import type { OpenedFolders, OpenTabWindowOptions } from '../../web/src/shell';
 import { channels } from './bridge';
-import { closeGuard, isCloseAnswer, parseUnsaved, type CloseGuard } from './closeGuard';
+import { closeGuard, type CloseGuard } from './closeGuard';
 import {
   clampWindowBounds,
   DETACHED_COMMANDS,
@@ -40,10 +38,10 @@ import {
   MAX_DETACHED_WINDOWS,
   menuDisabledFor,
   nextQuitTarget,
-  parseOpenTabRequest,
   pointInBounds,
   type QuitWindow,
 } from './detached';
+import { createIpcRouter } from './ipcContract';
 import {
   channelHead,
   HubHost,
@@ -446,60 +444,40 @@ function applyBindings(b: Binding[]) {
   buildMenu();
 }
 
-// Messages count only from the top frame of the main window showing the hub.
-function fromMainPage(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
-  const frame = event.senderFrame;
-  return (
-    !!mainWindow &&
-    !!frame &&
-    event.sender === mainWindow.webContents &&
-    frame === event.sender.mainFrame &&
-    // The document's origin, not only its URL's: a sandboxed document at
-    // a URL of the app's is of an opaque origin.
-    frame.origin === origin &&
-    isInternal(frame.url, origin)
-  );
-}
+// All desktopShell IPC endpoints go through the allowlisted contract router:
+// sender top-level frame + window/mode/platform check, parameter schema & limit
+// decoding, and unlisted channel denial (ipcContract.ts, web/src/host/contract.ts).
+const ipc = createIpcRouter<DetachedEntry>(ipcMain, {
+  origin,
+  platform,
+  resolveWindow(sender) {
+    if (mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents) {
+      return { window: 'main', mode: 'local' };
+    }
+    const det = detachedForContents(sender as WebContents);
+    return det ? { window: 'detached', mode: 'local', detached: det } : undefined;
+  },
+});
 
-function fromDetachedPage(event: IpcMainEvent | IpcMainInvokeEvent) {
-  const frame = event.senderFrame;
-  if (!frame || frame !== event.sender.mainFrame || frame.origin !== origin || !isInternal(frame.url, origin)) return undefined;
-  return detachedForContents(event.sender);
-}
-
-ipcMain.on(channels.menuState, (event, value: unknown) => {
-  if (!fromMainPage(event)) return;
+ipc.on('menu.setDisabled', (_ctx, value) => {
   const next = parseDisabled(value);
   if (next) applyDisabled(next);
 });
 
-ipcMain.on(channels.unsaved, (event, value: unknown) => {
-  const n = parseUnsaved(value);
-  if (n === undefined) return;
-  if (fromMainPage(event)) {
-    guard?.setUnsaved(n);
-    return;
-  }
-  fromDetachedPage(event)?.guard.setUnsaved(n);
+ipc.on('closeConfirm.setUnsaved', (ctx, n) => {
+  if (ctx.window === 'main') guard?.setUnsaved(n);
+  else ctx.detached?.guard.setUnsaved(n);
 });
 
-ipcMain.on(channels.closeAnswer, (event, value: unknown) => {
-  if (!isCloseAnswer(value)) return;
-  if (fromMainPage(event)) {
-    guard?.answer(value);
-    return;
-  }
-  fromDetachedPage(event)?.guard.answer(value);
+ipc.on('closeConfirm.answer', (ctx, value) => {
+  if (ctx.window === 'main') guard?.answer(value);
+  else ctx.detached?.guard.answer(value);
 });
 
-ipcMain.handle(channels.windowOpenTab, (event, value: unknown) => {
-  if (!fromMainPage(event) && !fromDetachedPage(event)) return false;
-  const req = parseOpenTabRequest(value);
-  return req ? openDetachedTabWindow(req) : false;
-});
+ipc.handle('windows.openTab', (_ctx, req) => openDetachedTabWindow(req));
 
-ipcMain.on(channels.windowFocusMain, (event) => {
-  const det = fromDetachedPage(event);
+ipc.on('windows.focusMain', (ctx) => {
+  const det = ctx.detached;
   if (det) {
     // Detached window is docking back into main: skip its close guard so
     // window.close() does not steal focus back from mainWindow.
@@ -512,42 +490,32 @@ ipcMain.on(channels.windowFocusMain, (event) => {
     showMain();
     return;
   }
-  if (fromMainPage(event)) showMain();
+  showMain();
 });
 
-ipcMain.handle(channels.windowIsOverMain, (event, value: unknown) => {
-  if (!fromDetachedPage(event)) return false;
+ipc.handle('windows.isOverMain', (_ctx, { x, y }) => {
   if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return false;
-  if (typeof value !== 'object' || value === null) return false;
-  const { x, y } = value as { x?: unknown; y?: unknown };
-  if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return false;
   return pointInBounds(x, y, mainWindow.getBounds());
 });
 
-ipcMain.on(channels.foldersWanted, (event, wanted: unknown) => {
-  if (!fromMainPage(event)) return;
-  const contents = event.sender;
-  folders.takenBy(wanted === true ? (opened) => contents.send(channels.openFolders, opened) : undefined);
+ipc.on('folderQueue.wanted', (ctx, wanted) => {
+  const contents = ctx.sender as WebContents;
+  folders.takenBy(wanted ? (opened) => contents.send(channels.openFolders, opened) : undefined);
 });
 
-ipcMain.on(channels.fullScreenQuery, (event) => {
-  if (fromMainPage(event) && mainWindow && !mainWindow.isDestroyed()) {
-    event.sender.send(channels.fullScreen, mainWindow.isFullScreen());
+ipc.on('titlebar.fullScreenQuery', (ctx) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    (ctx.sender as WebContents).send(channels.fullScreen, mainWindow.isFullScreen());
   }
 });
 
-ipcMain.handle(channels.notifySupported, (event) => (fromMainPage(event) ? notifications.supported() : false));
-ipcMain.handle(channels.notifyShow, (event, opts: unknown) => (fromMainPage(event) ? notifications.show(opts) : false));
-ipcMain.on(channels.notifyClose, (event, tag: unknown) => {
-  if (fromMainPage(event)) notifications.close(tag);
-});
-ipcMain.on(channels.notifyBadge, (event, count: unknown) => {
-  if (fromMainPage(event)) notifications.setBadgeCount(count);
-});
-ipcMain.on(channels.notifyClickWanted, (event, wanted: unknown) => {
-  if (!fromMainPage(event)) return;
-  const contents = event.sender;
-  notifications.takenBy(wanted === true ? (target) => contents.send(channels.notifyClick, target) : undefined);
+ipc.handle('notifications.supported', () => notifications.supported());
+ipc.handle('notifications.show', (_ctx, opts) => notifications.show(opts));
+ipc.on('notifications.close', (_ctx, tag) => notifications.close(tag));
+ipc.on('notifications.setBadgeCount', (_ctx, count) => notifications.setBadgeCount(count));
+ipc.on('notifications.clickWanted', (ctx, wanted) => {
+  const contents = ctx.sender as WebContents;
+  notifications.takenBy(wanted ? (target) => contents.send(channels.notifyClick, target) : undefined);
 });
 
 // Full Disk Access (macOS): the page asks; what opens is the shell's own.
@@ -575,48 +543,40 @@ const privacy = privacyActions(
     quit: () => app.quit(),
   },
 );
-ipcMain.on(channels.openFullDiskAccess, (event) => {
-  if (fromMainPage(event)) privacy.openFullDiskAccess();
-});
-ipcMain.on(channels.revealTerminalCore, (event) => {
-  if (fromMainPage(event)) privacy.revealTerminalCore();
-});
-ipcMain.on(channels.relaunch, (event) => {
-  if (fromMainPage(event)) privacy.relaunch();
-});
+ipc.on('fullDiskAccess.open', () => privacy.openFullDiskAccess());
+ipc.on('fullDiskAccess.revealTerminalCore', () => privacy.revealTerminalCore());
+ipc.on('fullDiskAccess.relaunch', () => privacy.relaunch());
 
 // macOS: a tick of the trackpad for each step of a swipe through the
 // sidebar's tools; the module is loaded at the first.
 const haptics = hapticsFor(() =>
   platform === 'darwin' ? loadHaptic(hapticPath(app.isPackaged ? process.resourcesPath : undefined, app.getAppPath())) : undefined,
 );
-ipcMain.on(channels.haptic, (event) => {
-  if (fromMainPage(event)) haptics.tick();
-});
+ipc.on('haptics.tick', () => haptics.tick());
 
 // What the app's processes use, for the page's Performance settings: the
 // kind of each process, its share of a processor since the last asking and
 // its memory. Nothing of what the processes hold.
-ipcMain.handle(channels.metrics, (event) =>
-  fromMainPage(event)
-    ? app.getAppMetrics().map((p) => ({
-        type: p.type,
-        name: p.name ?? p.serviceName ?? '',
-        cpu: p.cpu.percentCPUUsage,
-        memory: p.memory.workingSetSize * 1024,
-      }))
-    : [],
+ipc.handle('metrics.sample', () =>
+  app.getAppMetrics().map((p) => ({
+    type: p.type,
+    name: p.name ?? p.serviceName ?? '',
+    cpu: p.cpu.percentCPUUsage,
+    memory: p.memory.workingSetSize * 1024,
+  })),
 );
 
 // The system's prompt for the variable vault (verify.ts). The verifier
 // exists once the hub runs, with the key of this launch, which only this
 // process holds.
 let verify: Verifier | undefined;
-ipcMain.handle(channels.verifyAvailable, async (event) => (fromMainPage(event) && verify ? await verify.available() : null));
-ipcMain.handle(channels.verifyProve, async (event, nonce: unknown) => (fromMainPage(event) && verify ? await verify.prove(nonce) : null));
-ipcMain.handle(channels.verifyCanUnlock, async (event) => (fromMainPage(event) && verify ? await verify.canUnlock() : false));
-ipcMain.handle(channels.verifyUnlock, async (event, nonce: unknown) => (fromMainPage(event) && verify ? await verify.unlock(nonce) : null));
-ipcMain.handle(channels.verifyEnroll, async (event, nonce: unknown) => (fromMainPage(event) && verify ? await verify.enroll(nonce) : null));
+ipc.handle('vault.available', async () => (verify ? await verify.available() : null));
+ipc.handle('vault.prove', async (_ctx, nonce) => (verify ? await verify.prove(nonce) : null));
+ipc.handle('vault.canUnlock', async () => (verify ? await verify.canUnlock() : false));
+ipc.handle('vault.unlock', async (_ctx, nonce) => (verify ? await verify.unlock(nonce) : null));
+ipc.handle('vault.enroll', async (_ctx, nonce) => (verify ? await verify.enroll(nonce) : null));
+const unwiredIpc = ipc.missingEndpoints();
+if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
 
 /** Runs PowerShell with the script on stdin (Windows Hello). */
 const runPowerShell: RunPowerShell = (script, env) =>

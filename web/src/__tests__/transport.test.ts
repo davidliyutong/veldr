@@ -7,7 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ACK_BYTES, ABNORMAL, serveChannel, type HubChannel, type Port, type Upgrade } from '../../../backend/hosts/desktop/bridge';
-import { CHANNEL_PORT } from '../shell';
+import { CHANNEL_PORT } from '../host/contract';
 import { installPortSocket } from '../lib/portSocket';
 
 const ORIGIN = 'https://app.localhost';

@@ -10,8 +10,8 @@ import { useEffect, useRef, useState } from 'react';
 import { APP_NAME } from '../../brand';
 import { actions } from '../../actions';
 import { FDA_ROW, fetchPrivacy, relaunchApp, type Access, type PrivacyState } from '../../fullDiskAccess';
+import { host, type FullDiskAccessPort } from '../../host';
 import { t } from '../../i18n';
-import { desktopShell, type DesktopPrivacy } from '../../shell';
 import { useStore } from '../../state/store';
 
 /** Whether a settings search finds the row. */
@@ -34,11 +34,11 @@ function AccessState({ a }: { a?: Access }) {
 
 export function FullDiskAccess({ viewOnly }: { viewOnly: boolean }) {
   const m = useStore((s) => s.order.find((id) => s.machines[id]?.kind === 'local'));
-  const privacy = desktopShell?.privacy;
-  return privacy && m ? <FullDiskAccessRow m={m} privacy={privacy} viewOnly={viewOnly} /> : null;
+  const privacy = host().fullDiskAccess;
+  return privacy.available && m ? <FullDiskAccessRow m={m} privacy={privacy} viewOnly={viewOnly} /> : null;
 }
 
-function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: DesktopPrivacy; viewOnly: boolean }) {
+function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: FullDiskAccessPort; viewOnly: boolean }) {
   const ready = useStore((s) => s.machines[m]?.status === 'ready');
   const busy = useStore((s) => s.hcBusy[m] === true);
   const shown = useStore((s) => s.settingsTab?.view.row === FDA_ROW);

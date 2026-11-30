@@ -5,7 +5,7 @@ import { create } from 'zustand';
 import { hasMessage, t } from '../../i18n';
 import { actions, current } from '../../actions';
 import { useStore } from '../../state/store';
-import { desktopShell } from '../../shell';
+import { hostCaps } from '../../host';
 import { answer, failureOf, jsonInit, PluginError } from '../../lib/pluginApi';
 import { isLoopbackName, isOwnAddress } from '../../lib/webUrl';
 
@@ -186,7 +186,7 @@ const belowLocalhost = (host: string): boolean => host.toLowerCase().endsWith('.
  */
 export function otherHost(
   uiHost: string = globalThis.location?.hostname ?? '',
-  webview: boolean = !!desktopShell?.browser,
+  webview: boolean = hostCaps().browser,
 ): 'localhost' | '127.0.0.1' | undefined {
   if (webview) return 'localhost';
   const h = uiHost.toLowerCase();
@@ -306,7 +306,7 @@ export function meantUrl(real: string, port: number, local: number): string | un
  * app's webview takes any http or https address. */
 export function canFrame(url: string, theirs = false): boolean {
   const p = parseAddress(url, theirs);
-  return p.kind === 'page' && (p.loopback || !!desktopShell?.browser);
+  return p.kind === 'page' && (p.loopback || hostCaps().browser);
 }
 
 /** The host and port of an address, for a title. */
@@ -362,7 +362,7 @@ export function linkPlace(m: string, url: string, mode: LinkMode): 'pane' | 'for
   const remote = isRemote(m);
   const p = parseAddress(url, remote);
   if (p.kind !== 'page') return 'outside';
-  const webview = !!desktopShell?.browser;
+  const webview = hostCaps().browser;
   if (p.loopback) return remote ? 'forward' : otherHost() ? 'pane' : 'outside';
   if (isLoopbackName(new URL(p.url).hostname)) return !remote && webview ? 'pane' : 'outside';
   return mode === 'all' && webview ? 'pane' : 'outside';

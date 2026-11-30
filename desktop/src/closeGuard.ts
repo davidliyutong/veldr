@@ -9,21 +9,22 @@
 // (a page that does not answer), goes to that native question at once.
 // A system shutdown never waits.
 
+import { decodeEndpointParams, type CloseAnswer } from '../../web/src/host/contract';
+
 /** How long the page has to say it shows the question. */
 export const ACK_MS = 3000;
 
-/** What the page answers: it shows the question, the window may close
- * (saved, or Don't Save), or it stays (Cancel, Show). */
-export type CloseAnswer = 'asking' | 'close' | 'stay';
+export type { CloseAnswer };
 
 export function isCloseAnswer(v: unknown): v is CloseAnswer {
-  return v === 'asking' || v === 'close' || v === 'stay';
+  return decodeEndpointParams('closeConfirm.answer', v).ok;
 }
 
 /** The page's count of panes with unsaved changes, when it is one:
  * an integer from 0 to 10000. */
 export function parseUnsaved(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 10000 ? v : undefined;
+  const res = decodeEndpointParams('closeConfirm.setUnsaved', v);
+  return res.ok ? res.value : undefined;
 }
 
 export interface CloseGuardHost {

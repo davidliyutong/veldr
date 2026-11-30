@@ -9,10 +9,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 
 const shell = vi.hoisted(() => ({ current: { browser: { onOpen: () => () => {} } } as undefined | { browser?: object } }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell.current,
 }));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 

@@ -17,7 +17,7 @@ import { quitDialog, useDialog } from '../dialog';
 import { setLeaving, warnOnUnload } from '../unsaved';
 import { closeWindowPane, handleKey, handleEditorKey, leaveWindowPane } from '../keymap';
 import { runMenuCommand } from '../desktop';
-import { desktopShell } from '../shell';
+import { host, isDesktopHost } from '../host';
 import { applySettings, loadSettings } from '../settings';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
@@ -121,8 +121,9 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const files = allUnsaved().filter((f) => f.m === m && panes.has(f.pane));
     if (!files.length) return true;
     window.focus();
-    if (desktopShell?.windows) {
-      void desktopShell.windows.openTab({ m, pane });
+    const winPort = host().window;
+    if (winPort.canOpenTab) {
+      void winPort.openTab({ m, pane });
     }
     const machineLabel = useStore.getState().machines[m]?.label ?? m;
     const answer = await quitDialog(
@@ -153,7 +154,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       const live = locateTabByPanes(terms.layout(m), knownPanesRef.current);
       const targetPane = live?.tab.focused || knownPanesRef.current[0] || pane;
       syncRef.current?.notifyDock(targetPane);
-      desktopShell?.windows?.focusMain();
+      host().window.focusMain();
       setLeaving(true);
       window.close();
     } finally {
@@ -257,7 +258,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     syncRef.current = sync;
     setDockHandler(() => void dockRef.current());
     setDetachedCloseHandler(() => {
-      if (desktopShell) {
+      if (isDesktopHost()) {
         window.close();
         return;
       }
@@ -278,25 +279,25 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     let offUnsaved = () => {};
     let offCloseReq = () => {};
     let offMenuCmd = () => {};
-    const shell = desktopShell;
-    if (shell) {
+    const h = host();
+    if (h.closeConfirm.available) {
       let told = -1;
       const tell = () => {
         const panes = new Set(knownPanesRef.current);
         const n = allUnsaved().filter((f) => f.m === m && panes.has(f.pane)).length;
-        if (n !== told) shell.setUnsaved((told = n));
+        if (n !== told) h.closeConfirm.setUnsaved((told = n));
       };
       tell();
       offUnsaved = onUnsavedChange(tell);
-      offCloseReq = shell.onCloseRequest((reason) => {
+      offCloseReq = h.closeConfirm.onCloseRequest((reason) => {
         void (async () => {
           if (dockingRef.current) {
             setLeaving(true);
-            shell.answerClose('close');
+            h.closeConfirm.answerClose('close');
             return;
           }
           setLeaving(false);
-          shell.answerClose('asking');
+          h.closeConfirm.answerClose('asking');
           let ok = false;
           try {
             ok = await confirmTabUnsaved();
@@ -310,13 +311,15 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           if (ok) {
             setLeaving(true);
             sync.notifyClosed();
-            shell.answerClose('close');
+            h.closeConfirm.answerClose('close');
           } else {
-            shell.answerClose('stay');
+            h.closeConfirm.answerClose('stay');
           }
         })();
       });
-      offMenuCmd = shell.onCommand((cmd) => {
+    }
+    if (h.menu.available) {
+      offMenuCmd = h.menu.onCommand((cmd) => {
         if (cmd === 'tab.close') {
           window.close();
           return;
@@ -328,7 +331,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
 
     // Browser mode: closing the popup closes the tab unless docking back.
     const onPageHide = () => {
-      if (!desktopShell && !dockingRef.current && !closingTabRef.current) {
+      if (!isDesktopHost() && !dockingRef.current && !closingTabRef.current) {
         void closeOwnedTab();
       }
       if (!dockingRef.current) sync.notifyClosed();

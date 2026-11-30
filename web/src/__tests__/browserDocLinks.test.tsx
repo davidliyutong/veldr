@@ -15,10 +15,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 const shell = vi.hoisted(() => ({ current: undefined as undefined | { browser?: object } }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell.current,
 }));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 

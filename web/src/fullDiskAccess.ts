@@ -9,8 +9,8 @@
 
 import { APP_NAME } from './brand';
 import { confirmDialog } from './dialog';
+import { host, hostCaps } from './host';
 import { t } from './i18n';
-import { desktopShell } from './shell';
 import { useStore } from './state/store';
 
 /** Granted, denied or unknown, for files (the app) and terminals
@@ -27,7 +27,7 @@ export const FDA_ROW = 'fullDiskAccess';
 
 /** Whether this page can ask for Full Disk Access: the desktop app on macOS. */
 export function fullDiskAccessAvailable(): boolean {
-  return !!desktopShell?.privacy;
+  return hostCaps().fullDiskAccess;
 }
 
 /** The hub's local machine, whose processes the access concerns. */
@@ -57,18 +57,20 @@ export async function fetchPrivacy(m: string): Promise<PrivacyState> {
 /** Open Full Disk Access Settings…: System Settings at the list, and the
  * settings' row, which says what to turn on there and what to restart. */
 export function openFullDiskAccess() {
-  if (!desktopShell?.privacy) return;
+  const fda = host().fullDiskAccess;
+  if (!fda.available) return;
   useStore.getState().openSettings({ page: 'terminal', row: FDA_ROW });
-  desktopShell.privacy.openFullDiskAccess();
+  fda.openFullDiskAccess();
 }
 
 /** Quits the app and opens it again, after asking. */
 export async function relaunchApp() {
-  if (!desktopShell?.privacy) return;
+  const fda = host().fullDiskAccess;
+  if (!fda.available) return;
   const ok = await confirmDialog({
     title: t('fda.relaunchTitle', { app: APP_NAME }),
     message: t('fda.relaunchInfo'),
     confirm: t('fda.relaunchConfirm'),
   });
-  if (ok) desktopShell.privacy.relaunch();
+  if (ok) fda.relaunch();
 }

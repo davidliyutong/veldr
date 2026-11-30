@@ -22,7 +22,14 @@ import {
   resetNotifyForTests,
   updateBadge,
 } from '../notify';
-import * as shellMod from '../shell';
+import {
+  createDesktopHost,
+  setHostForTest,
+  type DesktopNotificationOptions,
+  type DesktopNotifications,
+  type NotificationTarget,
+} from '../host';
+import type { DesktopShell } from '../host/contract';
 import { useSettings, type SettingValue } from '../settings';
 import { useStore } from '../state/store';
 import { allPlugins, definePlugins } from '../plugins/registry';
@@ -116,6 +123,7 @@ describe('unified notification dispatcher', () => {
   });
 
   afterEach(() => {
+    setHostForTest(undefined);
     resetNotifyForTests();
     definePlugins(savedPlugins);
     vi.restoreAllMocks();
@@ -123,11 +131,11 @@ describe('unified notification dispatcher', () => {
   });
 
   it('uses Electron native notifications when desktopShell.notifications is present and routes click targets', async () => {
-    const shownNative: shellMod.DesktopNotificationOptions[] = [];
+    const shownNative: DesktopNotificationOptions[] = [];
     const closedNative: string[] = [];
     const badgeCounts: number[] = [];
-    let clickCb: ((t: shellMod.NotificationTarget) => void) | undefined;
-    const desktopNotifications: shellMod.DesktopNotifications = {
+    let clickCb: ((t: NotificationTarget) => void) | undefined;
+    const desktopNotifications: DesktopNotifications = {
       supported: async () => true,
       show: async (opts) => {
         shownNative.push(opts);
@@ -142,7 +150,7 @@ describe('unified notification dispatcher', () => {
         };
       },
     };
-    vi.spyOn(shellMod, 'desktopShell', 'get').mockReturnValue({ notifications: desktopNotifications } as shellMod.DesktopShell);
+    setHostForTest(createDesktopHost({ notifications: desktopNotifications } as DesktopShell));
 
     const off = initNotifications();
     expect(badgeCounts.at(-1)).toBe(0);
@@ -195,13 +203,13 @@ describe('unified notification dispatcher', () => {
   });
 
   it('falls back to Web Notification if Electron native show returns false', async () => {
-    const desktopNotifications: shellMod.DesktopNotifications = {
+    const desktopNotifications: DesktopNotifications = {
       supported: async () => false,
       show: async () => false,
       close: () => {},
       onClick: () => () => {},
     };
-    vi.spyOn(shellMod, 'desktopShell', 'get').mockReturnValue({ notifications: desktopNotifications } as shellMod.DesktopShell);
+    setHostForTest(createDesktopHost({ notifications: desktopNotifications } as DesktopShell));
 
     const ok = await dispatchNotification({
       title: 'Fallback test',
@@ -284,15 +292,17 @@ describe('unified notification dispatcher', () => {
       setItem: (k: string, v: string) => void storage.set(k, v),
       removeItem: (k: string) => void storage.delete(k),
     });
-    const desktopShown: shellMod.DesktopNotificationOptions[] = [];
-    vi.spyOn(shellMod, 'desktopShell', 'get').mockReturnValue({
-      notifications: {
-        supported: async () => true,
-        show: async (o: shellMod.DesktopNotificationOptions) => (desktopShown.push(o), true),
-        close: () => {},
-        onClick: () => () => {},
-      },
-    } as unknown as shellMod.DesktopShell);
+    const desktopShown: DesktopNotificationOptions[] = [];
+    setHostForTest(
+      createDesktopHost({
+        notifications: {
+          supported: async () => true,
+          show: async (o: DesktopNotificationOptions) => (desktopShown.push(o), true),
+          close: () => {},
+          onClick: () => () => {},
+        },
+      } as unknown as DesktopShell),
+    );
 
     applySnapshot({
       accounts: [],
@@ -321,7 +331,7 @@ describe('unified notification dispatcher', () => {
   });
 
   it('handles browser permission UX without spamming and shows status in the settings page', async () => {
-    vi.spyOn(shellMod, 'desktopShell', 'get').mockReturnValue(undefined);
+    setHostForTest(undefined);
     webPermission = 'default';
     set('notifications.system', true);
 

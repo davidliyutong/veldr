@@ -26,7 +26,7 @@ import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { t } from '../../i18n';
-import { desktopShell } from '../../shell';
+import { hostCaps } from '../../host';
 import { useDismiss } from '../../components/useDismiss';
 import { isLoopbackName, safeWebUrl } from '../../lib/webUrl';
 import type { PaneViewProps } from '../api';
@@ -147,7 +147,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
   const latest = useRef({ url, setFields });
   latest.current = { url, setFields };
   useEffect(() => {
-    if (!desktopShell?.browser || !nav?.url) return;
+    if (!hostCaps().browser || !nav?.url) return;
     const timer = setTimeout(() => {
       const cur = latest.current;
       const title = nav.title && nav.title !== (view.title ?? undefined) ? nav.title : undefined;

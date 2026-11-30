@@ -12,7 +12,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { DesktopShell, OpenedFolders } from '../shell';
+import type { DesktopShell, OpenedFolders } from '../host/contract';
 import { FakeXhr } from './fakeXhr';
 import { workspaceTitle } from '../term/layout';
 
@@ -183,18 +183,17 @@ describe('dropped folders', () => {
     act(() => store.useStore.setState({ machines }));
   });
 
-  it('are not taken in a browser, which has no desktop bridge', async () => {
-    vi.resetModules();
-    delete (globalThis as { desktopShell?: unknown }).desktopShell;
-    const browser = await import('../drop');
-    const fresh = await import('../state/store');
-    fresh.useStore.setState({ machines: store.useStore.getState().machines });
+  it('are not taken in a browser, which has no desktop bridge', () => {
     expect(drop.folderDropTarget()?.id).toBe('local');
-    expect(browser.folderDropTarget()).toBeUndefined();
-    // Nor are files dropped on a local pane where they are: they are uploaded.
     expect(drop.filesAreOn('local')).toBe(true);
-    expect(browser.filesAreOn('local')).toBe(false);
-    (globalThis as { desktopShell?: unknown }).desktopShell = shell;
+    try {
+      delete (globalThis as { desktopShell?: unknown }).desktopShell;
+      expect(drop.folderDropTarget()).toBeUndefined();
+      // Nor are files dropped on a local pane where they are: they are uploaded.
+      expect(drop.filesAreOn('local')).toBe(false);
+    } finally {
+      (globalThis as { desktopShell?: unknown }).desktopShell = shell;
+    }
   });
 });
 

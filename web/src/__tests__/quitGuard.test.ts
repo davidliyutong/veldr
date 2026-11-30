@@ -16,7 +16,8 @@ import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import * as L from '../term/layout';
 import { actions } from '../actions';
-import type { DesktopShell } from '../shell';
+import { createDesktopHost } from '../host';
+import type { DesktopShell } from '../host/contract';
 
 function fakeShell() {
   const counts: number[] = [];
@@ -34,7 +35,7 @@ function fakeShell() {
     },
     answerClose: (a) => answers.push(a),
   };
-  return { shell, counts, answers, ask: () => request?.() };
+  return { shell: createDesktopHost(shell).closeConfirm, counts, answers, ask: () => request?.() };
 }
 
 /** The question shown, answered with v. */

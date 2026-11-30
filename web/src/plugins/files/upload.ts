@@ -9,7 +9,7 @@
 // copied where they are instead.
 
 import { choiceDialog } from '../../dialog';
-import { desktopShell } from '../../shell';
+import { host } from '../../host';
 import { t } from '../../i18n';
 import { uploadName } from '../../lib/files';
 import { shortPath } from '../../lib/machine';
@@ -84,7 +84,7 @@ export function clipboardLocalPaths(data: Pick<DataTransfer, 'items' | 'files'>)
   const seen = new Set<string>();
   const fallback: Array<FileSystemEntry | File> = [];
   const takeFile = (f: File) => {
-    const p = desktopShell?.pathForFile(f) ?? '';
+    const p = host().fileDrop.pathForFile(f);
     if (p) {
       if (!seen.has(p)) {
         seen.add(p);
@@ -351,7 +351,7 @@ export async function uploadInto(m: string, dir: string, picked: readonly Picked
 export function localPaths(files: readonly File[]): string[] {
   const out = new Set<string>();
   for (const f of files) {
-    const p = desktopShell?.pathForFile(f) ?? '';
+    const p = host().fileDrop.pathForFile(f);
     if (!p) return [];
     const rel = f.webkitRelativePath;
     // photos/2024/a.jpg at /Users/me/photos/2024/a.jpg: /Users/me/photos.

@@ -2,17 +2,15 @@
 // detached tab windows (secondary BrowserWindows showing a single tab's core
 // panes without sidebars).
 
-import type { OpenTabWindowOptions } from '../../web/src/shell';
+import { CONTRACT_LIMITS, decodeOpenTabOptions, type OpenTabWindowOptions } from '../../web/src/host/contract';
 
 /** Maximum number of concurrent detached tab windows. */
 export const MAX_DETACHED_WINDOWS = 16;
 
-export const DETACHED_MIN_WIDTH = 420;
-export const DETACHED_MIN_HEIGHT = 300;
+export const DETACHED_MIN_WIDTH = CONTRACT_LIMITS.minTabWidth;
+export const DETACHED_MIN_HEIGHT = CONTRACT_LIMITS.minTabHeight;
 export const DETACHED_DEFAULT_WIDTH = 1040;
 export const DETACHED_DEFAULT_HEIGHT = 720;
-
-const SAFE_ID = /^[A-Za-z0-9._:@/-]{1,128}$/;
 
 export interface Rect {
   x: number;
@@ -24,23 +22,7 @@ export interface Rect {
 /** Validates an open-tab-window request from the renderer; rejects malformed
  * ids and clamps dimensions. */
 export function parseOpenTabRequest(v: unknown): OpenTabWindowOptions | undefined {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return undefined;
-  const o = v as Record<string, unknown>;
-  if (typeof o.m !== 'string' || !SAFE_ID.test(o.m)) return undefined;
-  if (typeof o.pane !== 'string' || !SAFE_ID.test(o.pane)) return undefined;
-  const out: OpenTabWindowOptions = { m: o.m, pane: o.pane };
-  if (typeof o.x === 'number' && Number.isFinite(o.x)) out.x = Math.round(o.x);
-  if (typeof o.y === 'number' && Number.isFinite(o.y)) out.y = Math.round(o.y);
-  if (typeof o.width === 'number' && Number.isFinite(o.width)) {
-    out.width = Math.round(Math.min(3840, Math.max(DETACHED_MIN_WIDTH, o.width)));
-  }
-  if (typeof o.height === 'number' && Number.isFinite(o.height)) {
-    out.height = Math.round(Math.min(2160, Math.max(DETACHED_MIN_HEIGHT, o.height)));
-  }
-  if (typeof o.title === 'string' && o.title.trim()) {
-    out.title = o.title.trim().slice(0, 200);
-  }
-  return out;
+  return decodeOpenTabOptions(v, false);
 }
 
 /** Builds the app-origin URL for a detached tab window (never takes a URL from the page). */

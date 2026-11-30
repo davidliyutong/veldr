@@ -7,7 +7,7 @@
 
 import { dockCurrentTab, isDetachedWindow } from './detachedWindow';
 import { trackDrag, type Box, type DragStart } from './drag';
-import { desktopShell } from './shell';
+import { host } from './host';
 import { terms } from './state/terms';
 import * as L from './term/layout';
 import { t } from './i18n';
@@ -105,18 +105,19 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
   // In the desktop app, probe whether the pointer is actually over the main
   // window so the "Move Back to Main Window" ghost only shows when releasing
   // will dock back (never over unrelated desktop space).
-  let overMain = !desktopShell?.windows;
+  const winPort = host().window;
+  let overMain = !winPort.canOpenTab;
   let lastProbe = 0;
   let probing = false;
   let active = true;
   const probeMain = (screenX: number, screenY: number) => {
-    const check = desktopShell?.windows?.isOverMain;
-    if (!check || probing) return;
+    if (!winPort.canOpenTab || probing) return;
     const now = Date.now();
     if (now - lastProbe < 40) return;
     lastProbe = now;
     probing = true;
-    void check(screenX, screenY)
+    void winPort
+      .isOverMain(screenX, screenY)
       .then((ok) => {
         if (active) overMain = ok;
       })
@@ -138,14 +139,14 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
         probeMain(screenX, screenY);
         return { kind: 'dock', screenX, screenY };
       }
-      if (desktopShell?.windows) overMain = false;
+      if (winPort.canOpenTab) overMain = false;
       return findTarget(src, x, y);
     },
     marker: (tg) => (tg.kind === 'dock' ? undefined : { box: markerRect(tg), zone: tg.kind === 'pane' ? tg.zone : tg.kind }),
     drop: async (tg) => {
       if (tg.kind === 'dock') {
-        if (desktopShell?.windows) {
-          if (await desktopShell.windows.isOverMain(tg.screenX, tg.screenY)) dockCurrentTab();
+        if (winPort.canOpenTab) {
+          if (await winPort.isOverMain(tg.screenX, tg.screenY)) dockCurrentTab();
         } else {
           dockCurrentTab();
         }

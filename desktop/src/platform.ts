@@ -5,7 +5,7 @@ import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { APP_DOMAIN, APP_SLUG } from '../../web/src/brand';
-import type { OpenedFolders } from '../../web/src/shell';
+import type { OpenedFolders } from '../../web/src/host/contract';
 
 export type Platform = 'darwin' | 'win32' | 'linux';
 

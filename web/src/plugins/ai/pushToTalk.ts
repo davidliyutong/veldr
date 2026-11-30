@@ -2,7 +2,7 @@
 // combining with any other key, wheel swipe, or pointer click/drag; release to
 // stop & flush; Esc cancels while recording). Disabled inside password inputs
 // and leaves normal Alt/Option combinations and terminal Meta shortcuts untouched.
-import { desktopShell } from '../../shell';
+import { host } from '../../host';
 
 export const PUSH_TO_TALK_HOLD_MS = 220;
 
@@ -110,7 +110,7 @@ export function installPushToTalk(opts: PushToTalkOptions): () => void {
   win.addEventListener('mousedown', onMouseDown, true);
   win.addEventListener('blur', onBlur);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
-  const offWebviewKeyUp = desktopShell?.browser?.onKeyUp?.((key) => {
+  const offWebviewKeyUp = host().browser.onKeyUp((key) => {
     if (key === 'Alt') stopIfActive();
   });
 

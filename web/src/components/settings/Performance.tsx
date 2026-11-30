@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react';
 import { gpuName, megabytes, percent, sample, type Usage } from '../../perf';
 import { t, type MessageKey } from '../../i18n';
-import type { ProcessUsage } from '../../shell';
+import type { ProcessUsage } from '../../host';
 
 const EVERY_MS = 2000;
 

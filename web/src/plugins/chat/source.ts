@@ -26,6 +26,7 @@ import type {
   RewindOptions,
   WindowState,
 } from '../../conversation/source';
+import { isDesktopHost } from '../../host';
 import { listDir } from '../../lib/files';
 import { RETRY_RESET_MS, retryDelay } from '../../lib/retry';
 import { useStore } from '../../state/store';
@@ -35,8 +36,6 @@ import { chatCwd, setLive, useChats, type LiveChat } from './state';
 import type { Command, Event } from './protocol';
 
 export { chatCwd };
-
-const isDesktop = () => Boolean((globalThis as { desktopShell?: unknown }).desktopShell);
 
 /** How long a source no pane shows keeps its live subscription (browser). */
 export const KEEP_MS = 60_000;
@@ -69,10 +68,10 @@ export const ATTACH_WAIT_MS = 15_000;
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
 
-export const keepMsLimit = () => (isDesktop() ? DESKTOP_KEEP_MS : KEEP_MS);
-export const keepIdleLimit = () => (isDesktop() ? DESKTOP_KEEP_IDLE : KEEP_IDLE);
-export const detachedMaxLimit = () => (isDesktop() ? DESKTOP_DETACHED_MAX : DETACHED_MAX);
-export const detachedMaxBytesLimit = () => (isDesktop() ? DESKTOP_DETACHED_MAX_BYTES : DETACHED_MAX_BYTES);
+export const keepMsLimit = () => (isDesktopHost() ? DESKTOP_KEEP_MS : KEEP_MS);
+export const keepIdleLimit = () => (isDesktopHost() ? DESKTOP_KEEP_IDLE : KEEP_IDLE);
+export const detachedMaxLimit = () => (isDesktopHost() ? DESKTOP_DETACHED_MAX : DETACHED_MAX);
+export const detachedMaxBytesLimit = () => (isDesktopHost() ? DESKTOP_DETACHED_MAX_BYTES : DETACHED_MAX_BYTES);
 
 /** The codes of a subscription's end after which it is not attached
  * again: the chat is no more, or the request cannot be taken. */

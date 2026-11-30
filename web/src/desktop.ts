@@ -6,7 +6,7 @@
 
 import { applies, commandEnabled, keyContext, runCommand, type KeyContext } from './keymap';
 import { useKeys } from './keybindings';
-import { desktopShell, type DesktopShell } from './shell';
+import { host, type DesktopTitlebar, type HostPorts } from './host';
 import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { focusedFrame, useFrames } from './codeFrames';
@@ -60,10 +60,9 @@ export function disabledCommands(): string[] {
  * geometry variables to :root (no-op in browsers and on platforms with a
  * native window frame). Called before the first paint and whenever zoom
  * changes. */
-export function applyTitlebar(shell: DesktopShell | undefined = desktopShell) {
+export function applyTitlebar(tb: DesktopTitlebar | undefined = host().window.titlebar) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  const tb = shell?.titlebar;
   if (!tb) {
     delete root.dataset.titlebar;
     delete root.dataset.fullscreen;
@@ -82,11 +81,12 @@ export function applyTitlebar(shell: DesktopShell | undefined = desktopShell) {
 
 /** Runs the menu's commands and keeps its items' enabled states current;
  * returns a function that stops it. */
-export function initDesktop(shell: DesktopShell | undefined = desktopShell): () => void {
-  applyTitlebar(shell);
-  if (!shell) return () => {};
-  const off = shell.onCommand(runMenuCommand);
-  const offFullScreen = shell.titlebar?.onFullScreen((full) => {
+export function initDesktop(ports: Pick<HostPorts, 'menu' | 'window'> = host()): () => void {
+  const tb = ports.window.titlebar;
+  applyTitlebar(tb);
+  if (!ports.menu.available && !tb) return () => {};
+  const off = ports.menu.onCommand(runMenuCommand);
+  const offFullScreen = tb?.onFullScreen((full) => {
     if (full) document.documentElement.dataset.fullscreen = 'true';
     else delete document.documentElement.dataset.fullscreen;
   });
@@ -99,7 +99,7 @@ export function initDesktop(shell: DesktopShell | undefined = desktopShell): () 
       const key = list.join(' ');
       if (key === last) return;
       last = key;
-      shell.setDisabledCommands(list);
+      ports.menu.setDisabledCommands(list);
     }, 50);
   };
   // The zoom's items and the integrated title bar's CSS inset depend on settings.
@@ -109,7 +109,7 @@ export function initDesktop(shell: DesktopShell | undefined = desktopShell): () 
     useDialog.subscribe(update),
     useKeys.subscribe(update),
     useSettings.subscribe(() => {
-      applyTitlebar(shell);
+      applyTitlebar(ports.window.titlebar);
       update();
     }),
   ];
