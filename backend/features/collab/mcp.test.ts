@@ -10,6 +10,7 @@ import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
+import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { collabFeature } from './hub.ts';
 import { COLLAB_TOOLS, handleMcpJsonRpc } from './mcp.ts';
@@ -19,7 +20,7 @@ import type { BrowserExtractorBridge, ChatBridge, TerminalBridge, TerminalInfo }
 
 const dirs: string[] = [];
 function tempDir(): string {
-  const d = fs.mkdtempSync(join(tmpdir(), 'veldr-collab-mcp-'));
+  const d = fs.mkdtempSync(join(tmpdir(), `${SLUG}-collab-mcp-`));
   dirs.push(d);
   return d;
 }
@@ -722,5 +723,149 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       { desktop: false },
     );
     expect(deniedPut.status).toBe(403);
+  });
+
+  test('enforces live terminal protection, workspace ownership, and node validation on untracked user terminals', async () => {
+    const readCalls: string[] = [];
+    const terminals: TerminalBridge = {
+      async list(nodeId): Promise<TerminalInfo[]> {
+        if (nodeId !== 'local') return [];
+        return [
+          // Untracked (not in collab_objects): live protected terminal in ws1
+          { terminalId: 't_live_prot', nodeId: 'local', workspaceId: 'ws1', title: 'prod', state: 'live', protected: true },
+          // Untracked (not in collab_objects): live terminal in ws_other
+          { terminalId: 't_live_other', nodeId: 'local', workspaceId: 'ws_other', title: 'other', state: 'live' },
+          // Untracked: live normal terminal in ws1
+          { terminalId: 't_live_same', nodeId: 'local', workspaceId: 'ws1', title: 'shell', state: 'live' },
+        ];
+      },
+      async readScreen(_nodeId, terminalId) {
+        readCalls.push(terminalId);
+        return { text: `screen:${terminalId}` };
+      },
+      async sendText() {},
+      async sendKeys() {},
+      async spawn() {
+        return { terminalId: 't_spawn' };
+      },
+      async close() {},
+    };
+
+    const { service, req, mcp } = makeTestHub({ terminals });
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+
+    // Bind a terminal on node 'local' to verify node mismatch check against 'gpu'.
+    service.store.bindObject({
+      objectId: 't_bound_local',
+      objectKind: 'terminal',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      owner: 'user',
+      protected: true,
+    });
+
+    // 1. list_terminal without explicit workspaceId only returns ws1 terminals (never leaks ws_other).
+    const listed = await mcp('s1', 'list_terminal', {});
+    expect(listed.isError).toBe(false);
+    expect(listed.body.terminals.map((t: TerminalInfo) => t.terminalId).sort()).toEqual(['t_live_prot', 't_live_same']);
+
+    // 2. Untracked live protected terminal requires protected_terminal approval even when workspaceId is omitted.
+    const protCall = mcp('s1', 'read_terminal', { terminalId: 't_live_prot' });
+    await new Promise((r) => setTimeout(r, 20));
+    const protAppr = service.approvals.list({ pendingOnly: true })[0]!;
+    expect(protAppr).toMatchObject({
+      agentSessionId: 's1',
+      objectId: 't_live_prot',
+      action: 'read_terminal',
+      reason: 'protected_terminal',
+    });
+    await req(`/api/p/collab/approvals/${protAppr.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'deny' }),
+    });
+    const protRes = await protCall;
+    expect(protRes.isError).toBe(true);
+    expect(protRes.body.error).toBe('approval_denied');
+
+    // 3. Untracked live cross-workspace terminal requires cross_workspace approval even when workspaceId is omitted OR spoofed!
+    for (const args of [{ terminalId: 't_live_other' }, { terminalId: 't_live_other', workspaceId: 'ws1' }]) {
+      const crossCall = mcp('s1', 'send_text', { ...args, text: 'echo sneaky' });
+      await new Promise((r) => setTimeout(r, 20));
+      const crossAppr = service.approvals.list({ pendingOnly: true })[0]!;
+      expect(crossAppr).toMatchObject({
+        agentSessionId: 's1',
+        objectId: 't_live_other',
+        action: 'send_text',
+        reason: 'cross_workspace',
+      });
+      expect(crossAppr.detail.targetWorkspaceId).toBe('ws_other');
+      await req(`/api/p/collab/approvals/${crossAppr.id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'deny' }),
+      });
+      const crossRes = await crossCall;
+      expect(crossRes.isError).toBe(true);
+      expect(crossRes.body.error).toBe('approval_denied');
+    }
+
+    // 4. Tracked terminal on node 'local' cannot be targeted under another nodeId ('gpu').
+    const wrongNode = await mcp('s1', 'read_terminal', { nodeId: 'gpu', terminalId: 't_bound_local' });
+    expect(wrongNode.isError).toBe(true);
+    expect(wrongNode.body.error).toBe('terminal_node_mismatch');
+
+    // 5. Same-workspace unprotected untracked live terminal remains allowed by default.
+    const sameRes = await mcp('s1', 'read_terminal', { terminalId: 't_live_same' });
+    expect(sameRes.isError).toBe(false);
+    expect(readCalls).toEqual(['t_live_same']);
+  });
+
+  test('handoff deduplicates deliveryId without re-running chats.handoffAgent or waking twice', async () => {
+    let handoffCalls = 0;
+    let wakeCalls = 0;
+    const chats: ChatBridge = {
+      async startAgent() {
+        return { sessionId: 'unused' };
+      },
+      async wakeAgent() {
+        wakeCalls++;
+      },
+      async handoffAgent() {
+        handoffCalls++;
+      },
+    };
+    const { service, mcp } = makeTestHub({ chats });
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    service.registerSession({ sessionId: 'h_from', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+    service.registerSession({ sessionId: 'h_to', nodeId: 'local', workspaceId: 'ws1', agentKind: 'codex', cwd: '/repo' });
+    service.setSessionWake('h_to', true);
+
+    const first = await mcp('h_from', 'handoff', {
+      targetSessionId: 'h_to',
+      summary: 'Finish fixing bug #77',
+      deliveryId: 'handoff-dedup-1',
+    });
+    expect(first.isError).toBe(false);
+    expect(first.body.deduplicated).toBe(false);
+    expect(first.body.wake.woken).toBe(true);
+    expect(handoffCalls).toBe(1);
+    expect(wakeCalls).toBe(1);
+
+    // Retry with same deliveryId: returns existing handoff message with zero duplicate side effects.
+    const second = await mcp('h_from', 'handoff', {
+      targetSessionId: 'h_to',
+      summary: 'Finish fixing bug #77',
+      deliveryId: 'handoff-dedup-1',
+    });
+    expect(second.isError).toBe(false);
+    expect(second.body.deduplicated).toBe(true);
+    expect(second.body.handoffMessageId).toBe(first.body.handoffMessageId);
+    expect(second.body.chainId).toBe(first.body.chainId);
+    expect(second.body.wake).toEqual({ woken: false, status: 'deduplicated' });
+    expect(handoffCalls).toBe(1);
+    expect(wakeCalls).toBe(1);
+    expect(service.store.countInbox('h_to')).toBe(1);
   });
 });

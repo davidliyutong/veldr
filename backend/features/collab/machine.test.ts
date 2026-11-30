@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { call } from '#kernel/agent.ts';
 import { machineOf, rig, type Rig } from '#machine/testing.ts';
-import { env as brandEnv } from '#shared/lib/brand.ts';
+import { DATA_DIR_NAME, SLUG, env as brandEnv } from '#shared/lib/brand.ts';
 import { collabMachine, ManagedConfigReceiver } from './machine.ts';
 import { computeBundleDigest, sha256Hex } from './managedConfig.ts';
 import { collabProtocol } from './protocol.ts';
@@ -13,7 +13,7 @@ let r: Rig | undefined;
 const dirs: string[] = [];
 
 function tempDir(): string {
-  const d = fs.mkdtempSync(join(tmpdir(), 'veldr-collab-node-'));
+  const d = fs.mkdtempSync(join(tmpdir(), `${SLUG}-collab-node-`));
   dirs.push(d);
   return d;
 }
@@ -45,7 +45,7 @@ describe('node-side managed config receiver (§9.4)', () => {
     }
     const homeBefore = fs.readdirSync(fakeHome).sort();
 
-    const receiver = new ManagedConfigReceiver(join(fakeHome, '.veldr', 'collab-config'));
+    const receiver = new ManagedConfigReceiver(join(fakeHome, DATA_DIR_NAME, 'collab-config'));
 
     // Activate 5 versions sequentially; only the last 3 must be retained!
     for (let i = 1; i <= 5; i++) {
@@ -104,7 +104,7 @@ describe('node-side managed config receiver (§9.4)', () => {
     }
     const homeAfter = fs
       .readdirSync(fakeHome)
-      .filter((x) => x !== '.veldr')
+      .filter((x) => x !== DATA_DIR_NAME)
       .sort();
     expect(homeAfter).toEqual(homeBefore);
   });

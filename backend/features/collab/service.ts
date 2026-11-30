@@ -747,20 +747,64 @@ export class CollabService {
     };
   }
 
-  private resolveTargetTerminal(
+  private async resolveTargetTerminal(
     session: CollabSession,
     args: Record<string, unknown>,
-  ): { nodeId: string; terminalId: string; workspaceId: string; tracked?: TrackedObject } {
+    signal?: AbortSignal,
+  ): Promise<{ nodeId: string; terminalId: string; workspaceId: string; tracked?: TrackedObject }> {
     const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
     const terminalId = typeof args.terminalId === 'string' ? args.terminalId : '';
     if (!validCollabId(nodeId)) throw new Fail('invalid_node', 400, 'invalid nodeId');
     if (!terminalId || terminalId.length > 128 || /[\x00-\x1f\x7f/]/.test(terminalId)) {
       throw new Fail('invalid_terminal', 400, 'invalid terminalId');
     }
-    const tracked = this.store.getObject(terminalId);
+    const storeObj = this.store.getObject(terminalId);
+    const rawTracked = storeObj?.objectKind === 'terminal' ? storeObj : undefined;
+    const liveList = this.terminals ? await this.terminals.list(nodeId, signal) : [];
+    const live = liveList.find((t) => t.terminalId === terminalId);
+
+    // Reject node mismatch when the terminal is bound to another node and is not a
+    // distinct live terminal on the requested node.
+    if (rawTracked && rawTracked.nodeId !== nodeId && !live) {
+      throw new Fail('terminal_node_mismatch', 403, 'terminal belongs to a different node');
+    }
+    const tracked = rawTracked && rawTracked.nodeId === nodeId ? rawTracked : undefined;
+    const liveWorkspaceId = typeof live?.workspaceId === 'string' && live.workspaceId ? live.workspaceId : undefined;
     const workspaceId =
-      tracked?.workspaceId ?? (typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId);
-    return { nodeId, terminalId, workspaceId, tracked };
+      tracked?.workspaceId ??
+      liveWorkspaceId ??
+      (typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId);
+    if (!validCollabId(workspaceId)) throw new Fail('invalid_workspace', 400, 'invalid workspaceId');
+
+    // Merge tracked store metadata and live terminal labels so protected/owner/workspace
+    // checks always apply even to untracked user terminals.
+    let targetObject: TrackedObject | undefined = tracked;
+    if (tracked && live) {
+      const ref = this.store.verifyWorkspace({ nodeId, workspaceId });
+      targetObject = {
+        ...tracked,
+        workspaceId: ref.workspaceId,
+        workspaceKey: workspaceKey(ref),
+        owner: tracked.owner ?? live.owner ?? 'user',
+        protected: Boolean(tracked.protected || live.protected),
+      };
+    } else if (!tracked && live) {
+      const ref = this.store.verifyWorkspace({ nodeId, workspaceId });
+      targetObject = {
+        objectId: terminalId,
+        objectKind: 'terminal',
+        hubId: ref.hubId,
+        nodeId: ref.nodeId,
+        workspaceId: ref.workspaceId,
+        workspaceKey: workspaceKey(ref),
+        owner: live.owner ?? 'user',
+        protected: Boolean(live.protected),
+        metadata: {},
+        createdAt: 0,
+      };
+    }
+
+    return { nodeId, terminalId, workspaceId, tracked: targetObject };
   }
 
   private async toolListTerminal(
@@ -789,12 +833,12 @@ export class CollabService {
         const obj = trackedById.get(t.terminalId);
         return {
           ...t,
-          workspaceId: obj?.workspaceId ?? t.workspaceId ?? workspaceId,
+          workspaceId: obj?.workspaceId ?? (t.workspaceId || workspaceId),
           owner: obj?.owner ?? t.owner ?? 'user',
           protected: Boolean(obj?.protected || t.protected),
         };
       })
-      .filter((t) => !args.workspaceId || t.workspaceId === workspaceId);
+      .filter((t) => t.workspaceId === workspaceId);
     return { nodeId, workspaceId, terminals };
   }
 
@@ -804,7 +848,7 @@ export class CollabService {
     approvalId: string | undefined,
     signal: AbortSignal,
   ) {
-    const { nodeId, terminalId, workspaceId, tracked } = this.resolveTargetTerminal(session, args);
+    const { nodeId, terminalId, workspaceId, tracked } = await this.resolveTargetTerminal(session, args, signal);
     await this.enforcePolicy({
       session,
       targetNodeId: nodeId,
@@ -862,7 +906,7 @@ export class CollabService {
     const text = typeof args.text === 'string' ? args.text : '';
     if (!text) throw new Fail('invalid_params', 400, 'send_text requires non-empty text');
     if (Buffer.byteLength(text, 'utf8') > 64 * 1024) throw new Fail('text_too_large', 413, 'text exceeds 64 KiB');
-    const { nodeId, terminalId, workspaceId, tracked } = this.resolveTargetTerminal(session, args);
+    const { nodeId, terminalId, workspaceId, tracked } = await this.resolveTargetTerminal(session, args, signal);
     await this.enforcePolicy({
       session,
       targetNodeId: nodeId,
@@ -887,7 +931,7 @@ export class CollabService {
       throw new Fail('invalid_params', 400, 'send_keys requires 1-64 key strings');
     }
     const encoded = encodeTerminalKeys(keys as string[]);
-    const { nodeId, terminalId, workspaceId, tracked } = this.resolveTargetTerminal(session, args);
+    const { nodeId, terminalId, workspaceId, tracked } = await this.resolveTargetTerminal(session, args, signal);
     await this.enforcePolicy({
       session,
       targetNodeId: nodeId,
@@ -919,7 +963,7 @@ export class CollabService {
       }
     }
     const timeoutMs = clampWaitMs(typeof args.timeoutSec === 'number' ? args.timeoutSec : undefined, this.defaultWaitSeconds());
-    const { nodeId, terminalId, workspaceId, tracked } = this.resolveTargetTerminal(session, args);
+    const { nodeId, terminalId, workspaceId, tracked } = await this.resolveTargetTerminal(session, args, signal);
     await this.enforcePolicy({
       session,
       targetNodeId: nodeId,
@@ -1016,7 +1060,7 @@ export class CollabService {
     approvalId: string | undefined,
     signal: AbortSignal,
   ) {
-    const { nodeId, terminalId, workspaceId, tracked } = this.resolveTargetTerminal(session, args);
+    const { nodeId, terminalId, workspaceId, tracked } = await this.resolveTargetTerminal(session, args, signal);
     await this.enforcePolicy({
       session,
       targetNodeId: nodeId,
@@ -1033,7 +1077,8 @@ export class CollabService {
     });
     if (!this.terminals) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
     await this.terminals.close(nodeId, terminalId, signal);
-    this.store.removeObject(terminalId);
+    const existing = this.store.getObject(terminalId);
+    if (existing && existing.nodeId === nodeId) this.store.removeObject(terminalId);
     return { ok: true, nodeId, terminalId };
   }
 
@@ -1362,10 +1407,11 @@ export class CollabService {
       signal,
     });
 
+    const deliveryId = typeof args.deliveryId === 'string' && args.deliveryId ? args.deliveryId : undefined;
     const chainId = session.chainId ?? `chain_${randomBytes(8).toString('hex')}`;
     const effectivePermissions = intersectPermissions(session.effectivePermissions, receiver.effectivePermissions);
     const sent = this.store.sendMessage({
-      deliveryId: typeof args.deliveryId === 'string' ? args.deliveryId : undefined,
+      deliveryId,
       chainId,
       fromSessionId: session.sessionId,
       fromWorkspaceKey: session.workspaceKey,
@@ -1376,29 +1422,36 @@ export class CollabService {
       effectivePermissions,
     });
 
-    if (this.chats?.handoffAgent) {
-      await this.chats.handoffAgent({
-        nodeId: receiver.nodeId,
-        fromSessionId: session.sessionId,
-        toSessionId: receiver.sessionId,
-        summary,
-        signal,
+    const effectiveDeliveryId = deliveryId ?? sent.message.id;
+    let wake: WakeOutcome;
+    if (sent.deduplicated) {
+      wake = { woken: false, status: 'deduplicated' };
+    } else {
+      if (this.chats?.handoffAgent) {
+        await this.chats.handoffAgent({
+          nodeId: receiver.nodeId,
+          fromSessionId: session.sessionId,
+          toSessionId: receiver.sessionId,
+          summary,
+          signal,
+        });
+      }
+      this.notifyMessageWaiters(sent.message);
+      this.emit({ kind: 'mailbox_message', message: sent.message }, receiver.nodeId);
+      wake = this.wake.considerWake({
+        sender: session,
+        receiver,
+        message: sent.message,
+        deliveryId: effectiveDeliveryId,
       });
     }
-
-    const wake = this.wake.considerWake({
-      sender: session,
-      receiver,
-      message: sent.message,
-      deliveryId: sent.message.deliveryId ?? sent.message.id,
-    });
-    this.notifyMessageWaiters(sent.message);
-    this.emit({ kind: 'mailbox_message', message: sent.message }, receiver.nodeId);
 
     return {
       handoffMessageId: sent.message.id,
       targetSessionId: receiver.sessionId,
-      chainId,
+      chainId: sent.message.chainId,
+      deliveryId: effectiveDeliveryId,
+      deduplicated: sent.deduplicated,
       effectivePermissions,
       approvalsTransferred: false,
       credentialsTransferred: false,

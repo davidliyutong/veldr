@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
+import { SLUG } from '#shared/lib/brand.ts';
 import {
   confirmationTokenFor,
   detectExecutableMcp,
@@ -14,7 +15,7 @@ import {
 
 const dirs: string[] = [];
 function tempDir(): string {
-  const d = fs.mkdtempSync(join(tmpdir(), 'veldr-collab-cfg-'));
+  const d = fs.mkdtempSync(join(tmpdir(), `${SLUG}-collab-cfg-`));
   dirs.push(d);
   return d;
 }

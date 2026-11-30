@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
+import { SLUG } from '#shared/lib/brand.ts';
 import { defaultPermissions } from './policy.ts';
 import { CollabStore } from './store.ts';
 import { MAILBOX_RETENTION_MS, MAX_MESSAGE_BYTES, MAX_MESSAGES_PER_MAILBOX } from './types.ts';
@@ -10,7 +11,7 @@ import { WakeController } from './wake.ts';
 
 const dirs: string[] = [];
 function tempDir(): string {
-  const d = fs.mkdtempSync(join(tmpdir(), 'veldr-collab-mb-'));
+  const d = fs.mkdtempSync(join(tmpdir(), `${SLUG}-collab-mb-`));
   dirs.push(d);
   return d;
 }
