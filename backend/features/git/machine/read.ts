@@ -14,6 +14,7 @@ import { Fail } from '#shared/lib/fail.ts';
 import { MAX_IGNORED, MAX_STATUS, badParams, cleanPath, remoteURLs } from './check.ts';
 import { MAX_OUTPUT } from './run.ts';
 import { Repo, gitDirs, progress, readSmall, text, type GitContext } from './repo.ts';
+import { MAX_SCAN_DIRS, SKIPPED_DIRS } from './repos.ts';
 
 /** Bounds a file's contents the diff pane gets. */
 export const MAX_BLOB = 8 << 20;
@@ -23,10 +24,9 @@ export const MAX_PAGE = 1000;
 /** Bounds the branches with an upstream whose ahead and behind branches
  * reads: each takes a walk of history. */
 export const MAX_TRACKED = 300;
-/** Bounds the search for repositories inside one. */
+/** Bounds the search for repositories inside one (with MAX_SCAN_DIRS). */
 export const MAX_NESTED_DEPTH = 8;
-const MAX_SCAN_DIRS = 2000;
-const MAX_NESTED_REPOS = 64;
+export const MAX_NESTED_REPOS = 256;
 /** Bounds the entries of refs/ a watch looks at. */
 const MAX_WATCHED = 4000;
 
@@ -122,8 +122,10 @@ export async function repoInfo(ctx: GitContext, dir: string | undefined): Promis
     up = posix.dirname(outer);
   }
   info.parents = parents;
-  info.nested = await nestedRepos(info.root as string);
-  return omitEmpty(info, ['parents', 'nested']);
+  const nested = await nestedRepos(info.root as string);
+  info.nested = nested.repos;
+  info.nestedTruncated = nested.truncated;
+  return omitEmpty(info, ['parents', 'nested', 'nestedTruncated']);
 }
 
 /** The repository's branch, HEAD, upstream, operation in progress and
@@ -182,21 +184,28 @@ async function infoOf(r: Repo): Promise<Obj> {
 }
 
 /** The repositories inside root (submodules and nested .git directories or
- * files), found breadth first within bounds and never through a link, so
- * deep or huge trees and link loops neither hang the search nor leave
- * root; in lexical order. */
-export async function nestedRepos(root: string): Promise<string[]> {
+ * files), found breadth first within bounds (MAX_NESTED_DEPTH levels,
+ * MAX_SCAN_DIRS directories, MAX_NESTED_REPOS repositories; truncated when
+ * the last two stopped it with more to look at), never through a link nor
+ * into SKIPPED_DIRS, so deep or huge trees and link loops neither hang the
+ * search nor leave root; in lexical order. */
+export async function nestedRepos(root: string): Promise<{ repos: string[]; truncated: boolean }> {
   const out = new Set<string>();
+  let truncated = false;
+  /** Adds a repository; false when it is one too many. */
   const add = (p: string) => {
-    if (out.size < MAX_NESTED_REPOS) out.add(p);
+    if (out.has(p)) return true;
+    if (out.size >= MAX_NESTED_REPOS) return !(truncated = true);
+    out.add(p);
+    return true;
   };
   for (const p of await gitmodulesPaths(root)) {
     const cand = posix.join(root, p);
-    if ((await noLinkOnPath(root, p)) && (await isGitRoot(cand))) add(cand);
+    if ((await noLinkOnPath(root, p)) && (await isGitRoot(cand)) && !add(cand)) break;
   }
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   let scanned = 0;
-  while (queue.length > 0 && scanned < MAX_SCAN_DIRS && out.size < MAX_NESTED_REPOS) {
+  search: while (queue.length > 0 && !truncated) {
     const cur = queue.shift()!;
     let entries;
     try {
@@ -205,16 +214,18 @@ export async function nestedRepos(root: string): Promise<string[]> {
       continue;
     }
     for (const e of entries) {
-      if (scanned >= MAX_SCAN_DIRS || out.size >= MAX_NESTED_REPOS) break;
-      if (e.isSymbolicLink() || !e.isDirectory()) continue;
-      if (e.name === '.git' || e.name === 'node_modules') continue;
+      if (e.isSymbolicLink() || !e.isDirectory() || SKIPPED_DIRS.has(e.name)) continue;
+      if (scanned >= MAX_SCAN_DIRS) {
+        truncated = true;
+        break search;
+      }
       scanned++;
       const sub = posix.join(cur.dir, e.name);
-      if (await isGitRoot(sub)) add(sub);
+      if ((await isGitRoot(sub)) && !add(sub)) break search;
       if (cur.depth + 1 < MAX_NESTED_DEPTH) queue.push({ dir: sub, depth: cur.depth + 1 });
     }
   }
-  return [...out].sort();
+  return { repos: [...out].sort(), truncated };
 }
 
 /** The submodules' paths of root/.gitmodules, read without following a

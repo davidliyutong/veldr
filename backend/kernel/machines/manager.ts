@@ -1,7 +1,6 @@
 // The hub's machines: their order, the changes the UI makes (add, remove,
-// rename, enable, reorder), stored in the machines file, the changes other
-// hubs of the namespace make to that file (sync), and the states and agent
-// events the pages follow.
+// rename, enable, reorder), stored in the machines file, and the states and
+// agent events the pages follow.
 import type { Logger } from '#shared/lib/log.ts';
 import { Fail, unknownMachine } from '../fail.ts';
 import { Machine, type Dialer, type StreamHandler, type Timing } from './machine.ts';
@@ -17,9 +16,6 @@ export interface AgentEvent {
 
 export interface MachinesOptions {
   specs: readonly Spec[];
-  /** The machines this run connects of those stored (with the local
-   * machine and the --ssh ones): what sync follows. */
-  select?: (stored: readonly Spec[]) => Spec[];
   registry: Registry;
   dial: Dialer;
   logger: Logger;
@@ -32,8 +28,6 @@ export interface MachinesOptions {
 export interface MachinesListener {
   state?(st: State): void;
   agent?(ev: AgentEvent): void;
-  /** The list changed by sync; removed are the machines that left it. */
-  list?(removed: readonly string[]): void;
 }
 
 export class Machines {
@@ -162,6 +156,32 @@ export class Machines {
     return m;
   }
 
+  /** Replaces an SSH machine's target by removing it and adding a fresh
+   * machine with a new id at the same position in the order (keeping a custom
+   * label). When the target is unchanged, returns the existing machine
+   * without replacing it. */
+  async replaceTarget(id: string, next: { id: string; target: string }): Promise<{ machine: Machine; replaced: boolean }> {
+    const old = this.must(id);
+    if (old.local) throw new Fail('local', 400, 'the local machine cannot be changed');
+    if (!validTarget(next.target)) throw new Fail('invalid_target', 400, 'invalid ssh target');
+    if (old.target === next.target) return { machine: old, replaced: false };
+    if (!next.id || this.taken(id, (o) => o.id === next.id || (o.kind === 'ssh' && o.target === next.target)))
+      throw new Fail('machine_exists', 409, 'machine exists');
+    const label = old.label === old.target ? next.target : old.label;
+    const spec: Spec = { id: next.id, label, kind: 'ssh', target: next.target, enabled: true };
+    // Persist the replacement before dropping the old machine so a failed save
+    // leaves the existing machine intact.
+    this.o.registry.replace(id, spec);
+    const pos = this.order.indexOf(id);
+    await this.drop(id);
+    const m = this.create(spec);
+    if (pos >= 0 && pos <= this.order.length) this.order.splice(pos, 0, spec.id);
+    else this.order.push(spec.id);
+    this.byId.set(spec.id, m);
+    this.start(m);
+    return { machine: m, replaced: true };
+  }
+
   /** Removes an ssh machine and ends its session. */
   async remove(id: string): Promise<void> {
     const m = this.must(id);
@@ -177,44 +197,6 @@ export class Machines {
     const stop = this.stops.get(id);
     this.stops.delete(id);
     return stop?.() ?? Promise.resolve();
-  }
-
-  /** Follows the machines file after another hub of the namespace changed
-   * it (Registry.watch): starts the machines it gained, ends the sessions
-   * of those it lost (an ssh machine whose target changed is both), takes
-   * the labels, flags and order it has, and tells the listeners when the
-   * list changed. The local machine stays. */
-  sync(): void {
-    if (!this.o.select) return;
-    const want = new Map(this.o.select(this.o.registry.specs()).map((s) => [s.id, s]));
-    const removed: string[] = [];
-    for (const id of [...this.order]) {
-      const m = this.byId.get(id)!;
-      const s = want.get(id);
-      if (m.local || (s && s.kind === m.kind && (s.target ?? '') === m.target)) continue;
-      void this.drop(id);
-      removed.push(id);
-    }
-    let changed = removed.length > 0;
-    for (const s of want.values()) {
-      const m = this.byId.get(s.id);
-      if (m) {
-        if (m.setLabel(s.label)) changed = true;
-        if (m.setEnabled(s.enabled)) changed = true;
-        continue;
-      }
-      const n = this.create(s);
-      this.order.push(s.id);
-      this.byId.set(s.id, n);
-      this.start(n);
-      changed = true;
-    }
-    const order = sortByOrder(this.order, this.o.registry.getOrder());
-    if (order.some((id, i) => id !== this.order[i])) {
-      this.order = order;
-      changed = true;
-    }
-    if (changed) for (const l of this.listeners) l.list?.(removed);
   }
 
   setLabel(id: string, label: string): void {

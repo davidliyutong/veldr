@@ -5,7 +5,7 @@ import { noAudit } from '#kernel/audit.ts';
 import { sshSpec, localSpec, testMachines } from '#kernel/testing.ts';
 import { decide, exportCommand, typeExport } from './enable.ts';
 import { Manager } from './manager.ts';
-import { afterAttach, plan, retryDelay } from './plan.ts';
+import { plan, retryDelay } from './plan.ts';
 import { Phase, type PhaseName } from './state.ts';
 import { testSettings } from './testing.ts';
 import { DEFAULT_TIMING } from './timing.ts';
@@ -15,7 +15,7 @@ const machines = () => testMachines([localSpec(), sshSpec('m1'), sshSpec('a'), s
 
 function manager(flags: Record<string, string> = {}, s = testSettings(flags)) {
   const ms = machines();
-  const mgr = new Manager({ machines: ms, settings: s, readOnly: false, audit: noAudit, logger: discard, publish: () => {} });
+  const mgr = new Manager({ machines: ms, settings: s, audit: noAudit, logger: discard, publish: () => {} });
   /** Gives machine id a display in phase with status. */
   const set = (id: string, status: GUIStatus, phase: PhaseName) => {
     const d = mgr.display(ms.get(id)!);
@@ -166,7 +166,6 @@ describe('states', () => {
   });
 });
 
-// Read-only mode shows a running display but installs and starts nothing.
 // The GPU display is started where the machine can run it and the setting
 // does not say xvfb; a display of the other kind is started anew (the
 // agent replaces it while no program uses it).
@@ -175,54 +174,33 @@ test('plan', () => {
   const xwl = GUIDisplay.Xwayland;
   const auto = GUIDisplay.Auto;
   const s = (st: Partial<GUIStatus>): GUIStatus => ({ supported: false, running: false, ...st });
-  const cases: Array<[GUIStatus, boolean, string, string, string]> = [
-    [s({}), false, auto, '', Phase.Unsupported],
-    [s({ supported: true, running: true }), true, auto, '', ''],
-    [s({ supported: true, xvfb: '/usr/bin/Xvfb' }), true, auto, '', Phase.NotRunning],
-    [s({ supported: true, installable: true }), true, auto, '', Phase.NotRunning],
-    [s({ supported: true }), false, auto, '', Phase.Unavailable],
-    [s({ supported: true, installable: true }), false, auto, 'install start', ''],
-    [s({ supported: true, xvfb: '/usr/bin/Xvfb' }), false, auto, 'start', ''],
+  const cases: Array<[GUIStatus, string, string, string]> = [
+    [s({}), auto, '', Phase.Unsupported],
+    [s({ supported: true }), auto, '', Phase.Unavailable],
+    [s({ supported: true, installable: true }), auto, 'install start', ''],
+    [s({ supported: true, xvfb: '/usr/bin/Xvfb' }), auto, 'start', ''],
     // The GPU display needs no Xvfb; with xvfb asked for it is not used.
-    [s({ supported: true, gpu_display: true }), false, auto, 'start', ''],
-    [s({ supported: true, gpu_display: true }), false, xvfb, '', Phase.Unavailable],
-    [s({ supported: true, gpu_display: true, installable: true }), false, xvfb, 'install start', ''],
-    [s({ supported: true, gpu_display: true }), true, auto, '', Phase.NotRunning],
+    [s({ supported: true, gpu_display: true }), auto, 'start', ''],
+    [s({ supported: true, gpu_display: true }), xvfb, '', Phase.Unavailable],
+    [s({ supported: true, gpu_display: true, installable: true }), xvfb, 'install start', ''],
     // A display that runs: attached when it is of the kind wanted, or of
-    // an agent that names none; started anew otherwise, never in
-    // read-only mode.
-    [s({ supported: true, running: true, kind: xwl, gpu_display: true }), false, auto, '', ''],
-    [s({ supported: true, running: true, kind: xvfb, gpu_display: true }), false, auto, 'start', ''],
-    [s({ supported: true, running: true, kind: xvfb, gpu_display: true }), true, auto, '', ''],
-    [s({ supported: true, running: true, kind: xwl, gpu_display: true }), false, xvfb, 'start', ''],
-    [s({ supported: true, running: true, kind: xvfb, gpu_display: true }), false, xvfb, '', ''],
-    [s({ supported: true, running: true, kind: xvfb }), false, auto, '', ''],
-    [s({ supported: true, running: true, gpu_display: true }), false, auto, '', ''],
+    // an agent that names none; started anew otherwise.
+    [s({ supported: true, running: true, kind: xwl, gpu_display: true }), auto, '', ''],
+    [s({ supported: true, running: true, kind: xvfb, gpu_display: true }), auto, 'start', ''],
+    [s({ supported: true, running: true, kind: xwl, gpu_display: true }), xvfb, 'start', ''],
+    [s({ supported: true, running: true, kind: xvfb, gpu_display: true }), xvfb, '', ''],
+    [s({ supported: true, running: true, kind: xvfb }), auto, '', ''],
+    [s({ supported: true, running: true, gpu_display: true }), auto, '', ''],
   ];
-  for (const [st, readOnly, asked, actions, stop] of cases) {
-    const got = plan(st, readOnly, asked);
-    expect([JSON.stringify(st), readOnly, asked, got.actions.join(' '), got.stop]).toEqual([
-      JSON.stringify(st),
-      readOnly,
-      asked,
-      actions,
-      stop,
-    ]);
+  for (const [st, asked, actions, stop] of cases) {
+    const got = plan(st, asked);
+    expect([JSON.stringify(st), asked, got.actions.join(' '), got.stop]).toEqual([JSON.stringify(st), asked, actions, stop]);
   }
 });
 
 test('retry delay', () => {
   expect([retryDelay(0, DEFAULT_TIMING), retryDelay(1, DEFAULT_TIMING)]).toEqual([5000, 10_000]);
   expect([retryDelay(6, DEFAULT_TIMING), retryDelay(100, DEFAULT_TIMING)]).toEqual([300_000, 300_000]);
-});
-
-// Read-only mode neither starts a display keeper nor pushes the encoder;
-// otherwise the keeper always, the encoder with video on.
-test('after attach', () => {
-  expect(afterAttach(true, true)).toEqual({ keep: false, push: false });
-  expect(afterAttach(true, false)).toEqual({ keep: false, push: false });
-  expect(afterAttach(false, true)).toEqual({ keep: true, push: true });
-  expect(afterAttach(false, false)).toEqual({ keep: true, push: false });
 });
 
 describe('enable', () => {

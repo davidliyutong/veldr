@@ -445,6 +445,199 @@ export class Journal {
     return { lines, last };
   }
 
+  /** Computes the [fromSeq, toSeq] bounds of the last `limit` stored events
+   * (with seq <= upTo) fitting within maxBytes (at least 1 event). Returns null
+   * when no stored events exist up to upTo. */
+  async tailWindow(chatId: string, upTo: number, limit: number, maxBytes: number): Promise<{ fromSeq: number; toSeq: number } | null> {
+    if (upTo <= 0 || limit <= 0) return null;
+    const rows = await this.all(
+      'SELECT seq, length(json) AS n FROM events WHERE chat = ? AND seq <= ? ORDER BY seq DESC LIMIT ?',
+      chatId,
+      upTo,
+      limit,
+    );
+    if (rows.length === 0) return null;
+    const toSeq = num(rows[0]!.seq!);
+    let fromSeq = toSeq;
+    let size = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const n = num(rows[i]!.n!) + 1;
+      if (i > 0 && size + n > maxBytes) break;
+      size += n;
+      fromSeq = num(rows[i]!.seq!);
+    }
+    return { fromSeq, toSeq };
+  }
+
+  /** Computes a bidirectional local window centered on `around` (half before,
+   * half after) within `limit` events and `maxBytes` bytes. If `around` is near
+   * the end, tops up backward so the window stays full; `hasLater` is true iff
+   * stored events exist after `toSeq` (up to `upTo`). */
+  async aroundWindow(
+    chatId: string,
+    around: number,
+    upTo: number,
+    limit: number,
+    maxBytes: number,
+  ): Promise<{ fromSeq: number; toSeq: number; hasLater: boolean } | null> {
+    if (upTo <= 0 || limit <= 0) return null;
+    const anchor = Math.min(Math.max(1, around), upTo);
+    const half = Math.max(1, Math.floor(limit / 2));
+    const halfBytes = Math.max(64 << 10, Math.floor(maxBytes / 2));
+
+    // Events at or after anchor (up to half + 1 to detect whether more follow).
+    const fwdRows = await this.all(
+      'SELECT seq, length(json) AS n FROM events WHERE chat = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?',
+      chatId,
+      anchor,
+      upTo,
+      half + 1,
+    );
+    let fwdCount = 0;
+    let fwdBytes = 0;
+    let toSeq = 0;
+    let fwdFirst = 0;
+    let fwdTruncated = false;
+    for (let i = 0; i < fwdRows.length; i++) {
+      if (fwdCount >= half) {
+        fwdTruncated = true;
+        break;
+      }
+      const n = num(fwdRows[i]!.n!) + 1;
+      if (fwdCount > 0 && fwdBytes + n > halfBytes) {
+        fwdTruncated = true;
+        break;
+      }
+      const s = num(fwdRows[i]!.seq!);
+      if (fwdCount === 0) fwdFirst = s;
+      toSeq = s;
+      fwdBytes += n;
+      fwdCount++;
+    }
+
+    // Fill the remaining budget with events strictly before anchor (or <= upTo if none >= anchor).
+    const backLimit = Math.max(1, limit - fwdCount);
+    const backBudget = Math.max(64 << 10, maxBytes - fwdBytes);
+    const backRows =
+      fwdCount > 0
+        ? await this.all(
+            'SELECT seq, length(json) AS n FROM events WHERE chat = ? AND seq < ? ORDER BY seq DESC LIMIT ?',
+            chatId,
+            fwdFirst,
+            backLimit,
+          )
+        : await this.all(
+            'SELECT seq, length(json) AS n FROM events WHERE chat = ? AND seq <= ? ORDER BY seq DESC LIMIT ?',
+            chatId,
+            upTo,
+            limit,
+          );
+    let backCount = 0;
+    let backBytes = 0;
+    let fromSeq = fwdFirst;
+    for (let i = 0; i < backRows.length; i++) {
+      const n = num(backRows[i]!.n!) + 1;
+      if ((backCount > 0 || fwdCount > 0) && backBytes + n > backBudget) break;
+      const s = num(backRows[i]!.seq!);
+      if (fwdCount === 0 && backCount === 0) toSeq = s;
+      fromSeq = s;
+      backBytes += n;
+      backCount++;
+    }
+    if (fwdCount === 0 && backCount === 0) return null;
+    // Check if there are stored events strictly after toSeq.
+    let hasLater = fwdTruncated;
+    if (!hasLater && toSeq < upTo) {
+      const [more] = await this.all(
+        'SELECT seq FROM events WHERE chat = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT 1',
+        chatId,
+        toSeq,
+        upTo,
+      );
+      hasLater = !!more;
+    }
+    return { fromSeq, toSeq, hasLater };
+  }
+
+  /** Reads one page of stored events strictly before `before`, returned in
+   * ascending seq order, bounded by `limit` and `maxBytes` (at least 1 event). */
+  async eventsBefore(
+    chatId: string,
+    before: number,
+    limit: number,
+    maxBytes: number,
+  ): Promise<{ events: chat.Event[]; hasEarlier: boolean }> {
+    if (before <= 1 || limit <= 0) return { events: [], hasEarlier: false };
+    const rows = await this.all(
+      'SELECT seq, json FROM events WHERE chat = ? AND seq < ? ORDER BY seq DESC LIMIT ?',
+      chatId,
+      before,
+      limit + 1,
+    );
+    const picked: chat.Event[] = [];
+    let size = 0;
+    let hasEarlier = false;
+    for (let i = 0; i < rows.length; i++) {
+      if (picked.length >= limit) {
+        hasEarlier = true;
+        break;
+      }
+      const raw = text(rows[i]!.json!);
+      const n = Buffer.byteLength(raw) + 1;
+      if (picked.length > 0 && size + n > maxBytes) {
+        hasEarlier = true;
+        break;
+      }
+      const ev = parse<chat.Event | null>(raw, null);
+      if (ev) {
+        picked.push(ev);
+        size += n;
+      }
+    }
+    picked.reverse();
+    return { events: picked, hasEarlier };
+  }
+
+  /** Reads one page of stored events strictly after `after` (up to `upTo`), in
+   * ascending seq order, bounded by `limit` and `maxBytes` (at least 1 event). */
+  async eventsAfter(
+    chatId: string,
+    after: number,
+    upTo: number,
+    limit: number,
+    maxBytes: number,
+  ): Promise<{ events: chat.Event[]; hasLater: boolean }> {
+    if (after >= upTo || limit <= 0) return { events: [], hasLater: false };
+    const rows = await this.all(
+      'SELECT seq, json FROM events WHERE chat = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?',
+      chatId,
+      after,
+      upTo,
+      limit + 1,
+    );
+    const picked: chat.Event[] = [];
+    let size = 0;
+    let hasLater = false;
+    for (let i = 0; i < rows.length; i++) {
+      if (picked.length >= limit) {
+        hasLater = true;
+        break;
+      }
+      const raw = text(rows[i]!.json!);
+      const n = Buffer.byteLength(raw) + 1;
+      if (picked.length > 0 && size + n > maxBytes) {
+        hasLater = true;
+        break;
+      }
+      const ev = parse<chat.Event | null>(raw, null);
+      if (ev) {
+        picked.push(ev);
+        size += n;
+      }
+    }
+    return { events: picked, hasLater };
+  }
+
   /** The stored events of a chat of the given types, the oldest first. */
   async eventsOf(chatId: string, ...types: string[]): Promise<chat.Event[]> {
     const out: chat.Event[] = [];

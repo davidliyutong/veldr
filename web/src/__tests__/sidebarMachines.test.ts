@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } }));
+const connMock = vi.hoisted(() => ({ setTheme: () => {}, retry: vi.fn(), stop: vi.fn() }));
+vi.mock('../lib/conn', () => ({ conn: connMock }));
 
 import { useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
@@ -28,8 +29,10 @@ describe('Sidebar machines', () => {
   beforeEach(async () => {
     vi.stubGlobal('fetch', fetchMock);
     fetchMock.mockClear();
+    connMock.retry.mockClear();
+    connMock.stop.mockClear();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'disabled' } as unknown as MachineState]);
     host = document.createElement('div');
     document.body.append(host);
@@ -63,7 +66,7 @@ describe('Sidebar machines', () => {
     expect(host.textContent).toContain('The machine is not connected.');
     await act(async () => start()!.click());
     expect(fetchMock.mock.calls[0][0]).toBe('/api/m/gpu/hc/start');
-    await act(async () => useStore.getState().setReadOnly(true));
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(start()).toBeUndefined();
   });
 
@@ -355,9 +358,9 @@ describe('Sidebar machines', () => {
       expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
     );
     // Neither Retry nor Disable is offered read-only.
-    await act(async () => useStore.getState().setReadOnly(true));
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(host.querySelectorAll('.machine-status button')).toHaveLength(0);
-    await act(async () => useStore.getState().setReadOnly(false));
+    await act(async () => useStore.getState().setViewOnly(false));
   });
 
   it('says the local machine needs Linux or macOS where no agent runs on it', async () => {
@@ -398,5 +401,41 @@ describe('Sidebar machines', () => {
     expect(host.querySelector('.machine-head input')).toBeNull();
     expect(fetchMock.mock.calls[0][0]).toBe('/api/m/gpu/label');
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ label: 'GPU box' }) });
+  });
+
+  it('offers only Stop while connecting or auto-retrying, and Retry/Disable once stopped', async () => {
+    const buttons = () => Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status button')).map((b) => b.textContent);
+    const set = (m: Partial<MachineState>) =>
+      act(async () =>
+        useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', enabled: true, ...m } as unknown as MachineState]),
+      );
+
+    // Connecting: Stop only (no Retry/Disable intervention).
+    await set({ status: 'connecting' });
+    expect(buttons()).toEqual(['Stop']);
+    await act(async () => host.querySelector<HTMLButtonElement>('.machine-status button')!.click());
+    expect(connMock.stop).toHaveBeenCalledWith('gpu');
+
+    // Auto-retrying after error: Stop only, plus retrying notice and error text.
+    connMock.stop.mockClear();
+    await set({ status: 'error', retrying: true, error: 'ssh: connection refused' });
+    expect(buttons()).toEqual(['Stop']);
+    expect(host.querySelector('.machine-status')?.textContent).toContain('Retrying automatically…');
+    expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
+    await act(async () => host.querySelector<HTMLButtonElement>('.machine-status button')!.click());
+    expect(connMock.stop).toHaveBeenCalledWith('gpu');
+
+    // View only hides Stop as well.
+    await act(async () => useStore.getState().setViewOnly(true));
+    expect(buttons()).toEqual([]);
+    await act(async () => useStore.getState().setViewOnly(false));
+
+    // Once interrupted (stopped: true): shows Stopped + Retry and Disable choices.
+    await set({ status: 'error', stopped: true, error: 'ssh: connection refused' });
+    expect(host.querySelector('.machine-status')?.textContent).toContain('Stopped');
+    expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
+    expect(buttons()).toEqual(['Retry', 'Disable']);
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[0].click());
+    expect(connMock.retry).toHaveBeenCalledWith('gpu');
   });
 });

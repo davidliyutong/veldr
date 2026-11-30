@@ -148,8 +148,8 @@ describe('ssh', () => {
   // Control option is passed; the other options stay.
   test('args without a control directory', () => {
     expect(sshArgs('', true).filter((a) => a.startsWith('Control'))).toEqual([]);
-    expect(sshArgs('', true)).toEqual(expect.arrayContaining(['BatchMode=yes', 'ServerAliveInterval=15']));
-    expect(sshArgs('/tmp/c', false)).toEqual(expect.arrayContaining(['ControlMaster=auto', 'BatchMode=no']));
+    expect(sshArgs('', true)).toEqual(expect.arrayContaining(['BatchMode=yes', 'ServerAliveInterval=15', 'ConnectTimeout=5']));
+    expect(sshArgs('/tmp/c', false)).toEqual(expect.arrayContaining(['ControlMaster=auto', 'BatchMode=no', 'ConnectTimeout=5']));
   });
 
   // The control master is told to take no new sessions (not to exit, which
@@ -195,7 +195,7 @@ describe('ssh', () => {
       // Fake ssh:
       // - "-O stop" logs STOP
       // - probe prints linux/amd64
-      // - "[ -x ..." returns empty (not installed)
+      // - the builds' listing returns none (not installed)
       // - download/sleep commands either hang (when cmd contains HANG) or exit 255 with timed out
       writeFileSync(
         join(bin, 'ssh'),
@@ -208,7 +208,7 @@ for a in "$@"; do cmd="$a"; done
 case "$cmd" in
   *HANG*) echo RUN >> ${log}; exec sleep 10 ;;
   *@os=*) echo "@os=Linux"; echo "@arch=x86_64"; echo "@home=/home/u"; echo "@gnulibc=glibc 2.39"; echo "@libs=yes"; echo "@sse42=yes"; exit 0 ;;
-  *"echo @build"*) exit 0 ;;
+  *'"@build='*) exit 0 ;;
   *example.invalid*) echo "ssh: connect to host gpu port 22: Operation timed out" >&2; exit 255 ;;
   *"node dial"*) echo DIAL >> ${log}; exec sleep 10 ;;
 esac
@@ -277,7 +277,7 @@ cmd=""
 for a in "$@"; do cmd="$a"; done
 case "$cmd" in
   *@os=*) echo "@os=Linux"; echo "@arch=x86_64"; echo "@home=/home/u"; echo "@gnulibc=glibc 2.39"; echo "@libs=yes"; echo "@sse42=yes"; exit 0 ;;
-  *"echo @build"*) echo "@build"; exit 0 ;;
+  *'"@build='*) echo "@build=aaaaaaaaaaaaaaaa"; exit 0 ;;
   *"node dial"*) exec sleep 10 ;;
 esac
 exit 0

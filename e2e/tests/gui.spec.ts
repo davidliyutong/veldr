@@ -1,5 +1,6 @@
-// Program windows of an SSH machine shown by two hubs of one instance
-// (feature 14, 39): the machine's node serves both, one controls the
+// Program windows of an SSH machine shown by two hubs of one namespace on
+// two hosts (feature 14, 39; the second a peer with a home of its own,
+// harness/instance.ts): the machine's node serves both, one controls the
 // windows and the other views them until it takes control. The machine is
 // a container with Xvfb (harness/sshd.ts); the program is
 // e2e/fakes/xclient.ts, which prints the clicks it gets. Skipped without
@@ -69,7 +70,7 @@ test('two hubs show a program window: one controls it, the other views it until 
   await instance.api('POST', '/api/machines', { target: ALIAS, label: '' });
   const m = await remote(instance);
   await display(instance, m, (s) => s.phase === 'ready', 'the display to be ready');
-  const second = await instance.second(true);
+  const second = await instance.peer();
   const term = new TermClient(instance.baseURL, m);
   const pages: Page[] = [];
   try {

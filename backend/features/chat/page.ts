@@ -46,6 +46,9 @@ const pageID = (s: string) => s !== '' && bytes(s) <= MAX_PAGE_ID;
 
 export interface PageDeps {
   board: ChatSwitchboard;
+  /** The page's user is below operate (kernel/access): it reads, redacted,
+   * starts nothing on the machine and sends no command. */
+  viewOnly: boolean;
   /** Writes an audit record of the page's user. */
   audit: (event: string, fields: AuditFields) => void;
   now: () => number;
@@ -266,7 +269,8 @@ export class ChatPage {
       old?.abort();
       return refuse(HubCode.TooMany, 'the page has as many subscriptions as it may');
     }
-    const s = new Sub(this, m.sub, m.m, m.chat, m.from);
+    const tail = m.tail ? Math.min(m.tail, chat.MAX_EVENTS_LIMIT) : 0;
+    const s = new Sub(this, m.sub, m.m, m.chat, m.from, tail, m.around);
     this.subs.set(m.sub, s);
     old?.abort();
     this.d.board.watch.inUse(s.m, 1);
@@ -292,8 +296,8 @@ export class ChatPage {
       // Nothing of it is audited: it names no chat.
       return this.ack(m.id, { code: chat.Code.BadRequest, message: 'a command names a machine and a chat' });
     let rec = auditOf(m.m, m.chat, cmd);
-    if (this.d.board.readOnly) {
-      const e = { code: HubCode.ReadOnly, message: 'read-only mode' };
+    if (this.d.viewOnly) {
+      const e = { code: HubCode.Forbidden, message: 'not allowed' };
       rec ??= { event: `chat.${cmd.op}`, fields: { plugin: 'chat', machine: m.m, chat: m.chat } };
       this.audit(rec, e);
       return this.ack(m.id, e);
@@ -355,6 +359,8 @@ export class Sub {
   readonly m: string;
   readonly chat: string;
   private readonly from: number;
+  private readonly tail: number;
+  private readonly around: number;
   private readonly page: ChatPage;
   private readonly ac = new AbortController();
   /** The page no longer has the subscription (detached, closed): nothing
@@ -376,12 +382,14 @@ export class Sub {
   private next = 0;
   private ended = false;
 
-  constructor(page: ChatPage, id: string, m: string, chatID: string, from: number) {
+  constructor(page: ChatPage, id: string, m: string, chatID: string, from: number, tail = 0, around = 0) {
     this.page = page;
     this.id = id;
     this.m = m;
     this.chat = chatID;
     this.from = from;
+    this.tail = tail;
+    this.around = around;
   }
 
   abort(): void {
@@ -464,18 +472,18 @@ export class Sub {
     const board = pg.d.board;
     const signal = this.ac.signal;
     // The connection lives with the subscription. A prompt on it may start
-    // the chat's agent: the host takes the machine's settings first.
+    // the chat's agent: the host takes the machine's settings first. A
+    // viewer who may not change the chat starts nothing on the machine: no
+    // host, no catch-up of what its session did in a terminal.
+    const viewOnly = pg.d.viewOnly;
     let c: HostConn;
     try {
-      c = await board.connect(this.m, { start: true, agent: true, signal });
+      c = await board.connect(this.m, { start: !viewOnly, agent: !viewOnly, signal });
     } catch (e) {
       return signal.aborted ? undefined : asChatError(e);
     }
     this.conn = c;
     try {
-      // A reader who may not change the chat starts nothing on the machine:
-      // no catch-up of what its session did in a terminal.
-      const readOnly = board.readOnly;
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -487,7 +495,9 @@ export class Sub {
           op: chat.Op.Attach,
           chat: this.chat,
           ...(this.from ? { from: this.from } : {}),
-          ...(readOnly ? { noCatchUp: true } : {}),
+          ...(!this.from && this.tail ? { tail: this.tail } : {}),
+          ...(!this.from && this.around ? { around: this.around } : {}),
+          ...(viewOnly ? { noCatchUp: true } : {}),
         });
       } catch (e) {
         if (signal.aborted) return undefined;
@@ -500,14 +510,22 @@ export class Sub {
       // it (a chat of another build's host, a version gone unused), unless
       // it failed to lately.
       const kind = (res.chat as { kind?: unknown } | undefined)?.kind;
-      if (typeof kind === 'string')
+      if (typeof kind === 'string' && !viewOnly)
         board
           .ensureSdk(this.m, kind, AbortSignal.any([signal, AbortSignal.timeout(pg.d.timing.sdkMs)]), { audit: pg.d.audit })
           .catch((e: unknown) => {
             if (!signal.aborted) pg.d.board.o.logger(`chat: the Agent SDK on ${this.m}: ${asChatError(e).message}`);
           });
-      const it = res.chat && readOnly ? chat.redactedChat(res.chat as unknown as chat.Chat) : (res.chat ?? undefined);
-      if (!this.gone) pg.enqueue(attached(this.id, it, res.first ?? 0), this);
+      const it = res.chat && viewOnly ? chat.redactedChat(res.chat as unknown as chat.Chat) : (res.chat ?? undefined);
+      const win =
+        res.replayFrom || res.replayTo || res.hasLater
+          ? {
+              ...(res.replayFrom ? { replayFrom: res.replayFrom } : {}),
+              ...(res.replayTo ? { replayTo: res.replayTo } : {}),
+              ...(res.hasLater ? { hasLater: true } : {}),
+            }
+          : undefined;
+      if (!this.gone) pg.enqueue(attached(this.id, it, res.first ?? 0, win), this);
       void this.write();
       const prefix = eventPrefix(this.id);
       for (;;) {
@@ -529,7 +547,7 @@ export class Sub {
           this.acked(typeof head.id === 'string' ? head.id : '', readError(head.error));
           continue;
         }
-        if (readOnly && text.includes('"stderr"')) text = chat.line(chat.redactedEvent(head as unknown as chat.Event)).slice(0, -1);
+        if (viewOnly && text.includes('"stderr"')) text = chat.line(chat.redactedEvent(head as unknown as chat.Event)).slice(0, -1);
         if (this.gone) continue;
         pg.enqueue(prefix + text + '}', this);
         const [n, b] = pg.share();

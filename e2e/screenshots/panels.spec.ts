@@ -20,7 +20,7 @@ async function openInPane(page: Page, id: string) {
 }
 
 async function openSettings(page: Page) {
-  const dialog = page.locator('.modal.settings');
+  const dialog = page.locator('[role=tabpanel] .settings-page');
   if (await dialog.isVisible()) return dialog;
   await page.locator('.sidebar-head button').last().click();
   await expect(dialog).toBeVisible();

@@ -2,7 +2,7 @@
 // new terminals of the machine get from it (DISPLAY and the GPU
 // libraries' variables): pure functions of the agent's status and the
 // settings.
-import { GUIDisplay, type GUIGPU, type GUIStatus, type GUIWindow } from '#shared/proto/agentproto/index.ts';
+import { GUIDisplay, type GUIErrorDetail, type GUIGPU, type GUIStatus, type GUIWindow } from '#shared/proto/agentproto/index.ts';
 import { GPUMode } from './settings.ts';
 
 /** Phases of a machine's display; the UI translates them. */
@@ -17,8 +17,6 @@ export const Phase = {
   Starting: 'starting',
   Ready: 'ready',
   Error: 'error',
-  /** Read-only mode, which only shows a display that runs. */
-  NotRunning: 'not_running',
   /** The machine is disabled, reconnecting, failing or removed; a display
    * there keeps running until idle, and the next connection prepares it
    * again. */
@@ -32,6 +30,7 @@ export interface State {
   m: string;
   phase: string;
   error?: string;
+  error_detail?: GUIErrorDetail;
   /** VirtualGL works on the machine (vglrun renders on the GPU). */
   gpu?: boolean;
   /** The kind of the display that is ready ("xvfb", "xwayland"). */
@@ -93,6 +92,7 @@ export interface StateSource {
   readonly id: string;
   readonly phase: PhaseName;
   readonly err: string;
+  readonly errorDetail?: GUIErrorDetail;
   readonly status: GUIStatus | null;
   readonly viewOnly: boolean;
   readonly windows: Iterable<GUIWindow>;
@@ -108,6 +108,7 @@ export function stateOf(d: StateSource, pick: boolean): State {
     m: d.id,
     phase: d.phase || Phase.Starting,
     ...(d.err ? { error: d.err } : {}),
+    ...(d.phase === Phase.Error && d.errorDetail ? { error_detail: d.errorDetail } : {}),
     ...(s?.gpu ? { gpu: true } : {}),
     ...(ready && s?.kind ? { display: s.kind } : {}),
     ...(g ? { vulkan_gpu: g.index } : {}),

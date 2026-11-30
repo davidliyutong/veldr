@@ -2,7 +2,8 @@
 // right sidebar with the shown machine's files, and an editor pane for
 // text files. The hub's side is backend/features/files, the machine's
 // backend/features/files/machine.ts.
-import { FilePen, Files } from 'lucide-react';
+import { FilePen, Files, StickyNote } from 'lucide-react';
+import { useEffect } from 'react';
 import type { PluginDef } from '../api';
 import type { PluginView } from '../../term/layout';
 import { t } from '../../i18n';
@@ -10,6 +11,8 @@ import { FilesPanel } from './FilesPanel';
 import { EditorPane } from './EditorPane';
 import { useFileGone } from './gone';
 import { openFolder, revealEntries } from './ops';
+import { ScratchPane } from './ScratchPane';
+import { followScratches, openScratchpad, SCRATCH_KIND } from './scratch';
 import { baseName, parentOf } from './tree';
 
 export { registerFileDecorations, refreshDecorations } from './decorations';
@@ -19,6 +22,12 @@ const pathOf = (v: PluginView) => (typeof v.path === 'string' ? v.path : '');
 
 /** What a title says of a file gone from its machine (a hook, gone.ts). */
 const goneNote = (m: string, path: string) => (useFileGone(m, path) ? t('files.gone') : undefined);
+
+/** Keeps the scratchpads' texts with their panes while the page runs. */
+function ScratchKeeper() {
+  useEffect(() => followScratches(), []);
+  return null;
+}
 
 export const filesPlugin: PluginDef = {
   id: 'files',
@@ -31,6 +40,9 @@ export const filesPlugin: PluginDef = {
   // A link to a folder expands it in the tree instead of an editor.
   openFolder,
   panels: [{ id: 'files', title: 'files.title', icon: Files, component: FilesPanel, command: 'view.panel.files' }],
+  // A scratchpad: notes saved as a file when they are worth it (scratch.ts).
+  newTabItems: () => [{ id: 'scratch', title: 'files.scratch.title', icon: StickyNote, run: (m) => void openScratchpad(m) }],
+  statusItems: [ScratchKeeper],
   paneViews: {
     editor: {
       icon: FilePen,
@@ -42,6 +54,11 @@ export const filesPlugin: PluginDef = {
       useGone: (m, v) => goneNote(m, pathOf(v)),
       menu: (m, v) => (pathOf(v) ? revealEntries(m, pathOf(v)) : []),
       component: EditorPane,
+    },
+    [SCRATCH_KIND]: {
+      icon: StickyNote,
+      title: () => t('files.scratch.title'),
+      component: ScratchPane,
     },
   },
 };

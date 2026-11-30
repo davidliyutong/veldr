@@ -100,7 +100,7 @@ export function activeBackgroundTasks(conv: Conversation, kind?: string): Active
 export interface BackgroundTasksBarProps {
   tasks: readonly ActiveTaskEntry[];
   agent: string;
-  readOnly: boolean;
+  viewOnly: boolean;
   /** Whether the agent supports terminating individual background tasks (capabilities.stopTask). */
   canStop: boolean;
   onStopTask?(taskId: string): Promise<void>;
@@ -113,7 +113,7 @@ export interface BackgroundTasksBarProps {
 export function BackgroundTasksBar({
   tasks: listed,
   agent,
-  readOnly,
+  viewOnly,
   canStop,
   onStopTask,
   onJumpToItem,
@@ -179,7 +179,7 @@ export function BackgroundTasksBar({
             const agentType = task.agentType === title ? undefined : task.agentType;
             const itemId = task.toolCallId ? toolItemId(task.toolCallId) : undefined;
             const canJump = !!itemId && !!onJumpToItem && (!hasItem || hasItem(itemId));
-            const stoppable = !readOnly && canStop && !!onStopTask && task.stoppable !== false;
+            const stoppable = !viewOnly && canStop && !!onStopTask && task.stoppable !== false;
             return (
               <li key={task.id} className="conv-task-row" data-task={task.id} data-kind={task.kind}>
                 <Icon className="conv-task-icon" aria-hidden />

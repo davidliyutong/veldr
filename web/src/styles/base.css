@@ -6,6 +6,11 @@
   --bg-1: var(--ds-color-sidebar);
   --bg-2: var(--ds-color-hover);
   --bg-3: var(--ds-color-accent);
+  /* What the user types in (fields, selects, search boxes) and what stands
+     on a surface as one (cards, code, lists in a box): the background,
+     unless a material makes them frosted (material.css). */
+  --field: var(--ds-color-background);
+  --card: var(--ds-color-background);
   --line: var(--ds-color-border);
   --line-2: var(--ds-color-border-strong);
   --fg: var(--ds-color-foreground);

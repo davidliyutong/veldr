@@ -3,7 +3,18 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { Settings } from '../settings/index.ts';
-import { AGENTS, MAX_UNDO_CLOSE, MIN_UNDO_CLOSE, SCHEMES, TOKEN_COLORS, TOKEN_THEMES, UI } from './index.ts';
+import {
+  AGENTS,
+  MAX_UNDO_CLOSE,
+  MAX_WINDOW_OPACITY,
+  MIN_UNDO_CLOSE,
+  MIN_WINDOW_OPACITY,
+  SCHEMES,
+  TOKEN_COLORS,
+  TOKEN_MATERIALS,
+  TOKEN_THEMES,
+  UI,
+} from './index.ts';
 
 const sorted = (l: readonly string[]) => l.every((s, i) => i === 0 || l[i - 1]! <= s);
 
@@ -22,6 +33,18 @@ describe('ui settings', () => {
     const d = UI.settings['appearance.colorTheme'];
     expect(d.enum).toEqual([...TOKEN_THEMES]);
     expect(d.default).toBe(TOKEN_THEMES[0]!);
+  });
+
+  // The window material setting offers the tokens' materials, the opaque
+  // one by default; the opacity is a percentage.
+  test('window materials', () => {
+    const d = UI.settings['window.material'];
+    expect(d.enum).toEqual([...TOKEN_MATERIALS]);
+    expect(d.default).toBe(TOKEN_MATERIALS[0]!);
+    expect(TOKEN_MATERIALS).toContain('glass');
+    const o = new Settings('', { modules: [UI] }).definitions().find((d) => d.key === 'window.opacity');
+    expect(o).toMatchObject({ default: 80, min: MIN_WINDOW_OPACITY, max: MAX_WINDOW_OPACITY, integer: true });
+    expect(MAX_WINDOW_OPACITY).toBe(100);
   });
 
   test('undo close bounds', () => {
@@ -68,6 +91,8 @@ describe('ui settings', () => {
     const accents = [...css.matchAll(/^:root\[data-accent='([^']+)'\] \{$/gm)].map((m) => m[1]!);
     expect(TOKEN_THEMES.slice(1)).toEqual(accents);
     expect(accents).not.toContain(TOKEN_THEMES[0]);
+    const materials = [...css.matchAll(/^:root\[data-material='([^']+)'\] \{$/gm)].map((m) => m[1]!);
+    expect(TOKEN_MATERIALS.slice(1)).toEqual(materials);
   });
 
   // The agents offered are the registry's kinds.

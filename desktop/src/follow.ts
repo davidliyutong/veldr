@@ -1,5 +1,6 @@
 // What the shell takes from its hub: the keybindings in effect on its
-// platform (for the menu), the theme, the language and the zoom. It is a
+// platform (for the menu), the theme, the language, the zoom and the
+// windows' material. It is a
 // client of the event channel like the page: once /ws is open it reads GET
 // /api/keybindings and GET /api/settings, then applies the "keybindings" and
 // "settings" messages the hub sends after every change. The hub is the
@@ -7,6 +8,7 @@
 // network; the channel is opened again if it drops (the hub restarted).
 
 import type { Binding } from './menu';
+import { DEFAULT_MATERIAL } from './material';
 
 export interface ShellSettings {
   /** appearance.theme: Electron's nativeTheme.themeSource. */
@@ -18,6 +20,9 @@ export interface ShellSettings {
   /** appearance.uiFontSize in CSS pixels (11–20, default 13), used on macOS to
    * keep the traffic lights vertically centered in the header row. */
   uiFontSize: number;
+  /** window.material: the id of the windows' material (material.ts), which
+   * the shell draws if it can. */
+  material: string;
 }
 
 /** The bindings in effect on platform in a /api/keybindings reply or a
@@ -40,11 +45,13 @@ export function settingsOf(reply: unknown): ShellSettings | undefined {
   const language = values['appearance.language']?.value;
   const zoom = values['window.zoom']?.value;
   const fontSize = values['appearance.uiFontSize']?.value;
+  const material = values['window.material']?.value;
   return {
     theme: theme === 'light' || theme === 'dark' ? theme : 'system',
     language: typeof language === 'string' ? language : 'auto',
     zoom: typeof zoom === 'number' && zoom >= 25 && zoom <= 500 ? zoom / 100 : 1,
     uiFontSize: typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize >= 11 && fontSize <= 20 ? fontSize : 13,
+    material: typeof material === 'string' && /^[a-zA-Z0-9]{1,32}$/.test(material) ? material : DEFAULT_MATERIAL,
   };
 }
 

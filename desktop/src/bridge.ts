@@ -19,6 +19,9 @@ export const channels = {
   revealTerminalCore: 'desktop:reveal-terminal-core',
   /** page → shell (macOS): quit and open the app again. */
   relaunch: 'desktop:relaunch',
+  /** page → shell (macOS): one tick of the trackpad's haptic feedback, a
+   * step of a swipe through the sidebar's tools or the tabs (haptics.ts). */
+  haptic: 'desktop:haptic',
   /** page → shell: how many panes have unsaved changes (an integer). */
   unsaved: 'desktop:unsaved',
   /** shell → page: the main window is closing while panes have unsaved
@@ -48,6 +51,10 @@ export const channels = {
   /** shell → page: the address a page in a browser pane's webview opened in
    * a window of its own (a URL string); the page shows it in a new tab. */
   browserOpen: 'desktop:browser-open',
+  /** shell → page: Cmd or Alt let go in a browser pane's webview ('Meta' or
+   * 'Alt'), whose keys the page does not get: the release a swipe waits for
+   * (web/src/swipe.ts). */
+  browserKeyUp: 'desktop:browser-key-up',
   /** shell → page (macOS): whether the main window is in native full screen,
    * where macOS hides the traffic lights from the window chrome. */
   fullScreen: 'desktop:full-screen',

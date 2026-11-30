@@ -68,7 +68,7 @@ beforeEach(async () => {
   hub.machine('m', terms, layout());
   hub.install();
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setMachines([machine('m', 'local'), machine('gpu'), machine('db'), machine('web', 'ssh', 'disabled')]);
   s.selectMachine('m');
   hub.model.subscribe('m');

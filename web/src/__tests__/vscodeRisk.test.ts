@@ -18,7 +18,7 @@ import { acceptRisk, allPlugins, definePlugins, enableSetting, isPluginOn, setPl
 import { vscodePlugin } from '../plugins/vscode';
 import { PluginsPage } from '../components/settings/PluginsPage';
 import { Dialogs } from '../components/Dialogs';
-import { SettingsDialog } from '../components/SettingsDialog';
+import { SettingsPage } from '../components/SettingsPage';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
 import { fakeSettingsApi } from './fakeSettings';
@@ -58,7 +58,7 @@ describe('VS Code in browsers and in the desktop app', () => {
   });
 
   const render = () =>
-    act(async () => root.render(createElement('div', null, createElement(PluginsPage, { readOnly: false }), createElement(Dialogs))));
+    act(async () => root.render(createElement('div', null, createElement(PluginsPage, { viewOnly: false }), createElement(Dialogs))));
   const box = () => host.querySelector<HTMLInputElement>('[data-plugin="vscode"] input[type="checkbox"]')!;
   const enable = () => host.querySelector<HTMLButtonElement>('.risk-dialog ~ .dialog-actions button[data-answer="accept"]')!;
   const cancelRisk = () =>
@@ -86,14 +86,14 @@ describe('VS Code in browsers and in the desktop app', () => {
     expect(enableSetting(vscodePlugin)).toBe('plugins.vscode.enabled');
     expect(isPluginOn('vscode')).toBe(true);
     // The verdict comes with the settings.
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ values: {}, client: 'browser' })));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ values: {}, client: 'browser', level: 'admin' })));
     expect(await loadSettings()).toBe(true);
     expect(useSettings.getState().client).toBe('browser');
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ values: {}, client: 'desktop' })));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ values: {}, client: 'desktop', level: 'admin' })));
     await loadSettings();
     expect(useSettings.getState().client).toBe('desktop');
     // Anything else is a browser.
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ values: {}, client: 'admin' })));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ values: {}, client: 'admin', level: 'admin' })));
     await loadSettings();
     expect(useSettings.getState().client).toBe('browser');
   });
@@ -187,7 +187,7 @@ describe('VS Code in browsers and in the desktop app', () => {
         { key: 'plugins.vscode.browser', type: 'bool', default: false, scope: 'app', section: 'plugins', order: 15 },
       ],
     });
-    await act(async () => root.render(createElement('div', null, createElement(SettingsDialog), createElement(Dialogs))));
+    await act(async () => root.render(createElement('div', null, createElement(SettingsPage), createElement(Dialogs))));
     await act(async () => useStore.getState().openSettings({ page: 'plugins' }));
     const search = host.querySelector<HTMLInputElement>('.settings-search input')!;
     const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;

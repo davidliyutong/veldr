@@ -18,13 +18,22 @@ export interface GuiWindow {
   transient?: number;
 }
 
-export type GuiPhase =
-  'off' | 'local' | 'unsupported' | 'unavailable' | 'installing' | 'starting' | 'ready' | 'error' | 'not_running' | 'disconnected';
+export type GuiPhase = 'off' | 'local' | 'unsupported' | 'unavailable' | 'installing' | 'starting' | 'ready' | 'error' | 'disconnected';
+
+export interface GuiErrorDetail {
+  code: string;
+  path?: string;
+  owner?: string;
+  user?: string;
+  mode?: string;
+  owned_by_self?: boolean;
+}
 
 export interface GuiState {
   m: string;
   phase: GuiPhase;
   error?: string;
+  error_detail?: GuiErrorDetail;
   /** VirtualGL works on the machine. */
   gpu?: boolean;
   /** The kind of the display that is ready: xwayland draws with a GPU. */

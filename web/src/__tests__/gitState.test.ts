@@ -63,7 +63,7 @@ describe('following a repository', () => {
   /** How long a status read takes (fake time), and its files. */
   let statusTakes = 0;
   let files: StatusFile[] = [];
-  const calls: Array<{ action: string; q: URLSearchParams }> = [];
+  const calls: Array<{ action: string; q: URLSearchParams; body?: { repos?: string[] } }> = [];
   const count = (action: string, path = root) =>
     calls.filter((c) => c.action === action && (c.q.get('repo') ?? c.q.get('path'))?.startsWith(path)).length;
   const state = (): RepoState => useGit.getState().repos[repoKey('m', root)];
@@ -79,10 +79,10 @@ describe('following a repository', () => {
     files = [];
     forgetInput();
     calls.length = 0;
-    vi.stubGlobal('fetch', async (input: string) => {
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       const action = url.pathname.split('/').pop()!;
-      calls.push({ action, q: url.searchParams });
+      calls.push({ action, q: url.searchParams, body: init?.body ? JSON.parse(String(init.body)) : undefined });
       switch (action) {
         case 'watch':
           return json(tokens);
@@ -96,6 +96,8 @@ describe('following a repository', () => {
           const p = url.searchParams.get('path')!;
           if (p.startsWith('/plain')) return json({ error: 'not_a_repo', message: 'no' }, 404);
           const nested = p === root && p.endsWith('/with-nested') ? [`${root}/sub`] : undefined;
+          if (root.endsWith('/with-nested') && p.startsWith(`${root}/sub`))
+            return json({ root: `${root}/sub`, parents: [root], ahead: 0, behind: 0, remotes: [] });
           return json({ root: p.startsWith(root) ? root : p, ahead: 0, behind: 0, remotes: [], nested });
         }
       }
@@ -336,7 +338,7 @@ describe('following a repository', () => {
     expect(leaseCount()).toEqual({ held: 0, watching: 0 });
   });
 
-  it('includes nested repositories in useReposOf and watches them in follow leases', async () => {
+  it('includes nested repositories in useReposOf; the explorer counts the changes of one it shows collapsed', async () => {
     root = `${root}/with-nested`;
     const host = document.createElement('div');
     const r = createRoot(host);
@@ -347,8 +349,13 @@ describe('following a repository', () => {
     await act(async () => r.unmount());
 
     await act(async () => useShownDirs.setState({ m: 'm', dirs: [root] }));
-    await advance(0);
+    await advance(100);
     expect(leaseCount()).toEqual({ held: 1, watching: 1 });
+    expect(count('status', `${root}/sub`)).toBe(0);
+    expect(calls.filter((c) => c.action === 'summaries').map((c) => c.body)).toEqual([{ repos: [`${root}/sub`] }]);
+    // Shown expanded, it is watched.
+    await act(async () => useShownDirs.setState({ m: 'm', dirs: [root, `${root}/sub`] }));
+    await advance(100);
     expect(count('status', `${root}/sub`)).toBeGreaterThanOrEqual(1);
     await act(async () => useShownDirs.setState({ m: undefined, dirs: [] }));
     expect(leaseCount()).toEqual({ held: 0, watching: 0 });

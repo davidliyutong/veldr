@@ -1,13 +1,15 @@
 // Antigravity's model quotas: from its local language server
 // (GetUserStatus on 127.0.0.1, with the CSRF token of its command line),
-// else from `agy -p /usage --output-format json`. The language server is
-// looked for among the agent's own user's processes only (ps), and asked
-// only on the loopback ports that process listens on (/proc on Linux, lsof
-// elsewhere). agy takes seconds and a few hundred MB, so it runs at most
-// every agyEveryMs (the polls in between get its last answer), not again
-// for agyBackoffMs after it failed, in a process group of its own killed
-// after agyMs and once it exited (run.ts).
-import { readdir, readFile, readlink, stat } from 'node:fs/promises';
+// else from `agy -p /usage --output-format json` when local Antigravity
+// state already exists under e.home (otherwise `agy` opens a browser OAuth
+// login flow). The language server is looked for among the agent's own
+// user's processes only (ps), and asked only on the loopback ports that
+// process listens on (/proc on Linux, lsof elsewhere). agy takes seconds
+// and a few hundred MB, so it runs at most every agyEveryMs (the polls in
+// between get its last answer), not again for agyBackoffMs after it failed,
+// in a process group of its own killed after agyMs and once it exited
+// (run.ts).
+import { lstat, readdir, readFile, readlink, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import {
   MODEL,
@@ -49,15 +51,18 @@ export interface LSProcess {
   csrf: string;
 }
 
-/** The auth and state files that change when Antigravity switches accounts. */
+/** The auth and state files that change when Antigravity signs in or switches accounts. */
 const ANTIGRAVITY_STATE_FILES = [
   '.gemini/antigravity-cli/cli.log',
   '.gemini/antigravity/cli.log',
   '.gemini/antigravity-ide/cli.log',
   '.gemini/antigravity/antigravity_state.pbtxt',
+  '.gemini/antigravity-cli/antigravity_state.pbtxt',
   '.gemini/antigravity-ide/antigravity_state.pbtxt',
+  '.gemini/antigravity/jetski_state.pbtxt',
   '.gemini/antigravity-cli/jetski_state.pbtxt',
   '.gemini/antigravity-ide/jetski_state.pbtxt',
+  '.gemini/antigravity-cli/cache/onboarding.json',
 ];
 
 /** A cheap fingerprint of Antigravity's auth/state files so account
@@ -342,8 +347,11 @@ async function lookPath(e: UsageEnv, name: string): Promise<string | null> {
 
 /** agy's answer: within agyEveryMs of a run that answered, or agyBackoffMs
  * of one that failed, that run's answer again instead of running agy
- * unless forced or auth state changed; null when there is no agy. */
+ * unless forced or auth state changed; null when there is no agy or no
+ * Antigravity state under e.home (running agy in an uninitialized home
+ * triggers an interactive browser OAuth flow). */
 async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<Account | null> {
+  if (!stamp) return null;
   const bin = await lookPath(e, 'agy');
   if (!bin) return null;
   const now = e.now();
@@ -384,36 +392,71 @@ async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<A
       }
     }
   }
-  // A run the poll cut short says nothing about agy.
-  if (!e.signal.aborted) e.memo.agy.set(bin, { a: copyAccount(a), at: e.now(), stamp });
+  // A run the poll cut short says nothing about agy. Re-read the auth stamp
+  // after agy finishes so agy's own cli.log write/rotation does not invalidate
+  // its memo on the next poll.
+  if (!e.signal.aborted) {
+    const afterStamp = await antigravityAuthStamp(e);
+    if (!e.signal.aborted) e.memo.agy.set(bin, { a: copyAccount(a), at: e.now(), stamp: afterStamp });
+  }
   return a;
 }
 
-/** agy's log below the home directory, where each run notes the account
- * it signed in as. */
-const AGY_LOG = '.gemini/antigravity-cli/cli.log';
+/** agy's log directory and current log below the home directory, where each
+ * run notes the account it signed in as. */
+const AGY_LOG_DIR = '.gemini/antigravity-cli';
 const AGY_ACCOUNT = /(?:authenticated successfully as|applyAuthResult: email=)\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
 
-/** The account agy last signed in as, from the end of its log (256 KiB);
- * "" when it does not say. */
+/** Opens agy's cli.log as a regular file owned by e.uid without blocking.
+ * agy maintains cli.log as a relative symlink into its own log/ directory
+ * (cli.log -> log/cli-YYYYMMDD_HHMMSS.log); a symlink is followed only when
+ * owned by e.uid and its resolved target stays strictly inside AGY_LOG_DIR. */
+async function openAgyLog(e: UsageEnv): Promise<FileHandle | null> {
+  const dir = posix.join(e.home, AGY_LOG_DIR);
+  const p = posix.join(dir, 'cli.log');
+  try {
+    return await openRegular(p, { noFollow: true, uid: e.uid });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ELOOP' && code !== 'EMLINK') return null;
+  }
+  try {
+    const lst = await lstat(p);
+    if (!lst.isSymbolicLink() || (e.uid >= 0 && lst.uid !== e.uid)) return null;
+    const [base, target] = await Promise.all([realpath(dir), realpath(p)]);
+    if (!base || base === '/' || !target.startsWith(`${base}/`)) return null;
+    return await openRegular(target, { noFollow: true, uid: e.uid });
+  } catch {
+    return null;
+  }
+}
+
+/** The account agy last signed in as, from the end of its log (256 KiB),
+ * falling back to the start (64 KiB) for long per-session rotated logs whose
+ * startup OAuth line aged past the tail; "" when it does not say. */
 async function agyEmail(e: UsageEnv): Promise<string> {
   const TAIL = 256 << 10;
+  const HEAD = 64 << 10;
+  const fh = await openAgyLog(e);
+  if (!fh) return '';
   try {
-    const fh = await openRegular(posix.join(e.home, AGY_LOG), { noFollow: true, uid: e.uid });
-    try {
-      const st = await fh.stat();
-      if (!st.isFile() || (e.uid >= 0 && st.uid !== e.uid)) return '';
-      const from = Math.max(st.size - TAIL, 0);
-      const b = Buffer.alloc(Math.min(st.size, TAIL));
-      const { bytesRead } = await fh.read(b, 0, b.length, from);
+    const st = await fh.stat();
+    if (!st.isFile() || (e.uid >= 0 && st.uid !== e.uid)) return '';
+    const scan = async (from: number, len: number): Promise<string> => {
+      const b = Buffer.alloc(len);
+      const { bytesRead } = await fh.read(b, 0, len, from);
       let last = '';
       for (const m of b.subarray(0, bytesRead).toString('utf8').matchAll(AGY_ACCOUNT)) last = m[1]!;
       return last;
-    } finally {
-      await fh.close();
-    }
+    };
+    const from = Math.max(st.size - TAIL, 0);
+    const tailMatch = await scan(from, Math.min(st.size, TAIL));
+    if (tailMatch || from === 0) return tailMatch;
+    return await scan(0, Math.min(st.size, HEAD));
   } catch {
     return '';
+  } finally {
+    await fh.close();
   }
 }
 

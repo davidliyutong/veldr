@@ -3,7 +3,7 @@
 // The file explorer's panel (plugins/files): the tree's rows, its root
 // following the focused terminal, expanding, the filter, the keyboard, the
 // context menu's changes (the hub's routes they call), polling, and
-// read-only mode.
+// view-only pages.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -445,7 +445,7 @@ describe('FilesPanel', () => {
     });
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     s.selectMachine('m');
     hub.model.subscribe('m');
@@ -484,7 +484,7 @@ describe('FilesPanel', () => {
     expect(followedDir()).toBe('/home/u/src');
     expect(useTree.getState().root).toBe('/home/u/src');
     expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/main.go']);
-    expect([...host.querySelectorAll('.files-crumb button')].map((b) => b.textContent)).toEqual(['~', 'src']);
+    expect([...host.querySelectorAll('.path-bar-crumb')].map((b) => b.textContent)).toEqual(['~', 'src']);
     await act(async () => row('/home/u/src/lib').click());
     await flush();
     expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/lib/a.go', '/home/u/src/lib/b.go', '/home/u/src/main.go']);
@@ -492,7 +492,7 @@ describe('FilesPanel', () => {
     await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('files.showHidden')}"]`)!.click());
     expect(rows()).toContain('/home/u/src/.hidden');
     // A crumb roots the tree there and stops following.
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.files-crumb button')[0].click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.path-bar-crumb')[0].click());
     await flush();
     expect(useTree.getState()).toMatchObject({ root: '/home/u', follow: false });
     expect(rows()[0]).toBe('/home/u/src');
@@ -582,8 +582,8 @@ describe('FilesPanel', () => {
     expect(changes()[3]).toEqual(['remove', { paths: ['/home/u/src/main.go'] }]);
   });
 
-  it('offers no changes in read-only mode', async () => {
-    useStore.getState().setReadOnly(true);
+  it('offers no changes when view only', async () => {
+    useStore.getState().setViewOnly(true);
     const labels = menuFor('m', ['/home/u/src/main.go'], () => false)
       .filter(isItem)
       .map((e) => e.label);
@@ -736,7 +736,7 @@ describe('FilesPanel', () => {
     await key('End');
     expect(useTree.getState().selection).toEqual(['/home/u/src/main.go']);
     // The root moves (a crumb): what was selected is no longer acted on.
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.files-crumb button')[0].click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.path-bar-crumb')[0].click());
     await flush();
     const s = useTree.getState();
     expect(s).toMatchObject({ root: '/home/u', selection: [], cursor: undefined });
@@ -1122,8 +1122,8 @@ describe('FilesPanel', () => {
     expect(isRenameKey({ key: 'Enter', metaKey: true }, true)).toBe(false);
   });
 
-  it('distinguishes hub read-only mode from read-only filesystem errors', () => {
-    expect(filesErrorText(new FilesError('read_only', 'read-only mode'))).toBe(t('files.error.read_only'));
+  it('tells a refusal from read-only file system errors', () => {
+    expect(filesErrorText(new FilesError('forbidden', 'not allowed'))).toBe(t('files.error.forbidden'));
     expect(filesErrorText(new FilesError('read_only_fs', 'EROFS: read-only file system'))).toBe(t('files.error.read_only_fs'));
     expect(filesErrorText(new FilesError('read_only', 'EROFS: read-only file system'))).toBe(t('files.error.read_only_fs'));
   });

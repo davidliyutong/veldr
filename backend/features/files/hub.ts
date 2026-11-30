@@ -24,7 +24,7 @@ import type { ParamsOf } from '#shared/proto/protocol.ts';
 import { agentFail, open } from '#kernel/agent.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext } from '#kernel/feature.ts';
-import { Fail, failOf } from '#kernel/fail.ts';
+import { Fail, failOf, forbidden } from '#kernel/fail.ts';
 import { jsonBody, readBody } from '#kernel/http/app.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
 import type { Ctx, Env } from '#kernel/http/env.ts';
@@ -32,6 +32,7 @@ import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { agentBody, sendChunks, type Transfer } from './body.ts';
 import { Downloads, DownloadCode, type Download } from './downloads.ts';
+import { assertLocalHubPathAllowed, isLocalHubPathDenied } from './guard.ts';
 import { archiveName, baseName, downloadPaths, uploadTarget } from './names.ts';
 import {
   CHANGES,
@@ -123,8 +124,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
       const downloads = o.downloads ?? new Downloads();
       const now = o.now ?? (() => new Date());
 
-      // The downloads a page follows; also in read-only mode, where it may
-      // download.
+      // The downloads a page follows; also a viewer's, who may download.
       ctx.pages.onOpen((p) => () => downloads.forget(p));
       ctx.pages.on('download.watch', (p, m) => {
         if (Array.isArray(m.ids))
@@ -147,6 +147,18 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
         const q = queryOf(c);
         const path = q.get('path') ?? '';
         if (!path) throw new Fail('bad_request', 400, 'path required');
+        if (
+          isLocalHubPathDenied({
+            machine: c.var.machine,
+            level: c.var.level,
+            action: 'read',
+            paths: [path],
+            settingsPath: ctx.settings.path,
+          })
+        ) {
+          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path });
+          throw forbidden();
+        }
         const signal = c.req.raw.signal;
         const maxRaw = q.get('max_size');
         const maxNum = maxRaw !== null && /^\d+$/.test(maxRaw) ? Number(maxRaw) : undefined;
@@ -169,6 +181,19 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
       // A directory: its stat and entries (an empty list for an empty one).
       one.get('/list', async (c) => {
         const path = queryOf(c).get('path') ?? '';
+        if (
+          path &&
+          isLocalHubPathDenied({
+            machine: c.var.machine,
+            level: c.var.level,
+            action: 'read',
+            paths: [path],
+            settingsPath: ctx.settings.path,
+          })
+        ) {
+          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path });
+          throw forbidden();
+        }
         let rep: Reply;
         try {
           rep = await c.var.machine.request({ op: Op.FsList, ...(path ? { path } : {}) }, { signal: c.req.raw.signal, timeoutMs: STAT_MS });
@@ -194,6 +219,18 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '' }, uploadDir, now());
         } catch (e) {
           throw prose(400, e);
+        }
+        if (
+          isLocalHubPathDenied({
+            machine: m,
+            level: c.var.level,
+            action: 'upload',
+            paths: [target.path, ...(q.get('dir') ? [q.get('dir')!] : [])],
+            settingsPath: ctx.settings.path,
+          })
+        ) {
+          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path: target.path });
+          throw forbidden();
         }
         ctx.audit.log(c.var.who, 'file.upload', { machine: m.id, path: target.path, size: contentLength(c.req.raw) });
         let rep: Reply;
@@ -239,6 +276,18 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
     paths = downloadPaths(queryOf(c).getAll('path'));
   } catch (e) {
     throw new TransferFail(400, (e as Error).message, DownloadCode.Invalid);
+  }
+  if (
+    isLocalHubPathDenied({
+      machine: m,
+      level: c.var.level,
+      action: 'download',
+      paths,
+      settingsPath: ctx.settings.path,
+    })
+  ) {
+    ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, paths });
+    throw new TransferFail(403, 'not allowed', 'forbidden');
   }
   const head = c.req.method === 'HEAD'; // the page's check before a download
   if (!head) ctx.audit.log(c.var.who, 'file.download', { machine: m.id, paths });
@@ -385,10 +434,17 @@ export const filesFeature = (o: FilesOptions = {}) =>
 
       // The state of paths (1 to MAX_STAT), which the explorer polls for the
       // directories it shows. A POST for the length of its paths (more than
-      // proxies take in a URL) that changes nothing: read-only mode polls.
+      // proxies take in a URL) that changes nothing: a viewer polls.
       api.post('/stat', jsonBody(z.object({ paths: z.array(z.string()).optional() }), { limit: MAX_BODY }), async (c) => {
         const { paths = [] } = c.req.valid('json');
         if (paths.length === 0 || paths.length > MAX_STAT) throw new Fail('bad_request', 400, `between 1 and ${MAX_STAT} paths`);
+        assertLocalHubPathAllowed({
+          machine: c.var.machine,
+          level: c.var.level,
+          action: 'read',
+          paths,
+          settingsPath: ctx.settings.path,
+        });
         const entries = await ctx.call(c.var.machine, filesProtocol, 'stat', { paths }, { signal: c.req.raw.signal });
         noStore(c);
         return c.json({ entries });
@@ -401,6 +457,13 @@ export const filesFeature = (o: FilesOptions = {}) =>
         const q = queryOf(c);
         const dir = q.get('dir') ?? '';
         if (!dir || Buffer.byteLength(dir) > 4096 || dir.includes('\0')) throw new Fail('bad_request', 400, 'dir required');
+        assertLocalHubPathAllowed({
+          machine: c.var.machine,
+          level: c.var.level,
+          action: 'read',
+          paths: [dir],
+          settingsPath: ctx.settings.path,
+        });
         const query = q.get('query') ?? '';
         if (Buffer.byteLength(query) > 256 || /[\0\r\n]/.test(query)) throw new Fail('bad_request', 400, 'invalid query');
         const limitRaw = q.get('limit');
@@ -458,6 +521,18 @@ export const filesFeature = (o: FilesOptions = {}) =>
           // The parameters have no transforms: what is validated is what goes.
           const p = c.req.valid('json') as ParamsOf<(typeof filesProtocol.actions)[K]>;
           auditTargets(c.var.audit, p);
+          const targets: string[] = [];
+          if ('path' in p && typeof p.path === 'string') targets.push(p.path);
+          if ('paths' in p && Array.isArray(p.paths)) targets.push(...p.paths);
+          if ('to' in p && typeof p.to === 'string') targets.push(p.to);
+          if ('dir' in p && typeof p.dir === 'string') targets.push(p.dir);
+          assertLocalHubPathAllowed({
+            machine: c.var.machine,
+            level: c.var.level,
+            action: 'mutate',
+            paths: targets,
+            settingsPath: ctx.settings.path,
+          });
           const r = await ctx.call(c.var.machine, filesProtocol, action, p, { signal: c.req.raw.signal });
           noStore(c);
           return c.json(r);
@@ -470,6 +545,13 @@ export const filesFeature = (o: FilesOptions = {}) =>
         const p = writeParams(queryOf(c));
         auditTargets(c.var.audit, p);
         if (p.force) c.var.audit.force = true;
+        assertLocalHubPathAllowed({
+          machine: c.var.machine,
+          level: c.var.level,
+          action: 'write',
+          paths: [p.path],
+          settingsPath: ctx.settings.path,
+        });
         const text = await readBody(c.req.raw, MAX_WRITE);
         let r: Result;
         try {
@@ -492,6 +574,13 @@ export const filesFeature = (o: FilesOptions = {}) =>
         auditTargets(c.var.audit, p);
         c.var.audit.size = size;
         if (p.replace) c.var.audit.replace = true;
+        assertLocalHubPathAllowed({
+          machine: c.var.machine,
+          level: c.var.level,
+          action: 'upload',
+          paths: [p.path],
+          settingsPath: ctx.settings.path,
+        });
         if (size > MAX_UPLOAD) throw new Fail('too_large', 413, 'more than 4 GiB');
         // One byte over the limit reaches the agent, which refuses it.
         const r = await send(c.var.machine, 'upload', p, c.req.raw, MAX_UPLOAD + 1, c.req.raw.signal);
@@ -514,7 +603,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         noStore(c);
         return c.json({ available: unrevealable(c) === '' });
       });
-      // It runs a program on the hub's host: refused in read-only mode and
+      // It runs a program on the hub's host: refused below operate and
       // audited, as the changes are.
       api.post(
         '/reveal',
@@ -523,6 +612,15 @@ export const filesFeature = (o: FilesOptions = {}) =>
         async (c) => {
           const { path } = c.req.valid('json');
           c.var.audit.path = path;
+          if (path) {
+            assertLocalHubPathAllowed({
+              machine: c.var.machine,
+              level: c.var.level,
+              action: 'read',
+              paths: [path],
+              settingsPath: ctx.settings.path,
+            });
+          }
           const why = unrevealable(c);
           if (why) throw new Fail(why, why === 'local_only' ? 403 : 400, "only the hub's own machine, from its host's screen");
           const r = await ctx.call(c.var.machine, filesProtocol, 'reveal', { path }, { signal: c.req.raw.signal });

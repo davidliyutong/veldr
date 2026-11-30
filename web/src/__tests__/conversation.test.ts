@@ -24,6 +24,7 @@ import {
   isDiffV2,
   isUpdate,
   itemById,
+  itemSeq,
   NOTABLE_STOPS,
   NOTICES,
   noticeMethod,
@@ -532,6 +533,34 @@ describe('an earlier page of the conversation', () => {
     expect(texts(d)).toEqual(['user:a', 'agent:a2', 'user:b', 'agent:c']);
     expect(texts(take(d, [{ t: 'reset' }, prompt(1, 'new')]))).toEqual(['user:new']);
     expect(take(d, [])).toBe(d);
+  });
+
+  it('tracks the first stored journal seq for every item, including across prepend', () => {
+    const later = run([
+      prompt(20, 'second'),
+      think(21, 'hmm'),
+      say(22, 'hello', 'm2'),
+      say(23, ' world', 'm2'),
+      call(24, { toolCallId: 't2', title: 'Read', kind: 'read' }),
+      callUpdate(25, { toolCallId: 't2', status: 'completed' }),
+      planOf(26, ['step', 'pending']),
+      { seq: 27, t: 'notice', method: NOTICES.compacted },
+      { seq: 28, t: 'permission', id: 'p2', kind: 'command', options: [] },
+    ]);
+    expect(itemSeq(later, 'message:user:20')).toBe(20);
+    expect(itemSeq(later, 'thought:agent:21')).toBe(21);
+    expect(itemSeq(later, 'message:agent:id:m2')).toBe(22);
+    expect(itemSeq(later, 'tool:t2')).toBe(24);
+    expect(itemSeq(later, later.items.find((i) => i.kind === 'plan')!.id)).toBe(26);
+    expect(itemSeq(later, 'notice:27')).toBe(27);
+    expect(itemSeq(later, 'permission:p2')).toBe(28);
+    expect(itemSeq(later, 'missing')).toBeUndefined();
+
+    const joined = prepend(later, [prompt(5, 'first'), say(6, 'reply', 'm1')]);
+    expect(itemSeq(joined, 'message:user:5')).toBe(5);
+    expect(itemSeq(joined, 'message:agent:id:m1')).toBe(6);
+    expect(itemSeq(joined, 'message:user:20')).toBe(20);
+    expect(itemSeq(joined, 'tool:t2')).toBe(24);
   });
 });
 

@@ -8,10 +8,13 @@
 // take 15 s at most, changes 120 s, after which git's process group is
 // killed, as it is when the hub gives up on the action; at most MAX_RUNS
 // run at once on the machine, another waits briefly and fails with busy.
+// repos searches below a directory without running git; summaries counts
+// the changes of several repositories within summariesMs (machine/repos.ts).
 import { defineMachine, type ActionContext, type Handlers } from '#machine/feature.ts';
 import { READS, WRITES, gitProtocol, type Params, type Read, type Write } from './protocol.ts';
 import { branches, diffStat, log, readBlob, repoInfo, show, stashes, status, tags, watch, type GitState } from './machine/read.ts';
 import { openRepo, type GitContext, type Repo } from './machine/repo.ts';
+import { reposBelow, summaries } from './machine/repos.ts';
 import { GIT_TIMING, MAX_RUNS, Slots, execGit, findGit, type GitTiming } from './machine/run.ts';
 import { change } from './machine/write.ts';
 
@@ -31,14 +34,15 @@ export function gitMachine(o: GitMachineOptions = {}) {
     const slots = new Slots(o.maxRuns ?? MAX_RUNS);
     const state: GitState = { noIgnoredMode: false };
     const runner = { timing, slots, git: o.git ?? (() => findGit()) };
-    const contextOf = (ctx: ActionContext): GitContext => {
+    /** An action's git, its runs ended with signal (the action's). */
+    const contextOf = (ctx: ActionContext, signal = ctx.signal): GitContext => {
       const environ = o.environ ?? ctx.environ;
       return {
-        run: (dir, read, rn) => execGit(runner, environ(), dir, read, rn, ctx.signal),
+        run: (dir, read, rn) => execGit(runner, environ(), dir, read, rn, signal),
         expand: (p) => ctx.expand(p),
       };
     };
-    const reads: Record<Exclude<Read, 'repo'>, (r: Repo, p: Params) => unknown> = {
+    const reads: Record<Exclude<Read, 'repo' | 'repos'>, (r: Repo, p: Params) => unknown> = {
       status: (r) => status(r, state),
       log: (r, p) => log(r, p),
       show: (r, p) => show(r, p),
@@ -51,9 +55,25 @@ export function gitMachine(o: GitMachineOptions = {}) {
     };
     const actions: Record<string, (p: Params, ctx: ActionContext) => unknown> = {
       repo: (p, ctx) => repoInfo(contextOf(ctx), p.path),
+      repos: (p, ctx) => reposBelow(contextOf(ctx), p),
+      // Ends with the action or after summariesMs, whichever comes first.
+      summaries: async (p, ctx) => {
+        const ac = new AbortController();
+        const stop = () => ac.abort();
+        if (ctx.signal.aborted) stop();
+        ctx.signal.addEventListener('abort', stop, { once: true });
+        const timer = setTimeout(stop, timing.summariesMs);
+        try {
+          return await summaries(contextOf(ctx, ac.signal), p.repos, ac.signal);
+        } finally {
+          clearTimeout(timer);
+          ctx.signal.removeEventListener('abort', stop);
+        }
+      },
     };
     for (const action of READS)
-      if (action !== 'repo') actions[action] = async (p, ctx) => reads[action](await openRepo(contextOf(ctx), p.repo, true), p);
+      if (action !== 'repo' && action !== 'repos')
+        actions[action] = async (p, ctx) => reads[action](await openRepo(contextOf(ctx), p.repo, true), p);
     for (const action of WRITES)
       actions[action] = async (p, ctx) => change(await openRepo(contextOf(ctx), p.repo, false), action as Write, p, timing.changeMs);
     return { actions: actions as unknown as Handlers<typeof gitProtocol> };

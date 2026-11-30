@@ -14,6 +14,7 @@ import { startProblem } from '#hosts/desktop/check.ts';
 import { muxChild } from '#hosts/desktop/mux.ts';
 import { serveParent } from '#hosts/desktop/serve.ts';
 import { openPayloads } from './payloads.ts';
+import { createBunSubscriptionRunner } from './ai-subscriptions.ts';
 import { bunPty } from './pty.ts';
 
 async function startDesktopHub(s: HubStart, logger: Logger): Promise<Composed> {
@@ -35,6 +36,15 @@ async function startDesktopHub(s: HubStart, logger: Logger): Promise<Composed> {
     pty: process.platform === 'win32' ? undefined : bunPty,
     codeServer: { seedDirs: s.seedDirs ?? [], offline: false, idle: 20 * 60_000 },
     chatSdk: { seedDirs: s.seedDirs ?? [] },
+    ai: {
+      subscriptions: createBunSubscriptionRunner({
+        nodeInstance: s.nodeInstance,
+        logger,
+        seedDirs: s.seedDirs ?? [],
+      }),
+      runtimeDir: s.aiRuntimeDir,
+      seedDirs: s.seedDirs ?? [],
+    },
   });
   return composeHub({
     nodeInstance: s.nodeInstance,
@@ -46,7 +56,6 @@ async function startDesktopHub(s: HubStart, logger: Logger): Promise<Composed> {
     // guard lets in, and nothing listens on TCP.
     guard: new Guard({ allowedOrigins: [s.origin], logger }),
     audit: noAudit,
-    readOnly: false,
     logger,
   });
 }

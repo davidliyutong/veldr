@@ -56,7 +56,7 @@ export async function resumeInTerminal(
   session: string,
   o: AgentTerminalOptions = {},
 ): Promise<string | undefined> {
-  if (!resumeArgv(kind, session) || useStore.getState().readOnly) return undefined;
+  if (!resumeArgv(kind, session) || useStore.getState().viewOnly) return undefined;
   const ws = o.workspace;
   try {
     const address = await terms.run(m, { workspace: ws, cwd: o.cwd }, (l, a) =>

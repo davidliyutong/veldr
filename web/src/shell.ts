@@ -89,6 +89,15 @@ export interface DesktopShell {
   notifications?: DesktopNotifications;
   /** Standalone secondary tab windows (tear-off multi-window support). */
   windows?: DesktopWindows;
+  /** The see-through materials of spec/tokens.json this shell can draw
+   * behind its windows' pages on this system (macOS; Windows 11 22H2 and
+   * later): the page lets one through only when it is among them
+   * (materials.ts). Absent or empty, the windows stay opaque. */
+  materials?: readonly string[];
+  /** macOS only: one tick of the trackpad's haptic feedback, for each step
+   * of a swipe through the sidebar's tools or the tabs (swipe.ts); nothing is
+   * passed, and nothing is felt without a finger on a Force Touch trackpad. */
+  haptic?(): void;
 }
 
 /** Options accepted by the native desktop notification bridge. */
@@ -134,6 +143,10 @@ export interface DesktopBrowser {
    * its own (a popup); the page shows it in a new browser tab. Returns a
    * function that stops it. */
   onOpen(fn: (url: string) => void): () => void;
+  /** Calls fn with the key let go in a webview, whose keys the page does
+   * not get: 'Meta' or 'Alt', the keys a swipe is made with (swipe.ts),
+   * nothing else. Returns a function that stops it. */
+  onKeyUp?(fn: (key: 'Meta' | 'Alt') => void): () => void;
 }
 
 /** What the shell answers for a locked vault's unlock: the hub's unlock

@@ -87,7 +87,7 @@ export const en = {
   'monitor.error.invalid_signal': 'Unsupported signal.',
   'monitor.error.not_found': 'Process no longer exists.',
   'monitor.error.permission_denied': 'Permission denied to signal this process.',
-  'monitor.error.read_only': 'Cannot signal processes in read-only mode.',
+  'monitor.error.forbidden': 'Your access does not allow signalling processes.',
   'monitor.error.plugin_disabled': 'System Monitor is turned off.',
   // Settings
   'settings.section.monitor': 'System Monitor',

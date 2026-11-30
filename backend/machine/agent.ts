@@ -33,6 +33,7 @@ import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
 import { privacyStatus } from './privacy.ts';
 import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
+import { defaultShell } from './shell.ts';
 import { linkMCP, serveVault } from './vault.ts';
 import type { Conn } from './stream.ts';
 
@@ -276,6 +277,7 @@ export class Agent {
       data_dir: this.dirs.base,
       run_dir: this.dirs.run,
       upload_dir: posix.join(this.dirs.base, 'uploads'),
+      shell: defaultShell(),
     };
   }
 

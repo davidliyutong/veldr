@@ -10,7 +10,7 @@
 // text has no unsaved changes, a change on disk loads it again by itself, as
 // an edit that undo takes back; typing meanwhile keeps the text and offers the
 // change. Binary files, text that is not UTF-8 and files over MAX_SIZE offer a
-// download; a UTF-8 byte order mark is kept. Read-only mode edits nothing.
+// download; a UTF-8 byte order mark is kept. A view-only page edits nothing.
 //
 // Loaded files are cached (fileCache.ts) and kept panes stay mounted across
 // tab switches (keptPanes.ts) so returning to an already-opened file never
@@ -40,7 +40,7 @@ import { loadPref, savePref, useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { t } from '../../i18n';
-import { keyLabel } from '../../keys';
+import { isMac, keyLabel } from '../../keys';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { useSettings } from '../../settings';
 import { openWebLink } from '../../terminal/openLink';
@@ -102,6 +102,18 @@ export const CHECK_MS = 5000;
 
 /** View modes for Markdown files in the editor pane. */
 export type MarkdownMode = 'preview' | 'split' | 'source';
+
+/** The key that turns a Markdown file's preview on and off, VS Code's:
+ * Cmd+Shift+V on macOS, Ctrl+Shift+V elsewhere. Like the save chord
+ * (saveKey.ts) it is the pane's own, never bound app-wide, so terminals
+ * keep it. */
+export const PREVIEW_KEY = isMac ? 'cmd+shift+v' : 'ctrl+shift+v';
+
+/** Whether a key event is PREVIEW_KEY. */
+export function isPreviewChord(ev: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>, mac = isMac): boolean {
+  const mod = mac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+  return mod && ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'v';
+}
 
 /** A file's size and modification time as the editor loaded or saved it;
  * bom: it starts with a UTF-8 byte order mark, which the editor does not
@@ -287,13 +299,13 @@ export function EditorPane(props: PaneViewProps) {
  * preview (the pane's header has the file's name and path). */
 function EditorBar({ m, pane, view, children }: Pick<PaneViewProps, 'm' | 'pane' | 'view'> & { children?: React.ReactNode }) {
   const path = String(view.path ?? '');
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   // Whether the pane's menus offer Reveal in Finder.
   useEffect(() => loadRevealable(m), [m]);
   return (
     <div className="files-editor-bar">
       {children}
-      {view.preview === true && !readOnly && (
+      {view.preview === true && !viewOnly && (
         <button className="icon" title={t('files.keep')} aria-label={t('files.keep')} onClick={() => keepEditor(m, pane)}>
           <Pin />
         </button>
@@ -538,7 +550,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const path = String(view.path ?? '');
   const isMarkdown = isMarkdownPath(path);
   const hasLineTarget = typeof view.line === 'number' && view.line > 0;
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const wordWrap = useWordWrap();
   const wordWrapRef = useRef(wordWrap);
   wordWrapRef.current = wordWrap;
@@ -549,7 +561,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const [mixed, setMixed] = useState(false);
   /** The text as loaded or saved, whose line endings a save keeps. */
   const raw = useRef('');
-  const locked = readOnly || (mixed && eolMode === 'readOnly');
+  const locked = viewOnly || (mixed && eolMode === 'readOnly');
   const rootRef = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
@@ -578,6 +590,10 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   );
   const mdModeRef = useRef(mdMode);
   mdModeRef.current = mdMode;
+  /** The mode PREVIEW_KEY goes back to from the preview: the last one with
+   * the source shown. */
+  const editMode = useRef<MarkdownMode>(mdMode === 'preview' ? 'source' : mdMode);
+  if (mdMode !== 'preview') editMode.current = mdMode;
   const currentKey = `${m}\n${pane}\n${path}`;
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -957,7 +973,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     (async () => {
       try {
         created = await createEditor(el, {
-          readOnly: useStore.getState().readOnly,
+          readOnly: useStore.getState().viewOnly,
           wordWrap: wordWrapRef.current ? 'on' : 'off',
         });
       } catch (err) {
@@ -996,7 +1012,16 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
           savedAt.current = model.getAlternativeVersionId();
         }
       }
-      keys = editor.onKeyDown((e) => saveKeys.editor(e, monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS));
+      const previewChord =
+        isMarkdown && monaco.KeyMod.Shift && monaco.KeyCode.KeyV ? monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyV : 0;
+      keys = editor.onKeyDown((e) => {
+        saveKeys.editor(e, monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS);
+        if (previewChord && e.equals(previewChord)) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.browserEvent.repeat) togglePreviewRef.current();
+        }
+      });
       if (monaco.KeyMod?.Alt && monaco.KeyCode?.KeyZ) {
         wrapAction = editor.addAction?.({
           id: `${APP_SLUG}.toggleWordWrap`,
@@ -1106,6 +1131,12 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
 
   useEffect(() => {
     if (focused && paneShown && showEditor && canFocusEditor()) ed.current?.editor.focus();
+    else if (focused && paneShown && !showEditor && canFocusEditor()) {
+      // The editor hidden under the keyboard (the Markdown preview shown):
+      // the pane keeps it, for PREVIEW_KEY back.
+      const active = document.activeElement;
+      if (!active || !rootRef.current?.contains(active) || host.current?.contains(active)) rootRef.current?.focus({ preventScroll: true });
+    }
   }, [focused, paneShown, showEditor]);
 
   // When the pane's machine returns from offline/reboot/disable, reload an
@@ -1159,6 +1190,10 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     if (ed.current) setContent(ed.current.editor.getValue());
     setMdMode(next);
   }, []);
+  /** PREVIEW_KEY: the preview, or back from it to the source as it was shown. */
+  const togglePreview = useCallback(() => switchMdMode(mdModeRef.current === 'preview' ? editMode.current : 'preview'), [switchMdMode]);
+  const togglePreviewRef = useRef(togglePreview);
+  togglePreviewRef.current = togglePreview;
 
   const mdBase = useMemo(() => ({ m, dir: parentOf(path) }), [m, path]);
   const openRelative = useCallback(
@@ -1188,7 +1223,15 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
       onFocus={(e) => {
         if (e.target === e.currentTarget && showEditor) ed.current?.editor.focus();
       }}
-      onKeyDown={saveKeys.root}
+      onKeyDown={(e) => {
+        saveKeys.root(e);
+        // PREVIEW_KEY outside Monaco (the preview, the toolbar), which
+        // takes its own.
+        if (!isMarkdown || !isTextReady || e.defaultPrevented || !isPreviewChord(e.nativeEvent)) return;
+        if (e.target instanceof Element && e.target.closest('.monaco-editor, input, textarea')) return;
+        e.preventDefault();
+        if (!e.nativeEvent.repeat) togglePreview();
+      }}
     >
       <EditorBar m={m} pane={pane} view={view}>
         {dirty && (
@@ -1203,7 +1246,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
             <button
               type="button"
               className={`icon ${mdMode === 'preview' ? 'on' : ''}`}
-              title={t('files.markdown.preview')}
+              title={`${t('files.markdown.preview')} (${keyLabel(PREVIEW_KEY)})`}
               aria-label={t('files.markdown.preview')}
               aria-pressed={mdMode === 'preview'}
               onClick={() => switchMdMode('preview')}
@@ -1248,7 +1291,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         <button className="icon" title={t('files.revert')} aria-label={t('files.revert')} onClick={() => void reload()}>
           <RotateCcw />
         </button>
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon"
             title={t('files.save')}

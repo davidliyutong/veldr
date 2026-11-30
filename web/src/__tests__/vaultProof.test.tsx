@@ -172,7 +172,7 @@ describe('vault authenticators', () => {
       sessionProof: false,
       guard: undefined,
     });
-    useStore.setState({ readOnly: false, connected: false, machines: { m1: { label: 'gpu' } } as never, order: ['m1'] });
+    useStore.setState({ viewOnly: false, connected: false, machines: { m1: { label: 'gpu' } } as never, order: ['m1'] });
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -335,7 +335,7 @@ describe('vault authenticators', () => {
     await flush();
   };
   const renderSettings = async () => {
-    await act(async () => root.render(createElement(VaultSettingsExtra, { readOnly: false })));
+    await act(async () => root.render(createElement(VaultSettingsExtra, { viewOnly: false })));
     await flush();
   };
   /** A session the passphrase opened, as the panel's gate opens it. */
@@ -898,7 +898,7 @@ describe('vault authenticators', () => {
       creds = [CRED];
       guard = guardOf({ authenticators: [auth()] });
       await act(async () =>
-        root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultSettingsExtra, { readOnly: false }))),
+        root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultSettingsExtra, { viewOnly: false }))),
       );
       await flush();
       await click('[data-action="proof-session"]');

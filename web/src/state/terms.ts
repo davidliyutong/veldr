@@ -378,7 +378,7 @@ export class TermModel {
         const read =
           !docPresent &&
           records.length === 0 &&
-          !this.readOnly() &&
+          !this.viewOnly() &&
           this.hadLayout.has(m) &&
           prevLayout &&
           prevLayout.workspaces.some((w) => w.tabs.length > 0)
@@ -410,7 +410,7 @@ export class TermModel {
         // Terminals that ended with their core — or have no record because the
         // core started empty after a long power-off or disable — stay, to be
         // started again.
-        const back = this.readOnly()
+        const back = this.viewOnly()
           ? []
           : [
               ...new Set([
@@ -530,8 +530,8 @@ export class TermModel {
     return true;
   }
 
-  private readOnly(): boolean {
-    return useStore.getState().readOnly;
+  private viewOnly(): boolean {
+    return useStore.getState().viewOnly;
   }
 
   /** Starts a terminal in place of one that ended with its core, in the
@@ -569,7 +569,7 @@ export class TermModel {
 
   /** Keeps what the layout remembers of its terminals' agents current (restore.ts). */
   private remember(m: string, restarted?: ReadonlySet<string>) {
-    if (!this.synced.has(m) || !this.layout(m) || this.readOnly()) return;
+    if (!this.synced.has(m) || !this.layout(m) || this.viewOnly()) return;
     const now = Date.now();
     this.mutate(m, (l) =>
       rememberAgents(
@@ -627,7 +627,7 @@ export class TermModel {
    * terminal, other calls for it only give the newest pane. */
   resumeAgent(m: string, address: string, pane: ResumeTarget) {
     const layout = this.layout(m);
-    if (!layout || this.readOnly()) return;
+    if (!layout || this.viewOnly()) return;
     const key = `${m}\n${address}`;
     if (this.resuming.has(key)) return void this.resuming.set(key, pane);
     const program = this.programOf(m, address);
@@ -671,7 +671,7 @@ export class TermModel {
   ) {
     if (!pane.attached || !this.sameProgram(m, address, program)) return;
     const layout = this.layout(m);
-    const taken = layout && !this.readOnly() ? takeResume(layout, address, confirmed) : undefined;
+    const taken = layout && !this.viewOnly() ? takeResume(layout, address, confirmed) : undefined;
     if (!taken || !this.mutate(m, () => taken.layout)) return;
     const command = taken.command;
     if (!command) return;

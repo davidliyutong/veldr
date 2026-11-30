@@ -7,6 +7,7 @@ import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { create } from 'zustand';
 import { t } from '../../i18n';
+import { useClosable } from '../../dialogClose';
 
 export interface PromptField {
   key: string;
@@ -53,6 +54,12 @@ export function GitPrompt() {
   useEffect(() => {
     if (req) setValues(Object.fromEntries(req.fields.map((f) => [f.key, f.check ? !!f.value : (f.value ?? '')])));
   }, [req]);
+  // Close (Cmd+W) cancels it, as Escape does.
+  useClosable(() => {
+    const r = usePrompt.getState().req;
+    usePrompt.setState({ req: undefined });
+    r?.resolve(undefined);
+  }, !!req);
   if (!req) return null;
   const done = (ok: boolean) => {
     usePrompt.setState({ req: undefined });

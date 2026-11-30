@@ -22,6 +22,17 @@ export interface GUIGPU {
   pci?: string;
 }
 
+/** Structured context for a known display error, so the UI can explain why
+ * it failed and how to fix it in the user's language. */
+export interface GUIErrorDetail {
+  code: string;
+  path?: string;
+  owner?: string;
+  user?: string;
+  mode?: string;
+  owned_by_self?: boolean;
+}
+
 export interface GUIStatus {
   supported: boolean;
   xvfb?: string;
@@ -38,6 +49,7 @@ export interface GUIStatus {
   gpu?: boolean;
   vgl_preload?: string;
   error?: string;
+  error_detail?: GUIErrorDetail;
   procs?: GUIProc[];
   video?: boolean;
   video_encoders?: string[];

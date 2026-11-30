@@ -3,8 +3,8 @@
 // (Configurer), the watches of them (Watcher) and the pages' WebSockets.
 //
 // A change (a POST or DELETE route) and a page's subscription start the
-// machine's host when none serves, but a read-only hub's, which reads what
-// runs; a GET route and the watch never do. Before a request that may start
+// machine's host when none serves, but a viewer's page (a user below
+// operate), which reads what runs; a GET route and the watch never do. Before a request that may start
 // an agent, the hub gives the host the machine's settings unless that host
 // process took them already.
 import type { Logger } from '#shared/lib/log.ts';
@@ -37,7 +37,6 @@ import { HubCode, type StatesData } from './wire.ts';
 export interface SwitchboardOptions {
   machines: Machines;
   settings: Store;
-  readOnly: boolean;
   audit: Audit;
   logger: Logger;
   /** Whether the feature is on (for any client). */
@@ -92,7 +91,6 @@ export class ChatSwitchboard {
     });
     this.config = new Configurer({
       link: this.link,
-      readOnly: o.readOnly,
       settings: (m) => hostSettings(o.settings, m),
       logger: o.logger,
       shortMs: o.timing.shortMs,
@@ -113,24 +111,19 @@ export class ChatSwitchboard {
     });
   }
 
-  get readOnly(): boolean {
-    return this.o.readOnly;
-  }
-
   /** Whether machine m is connected. */
   isReady(m: string): boolean {
     return this.o.machines.get(m)?.ready ?? false;
   }
 
   /** A connection to machine m's chat host for a route or a page: with
-   * start (and a hub that may), to a host the machine starts when none
+   * start, to a host the machine starts when none
    * serves, else not_running then. One that may start an agent (agent)
    * goes to a host that took the machine's settings. Reaching the host
    * counts as a use of it. */
   async connect(m: string, o: { start: boolean; agent: boolean; signal: AbortSignal }): Promise<HostConn> {
-    const start = o.start && !this.o.readOnly;
-    if (o.agent) await this.config.prepare(m, start, o.signal);
-    const c = await this.link.dial(m, { start, reserved: false, signal: o.signal });
+    if (o.agent) await this.config.prepare(m, o.start, o.signal);
+    const c = await this.link.dial(m, { start: o.start, reserved: false, signal: o.signal });
     this.watch.used(m);
     if (o.agent) await this.config.ensure(m, c, o.signal);
     return c;
@@ -138,12 +131,12 @@ export class ChatSwitchboard {
 
   /** Makes sure machine m can run a chat of kind: Claude Code's chats run on
    * Anthropic's Agent SDK, which the machine gets before one starts
-   * (sdkprovision.ts). A read-only hub installs nothing. Fails with
+   * (sdkprovision.ts). Fails with
    * sdk_unavailable when the machine could not get it; o says whether to
    * ask again after a failure (a new chat) and who to audit the install
    * as. */
   async ensureSdk(m: string, kind: string, signal: AbortSignal, o: EnsureOptions = {}): Promise<void> {
-    if (this.o.readOnly || chatSpec(kind)?.adapter !== Adapter.Claude) return;
+    if (chatSpec(kind)?.adapter !== Adapter.Claude) return;
     const mc = this.o.machines.get(m);
     if (!mc?.connected) return;
     await this.o.sdk.ensure(mc, signal, o);
@@ -257,10 +250,11 @@ export class ChatSwitchboard {
     }
   }
 
-  /** Adopts a page's WebSocket. */
-  connectPage(ch: Channel, who: Who): ChannelHandlers {
+  /** Adopts a page's WebSocket; viewOnly: its user is below operate. */
+  connectPage(ch: Channel, who: Who, viewOnly: boolean): ChannelHandlers {
     const p = new ChatPage(ch, {
       board: this,
+      viewOnly,
       audit: (event, fields) => this.o.audit.log(who, event, fields),
       now: this.o.now,
       timing: this.o.timing,

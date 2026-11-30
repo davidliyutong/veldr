@@ -96,7 +96,7 @@ beforeEach(async () => {
   setup(hub);
   hub.install();
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setMachines([machine('a'), machine('b')]);
   s.selectMachine('a');
   hub.model.subscribe('a');

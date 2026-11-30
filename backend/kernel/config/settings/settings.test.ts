@@ -52,13 +52,16 @@ const MODULE = defineModule({
   },
 });
 
+/** What the stores of newStore logged. */
+const logged: string[] = [];
+
 function newStore(content = '', flags?: Record<string, string>): { s: Settings<typeof MODULE.settings>; path: string } {
   const path = join(tempDir(), 'sub', 'settings.json');
   if (content !== '') {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     writeFileSync(path, content, { mode: 0o600 });
   }
-  const s = new Settings(path, { modules: [MODULE], flags }).of(MODULE);
+  const s = new Settings(path, { modules: [MODULE], flags, logger: (l) => logged.push(l) }).of(MODULE);
   s.load();
   return { s, path };
 }
@@ -260,7 +263,9 @@ describe('settings', () => {
   });
 
   // Edits of the file by hand are read again, with the changes reported; a
-  // file that is not JSON keeps the values and refuses writes until fixed.
+  // file that is not JSON is looked at once more (a save seen half written),
+  // then the defaults are used, writes are refused until it is fixed and the
+  // log says so.
   test('reload', () => {
     const { s, path } = newStore(`{"a.size": 14}`);
     let got: Change[][] = [];
@@ -286,20 +291,39 @@ describe('settings', () => {
       { key: 'b.on', machine: 'm' },
     ]);
 
+    // Seen once (a save half written, as an editor writes in place): the
+    // values stay, nothing is written over it, and the next look is fine.
+    edit(`{"a.size": 16, "a.mode": "y", "[machine`);
+    expect([s.get('a.size'), s.state().problems.length]).toEqual([16, 0]);
+    expect(codeOf(() => s.set('a.size', '', 20))).toBe('file');
+    got = [];
+    edit(`{"a.size": 16, "a.mode": "y", "[machine:m]": {"b.on": false}}`);
+    expect([s.get('a.size'), s.state().problems.length, got.length]).toEqual([16, 0, 0]);
+
     edit(`{"a.size": 17,`);
     expect(s.get('a.size')).toBe(16);
+    s.reload();
+    expect([s.get('a.size'), s.string('a.mode'), s.bool('b.on', 'm')]).toEqual([13, 'x', true]);
     const problems = s.state().problems;
     expect(problems).toEqual([{ code: 'parse', detail: expect.stringContaining('line 1') }]);
+    expect(got.at(-1)).toEqual([
+      { key: 'a.mode', machine: '' },
+      { key: 'a.size', machine: '' },
+      { key: 'b.on', machine: 'm' },
+    ]);
+    expect(logged.some((l) => l.includes('the defaults are used until it is fixed'))).toBe(true);
     expect(codeOf(() => s.set('a.size', '', 20))).toBe('file');
     expect(readFileSync(path, 'utf8')).toBe(`{"a.size": 17,`);
     edit(`{"a.size": 18}`);
     expect([s.get('a.size'), s.state().problems.length, s.string('a.mode')]).toEqual([18, 0, 'x']);
+    expect(logged.at(-1)).toContain('read again');
 
     // A file that is JSON but not an object is reported as well.
     for (const content of ['[1]', 'null']) {
       edit(content);
+      s.reload();
       expect(s.state().problems).toEqual([{ code: 'parse', detail: 'not a JSON object' }]);
-      expect(s.get('a.size')).toBe(18);
+      expect(s.get('a.size')).toBe(13);
     }
     edit(`{"a.size": 18}`);
 
@@ -318,6 +342,15 @@ describe('settings', () => {
     got = [];
     s.set('a.size', '', 9);
     expect(got).toEqual([]);
+  });
+
+  test('a file that is not JSON at start: the defaults, told, never written over', () => {
+    const { s, path } = newStore(`{"a.size": 20, "a.mode": "y"`);
+    expect([s.get('a.size'), s.string('a.mode')]).toEqual([13, 'x']);
+    expect(s.state().problems).toEqual([{ code: 'parse', detail: expect.stringContaining('line 1') }]);
+    expect(logged.at(-1)).toContain(`${path}: `);
+    expect(codeOf(() => s.set('a.size', '', 9))).toBe('file');
+    expect(readFileSync(path, 'utf8')).toBe(`{"a.size": 20, "a.mode": "y"`);
   });
 
   test('memory store', () => {

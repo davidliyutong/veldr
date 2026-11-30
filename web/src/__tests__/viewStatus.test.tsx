@@ -63,7 +63,7 @@ beforeEach(async () => {
   machine(hub);
   hub.install();
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setZoomed(undefined);
   s.setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
   s.selectMachine('m');
@@ -267,11 +267,11 @@ describe('seen', () => {
   });
 
   it('tells nothing on a read-only page, of another machine, or of a terminal', async () => {
-    await act(async () => useStore.getState().setReadOnly(true));
+    await act(async () => useStore.getState().setViewOnly(true));
     await focus('view:v1');
     await act(async () => setViewStatus('v1', 'done'));
     expect(seenCalls).toEqual([]);
-    await act(async () => useStore.getState().setReadOnly(false));
+    await act(async () => useStore.getState().setViewOnly(false));
     expect(seenCalls).toEqual(['m:v1']);
     await act(async () => setViewStatus('v1', 'idle'));
     await act(async () => useStore.getState().selectMachine('other'));

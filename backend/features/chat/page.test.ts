@@ -78,13 +78,14 @@ describe('page', () => {
     expect(audits[0]).not.toHaveProperty('error');
   });
 
-  // A read-only hub takes attaches and refuses every command, audited; it
-  // leaves out the agents' standard error and starts nothing.
-  test('read-only', async () => {
+  // A viewer's page (a user below operate) takes attaches and gets every
+  // command refused, audited; it leaves out the agents' standard error and
+  // starts nothing.
+  test('a viewer', async () => {
     const id = chat.newChatID();
     const failed = (stderr: string) =>
       testChat({ id, kind: 'claude', state: chat.State.Failed, error: { code: chat.Code.StartFailed, message: 'm', stderr } });
-    const r = await start({ readOnly: true, host: (h) => h.chats.set(id, failed('TOKEN=1')) });
+    const r = await start({ level: 'view', host: (h) => h.chats.set(id, failed('TOKEN=1')) });
     const pg = await r.page();
     pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
     let m = await pg.expect('attached');
@@ -103,10 +104,10 @@ describe('page', () => {
     expect(JSON.stringify(m)).toContain('start_failed');
     pg.send({ op: 'command', id: 'p1', m: 'gpu', chat: id, cmd: { op: 'prompt' } });
     m = await pg.expect('ack');
-    expect([m.id, errCode(m)]).toEqual(['p1', 'read_only']);
+    expect([m.id, errCode(m)]).toEqual(['p1', 'forbidden']);
     await Bun.sleep(20);
     expect(r.host.commands).toEqual([]);
-    expect(chatAudits(r)).toEqual([expect.objectContaining({ event: 'chat.prompt', error: 'read_only', status: 403, chat: id })]);
+    expect(chatAudits(r)).toEqual([expect.objectContaining({ event: 'chat.prompt', error: 'forbidden', status: 403, chat: id })]);
     // It starts no host.
     r.host.end(false);
     await pg.expect('detached');
@@ -363,7 +364,7 @@ describe('page', () => {
   // operation, one is written per refusalGapMs, the next one counting those
   // in between.
   test('audit bounds', async () => {
-    const r = await start({ readOnly: true });
+    const r = await start({ level: 'view' });
     const id = newChat(r);
     const pg = await r.page();
     for (const bad of [
@@ -378,7 +379,7 @@ describe('page', () => {
     const long = 'é'.repeat(400);
     for (let i = 0; i < 5; i++) {
       pg.send({ op: 'command', id: `c${i}`, m: 'gpu', chat: id, cmd: { op: 'set_config', config: 'mode', value: long } });
-      expect(errCode(await pg.expect('ack'))).toBe('read_only');
+      expect(errCode(await pg.expect('ack'))).toBe('forbidden');
     }
     pg.send({ op: 'command', id: 'p0', m: 'gpu', chat: id, cmd: { op: 'prompt' } });
     await pg.expect('ack');
@@ -437,12 +438,12 @@ describe('page', () => {
 
   // A subscription to a Claude Code chat, whose next prompt may start its
   // agent, gets the machine Anthropic's Agent SDK without waiting for it,
-  // once per agent session within the hour; a read-only hub asks nothing
-  // of the machine.
-  test("a subscription to a Claude Code chat gets the machine the Agent SDK; a read-only hub's asks nothing", async () => {
+  // once per agent session within the hour; a viewer's asks nothing of the
+  // machine.
+  test("a subscription to a Claude Code chat gets the machine the Agent SDK; a viewer's asks nothing", async () => {
     const id = chat.newChatID();
     const claude = (h: Rig['host']) => h.chats.set(id, testChat({ id, kind: 'claude' }));
-    const ro = await start({ readOnly: true, host: claude });
+    const ro = await start({ level: 'view', host: claude });
     let pg = await ro.page();
     pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
     await pg.expect('attached');
@@ -503,5 +504,22 @@ describe('page', () => {
     pg.send({ op: 'attach', sub: 's3', m: 'gpu', chat: id });
     await pg.expect('attached');
     await waitFor('the ask after the window', () => r.host.sdkAsks.length === 3);
+  });
+
+  // Windowed attach: tail (clamped to MAX_EVENTS_LIMIT) and around are
+  // forwarded to the host, and replayFrom/replayTo/hasLater are relayed back.
+  test('windowed attach forwards tail/around and relays window metadata', async () => {
+    const r = await start();
+    const id = newChat(r);
+    r.host.attachWindow = (req) => (req.around ? { replayFrom: 40, replayTo: 90, hasLater: true } : { replayFrom: 70, replayTo: 100 });
+    const pg = await r.page();
+
+    pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id, tail: chat.MAX_EVENTS_LIMIT + 500 });
+    expect(await pg.expect('attached')).toMatchObject({ sub: 's1', first: 1, replayFrom: 70, replayTo: 100 });
+    expect(r.host.requests.at(-1)).toEqual({ op: 'attach', chat: id, tail: chat.MAX_EVENTS_LIMIT });
+
+    pg.send({ op: 'attach', sub: 's2', m: 'gpu', chat: id, tail: 300, around: 60 });
+    expect(await pg.expect('attached')).toMatchObject({ sub: 's2', first: 1, replayFrom: 40, replayTo: 90, hasLater: true });
+    expect(r.host.requests.at(-1)).toEqual({ op: 'attach', chat: id, tail: 300, around: 60 });
   });
 });

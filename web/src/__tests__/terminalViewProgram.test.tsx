@@ -58,7 +58,7 @@ const flush = () => act(async () => void (await settle()));
 
 beforeEach(async () => {
   made.length = 0;
-  useStore.setState({ readOnly: false });
+  useStore.setState({ viewOnly: false });
   hub = new FakeHub();
   hub.machine('a', [FakeHub.term('t1', { pid: 200 })], {
     version: 2,

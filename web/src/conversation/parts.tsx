@@ -84,7 +84,7 @@ export interface Answering {
   openAsync: boolean;
   /** The items of the cards that wait (model.ts waitingItems). */
   waiting: ReadonlySet<string>;
-  readOnly: boolean;
+  viewOnly: boolean;
   /** The answers this page gave to the chat's cards (answeredOf). */
   answered: AnsweredCards;
   respond(permission: string, reply: PermissionReply): Promise<void>;
@@ -96,7 +96,7 @@ export const AnsweringContext = createContext<Answering>({
   open: false,
   openAsync: false,
   waiting: new Set(),
-  readOnly: true,
+  viewOnly: true,
   answered: new Map(),
   respond: nothing,
   answer: nothing,

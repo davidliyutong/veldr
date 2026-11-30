@@ -29,9 +29,12 @@ export interface GitTiming {
   /** How long a run waits, after git exited, for its output to close: a
    * program a hook left in the background may hold it. */
   waitDelayMs: number;
+  /** How long a summaries read may take for all its repositories: those
+   * not counted by then fail with timeout (within the hub's READ_MS). */
+  summariesMs: number;
 }
 
-export const GIT_TIMING: GitTiming = { readMs: 15_000, changeMs: 120_000, slotWaitMs: 3000, waitDelayMs: 2000 };
+export const GIT_TIMING: GitTiming = { readMs: 15_000, changeMs: 120_000, slotWaitMs: 3000, waitDelayMs: 2000, summariesMs: 20_000 };
 
 /** Bounds what a run of git may print. */
 export const MAX_OUTPUT = 32 << 20;

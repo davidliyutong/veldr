@@ -17,6 +17,7 @@ import {
   CircleCheck,
   CircleDot,
   GitFork,
+  Languages,
   ListTodo,
   MessageCircleQuestion,
   Pencil,
@@ -29,6 +30,7 @@ import { Markdown } from '../markdown/Markdown';
 import { StreamMarkdown as SharedStreamMarkdown } from '../markdown/StreamMarkdown';
 import { hasMessage, t } from '../i18n';
 import { PermissionCard, PlanCard, QuestionCard } from './cards';
+import { useConversationAiHooks } from './aiHooks';
 import { formatTokens, inputText, plainOutput } from './format';
 import { agentKind } from './kinds';
 import {
@@ -78,6 +80,7 @@ function newClientId(): string {
 
 function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
   const actions = useContext(TimelineActionsContext);
+  const messageActions = useConversationAiHooks((s) => s.messageActions);
   const text = blocksText(item.content);
   const [open, setOpen] = useState(false);
   const [panel, setPanel] = useState<'closed' | 'rewind' | 'edit' | 'rewind-unsupported' | 'fork-lossy'>('closed');
@@ -368,8 +371,21 @@ function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
         </div>
       ) : (
         <div className="conv-user-wrap">
-          {(canRewind || showUnsupportedRewind || canFork) && (
+          {(canRewind || showUnsupportedRewind || canFork || (text.trim() && messageActions.length > 0)) && (
             <div className="conv-user-actions" role="toolbar" aria-label={t('conversation.you')}>
+              {text.trim() &&
+                messageActions.map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    className="conv-user-action"
+                    aria-label={act.label()}
+                    title={act.label()}
+                    onClick={(e) => act.onSelect({ text, role: 'user', itemId: item.id }, e.currentTarget)}
+                  >
+                    <Languages aria-hidden />
+                  </button>
+                ))}
               {canRewind && (
                 <button
                   type="button"
@@ -506,6 +522,7 @@ function FollowUpQuestions({ itemId, questions, ctx }: { itemId: string; questio
 
 function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
   const text = blocksText(item.content);
+  const messageActions = useConversationAiHooks((s) => s.messageActions);
   return (
     <div className="conv-item conv-agent" data-item={item.id} aria-busy={item.live || undefined}>
       <span className="conv-sr">{ctx.agent}: </span>
@@ -515,6 +532,22 @@ function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
         <FollowUpQuestions itemId={item.id} questions={item.followUpQuestions} ctx={ctx} />
       )}
       {item.content.some(isShortened) && <Shortened />}
+      {!item.live && text.trim() && messageActions.length > 0 && (
+        <div className="conv-agent-actions" role="toolbar" aria-label={ctx.agent}>
+          {messageActions.map((act) => (
+            <button
+              key={act.id}
+              type="button"
+              className="conv-user-action"
+              aria-label={act.label()}
+              title={act.label()}
+              onClick={(e) => act.onSelect({ text, role: 'agent', itemId: item.id }, e.currentTarget)}
+            >
+              <Languages aria-hidden />
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

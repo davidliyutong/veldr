@@ -2,7 +2,7 @@
 
 ## Context
 
-Chats ([37](37-agent-chats.md)), terminal history ([36](36-terminal-history.md)), the vault's access log ([30](30-variable-vault.md)) and AI usage ([29](29-ai-usage.md)) need transactions and crash safety without a compiled addon, on homes several hosts may share over NFS, where SQLite's write-ahead log works for one host only.
+The hub's grants ([08](08-web-access-and-security.md#users-and-authorization)), chats ([37](37-agent-chats.md)), terminal history ([36](36-terminal-history.md)), the vault's access log ([30](30-variable-vault.md)), AI usage ([29](29-ai-usage.md)) and the Hub AI Assistant ([43](43-ai-assistant.md): long-term daily usage aggregates and Git review explanation cache) need transactions and crash safety without a compiled addon, on homes several hosts may share over NFS, where SQLite's write-ahead log works for one host only.
 
 ## Goals / non-goals
 
@@ -16,7 +16,7 @@ Goals: private databases with versioned schemas, per-host files on shared homes,
 - **Connections.** WAL, a busy timeout, `synchronous` NORMAL (a power loss may lose the last transactions, never the database), `IMMEDIATE` transactions; `DB.durable` syncs on return (the vault's release records, history snapshots).
 - **Schema.** `PRAGMA user_version` counts migrations, each applied once; released ones never change. A newer database opens read-only (`NewerError`). Several features of one owner share a database through `openShared`, each versioning its prefixed tables with `DB.migrate`.
 
-`node:sqlite` is synchronous, so statements run in worker threads (`backend/hosts/bun/state-worker.ts` on machines, `backend/hosts/common/hub-state-worker.ts` in the hub). The databases: the hub's `hub-<host>[-<id>].db` beside its settings file in its namespace's data directory, which every hub of the namespace on that host opens (access log, usage history; [reference](../reference.md#files-and-directories)); in a machine's data directory `machine-<host>[-<id>].db` (terminal history, usage cost cache) and the chat host's `chat-<host>[-<id>].db`. A hub without a settings file keeps its state in memory.
+`node:sqlite` is synchronous, so statements run in worker threads (`backend/hosts/bun/state-worker.ts` on machines, `backend/hosts/common/hub-state-worker.ts` in the hub), except the grants, a handful of rows the hub reads on its own thread when it starts, before it serves (`backend/kernel/access/store.ts`). The databases: the hub's `hub-<host>[-<id>].db` beside its settings file in its namespace's data directory, which the hub of the namespace on that host opens (grants, [08](08-web-access-and-security.md#users-and-authorization), read once when it starts; access log, AI usage history, AI assistant daily usage and review cache; [reference](../reference.md#files-and-directories)); in a machine's data directory `machine-<host>[-<id>].db` (terminal history, usage cost cache) and the chat host's `chat-<host>[-<id>].db`. A hub without a settings file keeps its state in memory.
 
 ### Per-host names
 
@@ -32,13 +32,12 @@ Each database is named after its host's key (`hostFile`, [40](40-shared-homes.md
 
 - **Newer database or unsafe file** → history changes answer `io`, the vault refuses releases (`log_failed`), usage stays in memory, a chat host does not serve.
 - **Two agents of one instance** → SQLite's locks; history writers take turns through a lease, a capture without it answers `busy`.
-- **Several hubs of one namespace on a host** → one hub database, SQLite's locks and busy timeout.
 - **File system without locks** → per-host names keep each database to one host; pruning removes nothing it cannot lock.
 
 ## Security
 
-Every database is private on its own host. It holds chat events (never answers to secret questions), terminal snapshots while `history.capture` is on, access records (never values), usage numbers and project directories: the state databases row of [SECURITY.md](../../SECURITY.md).
+Every database is private on its own host. It holds the grants (who may do what: changing the hub's database changes access), chat events (never answers to secret questions), terminal snapshots while `history.capture` is on, access records (never values), usage numbers and project directories: the state databases row of [SECURITY.md](../../SECURITY.md).
 
 ## Testing
 
-`backend/shared/store/*.test.ts`, `backend/shared/host/hostid.test.ts`, and each owner's tests for newer and per-host files (`backend/features/history/machine.test.ts`, `backend/features/vault/accesslog.test.ts`, `backend/features/usage/store.test.ts`, `backend/features/chat/machine/host/host.test.ts`).
+`backend/shared/store/*.test.ts`, `backend/shared/host/hostid.test.ts`, and each owner's tests for newer and per-host files (`backend/kernel/access/access.test.ts`, `backend/features/history/machine.test.ts`, `backend/features/vault/accesslog.test.ts`, `backend/features/usage/store.test.ts`, `backend/features/ai/store.test.ts`, `backend/features/chat/machine/host/host.test.ts`).

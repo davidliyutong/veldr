@@ -14,6 +14,8 @@ import { act, createElement, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { APP_SLUG } from '../brand';
 import { clearDrafts, Composer, matchSlashCommands, placeConfigMenu, UsageLine, type ComposerProps } from '../conversation/Composer';
+import { inPopoverCorridor } from '../conversation/ComposerControls';
+import { HOVER_CLOSE_MS } from '../components/useHoverOpen';
 import { errorText } from '../conversation/parts';
 import { Conversation } from '../conversation/Conversation';
 import { MAX_IMAGE, type ChatEvent, type ContentBlock, type SourceEvent } from '../conversation/model';
@@ -25,7 +27,7 @@ import { endPathsDrag, startPathsDrag } from '../pathsDrag';
 
 class FakeSource implements ChatSource {
   id?: string;
-  readOnly?: boolean;
+  viewOnly?: boolean;
   constructor(id?: string) {
     this.id = id;
   }
@@ -77,8 +79,8 @@ const settle = (ms = 0) =>
   act(async () => {
     await new Promise((r) => setTimeout(r, ms));
   });
-async function show(source: ChatSource, readOnly?: boolean, allowFull?: boolean) {
-  await act(async () => root.render(createElement(Conversation, { source, kind: 'claude', readOnly, allowFull })));
+async function show(source: ChatSource, viewOnly?: boolean, allowFull?: boolean) {
+  await act(async () => root.render(createElement(Conversation, { source, kind: 'claude', viewOnly, allowFull })));
   await settle();
 }
 async function emit(source: FakeSource, ...evs: SourceEvent[]) {
@@ -565,7 +567,7 @@ describe('the chat’s options', () => {
       ['yolo', 'YOLO', false],
     ]);
     expect(mode.title).not.toContain(t('conversation.config.fullOffHint'));
-    // Read-only: nothing is chosen.
+    // View only: nothing is chosen.
     await show(s, true, true);
     ({ mode } = await shown());
     expect(mode.disabled).toBe(true);
@@ -753,7 +755,7 @@ async function renderComposer(overrides: Partial<ComposerProps> & { source: Chat
     queued: [],
     working: false,
     waiting: false,
-    readOnly: false,
+    viewOnly: false,
     allowFull: true,
     onShowWaiting: () => {},
     inputRef,
@@ -927,6 +929,29 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     ]);
   });
 
+  // A message steered already waits in the agent's hands: it says so and
+  // offers no second steer (which the agent would refuse), still editing and
+  // withdrawing.
+  it('#4 shows a steered queued message without its steer button', async () => {
+    const s = new FakeSource();
+    s.steerQueued = vi.fn(async () => {});
+    await renderComposer({
+      source: s,
+      working: true,
+      queued: [
+        { message: 'q1', content: [{ type: 'text' as const, text: 'steered' }], steered: true },
+        { message: 'q2', content: [{ type: 'text' as const, text: 'waiting' }] },
+      ],
+      chat: { config: [], commands: [], capabilities: caps({ queue: true, cancelQueued: true, steer: true }) },
+    });
+    const item = (m: string) => q(`.conv-queued-item[data-message="${m}"]`)!;
+    expect(item('q1').querySelector('.conv-queued-tag')?.textContent).toBe(t('conversation.queued.steered'));
+    expect(item('q1').querySelector('button[data-action="steer"]')).toBeNull();
+    expect(item('q1').querySelector('button[data-action="edit"]')).not.toBeNull();
+    expect(item('q2').querySelector('.conv-queued-tag')?.textContent).toBe(t('conversation.queued.tag'));
+    expect(item('q2').querySelector('button[data-action="steer"]')).not.toBeNull();
+  });
+
   it('#4 falls back to interrupt delivery when steer is unsupported', async () => {
     const s = new FakeSource();
     await renderComposer({
@@ -1089,7 +1114,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(q('.conv-meta-left .conv-branch')?.textContent).toBe('main');
   });
 
-  it('#9 compacts context via clicking the context ring popover and via /compact instructions', async () => {
+  it('#9 compacts context immediately by default and via options popover when compactOptions is enabled, plus /compact instructions', async () => {
     const s = new FakeSource();
     await renderComposer({
       source: s,
@@ -1099,10 +1124,49 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     const btn = q<HTMLButtonElement>('.conv-compact-btn')!;
     expect(btn.disabled).toBe(false);
     expect(btn.title).toContain(t('conversation.compact.clickHint'));
+
+    // Default (compactOptions off): clicking the ring pins context details with a direct compact link (no input/confirm).
     await click(btn);
-    const pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
+    let pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
+    expect(pop).not.toBeNull();
+    expect(pop.querySelector('.conv-compact-input')).toBeNull();
+    expect(pop.querySelector('.conv-compact-actions')).toBeNull();
+    expect(s.compact).not.toHaveBeenCalled();
+    const directLink = pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!;
+    expect(directLink).not.toBeNull();
+    await click(directLink);
+    await settle();
+    expect(s.compact).toHaveBeenCalledTimes(1);
+    expect(s.compact).toHaveBeenCalledWith();
+    expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+
+    // Hovering the ring and clicking the link also compacts immediately when compactOptions is off.
+    s.compact.mockClear();
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
+    });
+    pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
+    expect(pop).not.toBeNull();
+    expect(pop.querySelector('.conv-compact-input')).toBeNull();
+    await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
+    await settle();
+    expect(s.compact).toHaveBeenCalledTimes(1);
+    expect(s.compact).toHaveBeenCalledWith();
+    expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+
+    // With compactOptions enabled: clicking the ring expands focus instructions input + confirmation.
+    s.compact.mockClear();
+    await renderComposer({
+      source: s,
+      usage: { used: 100_000, size: 200_000 },
+      compactOptions: true,
+      chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
+    });
+    await click(q<HTMLButtonElement>('.conv-compact-btn')!);
+    pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
     expect(pop).not.toBeNull();
     const input = pop.querySelector<HTMLInputElement>('.conv-compact-input')!;
+    expect(input).not.toBeNull();
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'keep tests');
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1120,6 +1184,20 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(s.compact).toHaveBeenCalledWith('keep tests');
     expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
 
+    // With compactOptions enabled: hovering and clicking the link expands the options form instead of compacting immediately.
+    s.compact.mockClear();
+    await act(async () => {
+      q<HTMLButtonElement>('.conv-compact-btn')!.dispatchEvent(
+        new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }),
+      );
+    });
+    pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
+    await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
+    expect(s.compact).not.toHaveBeenCalled();
+    expect(document.body.querySelector('.conv-compact-input')).not.toBeNull();
+    await click(document.body.querySelector('.conv-compact-actions .ghost'));
+    expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+
     // While compacting: spinner shown in ring and running label inside details popover.
     await renderComposer({
       source: s,
@@ -1132,7 +1210,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(document.body.querySelector('.conv-ctx-popover')?.textContent).toContain(t('conversation.compact.running'));
     await click(q('.conv-compact-btn')!);
 
-    // Slash command with instructions forwards them too.
+    // Slash command with instructions forwards them too even when compactOptions is off.
     s.compact.mockClear();
     await renderComposer({
       source: s,
@@ -1156,6 +1234,120 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     const stalePop = document.body.querySelector<HTMLElement>('.conv-ctx-popover')!;
     expect(stalePop.textContent).toContain('0%');
     expect(stalePop.textContent).toContain(t('conversation.usage.stale'));
+  });
+
+  it('protects diagonal pointer movement from the context ring toward the compact link and closes when moving away', async () => {
+    const above = { left: 914, right: 1184, top: 630, bottom: 754 };
+    const origin = { x: 1172, y: 772 };
+    // Diagonal sweep up-left toward the bottom-left compact link (and slight initial left drift) stays inside the safe corridor.
+    expect(inPopoverCorridor({ x: 1152, y: 772 }, origin, above)).toBe(true);
+    expect(inPopoverCorridor({ x: 1050, y: 764 }, origin, above)).toBe(true);
+    expect(inPopoverCorridor({ x: 960, y: 756 }, origin, above)).toBe(true);
+    // Moving downward below the trigger or far left away from the popover leaves the corridor.
+    expect(inPopoverCorridor({ x: 1172, y: 790 }, origin, above)).toBe(false);
+    expect(inPopoverCorridor({ x: 860, y: 772 }, origin, above)).toBe(false);
+    // Symmetric check when the popover is placed below the trigger.
+    const below = { left: 914, right: 1184, top: 120, bottom: 244 };
+    expect(inPopoverCorridor({ x: 1050, y: 110 }, { x: 1172, y: 102 }, below)).toBe(true);
+    expect(inPopoverCorridor({ x: 1172, y: 80 }, { x: 1172, y: 102 }, below)).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      const onCompact = vi.fn();
+      await act(async () =>
+        root.render(
+          createElement(UsageLine, {
+            usage: { used: 100_000, size: 200_000 },
+            canCompact: true,
+            compactReady: true,
+            onCompact,
+          }),
+        ),
+      );
+
+      const ring = q<HTMLButtonElement>('.conv-compact-btn')!;
+      vi.spyOn(ring, 'getBoundingClientRect').mockReturnValue({
+        left: 1160,
+        right: 1184,
+        top: 760,
+        bottom: 784,
+        width: 24,
+        height: 24,
+        x: 1160,
+        y: 760,
+        toJSON: () => ({}),
+      });
+
+      // Touch pointer does not open via hover.
+      await act(async () => {
+        const touch = new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 });
+        Object.defineProperty(touch, 'pointerType', { value: 'touch' });
+        ring.dispatchEvent(touch);
+      });
+      expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+
+      // Mouse hover opens the popover.
+      await act(async () => {
+        ring.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
+      });
+      const pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
+      expect(pop).not.toBeNull();
+      vi.spyOn(pop, 'getBoundingClientRect').mockReturnValue({
+        ...above,
+        width: above.right - above.left,
+        height: above.bottom - above.top,
+        x: above.left,
+        y: above.top,
+        toJSON: () => ({}),
+      });
+
+      // Leave the ring and move slowly along the diagonal toward the bottom-left compact link
+      // (total travel > HOVER_CLOSE_MS): corridor protection keeps the popover open.
+      await act(async () => {
+        ring.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, clientX: 1158, clientY: 771 }));
+        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1140, clientY: 770 }));
+        vi.advanceTimersByTime(HOVER_CLOSE_MS - 80);
+        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1060, clientY: 764 }));
+        vi.advanceTimersByTime(HOVER_CLOSE_MS - 80);
+        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 980, clientY: 758 }));
+        vi.advanceTimersByTime(HOVER_CLOSE_MS - 80);
+      });
+      expect(document.body.querySelector('.conv-compact-popover')).not.toBeNull();
+
+      // Arriving inside the popover cancels the close timer and lets the user click compact.
+      await act(async () => {
+        pop.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 950, clientY: 745 }));
+        vi.advanceTimersByTime(HOVER_CLOSE_MS * 2);
+      });
+      expect(document.body.querySelector('.conv-compact-popover')).not.toBeNull();
+      await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
+      expect(onCompact).toHaveBeenCalledTimes(1);
+      expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+
+      // Moving away outside the corridor closes cleanly even if the pointer keeps moving elsewhere.
+      await act(async () => {
+        ring.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
+      });
+      const pop2 = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
+      vi.spyOn(pop2, 'getBoundingClientRect').mockReturnValue({
+        ...above,
+        width: above.right - above.left,
+        height: above.bottom - above.top,
+        x: above.left,
+        y: above.top,
+        toJSON: () => ({}),
+      });
+      await act(async () => {
+        ring.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, clientX: 1172, clientY: 790 }));
+        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1172, clientY: 800 }));
+        vi.advanceTimersByTime(150);
+        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1172, clientY: 820 }));
+        vi.advanceTimersByTime(HOVER_CLOSE_MS);
+      });
+      expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('persists pasted images, attached files, and text across unmount/remount and clears them on send', async () => {

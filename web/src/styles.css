@@ -15,9 +15,11 @@
 @import './styles/statusbar.css';
 @import './styles/overlays.css';
 @import './styles/dialogs.css';
+@import './styles/paths.css';
 @import './styles/rename.css';
 @import './styles/settings.css';
 @import './styles/narrow.css';
+@import './styles/material.css';
 @import './styles/gui.css';
 @import './styles/settings-plugins.css';
 @import './styles/match.css';

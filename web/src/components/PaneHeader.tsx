@@ -81,7 +81,7 @@ function onHeaderKey(e: React.KeyboardEvent<HTMLElement>, m: string, pane: strin
  * It is a toolbar, one stop of the Tab key (onHeaderKey); the keyboard on
  * it makes its pane the focused one, the pane's own keyboard staying put. */
 export function PaneHeader({ m, pane, leaf, ws, focused, zoomed }: Props) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const home = useStore((s) => s.machines[m]?.info?.home);
   const machine = useStore((s) => s.machines[m]?.label ?? m);
   // The terminal's record, for its title, agent and folder.
@@ -89,7 +89,7 @@ export function PaneHeader({ m, pane, leaf, ws, focused, zoomed }: Props) {
   useActivePlugins();
   const title = paneTitle(m, leaf, pane);
   const ref = useRef<HTMLDivElement>(null);
-  const onRename = readOnly
+  const onRename = viewOnly
     ? undefined
     : L.isTerminalLeaf(leaf)
       ? () => actions.startRename('pane', m, pane)
@@ -104,14 +104,14 @@ export function PaneHeader({ m, pane, leaf, ws, focused, zoomed }: Props) {
   return (
     <div
       ref={ref}
-      className={`pane-header ${readOnly || zoomed ? '' : 'draggable'} ${focused ? 'focused' : ''}`}
+      className={`pane-header ${viewOnly || zoomed ? '' : 'draggable'} ${focused ? 'focused' : ''}`}
       role="toolbar"
       aria-label={t('pane.toolbar', { title })}
       tabIndex={0}
       data-pane={pane}
       data-m={m}
       onPointerDown={(ev) => {
-        if (ev.button !== 0 || readOnly || zoomed || (ev.target as HTMLElement).closest('button, input')) return;
+        if (ev.button !== 0 || viewOnly || zoomed || (ev.target as HTMLElement).closest('button, input')) return;
         startPaneDrag(ev, { m, pane, ws, label: title });
       }}
       // A press focuses the pane and leaves the keyboard in it, not on the header.
@@ -183,7 +183,7 @@ function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; h
 /** A pane's title; double-clicking it renames the pane (unless read-only),
  * as tabs and workspaces are renamed. */
 export function PaneTitle({ m, terminal, title, name }: { m: string; terminal: string; title: string; name: string }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const renaming = useStore((s) => s.renaming?.kind === 'pane' && s.renaming.m === m && s.renaming.id === terminal);
   const setRenaming = useStore((s) => s.setRenaming);
   if (renaming)
@@ -199,10 +199,10 @@ export function PaneTitle({ m, terminal, title, name }: { m: string; terminal: s
     );
   return (
     <span
-      className={`pane-title ${readOnly ? '' : 'editable'}`}
-      tabIndex={readOnly ? undefined : -1}
-      title={readOnly ? title : t('pane.rename', { label: name || title })}
-      onDoubleClick={() => !readOnly && setRenaming({ kind: 'pane', m, id: terminal })}
+      className={`pane-title ${viewOnly ? '' : 'editable'}`}
+      tabIndex={viewOnly ? undefined : -1}
+      title={viewOnly ? title : t('pane.rename', { label: name || title })}
+      onDoubleClick={() => !viewOnly && setRenaming({ kind: 'pane', m, id: terminal })}
     >
       {name || title}
     </span>

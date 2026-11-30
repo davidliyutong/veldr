@@ -2,25 +2,43 @@ import { describe, expect, test } from 'bun:test';
 import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
+import { whoOf } from '../audit.ts';
+import { Access, DEFAULT_GRANTS, type Grant } from '../access/index.ts';
 import { Fail } from '../fail.ts';
 import { memoryAudit } from '../testing.ts';
 import { Http, jsonBody } from './app.ts';
 import { Guard, PROXY_SECRET_HEADER, appCSP, frameSources, hostOnly, type GuardOptions } from './guard.ts';
 
 /** An Http with one route, GET /api/machines, as the Go tests had. */
-function testHttp(o: GuardOptions = {}, readOnly = false) {
+function testHttp(o: GuardOptions = {}, grants: readonly Grant[] = DEFAULT_GRANTS, userHeader?: string) {
   const audit = memoryAudit();
-  const http = new Http({ guard: new Guard(o), audit: audit.audit, readOnly, logger: discard, machine: () => undefined });
+  const http = new Http({
+    guard: new Guard(o),
+    audit: audit.audit,
+    access: new Access(grants),
+    userHeader,
+    logger: discard,
+    machine: () => undefined,
+  });
   http.app.get('/api/machines', (c) => c.json([]));
   const request = (
     host: string,
-    init: { origin?: string; remote?: string; headers?: Record<string, string>; method?: string; body?: string; path?: string } = {},
+    init: {
+      origin?: string;
+      remote?: string;
+      headers?: Record<string, string>;
+      method?: string;
+      body?: string;
+      path?: string;
+      desktop?: boolean;
+    } = {},
   ) => {
     const headers = new Headers(init.headers);
     headers.set('Host', host);
     if (init.origin) headers.set('Origin', init.origin);
     const req = new Request(`http://localhost${init.path ?? '/api/machines'}`, { method: init.method ?? 'GET', headers, body: init.body });
-    return Promise.resolve(http.app.fetch(req, { remote: init.remote ?? '192.0.2.1', desktop: false }));
+    const desktop = init.desktop ?? false;
+    return Promise.resolve(http.app.fetch(req, { remote: desktop ? undefined : (init.remote ?? '192.0.2.1'), desktop }));
   };
   return { http, audit, request };
 }
@@ -242,15 +260,175 @@ describe('answers', () => {
     expect(await post('{"n":1}', { 'Content-Length': '1000' })).toEqual([413, 'too_large']);
   });
 
-  // Read-only mode refuses writable and mutating routes.
-  test('read-only', async () => {
-    const { http, request, audit } = testHttp({}, true);
+  // A viewer (a user below operate) is refused writable and mutating
+  // routes, and reads.
+  test('a viewer', async () => {
+    const { http, request, audit } = testHttp({}, [{ subject: '*', tag: '*', level: 'view' }]);
     http.app.post('/w', http.writable, (c) => c.text('w'));
     http.app.post('/m', http.mutating('x.y'), (c) => c.text('m'));
     for (const path of ['/w', '/m']) {
       const res = await request('localhost', { path, method: 'POST' });
-      expect([path, res.status, await res.json()]).toEqual([path, 403, { error: 'read_only', message: 'read-only mode' }]);
+      expect([path, res.status, await res.json()]).toEqual([path, 403, { error: 'forbidden', message: 'not allowed' }]);
     }
+    expect((await request('localhost')).status).toBe(200);
     expect(audit.lines).toEqual([]);
+  });
+
+  // A browser no grant applies to is refused every request, audited; the
+  // desktop app's windows are admin whatever the grants; a grant naming the
+  // user the configured proxy header names lets that user in.
+  test('no grant', async () => {
+    const { http, request, audit } = testHttp({}, [{ subject: 'ann', tag: '*', level: 'operate' }], 'X-Forwarded-User');
+    http.app.post('/m', http.mutating('x.y'), (c) => c.text('m'));
+    let res = await request('localhost');
+    expect([res.status, await res.json()]).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(audit.lines.map((l) => JSON.parse(l))).toEqual([expect.objectContaining({ event: 'denied.access', path: '/api/machines' })]);
+    res = await request('localhost', { headers: { 'X-Forwarded-User': 'bob' } });
+    expect(res.status).toBe(403);
+    expect(audit.lines.map((l) => JSON.parse(l).user)).toEqual([undefined, 'bob']);
+    res = await request('localhost', { headers: { 'X-Forwarded-User': 'ann' } });
+    expect(res.status).toBe(200);
+    res = await request('localhost', { path: '/m', method: 'POST', headers: { 'X-Forwarded-User': 'ann' } });
+    expect([res.status, await res.text()]).toEqual([200, 'm']);
+    res = await request('localhost', { desktop: true });
+    expect(res.status).toBe(200);
+    res = await request('localhost', { path: '/m', method: 'POST', desktop: true });
+    expect([res.status, await res.text()]).toEqual([200, 'm']);
+  });
+});
+
+describe('proxy trusted identity header', () => {
+  test('whoOf reads only the configured header and ignores all unconfigured headers', () => {
+    const spoofed = new Headers({
+      'X-Forwarded-For': '203.0.113.9',
+      'Tailscale-User-Login': 'alice',
+      'X-Forwarded-User': 'alice',
+      'X-Auth-Request-User': 'alice',
+      'Remote-User': 'bob',
+      'X-Forwarded-Email': 'alice@example.com',
+      'Cf-Access-Authenticated-User-Email': 'alice@example.com',
+    });
+    // Without a configured userHeader, no identity header is trusted.
+    expect(whoOf(spoofed, '127.0.0.1')).toEqual({ remote: '127.0.0.1', forwardedFor: '203.0.113.9' });
+    expect(whoOf(spoofed, '127.0.0.1', '')).toEqual({ remote: '127.0.0.1', forwardedFor: '203.0.113.9' });
+    expect(whoOf(spoofed, '127.0.0.1', '   ')).toEqual({ remote: '127.0.0.1', forwardedFor: '203.0.113.9' });
+    // With Remote-User configured, only Remote-User is used (higher-priority spoofed headers ignored).
+    expect(whoOf(spoofed, '127.0.0.1', 'Remote-User')).toEqual({
+      remote: '127.0.0.1',
+      forwardedFor: '203.0.113.9',
+      user: 'bob',
+    });
+    // Case-insensitive header lookup and whitespace trimming.
+    expect(whoOf(new Headers({ 'remote-user': '  bob  ' }), '127.0.0.1', 'Remote-User')).toEqual({
+      remote: '127.0.0.1',
+      user: 'bob',
+    });
+    // Absent or whitespace-only configured header fails closed even when spoofed headers are present.
+    const missingConfigured = new Headers({
+      'Tailscale-User-Login': 'alice',
+      'X-Forwarded-User': 'alice',
+      'Cf-Access-Authenticated-User-Email': 'alice@example.com',
+      'Remote-User': '   ',
+    });
+    expect(whoOf(missingConfigured, '127.0.0.1', 'Remote-User')).toEqual({ remote: '127.0.0.1' });
+    // Invalid header name is ignored.
+    expect(whoOf(spoofed, '127.0.0.1', 'Remote User')).toEqual({ remote: '127.0.0.1', forwardedFor: '203.0.113.9' });
+  });
+
+  test('proxy-to-Hub authorization uses only the configured header and ignores spoofed headers', async () => {
+    const secret = 'proxy-secret-0123456789abcdef';
+    const grants: Grant[] = [
+      { subject: 'alice', tag: '*', level: 'admin' },
+      { subject: 'bob', tag: '*', level: 'view' },
+    ];
+    const { http, request, audit } = testHttp({ allowedOrigins: ['https://ide.example.com'], proxySecret: secret }, grants, 'Remote-User');
+    http.app.post('/op', http.mutating('test.op'), (c) => c.json({ level: c.var.level, user: c.var.who.user }));
+    http.app.post('/adm', http.mutating('test.adm', {}, 'admin'), (c) => c.json({ level: c.var.level, user: c.var.who.user }));
+    http.app.get('/me', (c) => c.json({ level: c.var.level, user: c.var.who.user }));
+
+    const proxyReq = (path: string, method: 'GET' | 'POST', headers: Record<string, string>) =>
+      request('ide.example.com', {
+        path,
+        method,
+        remote: '127.0.0.1',
+        origin: 'https://ide.example.com',
+        headers: {
+          [PROXY_SECRET_HEADER]: secret,
+          'X-Forwarded-For': '198.51.100.7',
+          ...headers,
+        },
+      });
+
+    // Caddy sets Remote-User: bob (view), while attacker injects spoofed higher-priority headers for alice (admin).
+    const spoofedAsBob = {
+      'Tailscale-User-Login': 'alice',
+      'X-Forwarded-User': 'alice',
+      'X-Auth-Request-User': 'alice',
+      'Cf-Access-Authenticated-User-Email': 'alice',
+      'X-Forwarded-Email': 'alice',
+      'Remote-User': 'bob',
+    };
+    let res = await proxyReq('/me', 'GET', spoofedAsBob);
+    expect([res.status, await res.json()]).toEqual([200, { level: 'view', user: 'bob' }]);
+    // bob (view) cannot run operate or admin routes despite spoofed alice headers.
+    expect((await proxyReq('/op', 'POST', spoofedAsBob)).status).toBe(403);
+    expect((await proxyReq('/adm', 'POST', spoofedAsBob)).status).toBe(403);
+
+    // When configured Remote-User is absent, spoofed headers fail closed with 403 forbidden.
+    const spoofedNoRemoteUser = {
+      'Tailscale-User-Login': 'alice',
+      'X-Forwarded-User': 'alice',
+      'X-Auth-Request-User': 'alice',
+      'Cf-Access-Authenticated-User-Email': 'alice',
+    };
+    res = await proxyReq('/me', 'GET', spoofedNoRemoteUser);
+    expect(res.status).toBe(403);
+    expect(audit.records().at(-1)).toMatchObject({ event: 'denied.access', path: '/me' });
+    expect(audit.records().at(-1)?.user).toBeUndefined();
+
+    // Legitimate alice in configured Remote-User succeeds for admin route and is audited as alice.
+    res = await proxyReq('/adm', 'POST', { 'Remote-User': 'alice' });
+    expect([res.status, await res.json()]).toEqual([200, { level: 'admin', user: 'alice' }]);
+    expect(audit.records().at(-1)).toMatchObject({ event: 'test.adm', user: 'alice', status: 200 });
+  });
+
+  test('without --user-header configured, no proxy header grants user-specific access while loopback and desktop stay intact', async () => {
+    const secret = 'proxy-secret-0123456789abcdef';
+    // 1. User-specific grants without userHeader fail closed for all spoofed headers.
+    const strict = testHttp({ allowedOrigins: ['https://ide.example.com'], proxySecret: secret }, [
+      { subject: 'alice', tag: '*', level: 'admin' },
+    ]);
+    const res = await strict.request('ide.example.com', {
+      remote: '127.0.0.1',
+      origin: 'https://ide.example.com',
+      headers: {
+        [PROXY_SECRET_HEADER]: secret,
+        'X-Forwarded-For': '198.51.100.8',
+        'Tailscale-User-Login': 'alice',
+        'X-Forwarded-User': 'alice',
+        'Remote-User': 'alice',
+      },
+    });
+    expect(res.status).toBe(403);
+    expect(strict.audit.records().at(-1)).toMatchObject({ event: 'denied.access' });
+    expect(strict.audit.records().at(-1)?.user).toBeUndefined();
+
+    // 2. Desktop app windows stay admin even with strict grants and no userHeader.
+    const desktopRes = await testHttp({}, [{ subject: 'alice', tag: '*', level: 'view' }]).request('127.0.0.1:7780', {
+      desktop: true,
+    });
+    expect(desktopRes.status).toBe(200);
+
+    // 3. Default local loopback (wildcard admin grant, no userHeader) keeps working without any user header.
+    const local = testHttp();
+    local.http.app.post('/op', local.http.mutating('test.op', {}, 'admin'), (c) => c.json({ level: c.var.level }));
+    const localRes = await local.request('127.0.0.1:7780', {
+      path: '/op',
+      method: 'POST',
+      remote: '127.0.0.1',
+      origin: 'http://127.0.0.1:7780',
+    });
+    expect([localRes.status, await localRes.json()]).toEqual([200, { level: 'admin' }]);
   });
 });

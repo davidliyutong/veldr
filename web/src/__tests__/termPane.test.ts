@@ -5,7 +5,7 @@
 // neither attaches nor draws (no renderer, so no WebGL context). A terminal's
 // prelude (state/preludes.ts) is replayed into each new emulator before
 // the stream's first paint, which leaves it in the scrollback; first
-// paints here are built as herdr-core 0.1.21 sends them (their pieces
+// paints here are built as herdr-core 0.1.22 sends them (their pieces
 // copied from captured paints). Renderers and the cell's measure are
 // stand-ins (jsdom has neither WebGL nor fonts); the emulator module is
 // the real one, loaded when a test lets it.
@@ -16,7 +16,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 const { gate, renderers } = vi.hoisted(() => {
   const gate: { vt?: Promise<unknown>; open?: () => void } = {};
-  const renderers: Array<{ kind: 'webgl'; disposed: boolean; size?: [number, number] }> = [];
+  const renderers: Array<{ kind: 'webgl'; disposed: boolean; translucent: boolean; size?: [number, number] }> = [];
   return { gate, renderers };
 });
 
@@ -30,11 +30,12 @@ vi.mock('../vt/renderer', async (actual) => {
   const real = await actual<typeof import('../vt/renderer')>();
   return {
     ...real,
-    createRenderer: () => {
-      const r = { kind: 'webgl' as const, disposed: false, size: undefined as [number, number] | undefined };
+    createRenderer: (_canvas: unknown, _prefer: unknown, translucent = false) => {
+      const r = { kind: 'webgl' as const, disposed: false, translucent, size: undefined as [number, number] | undefined };
       renderers.push(r);
       return {
         kind: r.kind,
+        translucent,
         setMetrics() {},
         invalidate() {},
         render() {},
@@ -232,7 +233,7 @@ describe('a terminal’s pane', () => {
         address: 't1',
         connection: link,
         onConnection: () => () => {},
-        readOnly: () => false,
+        viewOnly: () => false,
         appKey: () => false,
         activate: () => {},
         linkContext: () => ({ m: 'a', pane: 't1' }),
@@ -276,6 +277,29 @@ describe('a terminal’s pane', () => {
     p.setShown(true);
     expect(renderers).toHaveLength(2);
     expect(link.attaches).toHaveLength(1);
+  });
+
+  // A see-through background needs a canvas with an alpha channel: the pane
+  // makes another renderer, on another canvas, when it starts or stops being
+  // see-through, and keeps it while only the opacity changes.
+  it('draws on a translucent canvas while its background is see-through', async () => {
+    const { p } = pane();
+    await loadEmulator();
+    expect(renderers.map((r) => r.translucent)).toEqual([false]);
+    const opaque = appearanceOf(getPrefs());
+    p.setAppearance({ ...opaque, backgroundAlpha: 0.8 });
+    expect(renderers.map((r) => [r.translucent, r.disposed])).toEqual([
+      [false, true],
+      [true, false],
+    ]);
+    p.setAppearance({ ...opaque, backgroundAlpha: 0.6 });
+    expect(renderers).toHaveLength(2);
+    p.setAppearance(opaque);
+    expect(renderers.map((r) => [r.translucent, r.disposed])).toEqual([
+      [false, true],
+      [true, true],
+      [false, false],
+    ]);
   });
 
   describe('with a prelude', () => {
@@ -472,7 +496,7 @@ describe('a terminal’s pane', () => {
       const history = Array.from({ length: 80 }, (_, i) => `h${i + 1}`);
       const screen = [...Array.from({ length: 23 }, (_, i) => `s${i + 1}`), '$ '];
       setPrelude('a', 't1', enc(paint(history, screen, 24, { end: false })), 'NOTE', { cols: 80, rows: 24 });
-      const { p } = pane(640, 384, { readOnly: () => true });
+      const { p } = pane(640, 384, { viewOnly: () => true });
       await loadEmulator();
       expect(link.attaches[0]).toMatchObject({ observe: true });
       // The terminal's own grid, then its paint at that grid.
@@ -737,7 +761,7 @@ describe('a terminal’s pane', () => {
     });
 
     it('read-only: refused', async () => {
-      const { host, target } = await attachedPane({ readOnly: () => true });
+      const { host, target } = await attachedPane({ viewOnly: () => true });
       const dt = rows('a', ['/home/u/a.txt']);
       expect(fire(host, 'dragover', dt).defaultPrevented).toBe(false);
       expect(target).toHaveBeenLastCalledWith(undefined);

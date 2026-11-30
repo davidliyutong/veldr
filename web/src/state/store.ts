@@ -45,6 +45,40 @@ export interface SettingsView {
   machine?: string;
   /** A row of the page to bring into view. */
   row?: string;
+  /** The search typed in the page. */
+  query?: string;
+}
+
+/** The settings tab: this client's own tab after the layout's tabs, never in
+ * the machine's shared layout document (other clients do not see it, and a
+ * viewer can open it). It stays as machines are switched (the settings are
+ * the hub's) and across reloads (savePref). */
+export interface SettingsTab {
+  view: SettingsView;
+  /** Shown in place of the layout's selected tab. */
+  active: boolean;
+}
+
+const SETTINGS_TAB_KEY = 'settingsTab';
+
+/** The settings tab as saved: its page and scope and whether it was shown;
+ * anything else (a deep link's row, a search) is the page's while open. */
+function saveSettingsTab(tab: SettingsTab | undefined) {
+  const saved = tab ? { view: { page: tab.view.page, machine: tab.view.machine }, active: tab.active } : null;
+  // A search typed changes nothing saved.
+  if (storage.get(SETTINGS_TAB_KEY) !== JSON.stringify(saved)) savePref(SETTINGS_TAB_KEY, saved);
+}
+
+/** The settings tab saved last, when what is saved is one. */
+export function loadSettingsTab(): SettingsTab | undefined {
+  const raw = loadPref<unknown>(SETTINGS_TAB_KEY, null);
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { view, active } = raw as { view?: unknown; active?: unknown };
+  const v = view && typeof view === 'object' ? (view as Record<string, unknown>) : {};
+  const str = (x: unknown) => (typeof x === 'string' && x ? x : undefined);
+  const page = str(v.page);
+  const machine = str(v.machine);
+  return { view: { ...(page ? { page } : {}), ...(machine ? { machine } : {}) }, active: active === true };
 }
 
 /** The sidebar's default width and the range it can be dragged in. */
@@ -67,9 +101,9 @@ export interface UIState {
 
   sidebarOpen: boolean;
   palette?: 'commands' | 'workspaces';
-  /** The settings dialog when open: its page and scope (a machine's id, or
-   * none for the user's settings). */
-  settings?: SettingsView;
+  /** The settings tab when open: its page and scope (a machine's id, or
+   * none for the user's settings), and whether it is the tab shown. */
+  settingsTab?: SettingsTab;
   /** The sidebar's width in pixels. */
   sidebarWidth: number;
   /** The panel the right sidebar shows (web/src/plugins), none while it is hidden. */
@@ -85,8 +119,9 @@ export interface UIState {
   setHcBusy(m: string, busy: boolean): void;
   /** The add-machine dialog is open. */
   addMachine: boolean;
-  /** The server runs with --read-only. */
-  readOnly: boolean;
+  /** The user's level (/api/config) is below operate: the UI only shows
+   * and offers no changes (view only, access.ts canOperate). */
+  viewOnly: boolean;
   /** The hub can hold an interactive ssh login (not on Windows, whose ssh
    * shares no connections): the sidebar offers Sign in. */
   sshLogin: boolean;
@@ -94,13 +129,20 @@ export interface UIState {
   setConnected(c: boolean): void;
   setMachines(list: MachineState[]): void;
   upsertMachine(st: MachineState): void;
+  replaceMachine(oldId: string, next: MachineState): void;
   selectMachine(m: string): void;
   setWorkspace(ws: string | undefined): void;
   setZoomed(z: PaneRef | undefined): void;
   toggleSidebar(): void;
   setPalette(p: UIState['palette']): void;
-  /** Opens the settings dialog (on a page, in a scope), or closes it (false). */
+  /** Opens the settings tab and shows it, on a page, in a scope, at a row;
+   * an empty view shows the open tab as it is. False closes the tab. */
   openSettings(view: SettingsView | false): void;
+  /** Shows the open settings tab (true), or the layout's selected tab again
+   * (false), leaving the settings tab in the bar. */
+  showSettingsTab(active: boolean): void;
+  /** Changes what the open settings tab shows (its page, scope, search). */
+  setSettingsView(patch: Partial<SettingsView>): void;
   setSidebarWidth(w: number): void;
   /** Shows a panel in the right sidebar, or hides it (undefined). */
   setPanel(id: string | undefined): void;
@@ -125,7 +167,7 @@ export interface UIState {
   toggleRailPanel(id: string): void;
   showAllRailPanels(): void;
   resetRailOrder(): void;
-  setReadOnly(v: boolean): void;
+  setViewOnly(v: boolean): void;
 }
 
 let toastSeq = 0;
@@ -182,6 +224,26 @@ export const useStore = create<UIState>((set, get) => ({
     set((s) => ({ machines: { ...s.machines, [st.id]: st }, order: s.order.includes(st.id) ? s.order : [...s.order, st.id] }));
     ensureSelection(set, get);
   },
+  replaceMachine: (oldId, next) => {
+    set((s) => {
+      const machines = { ...s.machines };
+      delete machines[oldId];
+      machines[next.id] = next;
+      const order = s.order.includes(oldId)
+        ? s.order.map((id) => (id === oldId ? next.id : id))
+        : s.order.includes(next.id)
+          ? s.order
+          : [...s.order, next.id];
+      const patch: Partial<UIState> = { machines, order };
+      if (s.machineId === oldId) {
+        savePref('machine', next.id);
+        patch.machineId = next.id;
+        patch.workspaceId = undefined;
+      }
+      return patch;
+    });
+    ensureSelection(set, get);
+  },
   selectMachine: (m) => {
     if (get().machineId === m) return;
     savePref('machine', m);
@@ -197,7 +259,32 @@ export const useStore = create<UIState>((set, get) => ({
     set({ sidebarOpen: v });
   },
   setPalette: (palette) => set({ palette }),
-  openSettings: (view) => set({ settings: view === false ? undefined : view }),
+  settingsTab: loadSettingsTab(),
+  openSettings: (view) => {
+    const cur = get().settingsTab;
+    let next: SettingsTab | undefined;
+    if (view === false) next = undefined;
+    // Asked for nothing in particular: the open tab as it was.
+    else if (cur && !view.page && !view.machine && !view.row && !view.query) next = { ...cur, active: true };
+    else next = { view: { ...view }, active: true };
+    if (cur && next && cur.active && cur.view === next.view) return;
+    saveSettingsTab(next);
+    set({ settingsTab: next });
+  },
+  showSettingsTab: (active) => {
+    const cur = get().settingsTab;
+    if (!cur || cur.active === active) return;
+    const next = { ...cur, active };
+    saveSettingsTab(next);
+    set({ settingsTab: next });
+  },
+  setSettingsView: (patch) => {
+    const cur = get().settingsTab;
+    if (!cur) return;
+    const next = { ...cur, view: { ...cur.view, ...patch } };
+    saveSettingsTab(next);
+    set({ settingsTab: next });
+  },
   setSidebarWidth: (w) => {
     const width = Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, w)));
     savePref('sidebarWidth', width);
@@ -225,8 +312,8 @@ export const useStore = create<UIState>((set, get) => ({
     }),
   addMachine: false,
   openAddMachine: (addMachine) => set({ addMachine }),
-  readOnly: false,
-  setReadOnly: (readOnly) => set({ readOnly }),
+  viewOnly: false,
+  setViewOnly: (viewOnly) => set({ viewOnly }),
   setStatusWidgetVisible: (id, visible) => {
     const cur = get().hiddenStatusWidgets;
     const next = visible ? cur.filter((x) => x !== id) : cur.includes(id) ? cur : [...cur, id];

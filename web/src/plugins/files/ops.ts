@@ -2,7 +2,7 @@
 // (api.ts) with the tree listed again after them, opening files (Quick
 // Look, the editor pane, VS Code, a terminal), the clipboard, downloads and
 // uploads, and the context menu that offers them. Nothing that changes
-// files is offered in read-only mode.
+// files is offered when view only.
 
 import { Download, FilePlus, FolderOpen, FolderPlus, FolderUp, Pencil, Trash2, Upload } from 'lucide-react';
 import { showPanel } from '../../panelPanes';
@@ -70,7 +70,7 @@ export const treeKeys = {
   trash: () => keyLabel(isMac ? 'cmd+backspace' : 'delete'),
   remove: () => keyLabel(isMac ? 'cmd+shift+backspace' : 'shift+delete'),
 };
-const readOnly = () => useStore.getState().readOnly;
+const viewOnly = () => useStore.getState().viewOnly;
 
 /** Runs a change and shows its failure. */
 async function attempt(f: () => Promise<Result>): Promise<Result | undefined> {
@@ -228,10 +228,10 @@ export function loadRevealable(m: string | undefined) {
 
 /** Reveal in Finder (Reveal in File Manager elsewhere) for path, when the
  * hub offers it for m: the system's file manager of the hub's computer
- * shows it. It runs a program there, so read-only mode has none. */
+ * shows it. It runs a program there, so a view-only page has none. */
 export function revealEntries(m: string, path: string): MenuEntry[] {
   loadRevealable(m);
-  if (readOnly() || !useRevealable.getState()[m]) return [];
+  if (viewOnly() || !useRevealable.getState()[m]) return [];
   const finder = useStore.getState().machines[m]?.info?.os === 'darwin';
   return [
     {
@@ -489,7 +489,7 @@ function pathEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
  * Open, Open to the Side, Open Preview, Open in VS Code, Open in Terminal,
  * Copy Path, Copy Relative Path, Download and Reveal in Explorer (one
  * path). The Git panel's rows offer them too. They change nothing, so
- * read-only mode keeps them. */
+ * a view-only page keeps them. */
 export function fileMenuEntries(m: string, paths: readonly string[], o: FileMenuOptions = {}): MenuEntry[] {
   if (!paths.length) return [];
   const out: MenuEntry[] = [...openEntries(m, paths, o), 'sep', ...pathEntries(m, paths, o)];
@@ -513,7 +513,7 @@ function changed(m: string, path: string): boolean {
 export function menuFor(m: string, paths: string[], isDir: (p: string) => boolean, el?: HTMLElement | null): MenuEntry[] {
   const s = useTree.getState();
   const root = s.root!;
-  const ro = readOnly();
+  const ro = viewOnly();
   const target = paths[0];
   const dir = target ? dirOf(target, isDir(target)) : root;
   const out: MenuEntry[] = [];
@@ -559,9 +559,9 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
   return out;
 }
 
-/** Upload Files… and Upload Folder… into dir; none in read-only mode. */
+/** Upload Files… and Upload Folder… into dir; none when view only. */
 function uploadEntries(m: string, dir: string): MenuEntry[] {
-  if (readOnly()) return [];
+  if (viewOnly()) return [];
   return [
     { label: t('files.uploadFiles'), icon: createElement(Upload), run: () => void uploadChosen(m, dir, false) },
     { label: t('files.uploadFolder'), icon: createElement(FolderUp), run: () => void uploadChosen(m, dir, true) },
@@ -582,7 +582,7 @@ export function panelMenu(m: string, isDir: (p: string) => boolean): MenuEntry[]
   const cur = s.cursor;
   const dir = cur ? dirOf(cur, isDir(cur)) : root;
   const out: MenuEntry[] = [];
-  if (!readOnly()) {
+  if (!viewOnly()) {
     out.push({ label: t('files.newFile'), icon: createElement(FilePlus), run: () => setEdit({ kind: 'file', path: dir }) });
     out.push({ label: t('files.newFolder'), icon: createElement(FolderPlus), run: () => setEdit({ kind: 'folder', path: dir }) });
     out.push(...uploadEntries(m, dir), 'sep');

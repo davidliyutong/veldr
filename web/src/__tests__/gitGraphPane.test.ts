@@ -114,7 +114,7 @@ describe('GraphPane', () => {
       return new Response(JSON.stringify({ token: 't' }));
     });
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     host = document.createElement('div');
     document.body.append(host);

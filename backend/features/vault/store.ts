@@ -118,7 +118,7 @@ const err = {
   proof: (why = '') => new VaultError('vault_proof', "the authenticator's unlock did not open or verify", { why }),
   stale: (why = '') => new VaultError('unlock_stale', 'the unlock entry or its authenticator is gone', { why }),
   due: () => new VaultError('passphrase_due', 'the passphrase is due: unlock with it'),
-  changed: () => new VaultError('vault_changed', 'the vault was changed elsewhere meanwhile: try again'),
+  changed: () => new VaultError('vault_changed', "the vault's file changed on disk: restart the hub to take it"),
 };
 
 export const validName = (n: unknown): n is string => typeof n === 'string' && n.length <= MAX_NAME && /^[A-Za-z_][A-Za-z0-9_]*$/.test(n);
@@ -459,9 +459,6 @@ export interface StoreOptions {
   now?: () => Date;
   /** Test hook run right before acquiring the store mutex for an operation. */
   beforeLock?: (op: string) => void | Promise<void>;
-  /** Called, with the store's lock held, when the file someone else wrote
-   * has another passphrase: the key went, the vault is locked here. */
-  lockedElsewhere?: () => void;
 }
 
 /** Lock-held verification helpers exposed to authorize callbacks running
@@ -490,7 +487,6 @@ export class Store {
   kdf: { time: number; memory: number; threads: number };
   now: () => Date;
   #beforeLock?: (op: string) => void | Promise<void>;
-  #lockedElsewhere?: () => void;
   #f: FileState;
   /** The version of the file #f was read from or written as. */
   #sig: userfile.Sig;
@@ -504,7 +500,6 @@ export class Store {
     this.kdf = o.kdf ?? DEFAULT_KDF;
     this.now = o.now ?? (() => new Date());
     this.#beforeLock = o.beforeLock;
-    this.#lockedElsewhere = o.lockedElsewhere;
   }
 
   /** Reads the vault at path (none yet: an empty vault without a
@@ -613,46 +608,9 @@ export class Store {
     return { f, sig };
   }
 
-  /** Runs fn with the store's lock held, on the file as it is now
-   * (#fresh). */
+  /** Runs fn with the store's lock held. */
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
-    return this.#mu.run(() => {
-      this.#fresh();
-      return fn();
-    });
-  }
-
-  /** Takes the file as it is now when someone else wrote it since this
-   * store last read or wrote it (another hub of the namespace shares it);
-   * true when it did. The key stays only while the file's passphrase is
-   * the one it came from (the same mode, derivation and check): a
-   * passphrase changed elsewhere locks the vault here (lockedElsewhere).
-   * A file that does
-   * not open keeps the state read before, and #commit refuses to write
-   * over it. */
-  #fresh(): boolean {
-    if (userfile.sameSig(userfile.stat(this.path), this.#sig)) return false;
-    let next: { f: FileState; sig: userfile.Sig };
-    try {
-      next = Store.#read(this.path);
-    } catch {
-      return false;
-    }
-    const prev = this.#f;
-    this.#f = next.f;
-    this.#sig = next.sig;
-    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-    if (this.#key && (next.f.mode !== prev.mode || !same(next.f.kdf, prev.kdf) || !same(next.f.check, prev.check))) {
-      this.#key = null;
-      this.#lockedElsewhere?.();
-    }
-    return true;
-  }
-
-  /** Takes the file as someone else left it (#fresh), with the store's
-   * lock held; true when it changed. */
-  reload(): Promise<boolean> {
-    return this.#mu.run(() => this.#fresh());
+    return this.#mu.run(fn);
   }
 
   status(): Status {
@@ -1730,9 +1688,11 @@ export class Store {
   }
 
   /** Applies a change of the file's state and writes it; a write that
-   * fails leaves the state as it was and throws. A file someone else wrote
-   * since the operation took it (#run) is not written over: vault_changed,
-   * and the next operation takes it. */
+   * fails leaves the state as it was and throws. The hub is the one of its
+   * namespace on its host (kernel/config/hublock.ts), so the file changes
+   * under it only by hand or from a backup: a file that changed since the
+   * store read or wrote it is not written over (vault_changed), and the hub
+   * takes it when it starts again. */
   #commit(change: Partial<FileState>): void {
     if (!userfile.sameSig(userfile.stat(this.path), this.#sig)) throw err.changed();
     const prev = this.#f;

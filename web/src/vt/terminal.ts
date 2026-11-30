@@ -170,6 +170,12 @@ export interface TerminalCallbacks {
   hold?(held: boolean): void;
 }
 
+/** Collapses line breaks to spaces so non-bracketed terminal paste never emits
+ * carriage returns (\r) that could execute unconfirmed commands. */
+export function flattenPasteNewlines(text: string): string {
+  return text.replace(/[ \t]*[\r\n]+[ \t]*/g, ' ').trim();
+}
+
 /** The 256 colors from 16: the 6x6x6 cube and 24 grays, as xterm has them. */
 export function palette256(ansi: number[]): number[] {
   const out = ansi.slice(0, 16);
@@ -832,15 +838,22 @@ export class Terminal {
     return this.encodeInto((buf, cap, out) => x('ghostty_mouse_encoder_encode')(enc, ev, buf, cap, out));
   }
 
+  /** Whether the program asked for bracketed pastes (DEC mode 2004). */
+  get bracketedPaste(): boolean {
+    return this.mode(2004);
+  }
+
   /** Pasted text as the program should get it: bracketed when it asked,
-   * unsafe control characters replaced, newlines as returns otherwise. */
-  encodePaste(text: string): Uint8Array {
+   * unsafe control characters replaced, newlines as returns otherwise
+   * (or collapsed to spaces when `safeNewlines` is set). */
+  encodePaste(text: string, o?: { safeNewlines?: boolean }): Uint8Array {
     const vt = this.vt;
-    const data = vt.encode(text);
+    const bracketed = this.mode(2004) ? 1 : 0;
+    const payload = !bracketed && o?.safeNewlines ? flattenPasteNewlines(text) : text;
+    const data = vt.encode(payload);
     if (!data.length) return data;
     const p = vt.copyIn(data);
     try {
-      const bracketed = this.mode(2004) ? 1 : 0;
       return this.encodeInto((buf, cap, out) => vt.fn('ghostty_paste_encode')(p, data.length, bracketed, buf, cap, out));
     } finally {
       vt.free(p, Math.max(1, data.length));

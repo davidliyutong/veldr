@@ -5,6 +5,7 @@ import { terms, useTerms } from './state/terms';
 import { rememberFollowed } from './state/followed';
 import { paneHandle } from './state/panes';
 import { conn } from './lib/conn';
+import { storage } from './brand';
 import { Sidebar } from './components/Sidebar';
 import { Workspace } from './components/Workspace';
 import { CodeLayer } from './components/CodeLayer';
@@ -19,6 +20,7 @@ import {
   leaveWindowPane,
   commandLabel,
   handleKey,
+  handleDialogKey,
   handleEditorKey,
   keyHint,
   onChordChange,
@@ -26,6 +28,7 @@ import {
   runCommand,
 } from './keymap';
 import { applySettings, loadSettings } from './settings';
+import { followSettingsFile } from './settingsFile';
 import { applyKeybindings, loadKeybindings, useKeys } from './keybindings';
 import { t } from './i18n';
 import { initNotifications, notifyAgent, updateBadge } from './notify';
@@ -39,6 +42,7 @@ import { followVSCodeSwitch } from './plugins/vscode/workers';
 import { isStatusWidget, type StatusWidgetDef } from './plugins/api';
 import { describeView, pluginMessage, useActivePlugins, usePanels, usePluginOn } from './plugins/registry';
 import { RightBar } from './components/RightBar';
+import { PanelSwitcher } from './components/PanelSwitcher';
 import { PluginBoundary } from './components/PluginBoundary';
 import { openMenu, type MenuEntry } from './contextMenu';
 import './plugins';
@@ -46,7 +50,7 @@ import './commands';
 import { actions, current, workspaceTitle } from './actions';
 import { initMainWindowSync } from './detachedWindow';
 import { noteFocus } from './paneHistory';
-import { followPanelSwipe } from './panelSwipe';
+import { followSwipe } from './swipe';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from './bootstrap';
 
 // Lazy-loaded overlays and optional layers: none is visible on initial paint,
@@ -55,7 +59,6 @@ const BrowserLayer = lazy(() => import('./plugins/browser/BrowserLayer').then((m
 const Palette = lazy(() => import('./components/Palette').then((m) => ({ default: m.Palette })));
 const AuthDialog = lazy(() => import('./components/AuthDialog').then((m) => ({ default: m.AuthDialog })));
 const AddMachineDialog = lazy(() => import('./components/AddMachineDialog').then((m) => ({ default: m.AddMachineDialog })));
-const SettingsDialog = lazy(() => import('./components/SettingsDialog').then((m) => ({ default: m.SettingsDialog })));
 const Dialogs = lazy(() => import('./components/Dialogs').then((m) => ({ default: m.Dialogs })));
 
 /** Text sent from VS Code ("Send to agent") is pasted, not submitted, into
@@ -135,7 +138,6 @@ export function App() {
   const panelWidth = useStore((s) => s.panelWidth);
   const panelShown = panels.some((p) => p.id === panel);
   const paletteOpen = useStore((s) => !!s.palette);
-  const settingsOpen = useStore((s) => !!s.settings);
   const addMachineOpen = useStore((s) => s.addMachine);
   const authOpen = useStore((s) => !!s.auth);
   const dialogOpen = useDialog((s) => !!s.current);
@@ -184,20 +186,33 @@ export function App() {
     const offTerms = followTerms();
     const offDesktop = initDesktop();
     const offNotify = initNotifications();
+    const offSettingsFile = followSettingsFile();
     const offUnload = warnOnUnload();
     const offClose = followDesktopClose();
     const offFolders = takeOpenedFolders();
     const offWorkers = followVSCodeSwitch();
     const offWindows = initMainWindowSync({ onDock: (dm, dpane) => actions.focusPane(dm, dpane) });
-    const offSwipe = followPanelSwipe();
+    const offSwipe = followSwipe();
+    // Scratchpads' texts kept by an earlier page are asked about when their
+    // panes close and go with them, before the file explorer's plugin loads
+    // (plugins/files/scratch.ts, its storage key SCRATCH_STORAGE).
+    let offScratch: (() => void) | undefined;
+    let gone = false;
+    if (storage.get('scratch'))
+      void import('./plugins/files/scratch').then((sc) => {
+        if (!gone) offScratch = sc.followScratches();
+      });
     const off = onChordChange(setChord);
-    // Ctrl+B (leave) and Go Back/Forward reach the app from editors and pane
-    // inputs before they consume the keys (keymap.ts EDITOR_COMMANDS);
-    // terminals route their own keys through TermPane -> appKey -> handleKey.
+    // Ctrl+B (leave), Go Back/Forward and Go to Tab 1…9 reach the app from
+    // editors and pane inputs before they consume the keys (keymap.ts
+    // EDITOR_COMMANDS); terminals route their own keys through TermPane ->
+    // appKey -> handleKey.
     const onCaptureKey = (ev: KeyboardEvent) => {
+      // Close Pane's and Close Tab's keys close a dialog, from its fields too.
+      if (handleDialogKey(ev)) return;
       const el = ev.target as HTMLElement | null;
       if (!el || el.closest('.term-host') || el.closest('.pane-header') || el.closest('.inline-edit')) return;
-      if (el.closest('.pane') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
+      if (el.closest('.pane, .monaco-editor') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
         handleEditorKey(ev);
       }
     };
@@ -214,12 +229,15 @@ export function App() {
       offTerms();
       offDesktop();
       offNotify();
+      offSettingsFile();
       offUnload();
       offClose();
       offFolders();
       offWorkers();
       offWindows();
       offSwipe();
+      gone = true;
+      offScratch?.();
       window.removeEventListener('keydown', onCaptureKey, true);
       window.removeEventListener('keydown', onKey);
     };
@@ -248,15 +266,11 @@ export function App() {
         </Suspense>
       )}
       <RightBar />
+      <PanelSwitcher />
       <StatusBar connected={connected} chord={chord} />
       {paletteOpen && (
         <Suspense fallback={null}>
           <Palette />
-        </Suspense>
-      )}
-      {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsDialog />
         </Suspense>
       )}
       {addMachineOpen && (
@@ -333,7 +347,7 @@ const BUILTIN_STATUS_WIDGETS = [
 ] as const;
 
 export function StatusBar({ connected, chord }: { connected: boolean; chord: boolean }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const hiddenList = useStore((s) => s.hiddenStatusWidgets);
   const hidden = new Set(hiddenList);
   const plugins = useActivePlugins();
@@ -415,7 +429,7 @@ export function StatusBar({ connected, chord }: { connected: boolean; chord: boo
       }}
     >
       <span className={`conn ${connected ? 'on' : 'off'}`}>{connected ? t('app.connected') : t('app.reconnecting')}</span>
-      {readOnly && <span className="prefix-badge ro">{t('app.readOnly')}</span>}
+      {viewOnly && <span className="prefix-badge ro">{t('app.viewOnly')}</span>}
       {!hidden.has('app.machines') && <span data-status-widget="app.machines">{t('app.machines', { n: counts })}</span>}
       {!hidden.has('app.pane') && about && machine && (
         <span className="ellipsis" data-status-widget="app.pane">

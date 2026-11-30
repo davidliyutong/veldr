@@ -18,7 +18,7 @@ import { t } from '../i18n';
 
 class FakeSource implements ChatSource {
   id?: string;
-  readOnly?: boolean;
+  viewOnly?: boolean;
   events: SourceEvent[] = [];
   subs = new Set<(ev: SourceEvent) => void>();
   send = vi.fn(async () => {});
@@ -257,7 +257,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     expect(s.stopTask).toHaveBeenCalledWith('task-agent');
   });
 
-  it('recognizes Codex subagents (agentPath/spawnAgent) and background processId, shows stop errors, and hides stop in readOnly', async () => {
+  it('recognizes Codex subagents (agentPath/spawnAgent) and background processId, shows stop errors, and hides stop in viewOnly', async () => {
     const s = new FakeSource();
     s.stopTask.mockImplementationOnce(async () => {
       throw Object.assign(new Error('offline'), { code: 'offline' });
@@ -336,8 +336,8 @@ describe('BackgroundTasksBar and inline task controls', () => {
     expect(q('.conv-task-row[data-task="thr-1"]')).not.toBeNull();
     expect(q('.conv-tasks-error')).toBeNull();
 
-    // Read-only hides every stop button.
-    await show(s, { kind: 'codex', readOnly: true });
+    // View only hides every stop button.
+    await show(s, { kind: 'codex', viewOnly: true });
     expect(q('.conv-task-stop')).toBeNull();
 
     // Codex's live list can clear while both calls still appear open in the timeline.

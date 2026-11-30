@@ -3,7 +3,7 @@
 // Unified notification dispatcher tests: Electron native notification routing
 // and click-to-focus, Web Notification permission UX & fallbacks, suppression
 // when focused, tag deduplication, unopened chat notifications & badge counts,
-// usage alert routing, and SettingsDialog permission controls.
+// usage alert routing, and the settings page's permission controls.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -27,7 +27,7 @@ import { useSettings, type SettingValue } from '../settings';
 import { useStore } from '../state/store';
 import { allPlugins, definePlugins } from '../plugins/registry';
 import { applySnapshot, useUsage } from '../plugins/usage/state';
-import { SettingsDialog } from '../components/SettingsDialog';
+import { SettingsPage } from '../components/SettingsPage';
 import { setLocale, t } from '../i18n';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
@@ -108,7 +108,7 @@ describe('unified notification dispatcher', () => {
     });
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]);
     s.selectMachine('m');
     hub.model.subscribe('m');
@@ -320,7 +320,7 @@ describe('unified notification dispatcher', () => {
     expect(desktopShown[0].target).toEqual({ kind: 'panel', panel: 'usage' });
   });
 
-  it('handles browser permission UX without spamming and shows status in SettingsDialog', async () => {
+  it('handles browser permission UX without spamming and shows status in the settings page', async () => {
     vi.spyOn(shellMod, 'desktopShell', 'get').mockReturnValue(undefined);
     webPermission = 'default';
     set('notifications.system', true);
@@ -332,7 +332,7 @@ describe('unified notification dispatcher', () => {
     expect(await requestNotifyPermission()).toBe('default');
     expect(requestCalls).toBe(1);
 
-    // SettingsDialog shows Allow button when default & enabled, and denied hint when denied.
+    // The settings page shows Allow button when default & enabled, and denied hint when denied.
     useSettings.setState({
       loaded: true,
       sections: [{ id: 'notifications', order: 1 }],
@@ -344,7 +344,7 @@ describe('unified notification dispatcher', () => {
     const host = document.createElement('div');
     document.body.append(host);
     const root: Root = createRoot(host);
-    await act(async () => root.render(createElement(SettingsDialog)));
+    await act(async () => root.render(createElement(SettingsPage)));
 
     const allowBtn = [...host.querySelectorAll('button')].find((b) => b.textContent === t('settings.notifications.permission.allow'));
     expect(allowBtn).toBeTruthy();
@@ -360,7 +360,7 @@ describe('unified notification dispatcher', () => {
 
     // Denied shows guidance message.
     webPermission = 'denied';
-    await act(async () => root.render(createElement(SettingsDialog)));
+    await act(async () => root.render(createElement(SettingsPage)));
     expect(host.textContent).toContain(t('settings.notifications.permission.denied'));
 
     // Reset layout to clean up.

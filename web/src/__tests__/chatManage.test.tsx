@@ -64,7 +64,7 @@ beforeEach(async () => {
   });
   hub.install();
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setMachines([
     { id: 'm1', label: 'box-1', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState,
     { id: 'm2', label: 'box-2', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState,
@@ -87,8 +87,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const renderPanel = async (readOnly = false) => {
-  await act(async () => root.render(createElement(ChatSettingsExtra, { readOnly })));
+const renderPanel = async (viewOnly = false) => {
+  await act(async () => root.render(createElement(ChatSettingsExtra, { viewOnly })));
   await act(async () => void (await settle()));
 };
 
@@ -215,7 +215,7 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
     await act(settle);
     await act(async () => q<HTMLButtonElement>(`[aria-label="${t('chat.manage.openChat')}"]`)!.click());
     await act(settle);
-    expect(useStore.getState().settings).toBeUndefined();
+    expect(useStore.getState().settingsTab?.active).toBe(false);
     const ws = hub.layout('m1')!.workspaces[0];
     expect(ws.tabs).toHaveLength(2);
     expect((ws.tabs[1].root as L.PluginLeaf).view).toMatchObject({ plugin: 'chat', kind: 'chat', chat: A, agent: 'claude' });
@@ -262,7 +262,7 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
     expect(qa('.chat-trusted-row').map((r) => r.dataset.cwd)).toEqual(['/opt/other']);
   });
 
-  it('does not start host or show mutating controls in read-only mode', async () => {
+  it('does not start host or show mutating controls when view only', async () => {
     answers['GET /api/p/chat/hosts'] = () =>
       new Response(
         JSON.stringify({

@@ -15,11 +15,12 @@ import type { PanelDef } from '../plugins/api';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { PluginBoundary } from './PluginBoundary';
 import { openPanelInPane, startPanelDrag } from '../panelPanes';
+import { useSwipe } from '../swipe';
 
 /** A press that may become a drag of a panel along the rail or onto the panes. */
 function dragPanel(ev: React.PointerEvent, panel: PanelDef, fromRail = false) {
   if (ev.button !== 0) return;
-  if (!fromRail && useStore.getState().readOnly) return;
+  if (!fromRail && useStore.getState().viewOnly) return;
   startPanelDrag(ev, panel, { fromRail });
 }
 
@@ -34,6 +35,8 @@ export function RightBar() {
   const id = useStore((s) => s.panel);
   const railOrder = useStore((s) => s.railOrder);
   const hiddenList = useStore((s) => s.hiddenRailPanels);
+  // The tool a swipe under way picked (swipe.ts).
+  const picked = useSwipe((s) => (s.target === 'panel' && s.open ? s.ids[s.index] : undefined));
   const ordered = orderRailItems(panels, railOrder);
   const hidden = new Set(hiddenList);
   const visible = ordered.filter((p) => !hidden.has(p.id));
@@ -123,7 +126,7 @@ export function RightBar() {
           return (
             <button
               key={p.id}
-              className={`rail-button ${p.id === id ? 'active' : ''}`}
+              className={`rail-button ${p.id === id ? 'active' : ''} ${p.id === picked ? 'swipe-pick' : ''}`}
               title={key ? `${label} (${key})` : label}
               aria-label={label}
               aria-pressed={p.id === id}
@@ -142,7 +145,7 @@ export function RightBar() {
 
 function Panel({ panel }: { panel: PanelDef }) {
   const Body = panel.component;
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   useEffect(() => {
     // Escape hides the panel while it lies over the panes.
     const onKey = (ev: KeyboardEvent) => {
@@ -158,7 +161,7 @@ function Panel({ panel }: { panel: PanelDef }) {
         <span className="panel-title ellipsis" title={t('plugins.dragPanel')} onPointerDown={(e) => dragPanel(e, panel)}>
           {t(panel.title)}
         </span>
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon"
             title={t('plugins.openInPane')}

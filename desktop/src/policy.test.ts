@@ -65,6 +65,29 @@ test('permissions require both the requesting frame and top window to belong to 
   for (const permission of ['media', 'geolocation', 'clipboard-read-write', 'openExternal', 'unknown']) {
     assert.equal(allowPermission(permission, origin, origin, origin), false);
   }
+  // Audio-only microphone capture is allowed ONLY for the app's top-level shell frame
+  // (never video, never subframes, never VS Code / GUI subpaths, never foreign origins).
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: true, mediaTypes: ['audio'] }), true);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: true, mediaType: 'audio' }), true);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: true, mediaTypes: ['video'] }), false);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: true, mediaTypes: ['audio', 'video'] }), false);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: true, mediaType: 'video' }), false);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: false, mediaTypes: ['audio'] }), false);
+  assert.equal(
+    allowPermission('media', `${origin}/m/local/code/`, `${origin}/`, origin, { isMainFrame: true, mediaTypes: ['audio'] }),
+    false,
+  );
+  assert.equal(
+    allowPermission('media', `${origin}/m/local/gui/1`, `${origin}/m/local/gui/1`, origin, { isMainFrame: true, mediaTypes: ['audio'] }),
+    false,
+  );
+  // Even when setPermissionCheckHandler falls back to requestingOrigin (pathname '/'),
+  // a top-level VS Code / GUI window URL under /m/ must still be denied.
+  assert.equal(allowPermission('media', origin, `${origin}/m/local/code/`, origin, { isMainFrame: true, mediaType: 'audio' }), false);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/m/local/gui/1`, origin, { isMainFrame: true, mediaType: 'audio' }), false);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: true, mediaTypes: [] }), false);
+  assert.equal(allowPermission('media', `${origin}/`, `${origin}/`, origin, { isMainFrame: true, mediaType: 'unknown' }), false);
+  assert.equal(allowPermission('media', 'https://example.com/', `${origin}/`, origin, { isMainFrame: true, mediaTypes: ['audio'] }), false);
   assert.equal(webPreferences.sandbox, true);
   assert.equal(webPreferences.contextIsolation, true);
   assert.equal(webPreferences.nodeIntegration, false);

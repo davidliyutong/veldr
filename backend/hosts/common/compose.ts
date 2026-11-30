@@ -8,11 +8,15 @@ import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
+import { Access, DEFAULT_GRANTS, type Grant } from '#kernel/access/index.ts';
+import { loadGrants } from '#kernel/access/store.ts';
 import type { Audit } from '#kernel/audit.ts';
+import { hubDBBeside } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
 import type { maintenance } from './hub-state-worker.ts';
+import { lockHub } from '#kernel/config/hublock.ts';
 import { besideSettings, settingsPath } from '#kernel/config/paths.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { settingsRoutes } from '#kernel/config/routes.ts';
@@ -27,7 +31,7 @@ import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, validTarget, type Spec } from '#kernel/machines/spec.ts';
 import { dialNode } from '#kernel/machines/transport/local.ts';
-import { DownloadFailures, dialSSH } from '#kernel/machines/transport/ssh.ts';
+import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { DOWNLOAD } from '#features/machines/settings.ts';
 import { machinesFeature } from '#features/machines/hub.ts';
 import { terminalsFeature } from '#features/terminals/hub.ts';
@@ -42,6 +46,10 @@ import { agentsFeature } from '#features/agents/hub.ts';
 import { historyFeature } from '#features/history/hub.ts';
 import { fileTransfersFeature, filesFeature } from '#features/files/hub.ts';
 import { chatFeature } from '#features/chat/hub.ts';
+import { aiFeature, type AiOptions } from '#features/ai/hub.ts';
+import { AI_PURPOSES } from '#features/ai/settings.ts';
+import { CHAT_PURPOSES } from '#features/chat/settings.ts';
+import { providersFeature } from '#features/providers/hub.ts';
 import { vscodeFeatures } from '#features/vscode/hub.ts';
 
 /** What the features take from the host. */
@@ -58,6 +66,8 @@ export interface FeatureInputs {
    * the operator's directories (--seed-dir, as code-server's), offline, the
    * npm registry (--npm-registry). */
   chatSdk?: { seedDirs?: readonly string[]; offline?: boolean; registry?: string };
+  /** Host capabilities for the Hub AI Assistant (subscriptions, local runtime). */
+  ai?: AiOptions;
 }
 
 /** The hub's features, as both hosts run them (also what
@@ -77,7 +87,11 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     workspaceEnv: (m, ws, client) => vault.workspaceEnv(m.id, ws, 'terminal', client),
     onReady: gui.terminalReady,
   });
+  // Every way to reach a model, and what each feature uses (first: the
+  // features that serve or use its entries set up after it).
+  const providers = providersFeature({ purposes: [...CHAT_PURPOSES, ...AI_PURPOSES] });
   return [
+    providers,
     machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, pty: o.pty }),
     terminals,
     gui,
@@ -91,8 +105,13 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     usageFeature(),
     vault,
     agentsFeature(),
-    chatFeature({ sdk: o.chatSdk, workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client) }),
+    chatFeature({
+      sdk: o.chatSdk,
+      registry: providers.registry,
+      workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
+    }),
     historyFeature(),
+    aiFeature({ ...o.ai, registry: providers.registry }),
   ];
 }
 
@@ -114,14 +133,29 @@ export function describedFeatures(): FeatureDef[] {
  * settings' pushes. */
 export function hostRoutes(
   hub: Hub,
-  o: { settings: Settings; keybindings: Keybindings; readOnly: boolean; sshLogin: boolean; web: Files | null },
+  o: { settings: Settings; keybindings: Keybindings; sshLogin: boolean; web: Files | null },
 ): () => void {
   const stop = settingsRoutes(hub.http, { settings: o.settings, keybindings: o.keybindings, pages: hub.pages });
   hub.http.app.get('/api/config', (c) =>
-    c.json({ name: NAME, slug: SLUG, version: VERSION, read_only: o.readOnly, ssh_login: o.sshLogin, client: c.var.client }),
+    c.json({ name: NAME, slug: SLUG, version: VERSION, level: c.var.level, ssh_login: o.sshLogin, client: c.var.client }),
   );
   serveUI(hub.http.app, o.web);
   return stop;
+}
+
+/** The grants in the hub's database beside the settings file; without
+ * one (no settings file) the default grants. Grants that cannot be read
+ * give nobody access but the desktop app's windows: authorization fails
+ * closed. */
+function grantsOf(settingsFile: string, logger: Logger): readonly Grant[] {
+  const db = hubDBBeside(settingsFile, 'settings');
+  if (!db) return DEFAULT_GRANTS;
+  try {
+    return loadGrants(db);
+  } catch (e) {
+    logger(`grants: ${(e as Error).message}; browsers have no access until the hub can read them`);
+    return [];
+  }
 }
 
 /** --local-only and --machine: which machines this run connects. */
@@ -151,7 +185,6 @@ export interface ComposeOptions {
   only?: readonly string[];
   guard: Guard;
   audit: Audit;
-  readOnly: boolean;
   userHeader?: string;
   /** Delay before running one-off old-database maintenance in a worker thread
    * so it does not compete with startup I/O and CPU (default 5000 ms). */
@@ -171,7 +204,8 @@ export interface Composed {
 
 /** The hub with its settings, keybindings and machines, not running yet:
  * a host binds what it serves on first, so that a failed launch starts no
- * agent. */
+ * agent. Throws HubLocked (kernel/config/hublock.ts) when another hub of
+ * the namespace runs on this host: its files are that hub's. */
 export function composeHub(o: ComposeOptions): Composed {
   const { logger, nodeInstance, payloads, controlDir } = o;
   const modules = hubModules(o.features);
@@ -181,7 +215,8 @@ export function composeHub(o: ComposeOptions): Composed {
   } catch (e) {
     logger(`settings are not saved: ${(e as Error).message}`);
   }
-  const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {} });
+  const lock = settingsFile ? lockHub(settingsFile) : undefined;
+  const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {}, logger });
   const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'));
   try {
     keybindings.load();
@@ -209,14 +244,13 @@ export function composeHub(o: ComposeOptions): Composed {
       logger(`machine ${s.id}: its ssh target is refused (invalid_target); it is shown in error and never connected`);
   const ssh = o.ssh ?? [];
   const extra = ssh.map((t) => ({ id: t, label: t, target: t, enabled: true }));
-  const select = (stored: readonly Spec[]) => selectSpecs(loadSpecs(stored, extra, hostname()), o.localOnly, ssh, o.only ?? []);
-  const specs = select(registry.specs());
+  const specs = selectSpecs(loadSpecs(registry.specs(), extra, hostname()), o.localOnly, ssh, o.only ?? []);
 
   const builds = payloads.machine.bind(payloads);
   const downloadFailures = new DownloadFailures();
+  const installs: Installs = new Map();
   const machines = new Machines({
     specs,
-    select,
     registry,
     logger,
     dial: async (spec, signal, progress) => {
@@ -224,7 +258,7 @@ export function composeHub(o: ComposeOptions): Composed {
         const session = await dialNode({ instance: nodeInstance, builds, sshConnection: process.env.SSH_CONNECTION, logger, signal });
         return { session, platform: `${process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}` };
       }
-      const { session, platform } = await dialSSH(
+      const { session, platform, upgraded } = await dialSSH(
         {
           target: spec.target ?? '',
           controlDir,
@@ -233,18 +267,19 @@ export function composeHub(o: ComposeOptions): Composed {
           instance: nodeInstance,
           machineDownload: settings.bool(DOWNLOAD, spec.id),
           downloadFailures,
+          installs,
           progress,
         },
         signal,
       );
-      return { session, platform: `${platform.os}/${platform.arch}` };
+      return { session, platform: `${platform.os}/${platform.arch}`, ...(upgraded ? { upgraded } : {}) };
     },
   });
 
   const hub = createHub({
     guard: o.guard,
     audit: o.audit,
-    readOnly: o.readOnly,
+    access: new Access(grantsOf(settingsFile, logger)),
     userHeader: o.userHeader,
     logger,
     machines,
@@ -254,7 +289,6 @@ export function composeHub(o: ComposeOptions): Composed {
   const stopSettingsPush = hostRoutes(hub, {
     settings,
     keybindings,
-    readOnly: o.readOnly,
     sshLogin: controlDir !== '',
     web: payloads.web,
   });
@@ -295,13 +329,8 @@ export function composeHub(o: ComposeOptions): Composed {
             }
           })()
         : undefined;
-      // Edits of the files by hand, and by the other hubs of the namespace,
-      // apply without a restart.
-      const watching = Promise.all([
-        settings.watch(signal),
-        keybindings.watch(signal),
-        registry.watch(signal, () => machines.sync(), logger),
-      ]).catch(() => {});
+      // Hand edits of the settings and keybindings apply without a restart.
+      const watching = Promise.all([settings.watch(signal), keybindings.watch(signal)]).catch(() => {});
       const running = hub.run(signal);
       await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -316,6 +345,7 @@ export function composeHub(o: ComposeOptions): Composed {
       await tidying;
       await watching;
       stopSettingsPush();
+      lock?.release();
     },
   };
 }

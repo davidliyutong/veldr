@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import type { Server, ServerWebSocket } from 'bun';
 import { discard } from '#shared/lib/log.ts';
 import { ChunkReader, Op, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
 import { channelPair, type Channel, type Message } from '#kernel/channel.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
@@ -212,7 +213,8 @@ export function codeServerAgent(st: AgentState) {
 }
 
 export interface VSCodeHubOptions extends VSCodeOptions {
-  readOnly?: boolean;
+  /** Every user's level (admin by default). */
+  level?: Level;
   specs?: Spec[];
   /** The switches: plugins.vscode.enabled (desktop) and .browser. */
   desktopOn?: boolean;
@@ -265,7 +267,7 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    readOnly: o.readOnly ?? false,
+    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: discard,
     machines,
     settings,

@@ -47,7 +47,7 @@ describe('a popup of a page in a pane', () => {
       });
     hub.install();
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([machine('a', 'ssh'), machine('b', 'ssh')]);
     s.selectMachine('a');
     hub.model.subscribe('a');

@@ -1,5 +1,5 @@
 // A terminal's first paint as herdr-core sends it to an observer
-// (crates/herdr-core/src/viewers.rs of 0.1.21): every paint starts with CAN
+// (crates/herdr-core/src/viewers.rs of 0.1.22): every paint starts with CAN
 // (0x18) and begins a DATA frame; an attach's first paint is the history
 // lines, the screen, the window title, then ESC[?9001h or ESC[?9001l and
 // the status reports. What a snapshot keeps of it: up to the end marker,
@@ -15,7 +15,7 @@ export const PAINT_END = Buffer.from('\x1b[?9001');
 /** The text of the line herdr-core writes into a kept terminal's new shell
  * below the screen and history of the program before, when its
  * configuration has restore_screen = true (RESTORED in
- * crates/herdr-core/src/kept.rs of 0.1.21): how a capture knows that the
+ * crates/herdr-core/src/kept.rs of 0.1.22): how a capture knows that the
  * core restored the screen itself (its records do not keep why a program
  * was replaced). */
 export const RESTORED_LINE = Buffer.from('the program above ended; this is a new shell');

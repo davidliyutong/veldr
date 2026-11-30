@@ -187,7 +187,7 @@ describe('kept edits', () => {
       return new Response('{}');
     });
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
   });
   afterEach(() => {

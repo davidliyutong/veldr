@@ -4,60 +4,23 @@
 // never touches the Files sidebar panel's singleton useTree store.
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Eye, EyeOff, FolderRoot, Search, X } from 'lucide-react';
+import { Eye, EyeOff, FolderRoot, Search, X } from 'lucide-react';
 import type { FilePickerEntry, FilePickerProps, FileSuggestion } from '../conversation/source';
 import { FileIcon } from '../fileIcons';
 import { t } from '../i18n';
 import { formatSize, listDir as defaultListDir } from '../lib/files';
 import { match, type MatchRange } from '../lib/match';
+import { join as joinPosix, normalizeDir, parentOf, relativePath } from '../lib/paths';
+import { useStore } from '../state/store';
+import { PathBar, folderKey } from './PathBar';
 import { TreeRow } from './tree/TreeRow';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-function normalizeDir(p: string): string {
-  const s = p.replace(/\/+$/, '');
-  return s || '/';
-}
-
-function joinPosix(dir: string, name: string): string {
-  return dir === '/' ? `/${name}` : `${dir}/${name}`;
-}
-
-function parentPosix(p: string): string {
-  const clean = normalizeDir(p);
-  const i = clean.lastIndexOf('/');
-  return i > 0 ? clean.slice(0, i) : '/';
-}
-
 /** p relative to root, as the picker labels what it attaches; p itself
  * outside root. */
 export function relativePosix(root: string, p: string): string {
-  const cleanRoot = normalizeDir(root);
-  if (p === cleanRoot) return '.';
-  const pre = cleanRoot === '/' ? '/' : `${cleanRoot}/`;
-  return p.startsWith(pre) ? p.slice(pre.length) : p;
-}
-
-function crumbsPosix(root: string, cur: string): Array<[string, string]> {
-  const cleanRoot = normalizeDir(root);
-  const cleanCur = normalizeDir(cur);
-  const out: Array<[string, string]> = [];
-  if (cleanCur === cleanRoot || cleanCur.startsWith(cleanRoot === '/' ? '/' : `${cleanRoot}/`)) {
-    const rootName = cleanRoot === '/' ? '/' : cleanRoot.slice(cleanRoot.lastIndexOf('/') + 1);
-    out.push([cleanRoot, rootName]);
-    const rest = cleanCur.slice(cleanRoot === '/' ? 1 : cleanRoot.length + 1);
-    for (const part of rest.split('/')) {
-      if (!part) continue;
-      out.push([joinPosix(out[out.length - 1][0], part), part]);
-    }
-    return out;
-  }
-  out.push(['/', '/']);
-  for (const part of cleanCur.slice(1).split('/')) {
-    if (!part) continue;
-    out.push([joinPosix(out[out.length - 1][0], part), part]);
-  }
-  return out;
+  return relativePath(normalizeDir(root), p);
 }
 
 function sortPickerEntries(entries: readonly FilePickerEntry[]): FilePickerEntry[] {
@@ -84,6 +47,7 @@ interface FlatRow {
 }
 
 export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listDir = defaultListDir }: FilePickerProps) {
+  const home = useStore((s) => s.machines[m]?.info?.home);
   const baseRoot = normalizeDir(rootDir);
   const [dir, setDir] = useState(baseRoot);
   const [dirs, setDirs] = useState<Record<string, DirCache>>({});
@@ -238,7 +202,6 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
   }, [dir, dirs, expanded, showHidden, filter]);
 
   const rootCache = dirs[dir];
-  const crumbs = useMemo(() => crumbsPosix(baseRoot, dir), [baseRoot, dir]);
   const visibleFiles = useMemo(() => rows.filter((r) => !r.isDir), [rows]);
   const allVisibleChecked = visibleFiles.length > 0 && visibleFiles.every((r) => checked.has(r.path));
   const selectAllVisible = () =>
@@ -265,20 +228,13 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
           e.stopPropagation();
           if (filter) setFilter('');
           else onClose();
+        } else if (folderKey(e.nativeEvent) === 'up') {
+          e.preventDefault();
+          navigate(parentOf(dir));
         }
       }}
     >
-      <div className="file-picker-head">
-        <button
-          type="button"
-          className="ghost sm icon"
-          aria-label={t('conversation.filePicker.up')}
-          title={t('conversation.filePicker.up')}
-          disabled={dir === '/'}
-          onClick={() => navigate(parentPosix(dir))}
-        >
-          <ArrowUp aria-hidden />
-        </button>
+      <PathBar className="file-picker-head" path={dir} home={home} onGo={navigate}>
         {dir !== baseRoot && (
           <button
             type="button"
@@ -290,22 +246,6 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
             <FolderRoot aria-hidden />
           </button>
         )}
-        <nav className="file-picker-crumbs" aria-label={dir}>
-          {crumbs.map(([crumbPath, name], i) => (
-            <span key={crumbPath} className="file-picker-crumb-wrap">
-              {i > 0 && <span className="file-picker-sep">/</span>}
-              <button
-                type="button"
-                className="file-picker-crumb ellipsis"
-                title={crumbPath}
-                aria-current={i === crumbs.length - 1 ? 'location' : undefined}
-                onClick={() => navigate(crumbPath)}
-              >
-                {name}
-              </button>
-            </span>
-          ))}
-        </nav>
         <button
           type="button"
           className={`ghost sm icon${showHidden ? ' active' : ''}`}
@@ -319,7 +259,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
         <button type="button" className="ghost sm icon" aria-label={t('conversation.filePicker.cancel')} onClick={onClose}>
           <X aria-hidden />
         </button>
-      </div>
+      </PathBar>
       <div className="file-picker-search">
         <Search className="file-picker-search-ic" aria-hidden />
         <input

@@ -183,6 +183,13 @@ function fits(v: unknown): boolean {
   return l !== null && Buffer.byteLength(l) <= STATE_BYTES;
 }
 
+/** Whether a member an adapter states of the chat is taken: one that fits,
+ * or none, which takes the last one away (the last task ended, the
+ * commands or the usage gone). */
+function takes(v: unknown): boolean {
+  return v === undefined || fits(v);
+}
+
 /** The ways of history. */
 export const Way = {
   /** The session's whole conversation (a new chat's import). */
@@ -241,6 +248,8 @@ interface Out {
   done: boolean;
   epoch: number;
   liveBytes?: number;
+  /** Delivered even to subscribers paused in historical `around` browsing mode. */
+  control?: boolean;
 }
 
 /** What the chat's row says of its last event: as stored, and as made. */
@@ -706,7 +715,7 @@ export class Chat {
       if (!o.done) break;
       this.flow[this.flowHead++] = undefined;
       this.takeLive(o);
-      this.fanOut(o.line);
+      this.fanOut(o.line, o.control);
     }
     if (this.flowHead === this.flow.length) {
       this.flow = [];
@@ -765,9 +774,9 @@ export class Chat {
     this.pump();
   }
 
-  private fanOut(line: string): void {
+  private fanOut(line: string, control = false): void {
     for (const s of this.subs) {
-      if (!s.push(line)) {
+      if (!s.push(line, control)) {
         this.logf('a connection fell behind and was closed');
         this.subs.delete(s);
       }
@@ -1268,18 +1277,39 @@ export class Chat {
   }
 
   /** Attaches a connection: its head is the answer, then the stored events
-   * after from, then every event from now on. False for a chat that is no
-   * more. */
-  subscribe(s: Subscriber, from: number): boolean {
+   * after from (or within optional window `win`), then every event from now on
+   * (paused when browsing an earlier `around` window with newer stored events).
+   * False for a chat that is no more. */
+  subscribe(s: Subscriber, from: number, win?: { fromSeq: number; toSeq: number; hasLater: boolean }): boolean {
     if (this.deleted) return false;
+    let replayAfter = from;
+    let replayUpTo = this.r.chat.seq;
+    let replayFrom: number | undefined;
+    let replayTo: number | undefined;
+    let hasLater = false;
+    if (win) {
+      replayAfter = Math.max(0, win.fromSeq - 1);
+      replayUpTo = win.hasLater ? win.toSeq : this.r.chat.seq;
+      replayFrom = win.fromSeq;
+      replayTo = replayUpTo;
+      hasLater = win.hasLater && replayUpTo < this.r.chat.seq;
+      s.paused = hasLater;
+    }
     let head: string;
     try {
-      head = chat.line({ ok: true, chat: this.snapshot(), first: this.first });
+      head = chat.line({
+        ok: true,
+        chat: this.snapshot(),
+        first: this.first,
+        ...(replayFrom ? { replayFrom } : {}),
+        ...(replayTo ? { replayTo } : {}),
+        ...(hasLater ? { hasLater: true } : {}),
+      });
     } catch {
       return false;
     }
     s.head = [head];
-    if (from < this.r.chat.seq) s.replay = { chat: this.id, after: from, upTo: this.r.chat.seq };
+    if (replayAfter < replayUpTo) s.replay = { chat: this.id, after: replayAfter, upTo: replayUpTo };
     this.subs.add(s);
     return true;
   }
@@ -1951,9 +1981,9 @@ export class Chat {
         // Notify live subscribers to discard events after resetSeq (sent strictly after ack).
         try {
           const resetLine = chat.line({ t: chat.EventType.Reset, seq: resetSeq });
-          if (this.flowHead === this.flow.length) this.fanOut(resetLine);
+          if (this.flowHead === this.flow.length) this.fanOut(resetLine, true);
           else {
-            this.flow.push({ line: resetLine, done: true, epoch: this.epoch });
+            this.flow.push({ line: resetLine, done: true, epoch: this.epoch, control: true });
             this.pump();
           }
         } catch {
@@ -2103,7 +2133,8 @@ export class Chat {
    * agent's own title of the session, unless the user named the chat),
    * session id, configuration options, slash commands, usage, capabilities
    * and agent version; the other members are the host's. A member whose
-   * JSON is longer than STATE_BYTES is left as it was. The clients are told
+   * JSON is longer than STATE_BYTES is left as it was; one the adapter took
+   * away is gone. The clients are told
    * soon, the changes of a moment together.
    *
    * A mode the agent changes to by itself after the first one it stated is
@@ -2123,7 +2154,7 @@ export class Chat {
     if (title !== '' && !this.r.renamed) this.r.chat.title = title;
     if (cp.sessionId !== this.r.chat.sessionId && typeof cp.sessionId === 'string' && SESSION_ID.test(cp.sessionId))
       this.r.chat.sessionId = cp.sessionId;
-    if (fits(cp.config)) {
+    if (takes(cp.config)) {
       if (cp.config) this.r.chat.config = cp.config;
       else delete this.r.chat.config;
       const o = modeOption(this.r.chat.config);
@@ -2144,15 +2175,15 @@ export class Chat {
         }
       }
     }
-    if (fits(cp.commands)) {
+    if (takes(cp.commands)) {
       if (cp.commands) this.r.chat.commands = cp.commands;
       else delete this.r.chat.commands;
     }
-    if (fits(cp.usage)) {
+    if (takes(cp.usage)) {
       if (cp.usage) this.r.chat.usage = cp.usage;
       else delete this.r.chat.usage;
     }
-    if (fits(cp.tasks)) {
+    if (takes(cp.tasks)) {
       if (cp.tasks && cp.tasks.length > 0) this.r.chat.tasks = cp.tasks;
       else delete this.r.chat.tasks;
     }

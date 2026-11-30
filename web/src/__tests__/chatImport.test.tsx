@@ -124,7 +124,7 @@ beforeEach(() => {
   useSettings.setState({ values: {} });
   definePlugins([agentsPlugin, chatPlugin]);
   useStore.setState({ toasts: [] });
-  useStore.getState().setReadOnly(false);
+  useStore.getState().setViewOnly(false);
   useChats.setState({ states: {}, full: {}, deleted: {}, agents: {}, live: {} });
 });
 
@@ -454,7 +454,7 @@ describe('the chat panel’s earlier sessions', () => {
   it('list none and open nothing on a read-only page, which still shows a chat', async () => {
     const { model } = await setup();
     script();
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     await render(createElement(PastSessions, { m: 'm' }));
     expect(host!.querySelector('.agent-sessions')).toBeNull();
     expect(chats.requests).toEqual([]);
@@ -561,9 +561,9 @@ describe('Continue in Chat in a terminal’s header', () => {
       return host!.querySelector('button.agents-continue');
     };
     expect(await draw()).not.toBeNull();
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(await draw()).toBeNull();
-    useStore.getState().setReadOnly(false);
+    useStore.getState().setViewOnly(false);
     useSettings.setState({ values: { 'plugins.chat.enabled': { value: false, source: 'global' } } as never });
     expect(await draw()).toBeNull();
     useSettings.setState({ values: {} });

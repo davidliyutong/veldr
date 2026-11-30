@@ -404,7 +404,7 @@ function read(m: string, w: Watched, c: Choice, key: string) {
  * done; until then the leaf shows the snapshot where it is. */
 function adopt(m: string, w: Watched, leaf: L.TerminalLeaf, record: TerminalRecord, entries: ReadonlyMap<string, HistoryEntry>) {
   const from = leaf.before;
-  if (!L.isAddress(from) || from === leaf.terminal || !isLive(record) || useStore.getState().readOnly) return;
+  if (!L.isAddress(from) || from === leaf.terminal || !isLive(record) || useStore.getState().viewOnly) return;
   const e = entries.get(from);
   const newest: SnapshotId | undefined = e && e.at > 0 ? { pid: e.pid, at: e.at } : e?.previous;
   if (!newest) return;

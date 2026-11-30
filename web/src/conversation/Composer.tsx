@@ -88,6 +88,7 @@ import {
   type Usage,
 } from './model';
 import { errorText } from './parts';
+import { markComposerDictationActive, notifyComposerSent, registerComposerDictationTarget, useConversationAiHooks } from './aiHooks';
 import type { ChatSource, ComposerExtras, Delivery, FileSuggestion } from './source';
 import type { SlashCommand } from '../plugins/chat/protocol';
 import './composer.css';
@@ -322,11 +323,22 @@ export function clearDrafts() {
   }
 }
 
-/** A field's height to fit its text (up to its CSS max-height). */
+/** A field's height to fit its text (up to its CSS max-height). scrollHeight
+ * is in whole pixels and is measured with the scrollbar the one-row field
+ * shows, so the height it gives can leave the last pixels of the text out of
+ * view, behind a scrollbar of its own (a zoomed page, scrollbars that take
+ * room): what the field still scrolls by is added, below its max-height. */
 function grow(el: HTMLTextAreaElement | null) {
   if (!el) return;
   el.style.height = 'auto';
-  if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+  if (el.scrollHeight <= 0) return;
+  const height = el.scrollHeight + el.offsetHeight - el.clientHeight;
+  el.style.height = `${height}px`;
+  const top = el.scrollTop;
+  el.scrollTop = el.scrollHeight;
+  const rest = el.scrollTop;
+  el.scrollTop = top;
+  if (rest > 0 && height + rest <= parseFloat(getComputedStyle(el).maxHeight)) el.style.height = `${Math.ceil(height + rest)}px`;
 }
 
 /** A new id of a message, the page's (Command.clientId). */
@@ -476,7 +488,7 @@ export interface ComposerProps extends ComposerExtras {
   waiting: boolean;
   state?: string;
   stateError?: ChatError;
-  readOnly: boolean;
+  viewOnly: boolean;
   /** The machine allows full access (its setting chat.allowFullAccess):
    * without it, and read-only, the values that give it are not offered. */
   allowFull: boolean;
@@ -501,6 +513,7 @@ export function Composer({
   branch,
   activity,
   modelPicker,
+  compactOptions,
   chat,
   usage,
   queued,
@@ -508,7 +521,7 @@ export function Composer({
   waiting,
   state,
   stateError,
-  readOnly,
+  viewOnly,
   allowFull,
   onShowWaiting,
   delivered,
@@ -587,9 +600,24 @@ export function Composer({
   }, [source.id]);
 
   useEffect(() => {
-    if (readOnly && preview) setPreview(false);
-    if (readOnly && filePickerOpen) setFilePickerOpen(false);
-  }, [readOnly, preview, filePickerOpen]);
+    if (viewOnly && preview) setPreview(false);
+    if (viewOnly && filePickerOpen) setFilePickerOpen(false);
+  }, [viewOnly, preview, filePickerOpen]);
+
+  // The field fits its text again when its width changes without the text
+  // (the buttons beside it, a scrollbar, the pane), which wraps it anew.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      grow(el);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [inputRef]);
 
   useLayoutEffect(() => {
     const el = inputRef.current;
@@ -659,7 +687,7 @@ export function Composer({
     return knownCommands.has(m[1].slice(1).toLowerCase()) ? m[1] : undefined;
   }, [text, knownCommands]);
 
-  const at = readOnly || preview ? undefined : menuAt(text, caret);
+  const at = viewOnly || preview ? undefined : menuAt(text, caret);
   const menuKey = at ? `${at.type}:${at.start}` : undefined;
   const suggest = source.suggestFiles?.bind(source);
   const query = at?.type === 'mention' && suggest ? at.query : undefined;
@@ -741,6 +769,80 @@ export function Composer({
     [updateDraft],
   );
 
+  const ComposerSpeech = useConversationAiHooks((s) => s.composerSpeech);
+  const composerTargetId = source.id || listId;
+  const hasUserCaretRef = useRef(false);
+
+  const insertDictatedText = useCallback(
+    (snippet: string) => {
+      if (!snippet) return { start: draftRef.current.text.length, end: draftRef.current.text.length, previousText: '' };
+      const cur = draftRef.current.text;
+      const el = inputRef.current;
+      const focusedNow = typeof document !== 'undefined' && el !== null && document.activeElement === el;
+      const useCaret = el !== null && (focusedNow || hasUserCaretRef.current);
+      const start = useCaret ? (el.selectionStart ?? cur.length) : cur.length;
+      const end = useCaret ? (el.selectionEnd ?? start) : start;
+      const previousText = cur.slice(start, end);
+      const next = cur.slice(0, start) + snippet + cur.slice(end);
+      const pos = start + snippet.length;
+      hasUserCaretRef.current = true;
+      setPreview(false);
+      nextSelection.current = { start: pos, end: pos };
+      change(next, pos);
+      queueMicrotask(() => inputRef.current?.focus());
+      return { start, end: pos, previousText };
+    },
+    [change, inputRef],
+  );
+
+  const replaceDictatedRange = useCallback(
+    (start: number, end: number, replacement: string): boolean => {
+      const cur = draftRef.current.text;
+      if (start < 0 || end < start || end > cur.length) return false;
+      const next = cur.slice(0, start) + replacement + cur.slice(end);
+      const pos = start + replacement.length;
+      hasUserCaretRef.current = true;
+      setPreview(false);
+      nextSelection.current = { start: pos, end: pos };
+      change(next, pos);
+      queueMicrotask(() => inputRef.current?.focus());
+      return true;
+    },
+    [change, inputRef],
+  );
+
+  const replaceDictatedDraft = useCallback(
+    (value: string) => {
+      hasUserCaretRef.current = true;
+      setPreview(false);
+      nextSelection.current = { start: value.length, end: value.length };
+      change(value, value.length);
+      queueMicrotask(() => inputRef.current?.focus());
+    },
+    [change, inputRef],
+  );
+
+  useEffect(() => {
+    return registerComposerDictationTarget({
+      id: composerTargetId,
+      label: agent,
+      viewOnly,
+      el: inputRef.current,
+      focusedAt: document.activeElement === inputRef.current ? Date.now() : 0,
+      getDraft: () => draftRef.current.text,
+      insertText: insertDictatedText,
+      replaceRange: replaceDictatedRange,
+      caret: () => {
+        const cur = draftRef.current.text;
+        const el = inputRef.current;
+        const useCaret = el !== null && (document.activeElement === el || hasUserCaretRef.current);
+        return useCaret ? Math.min(el.selectionEnd ?? cur.length, cur.length) : cur.length;
+      },
+      setDraft: replaceDictatedDraft,
+      focus: () => inputRef.current?.focus(),
+    });
+  }, [composerTargetId, agent, viewOnly, inputRef, insertDictatedText, replaceDictatedRange, replaceDictatedDraft]);
+
   useImperativeHandle(
     composerRef,
     () => ({
@@ -803,7 +905,7 @@ export function Composer({
 
   // ---- attachments ----
   const addFiles = (list: File[]) => {
-    if (!list.length || readOnly) return;
+    if (!list.length || viewOnly) return;
     if (!caps.images) return fail(t('conversation.attach.noImages', { agent }));
     const room = MAX_ATTACHMENTS - draftRef.current.attachments.length;
     if (room <= 0) return fail(t('conversation.attach.tooMany', { n: MAX_ATTACHMENTS }));
@@ -859,7 +961,7 @@ export function Composer({
   // Rows of the file explorer of the chat's machine attach as files, as the
   // file picker attaches them (folders too: the agent reads them where they
   // are); rows of another machine are refused.
-  const takesRows = (e: DragEvent) => !readOnly && !!base?.m && takesPaths(e.dataTransfer, base.m);
+  const takesRows = (e: DragEvent) => !viewOnly && !!base?.m && takesPaths(e.dataTransfer, base.m);
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (carriesPaths(e.dataTransfer)) {
       if (!takesRows(e)) return;
@@ -868,7 +970,7 @@ export function Composer({
       setDragging(true);
       return;
     }
-    if (readOnly || !hasFiles(e)) return;
+    if (viewOnly || !hasFiles(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = caps.images ? 'copy' : 'none';
     setDragging(true);
@@ -890,7 +992,7 @@ export function Composer({
       inputRef.current?.focus();
       return;
     }
-    if (readOnly || !hasFiles(e)) return;
+    if (viewOnly || !hasFiles(e)) return;
     e.preventDefault();
     addFiles(Array.from(e.dataTransfer.files));
   };
@@ -898,9 +1000,9 @@ export function Composer({
   // ---- compacting (#9) ----
   const compacting = activity === 'compacting' || compactPending;
   const starting = state === 'starting';
-  const canCompactNow = caps.compact && !readOnly && !working && !pending && !starting && !compacting && state !== 'closed';
-  const compactDisabledReason = readOnly
-    ? t('conversation.compact.disabledReadOnly')
+  const canCompactNow = caps.compact && !viewOnly && !working && !pending && !starting && !compacting && state !== 'closed';
+  const compactDisabledReason = viewOnly
+    ? t('conversation.compact.disabledViewOnly')
     : working
       ? t('conversation.compact.disabledWorking')
       : starting
@@ -929,11 +1031,12 @@ export function Composer({
   const parsedCompact = caps.compact && !attachments.length && !attachedFiles.length ? parseCompact(body) : undefined;
   const compact = parsedCompact !== undefined;
   const queues = working && !compact;
-  const canSend = !readOnly && !pending && !starting && hasBody && (compact ? !working : !working || caps.queue);
-  const showSteerAction = working && !readOnly && !compact && (!!caps.steer || caps.queue);
+  const canSend = !viewOnly && !pending && !starting && hasBody && (compact ? !working : !working || caps.queue);
+  const showSteerAction = working && !viewOnly && !compact && (!!caps.steer || caps.queue);
   const canSteerNow = showSteerAction && !pending && !starting && hasBody;
 
   const clear = () => {
+    hasUserCaretRef.current = false;
     bumpClearGen(source);
     const empty = emptyDraft();
     draftRef.current = empty;
@@ -962,6 +1065,7 @@ export function Composer({
     }
     const content = promptContent(body, attachments, mentions, attachedFiles);
     if (!fits(content)) return fail(t('conversation.attach.promptTooLarge', { max: formatBytes(MAX_PROMPT) }));
+    notifyComposerSent(composerTargetId, draftRef.current.text);
     // The same message sent again (after its outcome was not known, or a
     // refusal) keeps its id: the host takes it once.
     const key = JSON.stringify(content);
@@ -1061,7 +1165,7 @@ export function Composer({
   };
 
   const onBoxKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (readOnly) return;
+    if (viewOnly) return;
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
       e.preventDefault();
       togglePreview();
@@ -1104,7 +1208,7 @@ export function Composer({
       setDismissed(undefined);
       return;
     }
-    if (e.key === 'Escape' && working && !readOnly) {
+    if (e.key === 'Escape' && working && !viewOnly) {
       e.preventDefault();
       e.stopPropagation();
       stop();
@@ -1162,9 +1266,9 @@ export function Composer({
       await source.setConfig(id, value);
       if (id === rawModel?.id) modelPicker?.onModelChosen?.(value);
     });
-  const fullBlocked: FullBlocked = readOnly ? 'readOnly' : allowFull ? undefined : 'off';
-  const canCancelQueued = caps.cancelQueued && !readOnly;
-  const canSteerQueued = !!source.steerQueued && !readOnly && (!!caps.steer || caps.cancelQueued);
+  const fullBlocked: FullBlocked = viewOnly ? 'viewOnly' : allowFull ? undefined : 'off';
+  const canCancelQueued = caps.cancelQueued && !viewOnly;
+  const canSteerQueued = !!source.steerQueued && !viewOnly && (!!caps.steer || caps.cancelQueued);
   const handedOff = !!chat?.handedOff;
   const modLabel = isMac() ? '⌘' : 'Ctrl';
   const canBrowseFiles = !!(base?.m && base?.dir);
@@ -1189,6 +1293,7 @@ export function Composer({
             const images = q.content.filter((b) => b.type === 'image').length;
             const fileLinks = q.content.filter((b) => b.type === 'resource_link');
             const isSteering = steeringId === q.message;
+            const steered = !!q.steered;
             return (
               <div key={q.message} className="conv-queued-item" role="listitem" data-message={q.message}>
                 <div className="conv-queued-body">
@@ -1216,12 +1321,16 @@ export function Composer({
                   )}
                 </div>
                 <div className="conv-queued-aside">
-                  <span className="conv-queued-tag" data-steering={isSteering || undefined}>
-                    {isSteering ? t('conversation.queued.steering') : t('conversation.queued.tag')}
+                  <span className="conv-queued-tag" data-steering={isSteering || steered || undefined}>
+                    {steered
+                      ? t('conversation.queued.steered')
+                      : isSteering
+                        ? t('conversation.queued.steering')
+                        : t('conversation.queued.tag')}
                   </span>
                   {(canCancelQueued || canSteerQueued) && (
                     <div className="conv-queued-actions">
-                      {canSteerQueued && (
+                      {canSteerQueued && !steered && (
                         <button
                           type="button"
                           className="ghost sm icon"
@@ -1309,7 +1418,7 @@ export function Composer({
             ))}
           </div>
         )}
-        {waiting && !readOnly && (
+        {waiting && !viewOnly && (
           <div className="conv-banner" role="status">
             <span>{t('conversation.waiting', { agent })}</span>
             <button type="button" className="conv-link" onClick={onShowWaiting}>
@@ -1328,7 +1437,7 @@ export function Composer({
                 : stateError?.code && stateError.code !== 'failed'
                   ? errorText(stateError, agent, 'conversation.failed')
                   : t('conversation.failed', { agent })}{' '}
-              {!readOnly && t('conversation.failedResume')}
+              {!viewOnly && t('conversation.failedResume')}
             </span>
           </div>
         )}
@@ -1363,7 +1472,7 @@ export function Composer({
               <span key={f.path} className="conv-file-chip" role="listitem" title={f.path}>
                 <FileIcon name={baseNameOf(f.label)} kind={f.isDir ? 'dir' : 'file'} />
                 <span className="conv-file-chip-label ellipsis">{f.label}</span>
-                {!readOnly && (
+                {!viewOnly && (
                   <button
                     type="button"
                     className="conv-file-chip-remove"
@@ -1386,7 +1495,7 @@ export function Composer({
             {attachments.map((a) => (
               <figure key={a.id} className="conv-attachment" role="listitem" title={`${a.name} · ${formatBytes(a.size)}`}>
                 <img src={`data:${a.mimeType};base64,${a.data}`} alt={a.name} />
-                {!readOnly && (
+                {!viewOnly && (
                   <button
                     type="button"
                     className="conv-attachment-remove"
@@ -1411,7 +1520,7 @@ export function Composer({
             canImages={caps.images}
             preview={preview}
             modLabel={modLabel}
-            disabled={readOnly || pending}
+            disabled={viewOnly || pending}
             onPickFiles={() => setFilePickerOpen(true)}
             onPickImages={() => picker.current?.click()}
             onTogglePreview={togglePreview}
@@ -1452,7 +1561,7 @@ export function Composer({
               className={pending ? 'conv-input pending' : 'conv-input'}
               rows={1}
               value={text}
-              disabled={readOnly}
+              disabled={viewOnly}
               readOnly={pending}
               aria-busy={pending || undefined}
               aria-label={t('conversation.composer.label', { agent })}
@@ -1461,26 +1570,49 @@ export function Composer({
               aria-controls={menuOpen ? listId : undefined}
               aria-activedescendant={menuOpen ? `${listId}-${shown}` : undefined}
               placeholder={
-                readOnly
-                  ? t('conversation.composer.readOnly')
+                viewOnly
+                  ? t('conversation.composer.viewOnly')
                   : working && caps.queue
                     ? t('conversation.composer.queuePlaceholder', { agent })
                     : t('conversation.composer.placeholder', { agent })
               }
               spellCheck
-              onChange={(e) => change(e.target.value, e.target.selectionStart)}
-              onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+              onChange={(e) => {
+                hasUserCaretRef.current = true;
+                change(e.target.value, e.target.selectionStart);
+              }}
+              onSelect={(e) => {
+                hasUserCaretRef.current = true;
+                setCaret(e.currentTarget.selectionStart);
+              }}
               onScroll={(e) => {
                 if (backdropRef.current) backdropRef.current.scrollTop = e.currentTarget.scrollTop;
               }}
               onKeyDown={onKeyDown}
               onPaste={onPaste}
               onBlur={() => setDismissed(menuKey)}
-              onFocus={() => setDismissed(undefined)}
+              onFocus={() => {
+                hasUserCaretRef.current = true;
+                setDismissed(undefined);
+                markComposerDictationActive(composerTargetId);
+              }}
             />
           </div>
           <div className="conv-input-actions">
-            {working && !readOnly && (
+            {ComposerSpeech && (
+              <ComposerSpeech
+                targetId={composerTargetId}
+                label={agent}
+                disabled={viewOnly || pending}
+                viewOnly={viewOnly}
+                insertText={insertDictatedText}
+                replaceRange={replaceDictatedRange}
+                getDraft={() => draftRef.current.text}
+                setDraft={replaceDictatedDraft}
+                focusInput={() => inputRef.current?.focus()}
+              />
+            )}
+            {working && !viewOnly && (
               <button
                 type="button"
                 className="sm conv-stop"
@@ -1536,14 +1668,14 @@ export function Composer({
           </div>
           <div className="conv-meta-right">
             {(model || effort) && (
-              <ModelEffortSelect model={model} effort={effort} disabled={readOnly} fullBlocked={fullBlocked} onSet={setConfig} />
+              <ModelEffortSelect model={model} effort={effort} disabled={viewOnly} fullBlocked={fullBlocked} onSet={setConfig} />
             )}
             {mode && (
               <ConfigSelect
                 option={mode}
                 label={t('conversation.config.mode')}
                 nameOf={modeName}
-                disabled={readOnly}
+                disabled={viewOnly}
                 fullBlocked={fullBlocked}
                 onSet={setConfig}
               />
@@ -1555,6 +1687,7 @@ export function Composer({
                 compactReady={canCompactNow}
                 compactDisabledReason={compactDisabledReason}
                 compacting={compacting}
+                compactOptions={compactOptions}
                 onCompact={(instructions) => {
                   void runCompact(instructions);
                 }}

@@ -14,6 +14,7 @@ import {
   focusDetachedRecord,
   getDetachedCurrent,
   isDetachedWindow,
+  shownTabs,
   useDetachedTabs,
 } from './detachedWindow';
 import { isLive, type TerminalRecord } from './term/protocol';
@@ -22,7 +23,7 @@ import { useStore } from './state/store';
 import { saveWorkspacePresets } from './state/workspacePresets';
 import { withView, unsavedPanes } from './state/panes';
 import { settingValue } from './settings';
-import { aggregate, agentOf, agentStatus, statusRank, terminalTitle, type AgentStatus } from './lib/machine';
+import { aggregate, agentOf, agentStatus, statusRank, terminalTitle, type AgentStatus, type MachineState } from './lib/machine';
 import { mediaExt } from './terminal/links';
 import { bridge, hasFrame, type BridgeCommand } from './lib/bridge';
 import { reloadFrame, setStopped } from './codeFrames';
@@ -52,7 +53,8 @@ export interface AttentionItem {
  * (suppressed when a tab or workspace is muted). */
 const isAttentionStatus = (s: AgentStatus | undefined): boolean => s === 'blocked' || s === 'done';
 
-/** Terminals with an agent (or a status their program reports), the
+/** Terminals with an agent (or a status their program reports) that are
+ * panes of their machine's layout (L.unplaced), the
  * plugins' panes with a status, and active/attention-needing plugin
  * conversations without an open pane on every machine followed, by how
  * much they need the user; terminals before panes, panes before unopened
@@ -67,6 +69,7 @@ export function attentionList(): AttentionItem[] {
     for (const r of Object.values(tm[m]?.terminals ?? {})) {
       const status = agentStatus(r);
       if (!isLive(r) || !status || (!agentOf(r) && status === 'idle')) continue;
+      if (L.unplaced(layout, r.address)) continue;
       if (isAttentionStatus(status) && layout && L.paneMuted(layout, r.address)) continue;
       out.push({ m, terminal: r.address, record: r, status });
     }
@@ -175,14 +178,23 @@ export function current() {
   if (!m || !layout) return undefined;
   const ws = L.selectedWorkspace(layout);
   if (!ws) return { m, layout, ws: undefined, tabIndex: 0, tab: undefined, focused: undefined };
-  const records = useDetachedTabs.getState().records;
-  const visible = ws.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(m, tb, records));
+  const visible = shownTabs(m, ws);
   const entry = visible.find((x) => x.i === ws.selected) ?? visible[0];
   return { m, layout, ws, tabIndex: entry?.i ?? 0, tab: entry?.tb, focused: entry?.tb.focused || undefined };
 }
 
+/** The layout's selected tab is shown again in place of the settings tab
+ * (the settings tab stays in the bar): a tab, a workspace or a pane chosen
+ * shows it. */
+export function showLayoutTab() {
+  if (isDetachedWindow()) return;
+  const s = useStore.getState();
+  if (s.settingsTab?.active) s.showSettingsTab(false);
+}
+
 /** Puts the keyboard in a pane once it is on screen. */
 function focusDom(m: string, pane: string) {
+  showLayoutTab();
   withView(m, pane, (h) => h.focus());
 }
 
@@ -259,6 +271,7 @@ const machineErrors: Record<string, MessageKey> = {
   unknown: 'machine.gone',
   local: 'machine.localOnly',
   save: 'machine.notSaved',
+  machines_changed: 'machine.changedOnDisk',
 };
 
 /** The reason a machine request failed, from the hub's error code (with
@@ -665,8 +678,8 @@ export const actions = {
 
   /** Enables or disables a machine (stored by the hub). Disabling a
    * connected machine asks first (and offers to stop its terminal service):
-   * its agent disconnects and VS Code there stops; its programs keep running
-   * there. Already-offline machines disable directly without asking. */
+   * its agent disconnects, while its terminals keep running there.
+   * Already-offline machines disable directly without asking. */
   async setMachineEnabled(m: string, enabled: boolean) {
     const st = useStore.getState().machines[m];
     const machine = st?.label ?? m;
@@ -782,6 +795,43 @@ export const actions = {
       if (!res.ok) throw new Error(t('machine.renameFailed', { machine: st.label, detail: await machineError(res) }));
     } catch (e) {
       report(e);
+    }
+  },
+
+  /** Replaces an SSH machine's target atomically (new id, old id forgotten in
+   * every feature including vault grants; keeps custom label and sidebar
+   * position). Returns the new machine state, or undefined if cancelled/failed. */
+  async replaceMachineTarget(m: string, target: string): Promise<MachineState | undefined> {
+    const st = useStore.getState().machines[m];
+    const next = target.trim();
+    if (!st || st.kind !== 'ssh' || !next) return undefined;
+    if (next === st.target) return st;
+    const machine = st.label;
+    if (
+      !(await confirmDialog({
+        title: t('confirm.replaceTargetTitle', { machine }),
+        message: t('confirm.replaceTarget', { target: next }),
+        confirm: t('confirm.replaceTargetConfirm'),
+      }))
+    )
+      return undefined;
+    try {
+      const res = await fetch(`/api/m/${encodeURIComponent(m)}/target`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: next }),
+      });
+      if (!res.ok) throw new Error(t('machine.replaceFailed', { machine, detail: await machineError(res) }));
+      const created = (await res.json()) as MachineState;
+      if (created.id !== m) {
+        useStore.getState().replaceMachine(m, created);
+        useStore.getState().toast(t('machine.targetUpdated', { machine: created.label }));
+        awaitLogin(created.id);
+      }
+      return created;
+    } catch (e) {
+      report(e);
+      return undefined;
     }
   },
 
@@ -989,10 +1039,12 @@ export const actions = {
     useStore.getState().selectMachine(m);
     terms.subscribe(m);
     terms.mutate(m, (l) => L.selectWorkspace(l, ws));
+    showLayoutTab();
   },
 
   selectTab(m: string, ws: string, index: number) {
     terms.mutate(m, (l) => L.selectTab(l, ws, index));
+    showLayoutTab();
   },
 
   /** Selects a pane's machine, workspace and tab and gives it the focus.
@@ -1059,8 +1111,7 @@ export const actions = {
   switchTab(step: number | { index: number } | { last: true }) {
     const c = current();
     if (!c?.ws) return;
-    const records = useDetachedTabs.getState().records;
-    const visible = c.ws.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(c.m, tb, records));
+    const visible = shownTabs(c.m, c.ws);
     const n = visible.length;
     if (!n) return;
     let target: number | undefined;

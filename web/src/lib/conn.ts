@@ -182,6 +182,10 @@ class Conn {
   retry(machine: string) {
     this.send({ t: 'retry', m: machine });
   }
+
+  stop(machine: string) {
+    this.send({ t: 'stop', m: machine });
+  }
 }
 
 export const conn = new Conn();

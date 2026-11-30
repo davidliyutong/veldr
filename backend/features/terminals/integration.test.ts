@@ -170,7 +170,6 @@ describe.skipIf(!HC)('a real herdr-core', () => {
         {
           audit: tc.audit.audit,
           logger: discard,
-          readOnly: false,
           hc,
         },
       );

@@ -270,7 +270,7 @@ describe('the history plugin in the page', () => {
     stop?.();
     stop = undefined;
     for (const t of ['t1', 't2', 't3']) setPrelude('a', t, undefined);
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     setVisibility('visible');
     vi.useRealTimers();
     vi.unstubAllGlobals();
@@ -652,14 +652,14 @@ describe('the history plugin in the page', () => {
   });
 
   it('moves nothing from a read-only page, nor again once refused, and tries again after the machine failed', async () => {
-    useStore.setState({ readOnly: true });
+    useStore.setState({ viewOnly: true });
     replaced();
     stop = startHistory();
     await settle();
     expect(text(preludeOf('a', 't2')?.bytes)).toBe('the old terminal');
     expect(hub.adopts()).toEqual([]);
     stop();
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
 
     // Refused: not asked again.
     replaced();

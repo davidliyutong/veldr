@@ -6,7 +6,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import registry from '../../../spec/generated/registry.json';
 import { keyName } from '../keys';
 import { disabledCommands, runMenuCommand } from '../desktop';
-import { closeWindowPane, handleKey, leaveWindowPane } from '../keymap';
+import { closeWindowPane, handleDialogKey, handleKey, leaveWindowPane } from '../keymap';
 import { useKeys, type Binding } from '../keybindings';
 import '../commands';
 import { noteFocus, resetHistory } from '../paneHistory';
@@ -20,6 +20,11 @@ import { resetClosed } from '../closedPanes';
 import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { useClosable } from '../dialogClose';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 // VS Code is a plugin, off by default: these tests have it on.
 definePlugins([vscodePlugin]);
@@ -227,6 +232,53 @@ describe('runMenuCommand', () => {
     expect(hub.calls.filter((c) => c.method.startsWith('terminal.'))).toEqual([]);
   });
 
+  it('closes the dialog on top with Close Pane or Close Tab, from the menu or a key the page sees, and no pane', async () => {
+    const keysBefore = useKeys.getState().effective;
+    useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
+    const closed: string[] = [];
+    // A dialog, and a confirmation over it.
+    function Dialog({ name }: { name: string }) {
+      useClosable(() => void closed.push(name));
+      return createElement('div', { className: 'modal-backdrop' });
+    }
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () =>
+        root.render(createElement('div', null, createElement(Dialog, { name: 'addMachine' }), createElement(Dialog, { name: 'confirm' }))),
+      );
+      useStore.getState().openAddMachine(true);
+      expect(disabledCommands()).not.toContain('pane.close');
+      expect(disabledCommands()).not.toContain('tab.close');
+      expect(disabledCommands()).toContain('tab.new');
+      runMenuCommand('pane.close');
+      expect(closed).toEqual(['confirm']);
+      await act(async () => root.render(createElement('div', null, createElement(Dialog, { name: 'addMachine' }))));
+      runMenuCommand('tab.close');
+      expect(closed).toEqual(['confirm', 'addMachine']);
+      // From the page, a field of the dialog included (the menu of Windows
+      // and Linux takes no keys).
+      const field = document.createElement('input');
+      host.append(field);
+      const ev = new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', metaKey: true, cancelable: true, bubbles: true });
+      Object.defineProperty(ev, 'target', { value: field });
+      expect(handleDialogKey(ev)).toBe(true);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(closed).toEqual(['confirm', 'addMachine', 'addMachine']);
+      // Other keys are the dialog's.
+      const other = new KeyboardEvent('keydown', { key: 't', code: 'KeyT', metaKey: true, cancelable: true });
+      expect(handleDialogKey(other)).toBe(false);
+      await settle();
+      expect(hub.layout('m')!.workspaces[0].tabs[0].root).toMatchObject({ children: [{ terminal: 't1' }, { terminal: 't2' }] });
+      expect(killed()).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      useStore.getState().openAddMachine(false);
+      useKeys.setState({ effective: keysBefore });
+    }
+  });
+
   it("runs the main UI's commands for the VS Code pane that has the keyboard: cmd+w closes it", async () => {
     hub.model.mutate('m', (l) => L.splitPane(l, 't2', 'vertical', { code: { id: 'c1', folder: '/srv/app' } }));
     // The layout still has t1 focused: the pane whose iframe has the keyboard counts.
@@ -247,18 +299,24 @@ describe('runMenuCommand', () => {
       expect(killed()).toEqual([]);
       useStore.getState().openSettings(false);
       runMenuCommand('app.settings');
-      expect(useStore.getState().settings).toEqual({});
+      expect(useStore.getState().settingsTab).toEqual({ view: {}, active: true });
       useStore.getState().openSettings(false);
     } finally {
       focus.mockRestore();
     }
   });
 
-  it('opens the settings', () => {
+  it('opens the settings tab, and closes it with Close Pane (cmd+w) while it is shown', async () => {
     useStore.getState().openSettings(false);
     runMenuCommand('app.settings');
-    expect(useStore.getState().settings).toEqual({});
-    useStore.getState().openSettings(false);
+    expect(useStore.getState().settingsTab).toEqual({ view: {}, active: true });
+    // A tab, not a dialog: the main UI's commands run.
+    expect(disabledCommands()).not.toContain('tab.new');
+    expect(disabledCommands()).not.toContain('pane.close');
+    runMenuCommand('pane.close');
+    expect(useStore.getState().settingsTab).toBeUndefined();
+    await settle();
+    expect(L.tabPanes(hub.layout('m')!.workspaces[0].tabs[0] as L.Tab)).toEqual(['t1', 't2']);
   });
 
   it('asks for a new workspace', () => {
@@ -406,15 +464,20 @@ describe('runMenuCommand', () => {
     for (const id of ['tab.new', 'tab.close', 'pane.close', 'pane.zoom', 'pane.focusNext', 'find.open', 'app.settings'])
       expect(off, id).not.toContain(id);
     // While a dialog is open, only the commands for dialogs and everywhere run.
-    useStore.getState().openSettings({});
+    useStore.getState().openAddMachine(true);
     off = disabledCommands();
     expect(off).toContain('tab.new');
     expect(off).toContain('code.open');
+    useStore.getState().openAddMachine(false);
+    // The settings tab is no dialog; shown, Next Tab reaches the layout's tab.
+    useStore.getState().openSettings({});
+    off = disabledCommands();
+    for (const id of ['tab.new', 'code.open', 'tab.next', 'tab.previous', 'tab.close']) expect(off, id).not.toContain(id);
     useStore.getState().openSettings(false);
-    // Read-only: nothing that changes anything.
-    useStore.getState().setReadOnly(true);
+    // View only: nothing that changes anything.
+    useStore.getState().setViewOnly(true);
     off = disabledCommands();
     for (const id of ['tab.new', 'pane.splitRight', 'tab.close', 'workspace.new', 'app.addMachine']) expect(off, id).toContain(id);
-    useStore.getState().setReadOnly(false);
+    useStore.getState().setViewOnly(false);
   });
 });

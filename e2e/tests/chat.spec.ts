@@ -38,6 +38,51 @@ test('a chat streams answers and asks before it writes', async ({ app, instance 
   expect(await chats(instance)).toHaveLength(1);
 });
 
+// Scrolled up from the end while the answer keeps coming a word at a time,
+// however slowly the wheel goes, the list stays where the user took it, and
+// follows the answer again once the user brings it back down
+// (web/src/conversation/Conversation.tsx backAtEnd).
+test('a slow scroll up from the end of an answer that keeps coming stays where it was taken', async ({ app }) => {
+  const pane = await newChat(app);
+  await send(pane, 'stream');
+  const list = log(pane);
+  await expect(list).toContainText('word500', { timeout: 30_000 });
+  const place = () => list.evaluate((el) => ({ top: el.scrollTop, gap: el.scrollHeight - el.scrollTop - el.clientHeight }));
+  const jump = pane.locator('.conv-jump');
+  const box = (await list.boundingBox())!;
+  // Over the list, not where the button to the latest shows.
+  const over = () => app.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
+  for (const px of [1, 1, 2, 2, 3, 5, 8]) {
+    // At the end, following the answer.
+    if (await jump.isVisible()) await jump.click();
+    await over();
+    await app.waitForTimeout(200);
+    expect((await place()).gap).toBeLessThanOrEqual(1);
+    // Up px at a time, a frame apart, while words come.
+    for (let i = 0; i < 12; i++) {
+      await app.mouse.wheel(0, -px);
+      await app.waitForTimeout(16);
+    }
+    await app.waitForTimeout(100);
+    const left = await place();
+    await app.waitForTimeout(400);
+    const later = await place();
+    expect(Math.abs(later.top - left.top), `${px} px a frame: pulled back`).toBeLessThanOrEqual(1);
+    expect(later.gap, `${px} px a frame`).toBeGreaterThan(1);
+    await expect(jump).toBeVisible();
+  }
+  // Brought back down to the end, it follows the answer again.
+  await over();
+  for (let i = 0; i < 10; i++) {
+    await app.mouse.wheel(0, 2000);
+    await app.waitForTimeout(16);
+  }
+  await expect(jump).toBeHidden();
+  const back = await place();
+  await expect.poll(async () => (await place()).top).toBeGreaterThan(back.top);
+  expect((await place()).gap).toBeLessThanOrEqual(1);
+});
+
 test('an archived chat keeps its log and comes back from the Chats panel', async ({ app, instance }) => {
   const pane = await newChat(app);
   await send(pane, 'keep me');
@@ -87,7 +132,7 @@ test('trusted folders: refused where unsafe, listed and revoked in Settings', as
 
   const panel = await showPanel(app, 'Chats');
   await panel.getByRole('button', { name: 'Manage Chat Hosts & Trusted Folders' }).click();
-  const dialog = app.getByRole('dialog');
+  const dialog = app.getByRole('tabpanel');
   await expect(dialog).toContainText('Headless Chat Hosts');
   await expect(dialog).toContainText('Running');
   await expect(dialog).toContainText(instance.work);

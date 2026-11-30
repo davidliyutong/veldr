@@ -75,6 +75,9 @@ export interface ConversationExtras {
   branch?: string;
   /** Model visibility allowlist (#3). */
   modelPicker?: ModelPickerConfig;
+  /** Show focus-instructions input and confirmation before compacting from the
+   * context ring popover (chat.compactOptions; off by default). */
+  compactOptions?: boolean;
   /** Fork the conversation up to `upToSeq` (or its end when omitted) (#6). */
   onFork?(upToSeq?: number): void | Promise<void>;
   /** Open a referenced chat (e.g. the source chat of a cross-agent handoff). */
@@ -95,6 +98,9 @@ export interface ComposerExtras {
   activity?: 'compacting';
   /** Model visibility allowlist (#3). */
   modelPicker?: ModelPickerConfig;
+  /** Show focus-instructions input and confirmation before compacting from the
+   * context ring popover (chat.compactOptions; off by default). */
+  compactOptions?: boolean;
 }
 
 /** Directory entry shape consumed by FilePicker (compatible with lib/files RemoteStat). */
@@ -128,9 +134,21 @@ export type PermissionReply = { option: string } | { cancelled: true };
  * the user's own words), or none (skipped). */
 export type QuestionReply = { answers: Record<string, string[]> } | { cancelled: true };
 
+/** Windowed history loading state reported by sources that support partial
+ * local-first loading and bidirectional paging. */
+export interface WindowState {
+  /** Initial history window is being loaded (suppresses empty-state flash). */
+  loading: boolean;
+  /** Earlier stored events exist before the currently loaded window. */
+  hasEarlier: boolean;
+  /** Newer stored events exist after the currently loaded window (historical
+   * browsing mode: live stream is paused until caught up or jumped to latest). */
+  hasLater: boolean;
+}
+
 /** A chat as the view uses it. Every command resolves once the host took
  * it, and rejects with an error whose code (a string member, chatproto's
- * Error codes and the hub's: read_only, offline, …) says why it did not;
+ * Error codes and the hub's: forbidden, offline, …) says why it did not;
  * the view explains the codes it knows (conversation.error.<code>). An
  * error whose member unsure is true says that the command was sent and may
  * have been carried out all the same (the connection ended before the
@@ -141,7 +159,7 @@ export interface ChatSource {
    * by it); without one, the draft is kept by the source object. */
   readonly id?: string;
   /** The chat is shown read-only: every control is disabled. */
-  readonly readOnly?: boolean;
+  readonly viewOnly?: boolean;
   /** Calls fn with every event from now on, the ones the source has first;
    * returns a function that stops. After it attached, and after it attached
    * again (a reattach event first), its first event is an info event with
@@ -153,6 +171,16 @@ export interface ChatSource {
    * subscribers; resolves to whether there are earlier ones still. Absent
    * for a source that gives the whole log at once. */
   loadEarlier?(): Promise<boolean>;
+  /** Gives the stored events after those given so far while browsing an
+   * earlier local window; resolves to whether newer stored events remain
+   * (false once caught up to the live tail). */
+  loadLater?(): Promise<boolean>;
+  /** Leaves historical browsing mode and atomically switches to the latest
+   * tail window + live stream. */
+  jumpToLatest?(): Promise<void>;
+  /** Subscribes to windowed history state changes (called immediately with
+   * the current state). Absent for sources without windowed paging. */
+  subscribeWindow?(fn: (state: WindowState) => void): () => void;
   /** Sends the user's message (text, image and resource_link blocks) under
    * the page's id of it (the user or queued event that follows names it);
    * while a turn runs, delivery chooses 'queue' (default), 'steer' or

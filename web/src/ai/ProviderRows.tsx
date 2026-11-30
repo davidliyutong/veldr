@@ -1,0 +1,113 @@
+// The settings' list of providers, one look for every page that has one
+// (AI › Providers, AI Usage's providers): a row each with its mark, name
+// and summary, a switch, and a chevron that opens its own page; the page
+// of one under a Back button and its name. Adding (a menu of kinds) and
+// removing (the page's own action) are for the lists that have them.
+
+import type { MouseEvent, ReactNode } from 'react';
+import { ArrowLeft, ChevronRight, Plus } from 'lucide-react';
+import { t } from '../i18n';
+import { ProviderLogo } from '../plugins/usage/logos';
+
+export interface ProviderRow {
+  id: string;
+  /** The mark (usage/logos.tsx ProviderLogo's provider). */
+  logo: string;
+  name: string;
+  summary?: string;
+  /** A muted second line (why it cannot be used now). */
+  note?: string;
+  on: boolean;
+  /** The switch cannot be changed (a flag, a viewer). */
+  locked?: boolean;
+  /** One of its settings differs from its default (the settings' bar). */
+  modified?: boolean;
+  /** No switch (an entry that is always on). */
+  noSwitch?: boolean;
+}
+
+export function ProviderRows({
+  rows,
+  onOpen,
+  onToggle,
+  toggleLabel,
+  onAdd,
+  addLabel,
+  className = '',
+}: {
+  rows: readonly ProviderRow[];
+  onOpen(id: string): void;
+  onToggle?(id: string, on: boolean): void;
+  toggleLabel(row: ProviderRow): string;
+  /** Opens the menu of what can be added (at the button). */
+  onAdd?(e: MouseEvent<HTMLButtonElement>): void;
+  addLabel?: string;
+  className?: string;
+}) {
+  return (
+    <div className={`provider-rows ${className}`}>
+      {rows.map((r) => (
+        <div
+          key={r.id}
+          className={['setting provider-row', !r.on && 'off', r.modified && 'modified'].filter(Boolean).join(' ')}
+          data-provider={r.id}
+          onClick={() => onOpen(r.id)}
+        >
+          <button
+            type="button"
+            className="provider-row-open"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpen(r.id);
+            }}
+          >
+            <ProviderLogo provider={r.logo} />
+            <span className="provider-row-text">
+              <span className="setting-title ellipsis">{r.name}</span>
+              {r.note && <span className="provider-row-note muted small ellipsis">{r.note}</span>}
+            </span>
+            {r.summary && <span className="provider-row-summary muted ellipsis">{r.summary}</span>}
+          </button>
+          {!r.noSwitch && (
+            <button
+              type="button"
+              role="switch"
+              className="switch"
+              aria-checked={r.on}
+              aria-label={toggleLabel(r)}
+              disabled={r.locked || !onToggle}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggle?.(r.id, !r.on);
+              }}
+            />
+          )}
+          <ChevronRight className="provider-row-chevron" aria-hidden />
+        </div>
+      ))}
+      {onAdd && (
+        <button type="button" className="btn sm provider-rows-add" onClick={onAdd}>
+          <Plus aria-hidden /> {addLabel}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The head of one provider's page: Back, its mark and name, and its actions. */
+export function ProviderPageHead({ logo, name, onBack, actions }: { logo: string; name: string; onBack(): void; actions?: ReactNode }) {
+  return (
+    <>
+      <button type="button" className="sm provider-page-back" data-action="back" onClick={onBack}>
+        <ArrowLeft aria-hidden /> {t('aiProviders.back')}
+      </button>
+      <div className="provider-page-head">
+        <h4 className="provider-page-title">
+          <ProviderLogo provider={logo} />
+          <span className="ellipsis">{name}</span>
+        </h4>
+        {actions && <div className="provider-page-actions">{actions}</div>}
+      </div>
+    </>
+  );
+}

@@ -14,6 +14,7 @@ import {
   type HistoryCaptureParams,
   type Reply,
 } from '#shared/proto/agentproto/index.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { createHub } from '#kernel/hub.ts';
@@ -41,19 +42,19 @@ test('feature', () => {
 });
 
 // Every route is a machine's; only the clear and the adopt change
-// something: guarded (refused in read-only mode, audited).
+// something: guarded (refused for a viewer, audited).
 test('routes', async () => {
-  const hub = (readOnly: boolean) =>
+  const hub = (level: Level) =>
     testHub({
       features: [historyFeature()],
       machines: testMachines([sshSpec('x', 'x', 'x', false)]),
-      readOnly,
+      level,
       settings: { [SWITCH]: true },
     });
-  const { problems, checked } = await checkGuarded(hub(false), hub(true), { machine: 'x' });
+  const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'x' });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual(['DELETE /api/m/:id/p/history', 'POST /api/m/:id/p/history/adopt']);
-  const gets = hub(true).hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.startsWith('/api/m/:id/p/history'));
+  const gets = hub('view').hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.startsWith('/api/m/:id/p/history'));
   expect([...new Set(gets.map((r) => r.path))].sort()).toEqual(['/api/m/:id/p/history', '/api/m/:id/p/history/read']);
 });
 
@@ -103,7 +104,6 @@ function testScheduler(...ready: string[]) {
     ready: [...ready],
     block: undefined as Promise<void> | undefined,
     reply: undefined as ((m: string, action: string, params: unknown) => unknown) | undefined,
-    readOnly: false,
     now: Date.UTC(2026, 10, 22, 10),
     coreReady: undefined as ((m: string) => void) | undefined,
   };
@@ -130,7 +130,6 @@ function testScheduler(...ready: string[]) {
     settings: st,
     enabled: () => st.bool(SWITCH),
     switchKey: SWITCH,
-    readOnly: () => f.readOnly,
     audit: audit.audit,
     logger: discard,
     now: () => f.now,
@@ -149,8 +148,7 @@ const HOUR = 3_600_000;
 
 describe('scheduler', () => {
   // Captures run per machine whose setting is on, with its settings, every
-  // interval after the last one ended; never in read-only mode nor while
-  // the feature is off.
+  // interval after the last one ended; never while the feature is off.
   test('captures', async () => {
     const { f, st, step, actions } = testScheduler('local', 'gpu', 'far');
     await step();
@@ -178,12 +176,6 @@ describe('scheduler', () => {
     f.now += 1000;
     await step();
     expect(f.calls.length).toBe(2);
-    // Read-only: nothing.
-    f.now += HOUR;
-    f.readOnly = true;
-    await step();
-    expect(f.calls.length).toBe(2);
-    f.readOnly = false;
     // The feature off: no capture, the snapshots gpu kept go, once.
     st.set(SWITCH, '', false);
     for (let i = 0; i < 3; i++) {
@@ -252,8 +244,7 @@ describe('scheduler', () => {
 
   // Turning the setting off clears the machine's snapshots once, audited;
   // also when it happens while the machine is away (when it is back), and
-  // when it is turned on again before the next tick. Read-only hubs clear
-  // nothing.
+  // when it is turned on again before the next tick.
   test('clears when turned off', async () => {
     const { f, st, audit, step, actions } = testScheduler('gpu', 'far');
     st.set('history.capture', '', true);
@@ -282,14 +273,6 @@ describe('scheduler', () => {
     await step();
     await step();
     expect(actions('far')).toEqual(['clear', 'capture']);
-
-    // Read-only: the clear waits.
-    f.calls = [];
-    f.readOnly = true;
-    st.set('history.capture', 'far', false);
-    f.now += HOUR;
-    await step();
-    expect(f.calls).toEqual([]);
   });
 
   // A failed clear is asked again later, twice as long after each failure
@@ -432,11 +415,11 @@ async function withMachine(
   const machines = testMachines([sshSpec('x'), sshSpec('far', 'far', 'far', false)], { dial: agentDialer({ serve }) });
   const audit = memoryAudit();
   // A real settings store: the scheduler reads numbers; capturing stays
-  // off, and the read-only hub's scheduler asks nothing.
+  // off.
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    readOnly: false,
+    access: new Access(),
     logger: discard,
     machines,
     settings: newSettings(),

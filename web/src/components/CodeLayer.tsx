@@ -69,16 +69,16 @@ function codeViewsOfLayouts(s: { machines: Layouts }): string {
 }
 
 /** Why a machine's VS Code panes show no VS Code: the VS Code plugin off,
- * read-only mode, the machine disabled, or code-server stopped from this
+ * view only, the machine disabled, or code-server stopped from this
  * page. */
-export type CodeOff = 'plugin' | 'readOnly' | 'disabled' | 'stopped';
+export type CodeOff = 'plugin' | 'viewOnly' | 'disabled' | 'stopped';
 
 export function useCodeOff(m: string): CodeOff | undefined {
   const on = usePluginOn('vscode');
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const disabled = useStore((s) => s.machines[m]?.status === 'disabled');
   const stopped = useFrames((s) => !!s.stopped[m]);
-  return !on ? 'plugin' : readOnly ? 'readOnly' : disabled ? 'disabled' : stopped ? 'stopped' : undefined;
+  return !on ? 'plugin' : viewOnly ? 'viewOnly' : disabled ? 'disabled' : stopped ? 'stopped' : undefined;
 }
 
 /** The iframes of the VS Code panes, over the panes; once per page. */
@@ -86,7 +86,7 @@ export function CodeLayer() {
   const frames = useFrames((s) => s.frames);
   const shown = useFrames((s) => s.shown);
   const stopped = useFrames((s) => s.stopped);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const on = usePluginOn('vscode');
   const usableList = useStore(usableMachines);
   const viewsList = useTerms(codeViewsOfLayouts);
@@ -98,7 +98,7 @@ export function CodeLayer() {
   useEffect(() => {
     // Disabled and removed machines have no code-server, nor any with the
     // plugin off.
-    const off = (m: string) => !on || readOnly || !usable.has(m) || !!stopped[m];
+    const off = (m: string) => !on || viewOnly || !usable.has(m) || !!stopped[m];
     // A view is alive while its machine's layout holds it and it has not moved
     // to a detached window; unknown while that layout is not read (away).
     const alive = (fr: Frame) => {
@@ -114,7 +114,7 @@ export function CodeLayer() {
     // Frames off screen expire.
     const timer = window.setInterval(update, 60_000);
     return () => window.clearInterval(timer);
-  }, [shown, stopped, readOnly, usable, views, on, detachedRecords, detachedWin]);
+  }, [shown, stopped, viewOnly, usable, views, on, detachedRecords, detachedWin]);
 
   // Frames are placed relative to the layer: placed again when the window
   // or the layer (the workspace's area, as the sidebar changes) resizes.
@@ -175,14 +175,14 @@ export function CodeSlot({ m, pane, view }: { m: string; pane: string; view: L.C
 
 function CodeOffNote({ m, off }: { m: string; off: CodeOff }) {
   const label = useStore((s) => s.machines[m]?.label ?? m);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   // This kind of client's switch; a browser's asks to accept the risk.
   const browser = useSettings((s) => s.client) === 'browser';
   if (off === 'plugin')
     return (
       <div className="code-off">
         <span>{t(browser ? 'code.pluginOffBrowser' : 'code.pluginOff')}</span>
-        {!readOnly && (
+        {!viewOnly && (
           <button onClick={() => void setPluginSwitch('vscode', true)}>
             <Power /> {t(browser ? 'code.pluginTurnOnBrowser' : 'code.pluginTurnOn')}
           </button>
@@ -200,7 +200,7 @@ function CodeOffNote({ m, off }: { m: string; off: CodeOff }) {
     );
   return (
     <div className="code-off">
-      <span>{off === 'readOnly' ? t('code.readOnly') : t('code.machineDisabled', { machine: label })}</span>
+      <span>{off === 'viewOnly' ? t('code.viewOnly') : t('code.machineDisabled', { machine: label })}</span>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 // Context menus of pane headers (also their "more" button), tabs,
 // workspaces, machines and the terminals' text, and of several tabs,
 // workspaces or machines selected together (state/multiSelect.ts). They call the same commands as the buttons and bindings;
-// read-only mode has no items that change anything (the terminals' text
+// a view-only page has no items that change anything (the terminals' text
 // keeps copying and opening links), so elsewhere the browser's menu shows.
 
 import {
@@ -58,6 +58,7 @@ import { keyHint } from './keymap';
 import { mediaExt, resolvePath, safeUrl, type LinkContext } from './terminal/links';
 import { openLink } from './terminal/openLink';
 import { useStore } from './state/store';
+import { isMachineAttempting, isMachineStoppedOrFailed } from './lib/machine';
 import { conn } from './lib/conn';
 import { terms } from './state/terms';
 import * as L from './term/layout';
@@ -76,7 +77,7 @@ const workspaceOf = (m: string, ws: string) => terms.layout(m)?.workspaces.find(
  * each plugin that is on offers (plugin order, a separator between
  * plugins). The tab opens in workspace ws of machine m. */
 export function newTabMenu(m: string, ws: string): MenuEntry[] {
-  if (useStore.getState().readOnly) return [];
+  if (useStore.getState().viewOnly) return [];
   const out: MenuEntry[] = [
     { label: t('tab.newKind.terminal'), icon: <SquareTerminal />, hint: hint('tab.new'), run: () => void actions.newTab(m, ws) },
   ];
@@ -102,7 +103,7 @@ function viewEntries(m: string, leaf: L.Leaf | null | undefined): MenuEntry[] {
  * it alone, moving it to another workspace, a terminal's folder in VS Code, closing it. */
 export function paneMenu(m: string, pane: string): MenuEntry[] {
   const s = useStore.getState();
-  if (s.readOnly) return [];
+  if (s.viewOnly) return [];
   const layout = terms.layout(m);
   const leaf = layout ? L.findLeaf(layout, pane) : null;
   const zoomed = s.zoomed?.m === m && s.zoomed.pane === pane;
@@ -282,7 +283,7 @@ const addMachineItem = (): MenuEntry => ({
 
 /** The menu of the sidebar's free space: add a machine, new workspace. */
 export function sidebarMenu(): MenuEntry[] {
-  if (useStore.getState().readOnly) return [];
+  if (useStore.getState().viewOnly) return [];
   return [
     { label: t('command.workspace.new'), hint: hint('workspace.new'), icon: <FolderPlus />, run: () => void actions.newWorkspace() },
     addMachineItem(),
@@ -295,7 +296,7 @@ export function sidebarMenu(): MenuEntry[] {
 export function machineMenu(m: string): MenuEntry[] {
   const s = useStore.getState();
   const st = s.machines[m];
-  if (s.readOnly || !st) return [];
+  if (s.viewOnly || !st) return [];
   // A machine with a code (a target the hub refuses, the local machine
   // where no agent runs) is never connected: it can be renamed or removed
   // only.
@@ -340,9 +341,8 @@ export function machineMenu(m: string): MenuEntry[] {
     ...(usable && st.status === 'auth_required' && ssh && s.sshLogin
       ? [{ label: t('sidebar.authenticate'), icon: <KeyRound />, run: () => s.openAuth(m) }]
       : []),
-    ...(usable && (st.status === 'auth_required' || st.status === 'error')
-      ? [{ label: t('sidebar.retry'), icon: <RotateCw />, run: () => conn.retry(m) }]
-      : []),
+    ...(usable && isMachineAttempting(st) ? [{ label: t('sidebar.stop'), icon: <Square />, run: () => conn.stop(m) }] : []),
+    ...(usable && isMachineStoppedOrFailed(st) ? [{ label: t('sidebar.retry'), icon: <RotateCw />, run: () => conn.retry(m) }] : []),
     ...(usable && st.status === 'disabled'
       ? [{ label: t('menu.enableMachine'), icon: <Power />, run: () => void actions.setMachineEnabled(m, true) }]
       : []),
@@ -380,7 +380,7 @@ function moveTabsSubmenu(m: string, ws: string, keys: string[]): MenuEntry[] {
 /** The menu of several tabs of a workspace selected together: move them
  * to another workspace, close them (one undo). */
 export function tabsMenu(m: string, ws: string, keys: string[]): MenuEntry[] {
-  if (useStore.getState().readOnly || !workspaceOf(m, ws)) return [];
+  if (useStore.getState().viewOnly || !workspaceOf(m, ws)) return [];
   return [
     { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: moveTabsSubmenu(m, ws, keys) },
     'sep',
@@ -390,7 +390,7 @@ export function tabsMenu(m: string, ws: string, keys: string[]): MenuEntry[] {
 
 /** The menu of several workspaces of a machine selected together: close them (asking once). */
 export function workspacesMenu(m: string, ids: string[]): MenuEntry[] {
-  if (useStore.getState().readOnly || !terms.layout(m)) return [];
+  if (useStore.getState().viewOnly || !terms.layout(m)) return [];
   return [
     {
       label: t('menu.closeWorkspaces', { n: ids.length }),
@@ -406,14 +406,24 @@ export function workspacesMenu(m: string, ids: string[]): MenuEntry[] {
  * and removing the SSH ones, asking once. */
 export function machinesMenu(ids: string[]): MenuEntry[] {
   const s = useStore.getState();
-  if (s.readOnly) return [];
+  if (s.viewOnly) return [];
   const list = ids.map((id) => s.machines[id]).filter((st) => st && !st.code);
   const off = list.filter((st) => st.status === 'disabled').map((st) => st.id);
   const on = list.filter((st) => st.status !== 'disabled').map((st) => st.id);
-  const failed = list.filter((st) => st.status === 'error' || st.status === 'auth_required').map((st) => st.id);
+  const active = list.filter(isMachineAttempting).map((st) => st.id);
+  const failed = list.filter(isMachineStoppedOrFailed).map((st) => st.id);
   const ssh = ids.filter((id) => s.machines[id]?.kind === 'ssh');
   const count = (n: number, one: MessageKey, many: MessageKey) => (n === 1 ? t(one) : t(many, { n }));
   return [
+    ...(active.length
+      ? [
+          {
+            label: count(active.length, 'sidebar.stop', 'menu.stopMachines'),
+            icon: <Square />,
+            run: () => active.forEach((id) => conn.stop(id)),
+          },
+        ]
+      : []),
     ...(failed.length
       ? [{ label: count(failed.length, 'sidebar.retry', 'menu.retryMachines'), icon: <RotateCw />, run: () => failed.forEach(conn.retry) }]
       : []),
@@ -453,7 +463,7 @@ export function machinesMenu(ids: string[]): MenuEntry[] {
 export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
   const s = useStore.getState();
   const w = workspaceOf(m, ws);
-  if (s.readOnly || !w) return [];
+  if (s.viewOnly || !w) return [];
   const c = current();
   const isCurrent = c?.m === m && c.ws?.id === ws && c.tabIndex === index;
   const n = w.tabs.length;
@@ -532,7 +542,7 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
 export function workspaceMenu(m: string, ws: string): MenuEntry[] {
   const s = useStore.getState();
   const layout = terms.layout(m);
-  if (s.readOnly || !layout) return [];
+  if (s.viewOnly || !layout) return [];
   const i = layout.workspaces.findIndex((w) => w.id === ws);
   const n = layout.workspaces.length;
   const c = current();

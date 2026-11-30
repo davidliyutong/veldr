@@ -4,6 +4,7 @@ import { Check, Copy } from 'lucide-react';
 import { t } from '../../i18n';
 import type { PickerItem } from '../../components/Picker';
 import type { MachineState } from '../../lib/machine';
+import { useClosable } from '../../dialogClose';
 
 /** Whether a keyboard event is part of an active IME composition. */
 export function isComposing(e: React.KeyboardEvent): boolean {
@@ -13,6 +14,8 @@ export function isComposing(e: React.KeyboardEvent): boolean {
 /** Backdrop ref + mousedown handler for Vault dialogs: closes on direct
  * backdrop press unless that same press dismissed an open Picker popover. */
 export function useBackdropDismiss(onDone: () => void) {
+  // Close (Cmd+W) closes it too.
+  useClosable(onDone);
   const backdrop = useRef<HTMLDivElement>(null);
   const suppress = useRef(false);
   useEffect(() => {

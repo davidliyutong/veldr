@@ -8,11 +8,11 @@ A machine's terminal core ([21](21-terminal-core.md)) does not outlive a reboot,
 
 Goals: every workspace and tab back, each terminal a shell in its directory; a resumable agent back in its pane and session; nothing from the layout document run as a command; several pages restore a machine once.
 
-Non-goals: restarting other programs, shell history or environment; restoring from a read-only page; the screen's output ([36](36-terminal-history.md)).
+Non-goals: restarting other programs, shell history or environment; restoring from a viewer's page; the screen's output ([36](36-terminal-history.md)).
 
 ## Design
 
-`web/src/restore.ts` holds the rules over the layout; `TermModel` (`web/src/state/terms.ts`) applies them. Read-only pages restore nothing.
+`web/src/restore.ts` holds the rules over the layout; `TermModel` (`web/src/state/terms.ts`) applies them. Viewers' pages (below `operate`) restore nothing.
 
 **Terminals.** The page starts every terminal with `keep: true`, so herdr-core itself restarts its shell; the leaf is kept meanwhile (`keptWhileRestarting`) and open panes reattach ([26](26-web-terminals.md)). A terminal that finished because its core or machine ended (`endedWithCore`), or has no record because the core started empty (`missingOnEmptyCore`), keeps its pane: a writing page starts a replacement shell in its directory, puts its address in the leaf (`replaceTerminal`) with a versioned `doc.set`, then removes the old record; a page whose write lost ends its replacement, so pages converge on one. A disabled machine keeps its layout; re-enabling it starts its terminal core again (`Backend.resetStopped`).
 
@@ -37,7 +37,7 @@ Non-goals: restarting other programs, shell history or environment; restoring fr
 
 ## Security
 
-Any writing client of the machine can write the layout document. The page takes from it only an agent id, which selects the registry's fixed commands, and a session id, which reaches a command only as a lower-case UUID the machine confirmed for the terminal's directory. A replacement starts the machine's shell (no `argv`) in the directory the core recorded. Read-only pages are refused the methods involved ([SECURITY.md](../../SECURITY.md), terminals restored from the layout).
+Any writing client of the machine can write the layout document. The page takes from it only an agent id, which selects the registry's fixed commands, and a session id, which reaches a command only as a lower-case UUID the machine confirmed for the terminal's directory. A replacement starts the machine's shell (no `argv`) in the directory the core recorded. Viewers are refused the methods involved ([SECURITY.md](../../SECURITY.md), terminals restored from the layout).
 
 ## Testing
 

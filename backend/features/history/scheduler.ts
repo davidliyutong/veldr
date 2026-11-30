@@ -7,7 +7,7 @@
 // was turned off while the hub was down, or in the settings file). A
 // failed clear is asked again later, waiting twice as long after each
 // failure up to clearRetryMaxMs, and at once when the machine connects
-// again. Nothing is asked of a machine while the hub is read-only.
+// again.
 import type { HistoryCaptureParams } from '#shared/proto/agentproto/index.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
@@ -52,7 +52,6 @@ export interface SchedulerOptions {
    * switches it. */
   enabled: () => boolean;
   switchKey: string;
-  readOnly: () => boolean;
   audit: Audit;
   logger: Logger;
   now?: () => number;
@@ -221,7 +220,6 @@ export class Scheduler {
    * again is asked for its pending clear at once. */
   step(signal: AbortSignal): number | undefined {
     const ms = this.o.ready();
-    const readOnly = this.o.readOnly();
     const now = this.now();
     const connected = new Set<string>();
     let due: number | undefined;
@@ -231,7 +229,7 @@ export class Scheduler {
       this.observe(m, keeps);
       const clearing = this.clearing.has(m);
       if (clearing && !this.connected.has(m) && !this.busy.has(m)) this.next.delete(m);
-      if (readOnly || this.busy.has(m) || (!clearing && !keeps)) continue;
+      if (this.busy.has(m) || (!clearing && !keeps)) continue;
       const next = this.next.get(m);
       if (next !== undefined && now < next) {
         due = due === undefined ? next : Math.min(due, next);

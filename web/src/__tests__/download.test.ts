@@ -93,7 +93,7 @@ beforeEach(() => {
   sent.length = 0;
   link.connected = true;
   store.useStore.setState({
-    readOnly: false,
+    viewOnly: false,
     toasts: [],
     machines: {
       local: { id: 'local', label: 'Mac', kind: 'local', session: 'default', enabled: true, status: 'ready', updated_at: 0 },
@@ -190,13 +190,22 @@ describe('download chooser', () => {
     const { host } = await render('/home/u/proj');
     act(() => host.querySelector<HTMLButtonElement>('button.download-name')!.click());
     await flush();
-    expect(host.querySelector('.download-path')?.textContent).toBe('/home/u/proj/src');
+    const crumbs = () => [...host.querySelectorAll('.path-bar-crumb')].map((b) => b.getAttribute('title'));
+    expect(crumbs().at(-1)).toBe('/home/u/proj/src');
     expect(rows(host)).toEqual(['main.go5 B']);
-    act(() => host.querySelector<HTMLButtonElement>('.download-path button')!.click());
+    // Up, from the bar and from the list's key (⌘↑ on macOS, Alt+↑ elsewhere).
+    act(() => host.querySelector<HTMLButtonElement>('.path-bar-up')!.click());
     await flush();
-    act(() => host.querySelector<HTMLButtonElement>('.download-path button')!.click());
+    expect(crumbs().at(-1)).toBe('/home/u/proj');
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+    act(
+      () =>
+        void host
+          .querySelector('.download-list')!
+          .dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, ...(mac ? { metaKey: true } : { altKey: true }) })),
+    );
     await flush();
-    expect(host.querySelector('.download-path')?.textContent).toBe('/home/u');
+    expect(crumbs().at(-1)).toBe('/home/u');
     act(() => host.querySelector<HTMLInputElement>('.download-all input')!.click());
     act(() => button(host, 'Download').click());
     expect(clicked.map(query)).toEqual([['/home/u/proj']]);

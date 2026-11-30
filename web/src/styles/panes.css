@@ -125,6 +125,10 @@
   background: var(--bg);
   min-height: 100%;
 }
+.dir-list > .path-bar {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+}
 .dir-entry {
   display: flex;
   gap: 8px;

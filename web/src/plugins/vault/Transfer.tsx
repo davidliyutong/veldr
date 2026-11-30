@@ -22,6 +22,7 @@ import {
 } from './api';
 import { StrengthBar, chars, noManager } from './fields';
 import { MAX_FILE, MIN_FILE_PASSPHRASE, closeVaultDialog, exportFileName, saveFile, useVaultDialog } from './dialogs';
+import { useClosable } from '../../dialogClose';
 import './vault.css';
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -35,6 +36,7 @@ function namedError(e: unknown): string {
 /** The open dialog, drawn over the page (a status item of the plugin). */
 export function VaultDialogs() {
   const dialog = useVaultDialog((s) => s.dialog);
+  useClosable(closeVaultDialog, !!dialog);
   if (!dialog) return null;
   return dialog.kind === 'export' ? <ExportDialog names={dialog.names} /> : <ImportDialog />;
 }
@@ -84,7 +86,7 @@ function VaultPassphrase({ value, onChange, label }: { value: string; onChange(v
 /** Exporting the variables named (or all) into an encrypted file. */
 function ExportDialog({ names }: { names?: string[] }) {
   const variables = useVault((s) => s.variables);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   useEffect(() => {
     if (!useVault.getState().status) void loadVault();
   }, []);
@@ -114,7 +116,7 @@ function ExportDialog({ names }: { names?: string[] }) {
       setBusy(false);
     }
   };
-  const ready = chosen.length > 0 && !!pass && chars(filePass) >= MIN_FILE_PASSPHRASE && !!repeat && !readOnly;
+  const ready = chosen.length > 0 && !!pass && chars(filePass) >= MIN_FILE_PASSPHRASE && !!repeat && !viewOnly;
   return (
     <Modal title={t('vault.export.title')} onSubmit={() => void submit()}>
       <div className="dialog-body vault-fields">
@@ -149,7 +151,7 @@ function ExportDialog({ names }: { names?: string[] }) {
           <input className="input" type="password" {...noManager} value={repeat} onChange={(e) => setRepeat(e.target.value)} />
         </label>
         <p className="vault-hint">{t('vault.export.warning')}</p>
-        {readOnly && <div className="callout">{t('vault.readOnly')}</div>}
+        {viewOnly && <div className="callout">{t('vault.viewOnly')}</div>}
         {err && <div className="callout error">{err}</div>}
       </div>
       <div className="dialog-actions">
@@ -188,7 +190,7 @@ function defaultAction(v: ImportVariable): ImportAction {
  * what it holds (without values), a choice per variable, then one write. */
 function ImportDialog() {
   const machines = useStore((s) => s.machines);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const session = useVault((s) => s.session);
   const variables = useVault((s) => s.variables);
   useEffect(() => {
@@ -276,7 +278,7 @@ function ImportDialog() {
             <input className="input" type="password" {...noManager} value={filePass} onChange={(e) => setFilePass(e.target.value)} />
           </label>
           {!session && <VaultPassphrase label={t('vault.import.passphrase')} value={pass} onChange={setPass} />}
-          {readOnly && <div className="callout">{t('vault.readOnly')}</div>}
+          {viewOnly && <div className="callout">{t('vault.viewOnly')}</div>}
           {err && <div className="callout error">{err}</div>}
         </div>
         <div className="dialog-actions">
@@ -284,7 +286,7 @@ function ImportDialog() {
           <button type="button" onClick={closeVaultDialog}>
             {t('dialog.cancel')}
           </button>
-          <button className="primary" type="submit" disabled={busy || !file || !filePass || (!session && !pass) || readOnly}>
+          <button className="primary" type="submit" disabled={busy || !file || !filePass || (!session && !pass) || viewOnly}>
             {t('vault.import.read')}
           </button>
         </div>
@@ -372,7 +374,7 @@ function ImportDialog() {
         <button type="button" onClick={closeVaultDialog}>
           {t('dialog.cancel')}
         </button>
-        <button className="primary" type="submit" disabled={busy || !count || !valid || readOnly}>
+        <button className="primary" type="submit" disabled={busy || !count || !valid || viewOnly}>
           <FileUp /> {t('vault.import.button', { n: count })}
         </button>
       </div>

@@ -27,6 +27,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -45,14 +46,17 @@ import { dialNode } from './local.ts';
 import { ownFile, Release, SUMS, type ReleaseOptions } from './release.ts';
 import type { Session } from './session.ts';
 import {
+  BUILDS_SCRIPT,
   DownloadFailures,
   PROBE_SCRIPT,
   checkRuntimeRuns,
   counted,
   dialSSH,
   installScript,
+  parseBuilds,
   parseProbe,
   setMachineDownloadLimit,
+  type Installs,
   type SSHOptions,
 } from './ssh.ts';
 
@@ -346,7 +350,81 @@ test('an upload reports the bytes ssh has read, ending with all of them', async 
   expect(sent).toEqual([30_000, 60_000, 90_000, 100_000]);
 });
 
+test.skipIf(!supported)("a machine's builds, newest first, by their directories; nothing else is one", () => {
+  const home = mkdtempSync(join(work, 'b'));
+  const agents = join(home, AGENT_DIR);
+  const at = (name: string, mtime: number, exe = true) => {
+    mkdirSync(join(agents, name), { recursive: true });
+    if (exe) writeFileSync(join(agents, name, HUB_BIN), '', { mode: 0o700 });
+    utimesSync(join(agents, name), mtime, mtime);
+  };
+  at('aaaaaaaaaaaaaaaa', 1000);
+  at('bbbbbbbbbbbbbbbb', 3000);
+  at('cccccccccccccccc', 2000);
+  at('dddddddddddddddd', 4000, false);
+  const r = spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+  expect(r.status).toBe(0);
+  expect(parseBuilds(r.stdout)).toEqual(['bbbbbbbbbbbbbbbb', 'cccccccccccccccc', 'aaaaaaaaaaaaaaaa']);
+  // A name that would be a command's, not a build's, is none.
+  expect(parseBuilds('@build=$(touch x)\n@build=..\n@build=v1.2-x\nmotd\n')).toEqual(['v1.2-x']);
+  expect(spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: join(home, 'none'), PATH: '/usr/bin:/bin' } }).status).toBe(0);
+});
+
 extendedDescribe.skipIf(!supported)('the TypeScript build over ssh', () => {
+  test('a machine with an older build is reached through it at once; this build is installed behind it, and the next dial reaches it', async () => {
+    reset();
+    const home = machine();
+    // The older build: this executable under another version.
+    const older = join(home, AGENT_DIR, '0123456789abcdef');
+    mkdirSync(older, { recursive: true });
+    writeFileSync(join(older, HUB_BIN), exe, { mode: 0o700 });
+    const b = build();
+    const steps: string[] = [];
+    const installs: Installs = new Map();
+    const first = await dialSSH(options(b, { installs, progress: (d) => void steps.push(d.step) }));
+    try {
+      expect(steps).toEqual(['probe', 'start']);
+      expect(first.upgraded).toBeDefined();
+      expect((await first.session.request({ op: Op.Hello })).ok).toBe(true);
+      expect(saw(b, 'reached through its build 0123456789abcdef')).toBe(true);
+      // Dialed again meanwhile: the same install.
+      const second = await dialSSH(options(b, { installs }));
+      expect(installs.size).toBe(1);
+      second.session.close();
+      await first.upgraded;
+      expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
+      expect(saw(b, 'is in place; the machine moves to it')).toBe(true);
+      expect(installs.size).toBe(0);
+    } finally {
+      first.session.close();
+    }
+    const again = await dialSSH(options(b, { installs }));
+    expect(again.upgraded).toBeUndefined();
+    expect((await again.session.request({ op: Op.Hello })).ok).toBe(true);
+    again.session.close();
+    expect(b.logs.filter((l) => l.includes('downloads its build'))).toHaveLength(1);
+  }, 120_000);
+
+  test('an older build that does not answer: this one is installed first, as without one', async () => {
+    reset();
+    const home = machine();
+    const older = join(home, AGENT_DIR, 'fedcba9876543210');
+    mkdirSync(older, { recursive: true });
+    writeFileSync(join(older, HUB_BIN), '#!/bin/sh\necho broken >&2\nexit 1\n', { mode: 0o700 });
+    const b = build();
+    const steps: string[] = [];
+    const { session, upgraded } = await dialSSH(options(b, { progress: (d) => void steps.push(d.step) }));
+    try {
+      expect(upgraded).toBeUndefined();
+      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
+      expect(saw(b, 'its build fedcba9876543210 did not answer')).toBe(true);
+      expect([...new Set(steps)]).toEqual(['probe', 'start', 'download']);
+      expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
+    } finally {
+      session.close();
+    }
+  }, 120_000);
+
   test("the hub fetches the manifest, the machine downloads the release's archive and checks it; nothing is uploaded; its node answers", async () => {
     reset();
     const home = machine();

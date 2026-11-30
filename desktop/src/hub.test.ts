@@ -24,6 +24,7 @@ import {
   isChannelId,
   nodeInstance,
   stdioChild,
+  userHome,
   verifyKey,
   type HubChild,
   type HubSpawner,
@@ -44,6 +45,18 @@ test('development is isolated; packaged mode has its own instance', () => {
   // hubs; a development instance keeps its own.
   assert.equal(nodeInstance('desktop'), '');
   assert.equal(nodeInstance('dev'), 'dev');
+});
+
+test('userHome honors absolute $HOME (%USERPROFILE% on Windows) and falls back otherwise', () => {
+  for (const p of ['darwin', 'linux'] as const) {
+    assert.equal(userHome({ HOME: '/tmp/isolated' }, '/Users/real', p), '/tmp/isolated');
+    assert.equal(userHome({ HOME: '' }, '/Users/real', p), '/Users/real');
+    assert.equal(userHome({ HOME: 'relative/home' }, '/Users/real', p), '/Users/real');
+    assert.equal(userHome({}, '/Users/real', p), '/Users/real');
+  }
+  assert.equal(userHome({ USERPROFILE: 'C:\\Users\\isolated' }, 'C:\\Users\\real', 'win32'), 'C:\\Users\\isolated');
+  assert.equal(userHome({ USERPROFILE: 'relative' }, 'C:\\Users\\real', 'win32'), 'C:\\Users\\real');
+  assert.equal(userHome({ HOME: '/tmp/ignored' }, 'C:\\Users\\real', 'win32'), 'C:\\Users\\real');
 });
 
 test('PATH gains the usual installations on macOS and Linux; Windows keeps its own; foreign Bun vars are stripped', () => {

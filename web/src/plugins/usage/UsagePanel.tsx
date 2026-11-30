@@ -13,6 +13,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../../state/store';
 import { setSetting, useSettings } from '../../settings';
 import { t } from '../../i18n';
+import { usePluginOn } from '../registry';
 import {
   type Metric,
   accountCollapseKey,
@@ -135,7 +136,10 @@ export function UsagePanel() {
       <Tiles providers={providers} accounts={accounts} cost={cost} shown={shown} now={now} />
       <Meta now={now} />
       {shown === 'overview' ? (
-        <Overview accounts={accounts} cost={cost} now={now} />
+        <>
+          <Overview accounts={accounts} cost={cost} now={now} />
+          <AiUsageSummary />
+        </>
       ) : (
         <Provider key={shown} provider={shown} accounts={accounts.filter((a) => a.provider === shown)} cost={cost} now={now} />
       )}
@@ -244,7 +248,7 @@ const REFRESH_MODES = ['adaptive', 'manual', '1', '2', '5', '15', '30', '60'] as
 function Meta({ now }: { now: number }) {
   const snapshot = useUsage((s) => s.snapshot);
   const remaining = useUsage((s) => s.remaining);
-  const readOnly = useSettings((s) => s.readOnly);
+  const viewOnly = useSettings((s) => s.viewOnly);
   const mode = useSettings((s) => String(s.values['usage.refresh']?.value ?? snapshot?.refresh ?? 'adaptive'));
   const [error, setError] = useState<string>();
   const refresh = async () => {
@@ -280,7 +284,7 @@ function Meta({ now }: { now: number }) {
           title={t('usage.interval')}
           aria-label={t('usage.interval')}
           value={mode}
-          disabled={readOnly}
+          disabled={viewOnly}
           onChange={(e) => {
             void setSetting('usage.refresh', e.target.value).then((err) => err && setError(err));
           }}
@@ -295,7 +299,7 @@ function Meta({ now }: { now: number }) {
           className="icon sm usage-refresh"
           title={t('usage.refresh')}
           aria-label={t('usage.refresh')}
-          disabled={readOnly || snapshot?.polling}
+          disabled={viewOnly || snapshot?.polling}
           onClick={() => void refresh()}
         >
           <RefreshCw className={snapshot?.polling ? 'spin' : ''} />
@@ -310,9 +314,9 @@ function Meta({ now }: { now: number }) {
 
 function Overview({ accounts, cost, now }: { accounts: UsageAccount[]; cost?: CostReport; now: number }) {
   const snapshot = useUsage((s) => s.snapshot);
-  const readOnly = useSettings((s) => s.readOnly);
+  const viewOnly = useSettings((s) => s.viewOnly);
   const deepseekOn = useSettings((s) => s.values['usage.providers.deepseek']?.value !== false);
-  const noDeepseek = deepseekOn && !readOnly && !accounts.some((a) => a.provider === 'deepseek');
+  const noDeepseek = deepseekOn && !viewOnly && !accounts.some((a) => a.provider === 'deepseek');
   const rows = useMemo(() => previewAccounts(accounts, now, cost), [accounts, now, cost]);
   const shared = useMemo(() => new Set(rows.map((a) => a.provider).filter((p, i, all) => all.indexOf(p) !== i)), [rows]);
   return (
@@ -407,7 +411,7 @@ function AccountRow({
 // ---- a service ----
 
 function Provider({ provider, accounts, cost, now }: { provider: string; accounts: UsageAccount[]; cost?: CostReport; now: number }) {
-  const readOnly = useSettings((s) => s.readOnly);
+  const viewOnly = useSettings((s) => s.viewOnly);
   const merged = mergeProviderAccounts(accounts, provider, now, cost);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>(() => loadCollapsedAccounts());
   const toggleAccount = (accountKey: string) => {
@@ -437,7 +441,7 @@ function Provider({ provider, accounts, cost, now }: { provider: string; account
         );
       })}
       <ProviderSpend provider={provider} />
-      {provider === 'deepseek' && !readOnly && <DeepseekKey />}
+      {provider === 'deepseek' && !viewOnly && <DeepseekKey />}
     </div>
   );
 }
@@ -1282,6 +1286,65 @@ function DeepseekKey() {
         <button onClick={() => void save('')}>{t('usage.deepseek.remove')}</button>
       </div>
       {msg && <p className="usage-footnote">{msg}</p>}
+    </section>
+  );
+}
+
+/** Compact 30-day Hub AI Assistant usage summary shown in Overview while
+ * plugins.ai.enabled is on (fetches /api/p/ai/usage directly, zero import from plugins/ai). */
+function AiUsageSummary() {
+  const aiOn = usePluginOn('ai');
+  const [summary, setSummary] = useState<{ requests: number; tokens: number; costUsdMicros: number; cacheHits: number }>();
+  useEffect(() => {
+    if (!aiOn) {
+      setSummary(undefined);
+      return;
+    }
+    const ac = new AbortController();
+    void fetch('/api/p/ai/usage?range=30d', { signal: ac.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          j: {
+            totals?: { requests?: number; inputTokens?: number; outputTokens?: number; costUsdMicros?: number; cacheHits?: number };
+          } | null,
+        ) => {
+          const tot = j?.totals;
+          if (!tot || !tot.requests) return;
+          setSummary({
+            requests: tot.requests,
+            tokens: (tot.inputTokens ?? 0) + (tot.outputTokens ?? 0),
+            costUsdMicros: tot.costUsdMicros ?? 0,
+            cacheHits: tot.cacheHits ?? 0,
+          });
+        },
+      )
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [aiOn]);
+  if (!aiOn || !summary) return null;
+  return (
+    <section className="usage-card" data-ai-usage-summary="">
+      <div className="usage-card-line">
+        <span className="usage-heading">{t('ai.usage.panelTitle')}</span>
+        <span className="spacer" />
+        <button type="button" className="link" onClick={() => useStore.getState().openSettings({ page: 'ai' })}>
+          {t('ai.usage.openSettings')}
+        </button>
+      </div>
+      <div className="usage-card-line small">
+        <span>
+          {t('ai.usage.requests')}: <b>{summary.requests}</b>
+        </span>
+        <span className="spacer" />
+        <span>
+          {t('ai.usage.tokens')}: <b>{tokens(summary.tokens)}</b>
+        </span>
+        <span className="spacer" />
+        <span>
+          {t('ai.usage.cost')}: <b>{money(summary.costUsdMicros / 1_000_000)}</b>
+        </span>
+      </div>
     </section>
   );
 }

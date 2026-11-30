@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import type { Level } from '#kernel/access/index.ts';
 import { channelPair, CloseCode, type ChannelOpen, type Message } from '#kernel/channel.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { Registry } from '#kernel/machines/registry.ts';
@@ -38,43 +39,43 @@ function fixture(o: Partial<MachinesFeatureOptions> = {}) {
   const forgotten: string[] = [];
   const forgetter = defineFeature({ id: 'forget', toggle: false, setup: (ctx) => ctx.onForget((id) => void forgotten.push(id)) });
   const opts: MachinesFeatureOptions = { home: () => '', controlDir: '', ...o };
-  const hub = (readOnly = false) => testHub({ features: [machinesFeature(opts), forgetter], machines, readOnly });
+  const hub = (level: Level = 'admin') => testHub({ features: [machinesFeature(opts), forgetter], machines, level });
   const rw = hub();
   return {
     path,
     machines,
     rw,
-    ro: () => hub(true),
+    viewer: () => hub('view'),
     forgotten,
     stored: () => Registry.open(path).specs(),
     audited: () => rw.audit.text(),
   };
 }
 
-type Case = [readOnly: boolean, method: string, path: string, body: string | undefined, status: number, want: string];
+type Case = [asViewer: boolean, method: string, path: string, body: string | undefined, status: number, want: string];
 
 async function run(f: ReturnType<typeof fixture>, cases: Case[]) {
-  const ro = f.ro();
-  for (const [readOnly, method, path, body, status, want] of cases) {
-    const res = await (readOnly ? ro : f.rw).request(method, path, { body });
+  const viewer = f.viewer();
+  for (const [asViewer, method, path, body, status, want] of cases) {
+    const res = await (asViewer ? viewer : f.rw).request(method, path, { body });
     const text = await res.text();
-    expect([method, path, body, readOnly, res.status, text.includes(want) ? want : text]).toEqual([
+    expect([method, path, body, asViewer, res.status, text.includes(want) ? want : text]).toEqual([
       method,
       path,
       body,
-      readOnly,
+      asViewer,
       status,
       want,
     ]);
   }
 }
 
-const READ_ONLY = '"error":"read_only"';
+const FORBIDDEN = '"error":"forbidden"';
 
 describe('machines API', () => {
   // Adding stores an SSH machine and adds it to the running hub; targets
   // that would read as options, odd labels, a target the hub has and
-  // read-only browsers are refused.
+  // viewers are refused.
   test('add', async () => {
     const f = fixture();
     await run(f, [
@@ -92,7 +93,7 @@ describe('machines API', () => {
       [false, 'POST', '/api/machines', '{"target":1}', 400, '"error":"invalid"'],
       [false, 'POST', '/api/machines', '{"target":"u@gpu"}', 409, 'machine_exists'],
       [false, 'POST', '/api/machines', '{"target":"extra"}', 409, 'machine_exists'],
-      [true, 'POST', '/api/machines', '{"target":"box"}', 403, READ_ONLY],
+      [true, 'POST', '/api/machines', '{"target":"box"}', 403, FORBIDDEN],
       [false, 'GET', '/api/machines/add?target=box', undefined, 404, 'not_found'],
       [false, 'POST', '/api/machines/refresh', '', 404, 'not_found'],
     ]);
@@ -122,14 +123,14 @@ describe('machines API', () => {
       `"machine":"${st.id}"`,
     ])
       expect(text).toContain(want);
-    // Read-only refusals and requests that never reached the route are not
+    // A viewer's refusals and requests that never reached the route are not
     // audited as its event.
     expect(f.rw.audit.records().filter((r) => r.event === 'machine.add').length).toBe(14 + 6);
   });
 
   // Renaming changes the label at once; it is stored for stored machines
   // and kept for this run for --ssh ones. Empty, odd or taken labels and
-  // read-only browsers are refused.
+  // viewers are refused.
   test('rename', async () => {
     const f = fixture();
     await run(f, [
@@ -139,7 +140,7 @@ describe('machines API', () => {
       [false, 'PUT', '/api/m/gpu/label', '{}', 400, 'invalid'],
       [false, 'PUT', '/api/m/gpu/label', '{"label":"extra"}', 409, 'label_taken'],
       [false, 'PUT', '/api/m/nope/label', '{"label":"x"}', 404, '"error":"unknown"'],
-      [true, 'PUT', '/api/m/gpu/label', '{"label":"x"}', 403, READ_ONLY],
+      [true, 'PUT', '/api/m/gpu/label', '{"label":"x"}', 403, FORBIDDEN],
     ]);
     const res = await f.rw.request('PUT', '/api/m/gpu/label', { body: '{"label":" -GPU box "}' });
     expect([res.status, ((await res.json()) as State).label, f.machines.get('gpu')!.label]).toEqual([200, '-GPU box', '-GPU box']);
@@ -151,6 +152,47 @@ describe('machines API', () => {
     for (const want of ['"event":"machine.rename"', '"from":"gpu"', '"label":"-GPU box"']) expect(f.audited()).toContain(want);
   });
 
+  // Replacing a target generates a fresh id at the same position in order,
+  // forgets the old id in every feature (vault grants, caches), keeps custom
+  // labels (and updates default ones), stores stored machines atomically and
+  // leaves --ssh machines out of the file; unchanged targets are no-ops.
+  test('replace target', async () => {
+    const f = fixture();
+    await run(f, [
+      [false, 'PUT', '/api/m/gpu/target', '{"target":"-oProxyCommand=x"}', 400, '"error":"invalid_target"'],
+      [false, 'PUT', '/api/m/gpu/target', '{"target":""}', 400, '"error":"invalid_target"'],
+      [false, 'PUT', '/api/m/gpu/target', '{}', 400, 'invalid'],
+      [false, 'PUT', '/api/m/gpu/target', '{"target":"extra"}', 409, 'machine_exists'],
+      [false, 'PUT', '/api/m/local/target', '{"target":"u@box"}', 400, '"error":"local"'],
+      [false, 'PUT', '/api/m/nope/target', '{"target":"u@box"}', 404, '"error":"unknown"'],
+      [true, 'PUT', '/api/m/gpu/target', '{"target":"u@box"}', 403, FORBIDDEN],
+    ]);
+
+    // Same target: returns the existing machine without replacing or forgetting.
+    let res = await f.rw.request('PUT', '/api/m/gpu/target', { body: '{"target":" u@gpu "}' });
+    let st = (await res.json()) as State;
+    expect([res.status, st.id, st.target, f.forgotten.length]).toEqual([200, 'gpu', 'u@gpu', 0]);
+
+    // Rename gpu first to verify a custom label is kept, then replace its target.
+    await f.rw.request('PUT', '/api/m/gpu/label', { body: '{"label":"My GPU"}' });
+    res = await f.rw.request('PUT', '/api/m/gpu/target', { body: '{"target":" u@gpu2 "}' });
+    st = (await res.json()) as State;
+    expect([res.status, st.label, st.target, st.kind, st.enabled, st.id.length]).toEqual([200, 'My GPU', 'u@gpu2', 'ssh', true, 16]);
+    expect(st.id).not.toBe('gpu');
+    expect(f.machines.get('gpu')).toBeUndefined();
+    expect(f.machines.states().map((s) => s.id)).toEqual([LOCAL_ID, st.id, 'extra']);
+    expect(f.forgotten).toEqual(['gpu']);
+    expect(f.stored()).toEqual([{ id: st.id, label: 'My GPU', kind: 'ssh', target: 'u@gpu2', enabled: true }]);
+    for (const want of ['"event":"machine.replace"', '"from":"u@gpu"', '"target":"u@gpu2"', `"next":"${st.id}"`])
+      expect(f.audited()).toContain(want);
+
+    // An --ssh machine (not stored) replaces in memory without writing to the file.
+    res = await f.rw.request('PUT', '/api/m/extra/target', { body: '{"target":"u@extra2"}' });
+    const extra2 = (await res.json()) as State;
+    expect([res.status, extra2.label, extra2.target, f.stored().length]).toEqual([200, 'u@extra2', 'u@extra2', 1]);
+    expect(f.forgotten).toEqual(['gpu', 'extra']);
+  });
+
   // Ordering names every machine once; the order is stored, and a hub
   // that starts over the machines file lists them in it.
   test('order', async () => {
@@ -160,7 +202,7 @@ describe('machines API', () => {
       [false, 'PUT', '/api/machines/order', '{"order":["gpu","local"]}', 400, 'invalid'],
       [false, 'PUT', '/api/machines/order', '{"order":["gpu","gpu","local"]}', 400, 'invalid'],
       [false, 'PUT', '/api/machines/order', '{"order":["gpu","nope","local"]}', 400, 'invalid'],
-      [true, 'PUT', '/api/machines/order', '{"order":["gpu","extra","local"]}', 403, READ_ONLY],
+      [true, 'PUT', '/api/machines/order', '{"order":["gpu","extra","local"]}', 403, FORBIDDEN],
     ]);
     const res = await f.rw.request('PUT', '/api/machines/order', { body: '{"order":["gpu","extra","local"]}' });
     expect(res.status).toBe(200);
@@ -178,7 +220,7 @@ describe('machines API', () => {
     await run(f, [
       [false, 'DELETE', '/api/m/local', undefined, 400, '"error":"local"'],
       [false, 'DELETE', '/api/m/nope', undefined, 404, '"error":"unknown"'],
-      [true, 'DELETE', '/api/m/gpu', undefined, 403, READ_ONLY],
+      [true, 'DELETE', '/api/m/gpu', undefined, 403, FORBIDDEN],
     ]);
     let res = await f.rw.request('DELETE', '/api/m/gpu');
     expect([res.status, await res.json(), f.machines.get('gpu'), f.stored().length]).toEqual([200, { removed: 'gpu' }, undefined, 0]);
@@ -188,12 +230,12 @@ describe('machines API', () => {
     for (const want of ['"event":"machine.remove"', '"target":"u@gpu"']) expect(f.audited()).toContain(want);
   });
 
-  // Enabling and disabling is a mutation: refused in read-only mode,
+  // Enabling and disabling is a mutation: refused for a viewer,
   // checked, audited and stored.
   test('enabled', async () => {
     const f = fixture();
     await run(f, [
-      [true, 'PUT', '/api/m/gpu/enabled', '{"enabled":false}', 403, READ_ONLY],
+      [true, 'PUT', '/api/m/gpu/enabled', '{"enabled":false}', 403, FORBIDDEN],
       [false, 'PUT', '/api/m/nope/enabled', '{"enabled":false}', 404, '"error":"unknown"'],
       [false, 'PUT', '/api/m/gpu/enabled', '{}', 400, 'invalid'],
       [false, 'PUT', '/api/m/gpu/enabled', '{"enabled":"no"}', 400, 'invalid'],
@@ -254,41 +296,56 @@ describe('machines API', () => {
   });
 
   // A file that cannot be written fails the change with save, and the
-  // machines stay as they were.
-  test.skipIf(process.platform === 'win32')('a failed save', async () => {
+  // machines stay as they were. (Root writes into a read-only directory.)
+  test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('a failed save', async () => {
     const f = fixture();
-    // A directory where the file goes: every write of it fails.
-    const { rmSync } = await import('node:fs');
-    rmSync(f.path);
-    mkdirSync(join(f.path, 'x'), { recursive: true });
-    for (const [method, path, body] of [
-      ['POST', '/api/machines', '{"target":"new"}'],
-      ['PUT', '/api/m/gpu/label', '{"label":"G"}'],
-      ['PUT', '/api/m/gpu/enabled', '{"enabled":false}'],
-      ['PUT', '/api/machines/order', '{"order":["gpu","extra","local"]}'],
-      ['DELETE', '/api/m/gpu', undefined],
-    ] as const) {
-      const res = await f.rw.request(method, path, { body });
-      expect([method, path, res.status, ((await res.json()) as { error: string }).error]).toEqual([method, path, 500, 'save']);
+    // A directory that takes no new file: the file is written beside it
+    // and renamed into place, so every write of it fails.
+    const { chmodSync } = await import('node:fs');
+    chmodSync(dirname(f.path), 0o500);
+    try {
+      for (const [method, path, body] of [
+        ['POST', '/api/machines', '{"target":"new"}'],
+        ['PUT', '/api/m/gpu/label', '{"label":"G"}'],
+        ['PUT', '/api/m/gpu/target', '{"target":"u@gpu2"}'],
+        ['PUT', '/api/m/gpu/enabled', '{"enabled":false}'],
+        ['PUT', '/api/machines/order', '{"order":["gpu","extra","local"]}'],
+        ['DELETE', '/api/m/gpu', undefined],
+      ] as const) {
+        const res = await f.rw.request(method, path, { body });
+        expect([method, path, res.status, ((await res.json()) as { error: string }).error]).toEqual([method, path, 500, 'save']);
+      }
+      expect(f.machines.states().map((s) => [s.id, s.label, s.enabled])).toEqual([
+        [LOCAL_ID, 'local', true],
+        ['gpu', 'gpu', true],
+        ['extra', 'extra', true],
+      ]);
+    } finally {
+      chmodSync(dirname(f.path), 0o700);
     }
-    expect(f.machines.states().map((s) => [s.id, s.label, s.enabled])).toEqual([
-      [LOCAL_ID, 'local', true],
-      ['gpu', 'gpu', true],
-      ['extra', 'extra', true],
-    ]);
+  });
+
+  // A file changed on disk (by hand) refuses changes rather than being
+  // written over (machines_changed); the hub takes it when it starts again.
+  test('a file changed on disk', async () => {
+    const f = fixture();
+    writeFileSync(f.path, readFileSync(f.path, 'utf8') + '\n');
+    const res = await f.rw.request('PUT', '/api/m/gpu/label', { body: '{"label":"G"}' });
+    expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([409, 'machines_changed']);
+    expect(f.machines.get('gpu')!.label).toBe('gpu');
   });
 
   test('list and perf', async () => {
     const f = fixture();
-    const ro = f.ro();
-    const list = (await (await ro.request('GET', '/api/machines')).json()) as State[];
+    const viewer = f.viewer();
+    const list = (await (await viewer.request('GET', '/api/machines')).json()) as State[];
     expect(list.map((s) => [s.id, s.kind, s.status])).toEqual([
       [LOCAL_ID, 'local', 'connecting'],
       ['gpu', 'ssh', 'connecting'],
       ['extra', 'ssh', 'connecting'],
     ]);
-    // The hub process's use of the system, also for read-only clients.
-    const res = await ro.request('GET', '/api/perf', { host: 'localhost:7780' });
+    // The hub process's use of the system, also for viewers.
+    const res = await viewer.request('GET', '/api/perf', { host: 'localhost:7780' });
     const u = (await res.json()) as Record<string, number>;
     expect(res.status).toBe(200);
     expect(Object.keys(u).sort()).toEqual(['cpu_ms', 'cpus', 'goroutines', 'memory', 'uptime_ms']);
@@ -302,15 +359,15 @@ describe('machines API', () => {
 });
 
 // Every route that changes something, taken from the hub's own route
-// table: a request from another site is refused, and so is the request in
-// read-only mode. A route added without mutating or writable fails here.
+// table: a request from another site is refused, and so is a viewer's. A
+// route added without mutating or writable fails here.
 test('mutating routes are guarded', async () => {
   const machines = testMachines([localSpec(), sshSpec('x')]);
-  const make = (readOnly: boolean): TestHub =>
+  const make = (level: Level): TestHub =>
     testHub({
       features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl' })],
       machines,
-      readOnly,
+      level,
       guard: { allowedOrigins: ['https://ide.example.com'] },
     });
   const writableGET = [
@@ -319,7 +376,7 @@ test('mutating routes are guarded', async () => {
     // aliases: guarded as the changes are.
     'GET /api/ssh/hosts',
   ];
-  const { problems, checked } = await checkGuarded(make(false), make(true), { machine: 'x', writableGET });
+  const { problems, checked } = await checkGuarded(make('admin'), make('view'), { machine: 'x', writableGET });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual([
     'DELETE /api/m/:id',
@@ -328,13 +385,14 @@ test('mutating routes are guarded', async () => {
     'POST /api/machines',
     'PUT /api/m/:id/enabled',
     'PUT /api/m/:id/label',
+    'PUT /api/m/:id/target',
     'PUT /api/machines/order',
   ]);
 });
 
 // The Add Machine dialog's list of the hub host's ssh aliases: aliases
 // that are no machine's target yet, with their HostName and User only;
-// none from another site or in read-only mode, and an empty list without a
+// none from another site or for a viewer, and an empty list without a
 // configuration or a home.
 test('ssh hosts', async () => {
   const home = mkdtempSync(join(tmpdir(), 'home-'));
@@ -363,7 +421,7 @@ Host EXTRA2 other
   ]);
   expect(body).not.toContain('id_secret');
   expect((await get(f.rw, 'https://evil.example')).status).toBe(403);
-  res = await get(f.ro());
+  res = await get(f.viewer());
   const text = await res.text();
   expect([res.status, text.includes('lab')]).toEqual([403, false]);
   current = '';
@@ -507,7 +565,7 @@ describe('pages', () => {
     const connect = () => {
       const { a, b } = channelPair();
       const got: Array<Record<string, unknown>> = [];
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', readOnly: false, who: {} }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
       b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
       return { got, send: (m: object) => b.send(JSON.stringify(m)), close: () => b.close() };
     };
@@ -540,7 +598,7 @@ describe('pages', () => {
     expect(p1.got.at(-1)).toMatchObject({ t: 'machines', list: [{ id: LOCAL_ID }, { id: 'gpu' }, { target: 'new' }] });
   });
 
-  // A read-only page cannot make a machine reconnect: its retry is refused
+  // A viewer's page cannot make a machine reconnect: its retry is refused
   // and audited, and the machine keeps its session. A page that may wakes
   // a machine's wait.
   test('retry', async () => {
@@ -557,9 +615,9 @@ describe('pages', () => {
       wakes++;
       wake();
     };
-    const page = (readOnly: boolean) => {
+    const page = (viewer: boolean) => {
       const { a, b } = channelPair();
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', readOnly, who: { remote: '10.0.0.1' } }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
       b.adopt(() => ({ message: () => {} }));
       return (msg: object) => b.send(JSON.stringify(msg));
     };
@@ -573,5 +631,40 @@ describe('pages', () => {
     send({ t: 'retry', m: 'x' });
     await sleep(20);
     expect([wakes, m.live() === first]).toEqual([1, true]);
+  });
+
+  // A viewer's page cannot interrupt a machine's retries: its stop is refused
+  // and audited. A writable page stops automatic retries and parks the machine.
+  test('stop', async () => {
+    let dials = 0;
+    const machines = testMachines([sshSpec('x')], {
+      dial: async () => {
+        dials++;
+        throw new Error('connection refused');
+      },
+    });
+    const t = testHub({ features: [machinesFeature({ home: () => '', controlDir: '' })], machines });
+    stops.push(running(machines));
+    const m = machines.get('x')!;
+    await waitFor('auto-retrying', () => dials >= 1 && m.state().status === 'error' && m.state().retrying === true);
+    const page = (viewer: boolean) => {
+      const { a, b } = channelPair();
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
+      b.adopt(() => ({ message: () => {} }));
+      return (msg: object) => b.send(JSON.stringify(msg));
+    };
+    page(true)({ t: 'stop', m: 'x' });
+    await sleep(50);
+    expect(m.state().stopped).toBeUndefined();
+    expect(t.audit.records().find((r) => r.event === 'denied.stop')).toMatchObject({ machine: 'x', remote: '10.0.0.1' });
+
+    const send = page(false);
+    send({ t: 'stop', m: 'nope' });
+    send({ t: 'stop' });
+    send({ t: 'stop', m: 'x' });
+    await waitFor('stopped', () => m.state().status === 'error' && m.state().stopped === true && m.state().retrying === undefined);
+    const count = dials;
+    await sleep(70);
+    expect([dials, m.state().enabled]).toEqual([count, true]);
   });
 });

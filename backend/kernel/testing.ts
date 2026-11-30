@@ -8,6 +8,7 @@ import { discard, type Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Session as Yamux, type Stream } from '#shared/proto/yamux.ts';
+import { Access, type Grant, type Level } from './access/index.ts';
 import { auditLog } from './audit.ts';
 import type { Change, Store as Settings } from './config/settings/index.ts';
 import { createHub, type Hub } from './hub.ts';
@@ -178,7 +179,6 @@ export function testMachines(
   specs: readonly Spec[],
   o: {
     registry?: Registry;
-    select?: (stored: readonly Spec[]) => Spec[];
     dial?: Dialer;
     logger?: Logger;
     localSupported?: boolean;
@@ -186,7 +186,6 @@ export function testMachines(
 ): Machines {
   return new Machines({
     specs,
-    select: o.select,
     registry: o.registry ?? Registry.memory(),
     dial: o.dial ?? noDial,
     logger: o.logger ?? discard,
@@ -199,7 +198,12 @@ export function testMachines(
 export interface TestHubOptions {
   features: readonly FeatureDef[];
   machines?: Machines;
-  readOnly?: boolean;
+  /** Every user's level (admin by default). Ignored when grants is given. */
+  level?: Level;
+  /** Explicit grants table (overrides level). */
+  grants?: readonly Grant[];
+  /** Configured trusted proxy user header (--user-header). */
+  userHeader?: string;
   guard?: GuardOptions;
   /** The booleans of the settings (fakeSettings). */
   settings?: Record<string, boolean>;
@@ -234,7 +238,8 @@ export function testHub(o: TestHubOptions): TestHub & { setSetting(key: string, 
   const hub = createHub({
     guard: new Guard(o.guard),
     audit: audit.audit,
-    readOnly: o.readOnly ?? false,
+    access: new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    userHeader: o.userHeader,
     logger: discard,
     machines: o.machines ?? testMachines([localSpec()]),
     settings: store,
@@ -271,15 +276,15 @@ export function mutatingRoutes(hub: Hub, writableGET: readonly string[] = []): s
 }
 
 /** Checks each route that changes state (mutatingRoutes) of two hubs
- * built alike, one of them read-only: a request from another site is
- * refused by the guard, and so is any request in read-only mode, with 403
- * read_only, unless readOnlyAllowed names the route. Path parameters are
- * filled in with machine, a machine both hubs have. Returns what is
+ * built alike, one of them giving every user view only: a request from
+ * another site is refused by the guard, and so is any request of a viewer,
+ * with 403 forbidden, unless viewAllowed names the route. Path parameters
+ * are filled in with machine, a machine both hubs have. Returns what is
  * wrong, and the routes checked. */
 export async function checkGuarded(
   rw: TestHub,
-  ro: TestHub,
-  o: { machine: string; writableGET?: readonly string[]; readOnlyAllowed?: readonly string[] },
+  viewer: TestHub,
+  o: { machine: string; writableGET?: readonly string[]; viewAllowed?: readonly string[] },
 ): Promise<{ problems: string[]; checked: string[] }> {
   const problems: string[] = [];
   const checked = mutatingRoutes(rw.hub, o.writableGET);
@@ -296,10 +301,10 @@ export async function checkGuarded(
       const text = await res.text();
       if (res.status !== 403 || !text.includes('origin not allowed')) problems.push(`${route} from ${origin}: ${res.status} ${text}`);
     }
-    if (o.readOnlyAllowed?.includes(route)) continue;
-    const res = await ro.request(method, path, { origin: 'http://127.0.0.1:7780', body });
+    if (o.viewAllowed?.includes(route)) continue;
+    const res = await viewer.request(method, path, { origin: 'http://127.0.0.1:7780', body });
     const text = await res.text();
-    if (res.status !== 403 || !text.includes('"error":"read_only"')) problems.push(`${route} in read-only mode: ${res.status} ${text}`);
+    if (res.status !== 403 || !text.includes('"error":"forbidden"')) problems.push(`${route} for a viewer: ${res.status} ${text}`);
   }
   return { problems, checked };
 }

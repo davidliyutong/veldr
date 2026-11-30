@@ -113,14 +113,24 @@ screenshots:
 	SCREENSHOT_ONLY="$(SCREENSHOT_ONLY)" SCREENSHOT_DIR="$(SCREENSHOT_DIR)" SKIP_BUILD="$(SKIP_BUILD)" E2E_CODE_SERVER_SEED="$(E2E_CODE_SERVER_SEED)" E2E_REQUIRE_DOCKER=1 scripts/e2e.sh --config=playwright.screenshots.config.ts
 
 # Builds all Stage 1 full-featured binaries (web, vsix, herdr-core, encoders,
-# gpupick, gui-helper, and all 6 platform archives in dist/release) and runs
-# the compiled host executable on the isolated dev instance.
+# gpupick, gui-helper, host ai-runtime unless SKIP_AI_RUNTIME=1, and all 6
+# platform archives in dist/release) and runs the compiled host executable on
+# the isolated dev instance.
+ENV_PREFIX := $(shell echo $(SLUG) | tr 'a-z-' 'A-Z_')
 dev-hub:
 	scripts/build.sh
-	./dist/$(SLUG)-$(HOST_PLATFORM) serve --instance dev --local-only --listen $(DEV_LISTEN) --agent-dir dist/release
+	@ai_dir=""; \
+	for d in "dist/ai-runtime-$(HOST_PLATFORM)" "dist/ai-runtime" "dist/deps/ai-runtime/$(HOST_PLATFORM)"; do \
+		if [ -d "$$d" ]; then ai_dir="$$PWD/$$d"; break; fi; \
+	done; \
+	if [ -n "$$ai_dir" ] && [ -z "$${$(ENV_PREFIX)_AI_RUNTIME_DIR:-}" ]; then \
+		env "$(ENV_PREFIX)_AI_RUNTIME_DIR=$$ai_dir" ./dist/$(SLUG)-$(HOST_PLATFORM) serve --instance dev --local-only --listen $(DEV_LISTEN) --agent-dir dist/release; \
+	else \
+		./dist/$(SLUG)-$(HOST_PLATFORM) serve --instance dev --local-only --listen $(DEV_LISTEN) --agent-dir dist/release; \
+	fi
 
 dev-web:
-	$(shell echo $(SLUG) | tr 'a-z-' 'A-Z_')_HUB=http://$(DEV_LISTEN) pnpm -C web dev
+	$(ENV_PREFIX)_HUB=http://$(DEV_LISTEN) pnpm -C web dev
 
 desktop-app:
 	scripts/desktop.sh app

@@ -4,6 +4,7 @@
 // in the pane's single header bar (ChatHeader.tsx); below that sit any banners
 // that keep the chat from going on (deleted, offline, attach failure, failed
 // agent stderr) and the conversation itself.
+import { useProviders } from '../../ai/providers';
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TriangleAlert, WifiOff } from 'lucide-react';
 import { actions } from '../../actions';
@@ -18,7 +19,7 @@ import type { PluginView } from '../../term/layout';
 import type { PaneViewProps } from '../api';
 import { useRepo, useReposOf } from '../git/state';
 import { pluginOn, usePluginList } from '../registry';
-import { failureText, fullAccessAllowed, rememberModel, visibleModelsFor } from './api';
+import { compactOptionsEnabled, failureText, fullAccessAllowed, rememberModel } from './api';
 import { stateLabel, useChatKind } from './ChatHeader';
 import { agentName, brandKindIcon, forkChat, openChat, useChatUi } from './ops';
 import { useChatSource } from './source';
@@ -47,9 +48,10 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const live = useChats((s) => s.live[liveKey(m, chat)]);
   const st = useChats((s) => s.states[m]?.[chat]);
   const gone = useChats((s) => chatGone(s, m, chat));
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const allowFull = useSettings((s) => fullAccessAllowed(s.values, m));
-  const visibleModels = useSettings((s) => (kind ? s.values[`chat.visibleModels.${kind}`] : undefined));
+  const compactOptions = useSettings((s) => compactOptionsEnabled(s.values));
+  const visibleModels = useProviders((s) => (kind ? s.providers.find((p) => p.id === kind)?.visibleModels : undefined));
   const rewindReq = useChatUi((s) => (s.rewind?.pane === `${m}\n${view.id}` ? s.rewind : undefined));
   const rewindRequest = useMemo(() => (rewindReq ? { seq: rewindReq.seq, nonce: rewindReq.nonce } : undefined), [rewindReq]);
   const conv = useRef<ConversationHandle>(null);
@@ -76,21 +78,21 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   // Keep the leaf's title and agent kind up to date so tabs and headers render
   // the right label and brand icon immediately after reload.
   useEffect(() => {
-    if (readOnly || gone) return;
+    if (viewOnly || gone) return;
     const patch: Record<string, unknown> = {};
     if (title && view.title !== title) patch.title = title;
     if (kind && view.agent !== kind) patch.agent = kind;
     if (Object.keys(patch).length) terms.mutate(m, (l) => L.setViewFields(l, pane, patch));
-  }, [m, pane, title, kind, view.title, view.agent, readOnly, gone]);
+  }, [m, pane, title, kind, view.title, view.agent, viewOnly, gone]);
 
   const agentIcon = useMemo(() => (kind ? createElement(brandKindIcon(kind), { className: 'conv-agent-logo' }) : undefined), [kind]);
 
   const modelPicker = useMemo<ModelPickerConfig | undefined>(() => {
     if (!kind) return undefined;
-    const list = visibleModelsFor({ [`chat.visibleModels.${kind}`]: visibleModels }, kind);
+    const list = visibleModels ?? [];
     return {
       visibleModels: list,
-      onManageModels: () => useStore.getState().openSettings({ page: 'chat', row: `chat.visibleModels.${kind}` }),
+      onManageModels: () => useStore.getState().openSettings({ page: 'aiproviders', row: `provider:${kind}` }),
       onModelChosen: (value) => void rememberModel(kind, value),
     };
   }, [kind, visibleModels]);
@@ -114,7 +116,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
       {gone && (
         <div className="chat-banner" role="alert">
           <span>{t('chat.gone')}</span>
-          {!readOnly && (
+          {!viewOnly && (
             <button type="button" className="ghost sm" onClick={() => void actions.closePane(m, pane)}>
               {t('chat.closePane')}
             </button>
@@ -151,11 +153,12 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             rewindRequest={rewindRequest}
             base={mdBase}
             branch={branch}
-            readOnly={readOnly}
+            viewOnly={viewOnly}
             allowFull={allowFull}
+            compactOptions={compactOptions}
             agentIcon={agentIcon}
             modelPicker={modelPicker}
-            onFork={readOnly ? undefined : onFork}
+            onFork={viewOnly ? undefined : onFork}
             onOpenChat={onOpenChat}
             onOpenFile={(path, line) => void actions.openPath(m, path, { line, from: pane })}
           />

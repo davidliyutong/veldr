@@ -1,40 +1,28 @@
 // The API prices the cost scan and a session's read apply: the table of
-// spec/pricing/pricing.json (by provider and the longest model prefix,
-// with long-prompt tiers and cache-write prices), and the user's own
-// (usage.prices), which the hub sends with each scan.
-import table from '../../../../spec/pricing/pricing.json' with { type: 'json' };
+// spec/pricing/pricing.json (shared via #shared/pricing/index.ts by provider
+// and longest model prefix, with long-prompt tiers and cache-write prices),
+// and the user's own (usage.prices), which the hub sends with each scan.
+import {
+  antigravityTableForModel,
+  lookupContextWindow,
+  lookupModelPriceEntry,
+  selectPriceTier,
+  type ModelPrice,
+  type PriceTier,
+} from '#shared/pricing/index.ts';
 
 /** A price tier, in USD per million tokens, for prompts of at most
  * inputMax tokens (null: any length). Cache writes cost the input price
  * (5 minutes) and twice it (1 hour) unless given. */
-export interface Tier {
-  inputMax: number | null;
-  input: number;
-  cached: number;
-  output: number;
-  cacheWrite?: number;
-  cacheWrite1h?: number;
-}
+export type Tier = PriceTier;
 
 /** A model's tiers. */
-export interface ModelPrice {
-  source: string;
-  tiers: Tier[];
-}
-
-type Table = Record<string, Record<string, ModelPrice & { contextWindow?: number }>>;
-
-const PROVIDERS = table.providers as unknown as Table;
+export type { ModelPrice };
 
 /** The table's price of a model: the entry whose name is the longest
  * prefix of model; key "" when none is. */
 export function modelPricing(provider: string, model: string): { key: string; price?: ModelPrice } {
-  let key = '';
-  let price: ModelPrice | undefined;
-  for (const [k, v] of Object.entries(PROVIDERS[provider] ?? {})) {
-    if (model.startsWith(k) && k.length > key.length) [key, price] = [k, v];
-  }
-  return { key, price };
+  return lookupModelPriceEntry(provider, model);
 }
 
 /** modelPricing with the user's prices (own, by model name prefix, for
@@ -52,7 +40,7 @@ export function pricingWith(provider: string, model: string, own?: Record<string
 /** The tier of a prompt of n tokens: the first whose inputMax is at least
  * n. */
 export function tierOf(m: ModelPrice, n: number): Tier {
-  return m.tiers.find((t) => t.inputMax === null || t.inputMax === undefined || n <= t.inputMax) ?? m.tiers[m.tiers.length - 1]!;
+  return selectPriceTier(m, n);
 }
 
 /** The price of tokens at t, in USD: input, cache reads, cache writes of 5
@@ -89,12 +77,7 @@ export function validPrices(own: Record<string, Tier> | undefined): boolean {
 /** The context window of a model as the table gives it (the longest
  * prefix of its name that has one), 0 when it gives none. */
 export function contextWindow(provider: string, model: string): number {
-  let best = '';
-  let n = 0;
-  for (const [k, v] of Object.entries(PROVIDERS[provider] ?? {})) {
-    if (v.contextWindow && v.contextWindow > 0 && model.startsWith(k) && k.length > best.length) [best, n] = [k, v.contextWindow];
-  }
-  return n;
+  return lookupContextWindow(provider, model);
 }
 
 /** The tables of the providers whose APIs serve models the table prices,
@@ -106,8 +89,5 @@ export const OPENCODE_TABLES: Record<string, string> = { anthropic: 'claude', op
 /** The table of a model used in Antigravity: Anthropic's, OpenAI's and
  * xAI's models their own, Gemini's Antigravity's. */
 export function antigravityTable(model: string): string {
-  if (model.startsWith('claude-')) return 'claude';
-  if (model.startsWith('gpt-')) return 'codex';
-  if (model.startsWith('grok-')) return 'grok';
-  return 'antigravity';
+  return antigravityTableForModel(model);
 }

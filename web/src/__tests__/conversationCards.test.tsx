@@ -23,7 +23,7 @@ import { t } from '../i18n';
 
 class FakeSource implements ChatSource {
   id?: string;
-  readOnly?: boolean;
+  viewOnly?: boolean;
   events: SourceEvent[] = [];
   subs = new Set<(ev: SourceEvent) => void>();
   send = vi.fn(async () => {});
@@ -255,9 +255,9 @@ describe('a permission', () => {
     expect(q('.conv-banner')).toBeNull();
     const ro = new FakeSource();
     ro.emit(working(), permission('p1', { kind: 'command' }));
-    await show(ro, { readOnly: true });
+    await show(ro, { viewOnly: true });
     expect(buttons(card('p1'))).toHaveLength(0);
-    expect(q('.conv-ask-outcome')?.textContent).toBe(t('conversation.ask.readOnly'));
+    expect(q('.conv-ask-outcome')?.textContent).toBe(t('conversation.ask.viewOnly'));
   });
 
   it('that waits is told of above the composer, whose button shows it and gives it the keyboard', async () => {
@@ -843,7 +843,7 @@ describe('a folder the agent started in without its project settings', () => {
     await show(s);
     expect(trustButton()).toBeUndefined();
     Object.assign(s, { trust: vi.fn(async () => {}), untrust: vi.fn(async () => {}) });
-    await show(s, { readOnly: true });
+    await show(s, { viewOnly: true });
     expect(notice().textContent).toBe(t('conversation.notice.untrustedFolder'));
     expect(qa('.conv-notice button')).toHaveLength(0);
   });

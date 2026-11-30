@@ -129,7 +129,7 @@ describe('the Git panel', () => {
       return json({});
     });
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     s.selectMachine('m');
     host = document.createElement('div');
@@ -322,7 +322,7 @@ describe('the Git panel across machines and workspaces', () => {
     };
     useTerms.setState({ machines: { A: { terminals: {}, layout: layout('a1', 'a2') }, B: { terminals: {}, layout: layout('b1') } } });
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([
       { id: 'A', label: 'A', kind: 'ssh', status: 'ready', info: { home: '/a' } },
       { id: 'B', label: 'B', kind: 'ssh', status: 'ready', info: { home: '/b' } },
@@ -458,7 +458,7 @@ describe('focused editor and diff pane tracking for nested repositories', () => 
       },
     });
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'E', label: 'E', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     s.selectMachine('E');
     host = document.createElement('div');

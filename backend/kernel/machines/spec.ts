@@ -57,6 +57,11 @@ export interface State extends Spec {
   failure?: string;
   /** What its dial is doing, while connecting. */
   deploy?: Deploy;
+  /** True while the machine is waiting to retry automatically after an error. */
+  retrying?: boolean;
+  /** True when the user interrupted connecting or automatic retries, waiting
+   * for manual Retry or Disable. */
+  stopped?: boolean;
   platform?: string;
   info?: Info;
   hc?: HCState;

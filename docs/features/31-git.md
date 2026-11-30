@@ -20,16 +20,17 @@ Plugin `git`, on by default: a right-sidebar panel (`view.panel.git`), the pane 
 - The environment drops `GIT_*` variables (except ssh and author/committer ones) and askpass, so nothing points git at another repository, configuration or program. git runs without a terminal and `GIT_TERMINAL_PROMPT=0`, so an action that needs credentials fails with `auth_required` and the UI says to run it in a terminal.
 - Reads change nothing (`GIT_OPTIONAL_LOCKS=0`) and run no file system monitor, textconv, external diff or maintenance; clean filters still run, as with a shell prompt's `git status`. `blob` reads the working tree inside the repository only. `watch` returns tokens from stats of the git directory, without running git.
 - Bounds: a timeout per run (process group killed then, or when the hub closes the request), a limit of runs per machine (`busy`), capped output and inputs.
+- Folders of many repositories (`machine/repos.ts`): `repos` lists the repositories below a directory in none, breadth first by their `.git` entry without running git, not entering a repository found, a link, a dot directory (unless asked) or a build or cache directory (`node_modules`, `.venv`, `venv`, `target`, `dist`, `build`, `.cache`, `__pycache__`, `Pods`, `DerivedData`); 3 levels by default (4 at most), 4000 directories looked at, 256 repositories (512 at most), `truncated` when a bound stopped it. `summaries` counts staged, unstaged, untracked and conflicted files of up to 64 repositories with a status without ignored files, three at a time, all within 20 s; a repository that cannot be counted has its code in `error`. `repo`'s search for nested repositories skips the same directories, stops at 8 levels, 4000 directories and 256 repositories, and says `nestedTruncated` when it stopped early.
 
 ### Hub side
 
-Reads are `GET /api/m/{id}/p/git/<action>`, changes `POST` with a JSON body, forwarded to the agent's `plugin` op. Changes are mutating routes, refused read-only and audited as `git.<action>` and `git.<action>.done` with targets and path count, never a patch or message. Identical reads within a short time share one run; any change through the hub drops them.
+Reads are `GET /api/m/{id}/p/git/<action>` (`summaries`, whose list of repositories may not fit a URL, a `POST` with a JSON body, open to viewers like the other reads), changes `POST` with a JSON body, forwarded to the agent's `plugin` op. Changes are mutating routes, refused below `operate` and audited as `git.<action>` and `git.<action>.done` with targets and path count, never a patch or message. Identical reads within a short time share one run; any change through the hub drops them.
 
 ### Panel
 
 `GitPanel.tsx`, laid out as VS Code's Source Control view.
 
-- The repository is the focused pane's directory's, kept while a pane without one has the focus; a picker when repositories are nested; never another machine's or workspace's. View state is kept per repository (`memory.ts`).
+- The repository is the focused pane's directory's, kept while a pane without one has the focus; a picker when repositories are nested, with a note when the search for them stopped at its bounds; never another machine's or workspace's. View state is kept per repository (`memory.ts`).
 - Sync, Pull, Push and Fetch never pick a remote silently. `git.autoFetch` is off by default because a fetch runs programs the repository's configuration names without a click.
 - Stage, unstage and discard update optimistically, serialized per repository and reconciled with `status`; Stage All names the changed paths when there are conflicts, so conflicts are not marked resolved. Discarding asks, then closes panes showing those files.
 - Refresh (`state.ts`), without a watcher on the machine: while the repository is shown and the page visible, the page polls `watch`, reads `status` when a token moved and at least periodically (working tree edits move none); activity, including a terminal there ending a command or an agent turn, speeds it up, slow reads push it apart.
@@ -39,7 +40,7 @@ Reads are `GET /api/m/{id}/p/git/<action>`, changes `POST` with a JSON body, for
 - `GraphPane.tsx`: lanes computed in the browser by a pure function (`graph.ts`), since filters and pages change there, testable on its own (`gitGraph.test.ts`); paged commits with badges, search, a branch filter, details (`GraphDetail.tsx`), comparisons and Git Graph's context menus.
 - `DiffPane.tsx`: Monaco's diff editor in modes `worktree` (editable), `staged`, `commit` and `compare`. The working tree side saves through the file explorer's write with the size and time `blob` returned, so a file changed meanwhile is never overwritten. Selected ranges become a unified patch (`patch.ts`) for `applyPatch`, applied only if the file is unchanged.
 - `git.mixedLineEndings` (shared with the explorer's editor): `keep` saves each line with its own ending (`web/src/eol.ts`) and builds range patches from the bytes; `unify` is Monaco's behavior; `readOnly` locks the working tree side.
-- The explorer's colors (`decorations.ts`, `follow.ts`) cover the repositories of the directories it shows; its editor's quick diff compares with the index.
+- The explorer's colors (`decorations.ts`, `follow.ts`, `summaries.ts`) cover the repositories it shows; its editor's quick diff compares with the index. A repository a shown (expanded) directory is in is watched as the panel's is. One shown only as a collapsed row or inside one (nested in a watched repository, or found by `repos` below a shown folder in none, kept a minute) has its changes counted with `summaries`, 64 a request, one request at a time per machine, every 30 s while the page is visible and on the explorer's Refresh; its row takes the color of a conflict, a change or untracked files, from the count or from a status read before, whichever is newer. A search that stopped at its bounds is said under the explorer's rows. An agent of an earlier release, without `repos` or `summaries` (`bad_params` "unknown action"), is remembered for 10 minutes: no search below folders in none, and the collapsed nested repositories are watched instead.
 
 ## Alternatives considered
 
@@ -57,13 +58,14 @@ Reads are `GET /api/m/{id}/p/git/<action>`, changes `POST` with a JSON body, for
 - A hanging git (hook, slow remote): killed at its timeout or when the browser goes away; slow status backs the polls off.
 - A range patch git refuses: `git_failed`, both sides re-read.
 - Machine offline: polls retry; a failure is never remembered as "no repository".
+- Too many repositories below a folder: the first ones found (shallowest first) show their status and a note under the explorer's rows says so; expanding a folder in no repository searches below it again.
 
 ## Security
 
-git runs with the user's permissions, as in a terminal; [SECURITY.md](../../SECURITY.md) ("Git from the browser") lists the guardrails above: fixed argument vectors, literal paths, checked names, no prompts, audited mutating routes, reads that run nothing the repository configures except clean filters (also for a read-only viewer), bounds. `git.autoFetch` is the one way a fetch's configured programs run without a click.
+git runs with the user's permissions, as in a terminal; [SECURITY.md](../../SECURITY.md) ("Git from the browser") lists the guardrails above: fixed argument vectors, literal paths, checked names, no prompts, audited mutating routes, reads that run nothing the repository configures except clean filters (also for a viewer), bounds. `git.autoFetch` is the one way a fetch's configured programs run without a click.
 
 ## Testing
 
 - `backend/features/git/machine.test.ts`, `machine/check.test.ts`, `machine/run.test.ts`: argument checks, every action against real repositories, a fake git for timeouts and limits, hooks, monitor and textconv configuration.
 - `backend/features/git/git.test.ts`: routes, audit, guards.
-- `spec/vectors/git/range-patches.json`, run by `web/src/__tests__/gitPatch.test.ts` and applied with git by `machine.test.ts`; `web/src/__tests__/git*.test.ts`, `eol.test.ts`.
+- `spec/vectors/git/range-patches.json`, run by `web/src/__tests__/gitPatch.test.ts` and applied with git by `machine.test.ts`; `web/src/__tests__/git*.test.ts` (`gitExplorer.test.ts`: folders of repositories in the explorer, agents of earlier releases), `eol.test.ts`.

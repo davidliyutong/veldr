@@ -124,6 +124,24 @@ describe('the page', () => {
     expect(shown.length).toBe(1);
   });
 
+  it("notifies nothing of, and counts on the badge none of, a terminal in none of the machine's panes", () => {
+    const terms = useTerms.getState().machines.m;
+    // t1 is a pane; t2, blocked too, is another app's terminal in the core.
+    const layout = L.parseLayout({
+      version: 2,
+      selected: 0,
+      workspaces: [{ id: 'w', name: '', cwd: '', selected: 0, tabs: [{ root: { terminal: 't1' }, focused: 't1' }] }],
+    });
+    useTerms.setState({ machines: { m: { ...terms, layout } } });
+    updateBadge(true);
+    expect(badge.at(-1)).toBe(1);
+    notifyAgent('m', { terminal: 't2', agent: 'claude', agent_status: 'done' }, true);
+    expect(shown.length).toBe(0);
+    notifyAgent('m', { terminal: 't1', agent: 'claude', agent_status: 'done' }, true);
+    expect(shown.length).toBe(1);
+    useTerms.setState({ machines: { m: terms } });
+  });
+
   it('asks for the permission only when notifications are on', () => {
     permission = 'default';
     set('notifications.system', false);

@@ -1,0 +1,234 @@
+// The floating dictation HUD of a session (dictation.ts), one compact panel
+// by its target (above a chat composer, at the bottom of a terminal's pane,
+// at an editor's cursor; the bottom of the workspace without one), drawn
+// over the page (a portal to the body, opaque under window materials). It
+// stays until Esc or Done: the state (listening with its level, paused,
+// connecting), where the text goes, the last two texts added (a terminal's
+// text to check and edit before Insert), then Pause (Enter) or Resume, AI
+// Polish of what the session added, Undo of the last sentence, and Done.
+import { useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, CircleAlert, FileCode, LoaderCircle, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
+import { t } from '../../i18n';
+import { useSettings } from '../../settings';
+import { useTerminalAiHooks } from '../../term/aiHooks';
+import { useAnchoredFloat } from '../../components/anchoredFloat';
+import { useDictation, type DictationPhase } from './dictation';
+import { useEscapeLayer } from './escape';
+import { useAi } from './state';
+import { dictationTargetSpot, dictationTargetWatch, type DictationTargetKind } from './targets';
+
+const KIND_ICON = { chat: MessageSquare, terminal: SquareTerminal, editor: FileCode } as const;
+const KIND_LABEL = { chat: 'ai.speech.target.chat', terminal: 'ai.speech.target.terminal', editor: 'ai.speech.target.editor' } as const;
+
+const live = (p: DictationPhase) => p === 'connecting' || p === 'listening';
+
+/** "→ Chat · Claude": where the text goes. */
+function TargetLabel({ kind, label }: { kind?: DictationTargetKind; label?: string }) {
+  if (!kind) return null;
+  const Icon = KIND_ICON[kind];
+  const text = label ? `${t(KIND_LABEL[kind])} · ${label}` : t(KIND_LABEL[kind]);
+  return (
+    <span className="ai-dictation-target" title={text}>
+      <span aria-hidden>→</span>
+      <Icon aria-hidden />
+      <span className="ellipsis">{text}</span>
+    </span>
+  );
+}
+
+function StateLabel({ phase, flushing, autoPaused }: { phase: DictationPhase; flushing: boolean; autoPaused: boolean }) {
+  if (phase === 'listening')
+    return (
+      <span className="ai-dictation-state is-recording">
+        <span className="ai-dictation-dot" aria-hidden />
+        {t('ai.speech.listening')}
+      </span>
+    );
+  if (phase === 'error')
+    return (
+      <span className="ai-dictation-state is-error">
+        <CircleAlert aria-hidden />
+        {t('ai.speech.hudTitle')}
+      </span>
+    );
+  if (phase === 'connecting' || flushing)
+    return (
+      <span className="ai-dictation-state">
+        <LoaderCircle className="spin" aria-hidden />
+        {t(phase === 'connecting' ? 'ai.speech.connecting' : 'ai.speech.flushing')}
+      </span>
+    );
+  return (
+    <span className="ai-dictation-state">
+      <Mic aria-hidden />
+      {t(autoPaused ? 'ai.speech.autoPaused' : 'ai.speech.paused')}
+    </span>
+  );
+}
+
+export function DictationHud() {
+  const phase = useDictation((s) => s.phase);
+  const target = useDictation((s) => s.target);
+  const recent = useDictation((s) => s.recent);
+  const buffer = useDictation((s) => s.buffer);
+  const working = useDictation((s) => s.working);
+  const flushing = useDictation((s) => s.flushing);
+  const polishing = useDictation((s) => s.polishing);
+  const autoPaused = useDictation((s) => s.autoPaused);
+  const canUndo = useDictation((s) => s.canUndo);
+  const rms = useDictation((s) => s.rms);
+  const error = useDictation((s) => s.error);
+  const { pause, resume, finish, cancel, setBuffer, insertBuffer, undo, polish } = useDictation.getState();
+
+  const polishReady = useAi((s) => Boolean(s.status?.tasks?.polish?.ready));
+  const pushToTalk = useSettings((s) => (s.values['ai.speech.pushToTalk']?.value ?? 'option') === 'option');
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  const visible = phase !== 'idle';
+  const terminal = target?.kind === 'terminal';
+  const hasBuffer = Boolean(buffer.trim());
+  const showBuffer = terminal || hasBuffer;
+  const terminalTarget = useTerminalAiHooks((s) => (target?.kind === 'terminal' ? s.targets[target.id] : undefined));
+  const showPlainPasteNote = terminal && /[\r\n]/.test(buffer) && !(terminalTarget?.bracketedPaste?.() ?? false);
+  const anchorOf = useMemo(() => (target ? { kind: target.kind, id: target.id } : undefined), [target]);
+  const watch = useMemo(() => dictationTargetWatch(anchorOf), [anchorOf]);
+  const float = useAnchoredFloat(() => dictationTargetSpot(anchorOf), { enabled: visible, watch });
+
+  // Pending buffer text is checked in the HUD once listening pauses.
+  useEffect(() => {
+    if (showBuffer && phase === 'paused' && !flushing && hasBuffer) inputRef.current?.focus();
+  }, [showBuffer, phase, flushing, hasBuffer]);
+
+  // Escape ends the session started any way (button, push-to-talk, the
+  // palette), or closes an error; only when no float opened later.
+  useEscapeLayer(visible, () => cancel());
+
+  // Enter while listening pauses (and sends nothing to the place the
+  // keyboard is in); while paused it is the target's again (a chat sends).
+  useEffect(() => {
+    if (!live(phase)) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || (e.target instanceof Element && e.target.closest('.picker'))) return;
+      if (e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void pause();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [phase, pause]);
+
+  if (!visible || typeof document === 'undefined') return null;
+
+  const isLive = live(phase);
+  const levelPct = Math.min(100, Math.round(rms * 420));
+  const body =
+    phase === 'error' ? (
+      <div className="ai-dictation-body">
+        <div className="ai-overlay-error" role="alert">
+          {error}
+        </div>
+      </div>
+    ) : showBuffer ? (
+      <div className="ai-dictation-body">
+        <textarea
+          ref={inputRef}
+          className="input ai-dictation-edit"
+          rows={3}
+          value={buffer}
+          placeholder={t('ai.speech.terminalHint')}
+          aria-label={t('ai.speech.transcript')}
+          onChange={(e) => setBuffer(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isLive) {
+              e.preventDefault();
+              insertBuffer();
+            }
+          }}
+        />
+        {showPlainPasteNote && <div className="muted small ai-dictation-note">{t('ai.speech.plainPasteNote')}</div>}
+        {error && <div className="ai-overlay-error small">{error}</div>}
+      </div>
+    ) : (
+      <div className="ai-dictation-live" aria-live="polite">
+        {recent.length > 0 ? (
+          recent.map((line, i) => <span key={i}>{line}</span>)
+        ) : (
+          <span className="muted">{t(isLive ? 'ai.speech.appendHint' : 'ai.speech.pausedHint')}</span>
+        )}
+        {error && <span className="ai-overlay-error small">{error}</span>}
+      </div>
+    );
+
+  return createPortal(
+    <div ref={float.ref} className="ai-dictation" data-float="" style={float.style}>
+      <div className={`ai-dictation-panel${isLive ? ' is-live' : ''}`} role="dialog" aria-label={t('ai.speech.hudTitle')}>
+        <div className="ai-dictation-head">
+          <StateLabel phase={phase} flushing={flushing} autoPaused={autoPaused} />
+          {phase === 'listening' && (
+            <span className="ai-dictation-meter" aria-hidden="true">
+              <span className="ai-dictation-meter-fill" style={{ width: `${Math.max(6, levelPct)}%` }} />
+            </span>
+          )}
+          {(working > 0 || polishing) && (
+            <span className="ai-dictation-state small muted">
+              <LoaderCircle className="spin" aria-hidden />
+              {t(polishing ? 'ai.speech.polishing' : 'ai.speech.working')}
+            </span>
+          )}
+          <span className="spacer" />
+          <TargetLabel kind={target?.kind} label={target?.label} />
+        </div>
+
+        {body}
+
+        <div className="ai-dictation-foot">
+          {phase === 'error' ? (
+            <>
+              <span className="spacer" />
+              <button type="button" className="sm" onClick={cancel}>
+                {t('ai.close')}
+              </button>
+            </>
+          ) : (
+            <>
+              {isLive ? (
+                <button type="button" className="ghost sm" onClick={() => void pause()}>
+                  <Pause /> {t('ai.speech.pause')} <kbd>↵</kbd>
+                </button>
+              ) : (
+                <button type="button" className="ghost sm" disabled={flushing} onClick={() => void resume()}>
+                  <Play /> {t('ai.speech.resume')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="ghost sm"
+                disabled={polishing || !polishReady || (showBuffer ? !hasBuffer : recent.length === 0)}
+                title={polishReady ? t('ai.speech.polishHint') : t('ai.speech.polishNotConfigured')}
+                onClick={() => void polish()}
+              >
+                <Sparkles /> {t('ai.speech.polish')}
+              </button>
+              <button type="button" className="ghost sm" disabled={!canUndo || polishing} onClick={() => undo()}>
+                <Undo2 /> {t('ai.speech.undo')}
+              </button>
+              <span className="spacer" />
+              {isLive && pushToTalk && <span className="small muted ellipsis">{t('ai.speech.releaseHint')}</span>}
+              {showBuffer && (
+                <button type="button" className="sm" disabled={!hasBuffer} onClick={() => insertBuffer()}>
+                  {t('ai.speech.insert')}
+                </button>
+              )}
+              <button type="button" className="primary sm" title={t('ai.speech.closeHint')} onClick={() => void finish()}>
+                <Check /> {t('ai.speech.done')}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}

@@ -71,6 +71,10 @@ export interface MachineState {
   failure?: string;
   /** What its dial is doing, while connecting. */
   deploy?: MachineDeploy;
+  /** True while waiting to retry automatically after an error. */
+  retrying?: boolean;
+  /** True when the user interrupted connecting or automatic retries. */
+  stopped?: boolean;
   platform?: string;
   info?: AgentInfo;
   hc?: MachineHC;
@@ -166,6 +170,23 @@ export function aggregate(list: Array<AgentStatus | undefined>): AgentStatus | u
 export function codeText(code: string): string {
   const k = `machine.code.${code}`;
   return hasMessage(k) ? t(k as MessageKey) : code;
+}
+
+/** Whether a machine is actively connecting or waiting to retry automatically
+ * (offers Stop only, no manual Retry/Disable intervention). */
+export function isMachineAttempting(m: Pick<MachineState, 'status' | 'retrying' | 'code'>): boolean {
+  return !m.code && (m.status === 'connecting' || (m.status === 'error' && !!m.retrying));
+}
+
+/** Whether a machine is parked waiting for the user to choose Retry or Disable
+ * (stopped by the user, timed out after its recovery window, or needs sign-in). */
+export function isMachineStoppedOrFailed(m: Pick<MachineState, 'status' | 'retrying' | 'code'>): boolean {
+  return !m.code && ((m.status === 'error' && !m.retrying) || m.status === 'auth_required');
+}
+
+/** Human-readable label for a machine's connection status. */
+export function machineStatusLabel(m: Pick<MachineState, 'status' | 'stopped'>): string {
+  return m.status === 'error' && m.stopped ? t('machine.stopped') : t(`machine.${m.status}` as MessageKey);
 }
 
 /** What to do about a deployment failure (MachineState.failure). */

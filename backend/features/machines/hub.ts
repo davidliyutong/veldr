@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { sample } from '#shared/host/perf.ts';
+import { atLeast } from '#kernel/access/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { settings } from './settings.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -80,15 +81,6 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
     setup(ctx) {
       const { machines, pages } = ctx;
       const broadcastList = () => pages.broadcast({ t: 'machines', list: machines.states() });
-      // Another hub of the namespace changed the machines file: what the
-      // features keep for the machines that left goes, and every page gets
-      // the list.
-      machines.subscribe({
-        list: (removed) => {
-          for (const id of removed) ctx.forget(id);
-          broadcastList();
-        },
-      });
 
       // What a page starts from and follows.
       pages.onOpen((p) => {
@@ -99,12 +91,20 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         });
       });
       // Ends the wait before a machine's next connection attempt; not for
-      // watchers, as an attempt may start an ssh login.
+      // viewers (users below operate), as an attempt may start an ssh login.
       pages.on('retry', (p, m) => {
         const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
         if (!mc) return;
-        if (p.readOnly) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
+        if (!atLeast(p.level, 'operate')) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
         mc.wake();
+      });
+      // Interrupts an in-flight connection attempt or automatic retry wait,
+      // parking the machine for manual Retry or Disable.
+      pages.on('stop', (p, m) => {
+        const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
+        if (!mc) return;
+        if (!atLeast(p.level, 'operate')) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
+        mc.stop();
       });
 
       const api = ctx.route('/api');
@@ -185,6 +185,29 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         saving(() => machines.setLabel(m.id, label));
         return c.json(m.state());
       });
+
+      // Replaces an SSH machine's target by removing it (forgetting its old id
+      // in every feature, including vault grants) and adding a fresh machine at
+      // the same position in the order.
+      one.put(
+        '/target',
+        ctx.mutating('replace'),
+        jsonBody(z.object({ target: z.string() }), { limit: 4 << 10, code: 'invalid' }),
+        async (c) => {
+          const m = c.var.machine;
+          const target = c.req.valid('json').target.trim();
+          Object.assign(c.var.audit, { from: m.target, target });
+          if (!validTarget(target)) throw new Fail('invalid_target', 400);
+          const id = newMachineID();
+          const { machine: next, replaced } = await saving(() => machines.replaceTarget(m.id, { id, target }));
+          if (replaced) {
+            c.var.audit.next = next.id;
+            ctx.forget(m.id);
+            broadcastList();
+          }
+          return c.json(next.state());
+        },
+      );
 
       const enabled = z.object({ enabled: z.boolean() });
       one.put('/enabled', ctx.mutating('enable'), jsonBody(enabled, { limit: 1 << 10, code: 'invalid' }), (c) => {

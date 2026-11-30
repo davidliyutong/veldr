@@ -87,7 +87,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'monitor.error.invalid_signal': '不支持的信号。',
   'monitor.error.not_found': '进程已不存在。',
   'monitor.error.permission_denied': '没有权限向该进程发送信号。',
-  'monitor.error.read_only': '只读模式下无法向进程发送信号。',
+  'monitor.error.forbidden': '你的权限不允许向进程发送信号。',
   'monitor.error.plugin_disabled': '系统监控插件已关闭。',
   // Settings
   'settings.section.monitor': '系统监控',

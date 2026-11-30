@@ -43,18 +43,23 @@ jobs:
       - run: make deps
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+          SKIP_AI_RUNTIME: 1
       - run: make check
       - run: pnpm -C backend test
+      - name: Fetch pinned Hub AI runtimes
+        run: bun backend/scripts/fetch-deps.ts --only ai-runtime --platform all --archives-only
       - name: Stage 1 build
         run: scripts/build.sh
         env:
           VERSION: ${{ github.ref_name }}
           WITH_WINDOWS: 1
+          SKIP_AI_RUNTIME: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archives
           path: |
             dist/release/*.tar.gz
+            dist/release/*-ai-runtime-*.zip
             dist/release/SHA256SUMS
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -161,6 +166,9 @@ jobs:
           {
             shasum -a 256 $(cat ../assets)
             for a in *.tar.gz; do
+              case "$a" in
+                "${slug}-ai-runtime-"*.tar.gz) continue ;;
+              esac
               n=${a%.tar.gz}
               echo "$(tar -xzf "$a" -O "$n/$slug" | shasum -a 256 | cut -d' ' -f1)  $n/$slug"
             done

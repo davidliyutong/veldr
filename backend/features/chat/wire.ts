@@ -14,8 +14,8 @@
 // sends a chat's commands with command under an id of its own (id), on a
 // subscription of that chat it has, answered by ack with that id, exactly
 // once, also when the subscription ends first; a chatproto Command's own id
-// is the hub's. A read-only hub refuses every command (read_only) and
-// takes attaches.
+// is the hub's. A viewer's page (a user below operate) gets every command
+// refused (forbidden) and takes attaches.
 //
 // The chats' states reach every page through the hub's event channel
 // (/ws) as {t: "plugin", plugin: "chat", m, data: StatesData}; a page that
@@ -27,8 +27,8 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 
 /** The hub's error codes, besides chatproto's and the machine's. */
 export const HubCode = {
-  /** The hub is read-only; commands are refused. */
-  ReadOnly: 'read_only',
+  /** The page's user is below operate; commands are refused. */
+  Forbidden: 'forbidden',
   /** The chat's machine is not connected. */
   Offline: 'offline',
   /** detach of a subscription the page does not have. */
@@ -58,8 +58,8 @@ export const HubCode = {
 export const MAX_CLIENT_MESSAGE = chat.MAX_PROMPT + (64 << 10);
 /** The most subscriptions a page's WebSocket has at once, and the most of
  * them to one machine's chats. */
-export const MAX_SUBS = 32;
-export const MAX_SUBS_PER_MACHINE = 16;
+export const MAX_SUBS = 64;
+export const MAX_SUBS_PER_MACHINE = 32;
 /** The longest id of a subscription, a command or a machine a page gives,
  * in bytes. */
 export const MAX_PAGE_ID = 64;
@@ -134,6 +134,10 @@ export const clientMessage = z.object({
   /** The last sequence number of the chat the page has: the stored events
    * after it are sent (attach). */
   from: uint,
+  /** Cold attach window size (tail / around); clamped by the hub and host. */
+  tail: uint,
+  /** Cold attach center sequence number for bidirectional local windowing. */
+  around: uint,
   /** The command (command). */
   cmd: command.nullish(),
 });
@@ -177,8 +181,22 @@ export const T = {
   Ack: 'ack',
 } as const;
 
-export const attached = (sub: string, c: unknown, first: number): string =>
-  JSON.stringify({ t: T.Attached, sub, ...(c ? { chat: c } : {}), ...(first ? { first } : {}) });
+export interface AttachedWindow {
+  replayFrom?: number;
+  replayTo?: number;
+  hasLater?: boolean;
+}
+
+export const attached = (sub: string, c: unknown, first: number, win?: AttachedWindow): string =>
+  JSON.stringify({
+    t: T.Attached,
+    sub,
+    ...(c ? { chat: c } : {}),
+    ...(first ? { first } : {}),
+    ...(win?.replayFrom ? { replayFrom: win.replayFrom } : {}),
+    ...(win?.replayTo ? { replayTo: win.replayTo } : {}),
+    ...(win?.hasLater ? { hasLater: true } : {}),
+  });
 export const detached = (sub: string, error: chat.ChatError): string => JSON.stringify({ t: T.Detached, sub, error });
 export const ack = (id: string, error?: chat.ChatError): string => JSON.stringify({ t: T.Ack, id, ...(error ? { error } : {}) });
 /** The start of an event's message of subscription sub, which the host's

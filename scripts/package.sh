@@ -13,7 +13,7 @@ test -n "$HC_VERSION"
 TARGETS=${TARGETS:-"$(scripts/platform.sh --slash)"}
 mkdir -p dist/packages dist/release
 # What an earlier build left: SHA256SUMS lists the archives of this one only.
-rm -f dist/release/*.tar.gz dist/release/*.gz dist/release/SHA256SUMS
+rm -f dist/release/*.tar.gz dist/release/*.gz dist/release/*.zip dist/release/SHA256SUMS
 packaged=
 for p in $TARGETS; do
   case "$p" in
@@ -51,6 +51,33 @@ EOF
   tar -C dist/packages -czf "dist/release/$name.tar.gz" "$name"
   echo "    dist/release/$name.tar.gz"
 done
+# Optional Hub-only local AI runtime archives (never bundled into SSH machine archives).
+AI_RUNTIME_ARCHIVES=${AI_RUNTIME_ARCHIVES:-dist/deps/ai-runtime-archives}
+AI_RUNTIME_STAGE=${AI_RUNTIME_STAGE:-dist/deps/ai-runtime}
+if [[ -d "$AI_RUNTIME_ARCHIVES" || -d "$AI_RUNTIME_STAGE" ]]; then
+  for plat in darwin-arm64 darwin-amd64 linux-amd64 linux-arm64 windows-amd64; do
+    ext=tar.gz
+    [[ "$plat" == windows-* ]] && ext=zip
+    dest="dist/release/${SLUG}-ai-runtime-${plat}.${ext}"
+    if [[ -f "$AI_RUNTIME_ARCHIVES/${SLUG}-ai-runtime-${plat}.${ext}" ]]; then
+      cp "$AI_RUNTIME_ARCHIVES/${SLUG}-ai-runtime-${plat}.${ext}" "$dest"
+      echo "    $dest"
+      continue
+    fi
+    src="$AI_RUNTIME_STAGE/$plat"
+    [[ -d "$src" ]] || continue
+    if [[ "$plat" == windows-* ]]; then
+      if command -v zip >/dev/null 2>&1; then
+        (cd "$src" && zip -qr "$OLDPWD/$dest" .)
+        echo "    $dest"
+      fi
+    else
+      tar -C "$src" -czf "$dest" .
+      echo "    $dest"
+    fi
+  done
+fi
+
 # Portable SHA-256 command (Linux coreutils sha256sum, macOS shasum).
 sha256_cmd() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -60,10 +87,16 @@ sha256_cmd() {
   fi
 }
 
-# The archives and the executables in them.
+# The archives (including optional Hub-only ai-runtime archives) and the
+# executables inside the main platform archives.
 [[ -z "$packaged" ]] || (cd dist/release && {
-  sha256_cmd ./*.tar.gz | sed 's| \./| |'
+  shopt -s nullglob
+  files=(./*.tar.gz ./*.zip)
+  (( ${#files[@]} == 0 )) || sha256_cmd "${files[@]}" | sed 's| \./| |'
   for a in *.tar.gz; do
+    case "$a" in
+      "${SLUG}-ai-runtime-"*.tar.gz) continue ;;
+    esac
     n=${a%.tar.gz}
     s=$(tar -xzf "$a" -O "$n/$SLUG" | sha256_cmd | cut -d' ' -f1)
     echo "$s  $n/$SLUG"

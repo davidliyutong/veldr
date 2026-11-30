@@ -1,25 +1,32 @@
 /* ---------- settings ---------- */
-/* The settings dialog floats in the middle of the window and shrinks with
- * it, keeping a gutter on every side, rather than hanging from the top. */
-.modal-backdrop.settings-backdrop {
-  align-items: center;
-  padding: 16px;
+/* The settings tab's panel (Workspace.tsx) lies over the layout's tab,
+ * which stays mounted underneath, hidden: the page fills the workspace's
+ * area, a search and the scopes above the list of pages and the page,
+ * whose rows keep a readable width however wide the window is. */
+.settings-panel {
+  position: absolute;
+  inset: 0;
+  display: flex;
 }
-.modal.settings {
-  width: min(1040px, 100%);
-  height: min(760px, 100%);
+.settings-page {
+  flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--bg);
-  box-shadow: 0 18px 50px var(--shadow);
 }
-.modal.settings .settings-nav {
+.settings-page .settings-nav {
   background: var(--bg-1);
 }
-.modal.settings .modal-head {
+.settings-head {
+  flex: none;
+  display: flex;
+  align-items: center;
   gap: 6px;
+  height: var(--h-header);
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--line);
 }
 .settings-search {
   flex: 1;
@@ -27,11 +34,11 @@
   align-items: center;
   gap: 6px;
   max-width: 34rem;
-  margin: 0 auto 0 8px;
+  margin: 0 auto 0 0;
   padding: 1px 2px 1px 8px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--field);
   color: var(--fg-mute);
 }
 .settings-search:focus-within {
@@ -149,6 +156,9 @@
   overflow: auto;
   padding: 6px 28px 28px;
 }
+.settings-content {
+  max-width: 56rem;
+}
 .settings-page-title {
   margin: 14px 0 6px;
   font-size: var(--fs-xl);
@@ -184,7 +194,7 @@
 .setting:focus-within {
   background: color-mix(in srgb, var(--bg-3) 45%, transparent);
 }
-/* The row the dialog was opened at (openSettings({row})). */
+/* The row the tab was opened at (openSettings({row})). */
 .setting.asked {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
 }
@@ -282,6 +292,11 @@
   width: 22rem;
   max-width: 100%;
 }
+.settings-ssh-hosts {
+  margin-top: 6px;
+  width: 22rem;
+  max-width: 100%;
+}
 .setting-control select {
   min-width: 12rem;
   height: 1.9rem;
@@ -292,7 +307,7 @@
   padding: 0 2px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   cursor: pointer;
 }
 .settings-problems {
@@ -307,6 +322,13 @@
 .settings-problems > svg {
   flex: none;
   color: var(--warning);
+}
+.settings-problems-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
 }
 .settings-locked {
   display: flex;
@@ -415,7 +437,7 @@ button.disclosure:hover {
   padding: 0 8px;
   border: 1px solid var(--line-2);
   border-radius: 999px;
-  background: var(--bg);
+  background: var(--card);
 }
 .list-chip .icon {
   min-width: var(--ctl-sm);
@@ -444,7 +466,7 @@ button.disclosure:hover {
   gap: 8px;
   height: 2rem;
   padding: 0 8px 0 10px;
-  background: var(--bg);
+  background: var(--field);
   text-align: left;
   font-size: var(--fs-lg);
 }
@@ -500,7 +522,7 @@ button.disclosure:hover {
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
   white-space: pre-wrap;
   line-height: 1.4;
 }
@@ -643,7 +665,7 @@ button.danger-text:not(:disabled) {
   padding: 0 1px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   cursor: pointer;
 }
 .swatch-name {
@@ -761,7 +783,7 @@ button.danger-text:not(:disabled) {
   border: 1px solid var(--line-2);
   border-bottom-width: 2px;
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   white-space: nowrap;
 }
 .key-remove {

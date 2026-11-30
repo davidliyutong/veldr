@@ -1,12 +1,13 @@
 // The settings of the hub and of the user interfaces (backend/kernel/config/settings):
 // definitions and values from GET /api/settings, kept current by the hub's
-// "settings" pushes on /ws, changed with PUT and DELETE. The settings dialog
+// "settings" pushes on /ws, changed with PUT and DELETE. The settings tab
 // renders itself from the definitions; prefs.ts reads the values the UI
 // uses. Until the hub answers, the defaults of spec/generated/registry.json
 // apply (the same build's registry).
 
 import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
+import { canOperate, type Level } from './access';
 import { hasMessage, t } from './i18n';
 
 export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'list';
@@ -70,7 +71,9 @@ interface SettingsStore {
   defs: SettingDef[];
   values: Record<string, SettingState>;
   problems: SettingProblem[];
-  readOnly: boolean;
+  viewOnly: boolean;
+  /** The user's level on the hub (admin changes the AI providers' endpoints and keys). */
+  level: Level;
   file: string;
   client: Client;
 }
@@ -90,7 +93,8 @@ export const useSettings = create<SettingsStore>(() => ({
   defs: [],
   values: defaultValues(),
   problems: [],
-  readOnly: false,
+  viewOnly: false,
+  level: 'operate',
   file: '',
   client: 'browser',
 }));
@@ -119,7 +123,8 @@ export async function loadSettings(): Promise<boolean> {
       loaded: true,
       sections: j.sections ?? [],
       defs: j.definitions ?? [],
-      readOnly: !!j.read_only,
+      viewOnly: !canOperate(j.level),
+      level: j.level === 'admin' || j.level === 'operate' ? j.level : 'view',
       file: j.file ?? '',
       client: j.client === 'desktop' ? 'desktop' : 'browser',
     });
@@ -178,6 +183,12 @@ export function setSetting(key: string, value: SettingValue, machine?: string): 
     useSettings.setState({ values: { ...s.values, [key]: { ...(cur ?? { source: 'global' }), value, source: 'global' } } });
   }
   return change('PUT', '/api/settings', { key, value, machine: machine || undefined }, s.values);
+}
+
+/** Removes the keys of the settings file no setting has; the error's
+ * text, if any. */
+export function removeUnknownSettings(): Promise<string | undefined> {
+  return change('DELETE', '/api/settings/unknown');
 }
 
 /** Removes a value: the global one goes back to the default, a machine's

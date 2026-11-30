@@ -19,6 +19,9 @@ import { languageOf } from '../highlight/languages';
 import { isMarkdownPath } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
 import { FileBack } from './PluginPane';
+import { PathBar } from './PathBar';
+import { FileIcon } from '../fileIcons';
+import { join, normalizeDir } from '../lib/paths';
 
 const imageExt = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico)$/i;
 const videoExt = /\.(mp4|webm|mov|m4v|mkv|ogv)$/i;
@@ -111,7 +114,7 @@ export function PreviewPane({
   shown?: boolean;
   onActivate?(): void;
 }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const code = usePluginOn('vscode');
   const [siblings, setSiblings] = useState<RemoteStat[]>([]);
   const init = shownLast.get(`${m}\n${path}`);
@@ -134,6 +137,7 @@ export function PreviewPane({
   const isMedia = mediaExt.test(path);
   const url = fileUrl(m, path);
   const show = (next: string) => terms.mutate(m, (l) => L.setPreviewPath(l, pane, next));
+  const home = useStore((s) => s.machines[m]?.info?.home);
   const isMarkdown = isMarkdownPath(path);
   const base = useMemo(() => ({ m, dir: dirname(path) }), [m, path]);
 
@@ -261,7 +265,7 @@ export function PreviewPane({
         <a className="btn" href={fileUrl(m, path, true)}>
           {t('preview.download')}
         </a>
-        {!readOnly && code && (
+        {!viewOnly && code && (
           <button onClick={() => void actions.openInCode(m, path, 1, undefined, pane)}>{t('preview.openInCode')}</button>
         )}
       </div>
@@ -278,9 +282,10 @@ export function PreviewPane({
           ))}
         {dirEntries && (
           <div className="dir-list">
+            <PathBar path={path} home={home} onGo={show} />
             {dirEntries.map((e) => (
-              <div key={e.name} className="dir-entry" onClick={() => show(path.replace(/\/$/, '') + '/' + e.name)}>
-                <span>{e.is_dir ? '📁' : mediaExt.test(e.name) ? '🖼' : '📄'}</span>
+              <div key={e.name} className="dir-entry" onClick={() => show(join(normalizeDir(path), e.name))}>
+                <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
                 <span className="ellipsis">{e.name}</span>
                 <span className="muted small">{e.is_dir ? '' : formatSize(e.size)}</span>
               </div>

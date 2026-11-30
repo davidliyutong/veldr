@@ -167,7 +167,7 @@ describe('usage status item on hover', () => {
 
   beforeEach(async () => {
     vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
-    useSettings.setState({ values: {}, readOnly: false });
+    useSettings.setState({ values: {}, viewOnly: false });
     useUsage.setState({ snapshot: undefined, cost: undefined });
     setView({ remaining: false });
     useStore.getState().setPanel(undefined);

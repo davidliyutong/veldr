@@ -6,7 +6,7 @@
   min-width: 10rem;
   max-width: 100%;
   padding: 0 6px 0 8px;
-  background: var(--bg);
+  background: var(--field);
   text-align: left;
 }
 .picker-button .ellipsis {
@@ -39,7 +39,7 @@
   padding: 0 8px;
   font: inherit;
   color: var(--fg);
-  background: var(--bg);
+  background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
   outline: none;
@@ -145,7 +145,7 @@ svg.picker-icon {
   height: var(--ic-sm);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   color: var(--on-accent);
 }
 .picker-check.on {

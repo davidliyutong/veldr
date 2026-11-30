@@ -26,6 +26,7 @@ import { channelPair, type Channel } from '#kernel/channel.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, running, sshSpec, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import type { Level } from '#kernel/access/index.ts';
 import type { Backend } from './backend.ts';
 import { terminalsFeature, type TerminalsFeature, type TerminalsOptions } from './hub.ts';
 import type { Timing } from './timing.ts';
@@ -498,7 +499,8 @@ export class TestClient {
 export const errKind = (m: Msg): string => (m.error as { kind?: string } | undefined)?.kind ?? '';
 
 export interface RigOptions {
-  readOnly?: boolean;
+  /** Every user's level (admin by default). */
+  level?: Level;
   /** The booleans of the settings. */
   settings?: Record<string, boolean>;
   /** The ssh session the agent reports. */
@@ -530,7 +532,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const tc = testHub({
     features: [feature],
     machines,
-    readOnly: o.readOnly,
+    level: o.level,
     settings: o.settings ?? { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
   });
   const ws: object[] = [];

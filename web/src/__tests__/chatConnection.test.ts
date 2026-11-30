@@ -11,7 +11,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { ACK_TIMEOUT_MS, CommandError, IDLE_CLOSE_MS, RETRY_MIN_MS, type SubHandler } from '../plugins/chat/connection';
-import { ChatSourceImpl, dropSources, holdSource, KEEP_MS } from '../plugins/chat/source';
+import {
+  ChatSourceImpl,
+  DESKTOP_DETACHED_MAX,
+  DESKTOP_KEEP_IDLE,
+  DESKTOP_KEEP_MS,
+  DETACHED_MAX,
+  detachedCacheSize,
+  detachedMaxLimit,
+  dropSources,
+  holdSource,
+  INITIAL_TAIL_EVENTS,
+  KEEP_IDLE,
+  KEEP_MS,
+  keepIdleLimit,
+  keepMsLimit,
+  chatSource,
+} from '../plugins/chat/source';
+import { clearSavedScrolls, setSavedScroll } from '../conversation/scrollState';
 import { liveKey, resetChats, useChats } from '../plugins/chat/state';
 import { MAX_CLIENT_MESSAGE, MAX_SUBS, MAX_SUBS_PER_MACHINE } from '../plugins/chat/protocol';
 import type { ChatEvent, SourceEvent } from '../conversation/model';
@@ -27,11 +44,12 @@ beforeEach(() => {
   vi.spyOn(Math, 'random').mockReturnValue(0.5);
   hub = new FakeChatHub();
   hub.install();
-  useStore.getState().setReadOnly(false);
+  useStore.getState().setViewOnly(false);
   resetChats();
 });
 afterEach(() => {
   dropSources();
+  clearSavedScrolls();
   hub.conn.close();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -145,7 +163,7 @@ describe('the chat connection', () => {
     const sa = hub.conn.attach('m', A, handler());
     hub.open();
     hub.push({ t: 'attached', sub: sa.id, chat: { id: A } });
-    const codes = ['lost', 'offline', 'not_attached', 'busy', 'read_only', 'bad_request'];
+    const codes = ['lost', 'offline', 'not_attached', 'busy', 'forbidden', 'bad_request'];
     const results = codes.map(() => hub.conn.command('m', A, { op: 'cancel' }).catch((e: CommandError) => [e.code, e.unsure]));
     hub.ops('command').forEach((c, i) => hub.push({ t: 'ack', id: c.id, error: { code: codes[i], message: '' } }));
     expect(await Promise.all(results)).toEqual([
@@ -153,7 +171,7 @@ describe('the chat connection', () => {
       ['offline', true],
       ['not_attached', true],
       ['busy', false],
-      ['read_only', false],
+      ['forbidden', false],
       ['bad_request', false],
     ]);
   });
@@ -396,12 +414,12 @@ describe('the chat source', () => {
     await expect(source.send(text, 'u2')).rejects.toMatchObject({ code: 'busy' });
   });
 
-  it('refuses commands on a read-only page without sending them', async () => {
+  it('refuses commands on a view-only page without sending them', async () => {
     hub.chat(A, { kind: 'claude', state: 'idle' });
     const source = new ChatSourceImpl('m', A);
-    useStore.getState().setReadOnly(true);
-    expect(source.readOnly).toBe(true);
-    await expect(source.send([], 'u')).rejects.toMatchObject({ code: 'read_only' });
+    useStore.getState().setViewOnly(true);
+    expect(source.viewOnly).toBe(true);
+    await expect(source.send([], 'u')).rejects.toMatchObject({ code: 'forbidden' });
     await expect(source.respond('p', { option: 'allow_once' })).rejects.toBeInstanceOf(CommandError);
     expect(hub.ops('command')).toEqual([]);
   });
@@ -561,5 +579,208 @@ describe('the chat source', () => {
     await vi.advanceTimersByTimeAsync(KEEP_MS);
     expect(hub.ops('detach')).toEqual([{ op: 'detach', sub }]);
     expect(useChats.getState().live[liveKey('m', A)]).toBeUndefined();
+  });
+
+  it('buffers cold windowed replay atomically until replayTo without intermediate emits', async () => {
+    hub.auto = false;
+    const source = new ChatSourceImpl('m', A);
+    const seen: SourceEvent[] = [];
+    const wins: Array<{ loading: boolean; hasEarlier: boolean; hasLater: boolean }> = [];
+    source.subscribe((ev) => seen.push(ev));
+    source.subscribeWindow((w) => wins.push(w));
+    hub.open();
+    const att = hub.ops('attach')[0];
+    expect(att).toMatchObject({ op: 'attach', m: 'm', chat: A, tail: INITIAL_TAIL_EVENTS });
+
+    // Server sends window metadata (replayFrom=18..replayTo=20 out of first=1..20).
+    hub.push({
+      t: 'attached',
+      sub: att.sub,
+      chat: { id: A, kind: 'claude', state: 'idle', seq: 20 },
+      first: 1,
+      replayFrom: 18,
+      replayTo: 20,
+    });
+    expect(seen).toEqual([]);
+    expect(wins.at(-1)).toEqual({ loading: true, hasEarlier: true, hasLater: false });
+
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 18, t: 'user', content: [{ type: 'text', text: 'u18' }] } });
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 19, t: 'user', content: [{ type: 'text', text: 'u19' }] } });
+    // Still buffered until replayTo=20 arrives.
+    expect(seen).toEqual([]);
+
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 20, t: 'user', content: [{ type: 'text', text: 'u20' }] } });
+    expect(ts(seen)).toEqual(['info', 'user18', 'user19', 'user20']);
+    expect(wins.at(-1)).toEqual({ loading: false, hasEarlier: true, hasLater: false });
+    source.stop();
+  });
+
+  it('attaches around saved reading position, supports loadEarlier/loadLater -> live upgrade, and zero-flash jumpToLatest', async () => {
+    hub.auto = false;
+    setSavedScroll(A, { atEnd: false, scrollTop: 300, anchorItemId: 'message:user:50', anchorSeq: 50, limit: 300 });
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = new URL(url, 'http://localhost');
+      const before = u.searchParams.get('before');
+      const after = u.searchParams.get('after');
+      if (before === '48') {
+        return new Response(
+          JSON.stringify({
+            events: [
+              { seq: 46, t: 'user', content: [{ type: 'text', text: 'u46' }] },
+              { seq: 47, t: 'user', content: [{ type: 'text', text: 'u47' }] },
+            ],
+            first: 1,
+            last: 100,
+            hasEarlier: true,
+            hasLater: true,
+          }),
+          { status: 200 },
+        );
+      }
+      if (after === '52') {
+        return new Response(
+          JSON.stringify({
+            events: [
+              { seq: 53, t: 'user', content: [{ type: 'text', text: 'u53' }] },
+              { seq: 54, t: 'user', content: [{ type: 'text', text: 'u54' }] },
+            ],
+            first: 1,
+            last: 54,
+            hasEarlier: true,
+            hasLater: false,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 400 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const source = new ChatSourceImpl('m', A);
+    const seen: SourceEvent[] = [];
+    source.subscribe((ev) => seen.push(ev));
+    hub.open();
+
+    // First attach uses around: 50 from saved scroll state.
+    const att1 = hub.ops('attach')[0];
+    expect(att1).toMatchObject({ chat: A, tail: INITIAL_TAIL_EVENTS, around: 50 });
+    hub.push({
+      t: 'attached',
+      sub: att1.sub,
+      chat: { id: A, kind: 'claude', state: 'idle', seq: 100 },
+      first: 1,
+      replayFrom: 48,
+      replayTo: 52,
+      hasLater: true,
+    });
+    for (let s = 48; s <= 52; s++) {
+      hub.push({ t: 'event', sub: att1.sub, ev: { seq: s, t: 'user', content: [{ type: 'text', text: `u${s}` }] } });
+    }
+    expect(source.windowState()).toEqual({ loading: false, hasEarlier: true, hasLater: true });
+    expect(ts(seen)).toEqual(['info', 'user48', 'user49', 'user50', 'user51', 'user52']);
+
+    // loadEarlier fetches before=48 and emits older events.
+    const moreEarlier = await source.loadEarlier();
+    expect(moreEarlier).toBe(true);
+    expect(ts(seen).slice(-2)).toEqual(['user46', 'user47']);
+
+    // loadLater fetches after=52, reaches end (hasLater=false), and upgrades seamlessly to live attach from=54.
+    const moreLater = await source.loadLater();
+    expect(moreLater).toBe(false);
+    expect(source.windowState().hasLater).toBe(false);
+    expect(ts(seen).slice(-2)).toEqual(['user53', 'user54']);
+    const upgradeAtt = hub.ops('attach')[1];
+    expect(upgradeAtt).toMatchObject({ chat: A, from: 54 });
+    hub.push({ t: 'attached', sub: upgradeAtt.sub, chat: { id: A, kind: 'claude', state: 'idle', seq: 54 }, first: 1 });
+    // Upgrade emits info, NOT reattach or reset.
+    expect(seen.some((e) => e.t === 'reset' || e.t === 'reattach')).toBe(false);
+    source.stop();
+
+    // Zero-flash jumpToLatest from a historical window.
+    const source2 = new ChatSourceImpl('m', A);
+    const seen2: SourceEvent[] = [];
+    source2.subscribe((ev) => seen2.push(ev));
+    const attH = hub.ops('attach').at(-1)!;
+    hub.push({
+      t: 'attached',
+      sub: attH.sub,
+      chat: { id: A, kind: 'claude', state: 'idle', seq: 100 },
+      first: 1,
+      replayFrom: 48,
+      replayTo: 50,
+      hasLater: true,
+    });
+    for (let s = 48; s <= 50; s++) hub.push({ t: 'event', sub: attH.sub, ev: { seq: s, t: 'user' } });
+    expect(source2.windowState().hasLater).toBe(true);
+
+    const jumped = source2.jumpToLatest();
+    // Old items remain untouched while new tail attach is in flight (no blank reset yet!).
+    expect(seen2.some((e) => e.t === 'reset')).toBe(false);
+    const attTail = hub.ops('attach').at(-1)!;
+    expect(attTail.from).toBeUndefined();
+    expect(attTail.around).toBeUndefined();
+    expect(attTail.tail).toBe(INITIAL_TAIL_EVENTS);
+    hub.push({
+      t: 'attached',
+      sub: attTail.sub,
+      chat: { id: A, kind: 'claude', state: 'idle', seq: 100 },
+      first: 1,
+      replayFrom: 99,
+      replayTo: 100,
+    });
+    expect(seen2.some((e) => e.t === 'reset')).toBe(false);
+    hub.push({ t: 'event', sub: attTail.sub, ev: { seq: 99, t: 'user' } });
+    hub.push({ t: 'event', sub: attTail.sub, ev: { seq: 100, t: 'user' } });
+    await jumped;
+    expect(ts(seen2).slice(-4)).toEqual(['reset', 'info', 'user99', 'user100']);
+    expect(source2.windowState()).toEqual({ loading: false, hasEarlier: true, hasLater: false });
+    source2.stop();
+  });
+
+  it('keeps a detached in-memory snapshot across WS detach so return attaches incrementally from last, and scales limits on Desktop', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    hub.chat(A, { kind: 'claude', state: 'idle', seq: 2 }, [
+      { seq: 1, t: 'user', content: [{ type: 'text', text: 'one' }] },
+      { seq: 2, t: 'user', content: [{ type: 'text', text: 'two' }] },
+    ]);
+    const release = holdSource('m', A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detachedCacheSize()).toBe(0);
+    release();
+    await vi.advanceTimersByTimeAsync(KEEP_MS + 10);
+    // Live WS detached, but snapshot preserved in detachedCache.
+    expect(hub.ops('detach')).toHaveLength(1);
+    expect(detachedCacheSize()).toBe(1);
+
+    // Returning later hydrates immediately from detachedCache and attaches with from=2 (zero replay).
+    hub.auto = false;
+    const release2 = holdSource('m', A);
+    const src = chatSource('m', A);
+    const got: SourceEvent[] = [];
+    src.subscribe((ev) => got.push(ev));
+    expect(detachedCacheSize()).toBe(0);
+    // Cached events are already available synchronously before any WS round-trip.
+    expect(ts(got)).toEqual(['info', 'user1', 'user2']);
+    const deltaAtt = hub.ops('attach').at(-1)!;
+    expect(deltaAtt).toMatchObject({ chat: A, from: 2 });
+    expect(deltaAtt.tail).toBeUndefined();
+    expect(deltaAtt.around).toBeUndefined();
+    hub.push({ t: 'attached', sub: deltaAtt.sub, chat: { id: A, kind: 'claude', state: 'idle', seq: 3 }, first: 1 });
+    hub.push({ t: 'event', sub: deltaAtt.sub, ev: { seq: 3, t: 'user', content: [{ type: 'text', text: 'three' }] } });
+    expect(ts(got)).toEqual(['info', 'user1', 'user2', 'info', 'user3']);
+    release2();
+
+    // Desktop app exposes higher retention caps.
+    const g = globalThis as { desktopShell?: unknown };
+    const prev = g.desktopShell;
+    try {
+      delete g.desktopShell;
+      expect([keepMsLimit(), keepIdleLimit(), detachedMaxLimit()]).toEqual([KEEP_MS, KEEP_IDLE, DETACHED_MAX]);
+      g.desktopShell = {};
+      expect([keepMsLimit(), keepIdleLimit(), detachedMaxLimit()]).toEqual([DESKTOP_KEEP_MS, DESKTOP_KEEP_IDLE, DESKTOP_DETACHED_MAX]);
+    } finally {
+      if (prev === undefined) delete g.desktopShell;
+      else g.desktopShell = prev;
+    }
   });
 });

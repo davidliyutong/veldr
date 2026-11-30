@@ -44,11 +44,11 @@ export function continueInChat(m: string, terminal: string, target: { kind: stri
 
 export const ContinueInChat: HeaderActionsComponent = ({ m, terminal, leaf }) => {
   const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const chatOn = usePluginOn('chat');
   const [busy, setBusy] = useState(false);
   const target = chatTarget(leaf, record);
-  if (!target || readOnly || !chatOn) return null;
+  if (!target || viewOnly || !chatOn) return null;
   const label = t('agents.continueInChat');
   return (
     <button

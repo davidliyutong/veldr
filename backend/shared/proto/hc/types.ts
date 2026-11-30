@@ -122,6 +122,7 @@ export interface SubscribeParams {
   terminal?: string;
   children_of?: string;
   labels?: Record<string, string>;
+  docs?: string[];
 }
 
 /** The terminals now and the sequence number the events follow. */

@@ -38,7 +38,7 @@ describe('PreviewPane binary transition', () => {
   };
 
   beforeEach(() => {
-    useStore.setState({ machines: { m: machine('m', 'ready') }, order: ['m'], readOnly: false });
+    useStore.setState({ machines: { m: machine('m', 'ready') }, order: ['m'], viewOnly: false });
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);

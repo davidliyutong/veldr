@@ -17,6 +17,7 @@ import { useSize } from '../../lib/sizes';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
 import { FileIcon } from '../../fileIcons';
+import { PathInput } from '../../components/PathInput';
 import { followedDir, recentDirectory } from '../files/FilesPanel';
 import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
 import { cancelSearch, openMatch, runSearch, setSearch, useSearch } from './state';
@@ -264,24 +265,19 @@ export function SearchPanel() {
         {toggle('regex', 'search.regex', Regex)}
       </div>
       <div className="search-scope">
-        <input
-          className="search-input search-dir"
+        <PathInput
+          m={m}
+          className="search-dir-field"
+          inputClassName="search-input search-dir"
           type="text"
           aria-label={t('search.scope')}
           title={t('search.scope')}
           value={dir ? shortDir(dir, home) : ''}
-          spellCheck={false}
-          onChange={(e) => {
-            const v = e.target.value;
+          onChange={(v) => {
             const abs = home && (v === '~' || v.startsWith('~/')) ? home + v.slice(1) : v;
             setSearch({ scope: { m, dir: abs } });
           }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              now();
-            }
-          }}
+          onEnter={now}
         />
         <button
           className={`icon ${scoped === undefined ? 'on' : ''}`}

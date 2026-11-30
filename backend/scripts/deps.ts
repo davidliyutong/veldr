@@ -1,15 +1,25 @@
-// Pinned upstream releases of the four native submodules split out into
+// Pinned upstream releases of the five native submodules split out into
 // independent repositories (davidliyutong/<slug>-<component>):
 //   - encoder:    Linux FFmpeg/NVENC/VA-API/libvpx window video encoder
 //   - vt:         Ghostty libghostty-vt WebAssembly terminal emulator
 //   - gpupick:    Linux CUDA_VISIBLE_DEVICES GPU isolation LD_PRELOAD .so
 //   - gui-helper: Static Linux X11/Wayland capture, compositor and keeper
+//   - ai-runtime: Hub-only local AI native workers (llama.cpp + sherpa-onnx)
 //
 // Downloads are verified against these SHA-256 digests at fetch time
 // (fetch-deps.ts) before any member is extracted.
+import {
+  AI_RUNTIME,
+  AI_RUNTIME_OWNER,
+  AI_RUNTIME_PLATFORMS,
+  MAX_AI_RUNTIME_ARCHIVE,
+  type AiRuntimePlatform,
+} from '../shared/ai-runtime/manifest.ts';
 import type { Artifact } from './hcdist.ts';
 
-export const OWNER = 'davidliyutong';
+export { AI_RUNTIME, AI_RUNTIME_PLATFORMS, MAX_AI_RUNTIME_ARCHIVE, type AiRuntimePlatform };
+
+export const OWNER = AI_RUNTIME_OWNER;
 // Fixed upstream repository prefix on GitHub (stays unchanged if a fork
 // renames the downstream product with scripts/rename.sh).
 const UPSTREAM = ['vel', 'dr'].join('');
@@ -98,6 +108,7 @@ export const ALL_SUBMODULES = {
   vt: VT,
   gpupick: GPUPICK,
   'gui-helper': GUI_HELPER,
+  'ai-runtime': AI_RUNTIME,
 } as const;
 
 export type SubmoduleKind = keyof typeof ALL_SUBMODULES;

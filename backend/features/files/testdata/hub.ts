@@ -7,6 +7,7 @@ import { abortable } from '#hosts/bun/abortable.ts';
 import type { Hub } from '#kernel/hub.ts';
 import { agentDialer, localSpec, running, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
+import type { Level } from '#kernel/access/index.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import type { Info } from '#shared/proto/agentproto/index.ts';
 import { fileTransfersFeature, filesFeature } from '../hub.ts';
@@ -16,7 +17,8 @@ import { fsAgent, type FsRootMap, type PluginHandler } from './agent.ts';
 export interface FilesHubOptions {
   plugin?: PluginHandler;
   root?: FsRootMap;
-  readOnly?: boolean;
+  /** Every user's level (admin by default). */
+  level?: Level;
   specs?: Spec[];
   info?: Info;
   platform?: string;
@@ -41,7 +43,7 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
   const tc = testHub({
     features: [fileTransfersFeature({ downloads }), filesFeature({ platform: o.platform ?? 'linux' })],
     machines,
-    readOnly: o.readOnly,
+    level: o.level,
     settings: { 'plugins.files.enabled': o.explorer ?? true },
   });
   const stopHub = running(tc.hub);
@@ -79,7 +81,7 @@ export function testPage(hub: Hub) {
     buffered: 0,
     close() {},
   };
-  const h = hub.pages.connect(ch, { client: 'browser', readOnly: false, who: { remote: '127.0.0.1' } });
+  const h = hub.pages.connect(ch, { client: 'browser', level: 'admin', who: { remote: '127.0.0.1' } });
   const seen = new Map<string, number>();
   const events = (id: string) => sent.filter((m) => m.t === 'download' && m.id === id) as unknown as DownloadEvent[];
   return {

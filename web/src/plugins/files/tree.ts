@@ -9,10 +9,12 @@
 
 import { create } from 'zustand';
 import { listDir, type RemoteStat } from '../../lib/files';
+import { baseName, crumbs, join, parentOf, relativePath, within } from '../../lib/paths';
 import { loadPref, savePref } from '../../state/store';
 import { settingValue, useSettings } from '../../settings';
 import { selectAll, selectOnly, selectRange, selectToggle, type NavRow } from '../../components/tree/selection';
 import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
+import { explorerRefreshed } from './decorations';
 
 /** A directory's listing; error is why the last listing failed (the
  * entries listed before are kept), failures how many failed in a row. */
@@ -133,45 +135,8 @@ useSettings.subscribe((st, prev) => {
 
 // ---- paths (POSIX, as on machines) ----
 
-export function join(dir: string, name: string): string {
-  return dir === '/' ? `/${name}` : `${dir}/${name}`;
-}
-
-export function parentOf(p: string): string {
-  const i = p.lastIndexOf('/');
-  return i > 0 ? p.slice(0, i) : '/';
-}
-
-export function baseName(p: string): string {
-  return p.slice(p.lastIndexOf('/') + 1) || p;
-}
-
-/** p relative to root ("." for root itself), p itself outside it. */
-export function relativePath(root: string | undefined, p: string): string {
-  if (!root) return p;
-  if (p === root) return '.';
-  const pre = root === '/' ? '/' : root + '/';
-  return p.startsWith(pre) ? p.slice(pre.length) : p;
-}
-
-/** Whether p is dir or below it. */
-export const within = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : dir + '/');
-
-/** The directories from / to p, for the breadcrumb: [path, name]. */
-export function crumbs(p: string, home?: string): Array<[string, string]> {
-  const out: Array<[string, string]> = [];
-  let start = 0;
-  if (home && within(p, home) && home !== '/') {
-    out.push([home, '~']);
-    start = home.length;
-  } else out.push(['/', '/']);
-  for (const part of p.slice(start).split('/')) {
-    if (!part) continue;
-    const prev = out[out.length - 1][0];
-    out.push([join(prev, part), part]);
-  }
-  return out;
-}
+// Paths on machines, as every folder control spells them (lib/paths.ts).
+export { baseName, crumbs, join, parentOf, relativePath, within };
 
 // ---- rows ----
 
@@ -793,11 +758,13 @@ export function reloadDirs(paths: Iterable<string>) {
   if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
 }
 
-/** Lists the shown directories again (Refresh). */
+/** Lists the shown directories again (Refresh), and has the decorations'
+ * providers look again. */
 export function refresh() {
   const s = useTree.getState();
   for (const p of shownDirs(s)) void loadDir(p);
   if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
+  explorerRefreshed();
 }
 
 export function setExpanded(path: string, open: boolean) {

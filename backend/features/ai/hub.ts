@@ -1,0 +1,204 @@
+// The AI assistant (docs/features/43-ai-assistant.md): a plugin, off by
+// default, whose tasks reach their models through the AI provider registry
+// (backend/features/providers). It serves two kinds of the registry's
+// entries itself: verified coding agents run once for text (the hub's
+// subscription runner), and the local engine (its workers and models).
+import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { DEFAULT_AI_LIMITS, type AiLimits } from './limits.ts';
+import type { CatalogModel } from './models/catalog.ts';
+import { ModelManager } from './models/manager.ts';
+import { LlamaWorkerManager } from './native/llama.ts';
+import { RuntimeManager } from './native/runtime-manager.ts';
+import { SpeechWorkerManager } from './native/speech.ts';
+import type { Registry } from '#features/providers/registry.ts';
+import type { Capability, ModelInfo } from '#features/providers/types.ts';
+import { MODEL_CATALOG } from './models/catalog.ts';
+import type { SubscriptionRunner } from './providers/subscription.ts';
+import type { FetchLike } from './providers/types.ts';
+import { registerAiRoutes, type AiRoutesDeps, type RuntimeController } from './routes.ts';
+import { settings } from './settings.ts';
+import { aiHubDBFile, type AiPersistence } from './store.ts';
+import { WorkerAiStore } from './store-worker.ts';
+import { ReviewService } from './tasks/review.ts';
+
+export interface AiOptions {
+  /** The AI provider registry (compose.ts: the providers feature's). */
+  registry?: () => Registry;
+  /** Override fetch for model and runtime downloads in tests. */
+  fetch?: FetchLike;
+  /** Override persistence (MemoryAiStore in unit tests). */
+  store?: AiPersistence;
+  /** Hub-host one-shot subscription runner (macOS/Linux Bun host; undefined on Windows). */
+  subscriptions?: SubscriptionRunner;
+  /** Directory containing Hub-only native AI worker executables. */
+  runtimeDir?: string;
+  /** Override Hub-managed AI runtime cache directory (tests). */
+  runtimeCacheDir?: string;
+  /** Override RuntimeManager controller (tests). */
+  runtime?: RuntimeController & { resolvedDir?: () => string | undefined; close?: () => void };
+  /** Operator seed directories for offline model/runtime installation (--seed-dir). */
+  seedDirs?: readonly string[];
+  /** Forbid outbound model/runtime downloads (--offline). */
+  offline?: boolean;
+  /** Override worker executables & model dir/catalog (tests). */
+  llamaBin?: string;
+  llamaArgs?: readonly string[];
+  speechBin?: string;
+  speechArgs?: readonly string[];
+  modelsDir?: string;
+  modelCatalog?: readonly CatalogModel[];
+  /** Override concurrency/timeout/token limits in tests. */
+  limits?: Partial<AiLimits>;
+  /** Clock in ms (tests). */
+  now?: () => number;
+  /** Optional custom review task executor (tests). */
+  runReview?: AiRoutesDeps['runReview'];
+  onCacheCleared?: AiRoutesDeps['onCacheCleared'];
+}
+
+export function aiFeature(o: AiOptions = {}): FeatureDef {
+  return defineFeature({
+    id: 'ai',
+    defaultOff: true,
+    settings,
+    setup(ctx) {
+      const store = o.store ?? new WorkerAiStore(aiHubDBFile(ctx.settings.path), ctx.logger);
+      const limits: AiLimits = {
+        ...DEFAULT_AI_LIMITS,
+        ...o.limits,
+        timeoutMs: { ...DEFAULT_AI_LIMITS.timeoutMs, ...o.limits?.timeoutMs },
+        maxOutputTokens: { ...DEFAULT_AI_LIMITS.maxOutputTokens, ...o.limits?.maxOutputTokens },
+      };
+      if (!o.registry) throw new Error('ai: the AI provider registry is missing');
+      const registry = o.registry();
+
+      let llama!: LlamaWorkerManager;
+      let speech!: SpeechWorkerManager;
+
+      const runtime =
+        o.runtime ??
+        new RuntimeManager({
+          runtimeDir: o.runtimeDir,
+          cacheDir: o.runtimeCacheDir,
+          seedDirs: o.seedDirs,
+          offline: o.offline,
+          fetch: o.fetch,
+          onBroadcast: (ev) => ctx.broadcast(ev),
+          onBeforeRemove: async () => {
+            await Promise.all([llama.stopWorker(), speech.stopWorker()]);
+          },
+          logger: ctx.logger,
+        });
+
+      const resolveRuntimeDir = () => (runtime.resolvedDir ? runtime.resolvedDir() : o.runtimeDir);
+
+      llama = new LlamaWorkerManager({
+        runtimeDir: resolveRuntimeDir,
+        workerBin: o.llamaBin,
+        workerArgs: o.llamaArgs,
+        logger: ctx.logger,
+      });
+      speech = new SpeechWorkerManager({
+        runtimeDir: resolveRuntimeDir,
+        workerBin: o.speechBin,
+        workerArgs: o.speechArgs,
+        maxConcurrent: limits.maxSpeechConcurrent,
+        logger: ctx.logger,
+      });
+      const models = new ModelManager({
+        modelsDir: o.modelsDir,
+        catalog: o.modelCatalog,
+        seedDirs: o.seedDirs,
+        offline: o.offline,
+        fetch: o.fetch,
+        onBroadcast: (ev) => ctx.broadcast(ev),
+        onBeforeRemove: async (model) => {
+          if (model.role === 'fim' || model.role === 'text') {
+            await llama.unloadModel(model.role);
+          } else {
+            await speech.stopWorker();
+          }
+        },
+        logger: ctx.logger,
+      });
+
+      const now = o.now ?? Date.now;
+      const review = new ReviewService(store, { now, maxOutputTokens: limits.maxOutputTokens.review });
+      const onCacheCleared: NonNullable<AiRoutesDeps['onCacheCleared']> = (req) => {
+        review.onCacheCleared(req as Parameters<ReviewService['onCacheCleared']>[0]);
+        o.onCacheCleared?.(req);
+      };
+
+      let hubSignal: AbortSignal | undefined;
+      // What the registry's agent and local entries can do through the
+      // assistant: one-shot text from agents whose isolation is verified,
+      // and the local engine's models (each model one capability).
+      const subscriptions = o.subscriptions;
+      const role: Record<string, Capability | undefined> = { fim: 'fim', text: 'text', asr: 'speech' };
+      registry.extend('agent', {
+        caps: (e) => (e.type === 'agent' && subscriptions?.verified(e.kind) ? ['text'] : []),
+        missing: (e, cap) =>
+          e.type === 'agent' && cap === 'text'
+            ? subscriptions
+              ? 'isolation_unverified'
+              : process.platform === 'win32'
+                ? 'unsupported_os'
+                : undefined
+            : undefined,
+        // Read by the CLI on the hub's host (when chats, which ask a
+        // machine's chat host, are off), kept in the registry's cache.
+        models: async (e, x) => {
+          if (e.type !== 'agent' || !subscriptions?.listModels || !subscriptions.verified(e.kind)) return undefined;
+          if (!x.refresh) return (await x.cache.get()) ?? { models: [] };
+          return x.cache.put(await subscriptions.listModels(e.kind, x.signal));
+        },
+      });
+      registry.extend('local', {
+        caps: () => ['text', 'fim', 'speech'],
+        status: () =>
+          llama.status().available || speech.status().available ? undefined : { available: false, reason: 'engine_unavailable' },
+        models: async () => {
+          const out: ModelInfo[] = [];
+          for (const m of MODEL_CATALOG) {
+            const cap = role[m.role];
+            if (!cap) continue;
+            const installed = Boolean(models.installedFile(m.id)) && (m.role !== 'asr' || Boolean(models.installedFile('silero-vad')));
+            out.push({ id: m.id, name: m.title, caps: [cap], installed, ...(m.recommendedFor ? { recommended: m.recommendedFor } : {}) });
+          }
+          return { models: out };
+        },
+      });
+
+      registerAiRoutes(ctx, {
+        store,
+        registry,
+        subscriptions: o.subscriptions,
+        models,
+        runtime,
+        llama,
+        speech,
+        limits,
+        now,
+        hubSignal: () => hubSignal,
+        runReview: o.runReview ?? ((req, exec) => review.run(req, exec)),
+        onCacheCleared,
+      });
+
+      ctx.service('lifecycle', async (signal) => {
+        hubSignal = signal;
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        models.close();
+        runtime.close?.();
+        await Promise.allSettled([o.subscriptions?.close(), llama.close(), speech.close(), store.close?.()]);
+      });
+
+      ctx.onForget((machine) => {
+        onCacheCleared({ scope: 'machine', machine });
+        void Promise.resolve(store.forgetMachine(machine)).catch(() => {});
+      });
+    },
+  });
+}

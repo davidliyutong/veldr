@@ -17,7 +17,7 @@ import { panelMemory } from './memory';
  * they could not be read (an entry shown must be one the machine has).
  * Those last read are shown while the panel comes back (memory.ts). */
 export function Stashes({ m, root, version }: { m: string; root: string; version: number }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const rowH = useSize('row');
   const [stashes, setStashes] = useState<Stash[]>(() => panelMemory(m, root).stashes ?? []);
   useEffect(() => {
@@ -37,9 +37,9 @@ export function Stashes({ m, root, version }: { m: string; root: string; version
   }, [m, root, version]);
   if (!stashes.length) return null;
   const menu = (s: Stash): MenuEntry[] => [
-    { label: t('git.stash.apply'), disabled: readOnly, run: () => void runGit(m, root, 'stashApply', stashParams(s)) },
-    { label: t('git.stash.pop'), disabled: readOnly, run: () => void runGit(m, root, 'stashPop', stashParams(s)) },
-    { label: t('git.stash.drop'), danger: true, disabled: readOnly, run: () => void stashDrop(m, root, s) },
+    { label: t('git.stash.apply'), disabled: viewOnly, run: () => void runGit(m, root, 'stashApply', stashParams(s)) },
+    { label: t('git.stash.pop'), disabled: viewOnly, run: () => void runGit(m, root, 'stashPop', stashParams(s)) },
+    { label: t('git.stash.drop'), danger: true, disabled: viewOnly, run: () => void stashDrop(m, root, s) },
   ];
   return (
     <Section id="git.stashes" title={t('git.group.stashes')} count={stashes.length} defaultOpen={false}>
@@ -55,7 +55,7 @@ export function Stashes({ m, root, version }: { m: string; root: string; version
             title={s.message}
             onContextMenu={(e) => openMenu(e, menu(s))}
             actions={
-              readOnly ? undefined : (
+              viewOnly ? undefined : (
                 <>
                   <button
                     className="icon"

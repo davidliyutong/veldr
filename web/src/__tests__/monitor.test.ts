@@ -288,7 +288,7 @@ describe('monitor UI components', () => {
     useStore.setState({
       order: ['gpu'],
       machineId: 'gpu',
-      readOnly: false,
+      viewOnly: false,
       machines: {
         gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
       },
@@ -449,7 +449,7 @@ describe('monitor UI components', () => {
     useStore.setState({
       order: ['gpu', 'cpu'],
       machineId: 'gpu',
-      readOnly: false,
+      viewOnly: false,
       machines: {
         gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
         cpu: { id: 'cpu', label: 'CPU Box', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
@@ -532,6 +532,8 @@ describe('monitor UI components', () => {
     expect(host.querySelectorAll('.monitor-proc-row').length).toBe(1);
 
     // Click Terminate button on python3 -> sends POST /signal.
+    const lists = () => vi.mocked(globalThis.fetch).mock.calls.filter(([url]) => String(url).endsWith('/processes')).length;
+    const before = lists();
     const termBtn = host.querySelector<HTMLButtonElement>('.monitor-proc-actions button')!;
     await act(async () => {
       termBtn.click();
@@ -540,6 +542,9 @@ describe('monitor UI components', () => {
       '/api/m/gpu/p/monitor/signal',
       expect.objectContaining({ method: 'POST', body: JSON.stringify({ pid: 201, signal: 'TERM' }) }),
     );
+    // The list refreshes shortly after the signal (sendProcessSignal's
+    // timer), within this test rather than the next one.
+    await vi.waitFor(() => expect(lists()).toBe(before + 1), { timeout: 5000 });
   });
 
   it('does not abort or restart polling when opening or closing the status bar popover, and does not fetch when pausing Task Manager', async () => {

@@ -15,7 +15,7 @@ import * as L from '../../term/layout';
 import type { PluginDef } from '../api';
 import { CodeIcon } from '../../components/icons';
 
-const can = () => !useStore.getState().readOnly && !!actions.focusedContext();
+const can = () => !useStore.getState().viewOnly && !!actions.focusedContext();
 
 /** Whether the focused pane of the tab shown is a VS Code pane. */
 function codePaneFocused(): boolean {

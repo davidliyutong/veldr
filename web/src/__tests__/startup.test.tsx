@@ -6,7 +6,15 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Puzzle } from 'lucide-react';
-import { cachedFontWeight, rememberFontWeight, resetBootstrapForTests, retryFailedBootstrap, startBootstrap } from '../bootstrap';
+import { canOperate } from '../access';
+import {
+  cachedFontWeight,
+  loadConfig,
+  rememberFontWeight,
+  resetBootstrapForTests,
+  retryFailedBootstrap,
+  startBootstrap,
+} from '../bootstrap';
 import { initUpdateCheck } from '../update';
 import { FileTitle } from '../components/PluginPane';
 import { lazyPlugin } from '../plugins/lazy';
@@ -27,7 +35,7 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   resetBootstrapForTests();
-  useStore.setState({ connected: false, readOnly: false, sshLogin: true, toasts: [] });
+  useStore.setState({ connected: false, viewOnly: false, sshLogin: true, toasts: [] });
 });
 
 afterEach(() => {
@@ -47,7 +55,7 @@ describe('startBootstrap', () => {
       vi.fn(async (input: string | URL) => {
         const url = String(input);
         urls.push(url);
-        if (url === '/api/config') return new Response(JSON.stringify({ read_only: true, ssh_login: false }), { status: 200 });
+        if (url === '/api/config') return new Response(JSON.stringify({ level: 'view', ssh_login: false }), { status: 200 });
         if (url === '/api/settings')
           return new Response(JSON.stringify({ defs: [], sections: [], values: {}, problems: [] }), { status: 200 });
         if (url === '/api/keybindings')
@@ -62,7 +70,7 @@ describe('startBootstrap', () => {
     await Promise.all([first.settings, first.keybindings, first.config]);
 
     expect(urls.sort()).toEqual(['/api/config', '/api/keybindings', '/api/settings']);
-    expect(useStore.getState().readOnly).toBe(true);
+    expect(useStore.getState().viewOnly).toBe(true);
     expect(useStore.getState().sshLogin).toBe(false);
 
     // When all bootstrap requests succeeded, retryFailedBootstrap makes zero extra requests.
@@ -85,7 +93,7 @@ describe('startBootstrap', () => {
         attempt++;
         // First pass: /api/settings and /api/config fail transiently.
         if (attempt <= 2) return new Response('unavailable', { status: 503 });
-        if (url === '/api/config') return new Response(JSON.stringify({ read_only: true, ssh_login: false }), { status: 200 });
+        if (url === '/api/config') return new Response(JSON.stringify({ level: 'view', ssh_login: false }), { status: 200 });
         return new Response(JSON.stringify({ definitions: [], sections: [], values: {}, problems: [] }), { status: 200 });
       }),
     );
@@ -98,7 +106,31 @@ describe('startBootstrap', () => {
     await retryFailedBootstrap(boot);
     expect(urls.sort()).toEqual(['/api/config', '/api/settings']);
     expect(useSettings.getState().loaded).toBe(true);
-    expect(useStore.getState().readOnly).toBe(true);
+    expect(useStore.getState().viewOnly).toBe(true);
+  });
+
+  it("makes the page view only below the user's level operate", async () => {
+    expect([canOperate('admin'), canOperate('operate'), canOperate('view'), canOperate(undefined), canOperate('root')]).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
+    for (const [config, viewOnly] of [
+      [{ level: 'admin' }, false],
+      [{ level: 'operate' }, false],
+      [{ level: 'view' }, true],
+      [{}, true],
+    ] as const) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response(JSON.stringify(config), { status: 200 })),
+      );
+      useStore.setState({ viewOnly: !viewOnly });
+      expect(await loadConfig()).toBe(true);
+      expect([config, useStore.getState().viewOnly]).toEqual([config, viewOnly]);
+    }
   });
 
   it('remembers and restores cached terminal font weight', () => {

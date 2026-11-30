@@ -56,7 +56,6 @@ export function guiFeature(o: GUIOptions = {}): GUIFeature {
       const m = new Manager({
         machines: ctx.machines,
         settings: ctx.settings,
-        readOnly: ctx.readOnly,
         audit: ctx.audit,
         logger: ctx.logger,
         publish: (state) => ctx.pages.broadcast({ t: 'gui', state }),

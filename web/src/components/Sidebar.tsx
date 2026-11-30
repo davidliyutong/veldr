@@ -15,7 +15,15 @@ import {
   workspaceStatus,
   workspaceTitle,
 } from '../actions';
-import { codeText, failureText, shortPath, type MachineState } from '../lib/machine';
+import {
+  codeText,
+  failureText,
+  isMachineAttempting,
+  isMachineStoppedOrFailed,
+  machineStatusLabel,
+  shortPath,
+  type MachineState,
+} from '../lib/machine';
 import { useViewStatusOf } from '../plugins/registry';
 import { StatusDot, statusLabel } from './StatusDot';
 import { t, type MessageKey } from '../i18n';
@@ -40,6 +48,8 @@ import {
 } from '../state/multiSelect';
 import { navigationKey, TypeAhead, type NavRow } from './tree';
 import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW } from '../rowKeys';
+import { agentKey, agentOfKey, useSwipe, workspaceKey } from '../swipe';
+import { isMac } from '../keys';
 
 const MACHINES: MultiScope = { kind: 'machine' };
 const workspacesOf = (m: string): MultiScope => ({ kind: 'workspace', m });
@@ -90,7 +100,7 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
   const m = row.dataset.m ?? row.closest<HTMLElement>('[data-machine]')?.dataset.machine;
   const kind = ws ? 'workspace' : row.dataset.machineHead !== undefined ? 'machine' : undefined;
   const scope = ws && m ? workspacesOf(m) : MACHINES;
-  const readOnly = useStore.getState().readOnly;
+  const viewOnly = useStore.getState().viewOnly;
   const done = () => {
     e.preventDefault();
     e.stopPropagation();
@@ -131,10 +141,10 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
   } else if (kind && isToggleKey(e)) {
     done();
     clickRow({ shiftKey: false, metaKey: true, ctrlKey: true }, scope, key, kind === 'workspace' && m ? shownWorkspace(m) : undefined);
-  } else if (kind && e.key === 'F2' && !readOnly && m) {
+  } else if (kind && e.key === 'F2' && !viewOnly && m) {
     done();
     actions.startRename(kind, m, key);
-  } else if (kind && isDeleteKey(e) && !readOnly && m) {
+  } else if (kind && isDeleteKey(e) && !viewOnly && m) {
     done();
     if (kind === 'workspace') void actions.closeWorkspaces(m, targetIds(scope, key));
     else void actions.removeMachines(targetIds(scope, key));
@@ -147,11 +157,12 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
 export function Sidebar() {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   // The local machine while folders from Finder are dragged over the sidebar
   // (desktop app only): dropping them creates workspaces there.
   const [dropOn, setDropOn] = useState<string>();
   const scroll = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLElement>(null);
   // Where the list was scrolled stays across reloads of the page, once its
   // machines are back.
   const restored = useRef(false);
@@ -163,6 +174,7 @@ export function Sidebar() {
   }, [order.length]);
   return (
     <aside
+      ref={root}
       className="sidebar"
       onDragOver={(e) => {
         const local = carriesFiles(e.dataTransfer) ? folderDropTarget() : undefined;
@@ -183,7 +195,7 @@ export function Sidebar() {
     >
       <div className="sidebar-head">
         <span className="brand">{APP_NAME}</span>
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon"
             title={withKey(t('command.workspace.new'), 'workspace.new')}
@@ -193,7 +205,7 @@ export function Sidebar() {
             <FolderPlus />
           </button>
         )}
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon"
             title={t('menu.addMachine')}
@@ -231,9 +243,47 @@ export function Sidebar() {
       >
         {order.map((id) => machines[id] && <MachineItem key={id} m={machines[id]} />)}
       </div>
+      <SidebarSwitcher root={root} />
       {dropOn && <div className="sidebar-drop">{t('sidebar.dropFolders', { machine: dropOn })}</div>}
       <SidebarResizer />
     </aside>
+  );
+}
+
+/** The row a swipe through the left sidebar picked (swipe.ts), marked until
+ * it is shown. */
+const useSidebarPick = () => useSwipe((s) => (s.target === 'workspace' && s.open ? s.ids[s.index] : undefined));
+
+/** The note a swipe through the left sidebar shows under the list
+ * (swipe.ts), while the agent or workspace row picked is marked and
+ * scrolled into view: which agent or workspace of how many, and how the
+ * pick is taken (an agent's finished turn is marked read then). */
+function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }) {
+  const { target, ids, index } = useSwipe();
+  const picked = useSidebarPick();
+  useEffect(() => {
+    if (!picked) return;
+    const agent = agentOfKey(picked);
+    const [m, ws] = picked.split('\n');
+    const row = agent
+      ? `.inbox-item[data-m="${CSS.escape(agent.m)}"][data-pane="${CSS.escape(agent.pane)}"]`
+      : `.ws-item[data-m="${CSS.escape(m)}"][data-ws-id="${CSS.escape(ws)}"]`;
+    root.current?.querySelector<HTMLElement>(row)?.scrollIntoView?.({ block: 'nearest' });
+  }, [picked, root]);
+  if (target !== 'workspace') return null;
+  const agents = ids.filter((id) => agentOfKey(id)).length;
+  const agent = agentOfKey(ids[index]);
+  const key = isMac ? '⌘' : 'Alt';
+  const done = agent && attentionList().find((i) => i.m === agent.m && i.terminal === agent.pane)?.status === 'done';
+  return (
+    <div className="sidebar-switcher" role="status">
+      <span className="sidebar-switcher-at">
+        {agent
+          ? t('sidebar.agentSwitcher', { n: index + 1, total: agents })
+          : t('sidebar.workspaceSwitcher', { n: index - agents + 1, total: ids.length - agents })}
+      </span>
+      <span className="sidebar-switcher-hint">{done ? t('sidebar.agentSwipeHint', { key }) : t('app.swipeHint', { key })}</span>
+    </div>
   );
 }
 
@@ -324,6 +374,7 @@ function Inbox() {
   const all = attentionList();
   const items = all.filter((i) => i.status === 'blocked' || i.status === 'done');
   const working = all.filter((i) => i.status === 'working').length;
+  const swipePick = useSidebarPick();
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => ensureTabStop(box.current, `.inbox-item${ROW}`));
   return (
@@ -359,10 +410,13 @@ function Inbox() {
         return (
           <div
             key={`${m} ${terminal}`}
-            className={`inbox-item st-${status}`}
+            className={`inbox-item st-${status} ${swipePick === agentKey(m, terminal) ? 'swipe-pick' : ''}`}
             role="button"
             tabIndex={-1}
             data-nav={`${m} ${terminal}`}
+            // A swipe over the sidebar goes through these rows too (swipe.ts).
+            data-m={m}
+            data-pane={terminal}
             onMouseDown={keepFocus}
             onKeyDown={(e) => {
               if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -403,7 +457,7 @@ function MachineItem({ m }: { m: MachineState }) {
     setOpen(!disabled);
   }
   const selM = useStore((s) => s.machineId);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const sshLogin = useStore((s) => s.sshLogin);
   const renaming = useStore((s) => (s.renaming?.kind === 'workspace' && s.renaming.m === m.id ? s.renaming.id : undefined));
   const renamingMachine = useStore((s) => s.renaming?.kind === 'machine' && s.renaming.m === m.id);
@@ -420,6 +474,7 @@ function MachineItem({ m }: { m: MachineState }) {
   const sel = useMulti((s) => s.sel);
   const machinePicked = selectedIds(MACHINES, sel).includes(m.id);
   const picked = new Set(selectedIds(workspacesOf(m.id), sel));
+  const swipePick = useSidebarPick();
   const box = useRef<HTMLDivElement>(null);
   // One row of the list is its tab stop: the one the keyboard was on last,
   // else the workspace shown (of the machine shown).
@@ -444,7 +499,7 @@ function MachineItem({ m }: { m: MachineState }) {
         tabIndex={-1}
         onMouseDown={keepFocus}
         onPointerDown={(e) => {
-          if (e.button !== 0 || readOnly || renamingMachine || (e.target as HTMLElement).closest('button, input')) return;
+          if (e.button !== 0 || viewOnly || renamingMachine || (e.target as HTMLElement).closest('button, input')) return;
           if (e.shiftKey || e.metaKey || e.ctrlKey) return;
           startMachineDrag(e, { m: m.id, label: m.label, block: inMulti(MACHINES, m.id) ? selectedIds(MACHINES) : undefined });
         }}
@@ -457,17 +512,17 @@ function MachineItem({ m }: { m: MachineState }) {
           if (e.detail < 2) setOpen(!open);
         }}
         onDoubleClick={(e) => {
-          if (renamingMachine || readOnly || (e.target as HTMLElement).closest('button') || e.shiftKey || e.metaKey || e.ctrlKey) return;
+          if (renamingMachine || viewOnly || (e.target as HTMLElement).closest('button') || e.shiftKey || e.metaKey || e.ctrlKey) return;
           setOpen((o) => !o);
           actions.startRename('machine', m.id, m.id);
         }}
         onContextMenu={(e) => !renamingMachine && openMenu(e, machineMenuFor(m.id))}
-        title={[readOnly ? m.label : t('sidebar.machineHint', { label: m.label }), machineProblem(m) || m.platform]
+        title={[viewOnly ? m.label : t('sidebar.machineHint', { label: m.label }), machineProblem(m) || m.platform]
           .filter(Boolean)
           .join('\n')}
       >
         <span className="caret">{open ? <ChevronDown /> : <ChevronRight />}</span>
-        <span className={`mstatus ms-${m.status}`} title={t(`machine.${m.status}` as MessageKey)} />
+        <span className={`mstatus ms-${m.status}`} title={machineStatusLabel(m)} />
         {renamingMachine ? (
           <InlineEdit
             value={m.label}
@@ -479,7 +534,7 @@ function MachineItem({ m }: { m: MachineState }) {
         ) : (
           <span className="machine-label ellipsis">{m.label}</span>
         )}
-        {!readOnly && (
+        {!viewOnly && (
           <button
             className="icon row-action"
             title={t('sidebar.machineActions')}
@@ -501,23 +556,29 @@ function MachineItem({ m }: { m: MachineState }) {
         <div className="machine-body" data-m={m.id}>
           {m.status !== 'ready' && (
             <div className={`machine-status ms-${m.status}`}>
-              {t(`machine.${m.status}` as MessageKey)}
+              {machineStatusLabel(m)}
               {m.status === 'connecting' && m.deploy && <DeployProgress deploy={m.deploy} />}
+              {m.status === 'error' && m.retrying && <div className="small">{t('machine.retrying')}</div>}
               {m.code && <div className="small">{codeText(m.code)}</div>}
               {m.failure && <div className="small">{failureText(m.failure)}</div>}
               {m.error && <div className="small ellipsis2">{m.error}</div>}
-              {m.status === 'disabled' && !readOnly && (
+              {m.status === 'disabled' && !viewOnly && (
                 <div className="row">
                   <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
                 </div>
               )}
+              {isMachineAttempting(m) && !viewOnly && (
+                <div className="row">
+                  <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>
+                </div>
+              )}
               {m.status === 'auth_required' && m.kind === 'ssh' && !sshLogin && <div className="small">{t('sidebar.signInElsewhere')}</div>}
-              {(m.status === 'auth_required' || m.status === 'error') && !m.code && (
+              {isMachineStoppedOrFailed(m) && (
                 <div className="row">
                   {m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
                     <button onClick={() => useStore.getState().openAuth?.(m.id)}>{t('sidebar.authenticate')}</button>
                   )}
-                  {!readOnly && (
+                  {!viewOnly && (
                     <>
                       <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>
                       <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('sidebar.disable')}</button>
@@ -530,7 +591,7 @@ function MachineItem({ m }: { m: MachineState }) {
           {m.status === 'ready' && backend?.phase === 'error' && (
             <div className="machine-status ms-notice" title={backend.code}>
               {t(`backend.${backend.code}` as MessageKey)}
-              {!readOnly && (
+              {!viewOnly && (
                 <div className="row">
                   <button disabled={busy} onClick={() => void actions.terminalCore(m.id, 'start')}>
                     {t('menu.startCore')}
@@ -574,7 +635,7 @@ function MachineItem({ m }: { m: MachineState }) {
             return (
               <div
                 key={w.id}
-                className={`ws-item ${selected ? 'selected' : ''} ${picked.has(w.id) ? 'multi' : ''}`}
+                className={`ws-item ${selected ? 'selected' : ''} ${picked.has(w.id) ? 'multi' : ''} ${swipePick === workspaceKey(m.id, w.id) ? 'swipe-pick' : ''}`}
                 role="treeitem"
                 aria-level={2}
                 aria-selected={picked.has(w.id) || selected}
@@ -587,7 +648,7 @@ function MachineItem({ m }: { m: MachineState }) {
                   actions.selectWorkspace(m.id, w.id);
                 }}
                 onDoubleClick={(e) =>
-                  !readOnly &&
+                  !viewOnly &&
                   !e.shiftKey &&
                   !e.metaKey &&
                   !e.ctrlKey &&
@@ -595,13 +656,13 @@ function MachineItem({ m }: { m: MachineState }) {
                   actions.startRename('workspace', m.id, w.id)
                 }
                 onPointerDown={(e) => {
-                  if (e.button !== 0 || readOnly || editing || (e.target as HTMLElement).closest('button, input')) return;
+                  if (e.button !== 0 || viewOnly || editing || (e.target as HTMLElement).closest('button, input')) return;
                   if (e.shiftKey || e.metaKey || e.ctrlKey) return;
                   const scope = workspacesOf(m.id);
                   startWorkspaceDrag(e, { m: m.id, ws: w.id, label: name, block: inMulti(scope, w.id) ? selectedIds(scope) : undefined });
                 }}
                 onContextMenu={(e) => !editing && openMenu(e, workspaceMenuFor(m.id, w.id))}
-                title={readOnly ? about : t('sidebar.workspaceHint', { label: about })}
+                title={viewOnly ? about : t('sidebar.workspaceHint', { label: about })}
                 data-ws-id={w.id}
                 data-m={m.id}
                 data-nav={`w:${m.id}:${w.id}`}
@@ -633,7 +694,7 @@ function MachineItem({ m }: { m: MachineState }) {
                     <StatusDot status={agg} />
                   </span>
                 )}
-                {!readOnly && !editing && (
+                {!viewOnly && !editing && (
                   <button
                     className="icon row-action"
                     title={t('sidebar.workspaceActions')}
@@ -654,7 +715,7 @@ function MachineItem({ m }: { m: MachineState }) {
               </div>
             );
           })}
-          {layout && !readOnly && (
+          {layout && !viewOnly && (
             <div
               className="ws-item add"
               role="treeitem"

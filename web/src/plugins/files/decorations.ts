@@ -57,3 +57,33 @@ export function decorationsOf(m: string, dir: string): Record<string, FileDecora
  * providers that follow them (Git watches their
  * repositories); none while it is closed. */
 export const useShownDirs = create<{ m?: string; dirs: readonly string[] }>(() => ({ dirs: [] }));
+
+const refreshers = new Set<() => void>();
+
+/** Runs fn when the explorer lists its directories again (Refresh, its
+ * machine back online), for providers that read more than the listings
+ * (Git: the repositories below a folder); returns the function that stops
+ * it. */
+export function onExplorerRefresh(fn: () => void): () => void {
+  refreshers.add(fn);
+  return () => refreshers.delete(fn);
+}
+
+/** Tells the providers that the explorer was refreshed (tree.ts). */
+export function explorerRefreshed() {
+  for (const fn of refreshers) fn();
+}
+
+/** Short notes providers show under the explorer's rows, by provider (Git:
+ * not every repository below a folder shows its status). */
+export const useTreeNotes = create<{ notes: Readonly<Record<string, string>> }>(() => ({ notes: {} }));
+
+/** Sets provider id's note (none: removes it). */
+export function setTreeNote(id: string, text: string | undefined) {
+  const cur = useTreeNotes.getState().notes;
+  if (cur[id] === text) return;
+  const notes = { ...cur };
+  if (text) notes[id] = text;
+  else delete notes[id];
+  useTreeNotes.setState({ notes });
+}

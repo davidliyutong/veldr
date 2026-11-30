@@ -7,6 +7,7 @@
 // terminal's directory, in the setting's permission mode) and the command
 // chat.new, the pane's menu (rename, close, delete), and read-only.
 
+import { useProviders } from '../ai/providers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
@@ -77,6 +78,7 @@ function routeOf(url: string, method: string) {
 }
 
 beforeEach(async () => {
+  showOnly([]);
   setLocale('en');
   calls = [];
   answers = {};
@@ -107,7 +109,7 @@ beforeEach(async () => {
   });
   hub.install();
   const s = useStore.getState();
-  s.setReadOnly(false);
+  s.setViewOnly(false);
   s.setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
   s.selectMachine('m');
   hub.model.subscribe('m');
@@ -123,6 +125,25 @@ afterEach(() => {
   definePlugins([]);
   vi.unstubAllGlobals();
 });
+
+/** The registry's Claude Code entry, showing only these models ([] all). */
+function showOnly(visibleModels: string[]) {
+  useProviders.setState({
+    loaded: true,
+    error: undefined,
+    providers: ['claude', 'codex', 'agy', 'kimi', 'grok'].map((k) => ({
+      id: k,
+      type: 'agent' as const,
+      kind: k as 'claude',
+      name: '',
+      enabled: true,
+      visibleModels: k === 'claude' ? visibleModels : [],
+      manualModels: [],
+      caps: [],
+      status: { available: true },
+    })),
+  });
+}
 
 describe('the chats’ states', () => {
   it('takes the hub’s messages in the order of their revs', () => {
@@ -266,7 +287,7 @@ describe('the chat panes’ statuses', () => {
     const posts = calls.filter((c) => c.method === 'POST');
     expect(posts.map((c) => c.url)).toEqual([`/api/m/m/p/chat/seen?chat=${A}&seq=42`]);
     // Not from a read-only page.
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     calls = [];
     seen('m', view(A));
     await settle();
@@ -484,7 +505,7 @@ describe('new chats', () => {
         }),
         { status: 200 },
       );
-    useSettings.setState({ values: { 'chat.visibleModels.claude': { value: ['haiku', 'opus'], source: 'global' } } });
+    showOnly(['haiku', 'opus']);
     const item = chatPlugin.newTabItems!('m').find((i) => i.id === 'chat.claude')!;
     await item.run('m', 'w1w1w1w1');
     await settle();
@@ -500,33 +521,38 @@ describe('new chats', () => {
     // Every model shown, no choice: the agent's own default.
     expect(startModelOptions({}, 'claude', offered)).toEqual({});
     // A choice: that model; with every model shown nothing else is asked.
-    expect(startModelOptions(values({ 'chat.model.claude': 'sonnet' }), 'claude', offered)).toEqual({ model: 'sonnet' });
+    expect(startModelOptions(values({ 'purpose.chat.claude': 'claude/sonnet' }), 'claude', offered)).toEqual({ model: 'sonnet' });
     // A choice the agent no longer lists (its cached list): the agent's own default.
-    expect(startModelOptions(values({ 'chat.model.claude': 'opus-old' }), 'claude', offered)).toEqual({});
+    expect(startModelOptions(values({ 'purpose.chat.claude': 'claude/opus-old' }), 'claude', offered)).toEqual({});
     // Unknown list: the choice is asked, the adapter checks it against the agent's.
-    expect(startModelOptions(values({ 'chat.model.claude': 'opus-old' }), 'claude')).toEqual({ model: 'opus-old' });
-    // Only some shown: the choice first, then the shown ones in the agent's order.
-    const some = { 'chat.visibleModels.claude': ['haiku', 'sonnet'] };
-    expect(startModelOptions(values({ ...some, 'chat.model.claude': 'haiku' }), 'claude', offered)).toEqual({
+    expect(startModelOptions(values({ 'purpose.chat.claude': 'claude/opus-old' }), 'claude')).toEqual({ model: 'opus-old' });
+    // Only some shown (the registry's entry): the choice first, then the shown ones in the agent's order.
+    showOnly(['haiku', 'sonnet']);
+    const some = {};
+    expect(startModelOptions(values({ ...some, 'purpose.chat.claude': 'claude/haiku' }), 'claude', offered)).toEqual({
       model: 'haiku',
       models: ['sonnet'],
     });
     // A hidden choice or one withdrawn is passed over.
-    expect(startModelOptions(values({ ...some, 'chat.model.claude': 'opus' }), 'claude', offered)).toEqual({
+    expect(startModelOptions(values({ ...some, 'purpose.chat.claude': 'claude/opus' }), 'claude', offered)).toEqual({
       model: 'sonnet',
       models: ['haiku'],
     });
-    expect(startModelOptions(values({ ...some, 'chat.model.claude': 'haiku' }), 'claude', ['default', 'sonnet'])).toEqual({
+    expect(startModelOptions(values({ ...some, 'purpose.chat.claude': 'claude/haiku' }), 'claude', ['default', 'sonnet'])).toEqual({
       model: 'sonnet',
     });
     // Every shown model withdrawn: the agent's own.
     expect(startModelOptions(values(some), 'claude', ['default', 'opus'])).toEqual({});
     // The one chosen last; none chosen yet: as the agent's default.
-    expect(startModelOptions(values({ 'chat.model.claude': LAST_MODEL, 'chat.lastModel.claude': 'opus' }), 'claude', offered)).toEqual({
+    showOnly([]);
+    expect(
+      startModelOptions(values({ 'purpose.chat.claude': `claude/${LAST_MODEL}`, 'chat.lastModel.claude': 'opus' }), 'claude', offered),
+    ).toEqual({
       model: 'opus',
     });
-    expect(startModelOptions(values({ 'chat.model.claude': LAST_MODEL }), 'claude', offered)).toEqual({});
+    expect(startModelOptions(values({ 'purpose.chat.claude': `claude/${LAST_MODEL}` }), 'claude', offered)).toEqual({});
     // Why a choice cannot start a chat.
+    showOnly(['haiku', 'sonnet']);
     expect(modelUnavailable(values(some), 'claude', 'opus', offered)).toBe('hidden');
     expect(modelUnavailable(values(some), 'claude', 'haiku', ['sonnet'])).toBe('withdrawn');
     expect(modelUnavailable(values(some), 'claude', 'haiku', offered)).toBeUndefined();
@@ -536,7 +562,7 @@ describe('new chats', () => {
     const put = () => calls.filter((c) => c.method === 'PUT' && c.url === '/api/settings').map((c) => c.body);
     await rememberModel('claude', 'opus');
     expect(put()).toEqual([]);
-    useSettings.setState({ values: { 'chat.model.claude': { value: LAST_MODEL, source: 'global' } } });
+    useSettings.setState({ values: { 'purpose.chat.claude': { value: `claude/${LAST_MODEL}`, source: 'global' } } });
     await rememberModel('claude', 'opus');
     expect(put()).toEqual([{ key: 'chat.lastModel.claude', value: 'opus' }]);
   });
@@ -583,7 +609,7 @@ describe('new chats', () => {
     cmd.run();
     expect(useMenu.getState().menu).toBeUndefined();
     expect(toast).toHaveBeenCalledWith(t('chat.noAgents', { machine: 'box' }));
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(cmd.enabled!()).toBe(false);
   });
 
@@ -610,7 +636,7 @@ describe('new chats', () => {
 
   it('a read-only page starts no host to ask', async () => {
     answers['GET /api/m/m/p/chat/agents'] = notRunning;
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     chatPlugin.workspaceCreated!('m', 'w1w1w1w1');
     await settle();
     expect(calls.filter((c) => c.url.includes('/chat/agents')).map((c) => c.method)).toEqual(['GET']);
@@ -637,7 +663,7 @@ describe('new chats', () => {
 });
 
 describe('a chat’s folder', () => {
-  it('is trusted through the hub’s route, not from a read-only page', async () => {
+  it('is trusted through the hub’s route, not from a view-only page', async () => {
     applyMessage('m', msg([st(A, { cwd: '/home/u/my proj' })], 1, true));
     await chatSource('m', A).trust();
     const post = calls.find((c) => c.method === 'POST')!;
@@ -645,10 +671,10 @@ describe('a chat’s folder', () => {
     expect(post.body).toBeUndefined();
     answers['POST /api/m/m/p/chat/trust'] = () => new Response('{"error":"offline"}', { status: 409 });
     await expect(chatSource('m', A).trust()).rejects.toMatchObject({ code: 'offline' });
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     calls = [];
-    await expect(chatSource('m', A).trust()).rejects.toMatchObject({ code: 'read_only' });
-    await expect(chatSource('m', A).untrust()).rejects.toMatchObject({ code: 'read_only' });
+    await expect(chatSource('m', A).trust()).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(chatSource('m', A).untrust()).rejects.toMatchObject({ code: 'forbidden' });
     expect(calls).toEqual([]);
   });
 
@@ -711,7 +737,7 @@ describe('a chat pane’s menu', () => {
       t('chat.delete'),
     ]);
     expect(chatMenu('m', view('nope'))).toEqual([]);
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(labels(chatMenu('m', view(B)))).toEqual([t('chat.export')]);
     expect(chatMenu('m', view('nope'))).toEqual([]);
   });

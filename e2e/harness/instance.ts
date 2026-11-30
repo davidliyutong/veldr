@@ -8,8 +8,16 @@
 // instance's own API, then the home's remove() (the node with `node stop
 // --instance <name>`, and failing the API the terminal core with the
 // instance's own herdr-core executable on the instance's own socket).
+//
+// One hub of a namespace runs on a host (the hub's lock): hubs that share
+// a machine's node are other hosts' (docs/architecture.md#product-model).
+// A peer (peer()) is such a hub: the namespace's name, a home of its own
+// with the first home's ssh setup for its SSH machines (harness/sshd.ts)
+// and a copy of its machines file, so both reach those machines' nodes.
 
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TestHome } from './home';
 import { paths } from './paths';
@@ -44,13 +52,19 @@ export class Instance {
   private log: string[] = [];
   private exited?: Promise<void>;
 
-  /** Another hub of the instance (second()) leaves the instance's node,
-   * terminal core and home to the first. */
+  /** A hub started again in the instance's home (again()) leaves its
+   * node, terminal core and home to the instance. */
   private readonly shares: boolean;
+  /** The SSH machines a peer connects (their ids); empty for the others. */
+  private readonly only: readonly string[];
 
-  private constructor(of?: Instance, options: { settings?: Record<string, unknown>; codeServerSeed?: string } = {}) {
+  private constructor(
+    of?: Instance,
+    options: { settings?: Record<string, unknown>; codeServerSeed?: string; home?: TestHome; only?: readonly string[] } = {},
+  ) {
     this.shares = !!of;
-    this.h = of?.h ?? new TestHome(options.settings);
+    this.only = options.only ?? [];
+    this.h = options.home ?? of?.h ?? new TestHome(options.settings);
     this.codeServerSeed = options.codeServerSeed ?? of?.codeServerSeed;
     this.name = this.h.name;
     this.home = this.h.dir;
@@ -58,15 +72,46 @@ export class Instance {
     this.bin = this.h.bin;
   }
 
-  /** Starts a second hub of this instance (its name and home): another UI
-   * of the same machines, which reaches the same local node, and with
-   * stored the machines the first one added. Its stop() stops that hub
-   * only. */
-  async second(stored = false, exe = paths.hub): Promise<Instance> {
+  /** Starts a hub of this instance's namespace on another host (a home
+   * of its own, its own --instance) that connects the SSH machines this
+   * hub added, as stored here, and nothing else: it shares their nodes
+   * with this hub. exe is the hub's executable (a newer build's). Its
+   * stop() stops it and removes its home. */
+  async peer(exe = paths.hub): Promise<Instance> {
+    const home = new TestHome(this.h.settings, this.name);
+    const data = (h: string) => join(h, `.${paths.slug}-${this.name}`);
+    const stored = JSON.parse(readFileSync(join(data(this.home), 'machines.json'), 'utf8')) as { machines: { id: string; kind: string }[] };
+    copyFileSync(join(data(this.home), 'machines.json'), join(data(home.dir), 'machines.json'));
+    // The first home's ssh setup, its paths made the peer's.
+    const ssh = join(this.home, '.ssh');
+    mkdirSync(join(home.dir, '.ssh'), { recursive: true, mode: 0o700 });
+    for (const f of readdirSync(ssh))
+      writeFileSync(join(home.dir, '.ssh', f), readFileSync(join(ssh, f), 'utf8').replaceAll(this.home, home.dir), { mode: 0o600 });
+    writeFileSync(join(home.bin, 'ssh'), readFileSync(join(this.bin, 'ssh'), 'utf8').replaceAll(this.home, home.dir), { mode: 0o755 });
+    const only = stored.machines.filter((m) => m.kind === 'ssh').map((m) => m.id);
+    if (!only.length) throw new Error('a peer reaches the SSH machines of its hub: add one first');
+    const inst = new Instance(undefined, { home, only, codeServerSeed: this.codeServerSeed });
+    try {
+      await inst.launch(true, exe);
+      await waitFor(async () => (await inst.machines()).every((m) => m.status === 'ready'), {
+        what: "the peer's machines to connect",
+        timeout: 60_000,
+      });
+    } catch (e) {
+      await inst.stop();
+      throw e;
+    }
+    return inst;
+  }
+
+  /** Starts a hub again in this instance's home (its namespace on this
+   * host): it does not start while this instance's hub runs. Its stop()
+   * stops that hub only. */
+  async again(): Promise<Instance> {
     const inst = new Instance(this);
     try {
-      await inst.launch(stored, exe);
-      await waitFor(async () => (await inst.machine()).status === 'ready', { what: 'the second hub to connect', timeout: 20_000 });
+      await inst.launch();
+      await waitFor(async () => (await inst.machine()).status === 'ready', { what: 'the local machine to connect', timeout: 20_000 });
     } catch (e) {
       await inst.stop();
       throw e;
@@ -91,9 +136,11 @@ export class Instance {
     // --local-only leaves out stored machines only: the SSH machines a
     // test adds while the hub runs connect. --agent-dir holds the Linux
     // machine build they get (scripts/e2e.sh).
-    const args = ['--instance', this.name, '--listen', '127.0.0.1:0', '--parent-stdio', '--agent-dir', paths.agentsOf(exe)];
+    const args = ['--instance', this.h.instance, '--node-instance', this.name, '--listen', '127.0.0.1:0', '--parent-stdio'];
+    args.push('--agent-dir', paths.agentsOf(exe));
     if (this.codeServerSeed) args.push('--seed-dir', this.codeServerSeed);
     if (!stored) args.push('--local-only');
+    for (const id of this.only) args.push('--machine', id);
     const proc = spawn(exe, args, {
       cwd: this.home,
       env: this.h.env(),
@@ -191,7 +238,8 @@ export class Instance {
    * hub, keeping the home directory (what a test checks after the hub is
    * gone). */
   async stopHub(terminalCore = true) {
-    if (terminalCore && this.baseURL && this.proc?.exitCode === null) {
+    // A peer has no local machine: its terminal core is the first hub's.
+    if (terminalCore && !this.only.length && this.baseURL && this.proc?.exitCode === null) {
       try {
         await this.api('POST', '/api/m/local/hc/stop');
       } catch {

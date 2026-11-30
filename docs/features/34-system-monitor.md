@@ -38,7 +38,7 @@ A node shares one sample among its hubs and the hub one among its pages, so rate
 
 ## Security
 
-`POST /api/m/{id}/p/monitor/signal` is mutating: refused in `--read-only`, behind the hub's guards, audited as `monitor.signal` with `pid` and `signal`. The agent allows only the six signals and uses no shell ([SECURITY.md](../../SECURITY.md)).
+`POST /api/m/{id}/p/monitor/signal` is mutating: refused below `operate`, behind the hub's guards, audited as `monitor.signal` with `pid` and `signal`. The agent allows only the six signals and uses no shell ([SECURITY.md](../../SECURITY.md)).
 
 ## Testing
 

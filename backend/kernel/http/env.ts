@@ -2,6 +2,7 @@
 // middleware works out from it for the handlers (Hono's bindings and
 // variables).
 import type { Context } from 'hono';
+import type { Level } from '../access/index.ts';
 import type { AuditFields, Who } from '../audit.ts';
 import type { ChannelOpen } from '../channel.ts';
 import type { Machine } from '../machines/machine.ts';
@@ -31,6 +32,9 @@ export interface Peer {
 
 export interface Vars {
   client: Client;
+  /** The user's level (../access): on every resource, as none carries
+   * tags of its own. */
+  level: Level;
   /** A program of the hub's own host talking to its loopback address
    * directly, not through a proxy (guard.ts sameHost). */
   sameHost: boolean;

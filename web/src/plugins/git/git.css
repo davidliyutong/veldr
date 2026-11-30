@@ -35,6 +35,9 @@
 .git-repo-pick {
   margin: 0 8px 4px;
 }
+.git-repos-cut {
+  margin: 0 8px 4px;
+}
 .git-toolbar,
 .git-branch,
 .git-commit-row,
@@ -165,7 +168,7 @@
 .git-message {
   font: inherit;
   color: var(--fg);
-  background: var(--bg);
+  background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
   padding: 4px 6px;

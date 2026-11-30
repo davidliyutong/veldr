@@ -5,7 +5,7 @@
 // with history lines, which neither the program nor other viewers notice,
 // whose first paint is the snapshot.
 //
-// What this relies on of herdr-core (0.1.21, viewers.rs and wire.rs): every
+// What this relies on of herdr-core (0.1.22, viewers.rs and wire.rs): every
 // paint it sends starts with CAN and begins a DATA frame, so a DATA frame
 // that starts with CAN starts a paint, and a first DATA frame that does
 // not is the program's output. A first paint above 4 MiB is dropped

@@ -29,7 +29,8 @@ import {
   type ContentBlock,
   type SourceEvent,
 } from '../conversation/model';
-import type { ChatSource } from '../conversation/source';
+import type { ChatSource, WindowState } from '../conversation/source';
+import { peekSavedScroll } from '../conversation/scrollState';
 import { APP_SLUG } from '../brand';
 import { t } from '../i18n';
 
@@ -37,7 +38,7 @@ import { t } from '../i18n';
 
 class FakeSource implements ChatSource {
   id?: string;
-  readOnly?: boolean;
+  viewOnly?: boolean;
   events: SourceEvent[] = [];
   subs = new Set<(ev: SourceEvent) => void>();
   send = vi.fn(async (_content: ContentBlock[], _clientId: string) => {});
@@ -48,6 +49,23 @@ class FakeSource implements ChatSource {
   cancelQueued = vi.fn(async () => {});
   compact = vi.fn(async () => {});
   loadEarlier?: () => Promise<boolean>;
+  loadLater?: () => Promise<boolean>;
+  jumpToLatest?: () => Promise<void>;
+  subscribeWindow?: (fn: (w: WindowState) => void) => () => void;
+  win: WindowState = { loading: false, hasEarlier: false, hasLater: false };
+  winSubs = new Set<(w: WindowState) => void>();
+  enableWindow(initial: WindowState) {
+    this.win = initial;
+    this.subscribeWindow = (fn) => {
+      this.winSubs.add(fn);
+      fn(this.win);
+      return () => void this.winSubs.delete(fn);
+    };
+  }
+  setWindow(patch: Partial<WindowState>) {
+    this.win = { ...this.win, ...patch };
+    for (const fn of this.winSubs) fn(this.win);
+  }
   subscribe(fn: (ev: SourceEvent) => void) {
     this.subs.add(fn);
     for (const ev of this.events) fn(ev);
@@ -719,7 +737,7 @@ describe('the conversation view’s composer', () => {
     for (const [code, message] of [
       ['busy', t('conversation.error.busy', { agent: 'Claude Code' })],
       ['offline', t('conversation.error.offline')],
-      ['read_only', t('conversation.error.read_only')],
+      ['forbidden', t('conversation.error.forbidden')],
       ['too_large', t('conversation.error.too_large')],
       ['some_other', t('conversation.sendFailed')],
       [undefined, t('conversation.sendFailed')],
@@ -736,13 +754,13 @@ describe('the conversation view’s composer', () => {
 
   it('is read-only, every control disabled, when the view or the source says so', async () => {
     const s = new FakeSource();
-    await show(s, { readOnly: true });
+    await show(s, { viewOnly: true });
     const ta = q<HTMLTextAreaElement>('textarea')!;
     expect(ta.disabled).toBe(true);
-    expect(ta.placeholder).toBe(t('conversation.composer.readOnly'));
+    expect(ta.placeholder).toBe(t('conversation.composer.viewOnly'));
     expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(true);
     const ro = new FakeSource();
-    ro.readOnly = true;
+    ro.viewOnly = true;
     await show(ro);
     expect(q<HTMLTextAreaElement>('textarea')!.disabled).toBe(true);
     await show(s);
@@ -845,7 +863,7 @@ describe('the conversation view’s composer', () => {
     await show(s, { ref });
     act(() => ref.current!.focus());
     expect(document.activeElement).toBe(q('textarea'));
-    await show(s, { ref, readOnly: true });
+    await show(s, { ref, viewOnly: true });
     act(() => ref.current!.focus());
     expect(document.activeElement).toBe(q('[role="log"]'));
   });
@@ -917,29 +935,36 @@ describe('the conversation view with events of shapes no parser makes', () => {
   });
 });
 
+/** For tests that draw SHOWN_ITEMS items several times: seconds in jsdom on a 4-vCPU Windows runner. */
+const LONG_LIST_MS = 30_000;
+
 describe('the conversation view’s list', () => {
-  it('draws the last items, then earlier ones, then asks the source for more', async () => {
-    const s = new FakeSource();
-    for (let i = 0; i < SHOWN_ITEMS + 10; i++) s.emit(prompt(`p${i}`));
-    let more = true;
-    s.loadEarlier = vi.fn(async () => {
-      s.emit({ seq: 1, t: 'user', content: [text('the very first')] });
-      return (more = false);
-    });
-    await show(s);
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-    expect(q('.conv-user-text')?.textContent).toBe('p10');
-    await click(q('.conv-earlier button'));
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 10);
-    expect(s.loadEarlier).not.toHaveBeenCalled();
-    await click(q('.conv-earlier button'));
-    await settle();
-    expect(s.loadEarlier).toHaveBeenCalledTimes(1);
-    expect(more).toBe(false);
-    expect(q('.conv-user-text')?.textContent).toBe('the very first');
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 11);
-    expect(q('.conv-earlier')).toBeNull();
-  });
+  it(
+    'draws the last items, then earlier ones, then asks the source for more',
+    async () => {
+      const s = new FakeSource();
+      for (let i = 0; i < SHOWN_ITEMS + 10; i++) s.emit(prompt(`p${i}`));
+      let more = true;
+      s.loadEarlier = vi.fn(async () => {
+        s.emit({ seq: 1, t: 'user', content: [text('the very first')] });
+        return (more = false);
+      });
+      await show(s);
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
+      expect(q('.conv-user-text')?.textContent).toBe('p10');
+      await click(q('.conv-earlier button'));
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 10);
+      expect(s.loadEarlier).not.toHaveBeenCalled();
+      await click(q('.conv-earlier button'));
+      await settle();
+      expect(s.loadEarlier).toHaveBeenCalledTimes(1);
+      expect(more).toBe(false);
+      expect(q('.conv-user-text')?.textContent).toBe('the very first');
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 11);
+      expect(q('.conv-earlier')).toBeNull();
+    },
+    LONG_LIST_MS,
+  );
 
   it('offers the latest when the user scrolled away from it', async () => {
     const s = new FakeSource();
@@ -998,27 +1023,101 @@ describe('the conversation view’s list', () => {
     expect(top).toBe(1890);
   });
 
-  it('keeps the item read away from the end drawn while items come past the window', async () => {
+  it('a wheel up that moves the list a few pixels stays away: neither its scroll within the slack nor output drawn in the frame of the move pulls it back', async () => {
     const s = new FakeSource();
-    for (let i = 0; i < SHOWN_ITEMS; i++) s.emit(prompt(`p${i}`));
+    s.emit(prompt('a'), say('b'));
     await show(s);
     const log = q('[role="log"]')!;
-    let top = 0;
-    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 20000 });
+    let height = 2000;
+    let top = 1500;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
     Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
-    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
-    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = Math.min(v, height - 500)) });
+    const scrolled = () => act(async () => void log.dispatchEvent(new Event('scroll')));
+    const wheel = (deltaY: number) => act(async () => void log.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true })));
+    await scrolled();
+    // The wheel, then the scroll it makes: 4 px up, within the slack.
+    await wheel(-4);
+    top = 1496;
+    await scrolled();
     expect(q('.conv-jump')).not.toBeNull();
-    expect(q('.conv-user-text')?.textContent).toBe('p0');
-    for (let i = SHOWN_ITEMS; i < SHOWN_ITEMS + 5; i++) await emit(s, prompt(`p${i}`));
-    // The reader's item stays; the window grew instead.
-    expect(q('.conv-user-text')?.textContent).toBe('p0');
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 5);
-    // Back at the end the window holds the newest again.
+    height = 2400;
+    await emit(s, say('c'));
+    expect(top).toBe(1496);
+
+    // At the end again, output comes and is followed, before the scroll
+    // event that tells of it; the wheel up in that frame moves the list up
+    // less than the output moved it down.
     await click(q('.conv-jump'));
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-    expect(q('.conv-user-text')?.textContent).toBe('p5');
+    await scrolled();
+    expect(top).toBe(1900);
+    height = 2500;
+    await emit(s, say('d'));
+    expect(top).toBe(2000);
+    await wheel(-4);
+    top = 1996;
+    await scrolled();
+    expect(q('.conv-jump')).not.toBeNull();
+    height = 2600;
+    await emit(s, say('e'));
+    expect(top).toBe(1996);
+    // A move up within a pixel of the end (a trackpad's slowest) leaves it too.
+    await click(q('.conv-jump'));
+    await scrolled();
+    await wheel(-0.5);
+    top = 2099.5;
+    await scrolled();
+    expect(q('.conv-jump')).not.toBeNull();
+
+    // The scroll told before its wheel event: the move up is the user's still.
+    await click(q('.conv-jump'));
+    await scrolled();
+    top = 2096;
+    await scrolled();
+    await wheel(-4);
+    top = 2092;
+    await scrolled();
+    expect(q('.conv-jump')).not.toBeNull();
+    height = 2650;
+    await emit(s, say('e2'));
+    expect(top).toBe(2092);
+    height = 2600;
+
+    // Brought back down near the end by the user: it holds there again.
+    await wheel(4);
+    top = 2090;
+    await scrolled();
+    expect(q('.conv-jump')).toBeNull();
+    height = 2700;
+    await emit(s, say('f'));
+    expect(top).toBe(2200);
   });
+
+  it(
+    'keeps the item read away from the end drawn while items come past the window',
+    async () => {
+      const s = new FakeSource();
+      for (let i = 0; i < SHOWN_ITEMS; i++) s.emit(prompt(`p${i}`));
+      await show(s);
+      const log = q('[role="log"]')!;
+      let top = 0;
+      Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 20000 });
+      Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+      Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(q('.conv-jump')).not.toBeNull();
+      expect(q('.conv-user-text')?.textContent).toBe('p0');
+      for (let i = SHOWN_ITEMS; i < SHOWN_ITEMS + 5; i++) await emit(s, prompt(`p${i}`));
+      // The reader's item stays; the window grew instead.
+      expect(q('.conv-user-text')?.textContent).toBe('p0');
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 5);
+      // Back at the end the window holds the newest again.
+      await click(q('.conv-jump'));
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
+      expect(q('.conv-user-text')?.textContent).toBe('p5');
+    },
+    LONG_LIST_MS,
+  );
 
   it('starts over when its source starts over', async () => {
     const s = new FakeSource();
@@ -1066,6 +1165,69 @@ describe('the conversation view’s list', () => {
     await emit(s, say('more text while away'));
     expect(restoredTop).toBe(420);
     expect(q('.conv-jump')).not.toBeNull();
+  });
+
+  it('suppresses empty-state flash while loading and supports bidirectional historical window controls', async () => {
+    const s = new FakeSource();
+    s.id = 'chat-window-1';
+    s.enableWindow({ loading: true, hasEarlier: false, hasLater: false });
+    s.loadEarlier = vi.fn(async () => false);
+    s.loadLater = vi.fn(async () => {
+      s.emit(prompt('newer'));
+      s.setWindow({ hasLater: false });
+      return false;
+    });
+    s.jumpToLatest = vi.fn(async () => {
+      s.setWindow({ hasLater: false });
+    });
+
+    await show(s);
+    // While loading with 0 items, shows loading text rather than the empty-chat prompt.
+    expect(q('.conv-empty')).not.toBeNull();
+    expect(q('.conv-empty')?.textContent).toContain(t('conversation.loading'));
+    expect(q('.conv-empty')?.textContent).not.toContain(t('conversation.empty', { agent: 'Claude Code' }));
+
+    // Historical window arrives: hasEarlier + hasLater both true.
+    const p1 = prompt('mid one');
+    const p2 = prompt('mid two');
+    await act(async () => {
+      s.emit(p1, p2);
+      s.setWindow({ loading: false, hasEarlier: true, hasLater: true });
+    });
+    await settle();
+    expect(q('.conv-empty')).toBeNull();
+    expect(q('.conv-earlier button')).not.toBeNull();
+    expect(q('.conv-later button')?.textContent).toBe(t('conversation.loadLater'));
+    // Jump to latest is always visible while browsing a historical window even when scrolled to bottom of the window.
+    expect(q('.conv-jump')).not.toBeNull();
+
+    // Clicking "Jump to latest" delegates to source.jumpToLatest().
+    await click(q('.conv-jump'));
+    expect(s.jumpToLatest).toHaveBeenCalledTimes(1);
+
+    // Re-enter historical window and test loadLater button.
+    await act(async () => s.setWindow({ hasLater: true }));
+    await click(q('.conv-later button'));
+    await settle();
+    expect(s.loadLater).toHaveBeenCalledTimes(1);
+    expect(q('.conv-later')).toBeNull();
+    expect(host.textContent).toContain('newer');
+
+    // Scrolling away records scrollState with sessionStorage persistence.
+    const log = q('[role="log"]')!;
+    let top = 250;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(peekSavedScroll('chat-window-1')).toMatchObject({ atEnd: false, scrollTop: 250 });
+
+    // Scrolling upward near top auto-triggers loadEarlier.
+    await act(async () => s.setWindow({ hasEarlier: true }));
+    top = 120;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+    expect(s.loadEarlier).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1139,9 +1301,9 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     await emit(s, { seq: next(), t: 'state', state: 'working' });
     expect(q('.conv-user-actions')).toBeNull();
 
-    // Hidden when readOnly.
+    // Hidden when viewOnly.
     await emit(s, { seq: next(), t: 'state', state: 'idle' });
-    await show(s, { onFork, readOnly: true });
+    await show(s, { onFork, viewOnly: true });
     expect(q('.conv-user-actions')).toBeNull();
   });
 

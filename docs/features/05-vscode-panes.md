@@ -46,7 +46,7 @@ Non-goals: replacing the terminal as the main surface; syncing VS Code settings 
 - The socket directory is 0700 and the socket 0600: `--auth none` is safe only because nothing else can connect.
 - The proxy strips the proxy-secret header and the desktop app's cookie both ways (`cookies.ts`), drops code-server's `Service-Worker-Allowed` (a worker could cover the UI's pages and outlast the switch) and adds `X-Frame-Options: SAMEORIGIN`.
 - code-server's port proxy (`/proxy/<port>/`, `/absproxy/<port>/`) is off and the hub refuses those paths: it would serve any service of the machine on the UI's origin. Forwarded ports open in the browser pane instead ([32](32-browser-and-ports.md)).
-- Read-only mode refuses bridge commands and VS Code altogether.
+- Viewers (below `operate`) are refused bridge commands and VS Code altogether.
 
 ## Testing
 

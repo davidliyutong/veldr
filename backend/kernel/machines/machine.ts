@@ -1,6 +1,8 @@
 // One machine: keeps a session with its agent while it is enabled, dialing
 // again with backoff when it fails, and serves the streams the agent opens
-// towards the hub.
+// towards the hub. It moves to another session of the machine, staying
+// ready, when its node drains (another took over) or when the dial reached
+// it through an older build and this one is in place (Dialed.upgraded).
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
@@ -11,10 +13,20 @@ import { deployCode } from './transport/errors.ts';
 import { closeStream, type AgentStream, type Session } from './transport/session.ts';
 import { Unusable, validTarget, type Deploy, type HCState, type Spec, type State, type Status } from './spec.ts';
 
-/** Connects to the agent of a spec: the session and the platform
- * ("os/arch", "" when the dial does not know it); progress reports what it
- * is doing (State.deploy). */
-export type Dialer = (spec: Spec, signal: AbortSignal, progress: (d: Deploy) => void) => Promise<{ session: Session; platform: string }>;
+/** A session with a machine's agent, as a dial made it. */
+export interface Dialed {
+  session: Session;
+  /** "os/arch", "" when the dial does not know it. */
+  platform: string;
+  /** Resolves when the dial reached the machine through an older build and
+   * this build is in place behind it: the machine dials again to move to
+   * it. */
+  upgraded?: Promise<void>;
+}
+
+/** Connects to the agent of a spec; progress reports what it is doing
+ * (State.deploy). */
+export type Dialer = (spec: Spec, signal: AbortSignal, progress: (d: Deploy) => void) => Promise<Dialed>;
 
 /** Serves a stream the agent opened towards the hub, after its header. */
 export type StreamHandler = (m: Machine, conn: AgentStream, h: Header) => void;
@@ -39,7 +51,7 @@ export interface Timing {
 }
 
 export const DEFAULT_TIMING: Timing = {
-  backoffMinMs: 500,
+  backoffMinMs: 1000,
   backoffMaxMs: 120_000,
   authRetryMs: 30_000,
   sessionRetryMs: 1000,
@@ -124,6 +136,13 @@ export class Machine {
   private enabled: boolean;
   /** Ends the connection loop of an enabled machine. */
   private stopRun: AbortController | null = null;
+  /** Ends the current dial / hello attempt when the user interrupts retries. */
+  private attempt: AbortController | null = null;
+  /** True after stop() until wake() or setEnabled(): parked for Retry/Disable. */
+  private paused = false;
+  /** Last error/failure seen in the current retry sequence, kept if stopped mid-dial. */
+  private lastError?: string;
+  private lastFailure?: string;
   private readonly retry = new Wait();
   private readonly enable = new Wait();
   private readonly deps: MachineDeps;
@@ -213,16 +232,26 @@ export class Machine {
     };
   }
 
-  private setStatus(status: Status, err?: unknown): void {
+  private setStatus(status: Status, err?: unknown, opts?: { retrying?: boolean }): void {
     this.update((st) => {
       st.status = status;
       if (err === undefined) delete st.error;
-      else st.error = errorText(err);
+      else {
+        st.error = errorText(err);
+        this.lastError = st.error;
+      }
       delete st.deploy;
+      delete st.stopped;
+      if (opts?.retrying) st.retrying = true;
+      else delete st.retrying;
       // Why the machine build could not be deployed, which the UI explains.
       const failure = err === undefined ? undefined : deployCode(err);
-      if (failure) st.failure = failure;
-      else delete st.failure;
+      if (failure) {
+        st.failure = failure;
+        this.lastFailure = failure;
+      } else {
+        delete st.failure;
+      }
     });
   }
 
@@ -236,10 +265,23 @@ export class Machine {
     });
   }
 
-  /** Ends a backoff wait at once (after an interactive authentication); a
-   * connected machine is not affected. */
+  /** Ends a backoff wait or paused state at once (manual Retry or after an
+   * interactive authentication); a connected or disabled machine is not affected. */
   wake(): void {
-    if (this.connected) return;
+    if (this.connected || !this.enabled || this.unusable) return;
+    this.paused = false;
+    this.lastError = undefined;
+    this.lastFailure = undefined;
+    this.retry.wake();
+  }
+
+  /** Interrupts an in-flight dial or automatic retry wait, parking the machine
+   * for manual Retry or Disable without disabling it. A connected or disabled
+   * machine is not affected. */
+  stop(): void {
+    if (this.connected || !this.enabled || this.unusable) return;
+    this.paused = true;
+    this.attempt?.abort(new Error('stopped'));
     this.retry.wake();
   }
 
@@ -298,6 +340,9 @@ export class Machine {
   setEnabled(on: boolean): boolean {
     if (this.enabled === on) return false;
     this.enabled = on;
+    this.paused = false;
+    this.lastError = undefined;
+    this.lastFailure = undefined;
     if (this.unusable) {
       // Its flag is kept; it stays in error, and is never dialed.
       this.update((st) => (st.enabled = on));
@@ -308,6 +353,9 @@ export class Machine {
         st.enabled = true;
         st.status = 'connecting';
         delete st.error;
+        delete st.failure;
+        delete st.retrying;
+        delete st.stopped;
       });
       this.enable.wake();
       return true;
@@ -322,7 +370,10 @@ export class Machine {
       st.enabled = false;
       st.status = 'disabled';
       delete st.error;
+      delete st.failure;
       delete st.deploy;
+      delete st.retrying;
+      delete st.stopped;
     });
   }
 
@@ -331,33 +382,79 @@ export class Machine {
     const t = this.timing;
     let backoff = t.backoffMinMs;
     let recoverUntil: number | undefined;
+    const parkStopped = async (): Promise<void> => {
+      recoverUntil = undefined;
+      this.update((st) => {
+        st.status = 'error';
+        st.stopped = true;
+        delete st.retrying;
+        delete st.deploy;
+        if (this.lastError) st.error = this.lastError;
+        else delete st.error;
+        if (this.lastFailure) st.failure = this.lastFailure;
+        else delete st.failure;
+      });
+      this.deps.logger(`machine ${this.label}: connection stopped (waiting for retry)`);
+      while (this.paused && !signal.aborted) {
+        this.retry.clear();
+        await this.retry.until(Infinity, signal);
+      }
+      backoff = t.backoffMinMs;
+    };
     const waitAfterTimeout = async (e: SSHTimeoutError): Promise<void> => {
       const remaining = recoverUntil !== undefined ? recoverUntil - performance.now() : 0;
       if (remaining > 0) {
         const wait = Math.min(retryDelay(backoff), remaining);
         backoff = Math.min(backoff * 2, t.backoffMaxMs);
+        this.setStatus('error', e, { retrying: true });
         this.deps.logger(`machine ${this.label}: ${errorText(e)} (retry in ${wait / 1000}s)`);
-        if ((await this.retry.until(wait, signal)) === 'woken') backoff = t.backoffMinMs;
+        const why = await this.retry.until(wait, signal);
+        if (this.paused) {
+          await parkStopped();
+          return;
+        }
+        if (why === 'woken') backoff = t.backoffMinMs;
         return;
       }
       recoverUntil = undefined;
+      this.setStatus('error', e);
       this.deps.logger(`machine ${this.label}: ${errorText(e)} (waiting for retry)`);
       await this.retry.until(Infinity, signal);
+      if (this.paused) {
+        await parkStopped();
+        return;
+      }
       backoff = t.backoffMinMs;
     };
     while (!signal.aborted) {
+      if (this.paused) {
+        await parkStopped();
+        continue;
+      }
       this.retry.clear();
       this.readyAt = undefined;
       this.setStatus('connecting');
-      let dialed: { session: Session; platform: string };
+      const attempt = new AbortController();
+      const abortAttempt = () => attempt.abort(signal.reason);
+      signal.addEventListener('abort', abortAttempt, { once: true });
+      this.attempt = attempt;
+      const clearAttempt = () => {
+        if (this.attempt === attempt) this.attempt = null;
+        signal.removeEventListener('abort', abortAttempt);
+      };
+      let dialed: Dialed;
       const progress = this.deployProgress();
       try {
-        dialed = await this.deps.dial(this.spec(), signal, progress.report);
+        dialed = await this.deps.dial(this.spec(), attempt.signal, progress.report);
       } catch (e) {
         progress.end();
+        clearAttempt();
         if (signal.aborted) return;
+        if (this.paused) {
+          await parkStopped();
+          continue;
+        }
         if (e instanceof SSHTimeoutError) {
-          this.setStatus('error', e);
           await waitAfterTimeout(e);
           continue;
         }
@@ -366,68 +463,98 @@ export class Machine {
           this.setStatus('auth_required', e);
           wait = t.authRetryMs;
         } else {
-          this.setStatus('error', e);
+          this.setStatus('error', e, { retrying: true });
           backoff = Math.min(backoff * 2, t.backoffMaxMs);
         }
         wait = retryDelay(wait);
         this.deps.logger(`machine ${this.label}: ${errorText(e)} (retry in ${wait / 1000}s)`);
-        if ((await this.retry.until(wait, signal)) === 'woken') backoff = t.backoffMinMs;
+        const why = await this.retry.until(wait, signal);
+        if (this.paused) {
+          await parkStopped();
+          continue;
+        }
+        if (why === 'woken') backoff = t.backoffMinMs;
         continue;
       }
       progress.end();
-      if (signal.aborted) {
+      if (signal.aborted || this.paused) {
+        clearAttempt();
         // The dial ended after the machine was stopped: not ready.
         dialed.session.close();
-        return;
+        if (signal.aborted) return;
+        await parkStopped();
+        continue;
       }
       let err: unknown;
       try {
-        await this.serve(dialed.session, dialed.platform, signal);
+        await this.serve(dialed, signal, attempt.signal, clearAttempt);
       } catch (e) {
         err = e;
+      } finally {
+        clearAttempt();
       }
       const wasReady = this.readyAt !== undefined;
       if (this.session && this.session !== dialed.session) this.session.close();
       this.session = null;
-      if (!signal.aborted && err instanceof SSHTimeoutError) void dialed.session.finish(err);
+      if (!signal.aborted && !this.paused && err instanceof SSHTimeoutError) void dialed.session.finish(err);
       else dialed.session.close();
       if (signal.aborted) return;
+      if (this.paused) {
+        await parkStopped();
+        continue;
+      }
       if (wasReady) recoverUntil = performance.now() + t.rebootRetryMs;
-      this.setStatus('error', err ?? new Error('session ended'));
       if (err instanceof SSHTimeoutError && !wasReady) {
         await waitAfterTimeout(err);
         continue;
       }
+      this.setStatus('error', err ?? new Error('session ended'), { retrying: true });
       this.deps.logger(`machine ${this.label}: session ended: ${errorText(err)}`);
       const stable = wasReady && performance.now() - this.readyAt! >= STABLE_SESSION_MS;
       const delay = stable ? t.sessionRetryMs : Math.max(t.sessionRetryMs, backoff);
       backoff = stable ? t.backoffMinMs : Math.min(delay * 2, t.backoffMaxMs);
-      if ((await this.retry.until(retryDelay(delay), signal)) === 'woken') backoff = t.backoffMinMs;
+      const why = await this.retry.until(retryDelay(delay), signal);
+      if (this.paused) {
+        await parkStopped();
+        continue;
+      }
+      if (why === 'woken') backoff = t.backoffMinMs;
     }
   }
 
-  /** Serves sess until it ends; when the node drains (another took over),
-   * moves to the node that serves the machine now. */
-  private async serve(sess: Session, platform: string, signal: AbortSignal): Promise<void> {
-    await this.hello(sess, platform, signal);
+  /** Serves the dialed session until it ends; when the node drains
+   * (another took over), or the build the dial installed behind an older
+   * one is in place (Dialed.upgraded), moves to the node that serves the
+   * machine now: the dial then reaches this build's node, which takes over
+   * from the older one. */
+  private async serve(dialed: Dialed, signal: AbortSignal, helloSignal: AbortSignal, onReady: () => void): Promise<void> {
+    const never = new Promise<void>(() => {});
+    let sess = dialed.session;
+    await this.hello(sess, dialed.platform, helloSignal);
+    onReady();
     let drained = this.accept(sess);
+    let upgraded = dialed.upgraded ?? never;
     for (;;) {
       const why = await Promise.race([
         sess.done().then(() => 'ended' as const),
         drained.then(() => 'drain' as const),
+        upgraded.then(() => 'upgrade' as const),
         new Promise<'aborted'>((r) =>
           signal.aborted ? r('aborted') : signal.addEventListener('abort', () => r('aborted'), { once: true }),
         ),
       ]);
       if (why === 'aborted') throw signal.reason;
       if (why === 'ended') throw sess.err ?? new Error('session ended');
-      let next: { session: Session; platform: string };
+      // Each is taken once: a failed move waits for the next session.
+      if (why === 'drain') drained = never;
+      else upgraded = never;
+      const what = why === 'drain' ? 'its node drains' : 'its new build is in place';
+      let next: Dialed;
       try {
         // The machine stays ready meanwhile: no progress to show.
         next = await this.deps.dial(this.spec(), signal, () => {});
       } catch (e) {
-        this.deps.logger(`machine ${this.label}: its node drains; connecting again failed: ${errorText(e)}`);
-        drained = new Promise(() => {});
+        this.deps.logger(`machine ${this.label}: ${what}; connecting again failed: ${errorText(e)}`);
         continue;
       }
       try {
@@ -435,15 +562,17 @@ export class Machine {
       } catch (e) {
         if (!signal.aborted && e instanceof SSHTimeoutError) void next.session.finish(e);
         else next.session.close();
-        this.deps.logger(`machine ${this.label}: its node drains; the new one did not answer: ${errorText(e)}`);
-        drained = new Promise(() => {});
+        this.deps.logger(`machine ${this.label}: ${what}; the new node did not answer: ${errorText(e)}`);
         continue;
       }
-      this.deps.logger(`machine ${this.label}: moved to the node that took over`);
+      this.deps.logger(
+        `machine ${this.label}: ${why === 'drain' ? 'moved to the node that took over' : 'moved to the node of its new build'}`,
+      );
       const old = sess;
       setTimeout(() => old.close(), this.timing.drainGraceMs).unref?.();
       sess = next.session;
       drained = this.accept(sess);
+      upgraded = next.upgraded ?? never;
     }
   }
 
@@ -460,6 +589,8 @@ export class Machine {
     }
     this.session = sess;
     this.readyAt = performance.now();
+    this.lastError = undefined;
+    this.lastFailure = undefined;
     this.ssh = rep.ssh ?? '';
     this.update((st) => {
       if (rep.info) st.info = rep.info;
@@ -470,6 +601,8 @@ export class Machine {
       delete st.error;
       delete st.failure;
       delete st.deploy;
+      delete st.retrying;
+      delete st.stopped;
     });
   }
 

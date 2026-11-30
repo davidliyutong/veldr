@@ -5,6 +5,7 @@ import { actions } from '../actions';
 import { t } from '../i18n';
 import { validTarget } from '../lib/machine';
 import { useReturnFocus } from './useDismiss';
+import { useClosable } from '../dialogClose';
 
 export interface AddMachineForm {
   target: string;
@@ -47,7 +48,7 @@ export function matchHosts(hosts: readonly SSHHost[], typed: string): SSHHost[] 
 
 /** The hub host's ssh aliases that are no machine yet; none when the hub
  * cannot say. */
-async function loadHosts(): Promise<SSHHost[]> {
+export async function loadHosts(): Promise<SSHHost[]> {
   try {
     const r = await fetch('/api/ssh/hosts');
     const list = r.ok ? ((await r.json()) as unknown) : [];
@@ -73,6 +74,7 @@ export function AddMachineDialog() {
   // The list shows while the target field has the keyboard.
   const [focused, setFocused] = useState(true);
   const close = () => useStore.getState().openAddMachine(false);
+  useClosable(close);
   useReturnFocus(open);
 
   useEffect(() => {

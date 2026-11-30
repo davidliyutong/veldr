@@ -26,23 +26,26 @@ export function keyPlatform(p: Platform): 'mac' | 'windows' | 'linux' {
   return p === 'darwin' ? 'mac' : p === 'win32' ? 'windows' : 'linux';
 }
 
-/** Where the Stage 1 compiled Bun hub executable and the bundled Stage 1
- * machine archives (all platforms + SHA256SUMS) live: inside the packaged
- * app's bundle (Contents/Helpers/<slug> on macOS so Hardened Runtime signs
- * it, resources/bin/<slug>[.exe] on Linux and Windows, and
- * resources/machines/), or in dist/ for unpackaged development. */
+/** Where the Stage 1 compiled Bun hub executable, the bundled Stage 1
+ * machine archives (all platforms + SHA256SUMS), and the optional Hub-only
+ * native AI runtime live: inside the packaged app's bundle
+ * (Contents/Helpers/<slug> and Contents/Helpers/ai-runtime on macOS so
+ * Hardened Runtime signs all native binaries/dylibs cleanly;
+ * resources/bin/<slug>[.exe] and resources/ai-runtime on Linux and Windows;
+ * and resources/machines/), or in dist/ for unpackaged development. */
 export function hubResources(
   resources: string | undefined,
   repo: string,
   platform: Platform = process.platform as Platform,
   arch: string = process.arch,
-): { hub: string; machines: string } {
+): { hub: string; machines: string; aiRuntime: string } {
   if (resources) {
     const hub =
       platform === 'darwin'
         ? join(resources, '..', 'Helpers', APP_SLUG)
         : join(resources, 'bin', platform === 'win32' ? `${APP_SLUG}.exe` : APP_SLUG);
-    return { hub, machines: join(resources, 'machines') };
+    const aiRuntime = platform === 'darwin' ? join(resources, '..', 'Helpers', 'ai-runtime') : join(resources, 'ai-runtime');
+    return { hub, machines: join(resources, 'machines'), aiRuntime };
   }
   const os = platform === 'win32' ? 'windows' : platform;
   const cpu = arch === 'x64' ? 'amd64' : arch;
@@ -50,6 +53,7 @@ export function hubResources(
   return {
     hub: join(repo, 'dist', `${APP_SLUG}-${os}-${cpu}${ext}`),
     machines: join(repo, 'dist', 'release'),
+    aiRuntime: join(repo, 'dist', 'ai-runtime'),
   };
 }
 

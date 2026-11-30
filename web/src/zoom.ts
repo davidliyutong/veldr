@@ -29,8 +29,8 @@ export function currentZoom(): number {
 
 /** Whether the zoom can change here: in the desktop app, on a page that may
  * change settings. */
-export function zoomAvailable(readOnly: boolean): boolean {
-  return !!desktopShell && !readOnly;
+export function zoomAvailable(viewOnly: boolean): boolean {
+  return !!desktopShell && !viewOnly;
 }
 
 /** Zooms in (1), out (-1) or back to 100% (0). */

@@ -8,6 +8,10 @@ import { create } from 'zustand';
 import { setSetting, settingValue, useSettings, type SettingValue } from './settings';
 import { schemeColors } from './terminal/schemes';
 
+/** Which way a swipe goes through its items: "standard" picks the next one
+ * where a page would scroll down or right; "auto" is standard on macOS only. */
+export type SwipeDirection = 'auto' | 'standard' | 'reversed';
+
 /** A theme's terminal colors: the 16 ANSI colors are black to white, then
  * their bright variants. */
 export interface TermColors {
@@ -23,6 +27,8 @@ export const prefKeys = {
   locale: 'appearance.language',
   theme: 'appearance.theme',
   colorTheme: 'appearance.colorTheme',
+  material: 'window.material',
+  windowOpacity: 'window.opacity',
   uiFontSize: 'appearance.uiFontSize',
   uiFontFamily: 'appearance.uiFontFamily',
   uiCjkFontFamily: 'appearance.uiCjkFontFamily',
@@ -42,6 +48,8 @@ export const prefKeys = {
   programClipboard: 'terminal.programClipboard',
   mathHover: 'terminal.mathHover',
   undoClose: 'layout.undoClose',
+  swipeTools: 'layout.swipeTools',
+  swipeTabs: 'layout.swipeTabs',
   keptTerminals: 'performance.keptTerminals',
   notifySound: 'notifications.sound',
   notifySystem: 'notifications.system',
@@ -55,6 +63,11 @@ export interface Prefs {
   locale: 'auto' | 'en' | 'zh-CN';
   theme: 'system' | 'dark' | 'light';
   colorTheme: string;
+  /** window.material: the desktop app's windows' material (materials.ts). */
+  material: string;
+  /** window.opacity: how opaque, in percent, a see-through material leaves
+   * the terminals' background. */
+  windowOpacity: number;
   uiFontSize: number;
   uiFontFamily: string;
   uiCjkFontFamily: string;
@@ -76,6 +89,9 @@ export interface Prefs {
   mathHover: boolean;
   /** layout.undoClose: seconds a close can be undone. */
   undoClose: number;
+  /** layout.swipeTools and layout.swipeTabs: which way a swipe goes (swipe.ts). */
+  swipeTools: SwipeDirection;
+  swipeTabs: SwipeDirection;
   /** performance.keptTerminals: terminals kept attached while not shown. */
   keptTerminals: number;
   notifySound: boolean;

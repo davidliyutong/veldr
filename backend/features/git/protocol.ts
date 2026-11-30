@@ -81,6 +81,14 @@ export const params = z.object({
   setUpstream: flag,
   forceWithLease: flag,
   all: flag,
+  // repos: the directory searched below, how deep (1–4, 3 by default;
+  // limit bounds the repositories found, 256 by default, 512 at most) and
+  // whether directories named with a leading "." are searched too
+  dir: str,
+  depth: int,
+  hidden: flag,
+  // summaries: the top levels counted (at most 64)
+  repos: strings,
 });
 export type Params = z.input<typeof params>;
 
@@ -103,6 +111,28 @@ export const repoResult = z.looseObject({
   remoteUrls: z.record(z.string(), z.string()).optional(),
   parents: strings,
   nested: strings,
+  /** The search for nested repositories stopped at one of its bounds:
+   * there may be more than nested lists. */
+  nestedTruncated: flag,
+});
+
+/** The repositories below a directory, it excluded (repos); truncated: the
+ * search stopped at its bounds, there may be more. */
+export const reposResult = z.looseObject({ repos: list(z.string()), truncated: flag });
+
+/** A repository's changes counted (summaries): files with a change in the
+ * index (staged), in the working tree (unstaged), untracked and in
+ * conflict; error: the code of why they could not be counted. */
+const summary = z.looseObject({
+  repo: z.string(),
+  branch: str,
+  ahead: int,
+  behind: int,
+  staged: z.number(),
+  unstaged: z.number(),
+  untracked: z.number(),
+  conflicted: z.number(),
+  error: str,
 });
 
 /** A file of the status. */
@@ -188,8 +218,11 @@ const counts = z.record(z.string(), z.tuple([z.number(), z.number()])).nullable(
 /** What a change printed. */
 export const done = z.looseObject({ output: str });
 
-/** The actions that change nothing. */
-export const READS = ['repo', 'status', 'log', 'show', 'blob', 'branches', 'tags', 'stashes', 'diffStat', 'watch'] as const;
+/** The actions that change nothing, their parameters in the query. */
+export const READS = ['repo', 'status', 'log', 'show', 'blob', 'branches', 'tags', 'stashes', 'diffStat', 'watch', 'repos'] as const;
+/** The actions that change nothing whose parameters are a JSON body (a list
+ * of paths too long for a query). */
+export const BODY_READS = ['summaries'] as const;
 /** The changes. */
 export const WRITES = [
   'stage',
@@ -219,6 +252,7 @@ export const WRITES = [
   'push',
 ] as const;
 export type Read = (typeof READS)[number];
+export type BodyRead = (typeof BODY_READS)[number];
 export type Write = (typeof WRITES)[number];
 
 const read = <R extends z.ZodType>(result: R) => ({ params, result, timeoutMs: READ_MS }) satisfies Action;
@@ -238,5 +272,11 @@ export const gitProtocol = defineProtocol('git', {
   /** A token that changes with the index, HEAD, refs, configuration or an
    * operation in progress; the panel polls it. */
   watch: read(z.looseObject({ token: z.string(), refs: z.string(), config: z.string() })),
+  /** The repositories below a directory that is in none, found by their
+   * .git without running git (the explorer's folders of repositories). */
+  repos: read(reposResult),
+  /** The changes of several repositories counted, each with a status that
+   * leaves out what git ignores (the explorer's collapsed repositories). */
+  summaries: read(list(summary)),
   ...(Object.fromEntries(WRITES.map((w) => [w, write])) as Record<Write, typeof write>),
 });

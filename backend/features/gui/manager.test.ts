@@ -16,7 +16,6 @@ afterEach(async () => {
 });
 
 interface SetupOptions {
-  readOnly?: boolean;
   flags?: Record<string, string>;
   status?: Partial<GUIStatus>;
   encoder?: (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
@@ -35,7 +34,6 @@ function setup(o: SetupOptions = {}) {
   const mgr = new Manager({
     machines,
     settings,
-    readOnly: o.readOnly ?? false,
     audit: audit.audit,
     logger: (l) => void logs.push(l),
     publish: (st) => void states.push(st),
@@ -123,6 +121,49 @@ describe('preparing a display', () => {
     await t.phase('ready');
   });
 
+  // A display error reported in status fails immediately without installing
+  // Xvfb or calling start, publishes error_detail, and clears it on a
+  // different error or recovery.
+  test('status error_detail fails fast and clears on recovery', async () => {
+    const detail = {
+      code: 'x11_dir_owner',
+      path: '/tmp/.X11-unix',
+      owner: 'openbot (uid 999)',
+      user: 'ubuntu (uid 1000)',
+      mode: '1777',
+    };
+    const t = setup({
+      status: {
+        xvfb: undefined,
+        installable: true,
+        error: '/tmp/.X11-unix is owned by openbot (uid 999)',
+        error_detail: detail,
+      },
+    });
+    await t.phase('error');
+    expect(t.last()).toEqual({
+      m: 'm1',
+      phase: 'error',
+      error: '/tmp/.X11-unix is owned by openbot (uid 999)',
+      error_detail: detail,
+      windows: [],
+    });
+    expect(t.disp.count('install')).toBe(0);
+    expect(t.disp.count('start')).toBe(0);
+    // A subsequent generic failure drops the stale error_detail.
+    t.disp.failing.set('status', 'transport lost');
+    await waitFor('generic error', () => t.last()?.error === 'agent gui: transport lost');
+    expect(t.last()?.error_detail).toBeUndefined();
+    // Clearing the error lets installation and startup succeed.
+    t.disp.failing.delete('status');
+    t.disp.status.error = undefined;
+    t.disp.status.error_detail = undefined;
+    await t.phase('ready');
+    expect(t.last()?.error_detail).toBeUndefined();
+    expect(t.disp.count('install')).toBe(1);
+    expect(t.disp.count('start')).toBe(1);
+  });
+
   // Without Xvfb it is installed first; installs and starts are audited.
   test('installs', async () => {
     const t = setup({ status: { xvfb: undefined, installable: true } });
@@ -138,20 +179,6 @@ describe('preparing a display', () => {
     const u = setup({ status: { supported: false } });
     await u.phase('unsupported');
     expect(u.disp.actions).toEqual(['status']);
-  });
-
-  // Read-only mode attaches only to a display that runs, and starts
-  // nothing: no display, no keeper, no encoder.
-  test('read-only', async () => {
-    const t = setup({ readOnly: true, encoder: async () => ({ gz: Buffer.from('x'), digest: 'abc' }) });
-    await t.phase('not_running');
-    expect(t.disp.actions).toEqual(['status']);
-    const r = setup({ readOnly: true, status: { running: true, kind: 'xvfb' } });
-    await r.phase('ready');
-    r.mgr.terminalReady(r.m1(), true);
-    await sleep(50);
-    expect(r.disp.actions).toEqual(['status', 'attach']);
-    expect(r.audit.records()).toEqual([]);
   });
 
   // The keeper is asked for again each time the terminal core is

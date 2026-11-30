@@ -38,7 +38,7 @@ const BUSY: ReadonlySet<string> = new Set(['starting', 'working', 'waiting', 'de
  * runs (working, or waiting for a permission or a question) nor a start
  * under way. False while the page has no state of the chat. */
 export function canContinueInTerminal(m: string, view: PluginView): boolean {
-  if (useStore.getState().readOnly) return false;
+  if (useStore.getState().viewOnly) return false;
   const st = chatState(m, chatRef(view).chat);
   return !!st && !!resumeArgv(st.kind, st.sessionId) && !BUSY.has(st.state) && !BUSY.has(st.status);
 }
@@ -98,7 +98,7 @@ function settleHandoff(m: string, address: string, key: string): void {
 export async function continueInTerminal(m: string, view: PluginView): Promise<void> {
   const s = useStore.getState();
   const { chat } = chatRef(view);
-  if (s.readOnly || !chat) return;
+  if (s.viewOnly || !chat) return;
   const key = `${m}\n${chat}`;
   if (pending.has(key)) return;
   pending.add(key);

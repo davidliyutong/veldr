@@ -19,6 +19,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createMiddleware } from 'hono/factory';
 import { Op } from '#shared/proto/agentproto/index.ts';
+import { atLeast } from '#kernel/access/index.ts';
 import { defineFeature, enableSetting, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
 import { Fail, failOf, featureOff, unknownMachine } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
@@ -141,10 +142,10 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         timing,
       });
 
-      // VS Code's windows follow the theme chosen in the pages; watchers
-      // cannot use VS Code and do not change it.
+      // VS Code's windows follow the theme chosen in the pages; viewers
+      // (users below operate) cannot use VS Code and do not change it.
       ctx.pages.on('theme', (p, m) => {
-        if (!p.readOnly) bridge.setTheme(m.kind);
+        if (atLeast(p.level, 'operate')) bridge.setTheme(m.kind);
       });
       ctx.agentStream(Op.Bridge, (m, conn) => void bridge.serve(m.id, conn));
       ctx.onForget((id) => {
@@ -348,8 +349,8 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
     id: 'codestop',
     toggle: false,
     setup(ctx) {
-      // Stops a machine's code-server, which frees its memory there, also in
-      // read-only mode and while VS Code is off.
+      // Stops a machine's code-server, which frees its memory there, also
+      // for a viewer and while VS Code is off.
       ctx.route('/api/m/:id').post('/code/stop', audited(ctx, 'code_server.stop'), async (c) => {
         if (!shared) throw new Fail('unavailable', 503);
         const m = c.var.machine;

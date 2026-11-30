@@ -844,17 +844,22 @@ describe('FIFO queue, withdraw, steer & interrupt (#4)', () => {
     await s.prompt({ content: text('steered'), message: 'm2', clientId: 'c2', recorded: false }, sig());
     await s.prompt({ content: text('urgent'), message: 'm3', clientId: 'c3', recorded: false }, sig());
     await s.prompt({ content: text('later'), message: 'm4', clientId: 'c4', recorded: false }, sig());
-    // Promote m2 as mid-turn steer.
+    // Promote m2 as mid-turn steer: still waiting, now in Claude Code's
+    // hands, so steering it again (another window, a second click) does
+    // nothing.
+    await s.steerQueued('m2', 'steer', sig());
     await s.steerQueued('m2', 'steer', sig());
     await r.until(s, 6);
     // Promote m3 as interrupt — must keep m4 queued and drain m4 after m3 finishes!
     await s.steerQueued('m3', 'interrupt', sig());
     await r.until(s, -1);
 
-    const queued = r.eventsOf(EventType.Queued).map((e) => `${e.message}:${e.state}`);
-    expect(queued).toEqual(['m2:queued', 'm3:queued', 'm4:queued', 'm2:taken', 'm3:taken', 'm4:taken']);
+    const queued = r.eventsOf(EventType.Queued).map((e) => `${e.message}:${e.state}${e.steered ? ':steered' : ''}`);
+    expect(queued).toEqual(['m2:queued', 'm3:queued', 'm4:queued', 'm2:queued:steered', 'm2:taken', 'm3:taken', 'm4:taken']);
     const turns = r.eventsOf(EventType.Turn).map((e) => `${e.state}:${e.stopReason ?? ''}`);
     expect(turns).toEqual(['start:', 'end:cancelled', 'start:', 'end:end_turn', 'start:', 'end:end_turn']);
+    // Once taken it is gone.
+    await expect(s.steerQueued('m2', 'steer', sig())).rejects.toThrow();
   }, 30_000);
 
   test('Delivery.Interrupt interrupts active turn without dropping unrelated pendingQueue messages', async () => {
@@ -1368,6 +1373,65 @@ describe('background tasks, subagents & stopTask (#10)', () => {
     expect(r.host.chat.tasks?.map((t) => ({ id: t.id, bg: t.backgrounded, tool: t.toolCallId }))).toEqual([
       { id: 'task-bg', bg: true, tool: 'toolu_bg' },
     ]);
+  }, 30_000);
+
+  test('a foreground task started after its call returned, or after the turn, is never listed, and one that never ended goes with the turn', async () => {
+    const bash = (id: string, command: string) =>
+      outL({
+        type: 'assistant',
+        parent_tool_use_id: null,
+        message: { id: 'msg_' + id, role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] },
+      });
+    const returned = (id: string, content: string) =>
+      outL({
+        type: 'user',
+        parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: false }] },
+      });
+    const fg = (task: string, tool: string, description: string) =>
+      outL({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: task,
+        tool_use_id: tool,
+        task_type: 'local_bash',
+        description,
+        is_backgrounded: false,
+      });
+    const { r, s } = await started([
+      ...initLines(),
+      userIn('run'),
+      stateOut('running'),
+      // A command that ends seconds in: the program registered it as a task
+      // just before, and its task_started comes after the result.
+      bash('toolu_quick', 'rm probe && check'),
+      returned('toolu_quick', 'ok'),
+      fg('task-quick', 'toolu_quick', 'Remove the probe and run checks'),
+      // A task whose result and bookend both went missing.
+      bash('toolu_lost', 'sleep 1'),
+      fg('task-lost', 'toolu_lost', 'sleep 1'),
+      resultOut(),
+      stateOut('idle'),
+      // A bookend after the turn.
+      fg('task-after', 'toolu_after', 'late'),
+    ]);
+    const seen: Array<string[] | undefined> = [];
+    const update = r.host.update.bind(r.host);
+    r.host.update = (fn) => {
+      update(fn);
+      seen.push(r.host.chat.tasks?.map((t) => t.id));
+    };
+    await r.until(s, 2);
+    await s.prompt({ content: text('run'), message: 'm1', clientId: 'c1', recorded: true }, sig());
+    await r.until(s, -1);
+    expect(seen.some((ids) => ids?.includes('task-quick') || ids?.includes('task-after'))).toBe(false);
+    expect(seen.some((ids) => ids?.includes('task-lost'))).toBe(true);
+    expect(r.host.chat.tasks).toBeUndefined();
+    // The quick call stays completed: no late update says it runs again.
+    const quick = r.eventsOf(EventType.Update).filter((e) => e.item === 'toolu_quick');
+    const statuses = quick.map((e) => (e.update as { status?: string }).status).filter(Boolean);
+    expect(statuses[statuses.length - 1]).toBe('completed');
+    expect(r.eventsOf(EventType.Update).some((e) => e.item === 'toolu_after')).toBe(false);
   }, 30_000);
 
   test('stopping a task the program no longer runs (its end unheard) clears it from the tasks', async () => {

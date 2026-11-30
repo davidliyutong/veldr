@@ -347,7 +347,7 @@
   padding: 6px 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--card);
 }
 .chat-host-session-icon,
 .chat-trusted-icon {
@@ -504,7 +504,7 @@
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
 }
 .chat-model-row {
   display: flex;

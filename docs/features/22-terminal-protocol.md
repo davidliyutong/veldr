@@ -6,7 +6,7 @@ A client that emulates terminals itself (the browser UI) needs each terminal's r
 
 ## Goals / non-goals
 
-Goals: one connection from a client to the hub for every machine's terminals; herdr-core's records and events passed on unchanged, so clients follow its API as it grows; backpressure from the drawing client to the program; the hub's guards and read-only mode.
+Goals: one connection from a client to the hub for every machine's terminals; herdr-core's records and events passed on unchanged, so clients follow its API as it grows; backpressure from the drawing client to the program; the hub's guards and the users' levels.
 
 Non-goals: emulating terminals in the hub; a layout model in the hub; replacing `/ws`.
 
@@ -14,18 +14,18 @@ Non-goals: emulating terminals in the hub; a layout model in the hub; replacing 
 
 **Endpoint** (`backend/features/terminals/client.ts`): `GET /api/v1/term`, a WebSocket behind the usual guards; messages in [architecture](../architecture.md#terminal-clients--hub-protocol-apiv1term).
 
-**Backends** (`backend.ts`, `lifecycle.ts`), one per machine, started by the first `sub {m}`: bring up the terminal core ([21](21-terminal-core.md); a read-only hub starts nothing), subscribe to its events, and send subscribers a `snapshot`, then every `event`, under one lock, so a later subscriber loses or duplicates nothing. Records pass through unchanged, plus detected agents ([25](25-agent-detection.md)). 10 s after the last subscriber leaves, the backend disconnects; programs keep running.
+**Backends** (`backend.ts`, `lifecycle.ts`), one per machine, started by the first `sub {m}`: bring up the terminal core ([21](21-terminal-core.md)), for any subscriber, subscribe to its events, and send subscribers a `snapshot`, then every `event`, under one lock, so a later subscriber loses or duplicates nothing. Records pass through unchanged, plus detected agents ([25](25-agent-detection.md)). 10 s after the last subscriber leaves, the backend disconnects; programs keep running.
 
 **Calls** pass an allowlisted method (`allowlist.ts`):
 
 - reading: `terminal.list`, `terminal.get`, `terminal.read`, `doc.get`, `templates.list`;
-- writing (refused in read-only mode): `terminal.run`, `terminal.kill`, `terminal.rm`, `terminal.keep`, `terminal.label`, `terminal.interrupt`, `doc.set`.
+- writing (refused below `operate`): `terminal.run`, `terminal.kill`, `terminal.rm`, `terminal.keep`, `terminal.label`, `terminal.interrupt`, `doc.set`.
 
-Anything else, and any call with herdr-core's machine-routing parameter `on`, is refused and audited as `denied.term`. The hub adds the virtual display's ([14](14-gui-windows.md)) and the ssh session's variables to `terminal.run`'s `env`; vault variables never go there, since herdr-core persists it ([30](30-variable-vault.md)). A read-only client's `terminal.read` reaches herdr-core without `lines` (`readScreenOnly`), since with history lines herdr-core scrolls a program on the alternate screen, which every viewer would see.
+Anything else, and any call with herdr-core's machine-routing parameter `on`, is refused and audited as `denied.term`. The hub adds the virtual display's ([14](14-gui-windows.md)) and the ssh session's variables to `terminal.run`'s `env`; vault variables never go there, since herdr-core persists it ([30](30-variable-vault.md)). A viewer's `terminal.read` reaches herdr-core without `lines` (`readScreenOnly`), since with history lines herdr-core scrolls a program on the alternate screen, which every viewer would see.
 
 **Terminals kept from clients**: the product's hidden terminals (the chat host, [37](37-agent-chats.md); by reserved name and label together, since any program can set a label) and other machines' terminals of the core. No snapshot, event or list holds them; a call or attach naming one is answered `not_found` and audited as `denied.term`.
 
-**Streams.** The client sends `ack {s, n}` for bytes it has drawn; the hub forwards it as herdr-core credit, capped at what it sent, so a client that stops drawing stops the program. Observers (requested, or every attach of a read-only hub) send nothing. Pending attaches and calls per client are bounded (`busy`).
+**Streams.** The client sends `ack {s, n}` for bytes it has drawn; the hub forwards it as herdr-core credit, capped at what it sent, so a client that stops drawing stops the program. Observers (requested, or every attach of a viewer) send nothing. Pending attaches and calls per client are bounded (`busy`).
 
 **The last viewer's stream** (`backend.ts`). herdr-core sets a terminal's size only through streams; without a viewer it jumps to the headless size, and full-screen programs lay out twice. So the hub keeps the last size-setting stream of a live terminal attached but unread (*parked*, returning no credit, owned by no client) until another size-setting viewer attaches, the terminal ends or the backend disconnects. Why not another way: [26](26-web-terminals.md#alternatives-considered).
 
@@ -54,9 +54,9 @@ The contract is `spec/vectors/layout/*.json`, run by the web tests.
 
 ## Security
 
-Clients get only the allowlisted methods, never herdr-core's exec, file or server methods, and never hidden or other machines' terminals; read-only mode refuses writes, reads screens without history and makes every attach an observer. See the terminal clients row in [SECURITY.md](../../SECURITY.md).
+Clients get only the allowlisted methods, never herdr-core's exec, file or server methods, and never hidden or other machines' terminals; a viewer (below `operate`, [08](08-web-access-and-security.md#users-and-authorization)) is refused writes, reads screens without history and observes every terminal it attaches. See the terminal clients row in [SECURITY.md](../../SECURITY.md).
 
 ## Testing
 
-- `backend/features/terminals/*.test.ts`: a scripted core behind a simulated agent (`testing.ts`): calls and audit, credit, read-only, hidden terminals, `the last viewer`; `integration.test.ts` (`make it`) against a real herdr-core.
+- `backend/features/terminals/*.test.ts`: a scripted core behind a simulated agent (`testing.ts`): calls and audit, credit, viewers, hidden terminals, `the last viewer`; `integration.test.ts` (`make it`) against a real herdr-core.
 - `web/src/__tests__/term.test.ts` (the client and every layout vector), `terms.test.ts`.

@@ -22,6 +22,30 @@ export interface RepoInfo {
   parents?: string[];
   /** Repositories nested inside this one (submodules and nested repos). */
   nested?: string[];
+  /** The search for them stopped at its bounds: there may be more. */
+  nestedTruncated?: boolean;
+}
+
+/** The repositories below a directory that is in none (repos);
+ * truncated: the search stopped at its bounds. */
+export interface ReposBelow {
+  repos: string[] | null;
+  truncated?: boolean;
+}
+
+/** A repository's changes counted (summaries): files changed in the
+ * index, in the working tree, untracked and in conflict; error: the code
+ * of why they could not be counted. */
+export interface Summary {
+  repo: string;
+  branch?: string;
+  ahead?: number;
+  behind?: number;
+  staged: number;
+  unstaged: number;
+  untracked: number;
+  conflicted: number;
+  error?: string;
 }
 
 export interface StatusFile {
@@ -167,6 +191,16 @@ export function noRepo(e: unknown): boolean {
   return e instanceof GitError && (e.code === 'not_a_repo' || e.code === 'not_found');
 }
 
+/** Whether a failure says the machine's agent does not have the action:
+ * one of an earlier release answers bad_params "unknown action" (the Go
+ * agent's and the TypeScript node's), a hub without the route not_found. */
+export function unknownAction(e: unknown): boolean {
+  if (!(e instanceof GitError)) return false;
+  if (e.code === 'bad_params') return /unknown action/i.test(e.message);
+  if (e.code === 'not_found') return /no route/i.test(e.message);
+  return e.code === 'bad_action' || e.code === 'unknown_action' || e.code === 'http_404' || e.code === 'http_405';
+}
+
 /** A failure as the user reads it: the code's text, with what git said. */
 export const errorText = makeErrorText(GitError, 'git.error', {
   detail: (e, text) => {
@@ -243,8 +277,9 @@ async function get<T>(m: string, action: string, q: Query, signal?: AbortSignal)
   return answer<T>(await fetch(`${base(m)}/${action}?${p}`, signal ? { cache: 'no-store', signal } : { cache: 'no-store' }), failure);
 }
 
-async function post<T = { output?: string }>(m: string, action: string, body: Record<string, unknown>): Promise<T> {
-  return answer<T>(await fetch(`${base(m)}/${action}`, jsonInit('POST', body)), failure);
+async function post<T = { output?: string }>(m: string, action: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  const init = jsonInit('POST', body);
+  return answer<T>(await fetch(`${base(m)}/${action}`, signal ? { ...init, cache: 'no-store', signal } : init), failure);
 }
 
 /** Where a blob comes from: the working tree, the index, HEAD or a
@@ -264,6 +299,12 @@ export const gitApi = {
   tags: (m: string, repo: string, signal?: AbortSignal) => get<Tag[]>(m, 'tags', { repo }, signal),
   stashes: (m: string, repo: string, signal?: AbortSignal) => get<Stash[]>(m, 'stashes', { repo }, signal),
   watch: (m: string, repo: string, signal?: AbortSignal) => get<Watch>(m, 'watch', { repo }, signal),
+  /** The repositories below dir, a directory in none (with hidden: also
+   * below directories named with a leading "."). */
+  repos: (m: string, dir: string, o: { hidden?: boolean; signal?: AbortSignal } = {}) =>
+    get<ReposBelow>(m, 'repos', { dir, hidden: o.hidden }, o.signal),
+  /** The changes of repositories counted (at most 64; a read with a body). */
+  summaries: (m: string, repos: string[], signal?: AbortSignal) => post<Summary[] | null>(m, 'summaries', { repos }, signal),
   /** A change (Params of backend/features/git/protocol.ts). */
   run: (m: string, repo: string, action: string, params: Record<string, unknown> = {}) => post(m, action, { ...params, repo }),
 };

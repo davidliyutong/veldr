@@ -39,7 +39,7 @@ export async function chatAgents(m: string, o?: { refresh?: boolean; signal?: Ab
   try {
     list = await chatApi.agents(m, o);
   } catch (e) {
-    if (!(e instanceof ChatFailure && e.code === 'not_running') || useStore.getState().readOnly) throw e;
+    if (!(e instanceof ChatFailure && e.code === 'not_running') || useStore.getState().viewOnly) throw e;
     list = await chatApi.startAgents(m, o);
   }
   // The menus offer what it said too.
@@ -146,7 +146,7 @@ export async function importSession(m: string, target: ImportTarget, from?: stri
     await openChat(m, known, kind, from);
     return known;
   }
-  if (s.readOnly) return undefined;
+  if (s.viewOnly) return undefined;
   const busy = sessionTerminal(m, session);
   if (busy) {
     const place = terminalPlace(m, busy);

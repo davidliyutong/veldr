@@ -3,6 +3,7 @@
 // Go agent's plugin op) to the page.
 import { afterEach, expect, test } from 'bun:test';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import type { Level } from '#kernel/access/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { enableSetting } from '#kernel/feature.ts';
@@ -34,7 +35,7 @@ interface Agents {
 
 /** A hub with the feature over machines box and gpu, whose agents answer
  * the plugin op as a.reply says. */
-async function setup(a: Agents, o: { readOnly?: boolean } = {}) {
+async function setup(a: Agents, o: { level?: Level } = {}) {
   const serve = (m: string) => async (h: Header, conn: AgentStream) => {
     const closed = new Promise<void>((r) => conn.stream.once('close', () => r()));
     try {
@@ -55,7 +56,7 @@ async function setup(a: Agents, o: { readOnly?: boolean } = {}) {
       return d(spec, new AbortController().signal, () => {});
     },
   });
-  const tc = testHub({ features: [agentsFeature()], machines, readOnly: o.readOnly, settings: { 'plugins.agents.enabled': true } });
+  const tc = testHub({ features: [agentsFeature()], machines, level: o.level, settings: { 'plugins.agents.enabled': true } });
   stops.push(running(tc.hub));
   for (const id of ['box', 'gpu']) await waitFor(`${id} ready`, () => machines.get(id)!.ready);
   return tc;
@@ -87,21 +88,21 @@ test('switch', () => {
   expect(new Settings('', { modules: hubModules([f]) }).get('plugins.agents.enabled')).toBe(true);
 });
 
-// The route is a machine's read: answered in read-only mode, not audited,
+// The route is a machine's read: answered to a viewer, not audited,
 // and 404 plugin_disabled while the feature is off.
 test('routes', async () => {
-  const hub = (readOnly: boolean) => testHub({ features: [agentsFeature()], readOnly, settings: { 'plugins.agents.enabled': true } });
-  const { problems, checked } = await checkGuarded(hub(false), hub(true), { machine: 'local' });
+  const hub = (level: Level) => testHub({ features: [agentsFeature()], level, settings: { 'plugins.agents.enabled': true } });
+  const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'local' });
   expect([problems, checked]).toEqual([[], []]);
-  const ro = hub(true);
-  expect(ro.hub.http.app.routes.filter((r) => r.path.includes('/p/agents')).map((r) => `${r.method} ${r.path}`)).toContain(
+  const viewer = hub('view');
+  expect(viewer.hub.http.app.routes.filter((r) => r.path.includes('/p/agents')).map((r) => `${r.method} ${r.path}`)).toContain(
     'GET /api/m/:id/p/agents/resolve',
   );
-  let r = await resolve(ro, 'local', resolveQuery);
+  let r = await resolve(viewer, 'local', resolveQuery);
   expect([r.status, code(r.body)]).toEqual([409, 'offline']);
-  expect(ro.audit.records().filter((x) => String(x.event).startsWith('agents'))).toEqual([]);
-  ro.settings['plugins.agents.enabled'] = false;
-  r = await resolve(ro, 'local', resolveQuery);
+  expect(viewer.audit.records().filter((x) => String(x.event).startsWith('agents'))).toEqual([]);
+  viewer.settings['plugins.agents.enabled'] = false;
+  r = await resolve(viewer, 'local', resolveQuery);
   expect([r.status, code(r.body)]).toEqual([404, 'plugin_disabled']);
 });
 

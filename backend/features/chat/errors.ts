@@ -59,7 +59,7 @@ export function statusOf(code: string): number {
       return 429;
     case Code.TooLarge:
       return 413;
-    case HubCode.ReadOnly:
+    case HubCode.Forbidden:
     case Code.NotAllowed:
     case Code.UnsafeFolder:
       return 403;

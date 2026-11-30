@@ -211,7 +211,7 @@
   resize: vertical;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   color: var(--fg);
   font: inherit;
   line-height: 1.45;
@@ -610,7 +610,7 @@ button.conv-path:hover .conv-path-name {
   align-self: stretch;
   max-height: 26rem;
   overflow: auto;
-  background: var(--bg);
+  background: var(--card);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   font-family: var(--mono);
@@ -831,6 +831,11 @@ button.conv-path:hover .conv-path-name {
   display: flex;
   justify-content: center;
   margin-bottom: 10px;
+}
+.conv-later {
+  display: flex;
+  justify-content: center;
+  margin-top: 10px;
 }
 .conv-unknown {
   margin-bottom: 10px;
@@ -1184,7 +1189,7 @@ button.conv-stop > .lucide {
   padding: 2px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
 }
 .conv-ask-actions {
   display: flex;
@@ -1290,7 +1295,7 @@ button.conv-stop > .lucide {
   padding: 0 8px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  background: var(--field);
   color: var(--fg);
   font: inherit;
 }
@@ -1365,7 +1370,7 @@ button.conv-stop > .lucide {
   overflow: hidden;
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
 }
 .conv-attachment img {
   display: block;

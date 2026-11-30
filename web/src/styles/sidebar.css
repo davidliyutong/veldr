@@ -207,6 +207,56 @@ body.resizing .sidebar-resizer::after {
 .ws-item.add {
   color: var(--fg-mute);
 }
+/* The agent or workspace a swipe under way picked (swipe.ts), and the note under the list. */
+.inbox-item.swipe-pick,
+.ws-item.swipe-pick {
+  color: var(--fg);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.ws-item.swipe-pick.selected {
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    inset 3px 0 0 var(--accent);
+}
+.sidebar-switcher {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  left: 8px;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 6px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 8px 24px var(--shadow);
+  font-size: var(--fs-sm);
+  pointer-events: none;
+  animation: sidebar-switcher-in 90ms ease-out;
+}
+@keyframes sidebar-switcher-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-switcher {
+    animation: none;
+  }
+}
+.sidebar-switcher-at {
+  color: var(--fg);
+  font-weight: 600;
+}
+.sidebar-switcher-hint {
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+}
 /* Workspaces and machines selected together (state/multiSelect.ts). */
 .ws-item.multi,
 .machine-head.multi {

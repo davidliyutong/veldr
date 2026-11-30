@@ -76,6 +76,58 @@ test('a coding agent in a terminal that waits for an answer draws attention, and
   await waitFor(async () => JSON.stringify(await term.layout()).includes(`"session":"${id}"`), { what: 'the session in the layout' });
 });
 
+// With the key held, a swipe up over the sidebar goes from the workspace
+// shown on into the Agents section (web/src/swipe.ts): the agent picked is
+// only marked, through a pause too, until the key is released; then its
+// pane is shown, which marks its finished turn read.
+test('a swipe up over the sidebar previews an agent that finished, and the release shows it and marks it read', async ({
+  app,
+  instance,
+  term,
+}) => {
+  const script = join(instance.work, 'claude');
+  writeFileSync(script, FAKE_CLAUDE(randomUUID()));
+  chmodSync(script, 0o755);
+  await newTerminalTab(app);
+  const addr = await terminalOfPane(term, 1);
+  await cdInTerminal(app, term, addr, instance.work);
+  await app.keyboard.type('./claude');
+  await app.keyboard.press('Enter');
+  await waitFor(() => term.agent(addr).agent_status === 'working', { what: 'the agent working', timeout: 30_000 });
+
+  // Its turn ends while another tab is shown.
+  await newTerminalTab(app);
+  writeFileSync(join(instance.work, 'block'), '');
+  writeFileSync(join(instance.work, 'idle'), '');
+  const inbox = app.getByRole('group', { name: 'Agents' });
+  const item = inbox.getByRole('button').filter({ hasText: 'Done' });
+  await expect(item).toBeVisible({ timeout: 30_000 });
+  const tab1 = app.getByRole('tab', { name: /^Tab 1/ });
+  await expect(tab1).toHaveAttribute('aria-selected', 'false');
+
+  // Up, from the workspace shown: the wheel's delta up is negative where
+  // the swipe's direction is standard (automatic: on macOS only).
+  const key = process.platform === 'darwin' ? 'Meta' : 'Alt';
+  const up = process.platform === 'darwin' ? -30 : 30;
+  const row = (await app.locator('.sidebar .ws-item.selected').boundingBox())!;
+  await app.mouse.move(row.x + row.width / 2, row.y + row.height / 2);
+  await app.keyboard.down(key);
+  await app.mouse.wheel(0, up);
+  await expect(item).toHaveClass(/swipe-pick/);
+  await expect(app.locator('.sidebar-switcher')).toContainText('Agent 1 of 1');
+  await expect(app.locator('.sidebar-switcher')).toContainText('mark it read');
+  // A pause longer than the swipe's idle time, the key held: still a preview.
+  await app.waitForTimeout(2_000);
+  await expect(tab1).toHaveAttribute('aria-selected', 'false');
+  await expect(item).toBeVisible();
+
+  await app.keyboard.up(key);
+  await expect(tab1).toHaveAttribute('aria-selected', 'true');
+  await expect(app.locator('.sidebar-switcher')).toHaveCount(0);
+  await expect(inbox).toContainText('No agent is waiting for you');
+  await waitFor(() => term.agent(addr).agent_status !== 'done', { what: 'the turn marked read' });
+});
+
 /** A chat in tab 1 whose agent asks for a permission once tab 2, a
  * terminal, is shown: the chat waits while nobody looks at it. */
 async function chatWaitingInBackground(app: Page, instance: Instance) {

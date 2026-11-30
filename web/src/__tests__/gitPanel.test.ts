@@ -2,7 +2,7 @@
 //
 // The Git panel (plugins/git/GitPanel.tsx) with the hub's routes stubbed:
 // VS Code's groups, their rows and actions, the commit box, the file
-// explorer's decorations, and read-only mode.
+// explorer's decorations, and view only.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -256,7 +256,7 @@ describe('GitPanel', () => {
       return new Response('{}');
     });
     const s = useStore.getState();
-    s.setReadOnly(false);
+    s.setViewOnly(false);
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: ROOT } } as unknown as MachineState]);
     s.selectMachine('m');
     host = document.createElement('div');
@@ -388,8 +388,8 @@ describe('GitPanel', () => {
     expect(posts[0].body).toEqual({ all: true, repo: ROOT });
   });
 
-  it('hides changes in read-only mode', async () => {
-    await act(async () => useStore.getState().setReadOnly(true));
+  it('hides changes when view only', async () => {
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(host.querySelector('.git-message')).toBeNull();
     expect(button(t('git.stage'))).toBeUndefined();
     expect(button(t('git.openFile'))).toBeDefined();

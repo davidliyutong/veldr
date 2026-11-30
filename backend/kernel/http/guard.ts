@@ -5,7 +5,7 @@
 //
 //   - Host/Origin allowlist (DNS rebinding, cross-site WebSocket hijacking);
 //   - the proxy's secret header on requests not from this host's loopback;
-//   - read-only mode (app.ts);
+//   - each request's level from the hub's grants (app.ts, ../access);
 //   - CSP and framing headers on our pages;
 //   - the audit log of security-relevant actions (../audit.ts).
 import { timingSafeEqual } from 'node:crypto';

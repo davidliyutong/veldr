@@ -5,8 +5,8 @@
 // where a file the user dropped is on disk, which folders were opened with
 // the app, (from the page) which commands' menu items to disable, how many
 // panes have unsaved changes and its answer when the window closes with
-// some (the shell asks it), the addresses the browser panes' webviews open as popups, and on macOS three requests without arguments
-// for Full Disk Access. verifyUser takes a nonce to the main process, which
+// some (the shell asks it), the addresses the browser panes' webviews open as popups and Cmd or Alt let go in them, the window materials the shell draws (material.ts), and on macOS three requests without arguments
+// for Full Disk Access and one for a tick of the trackpad. verifyUser takes a nonce to the main process, which
 // asks the hub what it is for and shows that in the system's prompt; for
 // the vault's unlock key it answers a relay sealed for the hub, which the
 // page only passes on.
@@ -17,6 +17,10 @@ import { parseOpenTabRequest } from './detached';
 import { setUpFrame } from './frames';
 import { parseBadgeCount, parseNotificationOptions, parseNotificationTarget, sanitizeTag } from './notifications';
 import { MAC_TITLEBAR_INSET, MAC_TITLEBAR_MIN_HEIGHT, MAC_TITLEBAR_TOP_SPACE } from './titlebar';
+import { materialsFor } from './material';
+
+/** The system's version (sandboxed preloads have process.getSystemVersion). */
+const systemVersion = (): string => (process as { getSystemVersion?: () => string }).getSystemVersion?.() ?? '';
 
 /** Listens on channel for payloads that pass valid; returns a function that
  * stops it. */
@@ -31,6 +35,7 @@ function listen<T>(channel: string, valid: (value: unknown) => value is T, fn: (
 }
 
 const isString = (v: unknown): v is string => typeof v === 'string';
+const isSwipeKey = (v: unknown): v is 'Meta' | 'Alt' => v === 'Meta' || v === 'Alt';
 const isBoolean = (v: unknown): v is boolean => typeof v === 'boolean';
 
 function isOpened(v: unknown): v is OpenedFolders {
@@ -146,7 +151,10 @@ const shell: DesktopShell = {
       }
     },
   },
-  browser: { onOpen: (fn) => listen(channels.browserOpen, isWebURL, fn) },
+  browser: {
+    onOpen: (fn) => listen(channels.browserOpen, isWebURL, fn),
+    onKeyUp: (fn) => listen(channels.browserKeyUp, isSwipeKey, fn),
+  },
   async metrics() {
     try {
       const v: unknown = await ipcRenderer.invoke(channels.metrics);
@@ -233,16 +241,18 @@ const shell: DesktopShell = {
  * metrics, opened-folder queue, and menu-state controls). */
 export type DetachedDesktopShell = Pick<
   DesktopShell,
-  'detached' | 'onCommand' | 'pathForFile' | 'setUnsaved' | 'onCloseRequest' | 'answerClose' | 'windows' | 'browser'
+  'detached' | 'onCommand' | 'pathForFile' | 'setUnsaved' | 'onCloseRequest' | 'answerClose' | 'windows' | 'browser' | 'materials'
 >;
 
-/** The bridge of a system (process.platform): Full Disk Access and the
- * integrated title bar are macOS's; detached windows receive only the narrow
- * per-window bridge and keep native window frames. */
-export function desktopShellFor(platform: string, detached?: false): DesktopShell;
-export function desktopShellFor(platform: string, detached: true): DetachedDesktopShell;
-export function desktopShellFor(platform: string, detached?: boolean): DesktopShell | DetachedDesktopShell;
-export function desktopShellFor(platform: string, detached = false): DesktopShell | DetachedDesktopShell {
+/** The bridge of a system (process.platform, process.getSystemVersion()):
+ * Full Disk Access and the integrated title bar are macOS's, the window
+ * materials the shell draws its own (material.ts); detached windows receive
+ * only the narrow per-window bridge and keep native window frames. */
+export function desktopShellFor(platform: string, detached?: false, version?: string): DesktopShell;
+export function desktopShellFor(platform: string, detached: true, version?: string): DetachedDesktopShell;
+export function desktopShellFor(platform: string, detached?: boolean, version?: string): DesktopShell | DetachedDesktopShell;
+export function desktopShellFor(platform: string, detached = false, version = systemVersion()): DesktopShell | DetachedDesktopShell {
+  const materials = Object.freeze(materialsFor(platform, version));
   if (detached) {
     return {
       detached: true,
@@ -253,16 +263,19 @@ export function desktopShellFor(platform: string, detached = false): DesktopShel
       answerClose: shell.answerClose,
       windows: shell.windows,
       browser: shell.browser,
+      materials,
     };
   }
   return {
     ...shell,
+    materials,
     ...(platform === 'darwin' && {
       privacy: {
         openFullDiskAccess: () => ipcRenderer.send(channels.openFullDiskAccess),
         revealTerminalCore: () => ipcRenderer.send(channels.revealTerminalCore),
         relaunch: () => ipcRenderer.send(channels.relaunch),
       },
+      haptic: () => ipcRenderer.send(channels.haptic),
       titlebar: {
         kind: 'mac',
         inset: MAC_TITLEBAR_INSET,

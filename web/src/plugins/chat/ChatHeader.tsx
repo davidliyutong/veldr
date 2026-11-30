@@ -52,7 +52,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
   const live = useChats((s) => (chat ? s.live[liveKey(m, chat)] : undefined));
   const st = useChats((s) => (chat ? s.states[m]?.[chat] : undefined));
   const gone = useChats((s) => !!chat && chatGone(s, m, chat));
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const renaming = useChatUi((s) => s.renaming === `${m}\n${view.id}`);
 
   const kept = typeof view.title === 'string' ? view.title.slice(0, 500) : '';
@@ -66,7 +66,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
 
   const doneRenaming = (value: string | undefined) => {
     useChatUi.setState({ renaming: undefined });
-    if (chat && value !== undefined && value !== title && !readOnly) void renameChat(m, chat, value);
+    if (chat && value !== undefined && value !== title && !viewOnly) void renameChat(m, chat, value);
   };
 
   const onSwitchClick = useCallback(
@@ -162,7 +162,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
     );
   }
 
-  const canEdit = !readOnly && !gone;
+  const canEdit = !viewOnly && !gone;
   const canExport = !gone && !offline;
   const working = state === 'working' || state === 'waiting' || state === 'starting';
   const rewindDisabled = working || !!live?.info?.handedOff;

@@ -1,0 +1,402 @@
+// One-shot isolated Codex app-server runner for Hub AI Assistant subscriptions.
+// Strictly requires an isolated ephemeral 0700 CODEX_HOME carrying a verified
+// regular-file 0600 copy of auth.json (refusing to spawn if auth.json is
+// missing, a symlink, or unreadable — never falling back to the user's real
+// CODEX_HOME or ~/.codex), CLI -c feature/MCP/hook/tool lockdown flags, an
+// ephemeral thread (ephemeral: true), read-only sandbox with no network or
+// environment access, untrusted approval policy refusing every tool or MCP
+// request, empty 0700 scratch directory, and graceful shutdown so no rollouts,
+// config.toml mutations, or shell snapshots remain on disk. The models Codex
+// offers are read the same way (listCodexModels: model/list, no thread started).
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Logger } from '#shared/lib/log.ts';
+import type { ChatSpec } from '#shared/agents/kinds.ts';
+import { Fail } from '#kernel/fail.ts';
+import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
+import { agentEnv, type Env } from '../host/env.ts';
+import type { ThreadStartParams, TurnStartParams } from './appserver.gen.ts';
+import { Conn, RpcError } from './rpc.ts';
+import { initialize, listModels, refuse } from './session.ts';
+
+const CODEX_ONESHOT_TIMING: StopTiming = { grace: 2000, term: 5000, drain: 1000 };
+
+/** CLI -c overrides passed to `codex app-server` so user MCP servers, apps,
+ * plugins, hooks, shell/browser/computer-use tools, and shell snapshots are
+ * disabled at process startup. */
+const CODEX_ISOLATION_FLAGS: readonly string[] = [
+  '-c',
+  'mcp_servers={}',
+  '-c',
+  'notify=[]',
+  '-c',
+  'features.apps=false',
+  '-c',
+  'features.plugins=false',
+  '-c',
+  'features.remote_plugin=false',
+  '-c',
+  'features.hooks=false',
+  '-c',
+  'features.shell_snapshot=false',
+  '-c',
+  'features.shell_tool=false',
+  '-c',
+  'features.unified_exec=false',
+  '-c',
+  'features.computer_use=false',
+  '-c',
+  'features.browser_use=false',
+  '-c',
+  'features.in_app_browser=false',
+  '-c',
+  'features.skill_search=false',
+  '-c',
+  'features.goals=false',
+];
+
+export interface CodexOneshotRequest {
+  argv: readonly string[];
+  spec: ChatSpec;
+  userEnv: Env;
+  procs: AgentProcesses;
+  client: { name: string; version: string };
+  system: string;
+  user: string;
+  model?: string;
+  jsonSchema?: Record<string, unknown>;
+  /** Parent directory for ephemeral 0700 scratch cwds (defaults to OS tmpdir). */
+  scratchRoot?: string;
+  logger: Logger;
+  signal: AbortSignal;
+}
+
+export interface CodexOneshotResult {
+  text: string;
+  model: string;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function makeScratchDir(root?: string): string {
+  const parent = root || tmpdir();
+  if (root) {
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') chmodSync(parent, 0o700);
+  }
+  const dir = mkdtempSync(join(parent, 'ai-codex-'));
+  if (process.platform !== 'win32') chmodSync(dir, 0o700);
+  return dir;
+}
+
+const MAX_CODEX_AUTH_BYTES = 1 << 20;
+
+/** Builds an isolated ephemeral 0700 CODEX_HOME containing only a verified
+ * regular-file 0600 copy of the user's auth.json. Refuses to start (never
+ * falls back to the user's real CODEX_HOME or ~/.codex) if auth.json is
+ * missing, is a symlink, is not a regular file, exceeds MAX_CODEX_AUTH_BYTES,
+ * or fails to copy. */
+function prepareIsolatedCodexHome(userEnv: Env, scratchDir: string): string {
+  const userHome = userEnv.HOME || homedir();
+  const realCodexHome = userEnv.CODEX_HOME || join(userHome, '.codex');
+  const realAuth = join(realCodexHome, 'auth.json');
+
+  let st;
+  try {
+    st = lstatSync(realAuth);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new Fail('auth_required', 503, 'codex isolated auth.json is missing; file-backed login is required');
+    }
+    throw new Fail('isolation_failed', 503, 'codex failed to inspect auth.json for isolated run');
+  }
+  if (st.isSymbolicLink()) {
+    throw new Fail('isolation_failed', 503, 'codex auth.json must be a regular file, not a symlink');
+  }
+  if (!st.isFile()) {
+    throw new Fail('isolation_failed', 503, 'codex auth.json must be a regular file');
+  }
+  if (st.size === 0 || st.size > MAX_CODEX_AUTH_BYTES) {
+    throw new Fail('isolation_failed', 503, 'codex auth.json is empty or exceeds size limit');
+  }
+
+  let authBytes: Buffer;
+  let fd: number | undefined;
+  try {
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    fd = openSync(realAuth, flags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size === 0 || fst.size > MAX_CODEX_AUTH_BYTES) {
+      throw new Fail('isolation_failed', 503, 'codex auth.json must be a non-empty regular file');
+    }
+    authBytes = readFileSync(fd);
+  } catch (e) {
+    if (e instanceof Fail) throw e;
+    throw new Fail('isolation_failed', 503, 'codex failed to read auth.json for isolated run');
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const codexHome = join(scratchDir, '.codex-home');
+  try {
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') chmodSync(codexHome, 0o700);
+    const dstAuth = join(codexHome, 'auth.json');
+    writeFileSync(dstAuth, authBytes, { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(dstAuth, 0o600);
+  } catch {
+    throw new Fail('isolation_failed', 503, 'codex failed to stage isolated CODEX_HOME');
+  }
+  return codexHome;
+}
+
+/** Makes the scratch root and its empty working directory. */
+function makeScratch(root?: string): { scratchRoot: string; workCwd: string } {
+  const scratchRoot = makeScratchDir(root);
+  const workCwd = join(scratchRoot, 'cwd');
+  mkdirSync(workCwd, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') chmodSync(workCwd, 0o700);
+  return { scratchRoot, workCwd };
+}
+
+/** Starts the app-server in workCwd with a mandatory isolated CODEX_HOME and
+ * lockdown flags. Always refuses to spawn if isolated CODEX_HOME cannot be
+ * staged from a verified regular-file auth.json. */
+function spawnIsolated(
+  req: Pick<CodexOneshotRequest, 'argv' | 'spec' | 'userEnv' | 'procs'>,
+  scratchRoot: string,
+  workCwd: string,
+): Promise<AgentProcess> {
+  const codexHome = prepareIsolatedCodexHome(req.userEnv, scratchRoot);
+  const env = agentEnv(req.userEnv, req.spec.env, workCwd);
+  env.CODEX_HOME = codexHome;
+  const argv = [...req.argv];
+  if (argv.includes('app-server')) {
+    argv.push(...CODEX_ISOLATION_FLAGS);
+  }
+  return req.procs.spawn(argv, { cwd: workCwd, env });
+}
+
+export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOneshotResult> {
+  req.signal.throwIfAborted();
+  const { scratchRoot, workCwd } = makeScratch(req.scratchRoot);
+
+  let proc: AgentProcess | undefined;
+  let conn: Conn | undefined;
+
+  const deltas: string[] = [];
+  let finalText = '';
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  let turnError: string | undefined;
+  let activeTurnId = '';
+  let turnFinished = false;
+  let resolveTurn!: () => void;
+  let rejectTurn!: (e: Error) => void;
+  const turnDone = new Promise<void>((res, rej) => {
+    resolveTurn = res;
+    rejectTurn = rej;
+  });
+  // Prevent unhandled rejection if req.signal aborts before Promise.race awaits turnDone.
+  turnDone.catch(() => {});
+
+  const onAbort = () => rejectTurn(new Error('aborted'));
+  req.signal.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    proc = await spawnIsolated(req, scratchRoot, workCwd);
+
+    conn = new Conn(
+      proc,
+      {
+        notification(method, params) {
+          if (!isObj(params)) return;
+          if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+            deltas.push(params.delta);
+          } else if (method === 'item/completed' && isObj(params.item)) {
+            const item = params.item;
+            if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim()) {
+              finalText = item.text;
+            }
+          } else if (method === 'thread/tokenUsage/updated' && isObj(params.tokenUsage)) {
+            const last = isObj(params.tokenUsage.last)
+              ? params.tokenUsage.last
+              : isObj(params.tokenUsage.total)
+                ? params.tokenUsage.total
+                : null;
+            if (last) {
+              if (typeof last.inputTokens === 'number') inputTokens = last.inputTokens;
+              if (typeof last.outputTokens === 'number') outputTokens = last.outputTokens;
+            }
+          } else if (method === 'turn/completed') {
+            const turn = isObj(params.turn) ? params.turn : null;
+            const id = typeof turn?.id === 'string' ? turn.id : '';
+            if (activeTurnId && id && id !== activeTurnId) return;
+            const status = typeof turn?.status === 'string' ? turn.status : 'completed';
+            if (status === 'failed') {
+              const err = isObj(turn?.error) && typeof turn.error.message === 'string' ? turn.error.message : 'Codex turn failed';
+              turnError = err;
+            }
+            turnFinished = true;
+            resolveTurn();
+          } else if (method === 'error' && typeof params.message === 'string' && !params.willRetry) {
+            turnError = params.message;
+          }
+        },
+        request(r) {
+          // Strictly refuse all command/file/MCP/tool/permission server requests.
+          refuse(r);
+        },
+      },
+      req.logger,
+    );
+
+    await initialize(conn, req.client, req.signal);
+
+    // Verify existing login without triggering interactive auth.
+    try {
+      const acct = await conn.call('account/read', { refreshToken: false }, req.signal);
+      if (isObj(acct) && acct.requiresOpenaiAuth && (acct.account === undefined || acct.account === null)) {
+        throw new Fail('auth_required', 503, 'Codex subscription is not signed in');
+      }
+    } catch (e) {
+      if (req.signal.aborted) throw e;
+      if (e instanceof Fail) throw e;
+    }
+
+    const threadParams: ThreadStartParams = {
+      cwd: workCwd,
+      ephemeral: true,
+      sandbox: 'read-only',
+      approvalPolicy: 'untrusted',
+      approvalsReviewer: 'user',
+      environments: [],
+      dynamicTools: [],
+      baseInstructions: req.system,
+      config: {
+        mcp_servers: {},
+        notify: [],
+        hooks: {},
+        features: { shell_snapshot: false, hooks: false, apps: false, plugins: false, web_search: false },
+      },
+      ...(req.model ? { model: req.model } : {}),
+    };
+    const started = await conn.call('thread/start', threadParams, req.signal);
+    const threadId = started.thread?.id;
+    if (!threadId) throw new Fail('provider_error', 502, 'codex: empty thread id');
+
+    const turnParams: TurnStartParams = {
+      threadId,
+      input: [{ type: 'text', text: req.user, text_elements: [] }],
+      approvalPolicy: 'untrusted',
+      approvalsReviewer: 'user',
+      environments: [],
+      disabledPluginIds: [],
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      ...(req.model ? { model: req.model } : {}),
+      ...(req.jsonSchema ? { outputSchema: req.jsonSchema } : {}),
+    };
+    const turnStart = await conn.call('turn/start', turnParams, req.signal);
+    activeTurnId = turnStart.turn?.id ?? '';
+
+    await Promise.race([
+      turnDone,
+      conn.closed.then(() => {
+        if (!turnFinished) throw new Fail('provider_error', 502, 'codex app-server exited before turn completed');
+      }),
+    ]);
+
+    if (turnError) throw new Fail('provider_error', 502, `codex: ${turnError}`);
+    const text = (finalText || deltas.join('')).trim();
+    if (!text) throw new Fail('provider_error', 502, 'codex: empty output');
+    return {
+      text,
+      model: started.model || req.model || 'codex',
+      inputTokens,
+      outputTokens,
+    };
+  } catch (e) {
+    if (req.signal.aborted) throw e;
+    if (e instanceof Fail) throw e;
+    if (e instanceof RpcError) throw new Fail('provider_error', 502, `codex: ${e.message}`);
+    throw new Fail('provider_error', 502, `codex: ${(e as Error).message}`);
+  } finally {
+    req.signal.removeEventListener('abort', onAbort);
+    conn?.close();
+    // Always stop gracefully (stdin EOF -> grace -> SIGTERM -> SIGKILL) so
+    // Codex cleans up any internal temp state cleanly.
+    if (proc) await proc.stop(CODEX_ONESHOT_TIMING).catch(() => {});
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+}
+
+export type CodexModelsRequest = Pick<
+  CodexOneshotRequest,
+  'argv' | 'spec' | 'userEnv' | 'procs' | 'client' | 'scratchRoot' | 'logger' | 'signal'
+>;
+
+/** How long the app-server may take to start and list its models. */
+const MODELS_TIMEOUT_MS = 30_000;
+
+/** The models Codex offers (model/list, the hidden ones left out), from an
+ * app-server started with the one-shot's isolation; no thread is started. */
+export async function listCodexModels(req: CodexModelsRequest): Promise<{ id: string; name?: string; description?: string }[]> {
+  req.signal.throwIfAborted();
+  const { scratchRoot, workCwd } = makeScratch(req.scratchRoot);
+  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(MODELS_TIMEOUT_MS)]);
+  let proc: AgentProcess | undefined;
+  let conn: Conn | undefined;
+  try {
+    proc = await spawnIsolated(req, scratchRoot, workCwd);
+    conn = new Conn(proc, { notification() {}, request: refuse }, req.logger);
+    const c = conn;
+    const ask = (async () => {
+      await initialize(c, req.client, signal);
+      return listModels(c, signal, (l) => req.logger(`codex: ${l}`), true);
+    })();
+    const models = await Promise.race([
+      ask,
+      conn.closed.then(() => {
+        throw new Fail('provider_error', 502, 'codex app-server exited before listing its models');
+      }),
+    ]);
+    return models.toModelOptions().map((m) => ({
+      id: m.value,
+      ...(m.name && m.name !== m.value ? { name: m.name } : {}),
+      ...(m.description ? { description: m.description } : {}),
+    }));
+  } catch (e) {
+    if (req.signal.aborted) throw e;
+    if (signal.aborted) throw new Fail('timeout', 504, 'codex: no model list in time');
+    if (e instanceof Fail) throw e;
+    throw new Fail('provider_error', 502, `codex: models: ${(e as Error).message}`);
+  } finally {
+    conn?.close();
+    if (proc) await proc.stop(CODEX_ONESHOT_TIMING).catch(() => {});
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+}

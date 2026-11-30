@@ -4,9 +4,8 @@
 // tells pages each machine's state; gives new terminals the display's
 // environment. A change of the settings or a reconnect starts over; a
 // machine disabled, reconnecting, failing or removed is shown as
-// disconnected without windows. Read-only mode attaches only to a display
-// that runs: nothing is installed or started.
-import type { GUICommand, GUIStatus } from '#shared/proto/agentproto/index.ts';
+// disconnected without windows.
+import type { GUICommand, GUIErrorDetail, GUIStatus } from '#shared/proto/agentproto/index.ts';
 import { GUIMessage } from '#shared/proto/agentproto/index.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { Audit } from '#kernel/audit.ts';
@@ -19,7 +18,7 @@ import { machineAgent, type DisplayAgent } from './agent.ts';
 import { Display, sessionOf } from './display.ts';
 import { enableShells, type EnableResult, type Shells } from './enable.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
-import { afterAttach, plan, retryDelay as prepareBackoff, wantKind } from './plan.ts';
+import { plan, retryDelay as prepareBackoff, wantKind } from './plan.ts';
 import { Key } from './settings.ts';
 import { displayEnv, Phase, stateOf, vulkanGPU, type PhaseName, type State } from './state.ts';
 import { AttachStream } from './stream.ts';
@@ -29,7 +28,6 @@ import type { Viewer } from './viewer.ts';
 export interface ManagerOptions {
   machines: Machines;
   settings: Settings;
-  readOnly: boolean;
   audit: Audit;
   logger: Logger;
   /** Tells the pages a machine's state. */
@@ -53,7 +51,6 @@ const FOLLOWED = new Set<string>([Key.GUI, Key.Video, Key.Display, Key.GPUPick])
 export class Manager {
   readonly timing: Timing;
   readonly limits: Limits;
-  readonly readOnly: boolean;
   private readonly o: ManagerOptions;
   private readonly agent: DisplayAgent;
   private readonly now: () => number;
@@ -64,7 +61,6 @@ export class Manager {
 
   constructor(o: ManagerOptions) {
     this.o = o;
-    this.readOnly = o.readOnly;
     this.agent = o.agent ?? machineAgent;
     this.timing = { ...DEFAULT_TIMING, ...o.timing };
     this.limits = { ...DEFAULT_LIMITS, ...o.limits };
@@ -113,10 +109,11 @@ export class Manager {
     this.o.publish(this.stateOf(d));
   }
 
-  private setPhase(d: Display, phase: PhaseName, err?: unknown): void {
+  private setPhase(d: Display, phase: PhaseName, err?: unknown, detail?: GUIErrorDetail): void {
     if (d.gone || this.closed) return;
     d.phase = phase;
     d.err = err === undefined ? '' : errorText(err);
+    d.errorDetail = phase === Phase.Error ? detail : undefined;
     this.publish(d);
   }
 
@@ -167,10 +164,10 @@ export class Manager {
    * retries later. A machine that lost that connection meanwhile shows no
    * error: the failure is most likely the connection's, and the next one
    * prepares the display again. */
-  private fail(d: Display, sess: Session, err: unknown): void {
+  private fail(d: Display, sess: Session, err: unknown, detail?: GUIErrorDetail): void {
     if (this.closed) return;
     if (!this.onSession(d.machine, sess)) return this.setPhase(d, Phase.Disconnected);
-    this.setPhase(d, Phase.Error, err);
+    this.setPhase(d, Phase.Error, err, detail);
     this.retryLater(d, sess);
   }
 
@@ -201,8 +198,9 @@ export class Manager {
     }
     d.status = st;
     const asked = this.displayKind(m.id);
-    const { actions, stop } = plan(st, this.readOnly, asked);
+    const { actions, stop } = plan(st, asked);
     if (stop) return this.setPhase(d, stop as PhaseName);
+    if (st.error) return this.fail(d, sess, st.error, st.error_detail);
     for (const a of actions) {
       this.setPhase(d, a === 'install' ? Phase.Installing : Phase.Starting);
       this.o.audit.log(null, `gui.${a}`, { machine: m.id });
@@ -235,9 +233,11 @@ export class Manager {
     d.router.attached();
     this.setPhase(d, Phase.Ready);
     void this.read(d, sess, stream);
-    if (afterAttach(this.readOnly, false).keep) void this.keep(d);
-    if (afterAttach(this.readOnly, this.video(m.id)).push) void this.prepareVideo(d);
-    if (afterAttach(this.readOnly, this.pick(m.id)).push) void this.preparePick(d);
+    // Once the display is ready: its keeper, the video encoder when video
+    // is on for the machine, the GPU selection library when it is on.
+    void this.keep(d);
+    if (this.video(m.id)) void this.prepareVideo(d);
+    if (this.pick(m.id)) void this.preparePick(d);
   }
 
   /** Handles the attach stream until it ends. */
@@ -292,7 +292,7 @@ export class Manager {
     const d = this.displays.get(m.id);
     if (!d?.stream) return;
     this.publish(d);
-    if (afterAttach(this.readOnly, this.pick(m.id)).push) void this.preparePick(d);
+    if (this.pick(m.id)) void this.preparePick(d);
   }
 
   /** Follows a change of gui.video for m: viewed windows get the streams
@@ -302,7 +302,7 @@ export class Manager {
     const d = this.displays.get(m.id);
     if (!d?.stream) return;
     d.router.videoChanged();
-    if (afterAttach(this.readOnly, this.video(m.id)).push) void this.prepareVideo(d);
+    if (this.video(m.id)) void this.prepareVideo(d);
   }
 
   /** Follows m leaving the connected states (disabled, reconnecting,
@@ -327,6 +327,7 @@ export class Manager {
     d.gone = true;
     d.phase = Phase.Disconnected;
     d.err = '';
+    d.errorDetail = undefined;
     if (!this.closed) this.publish(d);
   }
 
@@ -340,7 +341,7 @@ export class Manager {
     if (!d) return;
     const start = ready && !d.up && d.stream !== null && d.phase === Phase.Ready;
     d.up = ready && (d.up || start);
-    if (start && afterAttach(this.readOnly, false).keep) void this.keep(d);
+    if (start) void this.keep(d);
   }
 
   /** Has the machine keep its display while its terminal core runs, also

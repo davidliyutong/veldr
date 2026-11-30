@@ -215,28 +215,38 @@ describe('mutating routes', () => {
     expect(rec).toEqual({ remote: '127.0.0.1', event: 'thing.put', machine: 'local', name: 'n1', v: 1, status: 200 });
   });
 
-  // In read-only mode both refuse, before the body is read, and nothing is
-  // audited.
-  test('read-only', async () => {
-    const t = testHub({ features: [feature({})], settings: { 'plugins.thing.enabled': true }, readOnly: true });
+  // For a viewer (a user below operate) both refuse, before the body is
+  // read, and nothing is audited.
+  test('a viewer', async () => {
+    const t = testHub({ features: [feature({})], settings: { 'plugins.thing.enabled': true }, level: 'view' });
     expect(await json(await t.request('PUT', '/api/m/local/things/n1', { body: '{' }))).toEqual([
       403,
-      { error: 'read_only', message: 'read-only mode' },
+      { error: 'forbidden', message: 'not allowed' },
     ]);
-    expect(await json(await t.request('POST', '/api/p/thing/w'))).toEqual([403, { error: 'read_only', message: 'read-only mode' }]);
+    expect(await json(await t.request('POST', '/api/p/thing/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
     expect(t.audit.lines).toEqual([]);
   });
 
-  // Who did it: the proxy's X-Forwarded-For and the user a proxy names.
+  // Who did it: the proxy's X-Forwarded-For and the user named by the single
+  // configured --user-header (unconfigured headers are ignored).
   test('who', async () => {
-    const t = testHub({ features: [feature({ toggle: false })] });
+    const t = testHub({ features: [feature({ toggle: false })], userHeader: 'Remote-User' });
     await t.request('PUT', '/api/m/local/things/n1', {
       body: '{"v":1}',
-      headers: { 'X-Forwarded-For': '10.1.1.1', 'Remote-User': 'ann' },
+      headers: { 'X-Forwarded-For': '10.1.1.1', 'Tailscale-User-Login': 'spoofed', 'Remote-User': 'ann' },
       host: 'localhost:7780',
     });
     const r = t.audit.records()[0];
     expect([r.remote, r.forwarded_for, r.user]).toEqual(['127.0.0.1', '10.1.1.1', 'ann']);
+
+    const noHeader = testHub({ features: [feature({ toggle: false })] });
+    await noHeader.request('PUT', '/api/m/local/things/n1', {
+      body: '{"v":1}',
+      headers: { 'X-Forwarded-For': '10.1.1.1', 'Remote-User': 'ann' },
+      host: 'localhost:7780',
+    });
+    const r2 = noHeader.audit.records()[0];
+    expect([r2.remote, r2.forwarded_for, r2.user]).toEqual(['127.0.0.1', '10.1.1.1', undefined]);
   });
 });
 
@@ -300,7 +310,7 @@ describe('the rest of the context', () => {
     const t = testHub({ features: [f], machines: testMachines([localSpec()]) });
     const { a, b } = channelPair();
     const received: Message[] = [];
-    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', readOnly: false, who: {} }));
+    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
     b.adopt(() => ({ message: (m) => void received.push(m) }));
     ctx.broadcast({ hello: 1 }, 'm1');
     ctx.broadcast('two');
@@ -328,8 +338,8 @@ describe('/ws', () => {
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([426, 'upgrade_required']);
   });
 
-  test('adopts the channel as a page, compressed, with the client and read-only mode', async () => {
-    const t = testHub({ features: [], readOnly: true });
+  test("adopts the channel as a page, compressed, with the client and the user's level", async () => {
+    const t = testHub({ features: [], level: 'view' });
     const { a, b } = channelPair();
     const got: unknown[] = [];
     b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));

@@ -3,7 +3,7 @@
 // The AI usage plugin's settings page (plugins/usage/SettingsPage.tsx): its
 // own settings, then a list of the providers saying whether each is on; a
 // provider's row opens its settings, whose heading leads back; the search,
-// a row the dialog is opened at and read-only mode work as on any page.
+// a row the tab is opened at and view-only pages work as on any page.
 // The prices are a form: a row per model under the columns' headings.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
 
-import { SettingsDialog } from '../components/SettingsDialog';
+import { SettingsPage } from '../components/SettingsPage';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
@@ -63,15 +63,15 @@ describe('the AI usage settings page', () => {
   let host: HTMLElement;
   let root: Root;
   const q = <T extends Element = HTMLElement>(s: string) => host.querySelector<T>(s);
-  const providerRow = (p: string) => q<HTMLButtonElement>(`.usage-settings-row[data-provider="${p}"]`)!;
+  const providerRow = (p: string) => q<HTMLButtonElement>(`.provider-row[data-provider="${p}"]`)!;
   const shown = (key: string) => q(`[data-key="${key}"]`) !== null;
   /** A provider's row as it reads: its name and whether it is on. */
-  const says = (p: string) => [...providerRow(p).querySelectorAll('span:not(.ai-logo)')].map((s) => s.textContent);
+  const says = (p: string) => [...providerRow(p).querySelectorAll('span:not(.ai-logo):not(.provider-row-text)')].map((s) => s.textContent);
 
-  const open = async (view: { page?: string; row?: string }, values = state(), readOnly = false) => {
+  const open = async (view: { page?: string; row?: string }, values = state(), viewOnly = false) => {
     useSettings.setState({
       loaded: true,
-      readOnly,
+      viewOnly,
       defs,
       sections: [
         { id: 'plugins', order: 65 },
@@ -81,7 +81,7 @@ describe('the AI usage settings page', () => {
       problems: [],
       file: '',
     });
-    await act(async () => root.render(createElement(SettingsDialog)));
+    await act(async () => root.render(createElement(SettingsPage)));
     await act(async () => useStore.getState().openSettings(view));
   };
 
@@ -128,7 +128,7 @@ describe('the AI usage settings page', () => {
       t('settings.group.usageSpend'),
       t('settings.group.usageProviders'),
     ]);
-    const rows = [...host.querySelectorAll<HTMLElement>('.usage-settings-row')];
+    const rows = [...host.querySelectorAll<HTMLElement>('.provider-row')];
     expect(rows.map((r) => r.dataset.provider)).toEqual(['claude', 'codex', 'opencode']);
     expect(says('claude')).toEqual([t('usage.provider.claude'), t('settings.on')]);
     expect(says('codex')).toEqual([t('usage.provider.codex'), t('settings.off')]);
@@ -144,11 +144,11 @@ describe('the AI usage settings page', () => {
     expect(q('.usage-settings-provider')?.dataset.provider).toBe('claude');
     // A page of its own: a Back button, the provider's name, and no header
     // of the plugin (its switch is on the first page).
-    expect(q('[data-action="back"]')?.textContent?.trim()).toBe(t('usage.settings.back'));
-    expect(q('.usage-settings-title span:not(.ai-logo)')?.textContent).toBe(t('usage.provider.claude'));
+    expect(q('[data-action="back"]')?.textContent?.trim()).toBe(t('aiProviders.back'));
+    expect(q('.provider-page-title span:not(.ai-logo)')?.textContent).toBe(t('usage.provider.claude'));
     expect(q('[data-key="plugins.usage.enabled"], .plugin-header, .settings-plugin')).toBeNull();
     expect(shown('usage.providers.claude') && shown('usage.claudeKeychain')).toBe(true);
-    expect(shown('usage.refresh') || shown('usage.codexHomes') || q('.usage-settings-row') !== null).toBe(false);
+    expect(shown('usage.refresh') || shown('usage.codexHomes') || q('.provider-row') !== null).toBe(false);
     // The heading names the provider: no group heading of its own.
     expect(host.querySelectorAll('.usage-settings-provider .settings-group')).toHaveLength(0);
     // Its switch, set here, shows in the list.
@@ -159,7 +159,7 @@ describe('the AI usage settings page', () => {
     expect(says('claude')).toEqual([t('usage.provider.claude'), t('settings.off')]);
   });
 
-  it('shows the list again when AI Usage is chosen in the dialog’s list', async () => {
+  it('shows the list again when AI Usage is chosen in the tab’s list', async () => {
     await open({ page: 'usage' });
     await act(async () => providerRow('codex').click());
     expect(q('.usage-settings-provider')?.dataset.provider).toBe('codex');
@@ -190,7 +190,7 @@ describe('the AI usage settings page', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(shown('usage.claudeKeychain')).toBe(true);
-    expect(q('.usage-settings-row')).toBeNull();
+    expect(q('.provider-row')).toBeNull();
     expect(q('.settings-section .settings-group')?.textContent).toBe(t('settings.group.usageClaude'));
   });
 

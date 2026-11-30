@@ -54,15 +54,15 @@ function useLockReload() {
 export function Gate() {
   const status = useVault((s) => s.status)!;
   const session = useVault((s) => s.session);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const since = useSince();
   const [changing, setChanging] = useState(false);
   useLockReload();
-  if (readOnly) {
+  if (viewOnly) {
     return (
       <div className="callout">
         <Lock />
-        <span>{t('vault.readOnly')}</span>
+        <span>{t('vault.viewOnly')}</span>
       </div>
     );
   }

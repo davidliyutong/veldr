@@ -17,7 +17,7 @@ import { useStore } from '../state/store';
 
 afterEach(() => {
   vi.useRealTimers();
-  useStore.setState({ readOnly: false });
+  useStore.setState({ viewOnly: false });
 });
 
 const layoutOf = (...leaves: L.TerminalLeaf[]): L.Layout => ({
@@ -83,7 +83,7 @@ describe('restore', () => {
   });
 
   it("types nothing in the page whose layout lost to another page's", async () => {
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const hub = new FakeHub();
     const fm = hub.machine('m', [FakeHub.term('t1', { pid: 70 })], layoutOf({ terminal: 't1', resume: 'codex' }));
     const model = hub.install();
@@ -100,7 +100,7 @@ describe('restore', () => {
   });
 
   it('takes nothing for a pane that is not attached, or a terminal that is not live', async () => {
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const hub = new FakeHub();
     const fm = hub.machine('m', [FakeHub.term('t1', { pid: 70 })], layoutOf({ terminal: 't1', resume: 'codex' }));
     const model = hub.install();
@@ -121,7 +121,7 @@ describe('restore', () => {
 
   // A machine whose terminal t1 ended with its core, its record and pane kept.
   const ended = () => {
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const hub = new FakeHub();
     hub.next = 3;
     const fm = hub.machine('m', [FakeHub.term('t1', { state: 'finished', reason: 'stopped_by_restart' })], layoutOf({ terminal: 't1' }));
@@ -180,7 +180,7 @@ describe('restore', () => {
   });
 
   it('starts terminals that ended with the core again when the layout is read, and types the resume command once', async () => {
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const hub = new FakeHub();
     hub.next = 3;
     hub.machine(
@@ -212,7 +212,7 @@ describe('restore', () => {
 
   it('preserves workspaces, kept/restarting terminals, agent sessions and open file tabs across offline -> disable -> re-enable -> reboot', async () => {
     vi.useFakeTimers();
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
     const editorLeaf: L.PluginLeaf = { view: { id: 'e1', plugin: 'files', kind: 'editor', path: '/srv/proj/a.ts' } };
     const previewLeaf: L.PreviewLeaf = { preview: { id: 'p1', path: '/srv/proj/README.md' } };
@@ -270,7 +270,7 @@ describe('restore', () => {
   });
 
   it('restores terminals on an empty core (e.g. >24h disable/reboot) in workspace cwd, keeps file tabs, and recovers if doc is null', async () => {
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
     const editorLeaf: L.PluginLeaf = { view: { id: 'e1', plugin: 'files', kind: 'editor', path: '/srv/proj/a.ts' } };
     const initial: L.Layout = {
@@ -327,7 +327,7 @@ describe('restore', () => {
 
   it('retries transient doc.get failure on reconnect', async () => {
     vi.useFakeTimers();
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const hub = new FakeHub();
     hub.machine('m', [FakeHub.term('t1', { pid: 7 })], layoutOf({ terminal: 't1' }));
     const handle = hub.handle.bind(hub);
@@ -349,7 +349,7 @@ describe('restore', () => {
   });
 
   it('does not drop a same-pid restarted event arriving while loadLayout is in flight', async () => {
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const S1 = '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7f';
     const hub = new FakeHub();
     const fm = hub.machine(
@@ -384,7 +384,7 @@ describe('restore', () => {
   });
 
   it('does not prune sibling terminals when loadLayout runs mid-restore on an empty core', async () => {
-    useStore.setState({ readOnly: false });
+    useStore.setState({ viewOnly: false });
     const hub = new FakeHub();
     hub.next = 3;
     const initial: L.Layout = {

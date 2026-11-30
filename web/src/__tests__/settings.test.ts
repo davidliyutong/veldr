@@ -6,10 +6,11 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.r
 import registry from '../../../spec/generated/registry.json';
 import { resolveTheme } from '../appearance';
 import { dropZone } from '../paneDrag';
-import { matchesSearch, problemText, valueLabel } from '../components/SettingsDialog';
+import { matchesSearch, problemText, valueLabel } from '../components/SettingsPage';
 import { hasMessage } from '../i18n';
 import { applySettings, builtinDefaults, setSetting, useSettings, type SettingState } from '../settings';
 import { getPrefs, usePrefs } from '../prefs';
+import { useStore } from '../state/store';
 
 describe('resolveTheme', () => {
   it('follows the system only when asked to', () => {
@@ -103,7 +104,7 @@ describe('settings store', () => {
   });
 });
 
-describe('settings dialog', () => {
+describe('settings page', () => {
   it('finds settings', () => {
     expect(matchesSearch({ key: 'terminal.fontSize' }, 'font size')).toBe(true);
     expect(matchesSearch({ key: 'terminal.fontSize' }, 'FONTSIZE')).toBe(true);
@@ -119,5 +120,54 @@ describe('settings dialog', () => {
       'gui.enabled (m1) · invalid value · must be true or false',
     );
     expect(problemText({ code: 'parse' })).toContain('JSON');
+  });
+});
+
+describe('the settings file', () => {
+  afterEach(() => {
+    useSettings.setState({ problems: [], file: '' });
+    useStore.setState({ toasts: [] });
+  });
+
+  it('warns once each time the hub cannot read it, with a button that opens it on the hub’s machine', async () => {
+    const { followSettingsFile } = await import('../settingsFile');
+    useStore.setState({ viewOnly: false, order: ['local'], machines: { local: { id: 'local', kind: 'local', status: 'ready' } as never } });
+    useSettings.setState({ file: '/home/u/.app/settings.json', problems: [] });
+    const off = followSettingsFile();
+    try {
+      applySettings({ values: {}, problems: [{ code: 'parse', detail: 'line 3, column 1' }] });
+      const toasts = useStore.getState().toasts;
+      expect(toasts).toHaveLength(1);
+      expect(toasts[0]).toMatchObject({ kind: 'warning', msg: expect.stringContaining('line 3, column 1') });
+      expect(toasts[0]!.action?.label).toBeTruthy();
+      // Still unreadable: no second toast; an ignored entry is no warning.
+      applySettings({ values: {}, problems: [{ code: 'parse', detail: 'line 4, column 1' }] });
+      applySettings({ values: {}, problems: [{ code: 'unknown', key: 'old.key' }] });
+      expect(useStore.getState().toasts).toHaveLength(1);
+    } finally {
+      off();
+    }
+  });
+});
+
+describe('unknown entries of the settings file', () => {
+  it('are removed from the file by the banner’s button', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push(`${init?.method ?? 'GET'} ${url}`);
+        return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }));
+      }),
+    );
+    try {
+      const { removeUnknownSettings } = await import('../settings');
+      useSettings.setState({ problems: [{ code: 'unknown', key: 'ai.commit.provider' }] });
+      expect(await removeUnknownSettings()).toBeUndefined();
+      expect(calls).toEqual(['DELETE /api/settings/unknown']);
+      expect(useSettings.getState().problems).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

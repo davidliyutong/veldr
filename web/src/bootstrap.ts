@@ -1,6 +1,7 @@
 // Coordinates initial page bootstrap requests so settings, keybindings, hub
 // config and the bundled terminal font load in parallel from module startup
 // instead of waiting sequentially on first mount or font decoding.
+import { canOperate } from './access';
 import { currentAppearance } from './appearance';
 import { storage } from './brand';
 import { setLocale } from './i18n';
@@ -35,7 +36,7 @@ export async function loadConfig(): Promise<boolean> {
     if (!r.ok) return false;
     const c = await r.json();
     if (c && typeof c === 'object') {
-      useStore.setState({ readOnly: !!c.read_only, sshLogin: c.ssh_login !== false });
+      useStore.setState({ viewOnly: !canOperate(c.level), sshLogin: c.ssh_login !== false });
     }
     return true;
   } catch {

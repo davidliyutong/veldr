@@ -42,12 +42,14 @@ describe('the chat plugin', () => {
     expect(defaults['plugins.chat.enabled']).toBe(true);
     expect(defaults['chat.permissionMode']).toBe('default');
     expect(defaults['chat.allowFullAccess']).toBe(false);
+    expect(defaults['chat.compactOptions']).toBe(false);
     expect(
       Object.keys(defaults)
         .filter((k) => k.startsWith('chat.'))
         .sort(),
     ).toEqual([
       'chat.allowFullAccess',
+      'chat.compactOptions',
       'chat.handoffMaxKB',
       'chat.idleStopMinutes',
       'chat.lastModel.agy',
@@ -59,34 +61,19 @@ describe('the chat plugin', () => {
       'chat.maxChats',
       'chat.maxLive',
       'chat.maxTotalMB',
-      'chat.model.agy',
-      'chat.model.claude',
-      'chat.model.codex',
-      'chat.model.grok',
-      'chat.model.kimi',
       'chat.permissionMode',
       'chat.permissionMode.agy',
       'chat.permissionMode.claude',
       'chat.permissionMode.codex',
       'chat.permissionMode.grok',
       'chat.permissionMode.kimi',
-      'chat.providers.agy',
-      'chat.providers.claude',
-      'chat.providers.codex',
-      'chat.providers.grok',
-      'chat.providers.kimi',
       'chat.retentionDays',
-      'chat.visibleModels.agy',
-      'chat.visibleModels.claude',
-      'chat.visibleModels.codex',
-      'chat.visibleModels.grok',
-      'chat.visibleModels.kimi',
     ]);
     for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {
       expect(defaults[`chat.permissionMode.${k}`]).toBe('inherit');
-      expect(defaults[`chat.providers.${k}`]).toBe(true);
-      expect(defaults[`chat.visibleModels.${k}`]).toEqual([]);
-      expect([defaults[`chat.model.${k}`], defaults[`chat.lastModel.${k}`]]).toEqual(['', '']);
+      // Chats with each agent are a purpose of the AI provider registry, on by default with the agent's own model.
+      expect(defaults[`purpose.chat.${k}`]).toBe(`${k}/`);
+      expect(defaults[`chat.lastModel.${k}`]).toBe('');
     }
     for (const mode of P.MODES) expect(registry.i18n).toContain(`settings.chat.permissionMode.${mode}`);
     definePlugins([chatPlugin]);
@@ -142,9 +129,9 @@ describe('the chat plugin', () => {
     expect(P.MAX_CLIENT_MESSAGE).toBeGreaterThan(P.MAX_PROMPT);
     expect(P.WS_PATH).toBe('/api/p/chat/ws');
     expect(P.STATES_PATH).toBe('/api/p/chat/states');
-    expect([P.MAX_SUBS, P.MAX_SUBS_PER_MACHINE, P.MAX_PAGE_ID]).toEqual([32, 16, 64]);
+    expect([P.MAX_SUBS, P.MAX_SUBS_PER_MACHINE, P.MAX_PAGE_ID]).toEqual([64, 32, 64]);
     expect(P.MAX_STDERR).toBe(2048);
-    expect(P.REQUEST_OPS).toEqual(expect.arrayContaining(['trust', 'models', 'fork', 'switch', 'export']));
+    expect(P.REQUEST_OPS).toEqual(expect.arrayContaining(['trust', 'models', 'fork', 'switch', 'export', 'events']));
     expect(P.COMMAND_OPS).toEqual(expect.arrayContaining(['steer_queued', 'stop_task', 'rewind']));
     expect(P.DELIVERIES).toEqual(['queue', 'steer', 'interrupt']);
     expect(P.TASK_KINDS).toEqual(['shell', 'subagent', 'monitor', 'workflow', 'other']);

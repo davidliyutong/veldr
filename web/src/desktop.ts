@@ -14,6 +14,7 @@ import * as L from './term/layout';
 import { useDialog } from './dialog';
 import { useSettings } from './settings';
 import { currentZoom } from './zoom';
+import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 
 /** Where the keyboard is: a dialog, a VS Code pane or the main UI. */
 function menuContext(): KeyContext {
@@ -22,13 +23,18 @@ function menuContext(): KeyContext {
 }
 
 /** Runs a command of the menu: while a dialog or the palette is open only
- * commands for dialogs or everywhere run; while a VS Code pane has the
+ * commands for dialogs or everywhere run, and Close Pane and Close Tab
+ * close the dialog (dialogClose.ts); while a VS Code pane has the
  * keyboard the main UI's commands act on that pane (keymap.ts applies), so
  * cmd+w, which VS Code leaves, closes it. Closing a tab asks first unless
  * its panes only have shells waiting at their prompt (actions.closeTab). */
 export function runMenuCommand(command: string) {
   const when = useKeys.getState().commands.find((c) => c.id === command)?.when ?? 'terminal';
   const ctx = menuContext();
+  if (ctx === 'dialog' && CLOSE_COMMANDS.has(command)) {
+    closeTopDialog();
+    return;
+  }
   if (ctx !== 'terminal' && !applies(when, ctx)) return;
   // The pane whose VS Code has the keyboard is the focused one, also when
   // its focus event has not reached the layout yet.
@@ -39,13 +45,14 @@ export function runMenuCommand(command: string) {
 }
 
 /** The commands the menu shows disabled: those that cannot run now, and
- * while a dialog or the palette is open those for the main UI. */
+ * while a dialog or the palette is open those for the main UI but Close
+ * Pane and Close Tab, which close it. */
 export function disabledCommands(): string[] {
   const s = useStore.getState();
-  const dialog = !!(s.settings || s.palette || s.addMachine || s.auth || useDialog.getState().current);
+  const dialog = !!(s.palette || s.addMachine || s.auth || useDialog.getState().current);
   return useKeys
     .getState()
-    .commands.filter((c) => (dialog && !applies(c.when, 'dialog')) || !commandEnabled(c.id))
+    .commands.filter((c) => !(dialog && CLOSE_COMMANDS.has(c.id)) && ((dialog && !applies(c.when, 'dialog')) || !commandEnabled(c.id)))
     .map((c) => c.id);
 }
 

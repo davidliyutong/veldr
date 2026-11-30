@@ -129,7 +129,7 @@ beforeEach(() => {
   resetChats();
   dropSources();
   useGoneFiles.setState({ gone: {} });
-  useStore.setState({ machines: {}, order: [], readOnly: false });
+  useStore.setState({ machines: {}, order: [], viewOnly: false });
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);

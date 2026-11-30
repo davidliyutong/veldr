@@ -323,6 +323,7 @@ export const REQUEST_OPS = [
   'fork',
   'switch',
   'export',
+  'events',
 ] as const;
 
 /** What a new chat starts with; each a value of the chat's option of
@@ -408,8 +409,8 @@ export const isChatId = (s: unknown): s is string => typeof s === 'string' && /^
 export const WS_PATH = '/api/p/chat/ws';
 /** The most subscriptions a page's WebSocket has at once, and of them to
  * one machine's chats. */
-export const MAX_SUBS = 32;
-export const MAX_SUBS_PER_MACHINE = 16;
+export const MAX_SUBS = 64;
+export const MAX_SUBS_PER_MACHINE = 32;
 /** The longest id of a subscription or a command a page gives, in bytes. */
 export const MAX_PAGE_ID = 64;
 /** Every machine's chats' states as the hub last read them
@@ -422,7 +423,7 @@ export const MAX_CLIENT_MESSAGE = MAX_PROMPT + (64 << 10);
 /** A message of the page: subscribe to a chat's events after from,
  * unsubscribe, or send a command. */
 export type ClientMessage =
-  | { op: 'attach'; sub: string; m: string; chat: string; from?: number }
+  | { op: 'attach'; sub: string; m: string; chat: string; from?: number; tail?: number; around?: number }
   | { op: 'detach'; sub: string }
   | { op: 'command'; id: string; m: string; chat: string; cmd: Command };
 
@@ -464,12 +465,12 @@ export const HOST_CODES = [
 export const MACHINE_CODES = ['not_running', 'upgrading', 'no_terminal_core', 'start_failed', 'transport'] as const;
 
 /** The hub's error codes of the WebSocket and the routes, besides the
- * chat host's: not_attached, a command for a chat the page has no
+ * chat host's: forbidden, the user's level does not allow it; not_attached, a command for a chat the page has no
  * subscription to; lost, the subscription's connection to the chat host
  * ended while the machine stays (attach again; a command not answered may
  * have been carried out); plugin_disabled, the plugin was turned off;
  * timeout, the machine did not answer in time. */
-export const HUB_CODES = ['read_only', 'offline', 'unknown_sub', 'too_many', 'not_attached', 'lost', 'plugin_disabled', 'timeout'] as const;
+export const HUB_CODES = ['forbidden', 'offline', 'unknown_sub', 'too_many', 'not_attached', 'lost', 'plugin_disabled', 'timeout'] as const;
 
 /** Every code of an error the page may receive: the host's, the
  * machine's, the hub's, and network when the page did not reach the

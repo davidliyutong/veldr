@@ -1,0 +1,551 @@
+// The AI provider registry (docs/features/44-ai-providers.md): the entries
+// of ai-providers.json, their keys, the models each offers and which of
+// them are shown, and the purposes the features assign to them. API
+// entries are served here (clients.ts); agents and the local engine are
+// served by the features that run them, which extend the registry with
+// what those entries can do and the models they offer (extend): the chat
+// plugin with each agent's chats and the models its chat host lists, the
+// AI assistant with one-shot text from verified agents and the local
+// engine's models.
+import { Fail } from '#kernel/fail.ts';
+import type { Settings } from '#kernel/config/settings/index.ts';
+import type { Logger } from '#shared/lib/log.ts';
+import { fim as fimCall, generate as generateCall, listModels, MODELS_TIMEOUT_MS, type Call } from './clients.ts';
+import { ProviderFail } from './errors.ts';
+import { Credentials, ProvidersFile } from './files.ts';
+import type { ModelCache } from './modelcache.ts';
+import { LAST, parsePurpose, purposeKey } from './purpose.ts';
+import {
+  AGENT_KINDS,
+  DEFAULT_BASE_URLS,
+  ID_RE,
+  isApiEntry,
+  LOCAL_ID,
+  MAX_MODELS,
+  MAX_NAME,
+  MODEL_ID_RE,
+  type AgentKind,
+  type ApiEntry,
+  type ApiType,
+  type Capability,
+  type Entry,
+  type EntryStatus,
+  type FetchLike,
+  type FimRequest,
+  type FimResult,
+  type FimStyle,
+  type ModelInfo,
+  type ModelList,
+  type ProviderType,
+  type ProviderView,
+  type PurposeDecl,
+  type PurposeView,
+  type TextRequest,
+  type TextResult,
+} from './types.ts';
+import { checkBaseUrl } from './url.ts';
+
+/** What a feature adds to the agent or local entries. */
+export interface Extension {
+  /** What the entry can do through this feature. */
+  caps?(entry: Entry): Capability[];
+  /** Why the entry cannot be used now through this feature (undefined: it can). */
+  status?(entry: Entry): EntryStatus | undefined;
+  /** Why the entry lacks a capability through this feature (an error
+   * code), when it has a reason to say. */
+  missing?(entry: Entry, cap: Capability): string | undefined;
+  /** The models it offers; refresh asks the source again (a chat host, a
+   * CLI), else what was read last. Undefined when this feature cannot tell
+   * (it is off): the next extension is asked. A source that keeps no list
+   * of its own keeps it in the registry's (cache: the entry's row). */
+  models?(entry: Entry, o: { machine?: string; refresh: boolean; signal: AbortSignal; cache: EntryModels }): Promise<ModelList | undefined>;
+}
+
+/** An entry's row of the model cache. */
+export interface EntryModels {
+  get(): Promise<ModelList | undefined>;
+  /** Keeps models as read now; the list as models() answers it. */
+  put(models: ModelInfo[]): Promise<ModelList>;
+}
+
+/** What a purpose resolves to. */
+export type Resolution =
+  | { ok: true; decl: PurposeDecl; entry: Entry; model: string; caps: Capability[] }
+  | { ok: false; decl?: PurposeDecl; code: string; status: number; detail: { provider?: string; model?: string } };
+
+/** A change of an entry, as the routes take it. */
+export interface EntryPatch {
+  name?: string;
+  enabled?: boolean;
+  baseUrl?: string;
+  fim?: FimStyle | null;
+  visibleModels?: string[];
+  manualModels?: string[];
+}
+
+export interface NewEntry {
+  type: ProviderType;
+  name?: string;
+  baseUrl?: string;
+  fim?: FimStyle;
+  kind?: AgentKind;
+  apiKey?: string;
+}
+
+export interface RegistryOptions {
+  /** ai-providers.json and ai-credentials.json; '' keeps them in memory. */
+  providersFile: string;
+  credentialsFile: string;
+  cache: ModelCache;
+  fetch?: FetchLike;
+  logger: Logger;
+  purposes: readonly PurposeDecl[];
+  now?: () => number;
+}
+
+const bad = (why: string) => new Fail('bad_request', 400, why);
+
+/** Whether the entry needs a key to be used: the official APIs do; a
+ * compatible endpoint (a local server) may not. */
+const needsKey = (e: Entry) => e.type === 'openai' || e.type === 'anthropic';
+
+/** The official default baseUrl allowed for legacy unbound credential records. */
+const legacyBaseUrl = (e: ApiEntry): string | undefined =>
+  e.type === 'openai' || e.type === 'anthropic' ? DEFAULT_BASE_URLS[e.type] : undefined;
+
+function cleanModels(list: unknown, what: string): string[] {
+  if (!Array.isArray(list)) throw bad(`${what} must be a list`);
+  const out: string[] = [];
+  for (const m of list) {
+    if (typeof m !== 'string' || !MODEL_ID_RE.test(m)) throw bad(`${what}: invalid model id`);
+    if (!out.includes(m)) out.push(m);
+  }
+  if (out.length > MAX_MODELS) throw bad(`${what}: at most ${MAX_MODELS}`);
+  return out;
+}
+
+function cleanName(name: unknown): string {
+  if (typeof name !== 'string') throw bad('name must be text');
+  const n = name.trim();
+  if (n.length > MAX_NAME) throw bad(`name: at most ${MAX_NAME} characters`);
+  return n;
+}
+
+export class Registry {
+  readonly file: ProvidersFile;
+  readonly credentials: Credentials;
+  readonly purposes: readonly PurposeDecl[];
+  readonly #cache: ModelCache;
+  readonly #fetch: FetchLike;
+  readonly #log: Logger;
+  readonly #now: () => number;
+  readonly #ext: { agent: Extension[]; local: Extension[] } = { agent: [], local: [] };
+  readonly #listeners = new Set<() => void>();
+  #settings?: Settings;
+
+  constructor(o: RegistryOptions) {
+    this.file = new ProvidersFile(o.providersFile, o.logger);
+    this.credentials = new Credentials(o.credentialsFile, o.logger);
+    this.purposes = o.purposes;
+    this.#cache = o.cache;
+    this.#fetch = o.fetch ?? ((u, init) => fetch(u, init));
+    this.#log = o.logger;
+    this.#now = o.now ?? Date.now;
+    this.file.load();
+  }
+
+  /** The hub's settings, which hold the purposes (set by the feature's setup). */
+  attach(settings: Settings): void {
+    this.#settings = settings;
+  }
+
+  /** Adds what a feature serves of agent or local entries. */
+  extend(type: 'agent' | 'local', ext: Extension): void {
+    this.#ext[type].push(ext);
+  }
+
+  /** Calls fn after every change of the entries (an edit or the file's). */
+  onChange(fn: () => void): () => void {
+    this.#listeners.add(fn);
+    return () => this.#listeners.delete(fn);
+  }
+
+  #changed(): void {
+    for (const fn of this.#listeners) {
+      try {
+        fn();
+      } catch (e) {
+        this.#log(`ai providers: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  /** Reads the file again when someone edited it. */
+  reload(): boolean {
+    if (!this.file.changedOnDisk()) return false;
+    const changed = this.file.load();
+    if (changed) this.#changed();
+    return changed;
+  }
+
+  entries(): readonly Entry[] {
+    return this.file.entries();
+  }
+
+  get(id: string): Entry | undefined {
+    return this.file.get(id);
+  }
+
+  agent(kind: string): Entry | undefined {
+    const e = this.get(kind);
+    return e?.type === 'agent' ? e : undefined;
+  }
+
+  // ---- what entries can do ----
+
+  caps(e: Entry): Capability[] {
+    const out = new Set<Capability>();
+    if (isApiEntry(e)) {
+      out.add('text');
+      if (e.type === 'openai-compatible' && e.fim) out.add('fim');
+    } else {
+      for (const x of this.#ext[e.type]) for (const c of x.caps?.(e) ?? []) out.add(c);
+    }
+    return [...out];
+  }
+
+  status(e: Entry): EntryStatus {
+    if (!e.enabled) return { available: false, reason: 'provider_disabled' };
+    if (isApiEntry(e)) {
+      const cred = this.credentials.resolve(e.id, e.baseUrl, legacyBaseUrl(e));
+      if (cred.status === 'mismatch') return { available: false, reason: 'auth_required' };
+      if (needsKey(e) && cred.status !== 'ok') return { available: false, reason: 'auth_required' };
+      return { available: true };
+    }
+    for (const x of this.#ext[e.type]) {
+      const s = x.status?.(e);
+      if (s && !s.available) return s;
+    }
+    return { available: true };
+  }
+
+  view(e: Entry, admin: boolean): ProviderView {
+    const v: ProviderView = {
+      id: e.id,
+      type: e.type,
+      name: e.name,
+      enabled: e.enabled,
+      visibleModels: [...e.visibleModels],
+      manualModels: [...e.manualModels],
+      caps: this.caps(e),
+      status: this.status(e),
+    };
+    if (isApiEntry(e)) {
+      v.baseUrl = e.baseUrl;
+      if (e.fim) v.fim = e.fim;
+      const legacy = legacyBaseUrl(e);
+      const set = this.credentials.has(e.id, e.baseUrl, legacy);
+      v.key = { set, ...(admin && set ? { hint: this.credentials.hint(e.id, e.baseUrl, legacy) } : {}) };
+    }
+    if (e.type === 'agent') v.kind = e.kind;
+    return v;
+  }
+
+  purposeViews(): PurposeView[] {
+    return this.purposes.map((d) => ({
+      id: d.id,
+      plugin: d.plugin,
+      needs: d.needs,
+      key: purposeKey(d.id),
+      value: this.purposeValue(d.id),
+      allowDefault: !!d.allowDefault,
+      allowLast: !!d.allowLast,
+    }));
+  }
+
+  purposeValue(id: string): string {
+    const d = this.purposes.find((p) => p.id === id);
+    if (!d || !this.#settings) return d?.default ?? '';
+    try {
+      return this.#settings.string(purposeKey(id) as never);
+    } catch {
+      return d.default ?? '';
+    }
+  }
+
+  // ---- models ----
+
+  /** The models the entry offers as last read, with those added by hand
+   * and those shown (a shown model stays choosable when the endpoint
+   * stops listing it). */
+  async models(e: Entry, o: { machine?: string; refresh?: boolean; signal?: AbortSignal } = {}): Promise<ModelList> {
+    const signal = o.signal ?? AbortSignal.timeout(MODELS_TIMEOUT_MS * 3);
+    let list: ModelList | undefined;
+    if (isApiEntry(e)) {
+      if (o.refresh) {
+        const models = await listModels(this.#call(e), AbortSignal.any([signal, AbortSignal.timeout(MODELS_TIMEOUT_MS)]));
+        const at = this.#now();
+        await this.#cache.put(e.id, models, at);
+        list = { models, fetchedAt: new Date(at).toISOString() };
+      } else {
+        list = await this.#cache.get(e.id);
+      }
+    } else {
+      const cache: EntryModels = {
+        get: () => this.#cache.get(e.id),
+        put: async (models) => {
+          const at = this.#now();
+          await this.#cache.put(e.id, models, at);
+          return { models, fetchedAt: new Date(at).toISOString() };
+        },
+      };
+      for (const x of this.#ext[e.type]) {
+        list = await x.models?.(e, { machine: o.machine, refresh: !!o.refresh, signal, cache });
+        if (list) break;
+      }
+    }
+    const models = [...(list?.models ?? [])];
+    for (const id of [...e.manualModels, ...e.visibleModels]) if (!models.some((m) => m.id === id)) models.push({ id });
+    return { models, ...(list?.fetchedAt ? { fetchedAt: list.fetchedAt } : {}) };
+  }
+
+  /** Whether the entry shows model (an empty list shows every one). */
+  shows(e: Entry, model: string): boolean {
+    return e.visibleModels.length === 0 || e.visibleModels.includes(model);
+  }
+
+  // ---- purposes ----
+
+  /** The entry and model a purpose uses now, or why none. */
+  async resolve(purposeId: string): Promise<Resolution> {
+    const decl = this.purposes.find((p) => p.id === purposeId);
+    if (!decl) return { ok: false, code: 'not_configured', status: 400, detail: {} };
+    const p = parsePurpose(this.purposeValue(purposeId));
+    if (!p) return { ok: false, decl, code: 'not_configured', status: 400, detail: {} };
+    const detail = { provider: p.provider, ...(p.model ? { model: p.model } : {}) };
+    const entry = this.get(p.provider);
+    if (!entry) return { ok: false, decl, code: 'provider_missing', status: 400, detail };
+    const st = this.status(entry);
+    if (!st.available) return { ok: false, decl, code: st.reason ?? 'provider_unavailable', status: 503, detail };
+    let caps = this.caps(entry);
+    // Only an agent has a default model of its own, and a model chosen last.
+    if (p.model === '' && (!decl.allowDefault || entry.type !== 'agent'))
+      return { ok: false, decl, code: 'not_configured', status: 400, detail };
+    if (p.model === LAST && (!decl.allowLast || entry.type !== 'agent'))
+      return { ok: false, decl, code: 'not_configured', status: 400, detail };
+    if (p.model && p.model !== LAST) {
+      if (!this.shows(entry, p.model)) return { ok: false, decl, code: 'model_unavailable', status: 400, detail };
+      if (entry.type === 'local') {
+        // The local engine's models each do one thing.
+        const m = (await this.models(entry)).models.find((x) => x.id === p.model);
+        if (!m) return { ok: false, decl, code: 'model_unavailable', status: 400, detail };
+        if (m.caps) caps = m.caps;
+      }
+    }
+    if (!caps.includes(decl.needs)) {
+      const why =
+        entry.type === 'agent' || entry.type === 'local'
+          ? this.#ext[entry.type].map((x) => x.missing?.(entry, decl.needs)).find(Boolean)
+          : undefined;
+      return { ok: false, decl, code: why ?? 'model_unavailable', status: why ? 503 : 400, detail };
+    }
+    return { ok: true, decl, entry, model: p.model, caps };
+  }
+
+  /** Resets the purposes that use entry id to their defaults. */
+  #releasePurposes(id: string): void {
+    if (!this.#settings) return;
+    for (const d of this.purposes) {
+      if (parsePurpose(this.purposeValue(d.id))?.provider !== id) continue;
+      try {
+        this.#settings.reset(purposeKey(d.id), '');
+      } catch (e) {
+        this.#log(`ai providers: reset ${purposeKey(d.id)}: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  // ---- calls to API entries ----
+
+  #resolveKey(e: ApiEntry): string {
+    const cred = this.credentials.resolve(e.id, e.baseUrl, legacyBaseUrl(e));
+    if (cred.status === 'mismatch') {
+      this.#log(`ai providers: refusing credential for ${e.id}: endpoint does not match bound baseUrl`);
+      throw new ProviderFail('auth_required', 503, { provider: e.id, message: 'credential bound to another endpoint' });
+    }
+    if (needsKey(e) && cred.status !== 'ok') throw new ProviderFail('auth_required', 503, { provider: e.id });
+    return cred.status === 'ok' ? cred.apiKey : '';
+  }
+
+  #call(e: ApiEntry): Call {
+    return { entry: e, key: this.#resolveKey(e), fetch: this.#fetch };
+  }
+
+  #apiEntry(id: string): ApiEntry {
+    const e = this.get(id);
+    if (!e || !isApiEntry(e)) throw new ProviderFail('provider_missing', 400, { provider: id });
+    if (!e.enabled) throw new ProviderFail('provider_disabled', 503, { provider: id });
+    this.#resolveKey(e);
+    return e;
+  }
+
+  async generate(id: string, req: TextRequest): Promise<TextResult> {
+    return generateCall(this.#call(this.#apiEntry(id)), req);
+  }
+
+  async fim(id: string, req: FimRequest): Promise<FimResult> {
+    return fimCall(this.#call(this.#apiEntry(id)), req);
+  }
+
+  /** Whether the entry answers: its list of models, and how long it took. */
+  async test(id: string, signal: AbortSignal): Promise<{ ok: true; latencyMs: number; models: number }> {
+    const e = this.#apiEntry(id);
+    const t0 = this.#now();
+    const models = await listModels(this.#call(e), AbortSignal.any([signal, AbortSignal.timeout(MODELS_TIMEOUT_MS)]));
+    await this.#cache.put(e.id, models, this.#now());
+    return { ok: true, latencyMs: Math.max(0, this.#now() - t0), models: models.length };
+  }
+
+  // ---- edits ----
+
+  #newId(type: ProviderType, name: string): string {
+    const slug = name
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    const stem = slug && ID_RE.test(slug) ? slug : type;
+    const taken = (id: string) => !!this.get(id) || (AGENT_KINDS as readonly string[]).includes(id) || id === LOCAL_ID;
+    if (!taken(stem)) return stem;
+    for (let i = 2; ; i++) if (!taken(`${stem}-${i}`)) return `${stem}-${i}`;
+  }
+
+  create(n: NewEntry): Entry {
+    let e: Entry;
+    switch (n.type) {
+      case 'agent': {
+        if (!n.kind || !(AGENT_KINDS as readonly string[]).includes(n.kind)) throw bad('kind must be a coding agent');
+        if (this.get(n.kind)) throw new Fail('exists', 409, `${n.kind} is in the list`);
+        e = { id: n.kind, type: 'agent', kind: n.kind, name: '', enabled: true, visibleModels: [], manualModels: [] };
+        break;
+      }
+      case 'local': {
+        if (this.get(LOCAL_ID)) throw new Fail('exists', 409, 'the local engine is in the list');
+        e = { id: LOCAL_ID, type: 'local', name: '', enabled: true, visibleModels: [], manualModels: [] };
+        break;
+      }
+      case 'openai':
+      case 'anthropic':
+      case 'openai-compatible': {
+        const type: ApiType = n.type;
+        const raw = n.baseUrl?.trim() || (type === 'openai-compatible' ? '' : DEFAULT_BASE_URLS[type]);
+        const u = checkBaseUrl(raw);
+        if (!u.ok) throw bad(`baseUrl: ${u.why}`);
+        const name = cleanName(n.name ?? '') || (type === 'openai' ? 'OpenAI' : type === 'anthropic' ? 'Anthropic' : new URL(u.url).host);
+        const id = this.#newId(type, name);
+        e = { id, type, name, enabled: true, baseUrl: u.url, visibleModels: [], manualModels: [] };
+        if (n.fim) {
+          if (type !== 'openai-compatible') throw bad('code completion needs an OpenAI-compatible endpoint');
+          e.fim = n.fim;
+        }
+        break;
+      }
+      default:
+        throw bad('unknown provider type');
+    }
+    if (n.apiKey !== undefined) {
+      if (!isApiEntry(e)) throw bad('only API providers have a key');
+      this.#checkKey(n.apiKey);
+    }
+    this.file.save([...this.entries(), e]);
+    if (n.apiKey && isApiEntry(e)) this.credentials.set(e.id, n.apiKey.trim(), e.baseUrl);
+    this.#changed();
+    return e;
+  }
+
+  /** Whether a patch changes what only admins change (the endpoint). */
+  static adminPatch(p: EntryPatch): boolean {
+    return p.name !== undefined || p.baseUrl !== undefined || p.fim !== undefined;
+  }
+
+  update(id: string, p: EntryPatch): Entry {
+    const cur = this.get(id);
+    if (!cur) throw new Fail('not_found', 404, `no provider ${id}`);
+    const next: Entry = { ...cur, visibleModels: [...cur.visibleModels], manualModels: [...cur.manualModels] } as Entry;
+    if (p.enabled !== undefined) {
+      if (typeof p.enabled !== 'boolean') throw bad('enabled must be true or false');
+      next.enabled = p.enabled;
+    }
+    if (p.visibleModels !== undefined) next.visibleModels = cleanModels(p.visibleModels, 'visibleModels');
+    if (p.manualModels !== undefined) next.manualModels = cleanModels(p.manualModels, 'manualModels');
+    if (p.name !== undefined) {
+      const n = cleanName(p.name);
+      if (isApiEntry(next) && !n) throw bad('name is empty');
+      next.name = n;
+    }
+    if (p.baseUrl !== undefined || p.fim !== undefined) {
+      if (!isApiEntry(next)) throw bad('only API providers have an endpoint');
+      if (p.baseUrl !== undefined) {
+        const u = checkBaseUrl(String(p.baseUrl));
+        if (!u.ok) throw bad(`baseUrl: ${u.why}`);
+        next.baseUrl = u.url;
+      }
+      if (p.fim === null) delete next.fim;
+      else if (p.fim !== undefined) {
+        if (next.type !== 'openai-compatible') throw bad('code completion needs an OpenAI-compatible endpoint');
+        next.fim = p.fim;
+      }
+    }
+    this.file.save(this.entries().map((e) => (e.id === id ? next : e)));
+    this.#changed();
+    return next;
+  }
+
+  remove(id: string): void {
+    if (!this.get(id)) throw new Fail('not_found', 404, `no provider ${id}`);
+    this.file.save(this.entries().filter((e) => e.id !== id));
+    this.credentials.delete(id);
+    void this.#cache.delete(id).catch(() => {});
+    this.#releasePurposes(id);
+    this.#changed();
+  }
+
+  #checkKey(key: unknown): void {
+    if (typeof key !== 'string' || !key.trim()) throw bad('apiKey is empty');
+    if (key.length > 4096 || /[\s\u0000-\u001f]/.test(key.trim())) throw bad('apiKey must be one line of at most 4096 characters');
+  }
+
+  setKey(id: string, key: string): void {
+    const e = this.get(id);
+    if (!e) throw new Fail('not_found', 404, `no provider ${id}`);
+    if (!isApiEntry(e)) throw bad('only API providers have a key');
+    this.#checkKey(key);
+    this.credentials.set(id, key.trim(), e.baseUrl);
+    this.#changed();
+  }
+
+  deleteKey(id: string): boolean {
+    if (!this.get(id)) throw new Fail('not_found', 404, `no provider ${id}`);
+    const had = this.credentials.delete(id);
+    if (had) this.#changed();
+    return had;
+  }
+
+  /** The kinds of entry that can be added now. */
+  addable(): { type: ProviderType; kind?: AgentKind; exists?: boolean }[] {
+    return [
+      { type: 'openai' },
+      { type: 'anthropic' },
+      { type: 'openai-compatible' },
+      ...AGENT_KINDS.map((kind) => ({ type: 'agent' as const, kind, ...(this.get(kind) ? { exists: true } : {}) })),
+      { type: 'local', ...(this.get(LOCAL_ID) ? { exists: true } : {}) },
+    ];
+  }
+
+  async close(): Promise<void> {
+    await this.#cache.close?.();
+  }
+}
+
+export type { ModelInfo };

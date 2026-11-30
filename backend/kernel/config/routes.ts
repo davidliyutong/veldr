@@ -26,7 +26,6 @@ const change = z
  * changes to the pages; returns what stops the pushes. */
 export function settingsRoutes(http: Http, { settings, keybindings, pages }: SettingsRoutesDeps): () => void {
   const { app } = http;
-  const readOnly = http.options.readOnly;
 
   /** A per-machine change names a machine the hub has, and not the
    * hub's own for settings of remote machines only. */
@@ -45,7 +44,7 @@ export function settingsRoutes(http: Http, { settings, keybindings, pages }: Set
       sections: settings.sections(),
       definitions: settings.definitions(),
       ...settings.state(),
-      read_only: readOnly,
+      level: c.var.level,
       file: settings.path,
       client: c.var.client,
     }),
@@ -70,6 +69,13 @@ export function settingsRoutes(http: Http, { settings, keybindings, pages }: Set
     return c.json(settings.state());
   });
 
+  // Removes the keys of the file no setting has (an earlier or later
+  // version's), which are ignored.
+  app.delete('/api/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
+    c.var.audit.removed = settings.removeUnknown();
+    return c.json(settings.state());
+  });
+
   // The commands, the default bindings, the user's rules and, per
   // platform, the bindings in effect and their conflicts.
   app.get('/api/keybindings', (c) =>
@@ -78,7 +84,7 @@ export function settingsRoutes(http: Http, { settings, keybindings, pages }: Set
       commands: keybindings.commands(),
       defaults: keybindings.allDefaults(),
       ...keybindings.state(),
-      read_only: readOnly,
+      level: c.var.level,
       file: keybindings.path,
     }),
   );

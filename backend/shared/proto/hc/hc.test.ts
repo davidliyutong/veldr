@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { duplexPair, type Duplex } from 'node:stream';
 import { EOFError, Reader } from '#shared/lib/streamio.ts';
-import { Conn, ERR_CLOSED, HCError, hasFeature, probe, type Hello } from './index.ts';
+import { Conn, ERR_CLOSED, HCError, hasFeature, isolatedRun, probe, type Hello } from './index.ts';
 import { HEADER_LEN, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, type Frame } from './wire.ts';
 
 const helloOK =
-  '{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.21","framed":true,"core":{"id":"c1","name":"box"},"methods":["hello"],"features":["automatic_input"]}}';
+  '{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.22","framed":true,"core":{"id":"c1","name":"box"},"methods":["hello"],"features":["automatic_input"]}}';
 
 /** The core's end of a connection: answers the hello, then hands the test
  * every frame the client sends. */
@@ -109,7 +109,7 @@ test('frames', async () => {
 
 test('hello', async () => {
   const { h, c } = await dial(helloOK);
-  expect([h.version, h.core.name, hasFeature(h, 'automatic_input'), hasFeature(h, 'other')]).toEqual(['0.1.21', 'box', true, false]);
+  expect([h.version, h.core.name, hasFeature(h, 'automatic_input'), hasFeature(h, 'other')]).toEqual(['0.1.22', 'box', true, false]);
   c.close();
   const bad: Record<string, string> = {
     generation: '{"jsonrpc":"2.0","id":0,"result":{"generation":2,"framed":true}}',
@@ -131,10 +131,10 @@ test('hello', async () => {
 test('probe asks and closes', async () => {
   const [a, b] = duplexPair();
   const f = new FakeCore(b);
-  f.start('{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.21","framed":false,"core":{"id":"c1","name":"box"}}}');
+  f.start('{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.22","framed":false,"core":{"id":"c1","name":"box"}}}');
   const h = await probe(a, AbortSignal.timeout(5000));
   expect(JSON.parse(await f.helloRequest).params.framed).toBe(false);
-  expect(h.version).toBe('0.1.21');
+  expect(h.version).toBe('0.1.22');
   expect(a.destroyed).toBe(true);
 });
 
@@ -332,4 +332,15 @@ test('a dial given up closes the connection', async () => {
   expect(Conn.dial(a, AbortSignal.timeout(30))).rejects.toThrow();
   await Bun.sleep(60);
   expect(a.destroyed).toBe(true);
+});
+
+test("isolatedRun starts the program without the core's session and socket; what the core would refuse stays", () => {
+  const env = ['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET'];
+  expect(isolatedRun({ argv: ['vim', 'a b'], cwd: '/' }, ['/bin/bash'])).toEqual({ argv: [...env, 'vim', 'a b'], cwd: '/' });
+  expect(isolatedRun({ line: 'echo $HOME' }, undefined)).toEqual({ argv: [...env, 'sh', '-c', 'echo $HOME'] });
+  expect(isolatedRun({ argv: [] }, ['/bin/zsh', '-l'])).toEqual({ argv: [...env, '/bin/zsh', '-l'] });
+  // A node of an earlier release names no shell: the core picks it, as before.
+  expect(isolatedRun({ keep: true }, undefined)).toEqual({ keep: true });
+  for (const p of [{ argv: ['sh'], line: 'x' }, { argv: 'sh' }, { argv: [''] }, { argv: [1] }, { line: 5 }])
+    expect(isolatedRun(p, ['/bin/sh'])).toBe(p);
 });

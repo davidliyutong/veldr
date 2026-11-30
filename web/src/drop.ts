@@ -65,11 +65,11 @@ export function refuseStrayFileDrops() {
 // ---- sidebar ----
 
 /** The machine dropped folders become workspaces on: the local one, in the
- * desktop app and not in read-only mode, unless it is never connected
+ * desktop app and not when view only, unless it is never connected
  * (Windows, where no agent runs on it). */
 export function folderDropTarget(): MachineState | undefined {
   const s = useStore.getState();
-  if (!desktopShell?.pathForFile || s.readOnly) return undefined;
+  if (!desktopShell?.pathForFile || s.viewOnly) return undefined;
   return Object.values(s.machines).find((m) => m.kind === 'local' && !m.code);
 }
 
@@ -93,12 +93,12 @@ const opened: string[] = [];
 let opening = false;
 
 /** The local machine once it takes requests; undefined when it does not
- * within ms, or cannot (disabled, read-only mode, a browser). */
+ * within ms, or cannot (disabled, view only, a browser). */
 function readyLocal(ms = OPEN_WAIT_MS): Promise<MachineState | undefined> {
   // undefined: not yet; null: never.
   const check = (): MachineState | null | undefined => {
     const s = useStore.getState();
-    if (!desktopShell || s.readOnly) return null;
+    if (!desktopShell || s.viewOnly) return null;
     if (Object.values(s.machines).some((m) => m.kind === 'local' && m.code)) return null;
     const m = folderDropTarget();
     if (m?.status === 'disabled') return null;

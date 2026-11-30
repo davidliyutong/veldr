@@ -12,6 +12,8 @@ import { en as browserEn } from '../plugins/browser/i18n/en';
 import { en as agentsEn } from '../plugins/agents/i18n/en';
 import { en as chatEn } from '../plugins/chat/i18n/en';
 import { en as historyEn } from '../plugins/history/i18n/en';
+import { en as aiEn } from '../plugins/ai/i18n/en';
+import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 
 export const en = {
@@ -70,7 +72,8 @@ export const en = {
   'statusbar.widget.machines': 'Machines',
   'statusbar.widget.pane': 'Active Pane',
   'app.withKey': '{label} ({key})',
-  'app.readOnly': 'Read-only',
+  'app.swipeHint': 'Release {key} to show · Esc to cancel',
+  'app.viewOnly': 'View only',
   'app.noAgentPane': 'No pane to receive it: focus an agent pane first',
   'app.noAgentInWorkspace': 'No agent pane in {workspace}, the workspace of this VS Code pane',
   'app.uploadFailed': 'Upload failed: {error}',
@@ -153,6 +156,16 @@ export const en = {
   'gui.errorShow': 'Show the error',
   'gui.errorNoDetail': 'No details were reported.',
   'gui.errorRetry': 'Retried automatically, at growing intervals up to 5 minutes; reconnecting the machine retries at once.',
+  'gui.errorHint.x11DirOwner':
+    '{path} is owned by {owner} (mode {mode}), not root or {user}. On Linux, the directory owner can replace other users’ X11 sockets inside it (even with the sticky bit), so it is refused for security. Run on the machine to fix (other users’ running X11 programs are unaffected):',
+  'gui.errorHint.x11DirMode':
+    '{path} has mode {mode} (writable by group or others without the sticky bit), so other users could replace X11 sockets inside it. Run on the machine to fix:',
+  'gui.errorHint.x11DirSymlink':
+    '{path} is a symbolic link rather than a real directory, so it is refused for security. Inspect it on the machine and replace it with a real directory owned by root (mode 1777).',
+  'gui.errorHint.x11DirNotDir':
+    '{path} is not a directory, so X11 sockets cannot be placed in it. Inspect it on the machine and replace it with a directory owned by root (mode 1777).',
+  'gui.errorHint.x11DirLegacy':
+    '{path} must be a real directory owned by root or your user with the sticky bit (1777). Check it with ls -ld {path}; if another user’s Xvfb created it first, run on the machine to fix (running X11 programs are unaffected):',
   'gui.copyError': 'Copy error',
   'gui.dismiss': 'Dismiss',
   'gui.state.off': 'Off',
@@ -170,7 +183,6 @@ export const en = {
   'gui.state.vulkanPick.desc':
     'Programs of new panes started with CUDA_VISIBLE_DEVICES see only the GPUs it names and show their windows from them; others show Vulkan windows from GPU {n} (as nvidia-smi counts them).',
   'gui.state.error': 'Error',
-  'gui.state.not_running': 'Not running (read-only)',
   'gui.state.disconnected': 'Not connected',
   'gui.enableOpen': 'Enable in open panes',
   'gui.enabled': 'Program windows enabled in {n} panes ({already} had them already).',
@@ -196,6 +208,8 @@ export const en = {
   'machine.ready': 'Online',
   'machine.auth_required': 'Sign-in required',
   'machine.error': 'Error',
+  'machine.stopped': 'Stopped',
+  'machine.retrying': 'Retrying automatically…',
   'machine.disabled': 'Disabled',
   'machine.deploy.probe': 'Checking the machine…',
   'machine.deploy.download': 'The machine is downloading its node…',
@@ -207,6 +221,8 @@ export const en = {
   'machine.removed': 'Removed {machine}.',
   'machine.removeFailed': 'Could not remove {machine}: {detail}',
   'machine.renameFailed': 'Could not rename {machine}: {detail}',
+  'machine.targetUpdated': 'Updated SSH host for {machine}.',
+  'machine.replaceFailed': 'Could not update {machine}: {detail}',
   'machine.orderFailed': 'Could not reorder the machines: {detail}',
   'machine.labelTaken': 'another machine has this name.',
   'machine.exists': 'the machine is there already.',
@@ -228,6 +244,7 @@ export const en = {
   'machine.gone': 'the machine is no longer there.',
   'machine.localOnly': 'the local machine cannot be changed this way.',
   'machine.notSaved': 'the machines file could not be saved.',
+  'machine.changedOnDisk': 'the machines file was changed on disk; restart the hub to use it.',
   'machine.notSavedBecause': 'the machines file could not be saved ({detail}).',
   'machine.addFailed': 'Could not add {machine}: {detail}',
   'command.app.keyboardShortcuts': 'Keyboard Shortcuts',
@@ -291,16 +308,19 @@ export const en = {
   'closed.workspaces': '{n} workspaces closed.',
   'closed.undo': 'Undo',
   'confirm.disableMachineTitle': 'Disable {machine}?',
-  'confirm.disableMachine':
-    'Its connection ends and VS Code there stops. Its terminals keep running there. Enable it again from the sidebar.',
+  'confirm.disableMachine': 'Its connection ends. Its terminals keep running there. Enable it again from the sidebar.',
   'confirm.disableStopCore': 'Also stop its terminal service (ends every terminal there)',
   'confirm.removeMachineTitle': 'Remove {machine}?',
   'confirm.removeMachine': 'The machine {target} is removed from this app. Nothing on it is deleted, and its terminals keep running.',
+  'confirm.replaceTargetTitle': 'Change SSH host of {machine}?',
+  'confirm.replaceTarget':
+    'The current connection ends and a fresh connection opens to {target}. Vault permissions and per-machine settings do not transfer; terminals on the old host keep running.',
+  'confirm.replaceTargetConfirm': 'Change SSH Host',
   'confirm.remove': 'Remove',
   'confirm.disable': 'Disable',
   'closed.tabs': '{n} tabs closed.',
   'confirm.disableMachinesTitle': 'Disable {n} machines?',
-  'confirm.disableMachines': 'The connections of {machines} end and VS Code there stops. Their terminals keep running.',
+  'confirm.disableMachines': 'The connections of {machines} end. Their terminals keep running.',
   'confirm.disableStopCores': 'Also stop the terminal services of those connected (ends every terminal there)',
   'confirm.removeMachinesTitle': 'Remove {n} machines?',
   'confirm.removeMachines': '{machines} are removed from this app. Nothing on them is deleted, and their terminals keep running.',
@@ -314,6 +334,7 @@ export const en = {
   'menu.disableMachines': 'Disable {n} Machines…',
   'menu.removeMachines': 'Remove {n} Machines…',
   'menu.retryMachines': 'Retry {n} Machines',
+  'menu.stopMachines': 'Stop {n} Machines',
   'drag.tabs': '{n} tabs',
   'drag.workspaces': '{n} workspaces',
   'drag.machines': '{n} machines',
@@ -344,7 +365,16 @@ export const en = {
   'link.menuDownload': 'Download {name}',
   'download.menu': 'Download files…',
   'download.title': 'Download from {machine}',
-  'download.up': 'Parent folder',
+  'path.up': 'Parent folder',
+  'path.crumbs': 'Folder shown',
+  'saveAs.title': 'Save on {machine}',
+  'saveAs.name': 'Name',
+  'saveAs.folder': 'Folder',
+  'saveAs.badName': 'Not a file name: no “/”, and not “.” or “..”.',
+  'saveAs.there': '{name} is in this folder already; saving replaces it.',
+  'saveAs.loading': 'Loading…',
+  'saveAs.empty': 'No files',
+  'saveAs.save': 'Save',
   'download.selectAll': 'Select all',
   'download.filter': 'Filter by name',
   'download.selectShown': 'Select all shown',
@@ -389,7 +419,6 @@ export const en = {
   'core.stopped': 'The terminal service of {machine} was stopped.',
   'backend.machine_offline': 'The machine is not connected.',
   'backend.not_bundled': 'This version cannot run terminals on this machine: it has no terminal service for its system.',
-  'backend.not_running': 'The terminal service is not running, and read-only mode does not start it.',
   'backend.install_failed': 'Terminals cannot start: the terminal service could not be installed.',
   'backend.start_failed': 'Terminals cannot start: the terminal service did not start.',
   'backend.connect_failed': 'The terminal service does not answer.',
@@ -435,7 +464,7 @@ export const en = {
   'code.stop': 'Stop VS Code on {machine}',
   'code.stopped': 'VS Code on {machine} was stopped from this page.',
   'code.start': 'Start VS Code',
-  'code.readOnly': 'VS Code is not available in read-only mode.',
+  'code.viewOnly': 'VS Code is not available to view-only users.',
   'code.machineDisabled': '{machine} is disabled: VS Code there is not available. Enable it from the sidebar.',
   'preview.title': 'Preview',
   'preview.paneTitle': 'Preview on {machine}: {path}',
@@ -481,10 +510,14 @@ export const en = {
   'sidebar.pending': ' · {n} need you',
   'sidebar.noPending': 'No agent is waiting for you',
   'sidebar.dropFolders': 'Drop folders to create a workspace for each on {machine}',
+  'sidebar.workspaceSwitcher': 'Workspace {n} of {total}',
+  'sidebar.agentSwitcher': 'Agent {n} of {total}',
+  'sidebar.agentSwipeHint': 'Release {key} to show it and mark it read · Esc to cancel',
   'sidebar.dropFoldersOnly': 'Only folders become workspaces; {n} other dropped item(s) skipped.',
   'sidebar.openFoldersFailed': '{n} folder(s) opened with the app not opened: the local machine is not connected.',
   'sidebar.authenticate': 'Sign in…',
   'sidebar.retry': 'Retry',
+  'sidebar.stop': 'Stop',
   'sidebar.disable': 'Disable',
   'sidebar.signInElsewhere':
     'Windows’s ssh cannot keep a sign-in for the app: connect once with ssh in a terminal to accept the host key, use a key the ssh agent holds (ssh-add), then retry.',
@@ -503,6 +536,7 @@ export const en = {
   'workspace.tabHint': '{label} · double-click to rename · drag to reorder',
   'workspace.paneCount': '{n} panes',
   'workspace.tabNumber': 'Tab {n}: {title}',
+  'workspace.tabSwitcher': 'Tab {n} of {total}',
   'workspace.hcStarting': 'Starting the terminals of {machine}…',
   'workspace.hcError': '{machine}: {error}',
   'workspace.none': '{machine} has no workspaces.',
@@ -524,14 +558,13 @@ export const en = {
   'auth.ended': 'The sign-in ended and the machine connects again. You can close this dialog.',
 
   'settings.title': 'Settings',
-  'settings.close': 'Close (Esc)',
   'settings.section.appearance': 'Appearance',
   'settings.section.layout': 'Panes and Tabs',
   'settings.section.terminal': 'Terminal',
   'settings.section.notifications': 'Notifications',
   'settings.section.codeServer': 'VS Code',
   'settings.section.gui': 'Program Windows',
-  'settings.serverReadOnly': 'The server runs in read-only mode; these settings cannot be changed.',
+  'settings.viewOnly': 'You can view these settings but not change them.',
   'settings.reset': 'Reset Setting',
   'settings.copyId': 'Copy Setting ID',
   'settings.copyJson': 'Copy Setting as JSON',
@@ -548,6 +581,8 @@ export const en = {
   'settings.machine.overview': 'Overview',
   'settings.machine.host': 'Computer',
   'settings.machine.target': 'SSH host',
+  'settings.machine.editTarget': 'Edit',
+  'settings.machine.saveTarget': 'Save',
   'settings.machine.status': 'Connection',
   'settings.machine.troubleshootingDesc':
     'Restarting the terminal service keeps your programs running; stopping it ends every terminal here.',
@@ -643,6 +678,10 @@ export const en = {
   'settings.appearance.uiCjkFontFamily.desc':
     'Fallback font for Chinese and CJK characters in the interface, kept separate from the Latin font above.',
   'settings.window.zoom': 'Zoom',
+  'settings.window.material': 'Window material',
+  'settings.window.material.opaque': 'Opaque',
+  'settings.window.material.glass': 'Glass',
+  'settings.window.opacity': 'Window opacity',
   'settings.terminal.fontSize': 'Font size',
   'settings.terminal.fontWeight': 'Font weight',
   'settings.terminal.fontWeight.regular': 'Regular',
@@ -785,10 +824,13 @@ export const en = {
   'settings.ownValue': 'Set for this machine',
   'settings.problems': 'The settings file has entries that are ignored:',
   'settings.problemInFile': 'In the settings file: {problem}',
+  'settings.removeUnknown': 'Remove the unknown entries from the file',
   'settings.problem.unknown': 'unknown setting',
   'settings.problem.invalid': 'invalid value',
   'settings.problem.scope': 'has no per-machine values',
-  'settings.problem.parse': 'not valid JSON; nothing is saved until it is fixed',
+  'settings.problem.parse': 'not valid JSON; the defaults are used and nothing is saved until it is fixed',
+  'settings.fileBroken': 'The settings file cannot be read ({detail}). The defaults are used until it is fixed.',
+  'settings.fileBroken.open': 'Open the file',
   'settings.on': 'On',
   'settings.off': 'Off',
   'settings.error.file': 'The settings file has errors; fix it first',
@@ -798,6 +840,9 @@ export const en = {
   'settings.appearance.language.zh-CN': '简体中文',
   'settings.appearance.uiFontSize.desc': 'Text in the sidebar, tabs, menus and dialogs; the interface scales with it.',
   'settings.window.zoom.desc': 'Everything in the app’s windows larger or smaller, terminals included. The desktop app only.',
+  'settings.window.material.desc':
+    'Glass lets the desktop behind the window show through, blurred: the panes (terminals, chats, the browser, the task manager…) as much as Window opacity says, the sidebars, tab bar and status bar more. Menus, dialogs, web pages, VS Code and program windows stay opaque. The desktop app on macOS and Windows 11.',
+  'settings.window.opacity.desc': 'How opaque the panes are with the Glass material; the sidebars and bars are clearer.',
   'settings.terminal.fontFamily': 'Font (Latin)',
   'settings.terminal.fontFamily.desc':
     'Monospace font for English/Latin glyphs and terminal cell metrics. Chinese/CJK glyphs use the CJK font below.',
@@ -820,6 +865,18 @@ export const en = {
   'settings.layout.undoClose': 'Undo close for',
   'settings.layout.undoClose.desc':
     'How long, in seconds, closed panes, tabs and workspaces can be brought back with Undo Close; their terminals end when it is over.',
+  'settings.layout.swipeTools': 'Up and down swipe direction',
+  'settings.layout.swipeTools.desc':
+    'Which way swiping up or down with ⌘ held (Alt on Windows and Linux) goes through the sidebar tools, or the workspaces with the pointer over the left sidebar. Standard: where a page would scroll down picks the item below. Automatic: standard on macOS, reversed on Windows and Linux.',
+  'settings.layout.swipeTools.auto': 'Automatic',
+  'settings.layout.swipeTools.standard': 'Standard',
+  'settings.layout.swipeTools.reversed': 'Reversed',
+  'settings.layout.swipeTabs': 'Tab swipe direction',
+  'settings.layout.swipeTabs.desc':
+    'Which way swiping left or right with ⌘ held (Alt on Windows and Linux) goes through the tabs. Standard: where a page would scroll right picks the tab to the right. Automatic: standard on macOS, reversed on Windows and Linux.',
+  'settings.layout.swipeTabs.auto': 'Automatic',
+  'settings.layout.swipeTabs.standard': 'Standard',
+  'settings.layout.swipeTabs.reversed': 'Reversed',
   'settings.terminal.copyOnSelect': 'Copy on select',
   'settings.terminal.copyOnSelect.desc': 'Selected text goes to the clipboard at once.',
   'settings.terminal.bell': 'Bell',
@@ -858,6 +915,7 @@ export const en = {
   'keys.error.length': 'Too many keys',
   'settings.appearance.uiFontSize.unit': 'px',
   'settings.window.zoom.unit': '%',
+  'settings.window.opacity.unit': '%',
   'settings.terminal.fontSize.unit': 'px',
   'settings.terminal.lineHeight.unit': '×',
   'settings.terminal.cursorBlink.desc': 'The cursor blinks while its terminal has the keyboard, and stays lit while it moves.',
@@ -906,6 +964,7 @@ export const en = {
   'plugins.railMoveDown': 'Move Down',
   'plugins.railShowAll': 'Show All Panels',
   'plugins.railResetOrder': 'Reset Order',
+  'plugins.switcher': 'Sidebar Tools',
   'plugins.openInPane': 'Open in Pane',
   'plugins.moveToSidebar': 'Move to Sidebar',
   'plugins.dragPanel': 'Drag onto the panes to open as a pane',
@@ -993,12 +1052,15 @@ export const en = {
   'settings.plugins.agents.enabled.desc':
     'The session of each coding agent in a terminal (Claude Code, Codex), found on its machine: its usage in the status bar, and the agent back in its own conversation after the terminal core starts again.',
   // chat plugin
-  'settings.plugins.chat.enabled': 'Agent chats',
+  'settings.plugins.chat.enabled': 'Chats',
   'settings.plugins.chat.enabled.desc': 'Conversations with coding agents that a machine runs without a terminal, drawn by the app.',
   // terminal history plugin
   'settings.plugins.history.enabled': 'Terminal history',
   'settings.plugins.history.enabled.desc':
     'Terminal output that machines keep on their disks while Keep snapshots of terminal output is on for them, shown after their terminal core started again.',
+  // ai assistant plugin
+  'settings.plugins.ai.enabled': 'AI Assistant',
+  'settings.plugins.ai.enabled.desc': 'Enable Hub-managed AI helpers across browser and desktop clients (off by default).',
   // unsaved changes
   'unsaved.title': 'Unsaved Changes',
   'unsaved.one': 'Do you want to save the changes you made to {name}?',
@@ -1029,6 +1091,8 @@ export const en = {
   ...agentsEn,
   ...chatEn,
   ...historyEn,
+  ...aiEn,
+  ...aiProvidersEn,
   ...conversationEn,
 } as const;
 

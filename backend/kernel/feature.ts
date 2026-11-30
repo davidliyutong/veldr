@@ -52,7 +52,6 @@ export function enableSetting(f: FeatureDef, c: Client): string | undefined {
 export interface FeatureContext {
   readonly id: string;
   readonly logger: Logger;
-  readonly readOnly: boolean;
   readonly machines: Machines;
   readonly settings: Settings;
   readonly pages: Pages;
@@ -72,11 +71,14 @@ export interface FeatureContext {
   /** Resolves the machine of the path's :id (c.var.machine); fails
    * unknown (404). */
   readonly machine: MiddlewareHandler<Env>;
-  /** A route that changes state: refused in read-only mode, audited as
+  /** A route that changes state: refused below operate (c.var.level), audited as
    * <audit prefix>.<event> with its outcome (a handler may name another
    * event with c.set('event', ...)). */
   mutating(event?: string): MiddlewareHandler<Env>;
-  /** Refuses a request in read-only mode, without an audit record of its
+  /** As mutating, refused below admin: what changes the hub for every
+   * user (the AI providers' endpoints and keys). */
+  admin(event?: string): MiddlewareHandler<Env>;
+  /** Refuses a request below operate, without an audit record of its
    * own (the handler audits what it does). */
   readonly writable: MiddlewareHandler<Env>;
   /** Drops what every feature keeps for a removed machine (onForget). */

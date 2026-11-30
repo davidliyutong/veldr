@@ -136,12 +136,12 @@ describe('protocol', () => {
     expect(await c.until('res', 300).catch(() => null)).toBeNull();
   });
 
-  test('read-only clients observe', async () => {
-    const r = await start({ readOnly: true });
+  test('viewers observe', async () => {
+    const r = await start({ level: 'view' });
     const core = r.sim.core!;
     const c = await r.client();
     await c.ready();
-    expect(kind(await c.call(1, 'terminal.run', { argv: ['sh'] }))).toBe('read_only');
+    expect(kind(await c.call(1, 'terminal.run', { argv: ['sh'] }))).toBe('forbidden');
     expect((await c.call(2, 'terminal.read', { terminal: 't1' })).result).toBeTruthy();
     // A watcher's attach observes, without display facts: the terminal's
     // size comes in the stream, and nothing it sends reaches the program.
@@ -176,20 +176,6 @@ describe('protocol', () => {
     while ((m = await c.until('backend')).state !== 'error');
     expect(m.code).toBe('not_bundled');
     expect(kind(await c.call(1, 'terminal.list'))).toBe('unavailable');
-
-    // A read-only hub starts nothing, also with an executable to offer.
-    const gz = gzipSync(Buffer.from('x'));
-    const ro = await start({
-      readOnly: true,
-      sim: (s) => ((s.digest = ''), (s.running = false)),
-      options: { hc: async () => ({ gz, digest: 'a'.repeat(64) }) },
-    });
-    const c2 = await ro.client();
-    c2.send({ t: 'sub', m: 'x' });
-    while ((m = await c2.until('backend')).state !== 'error');
-    expect(m.code).toBe('not_bundled');
-    expect(ro.tc.audit.text()).not.toContain('term.install');
-    expect(ro.sim.actions).not.toContain('install');
   });
 
   test('installs and starts the build’s terminal core', async () => {
@@ -286,8 +272,8 @@ test('the terminal core’s lifecycle from the UI', async () => {
 test('routes that change state are guarded', async () => {
   const machines = () => testMachines([sshSpec('x')]);
   const rw = testHub({ features: [terminalsFeature()], machines: machines() });
-  const ro = testHub({ features: [terminalsFeature()], machines: machines(), readOnly: true });
-  const { problems, checked } = await checkGuarded(rw, ro, { machine: 'x' });
+  const viewer = testHub({ features: [terminalsFeature()], machines: machines(), level: 'view' });
+  const { problems, checked } = await checkGuarded(rw, viewer, { machine: 'x' });
   expect(problems).toEqual([]);
   expect(checked).toEqual(['POST /api/m/:id/hc/:action']);
   // An offline machine.
@@ -741,7 +727,7 @@ test('a node of an earlier release, which cannot stage vault env, starts the ter
   const res = await c.call(1, 'terminal.run', { workspace: 'ws-42', argv: ['/bin/sh'], env: { CLIENT_X: '1' } });
   expect(res.error).toBeUndefined();
   const params = r.sim.core!.calls.find((x) => x.method === 'terminal.run')!.params as Record<string, unknown>;
-  expect(params.argv).toEqual(['/bin/sh']);
+  expect(params.argv).toEqual(['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET', '/bin/sh']);
   expect(params.env).toEqual({
     CLIENT_X: '1',
     DISPLAY: ':99',

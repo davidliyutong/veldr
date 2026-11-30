@@ -37,7 +37,7 @@ export function frameGrid(frame: Frame): { cols: number; rows: number } | null {
   return { cols: p[0] | (p[1] << 8), rows: p[2] | (p[3] << 8) };
 }
 
-/** A failed call: the hub's error kind (not_found, read_only, refused, unavailable, ...). */
+/** A failed call: the hub's error kind (not_found, forbidden, refused, unavailable, ...). */
 export class TermError extends Error {
   constructor(
     readonly kind: string,

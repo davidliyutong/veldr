@@ -1,25 +1,39 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { BellOff, ChevronDown, Columns2, PanelLeft, Pin, Plus, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { BellOff, ChevronDown, Columns2, PanelLeft, Pin, Plus, Settings, X } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
-import { actions, focusPaneInLayout, paneRects, paneTitle, tabLabel, tabName, tabStatus } from '../actions';
+import { actions, current, focusPaneInLayout, paneRects, paneTitle, tabLabel, tabName, tabStatus } from '../actions';
+import { withView } from '../state/panes';
 import { TerminalView } from './TerminalView';
 import { PaneHeader } from './PaneHeader';
 import { CodeSlot } from './CodeLayer';
 import { FileTitle, LeafIcon, PluginPane, ViewTitle } from './PluginPane';
 
 const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
+const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
 import { describeView, newTabGroups, useActivePlugins, useViewStatusOf, viewActive } from '../plugins/registry';
 import { StatusDot } from './StatusDot';
-import { codeText, shortPath, terminalTitle } from '../lib/machine';
+import { codeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
 import { t, type MessageKey } from '../i18n';
-import { withKey } from '../keymap';
+import { keyHint, withKey } from '../keymap';
 import { InlineEdit } from './InlineEdit';
 import { startTabDrag } from '../tabDrag';
+import { useSwipe } from '../swipe';
+import { TabSwitcher } from './TabSwitcher';
 import { detachedRecordForPane, detachedRecordForTab, isDetachedWindow, requestDockAll, useDetachedTabs } from '../detachedWindow';
 import { dropEdit } from '../unsaved';
-import { isKeepableChatLeaf, isKeepableFileLeaf, keepChatPanes, keepFilePanes, keepPanes, resetKeptPanes } from '../keptPanes';
+import {
+  isKeepableChatLeaf,
+  isKeepableFileLeaf,
+  keepChatPanes,
+  keepFilePanes,
+  keepPanes,
+  keptChatPaneLimit,
+  keptFilePaneLimit,
+  protectedChatPaneLimit,
+  resetKeptPanes,
+} from '../keptPanes';
 import { usePrefs } from '../prefs';
 import { openMenu } from '../contextMenu';
 import { newTabMenu, tabMenu, tabsMenu } from '../menus';
@@ -57,20 +71,24 @@ function tabMenuFor(m: string, ws: string, index: number, id: string) {
   return tabMenu(m, ws, index);
 }
 
+/** The settings tab's row id in the bar (data-nav). */
+const SETTINGS_NAV = 'settings';
+
 /** The tab bar's keys on a tab: ← → Home End move between tabs (Shift
  * extends the selection), Enter or Space shows it, Ctrl+Space toggles
  * it in the selection, ⌘/Ctrl+A selects every tab, F2 renames, Delete
  * closes (with Undo), the menu key or Shift+F10 opens its menu, Escape
- * clears the selection. */
-function onTabsKey(e: React.KeyboardEvent<HTMLElement>, m: string, ws: string) {
+ * clears the selection. On the settings tab only moving, showing, Delete
+ * and the menu apply; without a workspace it is the bar's only tab. */
+function onTabsKey(e: React.KeyboardEvent<HTMLElement>, m: string | undefined, ws: string | undefined) {
   const row = (e.target as HTMLElement).closest<HTMLElement>(`.tab${ROW}`);
   if (!row || (e.target as HTMLElement).closest('input')) return;
   const els = [...e.currentTarget.querySelectorAll<HTMLElement>(`.tab${ROW}`)];
   const i = els.indexOf(row);
   const layoutIndex = Number(row.dataset.tab);
   const id = row.dataset.nav!;
-  const scope = tabsOf(m, ws);
-  const readOnly = useStore.getState().readOnly;
+  const settings = id === SETTINGS_NAV;
+  const viewOnly = useStore.getState().viewOnly;
   const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
   const mod = e.metaKey || e.ctrlKey;
   const done = () => {
@@ -82,7 +100,8 @@ function onTabsKey(e: React.KeyboardEvent<HTMLElement>, m: string, ws: string) {
     if (!el) return;
     done();
     el.focus();
-    if (e.shiftKey) extendTo(scope, id, el.dataset.nav!);
+    const target = el.dataset.nav!;
+    if (e.shiftKey && m && ws && !settings && target !== SETTINGS_NAV) extendTo(tabsOf(m, ws), id, target);
   };
   if (plain && e.key === 'ArrowLeft') go(i - 1);
   else if (plain && e.key === 'ArrowRight') go(i + 1);
@@ -90,19 +109,29 @@ function onTabsKey(e: React.KeyboardEvent<HTMLElement>, m: string, ws: string) {
   else if (plain && e.key === 'End') go(els.length - 1);
   else if (plain && (e.key === 'Enter' || e.key === ' ')) {
     done();
-    if (Number.isInteger(layoutIndex) && layoutIndex >= 0) actions.selectTab(m, ws, layoutIndex);
-  } else if (isToggleKey(e)) {
+    if (settings) useStore.getState().showSettingsTab(true);
+    else if (m && ws && Number.isInteger(layoutIndex) && layoutIndex >= 0) actions.selectTab(m, ws, layoutIndex);
+  } else if (settings) {
+    if (isDeleteKey(e)) {
+      done();
+      useStore.getState().openSettings(false);
+    } else if (isMenuKey(e)) {
+      done();
+      openRowMenu(row);
+    }
+  } else if (!m || !ws) return;
+  else if (isToggleKey(e)) {
     done();
-    clickRow({ shiftKey: false, metaKey: true, ctrlKey: true }, scope, id, shownTab(m, ws));
+    clickRow({ shiftKey: false, metaKey: true, ctrlKey: true }, tabsOf(m, ws), id, shownTab(m, ws));
   } else if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
     done();
-    selectAllRows(scope, shownTab(m, ws));
-  } else if (e.key === 'F2' && plain && !readOnly) {
+    selectAllRows(tabsOf(m, ws), shownTab(m, ws));
+  } else if (e.key === 'F2' && plain && !viewOnly) {
     done();
     if (Number.isInteger(layoutIndex) && layoutIndex >= 0) actions.startRename('tab', m, `${ws}:${layoutIndex}`);
-  } else if (isDeleteKey(e) && !readOnly) {
+  } else if (isDeleteKey(e) && !viewOnly) {
     done();
-    void actions.closeTabs(m, targetIds(scope, id));
+    void actions.closeTabs(m, targetIds(tabsOf(m, ws), id));
   } else if (isMenuKey(e)) {
     done();
     openRowMenu(row);
@@ -126,17 +155,134 @@ function SidebarToggle() {
   );
 }
 
+/** The settings tab (state/store.ts settingsTab): this page's own, after the
+ * layout's tabs. A press shows it, × or a middle click closes it, and its
+ * menu has Close alone: it is not renamed, pinned, split, dragged or
+ * detached. */
+function SettingsTabItem() {
+  const active = useStore((s) => !!s.settingsTab?.active);
+  const close = () => useStore.getState().openSettings(false);
+  return (
+    <div
+      id="settings-tab"
+      className={`tab settings-tab ${active ? 'active' : ''}`}
+      role="tab"
+      aria-selected={active}
+      aria-controls={active ? SETTINGS_PANEL : undefined}
+      aria-label={t('settings.title')}
+      tabIndex={-1}
+      data-nav={SETTINGS_NAV}
+      title={t('settings.title')}
+      onPointerDown={(e) => {
+        if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
+        clearMulti();
+        useStore.getState().showSettingsTab(true);
+      }}
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        close();
+      }}
+      onMouseDown={keepFocus}
+      onContextMenu={(e) =>
+        openMenu(e, [
+          { label: t('command.tab.close'), hint: active ? keyHint('tab.close') : undefined, icon: <X />, danger: true, run: close },
+        ])
+      }
+    >
+      <Settings className="tab-kind" aria-hidden />
+      <span className="tab-label ellipsis">{t('settings.title')}</span>
+      <button
+        tabIndex={-1}
+        className="tab-close"
+        title={withKey(t('command.tab.close'), 'tab.close')}
+        aria-label={t('command.tab.close')}
+        onClick={(e) => {
+          e.stopPropagation();
+          close();
+        }}
+      >
+        <X />
+      </button>
+    </div>
+  );
+}
+
+/** The id of the settings tab's panel. */
+const SETTINGS_PANEL = 'settings-tabpanel';
+
+/** The settings tab's panel, over the layout's tab (kept mounted, hidden). */
+function SettingsPanel() {
+  return (
+    <div className="settings-panel" role="tabpanel" id={SETTINGS_PANEL} aria-labelledby="settings-tab">
+      <Suspense fallback={null}>
+        <SettingsPage />
+      </Suspense>
+    </div>
+  );
+}
+
+/** The bar of tabs over the workspace's body: the sidebar's toggle, the
+ * layout's tabs (with a workspace), the settings tab when open, then the
+ * new-tab buttons. Without a workspace and without the settings tab it is
+ * empty but for the toggle. */
+function TabBar({
+  tabsRef,
+  m,
+  ws,
+  tabs,
+  after,
+}: {
+  tabsRef: React.RefObject<HTMLDivElement | null>;
+  m?: string;
+  ws?: string;
+  tabs?: ReactNode;
+  after?: ReactNode;
+}) {
+  const settings = useStore((s) => !!s.settingsTab);
+  const list = ws !== undefined || settings;
+  return (
+    <div className={`tabbar ${list ? '' : 'tabbar-empty'}`}>
+      <SidebarToggle />
+      {list && (
+        <div
+          ref={tabsRef}
+          className="tabs"
+          role="tablist"
+          aria-label={t('workspace.tabs')}
+          aria-multiselectable={ws !== undefined}
+          data-m={ws !== undefined ? m : undefined}
+          data-ws={ws}
+          onKeyDown={(e) => onTabsKey(e, m, ws)}
+          onFocus={(e) => {
+            const row = (e.target as HTMLElement).closest<HTMLElement>(`.tab${ROW}`);
+            if (row && tabsRef.current) rove(tabsRef.current, row);
+          }}
+        >
+          {tabs}
+          {settings && <SettingsTabItem />}
+          {after}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Workspace() {
   const m = useStore((s) => s.machineId);
   const machine = useStore((s) => (s.machineId ? s.machines[s.machineId] : undefined));
   const mt = useTerms((s) => (m ? s.machines[m] : undefined));
   const renaming = useStore((s) => (s.renaming?.kind === 'tab' ? s.renaming : undefined));
   const setRenaming = useStore((s) => s.setRenaming);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
+  // The settings tab shown: no tab of the layout is (ws.selected stays as it is).
+  const settingsShown = useStore((s) => !!s.settingsTab?.active);
   const layout = mt?.layout;
   const ws = layout ? L.selectedWorkspace(layout) : undefined;
   const sel = useMulti((s) => s.sel);
   const detachedRecords = useDetachedTabs((s) => s.records);
+  // The tab a swipe under way picked (swipe.ts), marked until it is shown.
+  const swipeTab = useSwipe((s) => (s.target === 'tab' ? s.ids[s.index] : undefined));
   // Once a tab moves into a detached window, dispose any kept main-window edit
   // left behind by an unmounting editor (e.g. after choosing Don't Save before
   // detaching) so it does not linger in the main window's unsaved list.
@@ -152,23 +298,37 @@ export function Workspace() {
   const tabsRef = useRef<HTMLDivElement>(null);
   // One tab is the bar's tab stop: the one focused last, else the one shown.
   useEffect(() => ensureTabStop(tabsRef.current, '.tab.active'));
+  // The layout's tab shown again in place of the settings tab gives the
+  // keyboard to its focused pane, when the settings had it.
+  const settingsWas = useRef(settingsShown);
+  useEffect(() => {
+    const was = settingsWas.current;
+    settingsWas.current = settingsShown;
+    if (!was || settingsShown) return;
+    const a = document.activeElement;
+    if (a && a !== document.body && a.isConnected) return;
+    const c = current();
+    if (c?.focused) withView(c.m, c.focused, (h) => h.focus());
+  }, [settingsShown]);
 
   if (m && machine && layout && !ws) {
     // Every workspace of the machine was closed.
     return (
       <main className="workspace">
-        <div className="tabbar tabbar-empty">
-          <SidebarToggle />
-        </div>
+        <TabBar tabsRef={tabsRef} m={m} />
         <div className="workspace-body">
-          <div className="empty-state">
-            <div>{t('workspace.none', { machine: machine.label })}</div>
-            {!readOnly && (
-              <button className="primary" onClick={() => void actions.newWorkspace(m)}>
-                {withKey(t('command.workspace.new'), 'workspace.new')}
-              </button>
-            )}
-          </div>
+          {settingsShown ? (
+            <SettingsPanel />
+          ) : (
+            <div className="empty-state">
+              <div>{t('workspace.none', { machine: machine.label })}</div>
+              {!viewOnly && (
+                <button className="primary" onClick={() => void actions.newWorkspace(m)}>
+                  {withKey(t('command.workspace.new'), 'workspace.new')}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </main>
     );
@@ -178,22 +338,26 @@ export function Workspace() {
     const status = !machine
       ? t('workspace.waiting')
       : machine.status !== 'ready'
-        ? t('workspace.machineStatus', { machine: machine.label, status: t(`machine.${machine.status}` as MessageKey) })
+        ? t('workspace.machineStatus', { machine: machine.label, status: machineStatusLabel(machine) })
         : backend?.phase === 'error'
           ? t('workspace.hcError', { machine: machine.label, error: t(`backend.${backend.code}` as MessageKey) })
           : t('workspace.hcStarting', { machine: machine.label });
     return (
       <main className="workspace">
-        <div className="tabbar tabbar-empty">
-          <SidebarToggle />
-        </div>
-        <div className="workspace-body empty">
-          <div className="muted">
-            {status}
-            {machine?.code && <div className="small">{codeText(machine.code)}</div>}
-            <div className="small">{t('workspace.pick')}</div>
+        <TabBar tabsRef={tabsRef} m={m} />
+        {settingsShown ? (
+          <div className="workspace-body">
+            <SettingsPanel />
           </div>
-        </div>
+        ) : (
+          <div className="workspace-body empty">
+            <div className="muted">
+              {status}
+              {machine?.code && <div className="small">{codeText(machine.code)}</div>}
+              <div className="small">{t('workspace.pick')}</div>
+            </div>
+          </div>
+        )}
       </main>
     );
   }
@@ -201,171 +365,160 @@ export function Workspace() {
   const detachedCount = ws.tabs.length - visibleTabs.length;
   const selectedEntry = visibleTabs.find((x) => x.i === ws.selected) ?? visibleTabs[0];
   const tab = selectedEntry?.tb;
-  const activeTabIndex = selectedEntry?.i ?? -1;
+  const activeTabIndex = settingsShown ? -1 : (selectedEntry?.i ?? -1);
   const kinds = newTabGroups(m).length > 0;
   const picked = new Set(selectedIds(tabsOf(m, ws.id), sel));
-  const tabTip = (label: string) => (readOnly ? label : t('workspace.tabHint', { label }));
+  const tabTip = (label: string) => (viewOnly ? label : t('workspace.tabHint', { label }));
 
   return (
     <main className="workspace">
-      <div className="tabbar">
-        <SidebarToggle />
-        <div
-          ref={tabsRef}
-          className="tabs"
-          role="tablist"
-          aria-label={t('workspace.tabs')}
-          aria-multiselectable
-          data-m={m}
-          data-ws={ws.id}
-          onKeyDown={(e) => onTabsKey(e, m, ws.id)}
-          onFocus={(e) => {
-            const row = (e.target as HTMLElement).closest<HTMLElement>(`.tab${ROW}`);
-            if (row && tabsRef.current) rove(tabsRef.current, row);
-          }}
-        >
-          {visibleTabs.map(({ tb, i }) => {
-            const st = tabStatus(m, tb, !!ws.muted);
-            const id = `${ws.id}:${i}`;
-            // A tab the user has not named shows its number, or, holding no
-            // terminal, its VS Code's or preview's mark and name; the focused
-            // pane's title (program, directory) is its tooltip.
-            const name = tabName(m, tb);
-            const focusedLeaf = L.leafOf(tb.root, tb.focused);
-            const title = paneAbout(m, focusedLeaf, tb.focused, mt.terminals[tb.focused]);
-            const editing = renaming?.m === m && renaming.id === id;
-            const key = tabId(tb);
-            const count = L.tabPanes(tb).length;
-            const leafView = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
-            const view = !tb.name ? leafView : undefined;
-            const about = [
-              tb.name && tb.name !== title ? `${tb.name} · ${title}` : title,
-              count > 1 && t('workspace.paneCount', { n: count }),
-            ]
-              .filter(Boolean)
-              .join(' · ');
-            return (
-              <div
-                key={`${i}:${tb.focused}`}
-                className={`tab ${i === activeTabIndex ? 'active' : ''} ${picked.has(key) ? 'multi' : ''} ${tb.pinned ? 'pinned' : ''}`}
-                role="tab"
-                aria-selected={i === activeTabIndex || picked.has(key)}
-                tabIndex={-1}
-                data-nav={key}
-                onDoubleClick={(e) => !readOnly && !e.shiftKey && !e.metaKey && !e.ctrlKey && actions.startRename('tab', m, id)}
-                onPointerDown={(e) => {
-                  if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
-                  const scope = tabsOf(m, ws.id);
-                  // With ⌘/Ctrl or Shift the press selects tabs, as in
-                  // browsers, and shows none of them.
-                  if (clickRow(e, scope, key, shownTab(m, ws.id))) return;
-                  // One of several selected: a drag moves them all, a click
-                  // (below) shows it alone.
-                  const block = inMulti(scope, key) ? selectedIds(scope) : undefined;
-                  if (block) {
-                    if (!readOnly) startTabDrag(e, { m, ws: ws.id, index: i, label: name, shown: ws.selected, block });
-                    return;
-                  }
-                  // A tab is shown on press, as in browsers: a press that turns
-                  // into a drag (or whose release lands elsewhere) still switches.
-                  const shown = ws.selected;
-                  actions.selectTab(m, ws.id, i);
-                  if (!readOnly) startTabDrag(e, { m, ws: ws.id, index: i, label: name, shown });
-                }}
-                onClick={(e) => {
-                  if (e.shiftKey || e.metaKey || e.ctrlKey || !useMulti.getState().sel) return;
-                  clearMulti();
-                  actions.selectTab(m, ws.id, i);
-                }}
-                // A middle click closes the tab, as in browsers; not a pinned one.
-                onAuxClick={(e) => {
-                  if (e.button !== 1 || readOnly || editing || tb.pinned) return;
-                  e.preventDefault();
-                  void actions.closeTab(m, ws.id, i);
-                }}
-                // A middle click's scrolling is not started either.
-                onMouseDown={keepFocus}
-                onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, ws.id, i, key))}
-                title={tabTip(about)}
-                aria-label={tb.name ? name : t('workspace.tabNumber', { n: i + 1, title })}
-                data-tab={i}
-                data-ws={ws.id}
-                data-m={m}
-              >
-                {st && <StatusDot status={st} />}
-                {editing ? (
-                  <InlineEdit
-                    value={name}
-                    onDone={(v) => {
-                      setRenaming(undefined);
-                      // Unchanged keeps it as it was; emptied, it shows its number again.
-                      if (v !== undefined && v !== name) actions.renameTab(m, ws.id, i, v);
-                    }}
-                  />
-                ) : tb.name ? (
-                  <>
-                    {leafView && L.isPluginLeaf(leafView) && leafView.view.plugin === 'chat' && (
-                      <LeafIcon m={m} leaf={leafView} className="tab-kind" />
-                    )}
-                    <span className="tab-label ellipsis">{tb.name}</span>
-                  </>
-                ) : view ? (
-                  <>
-                    <LeafIcon m={m} leaf={view} className="tab-kind" />
-                    {L.isPluginLeaf(view) ? (
-                      <ViewTitle
-                        m={m}
-                        view={view.view}
-                        className="tab-label ellipsis"
-                        tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
-                      >
-                        {paneTitle(m, view, tb.focused)}
-                      </ViewTitle>
-                    ) : L.isPreviewLeaf(view) ? (
-                      <FileTitle
-                        m={m}
-                        path={view.preview.path}
-                        className="tab-label ellipsis"
-                        tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
-                      >
-                        {paneTitle(m, view, tb.focused)}
-                      </FileTitle>
-                    ) : (
-                      <span className="tab-label ellipsis">{paneTitle(m, view, tb.focused)}</span>
-                    )}
-                  </>
-                ) : (
-                  <span className="tab-label tab-num">{tabLabel(tb, i)}</span>
-                )}
-                {count > 1 && <Columns2 className="tab-split" aria-label={t('workspace.paneCount', { n: count })} />}
-                {tb.muted && <BellOff className="tab-muted" aria-label={t('workspace.muted')} />}
-                {tb.pinned ? (
-                  // A pinned tab shows its pin where others have ×. The pin is
-                  // a mark, not a button: a click there shows the tab as one
-                  // anywhere else on it, and Unpin Tab is in the tab's menu.
-                  <span className="tab-pin" role="img" aria-label={t('workspace.pinned')}>
-                    <Pin />
-                  </span>
-                ) : (
-                  !readOnly && (
-                    <button
-                      tabIndex={-1}
-                      className="tab-close"
-                      title={withKey(t('command.tab.close'), 'tab.close')}
-                      aria-label={t('command.tab.close')}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void actions.closeTab(m, ws.id, i);
-                      }}
+      <TabBar
+        tabsRef={tabsRef}
+        m={m}
+        ws={ws.id}
+        tabs={visibleTabs.map(({ tb, i }) => {
+          const st = tabStatus(m, tb, !!ws.muted);
+          const id = `${ws.id}:${i}`;
+          // A tab the user has not named shows its number, or, holding no
+          // terminal, its VS Code's or preview's mark and name; the focused
+          // pane's title (program, directory) is its tooltip.
+          const name = tabName(m, tb);
+          const focusedLeaf = L.leafOf(tb.root, tb.focused);
+          const title = paneAbout(m, focusedLeaf, tb.focused, mt.terminals[tb.focused]);
+          const editing = renaming?.m === m && renaming.id === id;
+          const key = tabId(tb);
+          const count = L.tabPanes(tb).length;
+          const leafView = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
+          const view = !tb.name ? leafView : undefined;
+          const about = [
+            tb.name && tb.name !== title ? `${tb.name} · ${title}` : title,
+            count > 1 && t('workspace.paneCount', { n: count }),
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          return (
+            <div
+              key={`${i}:${tb.focused}`}
+              className={`tab ${i === activeTabIndex ? 'active' : ''} ${picked.has(key) ? 'multi' : ''} ${tb.pinned ? 'pinned' : ''} ${key === swipeTab ? 'swipe-pick' : ''}`}
+              role="tab"
+              aria-selected={i === activeTabIndex || picked.has(key)}
+              tabIndex={-1}
+              data-nav={key}
+              onDoubleClick={(e) => !viewOnly && !e.shiftKey && !e.metaKey && !e.ctrlKey && actions.startRename('tab', m, id)}
+              onPointerDown={(e) => {
+                if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
+                const scope = tabsOf(m, ws.id);
+                // With ⌘/Ctrl or Shift the press selects tabs, as in
+                // browsers, and shows none of them.
+                if (clickRow(e, scope, key, shownTab(m, ws.id))) return;
+                // One of several selected: a drag moves them all, a click
+                // (below) shows it alone.
+                const block = inMulti(scope, key) ? selectedIds(scope) : undefined;
+                if (block) {
+                  if (!viewOnly) startTabDrag(e, { m, ws: ws.id, index: i, label: name, shown: ws.selected, block });
+                  return;
+                }
+                // A tab is shown on press, as in browsers: a press that turns
+                // into a drag (or whose release lands elsewhere) still switches.
+                const shown = ws.selected;
+                actions.selectTab(m, ws.id, i);
+                if (!viewOnly) startTabDrag(e, { m, ws: ws.id, index: i, label: name, shown });
+              }}
+              onClick={(e) => {
+                if (e.shiftKey || e.metaKey || e.ctrlKey || !useMulti.getState().sel) return;
+                clearMulti();
+                actions.selectTab(m, ws.id, i);
+              }}
+              // A middle click closes the tab, as in browsers; not a pinned one.
+              onAuxClick={(e) => {
+                if (e.button !== 1 || viewOnly || editing || tb.pinned) return;
+                e.preventDefault();
+                void actions.closeTab(m, ws.id, i);
+              }}
+              // A middle click's scrolling is not started either.
+              onMouseDown={keepFocus}
+              onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, ws.id, i, key))}
+              title={tabTip(about)}
+              aria-label={tb.name ? name : t('workspace.tabNumber', { n: i + 1, title })}
+              data-tab={i}
+              data-ws={ws.id}
+              data-m={m}
+            >
+              {st && <StatusDot status={st} />}
+              {editing ? (
+                <InlineEdit
+                  value={name}
+                  onDone={(v) => {
+                    setRenaming(undefined);
+                    // Unchanged keeps it as it was; emptied, it shows its number again.
+                    if (v !== undefined && v !== name) actions.renameTab(m, ws.id, i, v);
+                  }}
+                />
+              ) : tb.name ? (
+                <>
+                  {leafView && L.isPluginLeaf(leafView) && leafView.view.plugin === 'chat' && (
+                    <LeafIcon m={m} leaf={leafView} className="tab-kind" />
+                  )}
+                  <span className="tab-label ellipsis">{tb.name}</span>
+                </>
+              ) : view ? (
+                <>
+                  <LeafIcon m={m} leaf={view} className="tab-kind" />
+                  {L.isPluginLeaf(view) ? (
+                    <ViewTitle
+                      m={m}
+                      view={view.view}
+                      className="tab-label ellipsis"
+                      tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
                     >
-                      <X />
-                    </button>
-                  )
-                )}
-              </div>
-            );
-          })}
-          {!readOnly && (
+                      {paneTitle(m, view, tb.focused)}
+                    </ViewTitle>
+                  ) : L.isPreviewLeaf(view) ? (
+                    <FileTitle
+                      m={m}
+                      path={view.preview.path}
+                      className="tab-label ellipsis"
+                      tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
+                    >
+                      {paneTitle(m, view, tb.focused)}
+                    </FileTitle>
+                  ) : (
+                    <span className="tab-label ellipsis">{paneTitle(m, view, tb.focused)}</span>
+                  )}
+                </>
+              ) : (
+                <span className="tab-label tab-num">{tabLabel(tb, i)}</span>
+              )}
+              {count > 1 && <Columns2 className="tab-split" aria-label={t('workspace.paneCount', { n: count })} />}
+              {tb.muted && <BellOff className="tab-muted" aria-label={t('workspace.muted')} />}
+              {tb.pinned ? (
+                // A pinned tab shows its pin where others have ×. The pin is
+                // a mark, not a button: a click there shows the tab as one
+                // anywhere else on it, and Unpin Tab is in the tab's menu.
+                <span className="tab-pin" role="img" aria-label={t('workspace.pinned')}>
+                  <Pin />
+                </span>
+              ) : (
+                !viewOnly && (
+                  <button
+                    tabIndex={-1}
+                    className="tab-close"
+                    title={withKey(t('command.tab.close'), 'tab.close')}
+                    aria-label={t('command.tab.close')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void actions.closeTab(m, ws.id, i);
+                    }}
+                  >
+                    <X />
+                  </button>
+                )
+              )}
+            </div>
+          );
+        })}
+        after={
+          !viewOnly && (
             <>
               <button
                 className="icon new-tab"
@@ -397,20 +550,24 @@ export function Workspace() {
                 </button>
               )}
             </>
-          )}
-        </div>
-      </div>
+          )
+        }
+      />
+      <TabSwitcher m={m} ws={ws} />
       <div className="workspace-body">
+        {/* The settings tab lies over the layout's tab, which stays mounted
+            (its terminals attached), hidden. */}
+        {settingsShown && <SettingsPanel />}
         {tab ? (
-          <TabView m={m} ws={ws.id} tab={tab} />
-        ) : detachedCount > 0 ? (
+          <TabView m={m} ws={ws.id} tab={tab} hidden={settingsShown} />
+        ) : settingsShown ? null : detachedCount > 0 ? (
           <div className="empty-state">
             <div>{t('window.detachedCount', { n: detachedCount })}</div>
             <div className="row">
               <button className="primary" onClick={() => requestDockAll(m, ws.id)}>
                 {t('window.bringAllBack')}
               </button>
-              {!readOnly && (
+              {!viewOnly && (
                 <button className="btn" onClick={() => void actions.newTab(m, ws.id)}>
                   {withKey(t('command.tab.new'), 'tab.new')}
                 </button>
@@ -420,7 +577,7 @@ export function Workspace() {
         ) : (
           <div className="empty-state">
             <div>{t('workspace.noTabs')}</div>
-            {!readOnly && (
+            {!viewOnly && (
               <button className="primary" onClick={() => void actions.newTab(m, ws.id)}>
                 {withKey(t('command.tab.new'), 'tab.new')}
               </button>
@@ -497,16 +654,16 @@ function setSplitRatio(layout: L.Layout, paneKey: string, path: readonly boolean
 /** A tab's panes, each placed by its share of the split tree; the panes
  * keep their terminals (and VS Code its window) while the tree around them
  * changes. */
-export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
+export function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string; tab: L.Tab; hidden?: boolean }) {
   const zoomed = useStore((s) => (s.zoomed?.m === m ? s.zoomed.pane : undefined));
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const detachedRecords = useDetachedTabs((s) => s.records);
   const detachedWin = isDetachedWindow();
   const isDetachedElsewhere = (km: string, kpane: string) => !detachedWin && !!detachedRecordForPane(km, kpane, detachedRecords);
   const panes = L.tabPanes(tab);
   const zoom = zoomed && panes.includes(zoomed) ? zoomed : undefined;
   const rects = zoom ? new Map([[zoom, { x: 0, y: 0, w: 1, h: 1 }]]) : paneRects(tab.root);
-  const bars = zoom || readOnly ? [] : splitBars(tab.root);
+  const bars = zoom || viewOnly ? [] : splitBars(tab.root);
   const keptLimit = usePrefs((s) => s.prefs.keptTerminals);
   // The terminals and file editor/preview panes shown last stay mounted,
   // hidden (keptPanes.ts). They are children of the same list under the same
@@ -527,12 +684,16 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
     const leaf = L.leafOf(tab.root, pane);
     return leaf && isKeepableFileLeaf(leaf) ? [{ m, pane, rect, leaf }] : [];
   });
-  const keptFiles = keepFilePanes(shownFilePanes, (k) => {
-    if (isDetachedElsewhere(k.m, k.pane)) return null;
-    const layout = terms.layout(k.m);
-    const live = layout ? L.findLeaf(layout, k.pane) : null;
-    return live && isKeepableFileLeaf(live) ? live : null;
-  });
+  const keptFiles = keepFilePanes(
+    shownFilePanes,
+    (k) => {
+      if (isDetachedElsewhere(k.m, k.pane)) return null;
+      const layout = terms.layout(k.m);
+      const live = layout ? L.findLeaf(layout, k.pane) : null;
+      return live && isKeepableFileLeaf(live) ? live : null;
+    },
+    keptFilePaneLimit(),
+  );
   const shownChatPanes = [...rects].flatMap(([pane, rect]) => {
     const leaf = L.leafOf(tab.root, pane);
     return leaf && isKeepableChatLeaf(leaf) ? [{ m, pane, rect, leaf }] : [];
@@ -546,6 +707,8 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
       return live && isKeepableChatLeaf(live) ? live : null;
     },
     (k) => viewActive(k.m, k.leaf.view),
+    keptChatPaneLimit(),
+    protectedChatPaneLimit(),
   );
   // Without a tab shown the kept terminals unmount with this view: they are
   // forgotten, not mounted again hidden, where they would not attach.
@@ -591,7 +754,9 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
   };
 
   return (
-    <div className={`tab-panes ${alone ? 'alone' : ''}`} ref={body}>
+    // Hidden (the settings tab shown over it), its panes stay mounted as kept
+    // ones do: terminals attached and not drawn, VS Code's windows off screen.
+    <div className={`tab-panes ${alone ? 'alone' : ''}`} ref={body} hidden={hidden}>
       {[
         ...[...rects].map(([key, r]) => {
           const leaf = L.leafOf(tab.root, key);
@@ -616,6 +781,7 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
                   m={m}
                   terminal={key}
                   focused={focused}
+                  shown={!hidden}
                   onActivate={() => key !== tab.focused && terms.mutate(m, (l) => focusPaneInLayout(l, key))}
                 />
               ) : L.isCodeLeaf(leaf) ? (
@@ -626,7 +792,7 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
                   pane={key}
                   view={leaf.view}
                   focused={focused}
-                  shown
+                  shown={!hidden}
                   onActivate={() => key !== tab.focused && terms.mutate(m, (l) => focusPaneInLayout(l, key))}
                 />
               ) : (
@@ -636,7 +802,7 @@ export function TabView({ m, ws, tab }: { m: string; ws: string; tab: L.Tab }) {
                     pane={key}
                     path={leaf.preview.path}
                     focused={focused}
-                    shown
+                    shown={!hidden}
                     onActivate={() => key !== tab.focused && terms.mutate(m, (l) => focusPaneInLayout(l, key))}
                   />
                 </Suspense>

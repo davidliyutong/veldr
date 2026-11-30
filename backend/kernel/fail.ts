@@ -7,8 +7,8 @@ export { Fail, failOf } from '#shared/lib/fail.ts';
 /** The machine has no agent session. */
 export const offline = () => new Fail('offline', 409, 'machine not connected');
 
-/** Refused in read-only mode. */
-export const readOnly = () => new Fail('read_only', 403, 'read-only mode');
+/** Refused: the user's level (access/) does not allow the request. */
+export const forbidden = () => new Fail('forbidden', 403, 'not allowed');
 
 /** A feature that is off for the requesting client. */
 export const featureOff = () => new Fail('plugin_disabled', 404);

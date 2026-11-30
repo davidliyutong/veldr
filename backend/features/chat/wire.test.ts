@@ -8,7 +8,7 @@ import { auditText, MAX_AUDIT } from './audit.ts';
 import { statusOf } from './errors.ts';
 import { NOT_RUNNING } from './protocol.ts';
 import { validCwd } from './routes.ts';
-import { hostSettings, settings } from './settings.ts';
+import { hostSettings, isHostSettingKey, settings } from './settings.ts';
 import {
   ack,
   attached,
@@ -29,6 +29,9 @@ describe('wire', () => {
   // (web/src/plugins/chat/protocol.ts), as the Go hub wrote them.
   test('messages', () => {
     expect(attached('s1', { id: 'c1' }, 1)).toBe('{"t":"attached","sub":"s1","chat":{"id":"c1"},"first":1}');
+    expect(attached('s1', { id: 'c1' }, 1, { replayFrom: 10, replayTo: 20, hasLater: true })).toBe(
+      '{"t":"attached","sub":"s1","chat":{"id":"c1"},"first":1,"replayFrom":10,"replayTo":20,"hasLater":true}',
+    );
     expect(attached('s1', undefined, 0)).toBe('{"t":"attached","sub":"s1"}');
     expect(eventPrefix('s1') + '{"seq":3,"t":"turn","state":"start"}}').toBe(
       '{"t":"event","sub":"s1","ev":{"seq":3,"t":"turn","state":"start"}}',
@@ -37,7 +40,7 @@ describe('wire', () => {
       '{"t":"detached","sub":"s1","error":{"code":"offline","message":"m"}}',
     );
     expect(ack('k1')).toBe('{"t":"ack","id":"k1"}');
-    expect(ack('k1', { code: HubCode.ReadOnly, message: 'm' })).toBe('{"t":"ack","id":"k1","error":{"code":"read_only","message":"m"}}');
+    expect(ack('k1', { code: HubCode.Forbidden, message: 'm' })).toBe('{"t":"ack","id":"k1","error":{"code":"forbidden","message":"m"}}');
     const st = stateOf({
       id: 'c1',
       kind: 'claude',
@@ -53,7 +56,7 @@ describe('wire', () => {
       '{"t":"states","states":[{"id":"c1","kind":"claude","title":"","cwd":"","state":"working","status":"working","updated":"0001-01-01T00:00:00Z","seq":0,"sessionId":""}],"full":true,"rev":4}',
     );
     expect(MAX_CLIENT_MESSAGE).toBeGreaterThan(chat.MAX_PROMPT);
-    expect([MAX_SUBS, MAX_SUBS_PER_MACHINE, MAX_PAGE_ID]).toEqual([32, 16, 64]);
+    expect([MAX_SUBS, MAX_SUBS_PER_MACHINE, MAX_PAGE_ID]).toEqual([64, 32, 64]);
   });
 
   // A page's message is taken as the Go hub took it: members of other
@@ -86,10 +89,20 @@ describe('wire', () => {
     expect(commandLine(p, 'k2')).toBe(
       '{"op":"permission","id":"k2","content":[{"type":"text","text":"hi"}],"request":"r","option":"o","answers":{"a":["x"]}}\n',
     );
+    expect(clientMessage.parse({ op: 'attach', sub: 's1', m: 'gpu', chat: 'c1', tail: 300, around: 50 })).toMatchObject({
+      op: 'attach',
+      sub: 's1',
+      m: 'gpu',
+      chat: 'c1',
+      tail: 300,
+      around: 50,
+    });
     for (const bad of [
       { op: 1 },
       { op: 'attach', from: -1 },
       { op: 'attach', from: 1.5 },
+      { op: 'attach', tail: -1 },
+      { op: 'attach', around: -5 },
       { op: 'command', cmd: { op: 'x', cancelled: 'yes' } },
     ])
       expect(clientMessage.safeParse(bad).success).toBe(false);
@@ -111,7 +124,7 @@ describe('wire', () => {
       upgrading: 503,
       no_terminal_core: 503,
       [chat.Code.UnsafeFolder]: 403,
-      read_only: 403,
+      forbidden: 403,
       offline: 409,
       timeout: 504,
       transport: 502,
@@ -165,7 +178,7 @@ describe('wire', () => {
     ]);
     expect(list('MACHINE_CODES')).toEqual([NOT_RUNNING, 'upgrading', 'no_terminal_core', 'start_failed', 'transport']);
     expect(list('HUB_CODES')).toEqual([
-      HubCode.ReadOnly,
+      HubCode.Forbidden,
       HubCode.Offline,
       HubCode.UnknownSub,
       HubCode.TooMany,
@@ -194,29 +207,30 @@ describe('settings', () => {
     const st = new Settings('', { modules: [settings] });
     expect(hostSettings(st, 'm')).toEqual(chat.defaultHostSettings());
     for (const d of st.defs()) {
+      // Chats with each agent are purposes of the AI provider registry (its section, the hub's scope).
+      if (d.key.startsWith('purpose.chat.')) {
+        expect([d.key, d.scope, d.section]).toEqual([d.key, 'app', 'aiproviders']);
+        continue;
+      }
       const wantScope =
-        /^chat\.(visibleModels|providers|model|lastModel)\./.test(d.key) || d.key === 'chat.handoffMaxKB' ? 'app' : 'machine';
+        /^chat\.lastModel\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions' ? 'app' : 'machine';
       expect([d.key, d.scope, d.section]).toEqual([d.key, wantScope, 'chat']);
     }
+    expect(st.get('chat.compactOptions', '')).toBe(false);
+    expect(isHostSettingKey('chat.compactOptions')).toBe(false);
     // Per-provider visible model allowlists default to empty (= show all),
     // and per-provider permission modes default to 'inherit'.
     for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {
-      expect(st.get(`chat.visibleModels.${k}`, '')).toEqual([]);
       expect(st.get(`chat.permissionMode.${k}`, 'm')).toBe('inherit');
+      // On, with the agent's own default model; '' hides the agent in chats.
+      expect([st.get(`purpose.chat.${k}` as never, ''), st.get(`chat.lastModel.${k}`, '')]).toEqual([`${k}/`, '']);
     }
-    st.set('chat.visibleModels.claude', '', ['claude-sonnet-4-6', 'claude-opus-4-6']);
-    expect(st.get('chat.visibleModels.claude', '')).toEqual(['claude-sonnet-4-6', 'claude-opus-4-6']);
-    expect(() => st.set('chat.visibleModels.claude', '', [''])).toThrow();
-    // The model a new chat starts with: the agent's default (''), the one
-    // chosen last ('@last'), else a model id; no other '@' value.
-    for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {
-      expect([st.get(`chat.model.${k}`, ''), st.get(`chat.lastModel.${k}`, '')]).toEqual(['', '']);
-    }
-    st.set('chat.model.claude', '', '@last');
-    st.set('chat.model.codex', '', 'gpt-6-luna');
+    st.set('purpose.chat.claude', '', 'claude/@last');
+    st.set('purpose.chat.codex', '', 'codex/gpt-6-luna');
+    st.set('purpose.chat.agy', '', '');
     st.set('chat.lastModel.claude', '', 'opus');
-    expect(() => st.set('chat.model.claude', '', '@first')).toThrow();
-    expect(() => st.set('chat.model.claude', '', ' ')).toThrow();
+    expect(() => st.set('purpose.chat.claude', '', 'claude/@first')).toThrow();
+    expect(() => st.set('purpose.chat.claude', '', 'no slash')).toThrow();
     expect(() => st.set('chat.lastModel.claude', '', 'x'.repeat(257))).toThrow();
     expect(hostSettings(st, 'm')).toEqual(chat.defaultHostSettings());
     st.set('chat.permissionMode', 'gpu', chat.Mode.Full);

@@ -83,13 +83,16 @@ button.gui-note:hover {
 .gui-error-title {
   font-weight: 600;
 }
+.gui-error-hint {
+  line-height: 1.45;
+}
 .gui-error-text {
   margin: 0;
   max-height: 30vh;
   overflow: auto;
   padding: 6px 8px;
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--card);
   font-family: var(--mono);
   font-size: var(--fs-sm);
   white-space: pre-wrap;
@@ -326,7 +329,7 @@ button.gui-note:hover {
   min-width: 0;
 }
 
-/* Per-machine values in the settings dialog. */
+/* Per-machine values in the settings tab. */
 .settings-machines {
   padding: 10px 0 4px;
 }

@@ -338,6 +338,9 @@ export interface ChatEvent {
   clientId?: string;
   /** queued: the host's id of the message. */
   message?: string;
+  /** queued (waiting): the agent has the message already, steered into
+   * the running turn. */
+  steered?: boolean;
   /** turn: start, end or error; state: the chat's; queued: the message's
    * (QueuedState). */
   state?: string;
@@ -583,6 +586,9 @@ export interface QueuedMessage {
   clientId?: string;
   content: ContentBlock[];
   at?: string;
+  /** It went to the agent already, which takes it into the running turn
+   * at its next step: it cannot be steered again (ChatEvent.steered). */
+  steered?: boolean;
 }
 
 /** What the chat states (an info event's chat), each member checked. */
@@ -985,6 +991,33 @@ export function hasClientMessage(state: Conversation, clientId: string): boolean
   return !!clientId && (indexOf(state, clientItem(clientId)) !== undefined || !!state.queued?.some((q) => q.clientId === clientId));
 }
 
+/** Maps each Conversation snapshot to the earliest stored seq associated with
+ * each rendered item id (side table so Item/Conversation shapes stay unchanged). */
+const itemSeqs = new WeakMap<Conversation, ReadonlyMap<string, number>>();
+const EMPTY_SEQS: ReadonlyMap<string, number> = new Map();
+
+/** Returns the stored sequence number associated with item `id` in `state`, or
+ * falls back to the nearest stored sibling's sequence number when the item only
+ * arrived via live increments. */
+export function itemSeq(state: Conversation, id: string): number | undefined {
+  const map = itemSeqs.get(state);
+  const direct = map?.get(id);
+  if (direct !== undefined) return direct;
+  const idx = indexOf(state, id);
+  if (idx === undefined) return undefined;
+  const it = state.items[idx];
+  if (it?.kind === 'message' && typeof it.seq === 'number') return it.seq;
+  if (map) {
+    for (let d = 1; d < state.items.length; d++) {
+      const prev = idx - d >= 0 ? map.get(state.items[idx - d].id) : undefined;
+      if (prev !== undefined) return prev;
+      const next = idx + d < state.items.length ? map.get(state.items[idx + d].id) : undefined;
+      if (next !== undefined) return next;
+    }
+  }
+  return state.last;
+}
+
 /** The item of an id. */
 export function itemById(state: Conversation, id: string): Item | undefined {
   const i = indexOf(state, id);
@@ -1012,19 +1045,32 @@ const concat = (a: readonly ContentBlock[], b: readonly ContentBlock[]) => b.red
  * copied at its first change, so that a batch of events copies it once and
  * each event costs only what it changes. */
 interface Work {
+  /** Base conversation before this batch (source of copy-on-write itemSeqs). */
+  base: Conversation;
   c: Conversation;
   /** c.items is the work's own copy. */
   own: boolean;
   /** c.live is the work's own copy. */
   ownLive: boolean;
   changed: boolean;
+  /** Stored seq of the event currently being stepped, undefined for live/synthetic events. */
+  curSeq?: number;
+  /** Copy-on-write map of item id -> first stored seq. */
+  seqs?: Map<string, number>;
   /** The works of subagents' conversations this batch changed, by the
    * tool call that runs each: put into their calls once the batch is
    * taken (flush). */
   subs?: Map<string, Work>;
 }
 
-const work = (state: Conversation): Work => ({ c: { ...state }, own: false, ownLive: false, changed: false });
+const work = (state: Conversation): Work => ({ base: state, c: { ...state }, own: false, ownLive: false, changed: false });
+
+function noteSeq(w: Work, id: string) {
+  if (w.curSeq === undefined) return;
+  const existing = w.seqs ? w.seqs.get(id) : itemSeqs.get(w.base)?.get(id);
+  if (existing !== undefined) return;
+  (w.seqs ??= new Map(itemSeqs.get(w.base))).set(id, w.curSeq);
+}
 
 function items(w: Work): Item[] {
   if (!w.own) {
@@ -1037,6 +1083,7 @@ function items(w: Work): Item[] {
 
 function put(w: Work, i: number, item: Item) {
   items(w)[i] = item;
+  noteSeq(w, item.id);
 }
 
 function add(w: Work, item: Item) {
@@ -1046,6 +1093,7 @@ function add(w: Work, item: Item) {
   if (served.get(c.byId) !== n) c.byId = indexFor(c.byId, n);
   c.byId[item.id] = n;
   served.set(c.byId, n + 1);
+  noteSeq(w, item.id);
 }
 
 function unknown(w: Work) {
@@ -1466,6 +1514,7 @@ function queued(w: Work, ev: ChatEvent) {
     const q: QueuedMessage = { message, content: content.length || at < 0 ? content : list[at].content };
     if (client) q.clientId = client;
     if (typeof ev.at === 'string' && ev.at) q.at = ev.at;
+    if (ev.steered === true || (at >= 0 && list[at].steered)) q.steered = true;
     c.queued = at >= 0 ? list.map((x, k) => (k === at ? q : x)) : [...list, q].slice(-MAX_LIST.queued);
     return;
   }
@@ -1827,6 +1876,8 @@ const NESTED: ReadonlySet<string> = new Set(['update', 'user', 'turn', 'notice']
 function step(w: Work, ev: SourceEvent) {
   if (!isObject(ev)) return unknown(w);
   if (ev.t === 'reset') {
+    w.curSeq = undefined;
+    w.seqs = new Map();
     w.c = emptyConversation();
     delete w.subs;
     w.own = true;
@@ -1851,7 +1902,10 @@ function step(w: Work, ev: SourceEvent) {
     if (c.last !== undefined && ev.seq <= c.last) return;
     c.last = ev.seq;
     c.first ??= ev.seq;
+    w.curSeq = ev.seq;
     w.changed = true;
+  } else {
+    w.curSeq = undefined;
   }
   const parent = nonEmpty(ev.parent);
   if (parent !== undefined && NESTED.has(ev.t)) return nested(w, ev, parent);
@@ -1901,7 +1955,9 @@ export function reduceAll(state: Conversation, events: readonly SourceEvent[]): 
   const w = work(state);
   for (const ev of events) step(w, ev);
   flush(w);
-  return w.changed ? w.c : state;
+  if (!w.changed) return state;
+  itemSeqs.set(w.c, w.seqs ?? itemSeqs.get(state) ?? EMPTY_SEQS);
+  return w.c;
 }
 
 /** The conversation after an event (reduceAll). */
@@ -2029,6 +2085,14 @@ function join(e: Conversation, s: Conversation): Conversation {
   const plan = s.head !== undefined || (s.plan !== undefined && at(s.plan) !== undefined) ? s.plan : e.plan;
   if (plan !== undefined) out.plan = plan;
   if (e.items.length ? e.open : s.open) out.open = true;
+  const es = itemSeqs.get(e);
+  const ss = itemSeqs.get(s);
+  if (es?.size || ss?.size) {
+    const merged = new Map<string, number>();
+    if (ss) for (const [k, v] of ss) merged.set(k, v);
+    if (es) for (const [k, v] of es) merged.set(k, v);
+    itemSeqs.set(out, merged);
+  }
   return out;
 }
 

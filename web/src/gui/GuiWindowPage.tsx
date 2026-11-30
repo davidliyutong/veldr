@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { canOperate } from '../access';
 import { t } from '../i18n';
 import { GuiSession, type SessionStatus } from './session';
 import { openGuiWindow, type GuiWindow } from './state';
@@ -29,11 +30,11 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
   useEffect(() => {
     let session: GuiSession | undefined;
     let cancelled = false;
-    // Watchers (read-only mode) see the window but send no input.
+    // Viewers (a level below operate) see the window but send no input.
     fetch('/api/config')
       .then((r) => r.json())
       .catch(() => ({}))
-      .then((c: { read_only?: boolean }) => {
+      .then((c: { level?: unknown }) => {
         if (cancelled || !host.current) return;
         session = new GuiSession(
           m,
@@ -52,10 +53,10 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
             },
             role: (control) => setViewOnly(!control),
           },
-          !c.read_only,
+          canOperate(c.level),
         );
         sessionRef.current = session;
-        setCanControl(!c.read_only);
+        setCanControl(canOperate(c.level));
       });
     return () => {
       cancelled = true;

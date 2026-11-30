@@ -12,6 +12,7 @@ import { write, type Reader } from '#shared/lib/streamio.ts';
 import { Op, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Stream } from '#shared/proto/yamux.ts';
+import { Access, type Level } from '#kernel/access/index.ts';
 import { channelPair, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { toggles } from '#kernel/config/toggles.ts';
@@ -81,6 +82,8 @@ export class FakeChatHost {
   readonly requests: chat.Request[] = [];
   readonly commands: chat.Command[] = [];
   readonly chats = new Map<string, chat.Chat>();
+  readonly events = new Map<string, chat.Event[]>();
+  attachWindow?: (req: chat.Request) => { replayFrom?: number; replayTo?: number; hasLater?: boolean } | undefined;
   states: chat.ChatState[] = [];
   readonly agents = new Map<string, boolean>();
   sessions: chat.Session[] = [];
@@ -221,6 +224,26 @@ export class FakeChatHost {
         }
         return void (await c.write({ ok: true, markdown: this.exportedMarkdown }));
       }
+      case chat.Op.Events: {
+        const src = this.chats.get(req.chat ?? '');
+        if (!src) return void (await c.write({ error: { code: chat.Code.UnknownChat, message: 'no such chat' } }));
+        const all = this.events.get(src.id) ?? [];
+        const first = all[0]?.seq ?? 0;
+        const last = all.at(-1)?.seq ?? 0;
+        const limit = req.limit ?? 200;
+        if (req.before !== undefined) {
+          const filtered = all.filter((e) => (e.seq ?? 0) < req.before!);
+          const page = filtered.slice(-limit);
+          const hasEarlier = filtered.length > page.length;
+          const hasLater = page.length > 0 ? (page.at(-1)!.seq ?? 0) < last : all.some((e) => (e.seq ?? 0) >= req.before!);
+          return void (await c.write({ ok: true, events: page, first, last, hasEarlier, hasLater }));
+        }
+        const filtered = all.filter((e) => (e.seq ?? 0) > (req.after ?? 0));
+        const page = filtered.slice(0, limit);
+        const hasLater = filtered.length > page.length;
+        const hasEarlier = page.length > 0 ? (page[0]!.seq ?? 0) > first : all.some((e) => (e.seq ?? 0) <= (req.after ?? 0));
+        return void (await c.write({ ok: true, events: page, first, last, hasEarlier, hasLater }));
+      }
       case chat.Op.Trusted:
         return void (await c.write({ ok: true, trusted: [...this.trusted] }));
       case chat.Op.HostStatus:
@@ -253,7 +276,8 @@ export class FakeChatHost {
       case chat.Op.Attach: {
         const ch = this.chats.get(req.chat ?? '');
         if (!ch) return void (await c.write({ error: { code: chat.Code.UnknownChat, message: 'no such chat' } }));
-        if (!(await c.write({ ok: true, chat: ch, first: 1 }))) return;
+        const win = this.attachWindow?.(req);
+        if (!(await c.write({ ok: true, chat: ch, first: 1, ...win }))) return;
         this.attached.set(c, req.chat!);
         for (;;) {
           const cmd = JSON.parse((await chat.readLine(c.reader)).toString('utf8')) as chat.Command;
@@ -470,7 +494,8 @@ export class TestPage {
 }
 
 export interface RigOptions {
-  readOnly?: boolean;
+  /** Every user's level (admin by default). */
+  level?: Level;
   /** How the hub gets the machines the Agent SDK: offline by default,
    * with a cache of its own. */
   sdk?: Partial<SdkProvisionOptions>;
@@ -536,7 +561,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    readOnly: o.readOnly ?? false,
+    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: discard,
     machines,
     settings: store,
@@ -555,7 +580,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       buffered: 0,
       close: () => {},
     },
-    { client: 'browser', readOnly: false, who: {} },
+    { client: 'browser', level: o.level ?? 'admin', who: {} },
   );
   const stopMachines = running(machines);
   await waitFor('machine gpu', () => machines.get('gpu')!.ready);

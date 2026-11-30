@@ -87,7 +87,7 @@ beforeEach(() => {
   useSettings.setState({ values: {} });
   useChats.setState({ states: {}, full: {}, deleted: {} });
   useStore.setState({ toasts: [] });
-  useStore.getState().setReadOnly(false);
+  useStore.getState().setViewOnly(false);
 });
 
 afterEach(() => {
@@ -179,7 +179,7 @@ describe('an agent as a terminal’s program', () => {
     const { hub } = await setup();
     expect(await resumeInTerminal('m', 'codex', 'nope')).toBeUndefined();
     expect(await resumeInTerminal('m', 'kimi', S)).toBeUndefined();
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(await resumeInTerminal('m', 'codex', S)).toBeUndefined();
     expect(runs(hub)).toHaveLength(0);
   });
@@ -242,7 +242,7 @@ describe('a chat continued in a terminal', () => {
     }
     applyStates('m', [stateOf()], true);
     expect(canContinueInTerminal('m', { ...VIEW, chat: 'c1' })).toBe(false);
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     expect(canContinueInTerminal('m', VIEW)).toBe(false);
   });
 
@@ -396,7 +396,7 @@ describe('a chat continued in a terminal', () => {
 
   it('does nothing on a read-only page', async () => {
     const { hub } = await setup();
-    useStore.getState().setReadOnly(true);
+    useStore.getState().setViewOnly(true);
     await continueInTerminal('m', VIEW);
     expect(chats.requests).toEqual([]);
     expect(runs(hub)).toEqual([]);

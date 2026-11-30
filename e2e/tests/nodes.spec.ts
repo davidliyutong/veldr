@@ -1,94 +1,138 @@
-// Two hubs of one instance on one computer: two UIs of the same machines,
-// which reach the local machine through the same node; a newer build's
-// hub takes the node over without the other noticing (the upgrade path).
+// Hubs of one namespace on two hosts share a machine's node, as tmux
+// clients share a server (docs/features/39-nodes.md): the second hub is a
+// peer with a home of its own (harness/instance.ts) that reaches the same
+// SSH machine (harness/sshd.ts; skipped without Docker), and a newer
+// build's hub takes that node over without the other noticing (the upgrade
+// path). One hub of a namespace runs on a host: a second in the same home
+// does not start while the first runs.
 
 import { test, expect } from '../harness/fixtures';
-import { nodeProcesses as nodes, type Instance } from '../harness/instance';
-import { TermClient } from '../harness/term';
-import { newTerminalTab, run, terminalOfPane } from '../harness/ui';
-import { waitFor } from '../harness/wait';
+import type { Instance } from '../harness/instance';
 import { paths } from '../harness/paths';
+import { ALIAS, type SSHMachine } from '../harness/sshd';
+import { TermClient } from '../harness/term';
+import { waitFor } from '../harness/wait';
 
-test('two hubs share the local node: each sees the terminals of the other, and one leaving keeps the other', async ({ instance, term }) => {
-  const second = await instance.second();
-  const other = new TermClient(second.baseURL);
+/** The SSH machine of the hub, once ready. */
+async function remote(inst: Instance): Promise<string> {
+  const m = await waitFor(
+    async () => {
+      const x = (await inst.machines()).find((x) => x.id !== 'local');
+      return x?.status === 'ready' ? x : null;
+    },
+    { what: 'the SSH machine to connect', timeout: 60_000 },
+  );
+  return m.id;
+}
+
+/** Machine m of the hub, as GET /api/machines lists it. */
+const machineOf = async (inst: Instance, m: string) => (await inst.machines()).find((x) => x.id === m);
+
+/** The namespace's node processes on the machine (not the `node dial`
+ * pipes of the hubs' ssh sessions). */
+async function nodes(sshd: SSHMachine, name: string): Promise<string[]> {
+  return (await sshd.processes()).filter((l) => l.includes(`node --instance ${name}`) && !l.includes(' node dial '));
+}
+
+test('two hubs of a namespace on two hosts share a machine’s node: each sees the terminals of the other, and one leaving keeps the other', async ({
+  instance,
+  sshd,
+}) => {
+  await instance.api('POST', '/api/machines', { target: ALIAS, label: '' });
+  const m = await remote(instance);
+  const peer = await instance.peer();
+  const term = new TermClient(instance.baseURL, m);
+  const other = new TermClient(peer.baseURL, m);
   try {
-    expect(nodes(instance.name)).toHaveLength(1);
+    expect(await remote(peer)).toBe(m);
+    expect(await nodes(sshd, instance.name)).toHaveLength(1);
 
-    // A terminal started through the first hub runs for the second.
+    // A terminal started through the first hub runs for the peer.
     const rec = await term.call<{ address: string }>('terminal.run', { argv: ['/bin/sh', '-c', 'echo "shared-$((6*7))"; sleep 600'] });
-    await other.waitScreen(rec.address, /shared-42/);
+    await other.waitScreen(rec.address, /shared-42/, 20_000);
 
-    // The first hub gone, the second keeps its session to the node.
+    // The first hub gone, the peer keeps its session to the node.
     await instance.stopHub(false);
     await new Promise((r) => setTimeout(r, 2_000));
-    expect((await second.machine()).status).toBe('ready');
+    expect((await machineOf(peer, m))?.status).toBe('ready');
     expect((await other.live()).map((t) => t.address)).toContain(rec.address);
-    expect(nodes(instance.name)).toHaveLength(1);
+    expect(await nodes(sshd, instance.name)).toHaveLength(1);
   } finally {
+    term.close();
     other.close();
-    await second.stop();
+    await peer.stop();
   }
   // No hub left: the node ends after its idle time.
-  await waitFor(async () => nodes(instance.name).length === 0, { what: 'the node to end', timeout: 30_000 });
+  await waitFor(async () => (await nodes(sshd, instance.name)).length === 0, { what: 'the node to end', timeout: 30_000 });
 });
 
-/** A newer hub (exe) of the instance takes its node over: the first hub's
- * machine stays ready all along, both end up on the newer build's node
- * alone, and the terminals go on. */
-async function takeOver(app: import('@playwright/test').Page, instance: Instance, term: TermClient, exe: string): Promise<void> {
-  // A terminal of the page, typed into after the move.
-  await newTerminalTab(app);
-  const pane = await terminalOfPane(term, 1);
-  const rec = await term.call<{ address: string }>('terminal.run', { argv: ['/bin/sh', '-c', 'echo "before-$((6*7))"; sleep 600'] });
-  await term.waitScreen(rec.address, /before-42/);
-  expect(nodes(instance.name)).toHaveLength(1);
+test('a newer build takes the node over: the other hub moves to it and stays ready, its terminals with it', async ({ instance, sshd }) => {
+  await instance.api('POST', '/api/machines', { target: ALIAS, label: '' });
+  const m = await remote(instance);
+  const term = new TermClient(instance.baseURL, m);
+  // A program that keeps printing, read through the first hub before and
+  // after the move.
+  const rec = await term.call<{ address: string }>('terminal.run', {
+    argv: ['/bin/sh', '-c', 'i=0; while :; do i=$((i+1)); echo "tick-$i"; sleep 0.2; done'],
+  });
+  await term.waitScreen(rec.address, /tick-\d+/, 20_000);
+  expect(await nodes(sshd, instance.name)).toHaveLength(1);
 
   // The first hub's machine is watched while the newer hub starts.
   const seen = new Set<string>();
   let watching = true;
   const watch = (async () => {
     while (watching) {
-      seen.add((await instance.machine()).status);
+      seen.add((await machineOf(instance, m))?.status ?? 'gone');
       await new Promise((r) => setTimeout(r, 50));
     }
   })();
-  const newer = await instance.second(false, exe);
+  let newer: Instance | undefined;
+  let other: TermClient | undefined;
   try {
-    // The newer build's node serves the instance, both hubs through it;
+    newer = await instance.peer(paths.hubNewer);
+    other = new TermClient(newer.baseURL, m);
+    // The newer build's node serves the namespace, both hubs through it;
     // the old one ends once the first hub moved.
-    const onNewer = async (i: { machine(): Promise<{ info?: { version: string } }> }) =>
-      (await i.machine()).info?.version === paths.newerVersion;
-    await waitFor(async () => nodes(instance.name).length === 1 && (await onNewer(instance)) && (await onNewer(newer)), {
-      what: 'the newer node alone to serve the instance',
-      timeout: 30_000,
+    const onNewer = async (i: Instance) => (await machineOf(i, m))?.info?.version === paths.newerVersion;
+    const both = newer;
+    await waitFor(async () => (await nodes(sshd, instance.name)).length === 1 && (await onNewer(instance)) && (await onNewer(both)), {
+      what: 'the newer node alone to serve the namespace',
+      timeout: 60_000,
     });
     watching = false;
     await watch;
     expect([...seen]).toEqual(['ready']);
 
-    // Both hubs work through the new node: the terminal goes on. The hub's
-    // connection to the terminal core moves with the node, so a call made
-    // just as the machine moved may find it unavailable for a moment.
-    const other = new TermClient(newer.baseURL);
-    try {
-      await term.waitScreen(rec.address, /before-42/);
-      const next = await term.call<{ address: string }>('terminal.run', { argv: ['/bin/sh', '-c', 'echo "after-$((6*7))"; sleep 600'] });
-      await other.waitScreen(next.address, /after-42/);
-      await run(app, term, pane, 'echo "typed-$((6*7))"', /^typed-42$/m);
-    } finally {
-      other.close();
-    }
+    // The program went on through the move. The hub's connection to the
+    // terminal core moves with the node, so a call made just as the
+    // machine moved may find it unavailable for a moment.
+    const tick = async () => Math.max(0, ...[...(await term.screen(rec.address)).matchAll(/tick-(\d+)/g)].map((x) => Number(x[1])));
+    const at = await waitFor(() => tick(), { what: 'the screen after the move', timeout: 20_000 });
+    await waitFor(async () => (await tick()) > at, { what: 'the program to go on after the move', timeout: 20_000 });
+
+    // Both hubs work through the new node.
+    const next = await waitFor(
+      () => term.call<{ address: string }>('terminal.run', { argv: ['/bin/sh', '-c', 'echo "after-$((6*7))"; sleep 600'] }),
+      { what: 'a terminal started after the move', timeout: 20_000 },
+    );
+    await other.waitScreen(next.address, /after-42/, 20_000);
   } finally {
     watching = false;
-    await newer.stop();
+    await watch;
+    other?.close();
+    term.close();
+    await newer?.stop();
   }
-}
+});
 
-test('a newer build takes the node over: the other hub moves to it and stays ready, its terminals with it', async ({
-  app,
-  instance,
-  term,
-}) => {
-  await takeOver(app, instance, term, paths.hubNewer);
+test('one hub of a namespace runs on a host: a second in its home does not start until the first stopped', async ({ instance }) => {
+  await expect(instance.again()).rejects.toThrow(/the hub exited \(1\)[\s\S]*another hub of this namespace runs on this host/);
+  await instance.stopHub();
+  const again = await instance.again();
+  try {
+    expect((await again.machine()).status).toBe('ready');
+  } finally {
+    await again.stop();
+  }
 });

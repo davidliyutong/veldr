@@ -73,7 +73,7 @@ function useLeft(expires: string): number {
 }
 
 export function RequestCard({ req }: { req: VaultRequest }) {
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const session = useVault((s) => s.session);
   const guard = useVault((s) => s.guard);
   const verify = !!guard?.verifyEachAllow;
@@ -139,8 +139,8 @@ export function RequestCard({ req }: { req: VaultRequest }) {
           <span className="ellipsis">{processText(req.process)}</span>
         </div>
       )}
-      {readOnly ? (
-        <div className="vault-request-meta">{t('vault.readOnly')}</div>
+      {viewOnly ? (
+        <div className="vault-request-meta">{t('vault.viewOnly')}</div>
       ) : (
         <form
           className="vault-request-actions"

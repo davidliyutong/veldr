@@ -4,6 +4,7 @@
 // have their own channel (/api/v1/term). Messages are JSON objects with a
 // type t; what arrives is dispatched by t to whoever handles it.
 import type { Logger } from '#shared/lib/log.ts';
+import type { Level } from './access/index.ts';
 import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
 import type { Client } from './http/env.ts';
@@ -13,11 +14,19 @@ export type Inbound = { t: string } & Record<string, unknown>;
 
 export interface Page {
   readonly client: Client;
-  /** Watchers: no reconnects, no theme changes. */
-  readonly readOnly: boolean;
+  /** The user's level (access/): below operate a page only watches: no
+   * reconnects, no theme changes. */
+  readonly level: Level;
   readonly who: Who;
   send(msg: object): void;
   close(): void;
+}
+
+/** What a page's request tells of it. */
+export interface PageInfo {
+  client: Client;
+  level: Level;
+  who: Who;
 }
 
 export interface PagesOptions {
@@ -33,7 +42,7 @@ export interface PagesOptions {
 
 class PageImpl implements Page {
   readonly client: Client;
-  readonly readOnly: boolean;
+  readonly level: Level;
   readonly who: Who;
   /** When the user last used this page (ms); 0 before it reported. */
   active = 0;
@@ -42,10 +51,10 @@ class PageImpl implements Page {
   private readonly pages: Pages;
   private closed = false;
 
-  constructor(ch: Channel, info: { client: Client; readOnly: boolean; who: Who }, pages: Pages) {
+  constructor(ch: Channel, info: PageInfo, pages: Pages) {
     this.ch = ch;
     this.client = info.client;
-    this.readOnly = info.readOnly;
+    this.level = info.level;
     this.who = info.who;
     this.pages = pages;
   }
@@ -100,7 +109,7 @@ export class Pages {
   }
 
   /** Adopts a /ws channel. */
-  connect(ch: Channel, info: { client: Client; readOnly: boolean; who: Who }): ChannelHandlers {
+  connect(ch: Channel, info: PageInfo): ChannelHandlers {
     const p = new PageImpl(ch, info, this);
     this.options.audit.log(p.who, 'ws.connect');
     this.pages.add(p);

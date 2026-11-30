@@ -1,28 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, File, Folder, X } from 'lucide-react';
-import {
-  closeDialog,
-  completionParts,
-  expandPath,
-  folderProblem,
-  useDialog,
-  type DialogRequest,
-  type FolderProblem,
-  type NewWorkspace,
-  type UnsavedAnswer,
-} from '../dialog';
+import { File, Folder, X } from 'lucide-react';
+import { closeDialog, useDialog, type DialogRequest, type FolderProblem, type NewWorkspace, type UnsavedAnswer } from '../dialog';
 import { startDownload } from '../download';
 import { FileIcon } from '../fileIcons';
-import { formatSize, listDir, type RemoteStat } from '../lib/files';
-import { shortPath } from '../lib/machine';
+import { formatSize } from '../lib/files';
+import { join, parentOf, tildePath } from '../lib/paths';
 import { useStore } from '../state/store';
 import { useWorkspacePresets, workspacePresetIds } from '../state/workspacePresets';
 import { ensurePluginLoaded, usePluginOn } from '../plugins/registry';
-import { t, type MessageKey } from '../i18n';
+import { t } from '../i18n';
 import { match } from '../lib/match';
 import { rangeOf } from './tree/selection';
 import { Highlight } from './Highlight';
 import { Picker, type PickerItem } from './Picker';
+import { useClosable } from '../dialogClose';
+import { PathBar, folderKey, useFolder } from './PathBar';
+import { FolderCheckNote, PathInput, problemOf, resolveFolder, typedFolder, useFolderCheck } from './PathInput';
 
 /** Renders the pending dialog request (see dialog.ts). */
 export function Dialogs() {
@@ -39,10 +32,12 @@ export function Dialogs() {
   if (req.kind === 'risk') return <RiskDialog req={req} />;
   if (req.kind === 'download') return <DownloadDialog req={req} />;
   if (req.kind === 'unsaved') return <UnsavedDialog req={req} />;
+  if (req.kind === 'saveAs') return <SaveAsDialog req={req} />;
   return <WorkspaceDialog req={req} />;
 }
 
 function Frame({ title, onCancel, children }: { title: string; onCancel(): void; children: React.ReactNode }) {
+  useClosable(onCancel);
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
       <div
@@ -189,17 +184,11 @@ function RiskDialog({ req }: { req: Extract<DialogRequest, { kind: 'risk' }> }) 
   );
 }
 
-const folderMessage: Record<FolderProblem, MessageKey> = {
-  missing: 'newWorkspace.missing',
-  file: 'newWorkspace.notFolder',
-  denied: 'newWorkspace.denied',
-};
-
 /** A new workspace's directory, name and optional linked vault presets, or an
  * existing one's (req.edit), whose directory may be left empty. */
 function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspace' }> }) {
   const machine = useStore((s) => s.machines[req.m]?.label ?? req.m);
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const vaultOn = usePluginOn('vault');
   const presets = useWorkspacePresets((s) => s.presets);
   const presetOrder = useWorkspacePresets((s) => s.order);
@@ -215,8 +204,6 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   const [pickedPresets, setPickedPresets] = useState<string[]>(initialPresets);
   const [presetsTouched, setPresetsTouched] = useState(false);
   const [passphrase, setPassphrase] = useState('');
-  const [dirs, setDirs] = useState<string[]>([]);
-  const [sel, setSel] = useState(-1);
   // Ensure lazy vault plugin loads so presets and their saver are populated
   // even when opening the dialog from a detached window or fresh startup.
   useEffect(() => {
@@ -238,12 +225,12 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   }, [presetsLoaded, initialPresetsKey, presetsTouched]);
   // What the machine says of the typed folder: the absolute path it
   // resolves to, or why it cannot be used; undefined while unknown.
-  const [check, setCheck] = useState<{ path: string; problem?: FolderProblem; resolved?: string }>();
-  const home = useStore((s) => s.machines[req.m]?.info?.home ?? '');
-  const typed = cwd.trim().replace(/(.)\/+$/, '$1');
+  const checked = useFolderCheck(req.m, cwd);
+  const [failed, setFailed] = useState<{ path: string; problem: FolderProblem }>();
+  const typed = typedFolder(cwd);
 
   const showPresets = vaultOn && (presetOrder.length > 0 || initialPresets.length > 0);
-  const canEditPresets = vaultSession && !readOnly;
+  const canEditPresets = vaultSession && !viewOnly;
   const presetsChanged = pickedPresets.length !== initialPresets.length || pickedPresets.some((id, i) => id !== initialPresets[i]);
   const wideningPresets = pickedPresets.some((id) => !initialPresets.includes(id));
   const needPassphrase = showPresets && canEditPresets && verifyEachAllow && wideningPresets;
@@ -260,52 +247,9 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
     if (!presetOrder.includes(id)) presetItems.push({ value: id, label: id });
   }
 
-  // Subdirectories matching what is typed, listed on the machine.
-  useEffect(() => {
-    const ac = new AbortController();
-    const id = window.setTimeout(async () => {
-      const [dir, prefix] = completionParts(cwd);
-      try {
-        const list = dir ? await listDir(req.m, dir, ac.signal) : undefined;
-        if (ac.signal.aborted) return;
-        const names = (list?.entries ?? [])
-          .filter((e) => e.is_dir && e.name.startsWith(prefix) && (prefix.startsWith('.') || !e.name.startsWith('.')))
-          .map((e) => e.name)
-          .sort();
-        setDirs(names.length === 1 && names[0] === prefix ? [] : names.slice(0, 8));
-      } catch {
-        if (!ac.signal.aborted) setDirs([]);
-      }
-      if (!ac.signal.aborted) setSel(-1);
-    }, 120);
-    return () => {
-      ac.abort();
-      window.clearTimeout(id);
-    };
-  }, [cwd, req.m]);
-
-  // The whole typed path, checked on the machine while it is typed.
-  useEffect(() => {
-    setCheck(undefined);
-    if (!typed) return;
-    const ac = new AbortController();
-    const id = window.setTimeout(async () => {
-      try {
-        const d = await listDir(req.m, typed, ac.signal);
-        if (ac.signal.aborted) return;
-        setCheck(d.dir.is_dir ? { path: typed, resolved: d.dir.path || expandPath(typed, home) } : { path: typed, problem: 'file' });
-      } catch (err) {
-        const problem = folderProblem(err);
-        if (!ac.signal.aborted && problem) setCheck({ path: typed, problem });
-      }
-    }, 250);
-    return () => {
-      ac.abort();
-      window.clearTimeout(id);
-    };
-  }, [typed, req.m, home]);
-  const problem = check?.path === typed ? check.problem : undefined;
-  const resolved = check?.path === typed ? check.resolved : undefined;
+  // A submit's failure stands until the folder is typed again.
+  const check = failed?.path === typed ? { path: typed, problem: failed.problem } : checked;
+  const problem = check?.problem;
 
   const done = (v: NewWorkspace | undefined) => {
     closeDialog(req);
@@ -319,21 +263,15 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
     }
     return out;
   };
-  const complete = (name: string) => {
-    const [dir] = completionParts(cwd);
-    setCwd(`${dir === '/' ? '' : dir}/${name}/`);
-  };
   const submit = async () => {
     if (needPassphrase && !passphrase) return;
     const path = typed;
     // A workspace without a directory follows its focused pane.
     if (!path) return done(buildResult(''));
     try {
-      const d = await listDir(req.m, path);
-      if (!d.dir.is_dir) throw new Error('not a directory');
-      done(buildResult(d.dir.path || expandPath(path, home)));
+      done(buildResult(await resolveFolder(req.m, path)));
     } catch (err) {
-      setCheck({ path, problem: folderProblem(err) ?? 'missing' });
+      setFailed({ path, problem: problemOf(err) });
     }
   };
 
@@ -342,41 +280,16 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
       <div className="dialog-body form">
         <label>
           <span>{t('newWorkspace.cwd')}</span>
-          <input
+          <PathInput
+            m={req.m}
             autoFocus
-            spellCheck={false}
             value={cwd}
             placeholder={t('editWorkspace.cwdPlaceholder')}
-            onChange={(e) => setCwd(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown' && dirs.length) {
-                e.preventDefault();
-                setSel((sel + 1) % dirs.length);
-              } else if (e.key === 'ArrowUp' && dirs.length) {
-                e.preventDefault();
-                setSel((sel - 1 + dirs.length) % dirs.length);
-              } else if (e.key === 'Tab' && dirs.length && !e.shiftKey) {
-                e.preventDefault();
-                complete(dirs[Math.max(sel, 0)]);
-              } else if (e.key === 'Enter') {
-                e.preventDefault();
-                if (sel >= 0) complete(dirs[sel]);
-                else submit();
-              }
-            }}
+            onChange={setCwd}
+            onEnter={() => void submit()}
           />
         </label>
-        {dirs.length > 0 && (
-          <div className="dir-suggestions">
-            {dirs.map((d, i) => (
-              <div key={d} className={`dir-suggestion ${i === sel ? 'sel' : ''}`} onMouseDown={(e) => (e.preventDefault(), complete(d))}>
-                <Folder /> {d}
-              </div>
-            ))}
-          </div>
-        )}
-        {problem && <div className="error small">{t(folderMessage[problem])}</div>}
-        {!problem && resolved && resolved !== typed && <div className="muted small">{t('newWorkspace.resolved', { path: resolved })}</div>}
+        <FolderCheckNote check={check} typed={cwd} />
         <label>
           <span>{t('newWorkspace.label')}</span>
           <input
@@ -408,7 +321,7 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
             ) : (
               <div className="muted small">
                 {t('vault.workspace.presetsLocked')}{' '}
-                {!readOnly && (
+                {!viewOnly && (
                   <button
                     type="button"
                     className="link"
@@ -456,35 +369,27 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
   const machine = useStore((s) => s.machines[req.m]?.label ?? req.m);
   const home = useStore((s) => s.machines[req.m]?.info?.home);
   const [dir, setDir] = useState(req.dir);
-  const [list, setList] = useState<{ path: string; entries: RemoteStat[] }>();
-  const [error, setError] = useState('');
+  const folder = useFolder(req.m, dir);
+  const list = folder.entries && folder;
+  const error = folder.error ? t('download.listFailed', { dir, error: folder.error }) : '';
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
   // The entry checked or unchecked last, where a Shift-click's range starts.
   const anchor = useRef<string>(undefined);
 
+  // Another folder starts with nothing checked and no filter.
   useEffect(() => {
-    const ac = new AbortController();
-    setList(undefined);
-    setError('');
     setChecked(new Set());
     setQuery('');
     anchor.current = undefined;
-    listDir(req.m, dir, ac.signal)
-      .then((d) => !ac.signal.aborted && setList({ path: d.dir.path ?? dir, entries: d.entries }))
-      .catch((e: Error) => !ac.signal.aborted && setError(t('download.listFailed', { dir, error: e.message })));
-    return () => {
-      ac.abort();
-    };
   }, [dir, req.m]);
 
   const done = () => {
     closeDialog(req);
     req.resolve(undefined);
   };
-  const path = list?.path ?? dir;
-  const full = (name: string) => (path === '/' ? '' : path.replace(/\/$/, '')) + '/' + name;
-  const parent = path.replace(/\/[^/]*\/?$/, '') || '/';
+  const path = folder.path;
+  const full = (name: string) => join(path.replace(/(.)\/$/, '$1'), name);
   const entries = list?.entries ?? [];
   // The entries the filter shows, with the characters it matched.
   const shown = entries.flatMap((e) => {
@@ -529,21 +434,7 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
   return (
     <Frame title={t('download.title', { machine })} onCancel={done}>
       <div className="dialog-body download-body">
-        <div className="download-path">
-          <button
-            className="icon"
-            title={t('download.up')}
-            aria-label={t('download.up')}
-            disabled={!list || path === '/'}
-            onClick={() => setDir(parent)}
-          >
-            <ArrowUp />
-          </button>
-          {/* A long path loses its start, not the directory shown. */}
-          <span className="ellipsis download-path-text" title={path}>
-            <bdi>{shortPath(path, home)}</bdi>
-          </span>
-        </div>
+        <PathBar path={path} home={home} onGo={setDir} />
         {entries.length > 0 && (
           <input
             className="input download-filter"
@@ -561,7 +452,20 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
             }}
           />
         )}
-        <div className="download-list" role="listbox" aria-multiselectable="true" aria-label={path}>
+        <div
+          className="download-list"
+          role="listbox"
+          aria-multiselectable="true"
+          aria-label={path}
+          onKeyDown={(e) => {
+            const row = (e.target as HTMLElement).closest<HTMLElement>('[data-dir]');
+            const k = folderKey(e.nativeEvent);
+            if (k === 'up') setDir(parentOf(path));
+            else if (k === 'into' && row?.dataset.dir) setDir(full(row.dataset.dir));
+            else return;
+            e.preventDefault();
+          }}
+        >
           {shown.length > 0 && (
             <label className="download-row download-all">
               <input
@@ -582,6 +486,7 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
               aria-selected={checked.has(e.name)}
               className={`download-row ${checked.has(e.name) ? 'sel' : ''}`}
               title={e.name}
+              data-dir={e.is_dir ? e.name : undefined}
               onDoubleClick={() => e.is_dir && setDir(full(e.name))}
             >
               <input
@@ -621,6 +526,126 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
         <button onClick={done}>{t('dialog.cancel')}</button>
         <button className="primary" disabled={checked.size === 0} onClick={download}>
           {t('download.button')}
+        </button>
+      </div>
+    </Frame>
+  );
+}
+
+/** Whether a name can be a file's in a folder: no slash, not . or .., no
+ * control characters. */
+const fileNameOk = (name: string) => !!name && name !== '.' && name !== '..' && !/[/\x00-\x1f\x7f]/.test(name);
+
+/** Where a new file goes on a machine: its name, and its folder, typed (the
+ * folders that complete it offered) or browsed below (folders entered, a
+ * file's name taken, Up and the crumbs as everywhere); resolves with the
+ * file's path. A name that is there already is noted. */
+function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }> }) {
+  const machine = useStore((s) => s.machines[req.m]?.label ?? req.m);
+  const home = useStore((s) => s.machines[req.m]?.info?.home);
+  const [dirText, setDirText] = useState(() => tildePath(req.dir, home));
+  const [name, setName] = useState(req.name);
+  const [failed, setFailed] = useState<{ path: string; problem: FolderProblem }>();
+  // The folder listed: the typed one once the machine resolved it.
+  const [shown, setShown] = useState(req.dir);
+  const checked = useFolderCheck(req.m, dirText);
+  useEffect(() => {
+    if (checked?.resolved) setShown(checked.resolved);
+  }, [checked?.resolved]);
+  const folder = useFolder(req.m, shown);
+  const nameRef = useRef<HTMLInputElement>(null);
+  // The name's stem is selected, as save dialogs do.
+  useEffect(() => {
+    const el = nameRef.current;
+    if (!el) return;
+    el.focus();
+    const dot = req.name.lastIndexOf('.');
+    el.setSelectionRange(0, dot > 0 ? dot : req.name.length);
+  }, [req]);
+  const typed = typedFolder(dirText);
+  const check = failed?.path === typed ? { path: typed, problem: failed.problem } : checked;
+  const trimmed = name.trim();
+  const nameOk = fileNameOk(trimmed);
+  const entries = (folder.entries ?? []).filter((e) => !e.name.startsWith('.'));
+  const there = entries.some((e) => !e.is_dir && e.name === trimmed) && checked?.resolved === folder.path;
+  const go = (p: string) => {
+    setDirText(tildePath(p, home));
+    setShown(p);
+  };
+
+  const done = (path: string | undefined) => {
+    closeDialog(req);
+    req.resolve(path);
+  };
+  const submit = async () => {
+    if (!nameOk) return;
+    try {
+      done(join(await resolveFolder(req.m, typed || '~'), trimmed));
+    } catch (err) {
+      setFailed({ path: typed, problem: problemOf(err) });
+    }
+  };
+
+  return (
+    <Frame title={t('saveAs.title', { machine })} onCancel={() => done(undefined)}>
+      <div className="dialog-body form save-as-body">
+        <label>
+          <span>{t('saveAs.name')}</span>
+          <input
+            ref={nameRef}
+            spellCheck={false}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && void submit()}
+          />
+        </label>
+        {trimmed && !nameOk && <div className="error small">{t('saveAs.badName')}</div>}
+        {nameOk && there && <div className="muted small">{t('saveAs.there', { name: trimmed })}</div>}
+        <label>
+          <span>{t('saveAs.folder')}</span>
+          <PathInput m={req.m} value={dirText} onChange={setDirText} onEnter={() => void submit()} />
+        </label>
+        <FolderCheckNote check={check} typed={dirText} />
+        <div className="save-as-browser">
+          <PathBar path={folder.path} home={home} onGo={go} />
+          <div
+            className="save-as-list"
+            role="listbox"
+            aria-label={folder.path}
+            onKeyDown={(e) => {
+              const k = folderKey(e.nativeEvent);
+              const row = (e.target as HTMLElement).closest<HTMLElement>('[data-dir]');
+              if (k === 'up') go(parentOf(folder.path));
+              else if (k === 'into' && row?.dataset.dir) go(join(folder.path, row.dataset.dir));
+              else return;
+              e.preventDefault();
+            }}
+          >
+            {entries.map((e) => (
+              <button
+                key={e.name}
+                type="button"
+                role="option"
+                aria-selected={!e.is_dir && e.name === trimmed}
+                className={`save-as-row${e.is_dir ? '' : ' file'}`}
+                data-dir={e.is_dir ? e.name : undefined}
+                title={e.name}
+                onClick={() => (e.is_dir ? go(join(folder.path, e.name)) : setName(e.name))}
+              >
+                <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
+                <span className="ellipsis">{e.name}</span>
+              </button>
+            ))}
+            {!folder.entries && !folder.error && <div className="muted small pad">{t('saveAs.loading')}</div>}
+            {folder.entries && entries.length === 0 && <div className="muted small pad">{t('saveAs.empty')}</div>}
+            {folder.error && <div className="error small pad">{folder.error}</div>}
+          </div>
+        </div>
+      </div>
+      <div className="dialog-actions">
+        <button onClick={() => done(undefined)}>{t('dialog.cancel')}</button>
+        <button className="primary" disabled={!nameOk || !!check?.problem} onClick={() => void submit()}>
+          {t('saveAs.save')}
         </button>
       </div>
     </Frame>

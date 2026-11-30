@@ -11,6 +11,7 @@
 // when the directory changes and with Refresh. Listing them may run the
 // agent (Codex, ACP agents), a change the hub takes only from a page that
 // may make changes: a read-only page lists none.
+import { useProviders } from '../../ai/providers';
 import { Archive, History, MessageSquareShare, MessagesSquare, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -94,8 +95,10 @@ function merged(list: PastSession[], more: PastSession[]): PastSession[] {
 export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null {
   const focused = useTerms(() => (cwd === undefined ? focusedDirectory(m) : undefined));
   const home = useStore((s) => s.machines[m]?.info?.home);
-  const readOnly = useStore((s) => s.readOnly);
-  const providerSig = useSettings((s) => CHAT_PROVIDERS.map((k) => (isChatProviderEnabled(s.values, k) ? '1' : '0')).join(''));
+  const viewOnly = useStore((s) => s.viewOnly);
+  const registryRev = useProviders((s) => `${s.loaded}:${s.rev}`);
+  const providerSig =
+    useSettings((s) => CHAT_PROVIDERS.map((k) => (isChatProviderEnabled(s.values, k) ? '1' : '0')).join('')) + registryRev;
   const dir = listedDirectory(cwd ?? focused, home);
   const [kinds, setKinds] = useState<string[] | undefined>(undefined);
   const [lists, setLists] = useState<Record<string, KindList>>({});
@@ -127,7 +130,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
     const ac = new AbortController();
     const refresh = forceRefresh.current;
     setKinds(undefined);
-    if (readOnly) {
+    if (viewOnly) {
       forceRefresh.current = false;
       setKinds([]);
       return;
@@ -144,7 +147,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
       gone = true;
       ac.abort();
     };
-  }, [m, version, readOnly, providerSig]);
+  }, [m, version, viewOnly, providerSig]);
 
   // Refresh reads the kinds again, whose answer reads the lists. Requests are
   // bounded to MAX_SESSION_CONCURRENCY workers and aborted on directory change
@@ -220,7 +223,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
   const open = useCallback(
     async (kind: string, s: PastSession) => {
       const listed = s.chat && !chatGone(useChats.getState(), m, s.chat) ? s.chat : undefined;
-      if (opening || (readOnly && !listed)) return;
+      if (opening || (viewOnly && !listed)) return;
       setOpening(s.sessionId);
       try {
         const chat = await importSession(m, { kind, session: s.sessionId, cwd: s.cwd, chat: listed });
@@ -236,7 +239,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         setOpening(undefined);
       }
     },
-    [m, opening, readOnly],
+    [m, opening, viewOnly],
   );
 
   if (!dir || (kinds && !kinds.length)) return null;
@@ -280,7 +283,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
               const chat = chatOf(s);
               const archived = archivedChat(chat);
               const action = archived ? t('chat.restore') : chat ? t('chat.sessions.showChat') : t('chat.sessions.open');
-              const disabled = !!opening || (readOnly && !chat);
+              const disabled = !!opening || (viewOnly && !chat);
               const note = archived ? t('chat.sessions.archived') : chat ? t('chat.sessions.inChat') : undefined;
               return (
                 <TreeRow

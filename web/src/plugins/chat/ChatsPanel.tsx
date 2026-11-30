@@ -40,7 +40,7 @@ const EMPTY: Record<string, ChatState> = {};
 export function ChatsPanel() {
   const m = useStore((s) => s.machineId);
   const ready = useStore((s) => (m ? s.machines[m]?.status === 'ready' : false));
-  const readOnly = useStore((s) => s.readOnly);
+  const viewOnly = useStore((s) => s.viewOnly);
   const home = useStore((s) => (m ? s.machines[m]?.info?.home : undefined));
   const states = useChats((s) => (m ? (s.states[m] ?? EMPTY) : EMPTY));
   const known = useChats((s) => (m ? !!s.full[m] : false));
@@ -80,7 +80,7 @@ export function ChatsPanel() {
       <div className="chat-panel-toolbar">
         <span className="chat-panel-title ellipsis">{t('chat.panel.chats')}</span>
         <span className="spacer" />
-        {!readOnly && ready && (
+        {!viewOnly && ready && (
           <button type="button" className="icon" aria-label={t('chat.new')} title={t('chat.new')} onClick={newMenu}>
             <Plus />
           </button>
@@ -99,7 +99,7 @@ export function ChatsPanel() {
       {ready && host?.outdated && (
         <div className="chat-host-outdated small" role="status">
           <span>{t('chat.host.outdatedBanner', { version: host.version })}</span>
-          {!readOnly && (
+          {!viewOnly && (
             <button
               type="button"
               className="sm"
@@ -116,7 +116,7 @@ export function ChatsPanel() {
       {list.length > 0 && (
         <div className="chat-rows" role="list" aria-label={t('chat.panel.chats')}>
           {list.slice(0, shown).map((st) => (
-            <ChatRow key={st.id} m={m} st={st} home={home} now={now} readOnly={readOnly} />
+            <ChatRow key={st.id} m={m} st={st} home={home} now={now} viewOnly={viewOnly} />
           ))}
           {list.length > shown && (
             <button type="button" className="ghost sm chat-more" onClick={() => setShown((n) => n + SHOWN_CHATS)}>
@@ -139,7 +139,7 @@ export function ChatsPanel() {
           {showArchived && (
             <div className="chat-rows" role="list" aria-label={t('chat.panel.archivedList')}>
               {archived.slice(0, shownArchived).map((st) => (
-                <ChatRow key={st.id} m={m} st={st} home={home} now={now} readOnly={readOnly} />
+                <ChatRow key={st.id} m={m} st={st} home={home} now={now} viewOnly={viewOnly} />
               ))}
               {archived.length > shownArchived && (
                 <button type="button" className="ghost sm chat-more" onClick={() => setShownArchived((n) => n + SHOWN_CHATS)}>
@@ -155,7 +155,7 @@ export function ChatsPanel() {
   );
 }
 
-function ChatRow({ m, st, home, now, readOnly }: { m: string; st: ChatState; home?: string; now: number; readOnly: boolean }) {
+function ChatRow({ m, st, home, now, viewOnly }: { m: string; st: ChatState; home?: string; now: number; viewOnly: boolean }) {
   const agent = agentName(st.kind);
   const Icon = kindIcon(st.kind);
   const updated = Date.parse(st.updated);
@@ -181,7 +181,7 @@ function ChatRow({ m, st, home, now, readOnly }: { m: string; st: ChatState; hom
         </span>
         {label && st.state !== 'idle' && st.state !== 'working' && <span className="chat-row-state small muted">{label}</span>}
       </button>
-      {!readOnly && st.archived && (
+      {!viewOnly && st.archived && (
         <span className="chat-row-actions">
           <button
             type="button"
@@ -203,7 +203,7 @@ function ChatRow({ m, st, home, now, readOnly }: { m: string; st: ChatState; hom
           </button>
         </span>
       )}
-      {!readOnly && !st.archived && (
+      {!viewOnly && !st.archived && (
         <span className="chat-row-actions">
           {st.state !== 'closed' && (
             <button
