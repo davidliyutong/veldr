@@ -25,12 +25,13 @@ interface PerfSnapshot {
 }
 
 interface PageUsage {
+  /** Script memory in use and its limit, in bytes (Chromium only). */
+  heap?: number;
+  heapLimit?: number;
   shown: number;
   kept: number;
   webgl: number;
   canvas: number;
-  jsHeapMB?: number;
-  jsHeapLimitMB?: number;
 }
 
 const SLUG = paths.slug;
@@ -118,7 +119,11 @@ const BUDGET = {
       // Non-Chromium engine or CDP unavailable; fall back to performance.memory in pageUsage.
     }
 
-    const jsHeapMB = cdpHeapMB ?? collected.usage.jsHeapMB;
+    const pageHeapMB =
+      typeof collected.usage.heap === 'number' && collected.usage.heap > 0
+        ? Math.round((collected.usage.heap / (1024 * 1024)) * 10) / 10
+        : undefined;
+    const jsHeapMB = cdpHeapMB ?? pageHeapMB;
     const droppedRatio = collected.snapshot.frames.count > 0 ? collected.snapshot.frames.dropped / collected.snapshot.frames.count : 0;
 
     const report = {
