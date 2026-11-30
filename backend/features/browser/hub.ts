@@ -1,20 +1,26 @@
 // The browser pane's hub side (docs/features/32-browser-and-ports.md):
 // port forwards (forwards.ts) and the ports that listen on a machine.
 //
-//   - GET    /api/p/browser/forwards: the forwards, and whether this client
-//     can use them ({forwards, available}): they listen on the hub host's
-//     loopback, which is the client's localhost only when the client is on
-//     that host;
-//   - POST   /api/m/:id/p/browser/forwards {port}: makes (or finds) the
-//     forward of a port of the machine, a use of it; refused to a client
-//     that is not on the hub's host (403 forward_local_only) and for the
-//     local machine, whose ports need none (400 local_machine); audited as
-//     browser.forward with both ports;
+//   - GET    /api/p/browser/forwards: the forwards, whether this client
+//     can use them, and the table revision ({forwards, available, rev}):
+//     they listen on the hub host's loopback, which is the client's
+//     localhost only when the client is on that host;
+//   - POST   /api/m/:id/p/browser/forwards {port, local?, label?, mode?}:
+//     makes (or finds) the forward of a port of the machine, a use of it;
+//     refused to a client that is not on the hub's host (403
+//     forward_local_only) and for the local machine, whose ports need
+//     none (400 local_machine); audited as browser.forward with both
+//     ports (never raw label);
+//   - PUT    /api/m/:id/p/browser/forwards/:port {local?, label?, mode?}:
+//     creates or updates a forward (strict local rebind returning 409
+//     port_in_use on conflict, mode, sanitized label); audited as
+//     browser.forward_set without logging raw label;
 //   - DELETE /api/m/:id/p/browser/forwards/:port: ends it, audited as
-//     browser.forward_stop;
-//   - GET    /api/m/:id/p/browser/listening: the TCP ports the user's
-//     programs listen on, on the machine's loopback or every address: what
-//     a forward could reach ({ports}).
+//     browser.forward_stop, and broadcasts {t:'forwards', rev, stopped};
+//   - GET    /api/m/:id/p/browser/listening[?probe=1]: the TCP ports the
+//     user's programs listen on, on the machine's loopback or every
+//     address ({ports}); with probe=1, includes detected protocol cached
+//     for 30 s ('unknown' on older nodes without the probe action).
 //
 // A forwarded service is another site than the UI: it gets a port of its
 // own, hence an origin of its own, which the hub's Origin guard refuses.
@@ -26,8 +32,8 @@ import { Fail, offline } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
-import { Forwards, type ForwardsOptions } from './forwards.ts';
-import { browserProtocol } from './protocol.ts';
+import { Forwards, type ForwardChangeOptions, type ForwardsOptions } from './forwards.ts';
+import { browserProtocol, MAX_PROBE_PORTS, type PortProtocol } from './protocol.ts';
 import { DEFAULT_IDLE, settings } from './settings.ts';
 
 /** Bounds a forward's JSON. */
@@ -36,6 +42,10 @@ const MAX_BODY = 4 << 10;
 /** How long a machine's listening ports are cached on the hub, in ms. */
 export const LISTENING_CACHE_TTL_MS = 3_000;
 const LISTENING_CACHE_MAX = 128;
+
+/** How long protocol probe results are cached on the hub, in ms. */
+export const PROBE_CACHE_TTL_MS = 30_000;
+const PROBE_CACHE_MAX = 128;
 
 export interface BrowserOptions extends Pick<ForwardsOptions, 'now' | 'maxForwards' | 'maxConns' | 'useEveryMs' | 'listen'> {
   /** How often idle forwards are looked for (30 s). */
@@ -47,25 +57,65 @@ export interface BrowserFeature extends FeatureDef {
   forwards(): Forwards | undefined;
 }
 
-/** A forward's body as the Go hub decoded it into its struct ({port});
- * a body that is too large, not JSON or not of that shape fails with
- * bad_request. */
-async function portOf(c: Ctx): Promise<number> {
+const forwardMode = z.enum(['auto', 'manual']);
+
+const createForwardSchema = z
+  .object({
+    port: z.int().nullish(),
+    local: z.int().nullish(),
+    label: z.string().nullish(),
+    mode: forwardMode.nullish(),
+  })
+  .nullable();
+
+const setForwardSchema = z
+  .object({
+    local: z.int().nullish(),
+    label: z.string().nullish(),
+    mode: forwardMode.nullish(),
+  })
+  .nullable();
+
+async function parseJson<S extends z.ZodType>(c: Ctx, schema: S): Promise<z.output<S>> {
   let raw: unknown;
   try {
     raw = JSON.parse(Buffer.from(await readBody(c.req.raw, MAX_BODY)).toString('utf8'));
   } catch (e) {
     throw new Fail('bad_request', 400, (e as Error).message);
   }
-  const r = z.object({ port: z.int().nullish() }).nullable().safeParse(raw);
+  const r = schema.safeParse(raw);
   if (!r.success) throw new Fail('bad_request', 400, r.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
-  return r.data?.port ?? 0;
+  return r.data;
+}
+
+function parsePortParam(raw: string): number {
+  if (!/^[+-]?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Fail('bad_request', 400, 'port is a number');
+  return Number(raw);
+}
+
+function changeOptsOf(
+  body: { local?: number | null; label?: string | null; mode?: 'auto' | 'manual' | null } | null,
+): ForwardChangeOptions {
+  const opts: ForwardChangeOptions = {};
+  if (!body) return opts;
+  if (body.local != null) {
+    if (body.local < 1024 || body.local > 65535) throw new Fail('bad_request', 400, 'local port is 1024 to 65535');
+    opts.local = body.local;
+  }
+  if (body.label !== undefined) opts.label = body.label;
+  if (body.mode != null) opts.mode = body.mode;
+  return opts;
 }
 
 const json = (c: Ctx, v: object, status: 200 = 200) => {
   c.header('Cache-Control', 'no-store');
   return c.json(v, status);
 };
+
+interface ListedPort {
+  port: number;
+  process?: string;
+}
 
 export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
   let forwards: Forwards | undefined;
@@ -76,6 +126,9 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
       const fw = new Forwards({
         ...o,
         logger: ctx.logger,
+        onChange: (rev, stopped) => {
+          ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
+        },
         // A connection of a forward: a stream to the machine's agent, which
         // dials the port on the machine's own loopback.
         dial: async (m, port, signal) => {
@@ -95,8 +148,8 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
       });
       forwards = fw;
 
-      // Idle forwards end while the hub runs, all of them while the
-      // feature is off, and every one when the hub stops.
+      // Idle auto forwards end while the hub runs, all forwards (manual
+      // included) while the feature is off, and every one when the hub stops.
       ctx.service('forwards', async (signal) => {
         const reap = () => {
           const idle = ctx.settings.number('browser.forwardIdle');
@@ -107,34 +160,57 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
         clearInterval(t);
         fw.close();
       });
-      const listeningCache = new CoalesceCache<unknown[]>({
+      const listeningCache = new CoalesceCache<ListedPort[]>({
         ttlMs: LISTENING_CACHE_TTL_MS,
         maxEntries: LISTENING_CACHE_MAX,
+        now: o.now,
+      });
+      const probeCache = new CoalesceCache<Map<number, PortProtocol>>({
+        ttlMs: PROBE_CACHE_TTL_MS,
+        maxEntries: PROBE_CACHE_MAX,
         now: o.now,
       });
       // A removed machine's forwards and cached ports end.
       ctx.onForget((m) => {
         fw.closeWhere((f) => f.m === m);
         listeningCache.invalidate(m, { abort: true });
+        probeCache.invalidatePrefix(`${m}\n`, { abort: true });
       });
 
-      ctx.api.get('/forwards', (c) => json(c, { forwards: fw.list(), available: c.var.sameHost }));
+      ctx.api.get('/forwards', (c) => json(c, { forwards: fw.list(), available: c.var.sameHost, rev: fw.rev }));
 
       ctx.machineApi.post('/forwards', ctx.mutating('forward'), async (c) => {
-        const port = await portOf(c);
+        const body = await parseJson(c, createForwardSchema);
+        const port = body?.port ?? 0;
         c.var.audit.port = port;
         if (!c.var.sameHost) throw new Fail('forward_local_only', 403, "forwards listen on the hub's host: open the UI on that host");
         if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
         if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
-        const f = await fw.ensure(c.var.machine.id, port);
+        const opts = changeOptsOf(body);
+        const f = await fw.ensure(c.var.machine.id, port, opts);
         c.var.audit.local = f.local;
         return json(c, f);
       });
 
+      ctx.machineApi.put('/forwards/:port', ctx.mutating('forward_set'), async (c) => {
+        if (!c.var.sameHost) throw new Fail('forward_local_only', 403, "forwards listen on the hub's host: open the UI on that host");
+        if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
+        const port = parsePortParam(c.req.param('port'));
+        if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
+        const body = await parseJson(c, setForwardSchema);
+        const opts = changeOptsOf(body);
+        if (opts.local !== undefined) c.var.audit.local = opts.local;
+        if (opts.mode !== undefined) c.var.audit.mode = opts.mode;
+        // Raw label is intentionally omitted from audit records.
+        const f = await fw.set(c.var.machine.id, port, opts);
+        c.var.audit.local = f.local;
+        c.var.audit.mode = f.mode;
+        return json(c, f);
+      });
+
       ctx.machineApi.delete('/forwards/:port', ctx.mutating('forward_stop'), (c) => {
-        const p = c.req.param('port');
-        if (!/^[+-]?\d+$/.test(p) || !Number.isSafeInteger(Number(p))) throw new Fail('bad_request', 400, 'port is a number');
-        if (!fw.stop(c.var.machine.id, Number(p))) throw new Fail('not_found', 404, 'no such forward');
+        const port = parsePortParam(c.req.param('port'));
+        if (!fw.stop(c.var.machine.id, port)) throw new Fail('not_found', 404, 'no such forward');
         return json(c, { ok: true });
       });
 
@@ -144,7 +220,26 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
           const r = await ctx.call(m, browserProtocol, 'listening', {}, { signal });
           return r.ports;
         });
-        return json(c, { ports });
+        if (c.req.query('probe') !== '1') return json(c, { ports });
+        if (ports.length === 0) return json(c, { ports: [] });
+        const toProbe = ports.slice(0, MAX_PROBE_PORTS).map((p) => p.port);
+        const cacheKey = `${m.id}\n${toProbe.join(',')}`;
+        const protocols = await probeCache.get(cacheKey, { signal: c.req.raw.signal }, async (signal) => {
+          try {
+            const r = await ctx.call(m, browserProtocol, 'probe', { ports: toProbe }, { signal });
+            return new Map<number, PortProtocol>(r.results.map((x) => [x.port, x.protocol]));
+          } catch (e) {
+            // Older nodes without the probe action refuse with bad_params,
+            // unsupported, unknown_action or failed; report 'unknown'.
+            if (e instanceof Fail && e.code !== 'offline' && e.code !== 'transport') {
+              return new Map<number, PortProtocol>();
+            }
+            throw e;
+          }
+        });
+        return json(c, {
+          ports: ports.map((p) => ({ ...p, protocol: protocols.get(p.port) ?? 'unknown' })),
+        });
       });
     },
   });

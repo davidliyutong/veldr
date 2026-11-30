@@ -13,6 +13,7 @@ import { loadGrants } from '#kernel/access/store.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
+import { WebApps, webAppsRoutes } from '#kernel/webapps/index.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
 import type { maintenance } from './hub-state-worker.ts';
@@ -128,19 +129,23 @@ export function describedFeatures(): FeatureDef[] {
   });
 }
 
-/** The routes of the host beside the features': settings and
- * keybindings, the configuration, the web UI. Returns what stops the
- * settings' pushes. */
+/** The routes of the host beside the features': settings, keybindings,
+ * web apps, the configuration, the web UI. Returns what stops the push
+ * subscriptions. */
 export function hostRoutes(
   hub: Hub,
-  o: { settings: Settings; keybindings: Keybindings; sshLogin: boolean; web: Files | null },
+  o: { settings: Settings; keybindings: Keybindings; webApps?: WebApps; sshLogin: boolean; web: Files | null },
 ): () => void {
-  const stop = settingsRoutes(hub.http, { settings: o.settings, keybindings: o.keybindings, pages: hub.pages });
+  const stopSettings = settingsRoutes(hub.http, { settings: o.settings, keybindings: o.keybindings, pages: hub.pages });
+  const stopWebApps = webAppsRoutes(hub.http, { webApps: o.webApps ?? new WebApps(''), pages: hub.pages });
   hub.http.app.get('/api/config', (c) =>
     c.json({ name: NAME, slug: SLUG, version: VERSION, level: c.var.level, ssh_login: o.sshLogin, client: c.var.client }),
   );
   serveUI(hub.http.app, o.web);
-  return stop;
+  return () => {
+    stopSettings();
+    stopWebApps();
+  };
 }
 
 /** The grants in the hub's database beside the settings file; without
@@ -218,10 +223,16 @@ export function composeHub(o: ComposeOptions): Composed {
   const lock = settingsFile ? lockHub(settingsFile) : undefined;
   const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {}, logger });
   const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'));
+  const webApps = new WebApps(settingsFile && besideSettings(settingsFile, 'web-apps'));
   try {
     keybindings.load();
   } catch (e) {
     logger(`ignoring keybindings: ${(e as Error).message}`);
+  }
+  try {
+    webApps.load();
+  } catch (e) {
+    logger(`ignoring web-apps: ${(e as Error).message}`);
   }
   try {
     settings.load();
@@ -289,6 +300,7 @@ export function composeHub(o: ComposeOptions): Composed {
   const stopSettingsPush = hostRoutes(hub, {
     settings,
     keybindings,
+    webApps,
     sshLogin: controlDir !== '',
     web: payloads.web,
   });
@@ -329,8 +341,8 @@ export function composeHub(o: ComposeOptions): Composed {
             }
           })()
         : undefined;
-      // Hand edits of the settings and keybindings apply without a restart.
-      const watching = Promise.all([settings.watch(signal), keybindings.watch(signal)]).catch(() => {});
+      // Hand edits of the settings, keybindings and web apps apply without a restart.
+      const watching = Promise.all([settings.watch(signal), keybindings.watch(signal), webApps.watch(signal)]).catch(() => {});
       const running = hub.run(signal);
       await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
       let timer: ReturnType<typeof setTimeout> | undefined;
