@@ -263,15 +263,18 @@ export class Desktop {
   }
 
   /** Registers an isolated backend Hub target so `ssh` invokes `<slug> pair`
-   * and `<slug> dial` directly against that Hub's `client.sock`. */
-  registerRemoteTarget(inst: { name: string; home: string; exe?: string }): string {
+   * and `<slug> dial` directly against that Hub's `client.sock`. Keyed by
+   * `(instance, home)` so a primary Hub and its `peer()` (which share `name`)
+   * never collide when registered on the same `Desktop`. */
+  registerRemoteTarget(inst: { name: string; instance?: string; home: string; exe?: string }): string {
     const exe = inst.exe ?? paths.hub;
     const hash = createHash('sha256').update(exe).digest('hex').slice(0, 8);
     const remoteBin = join(this.home.dir, `remote-hub-bin-${hash}`);
     mkdirSync(remoteBin, { recursive: true });
     const linkPath = join(remoteBin, paths.slug);
     if (!existsSync(linkPath)) symlinkSync(exe, linkPath);
-    const target = `e2e-hub-${inst.name}`;
+    const homeHash = createHash('sha256').update(inst.home).digest('hex').slice(0, 8);
+    const target = `e2e-hub-${inst.instance ?? inst.name}-${homeHash}`;
     writeFileSync(join(this.targetsDir, target), `${inst.home}\n${remoteBin}\n`, { mode: 0o600 });
     return target;
   }
@@ -323,7 +326,9 @@ export class Desktop {
         const snap = await sh.hubs.list();
         return { res, devicePubkey: snap.devicePubkey };
       },
-      [target, inst.name, opts.name ?? inst.name, opts.deviceName ?? ''] as const,
+      // `serve.ts` binds `client.sock` under `nodeInstance` (`inst.name`) even
+      // for `peer()` hubs, so `<slug> pair/dial --instance` takes `inst.name`.
+      [target, inst.name, opts.name ?? inst.instance, opts.deviceName ?? ''] as const,
     );
     if (!pairResult.res.ok || pairResult.res.status !== 'paired') {
       this.unregisterRemoteTarget(target);
@@ -540,21 +545,44 @@ export class Desktop {
     const views = [...(await this.captureVisibleChildViews()), ...(opts.extraViews ?? [])];
     if (views.length > 0) {
       await this.win.evaluate((list) => {
+        for (const el of document.querySelectorAll('[data-e2e-native-view-overlay]')) el.remove();
         document.getElementById('e2e-native-view-overlay')?.remove();
-        const root = document.createElement('div');
-        root.id = 'e2e-native-view-overlay';
-        root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:1';
+        const slots = [...document.querySelectorAll<HTMLElement>('.browser-slot, .code-slot')];
+        const used = new Set<HTMLElement>();
+        let fallbackRoot: HTMLDivElement | undefined;
         for (const v of list) {
+          const slot = slots.find((el) => {
+            if (used.has(el)) return false;
+            const r = el.getBoundingClientRect();
+            return (
+              Math.abs(r.left - v.x) <= 2 &&
+              Math.abs(r.top - v.y) <= 2 &&
+              Math.abs(r.width - v.width) <= 2 &&
+              Math.abs(r.height - v.height) <= 2
+            );
+          });
           const img = document.createElement('img');
+          img.setAttribute('data-e2e-native-view-overlay', '1');
           img.src = 'data:image/png;base64,' + v.pngBase64;
-          img.style.cssText = `position:fixed;left:${v.x}px;top:${v.y}px;width:${v.width}px;height:${v.height}px;display:block;pointer-events:none`;
-          root.append(img);
+          if (slot) {
+            used.add(slot);
+            img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;object-fit:fill';
+            slot.append(img);
+          } else {
+            if (!fallbackRoot) {
+              fallbackRoot = document.createElement('div');
+              fallbackRoot.id = 'e2e-native-view-overlay';
+              fallbackRoot.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:1';
+              document.body.append(fallbackRoot);
+            }
+            img.style.cssText = `position:fixed;left:${v.x}px;top:${v.y}px;width:${v.width}px;height:${v.height}px;display:block;pointer-events:none`;
+            fallbackRoot.append(img);
+          }
         }
-        document.body.append(root);
       }, views);
       await this.win.evaluate(() =>
         Promise.all(
-          [...document.querySelectorAll('#e2e-native-view-overlay img')].map((el) => (el as HTMLImageElement).decode().catch(() => {})),
+          [...document.querySelectorAll<HTMLImageElement>('img[data-e2e-native-view-overlay]')].map((el) => el.decode().catch(() => {})),
         ),
       );
     }
@@ -566,7 +594,12 @@ export class Desktop {
       });
     } finally {
       if (views.length > 0) {
-        await this.win.evaluate(() => document.getElementById('e2e-native-view-overlay')?.remove()).catch(() => {});
+        await this.win
+          .evaluate(() => {
+            for (const el of document.querySelectorAll('[data-e2e-native-view-overlay]')) el.remove();
+            document.getElementById('e2e-native-view-overlay')?.remove();
+          })
+          .catch(() => {});
       }
     }
   }

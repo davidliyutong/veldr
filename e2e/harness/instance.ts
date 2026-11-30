@@ -54,7 +54,10 @@ export function nodeProcesses(name: string): string[] {
 }
 
 export class Instance {
+  /** Shared node namespace (`--node-instance`, where `serve.ts` binds `client.sock`). */
   readonly name: string;
+  /** Per-hub `--instance` identifier (differs from `name` for `peer()` hubs). */
+  readonly instance: string;
   readonly home: string;
   /** A directory for the test's files (the workspace the tests open). */
   readonly work: string;
@@ -91,6 +94,7 @@ export class Instance {
     this.h = options.home ?? of?.h ?? new TestHome(options.settings);
     this.codeServerSeed = options.codeServerSeed ?? of?.codeServerSeed;
     this.name = this.h.name;
+    this.instance = this.h.instance;
     this.home = this.h.dir;
     this.work = this.h.work;
     this.bin = this.h.bin;
@@ -190,6 +194,8 @@ export class Instance {
       });
     });
 
+    // `serve.ts` binds `client.sock` under `nodeInstance` (`this.name`), even for
+    // `peer()` hubs whose `--instance` (`this.instance`) differs from `this.name`.
     this.socketPath = ready.socket || findClientSocket(this.home, this.name);
     if (ready.hubId) this.hubId = ready.hubId;
     if (ready.pubkey) this.pubkey = ready.pubkey;

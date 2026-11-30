@@ -1232,8 +1232,9 @@ test('HublinkStreamPort closes both ends so >1024 sequential requests leave zero
   ]);
   try {
     const count = 1100;
+    const origin = remoteHubOrigin('stream-cleanup');
     for (let i = 0; i < count; i++) {
-      const res = await sendHublinkRequest(cSession, new Request(`https://hub-stream-cleanup.veldr.localhost/api/ping?i=${i}`));
+      const res = await sendHublinkRequest(cSession, new Request(`${origin}/api/ping?i=${i}`));
       assert.equal(res.status, 200);
       await res.text();
     }
