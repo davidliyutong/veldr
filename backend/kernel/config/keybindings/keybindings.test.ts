@@ -238,7 +238,10 @@ describe('keybindings', () => {
         // shells' transpose and fzf's file search).
         const k = seq[0];
         const terminalKey = ((k.ctrl || k.alt) && !k.cmd && !k.shift && /^[a-z]$/.test(k.key)) || functionKey.test(k.key);
-        const taken = r.command === 'pane.leave' || (r.command === 'tab.new' && r.key === 'ctrl+t');
+        const taken =
+          r.command === 'pane.leave' ||
+          (r.command === 'browser.focusAddress' && r.when === 'editor') ||
+          (r.command === 'tab.new' && r.key === 'ctrl+t');
         expect(!taken && terminalKey, `${p}: ${r.command}'s default ${r.key} is a key of terminal programs`).toBe(false);
       }
       // No platform has conflicting defaults.

@@ -12,7 +12,7 @@ export function PanelSwitcher() {
   const panels = usePanels();
   if (target !== 'panel') return null;
   return (
-    <div className="panel-switcher" role="listbox" aria-label={t('plugins.switcher')}>
+    <div className="panel-switcher" data-float="" role="listbox" aria-label={t('plugins.switcher')}>
       {ids.map((id, i) => {
         const panel = panels.find((p) => p.id === id);
         if (!panel) return null;

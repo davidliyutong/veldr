@@ -15,7 +15,7 @@ export function TabSwitcher({ m, ws }: { m: string; ws: L.Workspace }) {
   const tab = ws.tabs.find((tb) => tabId(tb) === ids[index]);
   return (
     <div className="tab-switcher-anchor">
-      <div className="tab-switcher" role="status">
+      <div className="tab-switcher" data-float="" role="status">
         <span className="tab-switcher-at">{t('workspace.tabSwitcher', { n: index + 1, total: ids.length })}</span>
         {tab && <span className="tab-switcher-name ellipsis">{tabName(m, tab)}</span>}
         <span className="tab-switcher-hint">{t('app.swipeHint', { key: isMac ? '⌘' : 'Alt' })}</span>

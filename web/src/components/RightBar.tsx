@@ -110,7 +110,7 @@ export const RightBar = memo(function RightBar() {
   return (
     <>
       {shown && <Panel panel={shown} />}
-      {shown && <div className="panel-backdrop" onClick={() => useStore.getState().setPanel(undefined)} />}
+      {shown && <div className="panel-backdrop" data-float="" onClick={() => useStore.getState().setPanel(undefined)} />}
       <nav
         className="panel-rail"
         aria-label={t('plugins.rail')}

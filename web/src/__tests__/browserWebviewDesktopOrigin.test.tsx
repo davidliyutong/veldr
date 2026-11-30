@@ -2,52 +2,54 @@
 // @vitest-environment-options {"url": "https://app.localhost/"}
 //
 // In the desktop app the UI lives on https://<slug>.localhost (not 127.0.0.1
-// or localhost) and renders browser panes in an isolated <webview> partition
-// (persist:browser). Both forwarded remote ports and local loopback services
+// or localhost) and renders browser panes in isolated native WebContentsViews
+// (`host().browser`). Both forwarded remote ports and local loopback services
 // must load on localhost without tripping the browser-only host rule.
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 
-const shell = vi.hoisted(() => ({ current: { browser: { onOpen: () => () => {} } } as undefined | { browser?: object } }));
-vi.mock('../host/desktop/bridge', () => ({
-  readDesktopShell: () => shell.current,
-}));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { t } from '../i18n';
 import type { MachineState } from '../lib/machine';
 import { linkPlace, parseAddress } from '../plugins/browser/api';
 import { useStore } from '../state/store';
-import { fakeBrowserApi, flush, json, mountPane, type Harness } from './browserHarness';
+import { createFakeDesktopHost, fakeBrowserApi, flush, json, mountPane, type FakeDesktopHost, type Harness } from './browserHarness';
 
 let h: Harness | undefined;
+let desktop: FakeDesktopHost | undefined;
+
+beforeEach(() => {
+  desktop = createFakeDesktopHost();
+  desktop.install();
+});
+
 afterEach(() => {
   h?.unmount();
   h = undefined;
-  shell.current = { browser: { onOpen: () => () => {} } };
+  desktop?.uninstall();
+  desktop = undefined;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-const webview = () => document.querySelector<HTMLElement>('.browser-layer webview');
-
 describe('desktop app browser panes on https://<slug>.localhost', () => {
-  it('loads a remote machine’s forwarded port in a webview on localhost', async () => {
+  it('loads a remote machine’s forwarded port in a native browser view on localhost', async () => {
     fakeBrowserApi({ forward: () => json({ m: 'a', port: 3000, local: 41000, created: '', connections: 0 }) });
     h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 }, { asked: true });
     await flush();
-    expect(webview()?.getAttribute('src')).toBe('http://localhost:41000/docs');
-    expect(webview()?.getAttribute('partition')).toBe('persist:browser');
+    expect(document.querySelector('webview')).toBeNull();
+    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:41000/docs', isApp: false }]);
     expect(h.host.textContent).not.toContain(t('browser.error.host'));
   });
 
-  it('loads a local machine’s loopback page in a webview on localhost without a forward', async () => {
+  it('loads a local machine’s loopback page in a native browser view on localhost without a forward', async () => {
     const calls = fakeBrowserApi();
     h = await mountPane({ url: 'http://localhost:8080/x' });
     await act(async () => useStore.setState((s) => ({ machines: { ...s.machines, a: { ...s.machines.a, kind: 'local' } } })));
     await flush();
-    expect(webview()?.getAttribute('src')).toBe('http://localhost:8080/x');
+    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:8080/x', isApp: false }]);
     expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
   });
 

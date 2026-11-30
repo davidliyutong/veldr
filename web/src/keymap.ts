@@ -178,15 +178,31 @@ export function handleDialogKey(ev: KeyboardEvent): boolean {
   return true;
 }
 
+/** Runs an app shortcut forwarded from an embedded native browser view
+ * (`host().browser.onShortcut`) through the same keybinding matcher as window
+ * keydown events. */
+export function handleForwardedShortcut(stroke: string, ctx: KeyContext = keyContext()): boolean {
+  if (!stroke) return false;
+  const step = feedStroke(bindings(), pending, stroke, ctx);
+  setPending(step.pending);
+  if (step.result.kind === 'run') {
+    if (commandEnabled(step.result.command)) runCommand(step.result.command);
+    return true;
+  }
+  return step.result.kind === 'pending' || step.result.kind === 'swallow';
+}
+
 /** The commands whose keys the app takes before Monaco editors and pane
  * inputs see them (handleEditorKey): leaving the pane (Ctrl+B), Go Back and
  * Go Forward (Cmd+[ and Cmd+] on macOS, since editors indent with Tab and
- * Shift+Tab), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
+ * Shift+Tab), browser address bar focus (Cmd/Ctrl+L when a browser pane is
+ * focused), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
  * Windows and Linux, which are not registered in the application menu). */
 const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
   'pane.leave',
   'pane.back',
   'pane.forward',
+  'browser.focusAddress',
   'tab.select1',
   'tab.select2',
   'tab.select3',
@@ -209,6 +225,7 @@ export function handleEditorKey(ev: KeyboardEvent): boolean {
   if (!stroke) return false;
   const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && EDITOR_COMMANDS.has(b.command));
   if (!match) return false;
+  if (match.command === 'browser.focusAddress' && !commandEnabled(match.command)) return false;
   ev.preventDefault();
   ev.stopPropagation();
   if (!ev.repeat || REPEATING_COMMANDS.has(match.command)) runCommand(match.command);

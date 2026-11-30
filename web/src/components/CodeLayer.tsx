@@ -1,22 +1,30 @@
-// VS Code panes: the layer of their iframes over the panes (CodeLayer, once
-// per page) and the body of each VS Code pane on screen (CodeSlot), which
-// the layer places its iframe over. See codeFrames.ts.
+// VS Code panes:
+// - Desktop mode (`hostCaps().isolatedVscode`): mounts isolated-origin native
+//   Electron `WebContentsView` instances via `NativeCodeFrame` with rAF sync,
+//   `[data-float]` occlusion, and `host().vscode.onFocus` focus reporting.
+// - Browser client fallback (`!hostCaps().isolatedVscode`): keeps one
+//   same-origin `<iframe>` per VS Code pane in `.code-layer` over its slot.
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { Power } from 'lucide-react';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import { registerPane } from '../state/panes';
+import { host, hostCaps } from '../host';
+import { nudgeNativeViews } from '../lib/nativeViews';
 import * as L from '../term/layout';
 import {
   codeUrl,
   focusFrame,
+  forgetNativeFrames,
   frameKey,
   frameLoaded,
   mountFrame,
+  nativeViewFocused,
   nextFrames,
   place,
   placeAll,
+  setNativeFocused,
   setStopped,
   showSlot,
   useFrames,
@@ -25,6 +33,7 @@ import {
 import { t } from '../i18n';
 import { useSettings } from '../settings';
 import { setPluginSwitch, usePluginOn } from '../plugins/registry';
+import { NativeCodeFrame } from '../plugins/vscode/native';
 import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../detachedWindow';
 
 type Machines = ReturnType<typeof useStore.getState>['machines'];
@@ -81,7 +90,8 @@ export function useCodeOff(m: string): CodeOff | undefined {
   return !on ? 'plugin' : viewOnly ? 'viewOnly' : disabled ? 'disabled' : stopped ? 'stopped' : undefined;
 }
 
-/** The iframes of the VS Code panes, over the panes; once per page. */
+/** The VS Code panes' layer: isolated native WebContentsView coordinator in
+ * desktop mode, or iframe overlay layer in browser mode; once per page. */
 export const CodeLayer = memo(function CodeLayer() {
   const frames = useFrames((s) => s.frames);
   const shown = useFrames((s) => s.shown);
@@ -94,32 +104,66 @@ export const CodeLayer = memo(function CodeLayer() {
   const views = useMemo(() => new Set(viewsList ? viewsList.split('\n') : []), [viewsList]);
   const detachedRecords = useDetachedTabs((s) => s.records);
   const detachedWin = isDetachedWindow();
+  const isolated = hostCaps().isolatedVscode;
 
   useEffect(() => {
     // Disabled and removed machines have no code-server, nor any with the
     // plugin off.
     const off = (m: string) => !on || viewOnly || !usable.has(m) || !!stopped[m];
+    const isDetached = (fr: Frame) => !detachedWin && !!detachedRecordForPane(fr.m, L.codeKey(fr.id), detachedRecords);
     // A view is alive while its machine's layout holds it and it has not moved
     // to a detached window; unknown while that layout is not read (away).
     const alive = (fr: Frame) => {
-      if (!detachedWin && detachedRecordForPane(fr.m, L.codeKey(fr.id), detachedRecords)) return false;
+      if (isDetached(fr)) return false;
       return views.has(`${fr.m}|`) ? views.has(frameKey(fr.m, fr.id)) : undefined;
     };
     const update = () => {
       const s = useFrames.getState();
-      const next = nextFrames(s.frames, s.shown, alive, off, Date.now());
-      if (next !== s.frames) useFrames.setState({ frames: next });
+      const next = nextFrames(s.frames, s.shown, alive, off, Date.now(), { keepHidden: isolated });
+      if (next !== s.frames) {
+        if (isolated) {
+          const v = host().vscode;
+          for (const [k, fr] of Object.entries(s.frames)) {
+            if (k in next) continue;
+            if (isDetached(fr) && !off(fr.m)) {
+              // Moved to a detached window: hide without destroying so it
+              // reparents cleanly without reloading.
+              v.place(k, null);
+            } else {
+              v.destroy(k);
+            }
+          }
+          forgetNativeFrames(next);
+        }
+        useFrames.setState({ frames: next });
+      }
     };
     update();
-    // Frames off screen expire.
+    if (isolated) return;
+    // Browser iframe mode: expire off-screen iframes periodically.
     const timer = window.setInterval(update, 60_000);
     return () => window.clearInterval(timer);
-  }, [shown, stopped, viewOnly, usable, views, on, detachedRecords, detachedWin]);
+  }, [shown, stopped, viewOnly, usable, views, on, detachedRecords, detachedWin, isolated]);
 
-  // Frames are placed relative to the layer: placed again when the window
-  // or the layer (the workspace's area, as the sidebar changes) resizes.
+  // Isolated native mode: subscribe to main-process focus events so bridge
+  // window matching works without touching iframe DOM.
+  useEffect(() => {
+    if (!isolated) return;
+    const offFocus = host().vscode.onFocus((ev) => {
+      nativeViewFocused(ev.viewId);
+    });
+    const onHostFocus = () => setNativeFocused(undefined);
+    window.addEventListener('focus', onHostFocus);
+    return () => {
+      offFocus();
+      window.removeEventListener('focus', onHostFocus);
+    };
+  }, [isolated]);
+
+  // Browser iframe mode: keep iframes aligned to slots on resize.
   const layer = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    if (isolated) return;
     window.addEventListener('resize', placeAll);
     const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(placeAll);
     if (layer.current) ro?.observe(layer.current);
@@ -127,13 +171,13 @@ export const CodeLayer = memo(function CodeLayer() {
       window.removeEventListener('resize', placeAll);
       ro?.disconnect();
     };
-  }, []);
+  }, [isolated]);
 
   return (
     <div className="code-layer" ref={layer}>
-      {Object.entries(frames).map(([k, fr]) => (
-        <CodeFrame key={`${k}#${fr.load}`} k={k} frame={fr} />
-      ))}
+      {Object.entries(frames).map(([k, fr]) =>
+        isolated ? <NativeCodeFrame key={k} k={k} frame={fr} /> : <CodeFrame key={`${k}#${fr.load}`} k={k} frame={fr} />,
+      )}
     </div>
   );
 });
@@ -164,7 +208,13 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
   const folder = view.folder;
   useLayoutEffect(() => (off ? undefined : showSlot({ m, id: view.id, folder }, ref.current!)), [m, view.id, folder, off]);
   // The pane may have moved without changing its size.
-  useLayoutEffect(() => place(k));
+  useLayoutEffect(() => {
+    if (hostCaps().isolatedVscode) {
+      if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
+    } else {
+      place(k);
+    }
+  });
   useEffect(() => registerPane(m, pane, { focus: () => focusFrame(k) }), [m, pane, k]);
   return (
     <div className="code-slot" ref={ref} data-frame={k}>

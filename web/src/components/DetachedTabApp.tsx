@@ -17,7 +17,10 @@ import { quitDialog, useDialog } from '../dialog';
 import { setLeaving, warnOnUnload } from '../unsaved';
 import { closeWindowPane, handleKey, handleEditorKey, leaveWindowPane } from '../keymap';
 import { runMenuCommand } from '../desktop';
-import { host, isDesktopHost } from '../host';
+import { host, hostCaps, isDesktopHost } from '../host';
+import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
+import { frameKey as browserFrameKey, nativeViewId as browserNativeViewId } from '../plugins/browser/frames';
+import { loadWebApps } from '../plugins/browser/webApps';
 import { applySettings, loadSettings } from '../settings';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
@@ -25,7 +28,6 @@ import * as L from '../term/layout';
 import { useGui } from '../gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
 import { sendTarget } from '../lib/bridge';
-import { windowFocused } from '../codeFrames';
 import { followVSCodeSwitch } from '../plugins/vscode/workers';
 import { pluginMessage, usePluginOn } from '../plugins/registry';
 import { actions, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
@@ -153,6 +155,24 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       dockingRef.current = true;
       const live = locateTabByPanes(terms.layout(m), knownPanesRef.current);
       const targetPane = live?.tab.focused || knownPanesRef.current[0] || pane;
+      // Reparent live native browser and VS Code views back to the main window
+      // BEFORE closing this detached window so main-process close teardown does
+      // not destroy them.
+      if (live) {
+        const caps = hostCaps();
+        const h = host();
+        const tasks: Promise<unknown>[] = [];
+        for (const leaf of L.leavesOf(live.tab.root)) {
+          if (caps.nativeBrowser && L.isPluginLeaf(leaf) && leaf.view.plugin === 'browser' && leaf.view.kind === 'page') {
+            const viewId = browserNativeViewId(browserFrameKey(m, leaf.view.id));
+            tasks.push(h.browser.reparent({ viewId, target: { window: 'main' } }));
+          } else if (caps.isolatedVscode && L.isCodeLeaf(leaf)) {
+            const viewId = codeFrameKey(m, leaf.code.id);
+            tasks.push(h.vscode.reparent({ viewId, target: { window: 'main' } }));
+          }
+        }
+        if (tasks.length) await Promise.allSettled(tasks);
+      }
       syncRef.current?.notifyDock(targetPane);
       host().window.focusMain();
       setLeaving(true);
@@ -191,6 +211,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const s = useStore.getState();
     s.selectMachine(m);
     const boot = startBootstrap();
+    if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
     conn.start({
       onMachines: (list) => s.setMachines(list),
@@ -204,6 +225,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
+            if (hostCaps().webApps) void loadWebApps();
           } else {
             void retryFailedBootstrap(boot);
           }
@@ -220,6 +242,9 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       onSettings: (msg) => applySettings(msg),
       onKeybindings: (msg) => applyKeybindings(msg),
       onPlugin: (plugin, pm, data) => pluginMessage(plugin, pm, data),
+      onWebApps: () => {
+        if (hostCaps().webApps) void loadWebApps();
+      },
     });
     terms.start();
     terms.subscribe(m);
@@ -435,7 +460,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       {toasts.length > 0 && (
         <div className="toasts">
           {toasts.map((toast) => (
-            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
+            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
               {toast.kind === 'error' && <CircleAlert />}
               {toast.kind === 'warning' && <TriangleAlert />}
               <span>{toast.msg}</span>

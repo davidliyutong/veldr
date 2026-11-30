@@ -1,0 +1,360 @@
+// Desktop Web Apps & Browser Identity Pools client store, helpers, and
+// 4-step delete-profile flow (docs/features/45-web-apps.md).
+//
+// Definitions live on the built-in Hub (/api/web-apps, desktop-only) and
+// layout views store ONLY IDs (`app`, `profile?`) — never URLs or titles for
+// App tabs.
+
+import { create } from 'zustand';
+import { actions, current } from '../../actions';
+import { confirmDialog } from '../../dialog';
+import { host, hostCaps } from '../../host';
+import { t } from '../../i18n';
+import { answer, failureOf, jsonInit, PluginError } from '../../lib/pluginApi';
+import { safeWebUrl } from '../../lib/webUrl';
+import { useStore } from '../../state/store';
+import { terms, useTerms } from '../../state/terms';
+import * as L from '../../term/layout';
+import { frameKey, useFrames } from './frames';
+
+export const WEBAPPS_VERSION = 1 as const;
+export const MAX_WEB_APPS = 64;
+export const MAX_WEB_PROFILES = 64;
+export const MAX_WEBAPP_NAME_LEN = 64;
+
+/** Settings core page id for "Web Apps & Profiles". */
+export const WEBAPPS_PAGE = 'webApps';
+
+/** Safe identifier matching backend/kernel/webapps/store.ts (partition-safe). */
+export const WEBAPPS_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/** Hex color (#rgb / #rrggbb) or lowercase theme token. */
+export const WEBAPPS_COLOR_RE = /^(?:#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?|[a-z][a-z0-9-]{0,31})$/;
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** Preset profile swatch colors offered in the profile editor. */
+export const PROFILE_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'] as const;
+
+export interface WebApp {
+  id: string;
+  name: string;
+  url: string;
+  profile?: string;
+}
+
+export interface WebProfile {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface WebAppsDoc {
+  version: typeof WEBAPPS_VERSION;
+  apps: WebApp[];
+  profiles: WebProfile[];
+}
+
+export interface WebAppsState extends WebAppsDoc {
+  rev: number;
+}
+
+export class WebAppsError extends PluginError {
+  constructor(code: string, message: string) {
+    super(code, message);
+    this.name = 'WebAppsError';
+  }
+}
+
+const failure = failureOf((code, message) => new WebAppsError(code, message));
+
+interface StoreState {
+  apps: WebApp[];
+  profiles: WebProfile[];
+  rev: number;
+  loaded: boolean;
+  /** Profile IDs deleted during this session (or rejected as deleted_profile by main). */
+  deletedProfiles: Record<string, true>;
+}
+
+export const useWebApps = create<StoreState>(() => ({
+  apps: [],
+  profiles: [],
+  rev: 0,
+  loaded: false,
+  deletedProfiles: {},
+}));
+
+let inflight: Promise<boolean> | undefined;
+
+/** Loads Web Apps & Profiles from the built-in Hub (/api/web-apps).
+ * No-ops cleanly in browser clients where `hostCaps().webApps` is false. */
+export function loadWebApps(): Promise<boolean> {
+  if (!hostCaps().webApps) {
+    useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
+    return Promise.resolve(false);
+  }
+  inflight ??= fetch('/api/web-apps', { cache: 'no-store' })
+    .then(async (r) => {
+      if (r.status === 404) {
+        useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
+        return false;
+      }
+      const data = await answer<WebAppsState>(r, failure);
+      useWebApps.setState({
+        apps: Array.isArray(data.apps) ? data.apps : [],
+        profiles: Array.isArray(data.profiles) ? data.profiles : [],
+        rev: typeof data.rev === 'number' ? data.rev : 0,
+        loaded: true,
+      });
+      return true;
+    })
+    .catch(() => false)
+    .finally(() => {
+      inflight = undefined;
+    });
+  return inflight;
+}
+
+/** Saves the full Web Apps & Profiles document via PUT /api/web-apps and
+ * synchronizes the main process's profile partition whitelist immediately. */
+export async function saveWebApps(doc: WebAppsDoc): Promise<WebAppsState> {
+  const r = await fetch('/api/web-apps', jsonInit('PUT', doc));
+  const next = await answer<WebAppsState>(r, failure);
+  useWebApps.setState({
+    apps: Array.isArray(next.apps) ? next.apps : [],
+    profiles: Array.isArray(next.profiles) ? next.profiles : [],
+    rev: typeof next.rev === 'number' ? next.rev : 0,
+    loaded: true,
+  });
+  const profilesPort = host().profiles;
+  if (profilesPort.available) {
+    try {
+      await profilesPort.syncProfiles();
+    } catch {
+      // Main process will refresh on next event if sync failed transiently.
+    }
+  }
+  return next;
+}
+
+/** Records that a profile ID was deleted so open tabs using it display
+ * "This profile was deleted." immediately. */
+export function markProfileDeleted(profileId: string): void {
+  if (!profileId) return;
+  useWebApps.setState((s) => (s.deletedProfiles[profileId] ? s : { deletedProfiles: { ...s.deletedProfiles, [profileId]: true } }));
+}
+
+/** Generates a safe unique identifier for a new Web App or Profile. */
+export function makeWebAppId(prefix: string, name: string, existing: readonly string[]): string {
+  const taken = new Set(existing);
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const base = slug && WEBAPPS_ID_RE.test(slug) ? slug : `${prefix}-${Date.now().toString(36)}`;
+  if (!taken.has(base)) return base;
+  for (let i = 2; i < 10_000; i++) {
+    const candidate = `${base.slice(0, 56)}-${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/** Validates a Web App or Profile display name (non-empty, <= 64 chars, no control chars). */
+export function validateWebAppName(raw: string): string | undefined {
+  if (CONTROL_RE.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || Array.from(trimmed).length > MAX_WEBAPP_NAME_LEN) return undefined;
+  return trimmed;
+}
+
+/** Validates a Web App URL (http/https, no embedded credentials, not this hub's own address). */
+export function validateWebAppUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return safeWebUrl(normalized);
+}
+
+export function resolveApp(appId: string, apps: readonly WebApp[] = useWebApps.getState().apps): WebApp | undefined {
+  return apps.find((a) => a.id === appId);
+}
+
+export function resolveProfile(
+  profileId: string | undefined,
+  profiles: readonly WebProfile[] = useWebApps.getState().profiles,
+): WebProfile | undefined {
+  if (!profileId) return undefined;
+  return profiles.find((p) => p.id === profileId);
+}
+
+/** True when `view` is a Web App tab (`{ plugin: 'browser', kind: 'page', app }`). */
+export function isAppView(view: L.PluginView): boolean {
+  return view.plugin === 'browser' && view.kind === 'page' && typeof view.app === 'string' && view.app.length > 0;
+}
+
+/** Resolves the effective profile ID for a Browser view:
+ *  - explicit non-empty `view.profile` -> that profile ID
+ *  - explicit empty string `view.profile === ''` -> Default (undefined)
+ *  - omitted `view.profile` on an App view -> the App's default profile (or undefined) */
+export function effectiveProfileId(view: L.PluginView, apps: readonly WebApp[] = useWebApps.getState().apps): string | undefined {
+  if (typeof view.profile === 'string') return view.profile || undefined;
+  if (typeof view.app === 'string' && view.app) return resolveApp(view.app, apps)?.profile || undefined;
+  return undefined;
+}
+
+/** Builds the layout `profile` field when setting an explicit profile on a view.
+ *  For an App view whose App has a default profile, choosing Default stores `''`
+ *  so the tab stays on Default instead of inheriting the App's default profile. */
+export function profileFieldForView(view: L.PluginView, nextProfile: string | undefined, apps?: readonly WebApp[]): string | undefined {
+  if (nextProfile) return nextProfile;
+  if (typeof view.app === 'string' && view.app && resolveApp(view.app, apps)?.profile) return '';
+  return undefined;
+}
+
+/** React hook returning the tab-bar color indicator for a Browser view's profile
+ *  (undefined for Default or unknown/deleted profiles). */
+export function useBrowserTabIndicator(_m: string, view: L.PluginView): { color: string; title?: string } | undefined {
+  const apps = useWebApps((s) => s.apps);
+  const profiles = useWebApps((s) => s.profiles);
+  if (!hostCaps().webApps) return undefined;
+  const pid = effectiveProfileId(view, apps);
+  const profile = resolveProfile(pid, profiles);
+  return profile ? { color: profile.color, title: profile.name } : undefined;
+}
+
+/** Opens a Web App in its default profile (or `profileOverride` when provided).
+ *  If a tab matching the same App + same effective profile is already open,
+ *  focuses it instead of opening a duplicate. Layout stores IDs only (never URL
+ *  or title). */
+export async function openWebApp(app: WebApp, profileOverride?: string | null): Promise<string | undefined> {
+  const apps = useWebApps.getState().apps;
+  const targetProfile = profileOverride === undefined ? app.profile || undefined : profileOverride || undefined;
+  const currentM = current()?.m ?? useStore.getState().machineId ?? useStore.getState().order[0];
+  const machines = useTerms.getState().machines;
+
+  // Prefer checking the active machine first, then any other loaded machine.
+  const searchOrder = [...(currentM && machines[currentM] ? [currentM] : []), ...Object.keys(machines).filter((id) => id !== currentM)];
+
+  for (const m of searchOrder) {
+    const layout = machines[m]?.layout;
+    if (!layout) continue;
+    for (const ws of layout.workspaces) {
+      for (const entry of L.pluginViews(ws, 'browser', 'page')) {
+        if (entry.view.app === app.id && effectiveProfileId(entry.view, apps) === targetProfile) {
+          actions.focusPane(m, entry.key);
+          return entry.key;
+        }
+      }
+    }
+  }
+
+  if (!currentM) return undefined;
+  const fields: { plugin: string; kind: string } & Record<string, unknown> = { plugin: 'browser', kind: 'page', app: app.id };
+  if (targetProfile) fields.profile = targetProfile;
+  else if (app.profile) fields.profile = '';
+  return actions.openView(currentM, fields, { tab: true });
+}
+
+export interface OpenProfileTab {
+  m: string;
+  pane: string;
+  view: L.PluginView;
+  title: string;
+}
+
+/** Finds all currently open Browser tabs across loaded layouts whose effective
+ *  profile is `profileId`. */
+export function findOpenTabsForProfile(profileId: string): OpenProfileTab[] {
+  const { apps } = useWebApps.getState();
+  const nav = useFrames.getState().nav;
+  const machines = useTerms.getState().machines;
+  const out: OpenProfileTab[] = [];
+  for (const [m, mt] of Object.entries(machines)) {
+    const layout = mt.layout;
+    if (!layout) continue;
+    for (const ws of layout.workspaces) {
+      for (const entry of L.pluginViews(ws, 'browser', 'page')) {
+        if (effectiveProfileId(entry.view, apps) !== profileId) continue;
+        const app = typeof entry.view.app === 'string' ? resolveApp(entry.view.app, apps) : undefined;
+        const liveTitle = nav[frameKey(m, entry.view.id)]?.title;
+        const title =
+          app?.name ??
+          (typeof entry.view.title === 'string' && entry.view.title
+            ? entry.view.title
+            : liveTitle || (typeof entry.view.url === 'string' && entry.view.url ? entry.view.url : t('browser.title')));
+        out.push({ m, pane: entry.key, view: entry.view, title });
+      }
+    }
+  }
+  return out;
+}
+
+/** Executes the 4-step delete-profile flow (PLAN.md §5.3):
+ *  1. List affected Apps & open tabs and ask for user confirmation.
+ *  2. Reassign affected Apps to Default profile (pinning open tabs that were
+ *     inheriting the deleted profile so they display the deleted state) and
+ *     persist via PUT /api/web-apps.
+ *  3. Call `profiles.deletePartition(profileId)` to clear session storage.
+ *  4. Mark the profile deleted so affected open tabs show "This profile was deleted". */
+export async function deleteProfileWithFlow(profileId: string): Promise<boolean> {
+  const state = useWebApps.getState();
+  const profile = state.profiles.find((p) => p.id === profileId);
+  if (!profile) return false;
+
+  const affectedApps = state.apps.filter((a) => a.profile === profileId);
+  const affectedTabs = findOpenTabsForProfile(profileId);
+
+  const lines: string[] = [t('browser.webApps.deleteProfileBase')];
+  if (affectedApps.length > 0) {
+    lines.push(t('browser.webApps.deleteProfileApps', { apps: affectedApps.map((a) => a.name).join(', ') }));
+  }
+  if (affectedTabs.length > 0) {
+    const names = affectedTabs.slice(0, 6).map((x) => x.title);
+    const label = affectedTabs.length > 6 ? `${names.join(', ')}…` : names.join(', ');
+    lines.push(t('browser.webApps.deleteProfileTabs', { n: affectedTabs.length, tabs: label }));
+  }
+
+  const confirmed = await confirmDialog({
+    title: t('browser.webApps.deleteProfileTitle', { name: profile.name }),
+    message: lines.join('\n\n'),
+    confirm: t('browser.webApps.deleteProfileConfirm'),
+    danger: true,
+  });
+  if (!confirmed) return false;
+
+  // Pin open App tabs that inherited `app.profile` so they retain the deleted
+  // profile ID after Step 2 reassigns their App to Default.
+  for (const tab of affectedTabs) {
+    if (tab.view.profile === undefined) {
+      terms.mutate(tab.m, (l) => L.setViewFields(l, tab.pane, { profile: profileId }));
+    }
+  }
+
+  // Step 2: reassign affected Apps to Default and remove profile from /api/web-apps.
+  const latest = useWebApps.getState();
+  const nextApps = latest.apps.map((a) => (a.profile === profileId ? { id: a.id, name: a.name, url: a.url } : a));
+  const nextProfiles = latest.profiles.filter((p) => p.id !== profileId);
+  await saveWebApps({ version: WEBAPPS_VERSION, apps: nextApps, profiles: nextProfiles });
+
+  // Step 3 & 4: mark deleted locally and delete persistent partition on main process.
+  markProfileDeleted(profileId);
+  const profilesPort = host().profiles;
+  if (profilesPort.canDeletePartition) {
+    try {
+      await profilesPort.deletePartition(profileId);
+    } catch {
+      // Partition cleanup will also be retried on next desktop launch.
+    }
+  }
+  return true;
+}
+
+/** Resets Web Apps state (tests). */
+export function resetWebApps(): void {
+  inflight = undefined;
+  useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: false, deletedProfiles: {} });
+}

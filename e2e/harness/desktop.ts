@@ -53,6 +53,8 @@ export interface DesktopOptions {
   codeServerSeed?: string;
   /** More of the app's environment (a proxy's settings). */
   env?: Record<string, string>;
+  /** Reuse an existing isolated TestHome (e.g. to verify persistence across app restart). */
+  home?: TestHome;
 }
 
 /** One of the app's processes (app.getAppMetrics). */
@@ -91,11 +93,12 @@ export class Desktop {
     private readonly log: string[],
   ) {}
 
-  /** Launches the app on a new instance and waits for its UI. */
+  /** Launches the app on a new (or reused) isolated instance and waits for its UI. */
   static async launch(o: DesktopOptions = {}): Promise<Desktop> {
     const why = desktopUnavailable();
     if (why) throw new Error(why);
-    const home = new TestHome({ 'appearance.language': 'en', ...o.settings });
+    const ownedHome = !o.home;
+    const home = o.home ?? new TestHome({ 'appearance.language': 'en', ...o.settings });
     let app: ElectronApplication | undefined;
     const log: string[] = [];
     try {
@@ -126,7 +129,7 @@ export class Desktop {
       return new Desktop(home, app, win, log);
     } catch (e) {
       await app?.close().catch(() => {});
-      await home.remove().catch(() => {});
+      if (ownedHome) await home.remove().catch(() => {});
       throw new Error(`${(e as Error).message}\napp log:\n${tail(log)}`);
     }
   }
@@ -231,12 +234,12 @@ export class Desktop {
     );
   }
 
-  /** Quits the app (which stops its hub), stops the instance's node and
-   * terminal core and removes the home; once. */
-  close(): Promise<void> {
+  /** Quits the app (which stops its hub) and, unless `keepHome` is set, stops
+   * the instance's node and terminal core and removes the home; once. */
+  close(opts: { keepHome?: boolean } = {}): Promise<void> {
     this.closed ??= (async () => {
       await this.app.close().catch(() => {});
-      await this.home.remove();
+      if (!opts.keepHome) await this.home.remove();
     })();
     return this.closed;
   }

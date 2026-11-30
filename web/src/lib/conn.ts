@@ -32,6 +32,8 @@ type Listener = {
   onKeybindings?(m: Record<string, unknown>): void;
   /** Authorization grants, users or tags changed live on the hub. */
   onAccess?(m: { rev?: number; kind?: string; level?: string | null }): void;
+  /** Desktop Web Apps & profile definitions changed on the UI side. */
+  onWebApps?(rev: number): void;
   /** A message of a plugin's hub side, for machine m ("" for the hub's). */
   onPlugin?(plugin: string, m: string, data: unknown): void;
 };
@@ -175,6 +177,9 @@ class Conn {
         break;
       case 'access':
         this.listener?.onAccess?.(m);
+        break;
+      case 'webApps':
+        this.listener?.onWebApps?.(typeof m.rev === 'number' ? m.rev : 0);
         break;
       case 'plugin':
         if (text(m.plugin)) this.listener?.onPlugin?.(m.plugin as string, typeof m.m === 'string' ? m.m : '', m.data);

@@ -1,18 +1,18 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
 //
-// The browser pane with the UI on 127.0.0.1: the forward is made before the
-// page loads (on localhost, the other name), failures say what happened and
-// retry, Ports opens and stops, and an address that cannot be framed opens
-// outside. A forward is made only for a port the user asked for in this
-// page: a view found in the layout uses the forward that exists, or asks.
+// The browser pane with the UI on 127.0.0.1 (browser client iframe fallback):
+// forwards are made before pages load (on localhost, the other loopback name),
+// failures say what happened and retry, blank tabs focus the address bar
+// without probing ports, Ports lazily probes `?probe=1`, groups http(s) ports
+// first, collapses other ports, and opens the Port Forwards right panel.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { t } from '../i18n';
 import { useFrames } from '../plugins/browser/frames';
 import type { MachineState } from '../lib/machine';
-import { browserApi, BrowserError, forwardGranted } from '../plugins/browser/api';
+import { browserApi, BrowserError, browserMessage, forwardGranted } from '../plugins/browser/api';
 import { useStore } from '../state/store';
 import { click, fakeBrowserApi, flush, json, mountPane, typeAddress, type Harness } from './browserHarness';
 
@@ -37,19 +37,16 @@ describe('a forwarded page', () => {
     let answer!: (r: Response) => void;
     const calls = fakeBrowserApi({ forward: () => new Promise<Response>((r) => (answer = r)) });
     h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 }, { asked: true });
-    // Nothing loads before the forward is there.
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['POST /api/m/a/p/browser/forwards']);
     expect(calls[0].body).toEqual({ port: 3000 });
     expect(iframe()).toBeNull();
     expect(text()).toBe(t('browser.starting', { machine: 'Box', port: 3000 }));
     await act(async () => answer(json({ m: 'a', port: 3000, local: 41000, created: '', connections: 0 })));
     await flush();
-    // The UI is on 127.0.0.1, the page on localhost.
     expect(iframe()?.getAttribute('src')).toBe('http://localhost:41000/docs');
     expect(iframe()?.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads');
     expect(iframe()?.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(iframe()?.getAttribute('allow')).toBe('clipboard-write');
-    // The chip names the machine and both ports, with the notice.
     expect(h.host.querySelector('.browser-chip')?.textContent).toBe(t('browser.chipLocal', { machine: 'Box', port: 3000, local: 41000 }));
     expect(h.host.querySelector('.browser-note')?.textContent).toBe(t('browser.portNotice', { local: 41000, port: 3000 }));
     expect(h.host.querySelector<HTMLInputElement>('.browser-address')!.value).toBe('http://localhost:3000/docs');
@@ -102,8 +99,6 @@ describe('a forwarded page', () => {
 });
 
 describe('a view found in the layout', () => {
-  // Any client, and any script of the page, writes the layout: a view of
-  // it is not the user asking for a way into the machine.
   it('makes no forward: the pane asks, and makes it when the user says so', async () => {
     const calls = fakeBrowserApi();
     h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 });
@@ -113,7 +108,6 @@ describe('a view found in the layout', () => {
     expect(h.host.querySelector('[data-testid="browser-ask"]')).not.toBeNull();
     expect(text()).toBe(t('browser.ask', { machine: 'Box', port: 3000 }) + t('browser.askForward'));
     expect(forwardGranted('a', 3000)).toBe(false);
-    // Reload and Retry are not the user asking for the forward either.
     const { reloadPage, frameKey } = await import('../plugins/browser/frames');
     await act(async () => reloadPage(frameKey('a', 'p1')));
     await flush();
@@ -134,11 +128,9 @@ describe('a view found in the layout', () => {
     });
     h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 });
     await flush();
-    // The list first, then the request that uses the forward.
     expect(requests(calls)).toEqual(['GET /api/p/browser/forwards', 'POST /api/m/a/p/browser/forwards']);
     expect(iframe()?.getAttribute('src')).toBe('http://localhost:41000/docs');
     expect(h.host.querySelector('[data-testid="browser-ask"]')).toBeNull();
-    // Using it is not asking for it: once it ended, the pane would ask.
     expect(forwardGranted('a', 3000)).toBe(false);
   });
 
@@ -159,7 +151,6 @@ describe('a view found in the layout', () => {
     expect(calls).toEqual([]);
     expect(iframe()).toBeNull();
     expect(text()).toBe(t('browser.error.other_machine'));
-    // Nothing to retry, and nothing to confirm.
     expect(button(t('browser.retry'))).toBeUndefined();
     expect(button(t('browser.askForward'))).toBeUndefined();
     const { reloadPage, frameKey } = await import('../plugins/browser/frames');
@@ -206,13 +197,10 @@ describe('a view found in the layout', () => {
       expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
       const posts = () => calls.filter((c) => c.method === 'POST').length;
       expect(posts()).toBe(1);
-      // While it exists, the list says so and the forward is used again.
       await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
       await flush();
       expect(posts()).toBe(2);
       expect(iframe()).not.toBeNull();
-      // It ended (idle, stopped, the hub restarted): nothing brings it
-      // back but the user.
       exists = false;
       await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
       await flush();
@@ -235,18 +223,18 @@ describe('a view found in the layout', () => {
 });
 
 describe('the address field', () => {
-  it('opens a typed port as the machine’s port, and goes back and forward over what was loaded', async () => {
-    fakeBrowserApi();
+  it('focuses the address bar on blank tab without scanning ports, and navigates back/forward', async () => {
+    const calls = fakeBrowserApi();
     h = await mountPane({ url: '' });
-    // An empty pane: the field has the keyboard and the start page lists
-    // the machine's listening ports.
-    expect(h.host.querySelector('.browser-address')?.hasAttribute('data-autofocus')).toBe(true);
-    expect(h.host.querySelector('.browser-home [data-testid="browser-listening"]')).not.toBeNull();
-    expect(text()).toBe(t('browser.portsListening', { machine: 'Box' }) + t('browser.portsNone'));
+    const addr = h.host.querySelector<HTMLInputElement>('.browser-address')!;
+    expect(addr.hasAttribute('data-autofocus')).toBe(true);
+    expect(document.activeElement).toBe(addr);
+    // Blank tab no longer calls /listening or lists ports.
+    expect(calls.some((c) => c.url.includes('/listening'))).toBe(false);
+    expect(h.host.querySelector('[data-testid="browser-blank"]')?.textContent).toBe(t('browser.blankHint'));
     expect(forwardGranted('a', 3000)).toBe(false);
     await typeAddress(h.host, '3000');
     expect(h.view()).toMatchObject({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
-    // Typed here: the user asked for the port, and its forward is made.
     expect(forwardGranted('a', 3000)).toBe(true);
     expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
     await typeAddress(h.host, 'localhost:4000/x');
@@ -279,13 +267,11 @@ describe('the address field', () => {
     const calls = fakeBrowserApi();
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     h = await mountPane({ url: '' });
-    // The pane's machine is this computer: its loopback is the hub's own.
     await act(async () => {
       useStore
         .getState()
         .setMachines([{ id: 'a', label: 'Mac', kind: 'local', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     });
-    // The UI is on 127.0.0.1:5173: the same port under any loopback name.
     for (const typed of ['localhost:5173', '5173', 'http://127.0.0.1:5173/api/m/a/hc/stop', 'http://[::1]:5173/']) {
       await typeAddress(h.host, typed);
       expect(h.host.querySelector('.browser-error')?.textContent, typed).toBe(t('browser.refusedOwn'));
@@ -295,8 +281,6 @@ describe('the address field', () => {
     expect(open).not.toHaveBeenCalled();
     expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
     h.unmount();
-    // A view that names it without a machine's port (the layout is every
-    // client's) loads nothing.
     h = await mountPane({ url: 'http://localhost:5173/' });
     await flush();
     expect(text()).toBe(t('browser.refusedOwn'));
@@ -307,13 +291,11 @@ describe('the address field', () => {
     const calls = fakeBrowserApi();
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     h = await mountPane({ url: '' });
-    // Machine a is reached over ssh: its localhost:5173 is another program.
     await typeAddress(h.host, '5173');
     await flush();
     expect(h.host.querySelector('.browser-error')).toBeNull();
     expect(h.view()).toMatchObject({ url: 'http://localhost:5173/', m: 'a', port: 5173 });
     expect(calls.filter((c) => c.method === 'POST').map((c) => [c.url, c.body])).toEqual([['/api/m/a/p/browser/forwards', { port: 5173 }]]);
-    // Never opened outside, where the address would be the hub's own.
     expect(open).not.toHaveBeenCalled();
   });
 
@@ -326,7 +308,6 @@ describe('the address field', () => {
     expect(h.view()).toMatchObject({ url: 'https://example.com/docs' });
     expect(iframe()).toBeNull();
     expect(text()).toContain(t('browser.outside'));
-    // Open It opens it again, from a click.
     await click([...h.host.querySelectorAll('button')].find((b) => b.textContent === t('browser.outsideOpen')));
     expect(open).toHaveBeenCalledTimes(2);
   });
@@ -355,53 +336,64 @@ describe('the address field', () => {
 
 describe('Ports', () => {
   const route = {
-    listening: () => json({ ports: [{ port: 5174, process: 'node' }, { port: 8080 }] }),
+    listening: () =>
+      json({
+        ports: [
+          { port: 5432, process: 'postgres', protocol: 'other' },
+          { port: 5174, process: 'node', protocol: 'http' },
+          { port: 8443, process: 'caddy', protocol: 'https' },
+          { port: 8080, protocol: 'unknown' },
+        ],
+      }),
     forwards: () => json({ forwards: [{ m: 'a', port: 3000, local: 41000, created: '', connections: 0 }], available: true }),
   };
 
-  it('lists the machine’s listening ports, which open as its ports', async () => {
+  it('lazily probes ?probe=1 when opened, lists http(s) ports first, collapses others, and opens the forwards panel from its footer', async () => {
     const calls = fakeBrowserApi(route);
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     await flush();
+    // Not probed until the Ports menu is opened.
+    expect(calls.some((c) => c.url.includes('/listening'))).toBe(false);
+
     await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
     await flush();
-    expect(calls.some((c) => c.method === 'GET' && c.url === '/api/m/a/p/browser/listening')).toBe(true);
+    expect(calls.some((c) => c.method === 'GET' && c.url === '/api/m/a/p/browser/listening?probe=1')).toBe(true);
+
     const popover = h.host.querySelector('.browser-popover')!;
-    // A row each: the port and the program, in columns.
-    const buttons = [...popover.querySelectorAll<HTMLButtonElement>('button.browser-port')];
-    expect(buttons.map((b) => [...b.children].map((c) => c.textContent))).toEqual([
-      ['5174', 'node'],
-      ['8080', ''],
+    expect(popover.hasAttribute('data-float')).toBe(true);
+    // HTTP/HTTPS ports are shown immediately; other/unknown ports are collapsed.
+    const visibleButtons = [...popover.querySelectorAll<HTMLButtonElement>('button.browser-port')];
+    expect(visibleButtons.map((b) => [...b.children].map((c) => c.textContent))).toEqual([
+      ['5174', 'node', 'HTTP'],
+      ['8443', 'caddy', 'HTTPS'],
     ]);
-    expect(buttons.map((b) => b.title)).toEqual([t('browser.portsOpen', { port: 5174 }), t('browser.portsOpen', { port: 8080 })]);
+    // Expanding "Other ports (2)" reveals the remaining ports.
+    const toggle = popover.querySelector<HTMLButtonElement>('[data-testid="browser-ports-other-toggle"]')!;
+    expect(toggle.textContent).toBe(t('browser.portsOther', { n: 2 }));
+    await click(toggle);
+    const allButtons = [...popover.querySelectorAll<HTMLButtonElement>('button.browser-port')];
+    expect(allButtons.map((b) => b.querySelector('.browser-port-n')?.textContent)).toEqual(['5174', '8443', '5432', '8080']);
+
+    // Footer shows only "Manage forwards…" which opens the Port Forwards right panel.
+    const manage = popover.querySelector<HTMLButtonElement>('[data-testid="browser-manage-forwards"]')!;
+    expect(manage.textContent).toBe(t('browser.manageForwards'));
+    await click(manage);
+    expect(useStore.getState().panel).toBe('browser.forwards');
+    expect(h.host.querySelector('.browser-popover')).toBeNull();
+
+    // Reopen and pick port 5174 -> grants forward and opens page.
+    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
+    await flush();
     expect(forwardGranted('a', 5174)).toBe(false);
-    await click(buttons[0]);
+    await click(h.host.querySelector('.browser-popover button.browser-port'));
     await flush();
     expect(h.view()).toMatchObject({ url: 'http://localhost:5174/', m: 'a', port: 5174 });
-    // Chosen here: the user asked for the port, and its forward is made.
     expect(forwardGranted('a', 5174)).toBe(true);
     expect(calls.filter((c) => c.method === 'POST').at(-1)?.body).toEqual({ port: 5174 });
     expect(iframe()?.getAttribute('src')).toBe('http://localhost:5174/');
-    expect(h.host.querySelector('.browser-popover')).toBeNull();
   });
 
-  it('lists the forwards and stops one', async () => {
-    const calls = fakeBrowserApi(route);
-    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
-    await flush();
-    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
-    await flush();
-    const popover = h.host.querySelector('.browser-popover')!;
-    // The machine's port, the machine and the local port when it is another.
-    const row = popover.querySelector<HTMLElement>('.browser-forward')!;
-    expect([...row.querySelectorAll('span')].map((c) => c.textContent)).toEqual(['3000', 'Box', '→ 41000']);
-    expect(row.title).toBe(t('browser.forwardLine', { machine: 'Box', port: 3000, local: 41000 }));
-    await click(popover.querySelector(`[aria-label="${t('browser.forwardStop', { machine: 'Box', port: 3000 })}"]`));
-    await flush();
-    expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/m/a/p/browser/forwards/3000')).toBe(true);
-  });
-
-  it('says what each list holds when it has no row, in a line of it', async () => {
+  it('shows empty and error notes when listening ports cannot be read', async () => {
     const open = async () => {
       await click(h!.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
       await flush();
@@ -411,7 +403,7 @@ describe('Ports', () => {
     fakeBrowserApi({ listening: () => json({ ports: [] }), forwards: () => json({ forwards: [], available: true }) });
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     await flush();
-    expect(await open()).toEqual([t('browser.portsNone'), t('browser.forwardsNone')]);
+    expect(await open()).toEqual([t('browser.portsNone')]);
     h.unmount();
     fakeBrowserApi({
       listening: () => json({ error: 'offline', message: 'x' }, 409),
@@ -419,45 +411,38 @@ describe('Ports', () => {
     });
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     await flush();
-    expect(await open()).toEqual([t('browser.portsFailed'), t('browser.forwardsUnavailable')]);
+    expect(await open()).toEqual([t('browser.portsFailed')]);
   });
 
-  it('names a forward’s local port only when it is another than the machine’s', async () => {
-    fakeBrowserApi({
-      forwards: () => json({ forwards: [{ m: 'a', port: 5174, local: 5174, created: '', connections: 0 }], available: true }),
-    });
-    h = await mountPane({ url: '' });
-    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
-    await flush();
-    const row = h.host.querySelector<HTMLElement>('.browser-forward')!;
-    expect([...row.querySelectorAll('span')].map((c) => c.textContent)).toEqual(['5174', 'Box', '']);
-  });
+  it('revokes grant and shows Re-forward on stopped broadcast without keepalive auto-rebuild', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let stopped = false;
+      const fw = { m: 'a', port: 3000, local: 3000, created: '', connections: 0 };
+      const calls = fakeBrowserApi({
+        forwards: () => json({ forwards: stopped ? [] : [fw], available: true }),
+      });
+      h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
+      await flush();
+      expect(Object.keys(useFrames.getState().pages)).toEqual(['a|p1']);
+      const posts = calls.filter((c) => c.method === 'POST').length;
 
-  it('takes a stopped forward’s page off at once and asks before making it again', async () => {
-    let stopped = false;
-    const fw = { m: 'a', port: 3000, local: 3000, created: '', connections: 0 };
-    const calls = fakeBrowserApi({
-      forwards: () => json({ forwards: stopped ? [] : [fw], available: true }),
-      stop: () => {
-        stopped = true;
-        return json({ ok: true });
-      },
-    });
-    // The user asked for the port in this page: the pane made the forward.
-    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
-    await flush();
-    expect(Object.keys(useFrames.getState().pages)).toEqual(['a|p1']);
-    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
-    await flush();
-    const posts = calls.filter((c) => c.method === 'POST').length;
-    await click(h.host.querySelector(`[aria-label="${t('browser.forwardStop', { machine: 'Box', port: 3000 })}"]`));
-    await flush();
-    // Stopping took the port back and the page off: the pane asks, and
-    // nothing made the forward again.
-    expect(forwardGranted('a', 3000)).toBe(false);
-    expect(useFrames.getState().pages).toEqual({});
-    expect(h.host.textContent).toContain(t('browser.ask', { port: 3000, machine: 'Box' }));
-    expect(calls.filter((c) => c.method === 'POST').length).toBe(posts);
+      stopped = true;
+      await act(async () => {
+        browserMessage('', { t: 'forwards', rev: 2, stopped: [{ m: 'a', port: 3000 }] });
+      });
+      await flush();
+      expect(forwardGranted('a', 3000)).toBe(false);
+      expect(useFrames.getState().pages).toEqual({});
+      expect(h.host.querySelector('[data-testid="browser-reforward"]')?.textContent).toBe(t('browser.reforward'));
+
+      // Keepalive must NOT rebuild a stopped forward.
+      await act(async () => void vi.advanceTimersByTime(15 * 60_000));
+      await flush();
+      expect(calls.filter((c) => c.method === 'POST').length).toBe(posts);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the forward in use while the pane is mounted', async () => {
@@ -468,8 +453,6 @@ describe('Ports', () => {
       await act(async () => void (await Promise.resolve()));
       const before = calls.filter((c) => c.method === 'POST').length;
       await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
-      // The user asked for the port: the forward is made again if it ended,
-      // without a look at the list.
       expect(calls.filter((c) => c.method === 'POST').length).toBe(before + 1);
       expect(calls.filter((c) => c.method === 'GET')).toEqual([]);
       expect(Object.keys(useFrames.getState().pages)).toEqual(['a|p1']);
@@ -478,7 +461,7 @@ describe('Ports', () => {
     }
   });
 
-  it('preserves AbortError in browserApi.listening and aborts ListeningPorts fetch on unmount', async () => {
+  it('preserves AbortError in browserApi.listening and aborts PortsPopover probe on close', async () => {
     const ac = new AbortController();
     vi.stubGlobal(
       'fetch',
@@ -489,7 +472,7 @@ describe('Ports', () => {
           }),
       ),
     );
-    const pending = browserApi.listening('a', ac.signal);
+    const pending = browserApi.listening('a', ac.signal, true);
     ac.abort();
     let caught: unknown;
     try {
@@ -500,12 +483,11 @@ describe('Ports', () => {
     expect(caught).not.toBeInstanceOf(BrowserError);
     expect((caught as { name?: string })?.name).toBe('AbortError');
 
-    // Unmounting a start-page pane aborts its ListeningPorts request.
     let captured: AbortSignal | undefined;
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string, init?: RequestInit) => {
-        if (String(url).endsWith('/listening')) {
+        if (String(url).includes('/listening')) {
           captured = init?.signal ?? undefined;
           return new Promise<Response>((_res, rej) => {
             init?.signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
@@ -515,6 +497,8 @@ describe('Ports', () => {
       }),
     );
     h = await mountPane({ url: '' });
+    // Opening the Ports popover starts the lazy probe.
+    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
     expect(captured).toBeDefined();
     expect(captured?.aborted).toBe(false);
     h.unmount();

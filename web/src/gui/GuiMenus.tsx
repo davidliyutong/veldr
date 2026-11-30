@@ -130,7 +130,7 @@ export function GuiErrorNote({ m, label, error, detail }: { m: string; label: st
         {title}
       </button>
       {open && (
-        <div className="gui-menu gui-error" role="dialog" aria-label={title}>
+        <div className="gui-menu gui-error" data-float="" role="dialog" aria-label={title}>
           <div className="gui-error-title">{title}</div>
           {view.hint && <div className="gui-error-hint">{view.hint}</div>}
           {preText && <pre className="gui-error-text">{preText}</pre>}

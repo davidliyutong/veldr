@@ -59,6 +59,7 @@ export function MathPopover({ math, cw, ch }: Props) {
     <div
       ref={ref}
       className={`math-popover ${math.display ? 'display' : ''}`}
+      data-float=""
       aria-label={t('math.title')}
       style={pos ?? { left: 0, top: 0, visibility: 'hidden' }}
     >

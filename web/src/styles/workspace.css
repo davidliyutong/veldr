@@ -201,6 +201,14 @@
   height: var(--ic-sm);
   margin-right: -2px;
 }
+/* A plugin tab indicator dot (e.g. a Browser tab's identity profile color). */
+.tab-profile-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
 /* A tab of several panes: a small split mark (the count is in its tooltip). */
 .tab-split.lucide {
   width: 0.95rem;

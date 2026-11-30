@@ -143,9 +143,11 @@ export const COMMANDS: readonly Command[] = [
   cmd('tab.mute', 'tab'),
   cmd('tab.unmute', 'tab'),
   // The browser plugin: a new tab with an empty browser pane on the focused
-  // machine, and the focused browser pane's page again.
+  // machine, reloading its page, focusing its address bar, and toggling the
+  // right-hand Port Forwards panel.
   cmd('browser.open', 'tab'),
   cmd('browser.reload', 'tab'),
+  editor('browser.focusAddress', 'tab', on(macApp, 'cmd+l'), on(winLinuxApp, 'ctrl+l')),
   // The chat plugin: a new tab with a chat with an agent on the focused
   // machine, in the focused pane's directory (a menu of the agents when the
   // machine has more than one). No default: the agents' own keys stay
@@ -222,6 +224,8 @@ export const COMMANDS: readonly Command[] = [
   cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f')),
   // The Agent Collaboration plugin's panel (web/src/plugins/collab).
   cmd('view.panel.collab', 'view'),
+  // The Browser plugin's Port Forwards right-hand panel (web/src/plugins/browser).
+  cmd('browser.forwards', 'view'),
 
   cmd('find.open', 'find', on(macAll, 'cmd+f'), on(winLinuxAll, 'ctrl+shift+f')),
   cmd('find.next', 'find', on(macApp, 'cmd+g')),

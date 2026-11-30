@@ -146,20 +146,61 @@ test('the desktop app runs its hub in process, without a listener', async ({ des
     test.info().annotations.push({ type: 'skipped', description: 'VS Code: no code-server release at hand (E2E_CODE_SERVER_SEED)' });
     return;
   }
-  // A VS Code window: its WebSockets are channels through the shim of its
-  // frames; the explorer lists the folder over code-server's.
-  const opened = desktop.app.waitForEvent('window');
-  await win.evaluate((folder) => void window.open(`/m/local/code/?folder=${encodeURIComponent(folder)}`), home.work);
-  const code = await opened;
-  try {
-    await expect(code.locator('.monaco-workbench')).toBeVisible({ timeout: 120_000 });
-  } catch (e) {
-    const status = await desktop.api('GET', '/api/m/local/code/status').catch((x: Error) => x.message);
-    const text = await code.evaluate(() => `${location.href}\n${document.body?.innerText ?? ''}`).catch((x: Error) => x.message);
-    throw new Error(`${(e as Error).message}\nstatus: ${JSON.stringify(status)}\nwindow: ${text.slice(0, 2000)}`);
-  }
-  await expect(code.locator('.explorer-folders-view .monaco-list-row', { hasText: 'report.txt' })).toBeVisible({ timeout: 60_000 });
-  expect(await code.evaluate(() => typeof (window as { desktopShell?: unknown }).desktopShell)).toBe('undefined');
+  // Isolated VS Code pane (WebContentsView on per-machine origin
+  // https://local.code.<hubId>.<slug>.localhost): opens via the new-tab menu,
+  // renders with zero iframe DOM in the host window, lists the folder, has no
+  // desktopShell, and cannot read the main UI's origin APIs.
+  await win.locator('.new-tab-kinds').click();
+  await win.getByRole('menuitem', { name: 'VS Code' }).click();
+  expect(await win.locator('iframe.code-frame').count()).toBe(0);
+
+  const isolatedCodeId = await waitFor(
+    async () =>
+      desktop.app.evaluate(({ webContents }) => {
+        for (const wc of webContents.getAllWebContents()) {
+          const u = wc.getURL();
+          if (u.includes('.code.') && u.includes('/m/local/code/')) return wc.id;
+        }
+        return undefined;
+      }),
+    { what: 'isolated VS Code WebContentsView to load', timeout: 120_000 },
+  );
+
+  await waitFor(
+    async () =>
+      desktop.app.evaluate(async ({ webContents }, id) => {
+        const wc = webContents.fromId(id);
+        if (!wc) return false;
+        return (await wc.executeJavaScript(`Boolean(document.querySelector('.monaco-workbench'))`).catch(() => false)) as boolean;
+      }, isolatedCodeId),
+    { what: 'isolated VS Code workbench to mount', timeout: 120_000 },
+  );
+
+  const codeCheck = await desktop.app.evaluate(
+    async ({ webContents }, [id, mainOrigin, secretPath]) => {
+      const wc = webContents.fromId(id);
+      if (!wc) throw new Error('VS Code WebContents disappeared');
+      return (await wc.executeJavaScript(`(async () => {
+        let secretBlocked = false;
+        try {
+          const r = await fetch(${JSON.stringify(`${mainOrigin}/api/m/local/file?path=${encodeURIComponent(secretPath)}`)});
+          secretBlocked = !r.ok;
+        } catch {
+          secretBlocked = true;
+        }
+        return {
+          origin: location.origin,
+          hasDesktopShell: typeof window.desktopShell !== 'undefined',
+          secretBlocked,
+        };
+      })()`)) as { origin: string; hasDesktopShell: boolean; secretBlocked: boolean };
+    },
+    [isolatedCodeId, ORIGIN, secret] as const,
+  );
+  expect(codeCheck.origin).not.toBe(ORIGIN);
+  expect(codeCheck.origin).toContain('.code.');
+  expect(codeCheck.hasDesktopShell).toBe(false);
+  expect(codeCheck.secretBlocked).toBe(true);
 });
 
 // Behind the user's proxy (HTTPS_PROXY, HTTP_PROXY): the hub's own

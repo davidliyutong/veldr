@@ -226,6 +226,7 @@ function MenuList({
       <div
         ref={ref}
         className="context-menu"
+        data-float=""
         role="menu"
         tabIndex={-1}
         style={{ left: pos.left, top: pos.top, minWidth: pos.width }}

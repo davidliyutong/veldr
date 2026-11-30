@@ -43,7 +43,7 @@ export function VaultApprovals() {
   const list = Object.values(requests).sort((a, b) => a.created.localeCompare(b.created));
   if (!list.length) return null;
   return createPortal(
-    <div className="vault-approvals" role="region" aria-label={t('vault.requests')}>
+    <div className="vault-approvals" data-float="" role="region" aria-label={t('vault.requests')}>
       {list.map((r) => (
         <RequestCard key={r.id} req={r} />
       ))}

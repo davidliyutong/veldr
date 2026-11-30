@@ -1,6 +1,7 @@
 // Shared by the browser plugin's tests: a machine with a layout holding a
-// browser pane, the pane and the frame layer rendered as the app does, and
-// the hub's routes scripted.
+// browser pane, the pane and the frame layer rendered as the app does,
+// fake hub routes, and a fake desktop HostPorts builder for native
+// WebContentsView / Profiles / VS Code testing.
 
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -15,6 +16,23 @@ import { PluginPane } from '../components/PluginPane';
 import { BrowserLayer } from '../plugins/browser/BrowserLayer';
 import { resetFrames } from '../plugins/browser/frames';
 import { grantForward, resetGrants, useForwards } from '../plugins/browser/api';
+import { resetWebApps, useWebApps, type WebApp, type WebProfile } from '../plugins/browser/webApps';
+import { resetNativeViews } from '../lib/nativeViews';
+import {
+  createBrowserHost,
+  setHostForTest,
+  type BrowserCreateOptions,
+  type BrowserNavState,
+  type BrowserPopupClosed,
+  type BrowserPopupOpen,
+  type BrowserShortcutEvent,
+  type BrowserViewFocus,
+  type BrowserViewResult,
+  type HostPorts,
+  type ViewRect,
+  type VscodeOpenArgs,
+  type VscodeViewFocus,
+} from '../host';
 import { FakeHub, settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -28,9 +46,12 @@ export interface Call {
 /** What the hub answers; a function may return a promise or throw. */
 export interface Routes {
   forward?: (body: { port: number }) => Response | Promise<Response>;
-  listening?: () => Response;
+  setForward?: (port: number, body: Record<string, unknown>) => Response | Promise<Response>;
+  listening?: (probe: boolean, url: string) => Response;
   forwards?: () => Response;
-  stop?: () => Response;
+  stop?: (port: number) => Response;
+  getWebApps?: () => Response;
+  putWebApps?: (body: Record<string, unknown>) => Response;
 }
 
 export const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -40,15 +61,241 @@ export function fakeBrowserApi(routes: Routes = {}) {
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    calls.push({ method, url: String(url), body });
-    if (url.endsWith('/p/browser/forwards') && method === 'POST')
+    const u = String(url);
+    calls.push({ method, url: u, body });
+    if (u.endsWith('/api/web-apps') && method === 'GET') {
+      return routes.getWebApps ? routes.getWebApps() : json({ version: 1, apps: [], profiles: [], rev: 0 });
+    }
+    if (u.endsWith('/api/web-apps') && method === 'PUT') {
+      return routes.putWebApps ? routes.putWebApps(body) : json({ ...body, rev: 1 });
+    }
+    if (u.endsWith('/p/browser/forwards') && method === 'POST') {
       return routes.forward ? routes.forward(body) : json({ m: 'a', port: body.port, local: body.port, created: '', connections: 0 });
-    if (url.includes('/p/browser/forwards/') && method === 'DELETE') return routes.stop ? routes.stop() : json({ ok: true });
-    if (url.includes('/p/browser/listening')) return routes.listening ? routes.listening() : json({ ports: [] });
-    if (url.endsWith('/p/browser/forwards')) return routes.forwards ? routes.forwards() : json({ forwards: [], available: true });
+    }
+    const putMatch = /\/p\/browser\/forwards\/(\d+)$/.exec(u);
+    if (putMatch && method === 'PUT') {
+      const port = Number(putMatch[1]);
+      return routes.setForward
+        ? routes.setForward(port, body)
+        : json({
+            m: 'a',
+            port,
+            local: (body?.local as number | undefined) ?? port,
+            mode: body?.mode ?? 'manual',
+            label: body?.label ?? undefined,
+            created: '',
+            connections: 0,
+          });
+    }
+    const delMatch = /\/p\/browser\/forwards\/(\d+)$/.exec(u);
+    if (delMatch && method === 'DELETE') {
+      return routes.stop ? routes.stop(Number(delMatch[1])) : json({ ok: true });
+    }
+    if (u.includes('/p/browser/listening')) {
+      const probe = u.includes('probe=1');
+      return routes.listening ? routes.listening(probe, u) : json({ ports: [] });
+    }
+    if (u.endsWith('/p/browser/forwards')) {
+      return routes.forwards ? routes.forwards() : json({ forwards: [], available: true, rev: 0 });
+    }
     return json({ error: 'unknown' }, 404);
   });
   return calls;
+}
+
+export interface FakeDesktopHost {
+  ports: HostPorts;
+  browserCreates: BrowserCreateOptions[];
+  browserPlaces: Array<{ viewId: string; rect: ViewRect | null }>;
+  browserNavigates: Array<{ viewId: string; url: string }>;
+  browserDevtools: string[];
+  browserShortcuts: string[][];
+  browserDestroys: string[];
+  browserClosePopups: string[];
+  browserFocuses: string[];
+  browserReparents: Array<{ viewId: string; target: unknown }>;
+  profileDeletes: string[];
+  profileSyncs: number;
+  vscodeOpens: VscodeOpenArgs[];
+  vscodePlaces: Array<{ viewId: string; rect: ViewRect | null }>;
+  vscodeDestroys: string[];
+  vscodeFocuses: string[];
+  createResult: (opts: BrowserCreateOptions) => BrowserViewResult;
+  reparentResult: boolean;
+  emitNavState(st: BrowserNavState): void;
+  emitPopupOpen(ev: BrowserPopupOpen): void;
+  emitPopupClosed(ev: BrowserPopupClosed): void;
+  emitViewFocus(ev: BrowserViewFocus): void;
+  emitShortcut(ev: BrowserShortcutEvent): void;
+  emitVscodeFocus(ev: VscodeViewFocus): void;
+  install(): void;
+  uninstall(): void;
+}
+
+/** Creates an in-memory desktop HostPorts with nativeBrowser, webApps, profiles,
+ * and isolatedVscode enabled for deterministic unit testing. */
+export function createFakeDesktopHost(): FakeDesktopHost {
+  const navListeners = new Set<(st: BrowserNavState) => void>();
+  const popupOpenListeners = new Set<(ev: BrowserPopupOpen) => void>();
+  const popupClosedListeners = new Set<(ev: BrowserPopupClosed) => void>();
+  const viewFocusListeners = new Set<(ev: BrowserViewFocus) => void>();
+  const shortcutListeners = new Set<(ev: BrowserShortcutEvent) => void>();
+  const vscodeFocusListeners = new Set<(ev: VscodeViewFocus) => void>();
+
+  const base = createBrowserHost();
+  const fake: FakeDesktopHost = {
+    browserCreates: [],
+    browserPlaces: [],
+    browserNavigates: [],
+    browserDevtools: [],
+    browserShortcuts: [],
+    browserDestroys: [],
+    browserClosePopups: [],
+    browserFocuses: [],
+    browserReparents: [],
+    profileDeletes: [],
+    profileSyncs: 0,
+    vscodeOpens: [],
+    vscodePlaces: [],
+    vscodeDestroys: [],
+    vscodeFocuses: [],
+    createResult: () => ({ ok: true }),
+    reparentResult: false,
+    emitNavState(st) {
+      for (const fn of navListeners) fn(st);
+    },
+    emitPopupOpen(ev) {
+      for (const fn of popupOpenListeners) fn(ev);
+    },
+    emitPopupClosed(ev) {
+      for (const fn of popupClosedListeners) fn(ev);
+    },
+    emitViewFocus(ev) {
+      for (const fn of viewFocusListeners) fn(ev);
+    },
+    emitShortcut(ev) {
+      for (const fn of shortcutListeners) fn(ev);
+    },
+    emitVscodeFocus(ev) {
+      for (const fn of vscodeFocusListeners) fn(ev);
+    },
+    ports: null as unknown as HostPorts,
+    install() {
+      setHostForTest(fake.ports);
+    },
+    uninstall() {
+      setHostForTest(undefined);
+    },
+  };
+
+  fake.ports = {
+    ...base,
+    kind: 'desktop',
+    mode: 'local',
+    browser: {
+      available: true,
+      nativeView: true,
+      canTrackKeyUp: true,
+      async create(opts) {
+        fake.browserCreates.push(opts);
+        return fake.createResult(opts);
+      },
+      async open(opts) {
+        fake.browserCreates.push(opts);
+        return fake.createResult(opts);
+      },
+      place(viewId, rect) {
+        fake.browserPlaces.push({ viewId, rect });
+      },
+      async navigate(viewId, url) {
+        fake.browserNavigates.push({ viewId, url });
+        return { ok: true };
+      },
+      goBack() {},
+      goForward() {},
+      reload() {},
+      stop() {},
+      async devtools(viewId) {
+        fake.browserDevtools.push(viewId);
+        return true;
+      },
+      setShortcuts(strokes) {
+        fake.browserShortcuts.push([...strokes]);
+      },
+      async reparent(args) {
+        fake.browserReparents.push(args);
+        return fake.reparentResult;
+      },
+      destroy(viewId) {
+        fake.browserDestroys.push(viewId);
+      },
+      closePopup(viewId) {
+        fake.browserClosePopups.push(viewId);
+      },
+      focus(viewId) {
+        fake.browserFocuses.push(viewId);
+      },
+      onOpen: () => () => {},
+      onKeyUp: () => () => {},
+      onNavState(fn) {
+        navListeners.add(fn);
+        return () => navListeners.delete(fn);
+      },
+      onPopupOpen(fn) {
+        popupOpenListeners.add(fn);
+        return () => popupOpenListeners.delete(fn);
+      },
+      onPopupClosed(fn) {
+        popupClosedListeners.add(fn);
+        return () => popupClosedListeners.delete(fn);
+      },
+      onViewFocus(fn) {
+        viewFocusListeners.add(fn);
+        return () => viewFocusListeners.delete(fn);
+      },
+      onShortcut(fn) {
+        shortcutListeners.add(fn);
+        return () => shortcutListeners.delete(fn);
+      },
+    },
+    profiles: {
+      available: true,
+      canDeletePartition: true,
+      async deletePartition(profileId) {
+        fake.profileDeletes.push(profileId);
+        return true;
+      },
+      async syncProfiles() {
+        fake.profileSyncs++;
+        return { ok: true, profiles: [] };
+      },
+    },
+    vscode: {
+      available: true,
+      async open(opts) {
+        fake.vscodeOpens.push(opts);
+        return true;
+      },
+      place(viewId, rect) {
+        fake.vscodePlaces.push({ viewId, rect });
+      },
+      destroy(viewId) {
+        fake.vscodeDestroys.push(viewId);
+      },
+      focus(viewId) {
+        fake.vscodeFocuses.push(viewId);
+      },
+      async reparent() {
+        return false;
+      },
+      onFocus(fn) {
+        vscodeFocusListeners.add(fn);
+        return () => vscodeFocusListeners.delete(fn);
+      },
+    },
+  };
+
+  return fake;
 }
 
 export interface Harness {
@@ -77,15 +324,27 @@ function Host() {
 }
 
 /** Machine a (an ssh machine called Box) whose only tab, after a
- * terminal's, is a browser pane with these fields; rendered. The view is
- * one found in the layout, which the user did not ask for in this page;
- * with `asked` the user did (as after typing its port), so the pane makes
- * its forward. */
-export async function mountPane(fields: Record<string, unknown>, opts: { asked?: boolean } = {}): Promise<Harness> {
+ * terminal's, is a browser pane with these fields; rendered. */
+export async function mountPane(
+  fields: Record<string, unknown>,
+  opts: { asked?: boolean; webApps?: { apps?: WebApp[]; profiles?: WebProfile[] } } = {},
+): Promise<Harness> {
   resetFrames();
   resetGrants();
+  if (opts.webApps) {
+    useWebApps.setState({
+      apps: opts.webApps.apps ?? [],
+      profiles: opts.webApps.profiles ?? [],
+      rev: 1,
+      loaded: true,
+      deletedProfiles: {},
+    });
+  } else {
+    resetWebApps();
+  }
+  resetNativeViews();
   if (opts.asked && typeof fields.m === 'string' && typeof fields.port === 'number') grantForward(fields.m, fields.port);
-  useForwards.setState({ forwards: [], available: undefined });
+  useForwards.setState({ forwards: [], available: undefined, rev: 0 });
   definePlugins([browserPlugin]);
   const hub = new FakeHub();
   hub.machine('a', [FakeHub.term('s1')], {
@@ -127,6 +386,7 @@ export async function mountPane(fields: Record<string, unknown>, opts: { asked?:
     unmount() {
       act(() => root.unmount());
       host.remove();
+      resetNativeViews();
     },
   };
 }

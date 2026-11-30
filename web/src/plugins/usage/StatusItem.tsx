@@ -238,7 +238,7 @@ export function UsageStatusItem() {
         <span>{label}</span>
       </button>
       {open && (
-        <div ref={card} id={id} className="gui-menu usage-hover" role="tooltip">
+        <div ref={card} id={id} className="gui-menu usage-hover" data-float="" role="tooltip">
           {rows.map(({ account: a, window: w }) => (
             <AccountLine
               key={a.key}

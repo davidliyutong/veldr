@@ -53,7 +53,7 @@ export function FindBar({ m, terminal }: { m: string; terminal: string }) {
 
   const none = !!st.query && st.total === 0;
   return (
-    <div className="find-bar" role="search" aria-label={t('find.label')} onMouseDown={(e) => e.stopPropagation()}>
+    <div className="find-bar" data-float="" role="search" aria-label={t('find.label')} onMouseDown={(e) => e.stopPropagation()}>
       <div className={`find-field ${none ? 'none' : ''}`}>
         <input
           ref={input}

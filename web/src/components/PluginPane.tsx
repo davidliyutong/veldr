@@ -171,3 +171,19 @@ export function LeafIcon({ m, leaf, className }: { m: string; leaf: L.Leaf; clas
   }
   return <Eye className={className} />;
 }
+
+/** Optional colored dot on a plugin pane's tab header (`PaneViewDef.useTabIndicator`). */
+export function TabIndicatorMark({ m, view }: { m: string; view: L.PluginView }) {
+  usePluginList((s) => s.list);
+  const { def, on } = paneView(view.plugin, view.kind);
+  const use = on ? def?.useTabIndicator : undefined;
+  return use ? <TabIndicatorInner key={`${view.plugin}:${view.kind}`} useIndicator={() => use(m, view)} /> : null;
+}
+
+function TabIndicatorInner({ useIndicator }: { useIndicator(): { color: string; title?: string } | undefined }) {
+  const ind = useIndicator();
+  if (!ind) return null;
+  return (
+    <span className="tab-profile-dot" style={{ backgroundColor: ind.color }} title={ind.title} data-profile-color={ind.color} aria-hidden />
+  );
+}

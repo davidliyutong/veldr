@@ -39,7 +39,7 @@ export function Dialogs() {
 function Frame({ title, onCancel, children }: { title: string; onCancel(): void; children: React.ReactNode }) {
   useClosable(onCancel);
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
+    <div className="modal-backdrop" data-float="" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
       <div
         className="modal dialog"
         role="dialog"

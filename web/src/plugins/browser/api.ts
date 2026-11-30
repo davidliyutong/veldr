@@ -1,13 +1,29 @@
 // The browser plugin's requests to the hub (backend/features/browser): port
-// forwards, and the machine's listening ports; and the rules for addresses:
-// what the address field takes, and where a page is loaded from.
+// forwards, and the machine's listening ports (with lazy protocol probing);
+// and the rules for addresses: what the address field takes, and where a page
+// is loaded from.
 import { create } from 'zustand';
 import { hasMessage, t } from '../../i18n';
 import { actions, current } from '../../actions';
 import { useStore } from '../../state/store';
-import { hostCaps } from '../../host';
+import { hostCaps, type BrowserPopupOpen } from '../../host';
+import * as L from '../../term/layout';
 import { answer, failureOf, jsonInit, PluginError } from '../../lib/pluginApi';
 import { isLoopbackName, isOwnAddress } from '../../lib/webUrl';
+import {
+  bindPopupView,
+  clearForwardStopped,
+  frameKey,
+  frameKeyOfNativeViewId,
+  markForwardStopped,
+  unloadForward,
+  updateForwardLocal,
+  useFrames,
+} from './frames';
+
+export type ForwardMode = 'auto' | 'manual';
+
+export type PortProtocol = 'http' | 'https' | 'other' | 'unknown';
 
 /** A port of a machine reachable on the hub's host: Port on machine M is
  * on the loopback port Local there. */
@@ -17,15 +33,24 @@ export interface Forward {
   local: number;
   created: string;
   connections: number;
+  mode?: ForwardMode;
+  label?: string;
 }
 
 export interface ListeningPort {
   port: number;
   process?: string;
+  protocol?: PortProtocol;
+}
+
+export interface ForwardChangeInput {
+  local?: number;
+  label?: string | null;
+  mode?: ForwardMode;
 }
 
 /** A failure with the code the hub gave (forward_local_only, offline,
- * too_many, local_machine, ...) or `network` when it did not answer. */
+ * too_many, local_machine, port_in_use, ...) or `network` when it did not answer. */
 export class BrowserError extends PluginError {
   constructor(code: string, message: string) {
     super(code, message);
@@ -52,13 +77,17 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
 const forwardsUrl = (m: string) => `/api/m/${encodeURIComponent(m)}/p/browser/forwards`;
 
 export const browserApi = {
-  forwards: () => send<{ forwards: Forward[]; available: boolean }>('/api/p/browser/forwards', { cache: 'no-store' }),
+  forwards: () => send<{ forwards: Forward[]; available: boolean; rev?: number }>('/api/p/browser/forwards', { cache: 'no-store' }),
   /** Makes or finds the forward of a machine's port; it counts as a use. */
-  ensure: (m: string, port: number) => send<Forward>(forwardsUrl(m), jsonInit('POST', { port })),
+  ensure: (m: string, port: number, opts?: ForwardChangeInput) => send<Forward>(forwardsUrl(m), jsonInit('POST', { port, ...opts })),
+  /** Creates or updates a forward (strict local port bind returns 409 port_in_use). */
+  set: (m: string, port: number, opts: ForwardChangeInput) => send<Forward>(`${forwardsUrl(m)}/${port}`, jsonInit('PUT', opts)),
   stop: (m: string, port: number) => send<{ ok: boolean }>(`${forwardsUrl(m)}/${port}`, { method: 'DELETE' }),
-  listening: (m: string, signal?: AbortSignal) =>
+  /** Lists TCP listening ports on machine `m`. Pass `probe = true` to include
+   * detected protocol (`?probe=1`, lazily invoked when the Ports menu opens). */
+  listening: (m: string, signal?: AbortSignal, probe = false) =>
     send<{ ports: ListeningPort[] }>(
-      `/api/m/${encodeURIComponent(m)}/p/browser/listening`,
+      `/api/m/${encodeURIComponent(m)}/p/browser/listening${probe ? '?probe=1' : ''}`,
       signal ? { cache: 'no-store', signal } : { cache: 'no-store' },
     ).then((r) => r.ports ?? []),
 };
@@ -66,7 +95,10 @@ export const browserApi = {
 /** The forwards the hub has and whether this client can use them (it is
  * on the hub's own computer); `available` is unknown until the hub
  * answers. */
-export const useForwards = create<{ forwards: Forward[]; available?: boolean }>(() => ({ forwards: [] }));
+export const useForwards = create<{ forwards: Forward[]; available?: boolean; rev: number }>(() => ({
+  forwards: [],
+  rev: 0,
+}));
 
 let loading: Promise<boolean> | undefined;
 
@@ -77,7 +109,16 @@ export function loadForwards(): Promise<boolean> {
     .forwards()
     .then(
       (r) => {
-        useForwards.setState({ forwards: r.forwards ?? [], available: !!r.available });
+        const forwards = r.forwards ?? [];
+        useForwards.setState((s) => ({
+          forwards,
+          available: !!r.available,
+          rev: typeof r.rev === 'number' ? r.rev : s.rev,
+        }));
+        for (const f of forwards) {
+          clearForwardStopped(f.m, f.port);
+          updateForwardLocal(f.m, f.port, f.local);
+        }
         return !!r.available;
       },
       () => false,
@@ -94,27 +135,56 @@ export async function forwardsAvailable(): Promise<boolean> {
   return useForwards.getState().available ?? (await loadForwards());
 }
 
-/** Records a forward made or found. */
+/** Records a forward made or updated. */
 export function noteForward(f: Forward) {
+  clearForwardStopped(f.m, f.port);
   useForwards.setState((s) => ({ forwards: [...s.forwards.filter((x) => !(x.m === f.m && x.port === f.port)), f] }));
+  updateForwardLocal(f.m, f.port, f.local);
+}
+
+/** Handles hub broadcasts `{ t: 'forwards', rev, stopped? }` for the browser plugin.
+ * Revokes client grants for any explicitly `stopped` forward, marks affected tabs
+ * stopped so they show "Re-forward" and never auto-rebuild via keepalive, then
+ * refreshes the forwards table. */
+export function browserMessage(_m: string, data: unknown): void {
+  if (!data || typeof data !== 'object') return;
+  const msg = data as { t?: unknown; rev?: unknown; stopped?: unknown };
+  if (msg.t !== 'forwards') return;
+  if (Array.isArray(msg.stopped)) {
+    for (const item of msg.stopped) {
+      if (!item || typeof item !== 'object') continue;
+      const fm = (item as { m?: unknown }).m;
+      const fp = (item as { port?: unknown }).port;
+      if (typeof fm === 'string' && typeof fp === 'number') {
+        revokeForward(fm, fp);
+        markForwardStopped(fm, fp);
+        unloadForward(fm, fp);
+      }
+    }
+  }
+  if (typeof msg.rev === 'number') {
+    const rev = msg.rev;
+    useForwards.setState((s) => (rev > s.rev ? { rev } : s));
+  }
+  void loadForwards();
 }
 
 // Which forwards this page may make. A forward leads into a machine, so it
 // is made only for a port the user asked for in this page: typed into a
-// pane's address field or chosen in its Ports, a link Cmd/Ctrl-clicked in
-// a terminal, or confirmed in a pane that asked (Forward and open). A view
-// found in the layout, which every client and every script of the page
-// writes, a popup of a page shown in a pane and a link clicked in a
-// document (its text may hide where it leads) are no such request: for
-// those a pane uses a forward that exists, or asks.
+// pane's address field or chosen in its Ports, added in the Port Forwards
+// panel, a link Cmd/Ctrl-clicked in a terminal, or confirmed in a pane that
+// asked (Forward and open / Re-forward). A view found in the layout, a popup
+// of a page shown in a pane and a link clicked in a document are no such
+// request: for those a pane uses a forward that exists, or asks.
 
 const granted = new Set<string>();
 const grantKey = (m: string, port: number) => `${m}|${port}`;
 
 /** The user asked, in this page, for the port of machine m: its forward
- * may be made, and made again when it ended, until the page is left. */
+ * may be made, and made again when it ended, until stopped or the page is left. */
 export function grantForward(m: string, port: number) {
   granted.add(grantKey(m, port));
+  clearForwardStopped(m, port);
 }
 
 /** Whether the user asked for the port of machine m in this page. */
@@ -122,8 +192,8 @@ export function forwardGranted(m: string, port: number): boolean {
   return granted.has(grantKey(m, port));
 }
 
-/** The user stopped the forward: a pane that shows the port asks before
- * it is made again. */
+/** The user (or hub broadcast) stopped the forward: a pane that shows the port
+ * asks / shows Re-forward before it is made again. */
 export function revokeForward(m: string, port: number) {
   granted.delete(grantKey(m, port));
 }
@@ -137,15 +207,20 @@ export function resetGrants() {
  * The forward of a machine's port for a pane that shows it, a use of it:
  * made or found when the user asked for the port in this page
  * (forwardGranted); else only found, when the hub's list has it, and
- * undefined when it has not: the pane asks the user. Fails as the hub's
- * requests do, and with forward_local_only, without asking for a forward,
- * when the hub says this client can use none.
+ * undefined when it has not: the pane asks the user (or shows Re-forward if
+ * explicitly stopped). Fails as the hub's requests do, and with
+ * forward_local_only, without asking for a forward, when the hub says this
+ * client can use none.
  */
 export async function attachForward(m: string, port: number): Promise<Forward | undefined> {
   if (!forwardGranted(m, port)) {
     const r = await browserApi.forwards();
     const forwards = r.forwards ?? [];
-    useForwards.setState({ forwards, available: !!r.available });
+    useForwards.setState((s) => ({
+      forwards,
+      available: !!r.available,
+      rev: typeof r.rev === 'number' ? r.rev : s.rev,
+    }));
     if (!r.available) throw new BrowserError('forward_local_only', '');
     if (!forwards.some((f) => f.m === m && f.port === port)) return undefined;
   }
@@ -155,10 +230,10 @@ export async function attachForward(m: string, port: number): Promise<Forward | 
 }
 
 /** The text of a failure for the user. */
-export function errorText(e: unknown, machine = ''): string {
+export function errorText(e: unknown, machine = '', port?: number): string {
   if (e instanceof BrowserError) {
     const key = `browser.error.${e.code}`;
-    if (hasMessage(key)) return t(key, { machine, error: e.message });
+    if (hasMessage(key)) return t(key, { machine, port: port ?? '', error: e.message });
     return t('browser.error.failed', { error: e.message || e.code });
   }
   return t('browser.error.failed', { error: e instanceof Error ? e.message : String(e) });
@@ -180,15 +255,16 @@ const belowLocalhost = (host: string): boolean => host.toLowerCase().endsWith('.
  * or undefined when the UI cannot safely frame one. In a browser, cookies
  * ignore ports, so a page on the UI's host name would share its cookies: a
  * forwarded page loads from the other loopback name (the CSP allows frames
- * from these two names only). The desktop app renders panes in an isolated
- * <webview> partition (persist:browser) and serves the UI from
- * https://<slug>.localhost, so localhost is always safe and preferred.
+ * from these two names only). The desktop app renders panes in isolated native
+ * WebContentsView partitions (`persist:browser` / `persist:profile-*`) and
+ * serves the UI from `https://<slug>.localhost`, so localhost is always safe
+ * and preferred.
  */
 export function otherHost(
   uiHost: string = globalThis.location?.hostname ?? '',
-  webview: boolean = hostCaps().browser,
+  embedded: boolean = hostCaps().browser,
 ): 'localhost' | '127.0.0.1' | undefined {
-  if (webview) return 'localhost';
+  if (embedded) return 'localhost';
   const h = uiHost.toLowerCase();
   if (h === '127.0.0.1') return 'localhost';
   if (h === 'localhost') return '127.0.0.1';
@@ -213,15 +289,7 @@ const REFUSED = /^(?:javascript|data|file|blob|about|vbscript|view-source|chrome
  * Reads an address as typed: a bare port (`3000`), `localhost:3000/docs`,
  * a host without a scheme (http:// for loopback names and the names below
  * localhost, https:// for any other), or a full address; only http and
- * https are taken. A loopback name other than localhost (127.0.0.1, [::1],
- * 0.0.0.0) is written as localhost: for a machine it means that machine's
- * own. The hub's own address, under any loopback name, is no page for a
- * pane (isOwnAddress): the UI is not shown inside itself, where a page of a
- * pane could send it. With theirs the address is a machine's own (a pane of
- * a remote machine, a view shown through a forward): its loopback is that
- * machine's, where the hub's port number is some other program's, and a
- * name below localhost (app.localhost) is that loopback too. Of this
- * computer such a name stays as written, a page a webview loads itself.
+ * https are taken.
  */
 export function parseAddress(input: string, theirs = false): Parsed {
   const s = input.trim();
@@ -249,8 +317,6 @@ export function parseAddress(input: string, theirs = false): Parsed {
   const loopback = isLoopbackHost(u.hostname) || (theirs && belowLocalhost(u.hostname));
   const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
   if (loopback && u.hostname !== 'localhost') u.hostname = 'localhost';
-  // As it is written now: 0.0.0.0 with the hub's port is the hub too. A
-  // machine's own loopback is another computer's, whatever its port.
   if (!(theirs && loopback) && isOwnAddress(u)) return { kind: 'refused', own: true };
   return { kind: 'page', url: u.href, loopback, port };
 }
@@ -261,11 +327,9 @@ function rest(url: URL): string {
 }
 
 /** The address a frame loads for a page of a machine's port shown through
- * the forward on local port `local`: on the other loopback name than the
- * UI's in a browser (the CSP allows no more), or localhost in the desktop
- * app's isolated webview partition. Undefined on any other host. */
-export function forwardedSrc(url: string, local: number, uiHost?: string, webview?: boolean): string | undefined {
-  const host = otherHost(uiHost, webview);
+ * the forward on local port `local`. */
+export function forwardedSrc(url: string, local: number, uiHost?: string, embedded?: boolean): string | undefined {
+  const host = otherHost(uiHost, embedded);
   if (!host) return undefined;
   try {
     return `http://${host}:${local}${rest(new URL(url))}`;
@@ -274,11 +338,9 @@ export function forwardedSrc(url: string, local: number, uiHost?: string, webvie
   }
 }
 
-/** The address a frame loads for a loopback page of this computer (no
- * forward): the same port on the other loopback name than the UI's in a
- * browser, or localhost in the desktop app. */
-export function loopbackSrc(url: string, uiHost?: string, webview?: boolean): string | undefined {
-  const host = otherHost(uiHost, webview);
+/** The address a frame loads for a loopback page of this computer (no forward). */
+export function loopbackSrc(url: string, uiHost?: string, embedded?: boolean): string | undefined {
+  const host = otherHost(uiHost, embedded);
   if (!host) return undefined;
   try {
     const u = new URL(url);
@@ -303,7 +365,7 @@ export function meantUrl(real: string, port: number, local: number): string | un
 
 /** Where a page may be shown: in the frame, or only outside the app. A
  * browser frames loopback addresses only (the page's CSP); the desktop
- * app's webview takes any http or https address. */
+ * app's native browser view takes any http or https address. */
 export function canFrame(url: string, theirs = false): boolean {
   const p = parseAddress(url, theirs);
   return p.kind === 'page' && (p.loopback || hostCaps().browser);
@@ -324,16 +386,12 @@ export function isRemote(m: string): boolean {
   return useStore.getState().machines[m]?.kind === 'ssh';
 }
 
-/** The view fields of the page at an address in a pane of machine m: on a
- * remote machine a loopback address is that machine's port (shown through
- * a forward); anywhere else the address is its own. Undefined for what is
- * no address of a page. */
+/** The view fields of the page at an address in a pane of machine m. */
 export function pageView(m: string, input: string): { url: string; m?: string; port?: number } | undefined {
   const remote = isRemote(m);
   const p = parseAddress(input, remote);
   if (p.kind !== 'page') return undefined;
   if (!p.loopback || !remote) return { url: p.url };
-  // The forward carries bytes: the page loads over http (the frame's CSP).
   return { url: `http://localhost:${p.port}${rest(new URL(p.url))}`, m, port: p.port };
 }
 
@@ -341,64 +399,96 @@ export function pageView(m: string, input: string): { url: string; m?: string; p
  * address a pane can show, or every address outside the app. */
 export type LinkMode = 'loopback' | 'all' | 'external';
 
-/** The mode a setting's value names; any other value (none, or one of an
- * earlier version) is the default. */
+/** The mode a setting's value names; any other value is the default. */
 export const linkMode = (v: unknown): LinkMode => (v === 'all' || v === 'external' ? v : 'loopback');
 
-/**
- * Where a web address the user clicked in a text of machine m (a
- * terminal's output, a document) opens: `pane`, a browser pane in a new
- * tab; `forward`, a pane of m's port, when this client can use forwards
- * (else outside); `outside`, the browser outside the app (the system's, in
- * the desktop app). An address of a computer's loopback opens in a pane: a
- * remote machine's through its forward, this computer's when the UI is on a
- * loopback host (one with a name below localhost in the desktop app only,
- * whose webview loads it as written). Any other address, another
- * computer's, opens outside; with `all`, in a pane where one shows it (the
- * desktop app's webview shows any).
- */
+/** Where a web address the user clicked in a text of machine m opens. */
 export function linkPlace(m: string, url: string, mode: LinkMode): 'pane' | 'forward' | 'outside' {
   if (mode === 'external') return 'outside';
   const remote = isRemote(m);
   const p = parseAddress(url, remote);
   if (p.kind !== 'page') return 'outside';
-  const webview = hostCaps().browser;
+  const embedded = hostCaps().browser;
   if (p.loopback) return remote ? 'forward' : otherHost() ? 'pane' : 'outside';
-  if (isLoopbackName(new URL(p.url).hostname)) return !remote && webview ? 'pane' : 'outside';
-  return mode === 'all' && webview ? 'pane' : 'outside';
+  if (isLoopbackName(new URL(p.url).hostname)) return !remote && embedded ? 'pane' : 'outside';
+  return mode === 'all' && embedded ? 'pane' : 'outside';
 }
 
-/** Opens a browser pane in a new tab of machine m: empty, or at an
- * address (see pageView). Its callers act for the user (a link
- * Cmd/Ctrl-clicked in a terminal, whose tooltip names it, the new-tab
- * menu, a command), so a port of the machine it leads to is one the user
- * asked for. With ask, the address is one the user did not see whole (a
- * document's link, whose text may hide it): the port is not granted, and
- * the pane uses the forward that exists or asks before it makes one, as
- * for a view found in the layout. Returns the pane's key. */
-export async function openBrowserTab(m: string, input = '', opts: { ask?: boolean } = {}): Promise<string | undefined> {
+/** Opens a browser pane in a new tab of machine m: empty, or at an address. */
+export async function openBrowserTab(m: string, input = '', opts: { ask?: boolean; profile?: string } = {}): Promise<string | undefined> {
   const fields = input ? pageView(m, input) : { url: '' };
   if (!fields) return undefined;
   if (fields.m && fields.port && !opts.ask) grantForward(fields.m, fields.port);
-  return actions.openView(m, { plugin: 'browser', kind: 'page', ...fields }, { tab: true });
+  const view: { plugin: string; kind: string } & Record<string, unknown> = {
+    plugin: 'browser',
+    kind: 'page',
+    ...fields,
+    ...(opts.profile ? { profile: opts.profile } : {}),
+  };
+  return actions.openView(m, view, { tab: true });
 }
 
-/** Opens a popup's address (a webview's) as a browser tab. A page asked
- * for it, not the user, so it leads into no machine by itself: an address
- * on the local port of a forward that exists is that forward's machine and
- * port, in a tab of that machine, which uses the forward and does not make
- * it again once it ended; any other address is its own, a loopback one this
- * computer's, in a tab of the machine shown. What is no http(s) page opens
- * nothing. */
-export async function openPopup(url: string) {
+/** Opens a legacy popup URL as a new browser tab without granting a forward. */
+export async function openPopup(url: string, profile?: string) {
   const m = current()?.m;
   if (!m) return;
   for (const f of useForwards.getState().forwards) {
     const meant = meantUrl(url, f.port, f.local);
-    if (meant)
-      return void (await actions.openView(f.m, { plugin: 'browser', kind: 'page', url: meant, m: f.m, port: f.port }, { tab: true }));
+    if (meant) {
+      return void (await actions.openView(
+        f.m,
+        { plugin: 'browser', kind: 'page', url: meant, m: f.m, port: f.port, ...(profile ? { profile } : {}) },
+        { tab: true },
+      ));
+    }
   }
   const p = parseAddress(url);
   if (p.kind !== 'page') return;
-  await actions.openView(m, { plugin: 'browser', kind: 'page', url: p.url }, { tab: true });
+  await actions.openView(m, { plugin: 'browser', kind: 'page', url: p.url, ...(profile ? { profile } : {}) }, { tab: true });
+}
+
+/** Opens a native `window.open` popup (pre-created by `desktop/src/browserHost.ts`
+ * with `outlivesOpener: true`) as a Browser tab in the same window, inheriting
+ * the opener's profile and never granting a forward. */
+export async function openNativePopup(popup: BrowserPopupOpen): Promise<string | undefined> {
+  const openerKey = frameKeyOfNativeViewId(popup.openerViewId);
+  const openerFrame = useFrames.getState().frames[openerKey];
+  const targetM = openerFrame?.m ?? current()?.m;
+  if (!targetM) return undefined;
+
+  // Match existing forward without granting a new one.
+  for (const f of useForwards.getState().forwards) {
+    const meant = meantUrl(popup.url, f.port, f.local);
+    if (meant) {
+      const id = L.newId();
+      bindPopupView(frameKey(f.m, id), popup.viewId, popup.openerViewId);
+      return actions.openView(
+        f.m,
+        {
+          plugin: 'browser',
+          kind: 'page',
+          url: meant,
+          m: f.m,
+          port: f.port,
+          ...(popup.profile ? { profile: popup.profile } : {}),
+        },
+        { tab: true, id },
+      );
+    }
+  }
+
+  const p = parseAddress(popup.url);
+  if (p.kind !== 'page') return undefined;
+  const id = L.newId();
+  bindPopupView(frameKey(targetM, id), popup.viewId, popup.openerViewId);
+  return actions.openView(
+    targetM,
+    {
+      plugin: 'browser',
+      kind: 'page',
+      url: p.url,
+      ...(popup.profile ? { profile: popup.profile } : {}),
+    },
+    { tab: true, id },
+  );
 }

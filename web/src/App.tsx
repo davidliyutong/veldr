@@ -51,6 +51,8 @@ import './plugins';
 import './commands';
 import { actions, current, workspaceTitle } from './actions';
 import { initMainWindowSync } from './detachedWindow';
+import { hostCaps } from './host';
+import { loadWebApps } from './plugins/browser/webApps';
 import { noteFocus } from './paneHistory';
 import { followSwipe } from './swipe';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from './bootstrap';
@@ -149,6 +151,7 @@ export function App() {
     // Ensure initial settings, keybindings and config fetches are in flight
     // (no-op when main.tsx already kicked them off in parallel).
     const boot = startBootstrap();
+    if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
     conn.start({
       onMachines: (list) => s.setMachines(list),
@@ -165,6 +168,7 @@ export function App() {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
+            if (hostCaps().webApps) void loadWebApps();
           } else {
             // Retry only any initial bootstrap request that failed transiently.
             void retryFailedBootstrap(boot);
@@ -191,6 +195,9 @@ export function App() {
         });
       },
       onPlugin: (plugin, m, data) => pluginMessage(plugin, m, data),
+      onWebApps: () => {
+        if (hostCaps().webApps) void loadWebApps();
+      },
     });
     const offTerms = followTerms();
     const offDesktop = initDesktop();
@@ -266,7 +273,7 @@ export function App() {
     >
       {sidebarOpen && <Sidebar />}
       {/* On a narrow screen the sidebar lies over the panes: a press beside it closes it. */}
-      {sidebarOpen && <div className="sidebar-backdrop" onClick={() => actions.toggleSidebar()} />}
+      {sidebarOpen && <div className="sidebar-backdrop" data-float="" onClick={() => actions.toggleSidebar()} />}
       <Workspace />
       <CodeLayer />
       {browserOn && (
@@ -302,7 +309,7 @@ export function App() {
         {toasts
           .filter((toast) => toast.position !== 'bottom-left')
           .map((toast) => (
-            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
+            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
               {toast.kind === 'error' && <CircleAlert />}
               {toast.kind === 'warning' && <TriangleAlert />}
               <span>{toast.msg}</span>
@@ -325,7 +332,7 @@ export function App() {
           {toasts
             .filter((toast) => toast.position === 'bottom-left')
             .map((toast) => (
-              <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
+              <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
                 {toast.kind === 'error' && <CircleAlert />}
                 {toast.kind === 'warning' && <TriangleAlert />}
                 <span>{toast.msg}</span>

@@ -1809,6 +1809,7 @@ export const Composer = memo(function Composer({
           <div
             ref={filePopRef}
             className="conv-file-picker-popover"
+            data-float=""
             style={
               filePickerPlace
                 ? {

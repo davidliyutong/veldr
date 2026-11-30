@@ -316,6 +316,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
   const drawer = batch.open ? (
     <div
       className="ai-overlay-backdrop"
+      data-float=""
       role="dialog"
       aria-modal="false"
       aria-label={t('ai.review.batchTitle')}

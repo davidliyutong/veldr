@@ -8,7 +8,17 @@ import { statusRank, type AgentStatus } from '../lib/machine';
 import { builtinDefaults, setSetting, useSettings, type Client, type Section } from '../settings';
 import type { NotificationTarget } from '../host';
 import type { PluginView } from '../term/layout';
-import type { CommandDef, NewTabItem, PaletteItem, PanelDef, PaneViewDef, PluginDef, TerminalHeaderProps, UnopenedAgent } from './api';
+import type {
+  CommandDef,
+  NewTabItem,
+  PaletteItem,
+  PanelDef,
+  PaneViewDef,
+  PluginDef,
+  SidebarSectionDef,
+  TerminalHeaderProps,
+  UnopenedAgent,
+} from './api';
 
 let plugins: PluginDef[] = [];
 const pluginLoaders = new Map<string, () => Promise<PluginDef>>();
@@ -180,6 +190,11 @@ export const activePanels = (): PanelDef[] => activePlugins().flatMap((p) => p.p
 
 export function usePanels(): PanelDef[] {
   return useActivePlugins().flatMap((p) => p.panels ?? []);
+}
+
+/** Left-sidebar sections registered by active plugins. */
+export function useSidebarSections(): Array<{ plugin: PluginDef; section: SidebarSectionDef }> {
+  return useActivePlugins().flatMap((plugin) => (plugin.sidebar ?? []).map((section) => ({ plugin, section })));
 }
 
 /** The kind of pane that shows a panel of the right sidebar, which every

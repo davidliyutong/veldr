@@ -118,7 +118,7 @@ export function AddMachineDialog() {
   const enter = (e: React.KeyboardEvent) => e.key === 'Enter' && !sending && void add();
   const title = t('addMachine.title');
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>
+    <div className="modal-backdrop" data-float="" onMouseDown={(e) => e.target === e.currentTarget && close()}>
       <div className="modal dialog" role="dialog" aria-label={title}>
         <div className="modal-head">
           <span className="modal-title">{title}</span>

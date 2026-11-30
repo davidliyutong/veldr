@@ -1,27 +1,28 @@
-// The browser pane ({view: {plugin: 'browser', kind: 'page', url, m?,
-// port?}}): a toolbar (back, forward, reload, the address, the machine and
-// port of a forwarded page, Ports, open outside) over a body in which the
-// layer places the page's frame (BrowserLayer.tsx, frames.ts). With m and
-// port the page is that machine's port, shown through a port forward that
-// is there before the page loads and stays in use while the pane is
-// mounted; without them the frame loads the address itself. `url` is the
-// address as the user means it (http://localhost:3000/docs), also while the
-// frame is on the local port of a forward.
+// The browser pane ({view: {plugin: 'browser', kind: 'page', ...}}):
+//   - Dev page: { plugin: 'browser', kind: 'page', id, url, m?, port?, profile? }
+//   - Web App:  { plugin: 'browser', kind: 'page', id, app, profile? }
+//     (App tabs NEVER persist `url` or `title` into the layout.)
 //
-// The view is the layout's, which every client and every script of the
-// page can write, and a forward leads into a machine: the pane makes one
-// only for a port the user asked for in this page (api.ts grantForward:
-// this toolbar, Ports, a link clicked, Forward and open below). For any
-// other view it uses the forward when it exists and asks when it does not,
-// and it takes m only when it is the machine of its own layout.
-//
-// An iframe gives no word of where its page goes: back and forward go over
-// the addresses loaded from this toolbar, and the address field shows the
-// last one. A webview (the desktop app) follows its page, and the view's
-// url follows it, so that a reload of the app comes back to it.
+// Blank tabs show a calm prompt and focus the address bar (no eager port scan).
+// The Ports menu lazily probes `GET /listening?probe=1` only when opened,
+// putting http(s) ports first, collapsing other ports, and offering
+// "Manage forwards…" in its footer. The toolbar uses CSS container queries to
+// collapse the machine:port chip and external-open button into "⋯" when narrow.
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
-import { ArrowLeft, ArrowRight, ExternalLink, Network, RotateCw, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  MoreHorizontal,
+  Network,
+  RotateCw,
+  Terminal,
+  X,
+} from 'lucide-react';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
@@ -40,17 +41,36 @@ import {
   grantForward,
   hostPort,
   isRemote,
-  loadForwards,
   loopbackSrc,
   otherHost,
   pageView,
   parseAddress,
-  revokeForward,
-  useForwards,
   type ListeningPort,
 } from './api';
-import { clearPage, frameKey, reloadPage, showPage, stepPage, unloadForward, useFrames, type LoadFailure } from './frames';
+import {
+  clearPage,
+  forwardKey,
+  frameKey,
+  openDevTools,
+  registerAddressFocus,
+  reloadPage,
+  showPage,
+  stepPage,
+  stopPage,
+  useFrames,
+  type LoadFailure,
+} from './frames';
 import { BrowserSlot } from './BrowserLayer';
+import {
+  effectiveProfileId,
+  isAppView,
+  profileFieldForView,
+  resolveApp,
+  resolveProfile,
+  useWebApps,
+  WEBAPPS_PAGE,
+  type WebProfile,
+} from './webApps';
 
 type Status =
   | { s: 'start' }
@@ -63,70 +83,150 @@ type Status =
   /** A machine's port that is not forwarded and that the user did not ask
    * for in this page: the pane asks before it makes the forward. */
   | { s: 'ask' }
+  /** A machine's forward was explicitly stopped: show Re-forward button. */
+  | { s: 'stopped' }
+  /** App tab opened in a non-desktop browser client. */
+  | { s: 'desktopOnlyApp' }
+  /** Unknown Web App ID not defined on this host. */
+  | { s: 'unknownApp'; appId: string }
+  /** Profile was deleted and its session partition removed. */
+  | { s: 'deletedProfile'; profileId: string }
+  /** Profile ID not found in local definitions. */
+  | { s: 'unknownProfile'; profileId: string }
   | { s: 'error'; code: string; text: string };
 
 /** The code of the failure of a view that names another machine than its
  * layout's; nothing is retried for it. */
 const OTHER_MACHINE = 'other_machine';
 
-/** Fields of a view that say where its page is. */
-type Fields = { url: string; m?: string; port?: number; title?: string };
+/** Fields of a dev page view that say where its page is. */
+type DevFields = { url?: string; m?: string; port?: number; title?: string; profile?: string; app?: string };
 
 const outside = (url: string) => void window.open(url, '_blank', 'noopener,noreferrer');
 
 export function BrowserPane({ m, pane, view }: PaneViewProps) {
-  const url = typeof view.url === 'string' ? view.url : '';
-  const vm = typeof view.m === 'string' ? view.m : undefined;
-  const port = typeof view.port === 'number' ? view.port : undefined;
+  const appId = typeof view.app === 'string' && view.app ? view.app : undefined;
+  const appTab = isAppView(view);
+  const viewUrl = typeof view.url === 'string' ? view.url : '';
+  const vm = appTab ? undefined : typeof view.m === 'string' ? view.m : undefined;
+  const port = appTab ? undefined : typeof view.port === 'number' ? view.port : undefined;
   const k = frameKey(m, view.id);
+
   const label = useStore((s) => s.machines[vm ?? m]?.label ?? vm ?? m);
   const page = useFrames((s) => s.pages[k]);
   const nav = useFrames((s) => s.nav[k]);
   const retries = useFrames((s) => s.retries[k] ?? 0);
+  const viewError = useFrames((s) => s.viewErrors[k]);
+  const stoppedForward = useFrames((s) => (vm && port !== undefined ? !!s.stoppedForwards[forwardKey(vm, port)] : false));
+
+  const apps = useWebApps((s) => s.apps);
+  const profiles = useWebApps((s) => s.profiles);
+  const webAppsLoaded = useWebApps((s) => s.loaded);
+  const deletedProfiles = useWebApps((s) => s.deletedProfiles);
+
+  const caps = hostCaps();
+  const appDef = appId ? resolveApp(appId, apps) : undefined;
+  const profileId = effectiveProfileId(view, apps);
+  const profileDef = resolveProfile(profileId, profiles);
+  const url = appTab ? (appDef?.url ?? '') : viewUrl;
+
   const [status, setStatus] = useState<Status>(() =>
     url ? (useFrames.getState().pages[k] ? { s: 'ready' } : { s: 'loading' }) : { s: 'start' },
   );
   const [attempt, setAttempt] = useState(0);
   const [note, setNote] = useState('');
 
-  const setFields = useCallback((f: Fields) => terms.mutate(m, (l) => L.setViewFields(l, pane, { ...f, m: f.m, port: f.port })), [m, pane]);
+  const setDevFields = useCallback(
+    (f: DevFields) => terms.mutate(m, (l) => L.setViewFields(l, pane, { ...f, m: f.m, port: f.port })),
+    [m, pane],
+  );
 
-  // Has the forward (a use of it), then loads the page.
+  // Resolves App/profile state, obtains any required port forward, then loads the page.
   useEffect(() => {
     let dead = false;
     const fail = (s: Status) => {
       clearPage(k);
       setStatus(s);
     };
+
+    // 1. Web App tabs in non-desktop browser client show desktop-only placeholder.
+    if (appTab && !caps.webApps) return fail({ s: 'desktopOnlyApp' });
+
+    // 2. Wait for Web Apps catalog before deciding unknown App/profile in desktop mode.
+    if (caps.webApps && (appTab || profileId) && !webAppsLoaded) {
+      setStatus({ s: 'loading' });
+      return;
+    }
+
+    // 3. Deleted or unknown profile IDs (desktop mode only; browser client runs dev pages with a note).
+    if (caps.webApps && profileId) {
+      if (deletedProfiles[profileId] || viewError === 'deleted_profile') {
+        return fail({ s: 'deletedProfile', profileId });
+      }
+      if (!profileDef || viewError === 'unknown_profile') {
+        return fail({ s: 'unknownProfile', profileId });
+      }
+    }
+
+    // 4. Unknown App ID.
+    if (appTab && !appDef) {
+      return fail({ s: 'unknownApp', appId: appId! });
+    }
+
     if (!url) return fail({ s: 'start' });
+
     // A view with a machine's port names that machine's own loopback.
     const p = parseAddress(url, !!(vm && port));
     if (p.kind !== 'page') return fail({ s: 'refused', own: p.kind === 'refused' && p.own });
+
     const cur = useFrames.getState();
-    // The frame already shows this address (the pane came back, or the
-    // webview's own navigation moved the view): only the forward's use.
-    const shown = !!cur.pages[k] && cur.nav[k]?.url === url;
+    const curPage = cur.pages[k];
+    const effectiveProfile = caps.webApps ? profileId : undefined;
+    // The frame already shows this address in the same profile (pane returned or
+    // native view's own navigation moved the dev view): keep live session.
+    const sameSession = !!curPage && curPage.profile === effectiveProfile && !!curPage.isApp === appTab;
+    const shown = sameSession && (appTab || cur.nav[k]?.url === url || curPage.url === url);
+
     const load = (src: string, forward?: { m: string; port: number; local: number }) => {
       if (shown) return setStatus({ s: 'ready' });
-      showPage(k, { src, url, forward });
+      // When switching profiles on a live page, reload the currently viewed URL
+      // in the target session rather than jumping back to the initial App URL.
+      const liveNavUrl = cur.nav[k]?.url;
+      let targetUrl = url;
+      let targetSrc = src;
+      if (curPage && curPage.profile !== effectiveProfile && liveNavUrl) {
+        if (forward) {
+          const mapped = forwardedSrc(liveNavUrl, forward.local);
+          if (mapped) {
+            targetUrl = liveNavUrl;
+            targetSrc = mapped;
+          }
+        } else {
+          const parsedLive = parseAddress(liveNavUrl, false);
+          if (parsedLive.kind === 'page') {
+            targetUrl = parsedLive.url;
+            targetSrc = parsedLive.loopback ? (loopbackSrc(parsedLive.url) ?? parsedLive.url) : parsedLive.url;
+          }
+        }
+      }
+      showPage(k, { src: targetSrc, url: targetUrl, forward, profile: effectiveProfile, isApp: appTab });
       setStatus({ s: 'ready' });
     };
+
     if (vm && port) {
-      // A port of the layout's own machine, or nothing: no request.
       if (vm !== m) return fail({ s: 'error', code: OTHER_MACHINE, text: t('browser.error.other_machine') });
       if (!otherHost()) return fail({ s: 'error', code: 'host', text: t('browser.error.host') });
       if (!shown) setStatus({ s: 'loading' });
       attachForward(vm, port).then(
         (f) => {
           if (dead) return;
-          // Not forwarded, and not asked for by the user here.
-          if (!f) return fail({ s: 'ask' });
+          if (!f) return fail(stoppedForward ? { s: 'stopped' } : { s: 'ask' });
           load(forwardedSrc(url, f.local)!, { m: vm, port, local: f.local });
         },
         (e) => {
           if (dead) return;
           const code = e instanceof BrowserError ? e.code : 'network';
-          fail({ s: 'error', code, text: errorText(e, label) });
+          fail({ s: 'error', code, text: errorText(e, label, port) });
         },
       );
     } else if (p.loopback) {
@@ -141,25 +241,45 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
     return () => {
       dead = true;
     };
-  }, [m, k, url, vm, port, label, attempt, retries]);
+  }, [
+    m,
+    k,
+    url,
+    vm,
+    port,
+    label,
+    attempt,
+    retries,
+    appTab,
+    appId,
+    appDef,
+    profileId,
+    profileDef,
+    webAppsLoaded,
+    deletedProfiles,
+    viewError,
+    stoppedForward,
+    caps.webApps,
+  ]);
 
-  // A webview's own navigation: the view's address follows (debounced).
-  const latest = useRef({ url, setFields });
-  latest.current = { url, setFields };
+  // Native browser view navigation: sync URL & title to layout for DEV PAGES ONLY.
+  // App tabs store IDs only and NEVER persist URL or title into the layout!
+  const latest = useRef({ url, appTab, viewTitle: view.title });
+  latest.current = { url, appTab, viewTitle: view.title };
   useEffect(() => {
-    if (!hostCaps().browser || !nav?.url) return;
+    if (!caps.browser || appTab || !nav?.url) return;
     const timer = setTimeout(() => {
       const cur = latest.current;
-      const title = nav.title && nav.title !== (view.title ?? undefined) ? nav.title : undefined;
+      if (cur.appTab) return;
+      const title = nav.title && nav.title !== (cur.viewTitle ?? undefined) ? nav.title : undefined;
       if (nav.url === cur.url && !title) return;
       const f = nav.url === cur.url ? {} : nav.away ? { url: nav.url, m: undefined, port: undefined } : { url: nav.url };
       terms.mutate(m, (l) => L.setViewFields(l, pane, { ...f, ...(title ? { title } : {}) }));
     }, 400);
     return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nav?.url, nav?.title, nav?.away]);
+  }, [caps.browser, appTab, m, pane, nav?.url, nav?.title, nav?.away]);
 
-  /** Loads what was typed (or chosen in Ports). */
+  /** Navigates to what was typed (or chosen in Ports). */
   const go = useCallback(
     (input: string) => {
       setNote('');
@@ -168,65 +288,105 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
       if (p.kind === 'refused') return setNote(t(p.own ? 'browser.refusedOwn' : 'browser.refused'));
       const f = pageView(m, input)!;
       if (!canFrame(f.url, !!(f.m && f.port))) {
-        // Only loopback addresses can be framed in a browser.
         outside(f.url);
-        return setFields({ url: f.url, m: undefined, port: undefined, title: undefined });
+        if (!appTab) setDevFields({ url: f.url, m: undefined, port: undefined, title: undefined });
+        return;
       }
-      // The user asked for this port of the machine, here.
       if (f.m && f.port) grantForward(f.m, f.port);
+      if (appTab) {
+        // Navigate inside the live App tab without writing URL/title to layout.
+        const effectiveProfile = caps.webApps ? profileId : undefined;
+        const src = p.loopback ? (loopbackSrc(f.url) ?? f.url) : f.url;
+        showPage(k, { src, url: f.url, profile: effectiveProfile, isApp: true });
+        return;
+      }
       const same = f.url === url && f.m === vm && f.port === port;
       if (same) return reloadPage(k);
-      setFields({ ...f, title: undefined });
+      setDevFields({ ...f, title: undefined });
     },
-    [m, k, url, vm, port, setFields],
+    [m, k, url, vm, port, appTab, profileId, caps.webApps, setDevFields],
   );
+
+  /** Switches this tab's identity profile and reloads the current URL in the target session. */
+  const selectProfile = useCallback(
+    (nextProfileId: string | undefined) => {
+      const nextField = profileFieldForView(view, nextProfileId, apps);
+      // App tabs: touch ONLY `profile` (never `url` or `title`).
+      terms.mutate(m, (l) => L.setViewFields(l, pane, { profile: nextField }));
+    },
+    [m, pane, view, apps],
+  );
+
+  /** Recovery action for unknown App / unknown profile / deleted profile placeholders. */
+  const openWithDefaultProfile = useCallback(() => {
+    if (status.s === 'unknownApp') {
+      // Unknown App ID has no known URL: reset to a clean Default-profile tab.
+      terms.mutate(m, (l) => L.setViewFields(l, pane, { app: undefined, profile: undefined, url: '' }));
+      return;
+    }
+    selectProfile(undefined);
+  }, [m, pane, status.s, selectProfile]);
 
   const back = (step: -1 | 1) => {
     const to = stepPage(k, step);
-    if (to) setFields({ url: to.url, m: to.forward?.m, port: to.forward?.port });
+    if (to && !appTab) setDevFields({ url: to.url, m: to.forward?.m, port: to.forward?.port });
   };
 
   const local = page?.forward?.local;
   const forwarded = !!vm && port !== undefined;
   const loadedSrc = page?.src;
   const realUrl = loadedSrc ?? (status.s === 'outside' ? status.url : undefined);
+  const displayUrl = nav?.url || url;
+  const showProfileDesktopNote = !caps.webApps && !appTab && !!profileId;
 
   return (
     <div className="browser-pane">
       <Toolbar
         m={m}
         k={k}
-        url={url}
+        url={displayUrl}
         label={label}
         vm={vm}
         port={port}
         local={local}
         canBack={!!nav?.back}
         canForward={!!nav?.forward}
-        empty={!url}
+        loading={!!nav?.loading}
+        empty={!appTab && !url}
+        hasPage={!!page}
+        profiles={profiles}
+        activeProfile={profileDef}
+        activeProfileId={profileId}
+        onSelectProfile={selectProfile}
         onGo={go}
         onStep={back}
         onReload={() => reloadPage(k)}
+        onStop={() => stopPage(k)}
         onOpenOutside={realUrl ? () => outside(realUrl) : undefined}
+        onDevTools={caps.nativeBrowser && page ? () => void openDevTools(k) : undefined}
       />
+      {showProfileDesktopNote && (
+        <div className="browser-note muted" data-testid="browser-profile-desktop-note">
+          {t('browser.profile.desktopOnlyNote')}
+        </div>
+      )}
       {forwarded && local !== undefined && local !== port && (
         <div className="browser-note muted">{t('browser.portNotice', { local, port: port! })}</div>
       )}
       {note ? <div className="browser-note browser-error">{note}</div> : nav?.error && <LoadFailed failure={nav.error} />}
       <BrowserSlot m={m} id={view.id}>
         <Body
-          m={m}
           label={label}
           port={port}
           vm={vm}
           status={status}
-          onGo={go}
           onRetry={() => setAttempt((a) => a + 1)}
           onForward={() => {
             if (!vm || !port || vm !== m) return;
             grantForward(vm, port);
             setAttempt((a) => a + 1);
           }}
+          onOpenDefaultProfile={openWithDefaultProfile}
         />
       </BrowserSlot>
     </div>
@@ -234,30 +394,27 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
 }
 
 function Body({
-  m,
   label,
   vm,
   port,
   status,
-  onGo,
   onRetry,
   onForward,
+  onOpenDefaultProfile,
 }: {
-  m: string;
   label: string;
   vm?: string;
   port?: number;
   status: Status;
-  onGo(input: string): void;
   onRetry(): void;
-  /** The user asks for the view's forward. */
   onForward(): void;
+  onOpenDefaultProfile(): void;
 }) {
   if (status.s === 'ready') return null;
   if (status.s === 'start') {
     return (
-      <div className="browser-cover browser-home">
-        <ListeningPorts m={m} onOpen={(p) => onGo(String(p))} />
+      <div className="browser-cover" data-testid="browser-blank">
+        <div className="browser-start muted">{t('browser.blankHint')}</div>
       </div>
     );
   }
@@ -289,6 +446,57 @@ function Body({
         </div>
       </div>
     );
+  if (status.s === 'stopped')
+    return (
+      <div className="browser-cover" data-testid="browser-stopped">
+        <div className="browser-start">
+          <div className="muted">{t('browser.stopped', { machine: label, port: port ?? 0 })}</div>
+          <button className="primary" data-testid="browser-reforward" onClick={onForward}>
+            {t('browser.reforward')}
+          </button>
+        </div>
+      </div>
+    );
+  if (status.s === 'desktopOnlyApp')
+    return (
+      <div className="browser-cover" data-testid="browser-app-desktop-only">
+        <div className="browser-start muted">{t('browser.webApps.desktopOnly')}</div>
+      </div>
+    );
+  if (status.s === 'unknownApp')
+    return (
+      <div className="browser-cover" data-testid="browser-unknown-app">
+        <div className="browser-start">
+          <div className="muted">{t('browser.webApps.unknownApp', { id: status.appId })}</div>
+          <button className="primary" data-testid="browser-open-default-profile" onClick={onOpenDefaultProfile}>
+            {t('browser.profile.openDefault')}
+          </button>
+        </div>
+      </div>
+    );
+  if (status.s === 'deletedProfile')
+    return (
+      <div className="browser-cover" data-testid="browser-deleted-profile">
+        <div className="browser-start">
+          <div>{t('browser.profile.deleted')}</div>
+          <div className="muted">{t('browser.profile.deletedDesc')}</div>
+          <button className="primary" data-testid="browser-open-default-profile" onClick={onOpenDefaultProfile}>
+            {t('browser.profile.openDefault')}
+          </button>
+        </div>
+      </div>
+    );
+  if (status.s === 'unknownProfile')
+    return (
+      <div className="browser-cover" data-testid="browser-unknown-profile">
+        <div className="browser-start">
+          <div className="muted">{t('browser.profile.unknown', { id: status.profileId })}</div>
+          <button className="primary" data-testid="browser-open-default-profile" onClick={onOpenDefaultProfile}>
+            {t('browser.profile.openDefault')}
+          </button>
+        </div>
+      </div>
+    );
   return (
     <div className="browser-cover">
       <div className="browser-start">
@@ -303,11 +511,6 @@ function Body({
  * resolve (-105, -137), and the resolver's own (-800 to -899). */
 const nameError = (code?: number) => code === -105 || code === -137 || (code !== undefined && code <= -800 && code > -900);
 
-/** A page of the webview that did not load: what happened and, when the
- * name of another computer did not resolve, a way to the address in the
- * system's browser, whose network (its resolver, a VPN's names) may reach
- * it where the app's does not. The address may be one the page went to by
- * itself: the line names its host, and only a click opens it. */
 function LoadFailed({ failure }: { failure: LoadFailure }) {
   const url = failure.url ? safeWebUrl(failure.url) : undefined;
   let host = '';
@@ -339,19 +542,60 @@ function Toolbar(props: {
   local?: number;
   canBack: boolean;
   canForward: boolean;
+  loading: boolean;
   empty: boolean;
+  hasPage: boolean;
+  profiles: readonly WebProfile[];
+  activeProfile?: WebProfile;
+  activeProfileId?: string;
+  onSelectProfile(profileId: string | undefined): void;
   onGo(input: string): void;
   onStep(step: -1 | 1): void;
   onReload(): void;
+  onStop(): void;
   onOpenOutside?: () => void;
+  onDevTools?: () => void;
 }) {
-  const { url, vm, port, local } = props;
+  const { url, vm, port, local, k, empty } = props;
   const [draft, setDraft] = useState(url);
-  // The address field shows the last address loaded.
   useEffect(() => setDraft(url), [url]);
-  const [ports, setPorts] = useState(false);
+
+  const [portsOpen, setPortsOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+
+  const addressRef = useRef<HTMLInputElement>(null);
+  const portsBtnRef = useRef<HTMLButtonElement>(null);
+  const profileBtnRef = useRef<HTMLButtonElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+
+  // Register address bar focus handler for `browser.focusAddress` (Cmd/Ctrl+L).
+  useEffect(() => {
+    return registerAddressFocus(k, () => {
+      const el = addressRef.current;
+      if (!el) return;
+      el.focus();
+      el.select();
+    });
+  }, [k]);
+
+  // Opening a blank tab focuses the address bar immediately.
+  useEffect(() => {
+    if (empty) {
+      addressRef.current?.focus();
+    }
+  }, [empty]);
+
+  const caps = hostCaps();
   const chip = vm && port !== undefined;
-  const anchor = useRef<HTMLButtonElement>(null);
+  const chipText =
+    chip && local !== undefined && local !== port
+      ? t('browser.chipLocal', { machine: props.label, port, local })
+      : chip
+        ? t('browser.chip', { machine: props.label, port })
+        : '';
+  const activeProfileName = props.activeProfile?.name ?? t('browser.profile.default');
+
   return (
     <div className="browser-bar toolbar">
       <button
@@ -372,21 +616,48 @@ function Toolbar(props: {
       >
         <ArrowRight />
       </button>
-      <button className="icon" title={t('browser.reload')} aria-label={t('browser.reload')} onClick={props.onReload}>
-        <RotateCw />
-      </button>
+      {props.loading && caps.nativeBrowser ? (
+        <button className="icon" title={t('browser.stopLoading')} aria-label={t('browser.stopLoading')} onClick={props.onStop}>
+          <X />
+        </button>
+      ) : (
+        <button className="icon" title={t('browser.reload')} aria-label={t('browser.reload')} onClick={props.onReload}>
+          <RotateCw />
+        </button>
+      )}
+      {caps.webApps && (
+        <button
+          ref={profileBtnRef}
+          className={`browser-profile-btn ${profileOpen ? 'on' : ''}`}
+          title={t('browser.profile.selector', { name: activeProfileName })}
+          aria-label={t('browser.profile.selector', { name: activeProfileName })}
+          aria-expanded={profileOpen}
+          data-testid="browser-profile-btn"
+          onClick={() => {
+            setPortsOpen(false);
+            setMoreOpen(false);
+            setProfileOpen((v) => !v);
+          }}
+        >
+          <span
+            className={`browser-profile-dot ${props.activeProfile ? '' : 'is-default'}`}
+            style={props.activeProfile ? { backgroundColor: props.activeProfile.color } : undefined}
+            aria-hidden
+          />
+          <span className="browser-profile-name ellipsis">{activeProfileName}</span>
+        </button>
+      )}
       {chip && (
         <span
           className="browser-chip"
           title={local !== undefined && local !== port ? t('browser.portNotice', { local, port }) : undefined}
           data-testid="browser-chip"
         >
-          {local !== undefined && local !== port
-            ? t('browser.chipLocal', { machine: props.label, port, local })
-            : t('browser.chip', { machine: props.label, port })}
+          {chipText}
         </span>
       )}
       <input
+        ref={addressRef}
         className="browser-address"
         value={draft}
         placeholder={t('browser.addressPlaceholder')}
@@ -394,7 +665,7 @@ function Toolbar(props: {
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
-        data-autofocus={props.empty ? '' : undefined}
+        data-autofocus={empty ? '' : undefined}
         onChange={(e) => setDraft(e.target.value)}
         onFocus={(e) => e.target.select()}
         onKeyDown={(e) => {
@@ -403,17 +674,21 @@ function Toolbar(props: {
         }}
       />
       <button
-        ref={anchor}
-        className={`icon ${ports ? 'on' : ''}`}
+        ref={portsBtnRef}
+        className={`icon ${portsOpen ? 'on' : ''}`}
         title={t('browser.ports')}
         aria-label={t('browser.ports')}
-        aria-expanded={ports}
-        onClick={() => setPorts((v) => !v)}
+        aria-expanded={portsOpen}
+        onClick={() => {
+          setProfileOpen(false);
+          setMoreOpen(false);
+          setPortsOpen((v) => !v);
+        }}
       >
         <Network />
       </button>
       <button
-        className="icon"
+        className="icon browser-outside-btn"
         title={t('browser.openOutside')}
         aria-label={t('browser.openOutside')}
         disabled={!props.onOpenOutside}
@@ -421,16 +696,168 @@ function Toolbar(props: {
       >
         <ExternalLink />
       </button>
-      {ports && (
+      <button
+        ref={moreBtnRef}
+        className={`icon browser-more-btn ${caps.nativeBrowser ? 'always' : ''} ${moreOpen ? 'on' : ''}`}
+        title={t('browser.more')}
+        aria-label={t('browser.more')}
+        aria-expanded={moreOpen}
+        data-testid="browser-more"
+        onClick={() => {
+          setPortsOpen(false);
+          setProfileOpen(false);
+          setMoreOpen((v) => !v);
+        }}
+      >
+        <MoreHorizontal />
+      </button>
+      {profileOpen && (
+        <ProfilePopover
+          owner={profileBtnRef}
+          profiles={props.profiles}
+          activeProfileId={props.activeProfileId}
+          close={() => setProfileOpen(false)}
+          onSelect={(pid) => {
+            setProfileOpen(false);
+            props.onSelectProfile(pid);
+          }}
+        />
+      )}
+      {portsOpen && (
         <PortsPopover
           m={props.m}
-          owner={anchor}
-          close={() => setPorts(false)}
+          owner={portsBtnRef}
+          close={() => setPortsOpen(false)}
           onOpen={(p) => {
-            setPorts(false);
+            setPortsOpen(false);
             props.onGo(String(p));
           }}
         />
+      )}
+      {moreOpen && (
+        <MorePopover
+          owner={moreBtnRef}
+          chipText={chipText}
+          onOpenOutside={props.onOpenOutside}
+          onDevTools={props.onDevTools}
+          close={() => setMoreOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Profile selector popover (`data-float` so native views hide while open). */
+function ProfilePopover({
+  owner,
+  profiles,
+  activeProfileId,
+  close,
+  onSelect,
+}: {
+  owner: RefObject<HTMLElement | null>;
+  profiles: readonly WebProfile[];
+  activeProfileId?: string;
+  close(): void;
+  onSelect(profileId: string | undefined): void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useDismiss(true, ref, close, owner);
+  return (
+    <div
+      className="browser-popover browser-profile-menu"
+      ref={ref}
+      role="menu"
+      aria-label={t('browser.webApps.profilesHeading')}
+      data-float=""
+    >
+      <button
+        className={`browser-menu-item ${!activeProfileId ? 'active' : ''}`}
+        role="menuitemradio"
+        aria-checked={!activeProfileId}
+        onClick={() => onSelect(undefined)}
+      >
+        <span className="browser-profile-dot is-default" aria-hidden />
+        <span className="ellipsis">{t('browser.profile.default')}</span>
+        {!activeProfileId && <Check className="browser-menu-check" />}
+      </button>
+      {profiles.map((p) => {
+        const selected = activeProfileId === p.id;
+        return (
+          <button
+            key={p.id}
+            className={`browser-menu-item ${selected ? 'active' : ''}`}
+            role="menuitemradio"
+            aria-checked={selected}
+            onClick={() => onSelect(p.id)}
+          >
+            <span className="browser-profile-dot" style={{ backgroundColor: p.color }} aria-hidden />
+            <span className="ellipsis">{p.name}</span>
+            {selected && <Check className="browser-menu-check" />}
+          </button>
+        );
+      })}
+      <div className="browser-popover-foot">
+        <button
+          className="browser-menu-item"
+          role="menuitem"
+          onClick={() => {
+            close();
+            useStore.getState().openSettings({ page: WEBAPPS_PAGE });
+          }}
+        >
+          <span>{t('browser.profile.manage')}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Overflow "⋯" menu: collapsed machine:port badge, Open outside, and Developer Tools. */
+function MorePopover({
+  owner,
+  chipText,
+  onOpenOutside,
+  onDevTools,
+  close,
+}: {
+  owner: RefObject<HTMLElement | null>;
+  chipText: string;
+  onOpenOutside?: () => void;
+  onDevTools?: () => void;
+  close(): void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useDismiss(true, ref, close, owner);
+  return (
+    <div className="browser-popover browser-more-menu" ref={ref} role="menu" aria-label={t('browser.more')} data-float="">
+      {chipText && <div className="browser-more-chip muted">{chipText}</div>}
+      <button
+        className="browser-menu-item"
+        role="menuitem"
+        disabled={!onOpenOutside}
+        onClick={() => {
+          close();
+          onOpenOutside?.();
+        }}
+      >
+        <ExternalLink />
+        <span>{t('browser.openOutside')}</span>
+      </button>
+      {hostCaps().nativeBrowser && (
+        <button
+          className="browser-menu-item"
+          role="menuitem"
+          data-testid="browser-devtools"
+          disabled={!onDevTools}
+          onClick={() => {
+            close();
+            onDevTools?.();
+          }}
+        >
+          <Terminal />
+          <span>{t('browser.devtools')}</span>
+        </button>
       )}
     </div>
   );
@@ -439,48 +866,11 @@ function Toolbar(props: {
 /** A line of a list of ports that holds no row: loading, failed, empty. */
 const PortsNote = ({ text }: { text: string }) => <div className="browser-ports-note">{text}</div>;
 
-/** The machine's listening ports, a row each (the port, the program) that
- * opens it. */
-function ListeningPorts({ m, onOpen }: { m: string; onOpen(port: number): void }) {
-  const label = useStore((s) => s.machines[m]?.label ?? m);
-  const [ports, setPorts] = useState<ListeningPort[] | 'loading' | 'failed'>('loading');
-  useEffect(() => {
-    const ac = new AbortController();
-    setPorts('loading');
-    // On this computer the hub's own port is no page for a pane.
-    const mine = (p: ListeningPort) => !isRemote(m) && parseAddress(String(p.port)).kind !== 'page';
-    browserApi.listening(m, ac.signal).then(
-      (p) => !ac.signal.aborted && setPorts(p.filter((x) => !mine(x))),
-      () => !ac.signal.aborted && setPorts('failed'),
-    );
-    return () => {
-      ac.abort();
-    };
-  }, [m]);
-  return (
-    <div className="browser-ports" data-testid="browser-listening">
-      <div className="browser-ports-head">{t('browser.portsListening', { machine: label })}</div>
-      {ports === 'loading' ? (
-        <PortsNote text={t('browser.portsLoading')} />
-      ) : ports === 'failed' ? (
-        <PortsNote text={t('browser.portsFailed')} />
-      ) : ports.length === 0 ? (
-        <PortsNote text={t('browser.portsNone')} />
-      ) : (
-        ports.map((p) => (
-          <button key={p.port} className="browser-port" title={t('browser.portsOpen', { port: p.port })} onClick={() => onOpen(p.port)}>
-            <span className="browser-port-n">{p.port}</span>
-            <span className="browser-port-name ellipsis">{p.process ?? ''}</span>
-          </button>
-        ))
-      )}
-    </div>
-  );
-}
+const isHttpPort = (p: ListeningPort) => p.protocol === 'http' || p.protocol === 'https';
 
-/** Ports: what the machine listens on, and the forwards there are, a row
- * each (the machine's port, the machine, the local port when it is another
- * one) with its stop button. */
+/** Ports popover (`data-float`): lazily probes `GET /listening?probe=1` only
+ * when opened, lists http(s) ports first, collapses other ports, and shows
+ * only "Manage forwards…" in the footer. */
 function PortsPopover({
   m,
   owner,
@@ -494,63 +884,88 @@ function PortsPopover({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useDismiss(true, ref, close, owner);
-  const forwards = useForwards((s) => s.forwards);
-  const available = useForwards((s) => s.available);
-  const labels = useStore((s) => s.machines);
-  useEffect(() => void loadForwards(), []);
-  const stop = async (fm: string, fp: number) => {
-    // Stopped by the user: a pane showing the port asks before it is made
-    // again, also one that had asked for it.
-    revokeForward(fm, fp);
-    try {
-      await browserApi.stop(fm, fp);
-    } catch {
-      /* already gone */
-    }
-    // The pages it carried are gone with it: their panes say so at once.
-    unloadForward(fm, fp);
-    void loadForwards();
-  };
+  const label = useStore((s) => s.machines[m]?.label ?? m);
+  const [ports, setPorts] = useState<ListeningPort[] | 'loading' | 'failed'>('loading');
+  const [otherOpen, setOtherOpen] = useState(false);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    setPorts('loading');
+    const mine = (p: ListeningPort) => !isRemote(m) && parseAddress(String(p.port)).kind !== 'page';
+    browserApi.listening(m, ac.signal, true).then(
+      (list) => !ac.signal.aborted && setPorts(list.filter((x) => !mine(x))),
+      () => !ac.signal.aborted && setPorts('failed'),
+    );
+    return () => {
+      ac.abort();
+    };
+  }, [m]);
+
+  const httpPorts = Array.isArray(ports) ? ports.filter(isHttpPort) : [];
+  const otherPorts = Array.isArray(ports) ? ports.filter((p) => !isHttpPort(p)) : [];
+
+  const renderPortRow = (p: ListeningPort) => (
+    <button key={p.port} className="browser-port" title={t('browser.portsOpen', { port: p.port })} onClick={() => onOpen(p.port)}>
+      <span className="browser-port-n">{p.port}</span>
+      <span className="browser-port-name ellipsis">{p.process ?? ''}</span>
+      {p.protocol && <span className={`browser-proto proto-${p.protocol}`}>{t(`browser.proto.${p.protocol}`)}</span>}
+    </button>
+  );
+
   return (
-    <div className="browser-popover" ref={ref} role="dialog" aria-label={t('browser.ports')}>
-      <ListeningPorts m={m} onOpen={onOpen} />
-      <div className="browser-ports">
-        <div className="browser-ports-head">{t('browser.forwards')}</div>
-        {available === false ? (
-          <PortsNote text={t('browser.forwardsUnavailable')} />
-        ) : forwards.length === 0 ? (
-          <PortsNote text={t('browser.forwardsNone')} />
+    <div className="browser-popover" ref={ref} role="dialog" aria-label={t('browser.ports')} data-float="">
+      <div className="browser-ports" data-testid="browser-listening">
+        <div className="browser-ports-head">{t('browser.portsListening', { machine: label })}</div>
+        {ports === 'loading' ? (
+          <PortsNote text={t('browser.portsLoading')} />
+        ) : ports === 'failed' ? (
+          <PortsNote text={t('browser.portsFailed')} />
+        ) : ports.length === 0 ? (
+          <PortsNote text={t('browser.portsNone')} />
         ) : (
-          forwards.map((f) => {
-            const name = labels[f.m]?.label ?? f.m;
-            return (
-              <div
-                className="browser-port browser-forward"
-                key={`${f.m}|${f.port}`}
-                title={t('browser.forwardLine', { machine: name, port: f.port, local: f.local })}
-              >
-                <span className="browser-port-n">{f.port}</span>
-                <span className="browser-port-name ellipsis">{name}</span>
-                <span className="browser-port-local">{f.local !== f.port ? `→ ${f.local}` : ''}</span>
+          <>
+            {httpPorts.map(renderPortRow)}
+            {otherPorts.length > 0 && (
+              <div className="browser-ports-other">
                 <button
-                  className="icon sm browser-port-stop"
-                  title={t('browser.forwardStop', { machine: name, port: f.port })}
-                  aria-label={t('browser.forwardStop', { machine: name, port: f.port })}
-                  onClick={() => void stop(f.m, f.port)}
+                  className="browser-ports-toggle"
+                  type="button"
+                  aria-expanded={otherOpen}
+                  data-testid="browser-ports-other-toggle"
+                  onClick={() => setOtherOpen((v) => !v)}
                 >
-                  <X />
+                  {otherOpen ? <ChevronDown /> : <ChevronRight />}
+                  <span>{t('browser.portsOther', { n: otherPorts.length })}</span>
                 </button>
+                {otherOpen && otherPorts.map(renderPortRow)}
               </div>
-            );
-          })
+            )}
+          </>
         )}
+      </div>
+      <div className="browser-popover-foot">
+        <button
+          className="browser-menu-item"
+          data-testid="browser-manage-forwards"
+          onClick={() => {
+            close();
+            useStore.getState().setPanel('browser.forwards');
+          }}
+        >
+          <Network />
+          <span>{t('browser.manageForwards')}</span>
+        </button>
       </div>
     </div>
   );
 }
 
-/** The pane's title: the page's, else its address's host. */
+/** The pane's title: for App tabs, the App's configured name (never reading
+ * `url` or `title` from layout); for dev pages, its title else its URL host. */
 export function pageTitle(view: L.PluginView): string {
+  if (typeof view.app === 'string' && view.app) {
+    return resolveApp(view.app)?.name ?? t('browser.webApps.unknownAppTitle');
+  }
   if (typeof view.title === 'string' && view.title) return view.title;
   return typeof view.url === 'string' && view.url ? hostPort(view.url) : t('browser.title');
 }

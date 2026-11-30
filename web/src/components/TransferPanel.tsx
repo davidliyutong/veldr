@@ -207,6 +207,7 @@ export function TransferTray<T extends { id: string }>(p: TrayProps<T>) {
       {open && (
         <div
           className="gui-menu transfers-panel"
+          data-float=""
           role="dialog"
           aria-label={p.title}
           // Used (a press, the keyboard), a panel opened by hover is kept.
