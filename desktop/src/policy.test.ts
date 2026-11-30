@@ -163,13 +163,15 @@ test('browserViewPreferences and vscodeViewPreferences harden native WebContents
   assert.throws(() => browserViewPreferences(APP_PARTITION));
   assert.throws(() => browserViewPreferences('persist:profile-../escape'));
 
-  const codePrefs = vscodeViewPreferences('persist:code-local-gpu-1', '/app/frames.cjs');
-  assert.equal(codePrefs.partition, 'persist:code-local-gpu-1');
+  const codePrefs = vscodeViewPreferences('persist:code-local_gpu-1', '/app/frames.cjs');
+  assert.equal(codePrefs.partition, 'persist:code-local_gpu-1');
   assert.equal(codePrefs.preload, '/app/frames.cjs');
   assert.equal(codePrefs.sandbox, true);
   assert.equal(codePrefs.contextIsolation, true);
   assert.equal(codePrefs.webviewTag, false);
   assert.throws(() => vscodeViewPreferences(APP_PARTITION, '/app/frames.cjs'));
+  assert.throws(() => vscodeViewPreferences('persist:code-local-gpu-1', '/app/frames.cjs'));
+  assert.throws(() => vscodeViewPreferences('persist:code-local_gpu_1', '/app/frames.cjs'));
   assert.throws(() => vscodeViewPreferences('persist:code-BAD', '/app/frames.cjs'));
 });
 

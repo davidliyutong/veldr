@@ -186,7 +186,7 @@ function createFixture() {
   const host = new VscodeHost({
     framePreloadPath: '/app/frames.cjs',
     getHub: (hubId) =>
-      hubId === 'local' || hubId === 'hub-remote'
+      hubId === 'local' || hubId === 'hub-remote' || hubId === 'hub-a' || hubId === 'hub'
         ? {
             request: async (req, origin) => {
               hubRequests.push({ hubId, method: req.method, url: req.url, origin });
@@ -245,7 +245,7 @@ test('encodeDnsLabel and vscodeOriginFor produce collision-free RFC-1123 origins
 
   const localInfo = vscodeOriginFor('local', 'gpu-1');
   assert.equal(localInfo.origin, `https://gpu-1.code.local.${APP_HOST}`);
-  assert.equal(localInfo.partition, 'persist:code-local-gpu-1');
+  assert.equal(localInfo.partition, 'persist:code-local_gpu-1');
   assert.equal(isCodeOrigin(localInfo.origin), true);
   assert.deepEqual(parseCodeOrigin(localInfo.origin), { hubLabel: 'local', machineLabel: 'gpu-1' });
   assert.equal(isCodeOrigin(APP_ORIGIN), false);
@@ -257,6 +257,39 @@ test('encodeDnsLabel and vscodeOriginFor produce collision-free RFC-1123 origins
   assert.notEqual(localInfo.partition, otherMachine.partition);
   assert.notEqual(localInfo.origin, otherHub.origin);
   assert.notEqual(localInfo.partition, otherHub.partition);
+
+  // Ambiguous hyphen boundary: ('hub-a', 'b') vs ('hub', 'a-b') MUST get distinct partitions and origins.
+  const pair1 = vscodeOriginFor('hub-a', 'b');
+  const pair2 = vscodeOriginFor('hub', 'a-b');
+  assert.equal(pair1.partition, 'persist:code-hub-a_b');
+  assert.equal(pair2.partition, 'persist:code-hub_a-b');
+  assert.notEqual(pair1.partition, pair2.partition);
+  assert.notEqual(pair1.origin, pair2.origin);
+});
+
+test('VS Code partitions for hyphen-boundary pairs (hub-a, b) and (hub, a-b) stay isolated and both serve cleanly', async () => {
+  const f = createFixture();
+  assert.equal(f.host.open('main', { viewId: 'v-pair1', hubId: 'hub-a', machineId: 'b' }), true);
+  assert.equal(f.host.open('main', { viewId: 'v-pair2', hubId: 'hub', machineId: 'a-b' }), true);
+
+  const p1 = vscodeOriginFor('hub-a', 'b');
+  const p2 = vscodeOriginFor('hub', 'a-b');
+  const ses1 = f.sessions.get(p1.partition)!;
+  const ses2 = f.sessions.get(p2.partition)!;
+  assert.ok(ses1 && ses2);
+  assert.notEqual(ses1, ses2);
+
+  const req = (url: string, initiatorOrigin: string) => Object.assign(new Request(url), { initiatorOrigin });
+  const r1 = await ses1.httpsHandler!(req(`${p1.origin}/m/b/code/`, p1.origin));
+  const r2 = await ses2.httpsHandler!(req(`${p2.origin}/m/a-b/code/`, p2.origin));
+  assert.equal(r1.status, 200);
+  assert.equal(await r1.text(), 'hub:hub-a:GET:/m/b/code/');
+  assert.equal(r2.status, 200);
+  assert.equal(await r2.text(), 'hub:hub:GET:/m/a-b/code/');
+
+  // Neither partition can reach the other's origin.
+  assert.equal((await ses1.httpsHandler!(req(`${p2.origin}/m/a-b/code/`, p1.origin))).status, 403);
+  assert.equal((await ses2.httpsHandler!(req(`${p1.origin}/m/b/code/`, p2.origin))).status, 403);
 });
 
 test('VS Code partition protocol handler forwards strictly to the bound machine code-server proxy ONLY', async () => {
@@ -303,7 +336,13 @@ test('VS Code partition protocol handler forwards strictly to the bound machine 
     req(`${info.origin}/api/m/gpu-1/code/start`, { method: 'GET', initiatorOrigin: info.origin }),
     req(`${info.origin}/m/gpu-1/code/proxy/3000/`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/m/gpu-1/code/ABSPROXY/8080/`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/m/gpu-1/code//proxy/8080/`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/m/gpu-1/code///absproxy/8080/`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/m/gpu-1/code/../../other/code/`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/m/gpu-1/code/%2e%2e/%2e%2e/other/code/`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/m/gpu-1/code/%2e/proxy/8080/`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/m/gpu-1/code/foo%2f..%2fproxy/8080/`, { initiatorOrigin: info.origin }),
+    req(`${info.origin}/m/gpu-1/code/%zz`, { initiatorOrigin: info.origin }),
     req(`${info.origin}/m/gpu-1/code/`, { initiatorOrigin: 'null' }),
     req(`${info.origin}/m/gpu-1/code/`, { initiatorOrigin: 'https://evil.example' }),
     req(`${APP_ORIGIN}/api/settings`, { initiatorOrigin: info.origin }),
@@ -341,7 +380,13 @@ test('VS Code MessagePort WebSocket channel routing allows ONLY the bound machin
     '/m/other/code/',
     '/m/gpu-1/code/proxy/3000/',
     '/m/gpu-1/code/absproxy/8080/',
+    '/m/gpu-1/code//proxy/8080/',
+    '/m/gpu-1/code///absproxy/8080/',
     '/m/gpu-1/code/../../ws',
+    '/m/gpu-1/code/%2e%2e/%2e%2e/other/code/',
+    '/m/gpu-1/code/%2e/proxy/8080/',
+    '/m/gpu-1/code/foo%2f..%2fws',
+    '/m/gpu-1/code/%zz',
     '/api/m/gpu-1/code/status',
   ]) {
     assert.equal(f.host.resolveChannelHead(info.origin, badPath, []), undefined, badPath);

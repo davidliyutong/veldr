@@ -17,6 +17,7 @@ import type { BrowserNavState, BrowserPopupClosed, BrowserPopupOpen, BrowserShor
 import { channels } from './bridge';
 import {
   BrowserHost,
+  buildBrowserViewOptions,
   type BrowserDownloadItemLike,
   type BrowserHostWindowLike,
   type BrowserInputEventLike,
@@ -137,17 +138,31 @@ class FakeWebContents implements BrowserWebContentsLike {
   }
 }
 
+interface FakeNativeWebContents {
+  readonly native: true;
+  readonly adapted: FakeWebContents;
+}
+
 class FakeView implements BrowserWebContentsViewLike {
   readonly webContents: FakeWebContents;
+  readonly rawWebContents: FakeNativeWebContents;
   readonly prefs: WebPreferences;
+  readonly createOpts: CreateBrowserViewOptions;
   readonly adopted: boolean;
   bounds: ViewRect | null = null;
   visible = false;
 
   constructor(opts: CreateBrowserViewOptions) {
+    this.createOpts = opts;
     this.prefs = opts.webPreferences;
     this.adopted = Boolean(opts.adoptWebContents);
-    this.webContents = (opts.adoptWebContents as FakeWebContents | undefined) ?? new FakeWebContents();
+    if (opts.adoptWebContents && typeof opts.adoptWebContents === 'object' && 'adapted' in opts.adoptWebContents) {
+      this.rawWebContents = opts.adoptWebContents as FakeNativeWebContents;
+      this.webContents = this.rawWebContents.adapted;
+    } else {
+      this.webContents = new FakeWebContents();
+      this.rawWebContents = { native: true, adapted: this.webContents };
+    }
   }
   setBounds(rect: ViewRect) {
     this.bounds = { ...rect };
@@ -648,10 +663,15 @@ test('popups inherit opener profile via createWindow + outlivesOpener, window.cl
   assert.equal('preload' in (res1.overrideBrowserWindowOptions?.webPreferences ?? {}), false);
   assert.equal(typeof res1.createWindow, 'function');
 
-  // Chromium calls createWindow with a pre-created WebContents carrying window.opener.
+  // Chromium calls createWindow with a pre-created native WebContents carrying window.opener:
+  // createWindow MUST return the real native WebContents (rawWebContents), not the JS adapter.
   const prewiredWc = new FakeWebContents();
-  const returnedWc = res1.createWindow!({ webContents: prewiredWc } as never);
-  assert.equal(returnedWc, prewiredWc);
+  const nativePrewired: FakeNativeWebContents = { native: true, adapted: prewiredWc };
+  const returnedWc = res1.createWindow!({ webContents: nativePrewired } as never);
+  assert.equal(returnedWc, nativePrewired);
+  assert.notEqual(returnedWc, prewiredWc, 'must return rawWebContents, never the JS adapter');
+  const popup1View = f.createdViews.at(-1)!;
+  assert.deepEqual(buildBrowserViewOptions(popup1View.createOpts), { webContents: nativePrewired });
 
   const popupEvents = main.sent.filter((m) => m.channel === channels.browserPopupOpen).map((m) => m.payload as BrowserPopupOpen);
   assert.deepEqual(popupEvents, [
@@ -676,8 +696,39 @@ test('popups inherit opener profile via createWindow + outlivesOpener, window.cl
   const closedEvents = main.sent.filter((m) => m.channel === channels.browserPopupClosed).map((m) => m.payload as BrowserPopupClosed);
   assert.deepEqual(closedEvents, [{ viewId: 'popup-1', openerViewId: 'opener' }]);
 
-  // Rate limit: 2 more popups allowed within 10s (total 3), 4th denied until 10s elapse.
-  for (let i = 1; i < POPUP_LIMIT; i++) {
+  // When Electron invokes createWindow without a pre-created webContents, buildBrowserViewOptions
+  // preserves internal opener webPreferences (e.g. openerId) while hardened browserViewPreferences
+  // win and preload is stripped; createWindow still returns rawWebContents.
+  const res2 = openHandler({ url: 'https://example.com/p1', frameName: '', disposition: 'new-window' });
+  assert.equal(res2.action, 'allow');
+  const returned2 = res2.createWindow!({
+    webPreferences: {
+      openerId: 42,
+      preload: '/evil/preload.js',
+      preloadURL: 'file:///evil/preload.js',
+      nodeIntegration: true,
+      sandbox: false,
+      webviewTag: true,
+    } as WebPreferences & { openerId: number; preloadURL: string },
+  });
+  const popup2View = f.createdViews.at(-1)!;
+  assert.equal(returned2, popup2View.rawWebContents);
+  assert.notEqual(returned2, popup2View.webContents);
+  assert.deepEqual(popup2View.webContents.loadedUrls, [], 'Chromium performs popup initial load itself');
+  const built2 = buildBrowserViewOptions(popup2View.createOpts);
+  assert.equal('webContents' in built2, false);
+  const builtPrefs = built2.webPreferences as WebPreferences & { openerId?: number; preloadURL?: string };
+  assert.equal(builtPrefs.openerId, 42, 'internal popup opener linkage preserved');
+  assert.equal('preload' in builtPrefs, false, 'preload stripped');
+  assert.equal('preloadURL' in builtPrefs, false, 'preloadURL stripped');
+  assert.equal(builtPrefs.nodeIntegration, false);
+  assert.equal(builtPrefs.sandbox, true);
+  assert.equal(builtPrefs.contextIsolation, true);
+  assert.equal(builtPrefs.webviewTag, false);
+  assert.equal(builtPrefs.partition, 'persist:profile-work');
+
+  // Rate limit: 1 more popup allowed within 10s (total 3), 4th denied until 10s elapse.
+  for (let i = 2; i < POPUP_LIMIT; i++) {
     assert.equal(openHandler({ url: `https://example.com/p${i}`, frameName: '', disposition: 'new-window' }).action, 'allow');
   }
   assert.equal(openHandler({ url: 'https://example.com/p-over', frameName: '', disposition: 'new-window' }).action, 'deny');

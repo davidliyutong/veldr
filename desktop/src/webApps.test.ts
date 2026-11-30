@@ -57,7 +57,7 @@ test(
     mkdirSync(join(partDir, 'profile-orphan'), { recursive: true });
     mkdirSync(join(partDir, 'browser'), { recursive: true });
     mkdirSync(join(partDir, 'app'), { recursive: true });
-    mkdirSync(join(partDir, 'code-local-local'), { recursive: true });
+    mkdirSync(join(partDir, 'code-local_local'), { recursive: true });
     // Symlink must never be followed or deleted.
     const outside = join(userData, 'outside-target');
     mkdirSync(outside, { recursive: true });
@@ -106,7 +106,7 @@ test(
     assert.equal(existsSync(join(partDir, 'profile-orphan')), false, 'orphaned profile dir deleted on startup');
     assert.equal(existsSync(join(partDir, 'browser')), true, 'default browser dir preserved');
     assert.equal(existsSync(join(partDir, 'app')), true, 'app partition preserved');
-    assert.equal(existsSync(join(partDir, 'code-local-local')), true, 'code partition preserved');
+    assert.equal(existsSync(join(partDir, 'code-local_local')), true, 'code partition preserved');
     assert.equal(existsSync(outside), true, 'symlink target untouched');
 
     // deletePartition refuses while profile is still active in /api/web-apps.

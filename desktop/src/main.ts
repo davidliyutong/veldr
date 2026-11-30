@@ -18,6 +18,7 @@ import {
   type BrowserWindowConstructorOptions,
   type Session,
   type WebContents,
+  type WebContentsViewConstructorOptions,
 } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
@@ -32,6 +33,7 @@ import type { MessageKey } from '../../web/src/i18n/en';
 import { channels } from './bridge';
 import {
   BrowserHost,
+  buildBrowserViewOptions,
   type BrowserHostWindowLike,
   type BrowserSessionLike,
   type BrowserWebContentsLike,
@@ -292,6 +294,7 @@ function adaptBrowserSession(ses: Session): BrowserSessionLike {
 function adaptBrowserView(raw: WebContentsView): BrowserWebContentsViewLike {
   const wrapper: BrowserWebContentsViewLike = {
     webContents: adaptBrowserContents(raw.webContents),
+    rawWebContents: raw.webContents,
     setBounds: (rect) => raw.setBounds(rect),
     setVisible: (visible) => raw.setVisible(visible),
   };
@@ -1313,10 +1316,8 @@ if (debugPort.kind === 'rejected') {
         favicons,
         getWindow: getHostWindow,
         getSession: (part) => adaptBrowserSession(session.fromPartition(part)),
-        createView: ({ webPreferences, adoptWebContents }) => {
-          const raw = new WebContentsView(
-            adoptWebContents ? { webContents: adoptWebContents as WebContents, webPreferences } : { webPreferences },
-          );
+        createView: (opts) => {
+          const raw = new WebContentsView(buildBrowserViewOptions(opts) as WebContentsViewConstructorOptions);
           return adaptBrowserView(raw);
         },
       });

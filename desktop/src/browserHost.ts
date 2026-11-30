@@ -111,6 +111,10 @@ export interface BrowserWebContentsLike extends LifecycleWebContentsLike {
 
 export interface BrowserWebContentsViewLike {
   readonly webContents: BrowserWebContentsLike;
+  /** Underlying native `Electron.WebContents` handle, returned to Electron
+   * callbacks such as `setWindowOpenHandler.createWindow` that require the
+   * real native WebContents rather than a JS adapter. */
+  readonly rawWebContents?: unknown;
   setBounds(rect: ViewRect): void;
   setVisible(visible: boolean): void;
 }
@@ -130,6 +134,31 @@ export interface CreateBrowserViewOptions {
   /** Pre-created WebContents passed by Electron's `setWindowOpenHandler.createWindow`
    * so `window.opener` is preserved on popups. */
   adoptWebContents?: unknown;
+  /** Electron-supplied `options.webPreferences` from `setWindowOpenHandler.createWindow`,
+   * carrying internal popup opener linkage when `adoptWebContents` is absent. */
+  openerWebPreferences?: WebPreferences;
+}
+
+/** Builds Electron `WebContentsView` constructor options for a native browser view:
+ * - Adopts Electron's pre-created popup `WebContents` directly (`{ webContents }`)
+ *   when present so `window.opener` is preserved without conflicting `webPreferences`.
+ * - Otherwise merges any Electron-supplied `openerWebPreferences` beneath hardened
+ *   `browserViewPreferences` (preserving internal popup opener linkage while
+ *   guaranteeing hardened security flags win and no `preload` is ever attached). */
+export function buildBrowserViewOptions(opts: CreateBrowserViewOptions): {
+  webContents?: unknown;
+  webPreferences?: WebPreferences;
+} {
+  if (opts.adoptWebContents) {
+    return { webContents: opts.adoptWebContents };
+  }
+  if (opts.openerWebPreferences) {
+    const merged: Record<string, unknown> = { ...opts.openerWebPreferences, ...opts.webPreferences };
+    delete merged.preload;
+    delete merged.preloadURL;
+    return { webPreferences: merged as WebPreferences };
+  }
+  return { webPreferences: opts.webPreferences };
 }
 
 export interface BrowserHostDeps {
@@ -572,10 +601,18 @@ export class BrowserHost {
     return entry.view.webContents;
   }
 
-  private materialize(entry: BrowserViewEntry, win: BrowserHostWindowLike, adoptWebContents?: unknown): BrowserWebContentsViewLike {
+  private materialize(
+    entry: BrowserViewEntry,
+    win: BrowserHostWindowLike,
+    popup?: { adoptWebContents?: unknown; openerWebPreferences?: WebPreferences },
+  ): BrowserWebContentsViewLike {
     this.configureSession(entry.partition);
     const prefs = browserViewPreferences(entry.partition);
-    const view = this.deps.createView({ webPreferences: prefs, adoptWebContents });
+    const view = this.deps.createView({
+      webPreferences: prefs,
+      ...(popup?.adoptWebContents !== undefined ? { adoptWebContents: popup.adoptWebContents } : {}),
+      ...(popup?.openerWebPreferences !== undefined ? { openerWebPreferences: popup.openerWebPreferences } : {}),
+    });
     entry.view = view;
     entry.state = 'loaded';
     entry.tearingDown = false;
@@ -583,7 +620,9 @@ export class BrowserHost {
     this.wireWebContents(entry, view.webContents);
     win.addChildView(view);
     view.setVisible(false);
-    if (!adoptWebContents) {
+    // For popups created via `setWindowOpenHandler.createWindow`, Chromium performs
+    // the `window.open` navigation on the returned WebContents itself.
+    if (!popup) {
       this.loadEntryUrl(entry, entry.url);
     }
     return view;
@@ -806,15 +845,16 @@ export class BrowserHost {
           };
           this.registry.set(regKey(entry.windowId, popupViewId), popupEntry);
           this.byViewId.set(popupViewId, popupEntry);
-          const adopted = (options as { webContents?: unknown }).webContents;
-          const popupView = this.materialize(popupEntry, win, adopted);
+          const adopted = (options as { webContents?: unknown } | undefined)?.webContents;
+          const openerWebPreferences = options?.webPreferences;
+          const popupView = this.materialize(popupEntry, win, { adoptWebContents: adopted, openerWebPreferences });
           this.syncUserAgentForUrl(popupEntry.partition, popupView.webContents, url);
           const openPayload: BrowserPopupOpen = popupEntry.profile
             ? { viewId: popupViewId, openerViewId: entry.viewId, url, profile: popupEntry.profile }
             : { viewId: popupViewId, openerViewId: entry.viewId, url };
           win.send(channels.browserPopupOpen, openPayload);
           this.scheduler.sweep();
-          return popupView.webContents as unknown as Electron.WebContents;
+          return (popupView.rawWebContents ?? popupView.webContents) as unknown as Electron.WebContents;
         },
       };
     });

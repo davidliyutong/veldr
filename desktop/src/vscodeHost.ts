@@ -3,7 +3,7 @@
 //   in an isolated renderer process.
 // - Each `(hubId, machineId)` gets its own origin
 //   `https://<machineLabel>.code.<hubLabel>.<slug>.localhost` (safe collision-free
-//   DNS label encoding) and partition `persist:code-<hubLabel>-<machineLabel>`.
+//   DNS label encoding) and partition `persist:code-<hubLabel>_<machineLabel>`.
 // - `protocol.handle('https')` (`serveCodeOrigin`) forwards requests strictly
 //   to that machine's code-server proxy ONLY (no access to other Hub APIs or
 //   other machines).

@@ -5,7 +5,7 @@
 //    hosts go to the network as without the handler.
 //
 // 2. Isolated VS Code partition (`serveCodeOrigin`): intercepts `https` on a
-//    per-(hubId, machineId) partition `persist:code-<hubLabel>-<machineLabel>`
+//    per-(hubId, machineId) partition `persist:code-<hubLabel>_<machineLabel>`
 //    and forwards ONLY requests to `https://<machineLabel>.code.<hubLabel>.<slug>.localhost`
 //    whose path targets that exact machine's code-server proxy (`/m/<id>/code/*`)
 //    or code-server preparation status/start (`/api/m/<id>/code/status`,
@@ -88,8 +88,27 @@ function isPortProxySubpath(subpath: string): boolean {
     // Malformed percent encoding is refused closed.
     return true;
   }
-  const lower = decoded.toLowerCase();
-  return ['/proxy', '/absproxy'].some((p) => lower === p || lower.startsWith(`${p}/`));
+  const collapsed = decoded.replace(/^\/+/, '/').toLowerCase();
+  return ['/proxy', '/absproxy'].some((p) => collapsed === p || collapsed.startsWith(`${p}/`));
+}
+
+/** Rejects backslashes, malformed percent encodings, control characters, and
+ * encoded dot/separator segments (`%2e`, `%2e%2e`, `%2f`, `%5c`) that could
+ * bypass URL normalization or downstream path routers. */
+function hasUnsafePathSegments(pathname: string): boolean {
+  if (pathname.includes('\\')) return true;
+  for (const seg of pathname.split('/')) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return true;
+    }
+    if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\') || /[\u0000-\u001f\u007f]/.test(decoded)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Whether `pathname` (with `method`) is strictly permitted for an isolated
@@ -97,7 +116,8 @@ function isPortProxySubpath(subpath: string): boolean {
  * - `/m/<encodedMachineId>/code` and `/m/<encodedMachineId>/code/*` (except port proxy)
  * - `GET /api/m/<encodedMachineId>/code/status` and `POST /api/m/<encodedMachineId>/code/start`
  *   (used by the loading page while preparing code-server).
- * Rejects path traversal, other machines, and every other Hub route. */
+ * Rejects path traversal (raw or percent-encoded), double-slash port proxy paths,
+ * other machines, and every other Hub route. */
 export function isAllowedCodePath(pathname: string, method: string, machineId: string, websocketOnly = false): boolean {
   if (!pathname.startsWith('/') || pathname.includes('\\')) return false;
   let normalized: string;
@@ -108,7 +128,8 @@ export function isAllowedCodePath(pathname: string, method: string, machineId: s
   } catch {
     return false;
   }
-  // Reject encoded path-traversal segments (`%2e%2e`, `%2f`, `%5c`) in the prefix.
+  if (hasUnsafePathSegments(normalized)) return false;
+
   const encodedId = encodeURIComponent(machineId);
   const codeBase = `/m/${encodedId}/code`;
   if (normalized === codeBase || normalized.startsWith(`${codeBase}/`)) {

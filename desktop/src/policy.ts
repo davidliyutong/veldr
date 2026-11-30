@@ -154,8 +154,8 @@ export const PROFILE_DIR_PREFIX = 'profile-';
 /** Strict partition-safe profile id matching backend/kernel/webapps/store.ts. */
 export const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
-/** Strict isolated VS Code partition name (`persist:code-<hubLabel>-<machineLabel>`). */
-const CODE_PARTITION_RE = /^persist:code-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+/** Strict isolated VS Code partition name (`persist:code-<hubLabel>_<machineLabel>`). */
+const CODE_PARTITION_RE = /^persist:code-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?_[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export function isValidProfileId(id: string): boolean {
   return typeof id === 'string' && PROFILE_ID_RE.test(id);

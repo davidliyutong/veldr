@@ -88,11 +88,30 @@ test('serveCodeOrigin and codeChannelHead restrict isolated VS Code partitions t
   const origin = codeOriginForLabels('local', 'm1');
   const binding = { hubId: 'local', machineId: 'm1', host, origin };
   assert.equal(isAllowedCodePath('/m/m1/code/', 'GET', 'm1'), true);
+  assert.equal(isAllowedCodePath('/m/m1/code/proxyish/', 'GET', 'm1'), true);
+  assert.equal(isAllowedCodePath('/m/m1/code/static/proxy/1', 'GET', 'm1'), true);
   assert.equal(isAllowedCodePath('/api/m/m1/code/status', 'GET', 'm1'), true);
   assert.equal(isAllowedCodePath('/api/m/m1/code/start', 'POST', 'm1'), true);
-  assert.equal(isAllowedCodePath('/m/m2/code/', 'GET', 'm1'), false);
-  assert.equal(isAllowedCodePath('/api/settings', 'GET', 'm1'), false);
-  assert.equal(isAllowedCodePath('/m/m1/code/proxy/3000/', 'GET', 'm1'), false);
+  for (const denied of [
+    '/m/m2/code/',
+    '/api/settings',
+    '/m/m1/code/proxy/3000/',
+    '/m/m1/code//proxy/8080/',
+    '/m/m1/code///absproxy/8080/',
+    '/m/m1/code//PROXY',
+    '/m/m1/code/%70roxy/8080/',
+    '/m/m1/code//%70roxy/8080/',
+    '/m/m1/code/%2e%2e/%2e%2e/other/code/',
+    '/m/m1/code/%2e/proxy/8080/',
+    '/m/m1/code/%2e%2e/proxy/8080/',
+    '/m/m1/code/.%2e/proxy/8080/',
+    '/m/m1/code/foo%2f..%2fproxy/8080/',
+    '/m/m1/code/foo%5cbar',
+    '/m/m1/code/%zz',
+    '/m/m1/code/%00',
+  ]) {
+    assert.equal(isAllowedCodePath(denied, 'GET', 'm1'), false, denied);
+  }
 
   let handler: ((req: Request) => Response | Promise<Response>) | undefined;
   const passed: string[] = [];
@@ -124,6 +143,10 @@ test('serveCodeOrigin and codeChannelHead restrict isolated VS Code partitions t
 
   assert.equal((await handler!(made(`${origin}/m/m1/code/`, origin))).status, 200);
   assert.equal((await handler!(made(`${origin}/api/settings`, origin))).status, 403);
+  assert.equal((await handler!(made(`${origin}/m/m1/code//proxy/8080/`, origin))).status, 403);
+  assert.equal((await handler!(made(`${origin}/m/m1/code///absproxy/8080/`, origin))).status, 403);
+  assert.equal((await handler!(made(`${origin}/m/m1/code/%2e%2e/%2e%2e/other/code/`, origin))).status, 403);
+  assert.equal((await handler!(made(`${origin}/m/m1/code/%2e/proxy/8080/`, origin))).status, 403);
   assert.equal((await handler!(made(`${APP_ORIGIN}/api/settings`, origin))).status, 403);
   assert.equal((await handler!(made('https://open-vsx.org/x', origin))).status, 200);
   assert.deepEqual(toHub, [[`${APP_ORIGIN}/m/m1/code/`, APP_ORIGIN]]);
@@ -134,4 +157,7 @@ test('serveCodeOrigin and codeChannelHead restrict isolated VS Code partitions t
   assert.equal(wsHead.url, `${APP_ORIGIN}/m/m1/code/ws?t=1`);
   assert.equal(codeChannelHead(origin, binding, '/ws', []), undefined);
   assert.equal(codeChannelHead(origin, binding, '/m/m2/code/ws', []), undefined);
+  assert.equal(codeChannelHead(origin, binding, '/m/m1/code//proxy/8080/', []), undefined);
+  assert.equal(codeChannelHead(origin, binding, '/m/m1/code/%2e%2e/%2e%2e/other/code/', []), undefined);
+  assert.equal(codeChannelHead(origin, binding, '/m/m1/code/%2e/proxy/8080/', []), undefined);
 });
