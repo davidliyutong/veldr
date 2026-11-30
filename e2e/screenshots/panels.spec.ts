@@ -27,19 +27,19 @@ async function openSettings(page: Page) {
   return dialog;
 }
 
-(wants('usage') ? test : test.skip)('AI usage screenshot', async ({ app, instance }) => {
+(wants('usage') ? test : test.skip)('AI usage screenshot', async ({ app, instance, remoteClient }) => {
   await installUsageData(app, instance);
   await openInPane(app, 'usage');
   await expect(app.locator('.usage-panel')).toContainText('Claude');
   await expect(app.locator('.usage-panel')).toContainText('$');
-  await capture(app, instance, 'usage', async () => {
+  await capture(app, remoteClient.desktop, 'usage', async () => {
     await app.clock.setFixedTime(DEMO_NOW);
     await expect(app.locator('.usage-panel')).toBeVisible();
     await expect(app.locator('.usage-panel')).toContainText('Claude Max');
   });
 });
 
-(wants('vault') ? test : test.skip)('variable vault screenshot', async ({ app, instance }) => {
+(wants('vault') ? test : test.skip)('variable vault screenshot', async ({ app, remoteClient }) => {
   const panel = await showPanel(app, 'vault');
   await panel.locator('input[type=password]').nth(0).fill(PASSPHRASE);
   await panel.locator('input[type=password]').nth(1).fill(PASSPHRASE);
@@ -61,7 +61,7 @@ async function openSettings(page: Page) {
   await expect(panel.locator('.vault-list')).toContainText('HF_TOKEN');
   await panel.locator('.panel-head button.icon').first().click();
   await expect(app.locator('.pane .vault')).toBeVisible();
-  await capture(app, instance, 'vault', async () => {
+  await capture(app, remoteClient.desktop, 'vault', async () => {
     const shown = app.locator('.pane .vault');
     const gate = shown.locator('.vault-gate');
     if (await gate.isVisible()) {
@@ -73,12 +73,12 @@ async function openSettings(page: Page) {
   });
 });
 
-(wants('monitor') ? test : test.skip)('system monitor screenshot', async ({ app, instance }) => {
+(wants('monitor') ? test : test.skip)('system monitor screenshot', async ({ app, instance, remoteClient }) => {
   await instance.api('PUT', '/api/m/local/label', { label: 'gpu-server' });
   await installMonitorData(app);
   await openInPane(app, 'monitor');
   await expect(app.locator('.monitor-tm')).toContainText('python');
-  await capture(app, instance, 'monitor', async () => {
+  await capture(app, remoteClient.desktop, 'monitor', async () => {
     await app.locator('.monitor-proc-row[data-pid="2400"]').click();
     await expect(app.locator('.monitor-tm-detail')).toContainText('train.py');
     const status = app.locator('.monitor-status-item');
@@ -88,35 +88,38 @@ async function openSettings(page: Page) {
   });
 });
 
-(wants('settings') ? test : test.skip)('settings screenshot', async ({ app, instance }) => {
+(wants('settings') ? test : test.skip)('settings screenshot', async ({ app, remoteClient }) => {
   await openSettings(app);
   await expect(app.locator('.theme-picker')).toBeVisible();
-  await capture(app, instance, 'settings', async () => {
+  await capture(app, remoteClient.desktop, 'settings', async () => {
     await openSettings(app);
     await expect(app.locator('.theme-picker')).toBeVisible();
     await expect(app.locator('.settings-nav')).toContainText(/Keyboard Shortcuts|键盘快捷键/);
   });
 });
 
-(wants('security') ? test : test.skip)('browser security screenshot', async ({ app, instance }) => {
-  const risk = async () => {
-    if (await app.locator('.risk-dialog').isVisible()) return;
+(wants('security') ? test : test.skip)('access control security screenshot', async ({ app, instance, remoteClient }) => {
+  // Populate fixed demo users, resource tags, and tag-based grants for Feature 08.
+  await instance.api('POST', '/api/access/users', { id: 'ada', name: 'Ada Research', defaultLevel: 'operate' });
+  await instance.api('POST', '/api/access/users', { id: 'observer', name: 'Read-only Observer', defaultLevel: 'view' });
+  await instance.api('PUT', '/api/access/tags', { kind: 'machine', resourceId: 'local', tags: ['gpu', 'training'] });
+  await instance.api('PUT', '/api/access/grants', { subject: 'ada', tag: 'machine:gpu', level: 'operate' });
+  await instance.api('PUT', '/api/access/grants', { subject: 'observer', tag: '*', level: 'view' });
+
+  const openAccess = async () => {
     const dialog = await openSettings(app);
     await dialog
       .locator('.settings-nav button')
-      .filter({ hasText: /^(?:Plugins|插件)$/ })
+      .filter({ hasText: /^(?:Access|访问与授权)$/ })
       .click();
-    const row = dialog.locator('.plugin-row[data-plugin="vscode"]');
-    await row.locator('input[type=checkbox]').click();
-    await expect(app.locator('.risk-dialog')).toBeVisible();
-    await app.locator('.risk-dialog input[type=checkbox]').check();
-    await expect(app.locator('[data-answer="accept"]')).toBeEnabled();
+    await expect(dialog).toContainText('Ada Research');
+    await expect(dialog).toContainText('Read-only Observer');
   };
-  await risk();
-  await capture(app, instance, 'security', risk);
+  await openAccess();
+  await capture(app, remoteClient.desktop, 'security', openAccess);
 });
 
-(wants('formula') ? test : test.skip)('terminal formula screenshot', async ({ app, instance, term }) => {
+(wants('formula') ? test : test.skip)('terminal formula screenshot', async ({ app, instance, remoteClient, term }) => {
   const file = join(instance.work, 'formula.txt');
   writeFileSync(file, 'Learning rate schedule: $\\eta_t = \\frac{\\eta_0}{1 + \\gamma t}$\n');
   await newTerminal(app);
@@ -129,7 +132,7 @@ async function openSettings(page: Page) {
     const host = app.locator('.pane:has(> .pane-header.focused) .term-host');
     const box = await host.boundingBox();
     if (!box) throw new Error('terminal has no bounds');
-    await expect(host.locator('canvas').first()).toBeVisible();
+    await expect(host).toHaveAttribute('data-renderer', /./);
     for (let i = 0; i < 12; i++) {
       await app.mouse.move(box.x + 300 + (i % 2), box.y + 26);
       await app.waitForTimeout(500);
@@ -138,5 +141,5 @@ async function openSettings(page: Page) {
     await expect(app.locator('.math-popover')).toBeVisible();
   };
   await hover();
-  await capture(app, instance, 'formula', hover, false);
+  await capture(app, remoteClient.desktop, 'formula', hover, false);
 });

@@ -157,6 +157,10 @@ export class HublinkStreamPort implements Port {
   private remoteClose(): void {
     if (this.remoteClosed) return;
     this.remoteClosed = true;
+    if (!this.localClosed) {
+      this.localClosed = true;
+      this.stream.end();
+    }
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       this.onClose();
@@ -167,7 +171,7 @@ export class HublinkStreamPort implements Port {
     if (this.localClosed) return;
     this.localClosed = true;
     this.pending.length = 0;
-    if (!this.remoteClosed) this.stream.end();
+    this.stream.end();
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       queueMicrotask(this.onClose);

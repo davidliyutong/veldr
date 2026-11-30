@@ -1,9 +1,8 @@
 // Browser pane, Port Forwards panel, and Step-2 Desktop Multi-Identity /
 // Web Apps acceptance (PLAN.md §5.6):
 //
-// 1. Browser client: blank tab focuses address bar without scanning ports,
-//    Ports menu lazily probes `?probe=1` & opens Port Forwards panel, and
-//    App tabs show desktop-only placeholder.
+// 1. Browser pane (remote mode): blank tab focuses address bar without scanning
+//    ports, and Ports menu lazily probes `?probe=1` & opens Port Forwards panel.
 // 2. Desktop app (offline local multi-identity test server on 127.0.0.1):
 //    - Login including popup login (`window.open` + `window.opener` + `window.close()`),
 //    - Daily action (creating & reading per-user notes),
@@ -234,7 +233,7 @@ async function evalInWebContents<T>(desktop: Desktop, wcId: number, script: stri
   );
 }
 
-test('browser client: blank tab focuses address bar, Ports lazily probes and opens Port Forwards panel', async ({ app }) => {
+test('browser pane: blank tab focuses address bar, Ports lazily probes and opens Port Forwards panel', async ({ app }) => {
   // Open a new Browser tab via the new-tab chevron menu.
   await app.locator('.new-tab-kinds').click();
   await app.getByRole('menuitem', { name: 'Browser' }).click();

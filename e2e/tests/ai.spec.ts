@@ -1,19 +1,16 @@
 // Hub AI Assistant (docs/features/43-ai-assistant.md): default-off plugin
 // gating, Settings › Plugins enablement and AI Settings UI, offline API
 // validation and same-origin AudioWorklet CSP, a viewer's refusals (a
-// user whose grant is view, set in the hub's database) without review
-// cache writes, and Git panel CommitButton integration.
+// paired viewer user over hublink) without review cache writes, and Git panel
+// CommitButton integration.
 
-import { spawn } from 'node:child_process';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { expect, test } from '../harness/fixtures';
 import { gitConfig, repo } from '../harness/git';
-import { stopNodes, TestHome } from '../harness/home';
+import { generateX25519KeyPair } from '../harness/hublink';
 import { paths } from '../harness/paths';
-import { waitFor } from '../harness/wait';
 import { cdInTerminal, newTerminalTab, showPanel, terminalOfPane } from '../harness/ui';
 
 interface AiStatus {
@@ -23,91 +20,13 @@ interface AiStatus {
   cache: { entries: number; bytes: number; maxBytes: number; ttlDays: number };
 }
 
-/** A hub of home's instance; stop leaves home in place. */
-async function startHub(home: TestHome) {
-  const proc = spawn(paths.hub, ['--instance', home.name, '--listen', '127.0.0.1:0', '--parent-stdio', '--local-only'], {
-    cwd: home.dir,
-    env: home.env(),
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  const logs: string[] = [];
-  const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
-  createInterface({ input: proc.stderr! }).on('line', (l) => logs.push(l));
-
-  const stop = async () => {
-    if (proc.exitCode === null) {
-      proc.stdin?.end();
-      const ok = await Promise.race([exited.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 10_000))]);
-      if (!ok) {
-        proc.kill('SIGKILL');
-        await exited;
-      }
-    }
-  };
-
-  try {
-    const baseURL = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('hub did not start:\n' + logs.slice(-40).join('\n'))), 20_000);
-      createInterface({ input: proc.stdout! }).on('line', (l) => {
-        try {
-          const m = JSON.parse(l) as { event?: string; url?: string };
-          if (m.event === 'ready' && m.url) {
-            clearTimeout(timer);
-            resolve(m.url);
-          }
-        } catch {
-          logs.push(l);
-        }
-      });
-      proc.once('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`hub exited (${code}):\n${logs.slice(-40).join('\n')}`));
-      });
-    });
-    return { baseURL, stop };
-  } catch (e) {
-    await stop();
-    throw e;
-  }
-}
-
-/** The hub database of home's instance, which its hub created. */
-const hubDB = (home: TestHome) => {
-  const dataDir = join(home.dir, `.${paths.slug}-${home.name}`);
+/** The hub database of an instance's home, which its hub created. */
+const hubDB = (homeDir: string, instanceName: string) => {
+  const dataDir = join(homeDir, `.${paths.slug}-${instanceName}`);
   const files = readdirSync(dataDir).filter((f) => f.startsWith('hub-') && f.endsWith('.db'));
   expect(files).toHaveLength(1);
   return join(dataDir, files[0]);
 };
-
-/** A hub whose every user is a viewer: the grants are read when the hub
- * starts, so a first run creates the database and its default grant, and
- * the second runs with the grant lowered to view. The first stops once
- * its local machine is ready, so that no node of it is still starting
- * when the second begins. stopHub leaves the home for a look at the
- * database; remove stops the rest and removes it. */
-async function startViewerHub(settings: Record<string, unknown>) {
-  const home = new TestHome(settings);
-  try {
-    const first = await startHub(home);
-    await waitFor(
-      async () => {
-        const list = (await (await fetch(first.baseURL + '/api/machines')).json()) as Array<{ id: string; status: string }>;
-        return list.find((m) => m.id === 'local')?.status === 'ready';
-      },
-      { what: 'the local machine to connect', timeout: 20_000 },
-    );
-    await first.stop();
-    stopNodes(home.dir, home.name);
-    const db = new DatabaseSync(hubDB(home));
-    db.exec(`UPDATE access_grants SET level = 'view'`);
-    db.close();
-    const hub = await startHub(home);
-    return { home, baseURL: hub.baseURL, stopHub: hub.stop, remove: () => home.remove() };
-  } catch (e) {
-    await home.remove();
-    throw e;
-  }
-}
 
 test('AI Assistant is off by default, enables in Settings, validates API inputs, and serves AudioWorklet same-origin', async ({
   app,
@@ -211,79 +130,92 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   const cleared = await instance.api<{ ok: boolean; removed: number }>('DELETE', '/api/p/ai/cache', { scope: 'all' });
   expect(cleared).toEqual({ ok: true, removed: 0 });
 
-  // Same-origin AudioWorklet is served without relaxing script-src CSP.
-  const indexRes = await fetch(instance.baseURL + '/');
-  const csp = indexRes.headers.get('content-security-policy') ?? '';
-  expect(csp).toContain("script-src 'self'");
-  expect(csp).not.toMatch(/script-src[^;]*(?:blob:|data:)/);
-  const workletRes = await fetch(instance.baseURL + '/ai-pcm-worklet.js');
-  expect(workletRes.status).toBe(200);
-  expect(await workletRes.text()).toContain("registerProcessor('ai-pcm-worklet'");
+  // Same-origin AudioWorklet is served from the UI origin without relaxing script-src CSP.
+  const uiAssets = await app.evaluate(async () => {
+    const indexRes = await fetch('/');
+    const workletRes = await fetch('/ai-pcm-worklet.js');
+    return {
+      csp: indexRes.headers.get('content-security-policy') ?? '',
+      workletStatus: workletRes.status,
+      workletText: await workletRes.text(),
+    };
+  });
+  expect(uiAssets.csp).toContain("script-src 'self'");
+  expect(uiAssets.csp).not.toMatch(/script-src[^;]*(?:blob:|data:)/);
+  expect(uiAssets.workletStatus).toBe(200);
+  expect(uiAssets.workletText).toContain("registerProcessor('ai-pcm-worklet'");
 });
 
-test("AI Assistant refuses a viewer's write tasks and routes and writes no review cache for one", async () => {
-  const ro = await startViewerHub({ 'plugins.ai.enabled': true });
-  try {
-    const req = (method: string, path: string, body?: unknown) =>
-      fetch(ro.baseURL + path, {
-        method,
-        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
+test.describe('viewer authorization', () => {
+  test.use({ instanceOptions: { settings: { 'plugins.ai.enabled': true } } });
 
-    // Read endpoints succeed for a viewer.
-    for (const path of ['/api/p/ai/status', '/api/p/ai/usage?range=30d', '/api/p/ai/cache', '/api/p/ai/models']) {
-      const res = await req('GET', path);
-      expect(res.status, `GET ${path}`).toBe(200);
-    }
+  test("AI Assistant refuses a viewer's write tasks and routes and writes no review cache for one", async ({ instance }) => {
+    // Keep owner at admin, create a viewer user with strictly `view` level,
+    // remove the default wildcard admin grant, and connect as a paired viewer
+    // device over hublink (`client.sock` + Noise IK).
+    await instance.api('PUT', '/api/access/grants', { subject: 'owner', tag: '*', level: 'admin' });
+    await instance.api('POST', '/api/access/users', { id: 'viewer', name: 'Viewer', defaultLevel: 'view' });
+    await instance.api('DELETE', '/api/access/grants?subject=*&tag=*');
 
-    // Mutating tasks are refused with 403 forbidden.
-    for (const body of [
-      { task: 'commit', machine: 'local', repo: ro.home.work },
-      { task: 'complete', prefix: 'const x = ' },
-      { task: 'polish', text: 'um fix the bug' },
-    ]) {
-      const res = await req('POST', '/api/p/ai/run', body);
-      expect(res.status, `POST /api/p/ai/run (${body.task})`).toBe(403);
-      expect(await res.json()).toMatchObject({ error: 'forbidden' });
-    }
-
-    // Mutating cache, model and speech routes are refused with 403 forbidden.
-    for (const [method, path, body] of [
-      ['DELETE', '/api/p/ai/cache', { scope: 'all' }],
-      ['POST', '/api/p/ai/models/silero-vad/install', undefined],
-      ['DELETE', '/api/p/ai/models/silero-vad/install', undefined],
-      ['DELETE', '/api/p/ai/models/silero-vad', undefined],
-      ['GET', '/api/p/ai/speech/ws', undefined],
-    ] as const) {
-      const res = await req(method, path, body);
-      expect(res.status, `${method} ${path}`).toBe(403);
-      expect(await res.json()).toMatchObject({ error: 'forbidden' });
-    }
-
-    // A viewer's explain and translate pass the level check (failing only on not_configured).
-    for (const body of [
-      { task: 'explain', text: 'const x = 1;' },
-      { task: 'translate', text: 'hello', targetLanguage: 'zh-CN' },
-    ]) {
-      const res = await req('POST', '/api/p/ai/run', body);
-      expect(res.status, `POST /api/p/ai/run (${body.task})`).toBe(400);
-      expect(await res.json()).toMatchObject({ error: 'not_configured' });
-    }
-
-    // No review cache row for a viewer, read once the hub has stopped.
-    await ro.stopHub();
-    const db = new DatabaseSync(hubDB(ro.home), { readOnly: true });
+    const viewerKeys = generateX25519KeyPair();
+    const viewerPub = Buffer.from(viewerKeys.publicKey).toString('hex');
+    await instance.pairDevice(viewerPub, 'viewer-client', { user: 'viewer', deviceClass: 'desktop' });
+    const viewer = await instance.openHublinkClient(viewerKeys);
     try {
-      const table = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ai_review_cache'`).get();
-      if (table) expect(db.prepare('SELECT count(*) AS n FROM ai_review_cache').get()).toEqual({ n: 0 });
+      // Read endpoints succeed for a viewer.
+      for (const path of ['/api/p/ai/status', '/api/p/ai/usage?range=30d', '/api/p/ai/cache', '/api/p/ai/models']) {
+        const res = await viewer.fetch('GET', path);
+        expect(res.status, `GET ${path}`).toBe(200);
+      }
+
+      // Mutating tasks are refused with 403 forbidden.
+      for (const body of [
+        { task: 'commit', machine: 'local', repo: instance.work },
+        { task: 'complete', prefix: 'const x = ' },
+        { task: 'polish', text: 'um fix the bug' },
+      ]) {
+        const res = await viewer.fetch('POST', '/api/p/ai/run', body);
+        expect(res.status, `POST /api/p/ai/run (${body.task})`).toBe(403);
+        expect(await res.json()).toMatchObject({ error: 'forbidden' });
+      }
+
+      // Mutating cache, model and speech routes are refused with 403 forbidden.
+      for (const [method, path, body] of [
+        ['DELETE', '/api/p/ai/cache', { scope: 'all' }],
+        ['POST', '/api/p/ai/models/silero-vad/install', undefined],
+        ['DELETE', '/api/p/ai/models/silero-vad/install', undefined],
+        ['DELETE', '/api/p/ai/models/silero-vad', undefined],
+        ['GET', '/api/p/ai/speech/ws', undefined],
+      ] as const) {
+        const res = await viewer.fetch(method, path, body);
+        expect(res.status, `${method} ${path}`).toBe(403);
+        expect(await res.json()).toMatchObject({ error: 'forbidden' });
+      }
+
+      // A viewer's explain and translate pass the level check (failing only on not_configured).
+      for (const body of [
+        { task: 'explain', text: 'const x = 1;' },
+        { task: 'translate', text: 'hello', targetLanguage: 'zh-CN' },
+      ]) {
+        const res = await viewer.fetch('POST', '/api/p/ai/run', body);
+        expect(res.status, `POST /api/p/ai/run (${body.task})`).toBe(400);
+        expect(await res.json()).toMatchObject({ error: 'not_configured' });
+      }
+
+      // No review cache row for a viewer, read once the hub has stopped.
+      viewer.close('done');
+      await instance.stopHub();
+      const db = new DatabaseSync(hubDB(instance.home, instance.name), { readOnly: true });
+      try {
+        const table = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ai_review_cache'`).get();
+        if (table) expect(db.prepare('SELECT count(*) AS n FROM ai_review_cache').get()).toEqual({ n: 0 });
+      } finally {
+        db.close();
+      }
     } finally {
-      db.close();
+      viewer.close('cleanup');
     }
-  } finally {
-    await ro.stopHub();
-    await ro.remove();
-  }
+  });
 });
 
 test("Git Source Control mounts the CommitButton when AI Assistant is enabled, opens the task's model with none chosen, is disabled with 0 staged files, and detaches when disabled", async ({

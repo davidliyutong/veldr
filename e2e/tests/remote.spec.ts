@@ -14,7 +14,7 @@
 // Skips when the desktop app or hub binary is not built or there is no display
 // (same gating as desktop.spec.ts).
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -84,38 +84,6 @@ async function probeDesktopChannel(page: Page, path: string): Promise<{ opened: 
   );
 }
 
-/** Installs an isolated `ssh` wrapper in the desktop test home's `bin/` (first
- * on PATH) that executes `<slug> pair` / `<slug> dial` inside the isolated
- * remote Hub instance's HOME with the built hub binary symlinked as `<slug>`. */
-function installRemoteSshShim(desktopBinDir: string, remoteHomeDir: string): void {
-  const remoteBin = join(remoteHomeDir, 'remote-hub-bin');
-  mkdirSync(remoteBin, { recursive: true });
-  const linkPath = join(remoteBin, paths.slug);
-  if (!existsSync(linkPath)) symlinkSync(paths.hub, linkPath);
-
-  const script = [
-    '#!/bin/sh',
-    'while [ "$#" -gt 0 ]; do',
-    '  if [ "$1" = "--" ]; then',
-    '    shift',
-    '    break',
-    '  fi',
-    '  shift',
-    'done',
-    '# Skip ssh target argument',
-    'if [ "$#" -gt 0 ]; then shift; fi',
-    'cmd="$*"',
-    `export HOME=${JSON.stringify(remoteHomeDir)}`,
-    `export PATH=${JSON.stringify(`${remoteBin}:/usr/bin:/bin:/usr/sbin:/sbin`)}`,
-    'exec /bin/sh -c "$cmd"',
-    '',
-  ].join('\n');
-
-  const sshPath = join(desktopBinDir, 'ssh');
-  writeFileSync(sshPath, script, { mode: 0o755 });
-  chmodSync(sshPath, 0o755);
-}
-
 // Fixture order: `instance` first, `desktop` second so Playwright tears down
 // `desktop` (stopping any SSH shim child) BEFORE `remoteHub.stop()` checks
 // `processesOf(remoteHub.home)` for lingering processes.
@@ -141,13 +109,12 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
   });
   await new Promise<void>((resolve) => backendServer.listen(0, '127.0.0.1', () => resolve()));
   const backendPort = (backendServer.address() as AddressInfo).port;
+  const target = desktop.registerRemoteTarget(remoteHub);
 
   try {
-    installRemoteSshShim(desktop.home.bin, remoteHub.home);
-
     // 1. Pair desktop with the isolated remote Hub via real SSH -> `<slug> pair --instance ...`.
     const pairResult = await desktop.win.evaluate(
-      async ([instName]) => {
+      async ([sshTarget, instName]) => {
         const shell = (
           window as unknown as {
             desktopShell: {
@@ -165,20 +132,25 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
             };
           }
         ).desktopShell;
-        return await shell.hubs.pairSsh({ target: 'remote-e2e', instance: instName, name: 'Remote E2E Hub' });
+        return await shell.hubs.pairSsh({ target: sshTarget, instance: instName, name: 'Remote E2E Hub' });
       },
-      [remoteHub.name] as const,
+      [target, remoteHub.name] as const,
     );
     expect(pairResult.ok, JSON.stringify(pairResult)).toBe(true);
     if (!pairResult.ok || pairResult.status !== 'paired') throw new Error(`unexpected pair result: ${JSON.stringify(pairResult)}`);
     const hubId = pairResult.hub.id;
     const expectedRemoteOrigin = `https://${hubId}.hub.${paths.slug}.localhost`;
+    const desktopPubkey = await desktop.devicePubkey();
 
     // Verify paired device is recorded on the remote Hub.
-    const devicesBefore = await remoteHub.api<{ hubId: string; devices: Array<{ id: string; name: string }> }>('GET', '/api/devices');
+    const devicesBefore = await remoteHub.api<{ hubId: string; devices: Array<{ id: string; pubkey: string; name: string }> }>(
+      'GET',
+      '/api/devices',
+    );
     expect(devicesBefore.hubId).toBe(hubId);
-    expect(devicesBefore.devices.length).toBe(1);
-    const pairedDeviceId = devicesBefore.devices[0]!.id;
+    const desktopDevice = devicesBefore.devices.find((d) => d.pubkey === desktopPubkey);
+    expect(desktopDevice).toBeDefined();
+    const pairedDeviceId = desktopDevice!.id;
 
     // 2. Switch main window to the paired remote Hub (recreates window in `persist:hub-<hubId>`).
     const nextWindowPromise = desktop.app.waitForEvent('window', { timeout: 30_000 });
@@ -321,6 +293,7 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
       { what: 'local loopback forward to close after device revocation', timeout: 10_000 },
     );
   } finally {
+    desktop.unregisterRemoteTarget(target);
     await new Promise<void>((resolve) => backendServer.close(() => resolve()));
   }
 });

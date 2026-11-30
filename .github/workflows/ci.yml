@@ -87,16 +87,24 @@ jobs:
           cache: pnpm
           cache-dependency-path: |
             web/pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
-      - name: Chromium and its system libraries
-        run: pnpm -C e2e install --frozen-lockfile && pnpm -C e2e exec playwright install --with-deps --no-shell chromium
-      - run: make e2e
+      - name: Desktop Electron, Xvfb and system libraries
+        run: |
+          pnpm -C desktop install --frozen-lockfile
+          pnpm -C e2e install --frozen-lockfile
+          pnpm -C e2e exec playwright install --with-deps --no-shell chromium
+          command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb)
+      - name: Run E2E under Xvfb
+        run: xvfb-run -a -s "-screen 0 2200x1300x24" make e2e
         env:
           E2E_REQUIRE_DOCKER: 1
+          E2E_REQUIRE_DESKTOP: 1
+          E2E_ELECTRON_NO_SANDBOX: 1
           SKIP_AI_RUNTIME: 1
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

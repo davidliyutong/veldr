@@ -30,6 +30,7 @@ const tests = [
   'privacy',
   'protocol',
   'relay',
+  'screenshotMode',
   'startup',
   'titlebar',
   'unlockStore',
