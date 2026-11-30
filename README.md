@@ -2,31 +2,31 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A terminal-first, multi-machine, agent-native web IDE built on the [herdr-core](https://github.com/herdrdev/herdr-core) terminal core: the workspaces and terminals of every machine in one browser tab, with VS Code (code-server) one click away.
+A desktop-first, multi-machine, agent-native IDE built on the [herdr-core](https://github.com/herdrdev/herdr-core) terminal core: the workspaces and terminals of local and remote machines in one app, with isolated VS Code (code-server) panes one click away and remote headless hubs reached over encrypted hublink.
 
-![A workstation and GPU server in one tab: Claude Code waiting in the agent inbox, with an agent chat and terminal in split panes and a GPU monitor](docs/images/overview.png)
+![A workstation and GPU server in one window: Claude Code waiting in the agent inbox, with an agent chat and terminal in split panes and a GPU monitor](docs/images/overview.png)
 
 ## Features
 
-- **Terminals in the browser.** Ghostty's terminal library, compiled to WebAssembly, emulates each terminal; WebGL draws it. Keys are encoded for the program in the pane (kitty keyboard protocol included), with mouse, IME, scrollback and OSC 52 copy.
-- **Workspaces, tabs and splits.** A layout document kept on each machine, the same in every browser and the desktop app. Drag, rename, pin, split and reorder with the mouse, or detach a tab into its own standalone window and dock it back without interrupting it; right-click anything for its commands. A pinned tab stays first and `cmd+w` does not close it. Hold Cmd (Alt on Windows and Linux) and swipe left or right, back and forth, to pick a tab, or up and down over the left sidebar to pick a workspace, or above them an agent of its Agents section, and release the key to show it (an agent's finished turn is then marked read); the direction of either swipe can be reversed in Settings › Panes and Tabs.
+- **Hardware-accelerated terminals.** Ghostty's terminal library, compiled to WebAssembly, emulates each terminal; WebGL draws it. Keys are encoded for the program in the pane (kitty keyboard protocol included), with mouse, IME, scrollback and OSC 52 copy.
+- **Workspaces, tabs and splits.** A layout document kept on each machine, shared across desktop windows and connected remote clients. Drag, rename, pin, split and reorder with the mouse, or detach a tab into its own standalone window and dock it back without interrupting it; right-click anything for its commands. A pinned tab stays first and `cmd+w` does not close it. Hold Cmd (Alt on Windows and Linux) and swipe left or right, back and forth, to pick a tab, or up and down over the left sidebar to pick a workspace, or above them an agent of its Agents section, and release the key to show it (an agent's finished turn is then marked read); the direction of either swipe can be reversed in Settings › Panes and Tabs.
 - **Keys left to the programs.** The few default keys take almost nothing from the terminals; `ctrl+b` moves the keyboard from an editor to its pane header and back, and stays the program's (tmux) in a terminal. Every key can be rebound or unbound, chords included.
-- **Terminal core included.** herdr-core is installed on a machine the first time its terminals are shown; machines need nothing installed and no internet. Programs keep running when the browser or the hub stops.
+- **Terminal core included.** herdr-core is installed on a machine the first time its terminals are shown; machines need nothing installed and no internet. Programs keep running when the desktop app or hub stops.
 - **Workspaces come back.** After a machine restarts, its tabs return as shells in their directories, and Claude Code, Codex and Antigravity resume the session each ran (`claude --resume <id>`, `codex resume <id>`, `agy --resume <id>`) once the machine confirms it, else the directory's latest conversation ([33](docs/features/33-workspace-restore.md)).
 - **Multi-machine.** Add any host of `~/.ssh/config` or any ssh target. One ssh connection per machine runs a small static agent that multiplexes everything; nothing listens on the machines. Cluster nodes sharing one home directory (NFS) stay separate machines, each with its own sockets, terminal core and files ([40](docs/features/40-shared-homes.md)).
 - **Agent-native.** An inbox of agents that are blocked or done on every machine, with notifications and sounds. Each machine detects Claude Code, Codex, Antigravity, Gemini, OpenCode and more, whether they work, wait or finished, and which session Claude Code, Codex and Antigravity run, showing live context usage in the status bar ([35](docs/features/35-agent-native-view.md)).
 - **Chats.** A tab can be a chat with Claude Code, Codex, Antigravity (ACP), Kimi Code or Grok running headless on any machine: streamed text, permissions, questions and plans answered in cards, per-provider model filtering and start model (a fixed model or the last one chosen), effort and mode per chat (full access only where the machine allows it), images, recursive `@` files and a file picker, Markdown composer editing and preview, per-message queuing with withdraw and explicit steer/interrupt, session fork, rewind and switch-agent handoff, background task and subagent controls, and click-to-compact context usage and cost. A chat host on each machine keeps chats across disconnects within limits you set and stops idle agents; chats count in the agent inbox. A session moves between a terminal and a chat either way ([37](docs/features/37-agent-chats.md)).
 - **Terminal history.** Opt in per machine (terminal output can hold secrets) and the machine keeps bounded snapshots of its terminals' output; after its terminal core restarts, each terminal shows its old output above the new shell ([36](docs/features/36-terminal-history.md)).
-- **VS Code on demand.** code-server per machine, installed from the hub host without internet on the machines, as a pane beside the terminals; terminal `path:line` links open in the file explorer's preview editor by default, or in VS Code when `files.openLinks` is set to `vscode`. In the desktop app each machine's workbench runs in an isolated native `WebContentsView` with its own origin; in browsers it stays off by default because its extensions share the UI's origin.
-- **Program windows.** Windows of programs on remote Linux machines (matplotlib, MuJoCo, Isaac Sim) open in browser windows, drawn on the GPU where there is one and streamed as video while they change.
+- **VS Code on demand.** code-server per machine, installed from the hub host without internet on the machines, as a pane beside the terminals; terminal `path:line` links open in the file explorer's preview editor by default, or in VS Code when `files.openLinks` is set to `vscode`. Each machine's workbench runs in an isolated native `WebContentsView` with its own origin and storage partition ([05](docs/features/05-vscode-panes.md)).
+- **Program windows.** Windows of programs on remote Linux machines (matplotlib, MuJoCo, Isaac Sim) open in dedicated app windows, drawn on the GPU where there is one and streamed as video while they change.
 - **Quick Look.** ⌘/Ctrl-click or right-click a path in a terminal to preview images, video, audio, PDFs, code (about 125 languages) or Markdown beside it; a folder opens in the File Explorer's tree.
 - **Formulas.** Rest the pointer on a LaTeX formula an agent printed to see it typeset and copy its source.
 - **Find.** ⌘F (Ctrl+Shift+F elsewhere) finds text in a pane's output, scrollback included.
 - **Files to and from machines.** Paste or drop files into a pane to upload them and paste their paths; download any path, folders as zip archives. The status bar shows the transfers' progress.
-- **Several users at once.** The hub is a server, as a game server is for its players: every browser and the desktop app show and type into the same terminals, and what each user may do comes from the hub's grants, by tag (every user has full access until grants say otherwise).
-- **Plugins and the right sidebar.** Features that come as plugins add panels, panes, commands and status bar items; each can be turned off in Settings › Plugins, and right-rail panel icons can be reordered by dragging or hidden per browser; hold Cmd (Alt on Windows and Linux) and swipe up or down, back and forth, to pick one from a list and release the key to show it (with a tick of the trackpad in the desktop app on macOS).
+- **Remote mode and several users at once.** Run a headless hub (`veldr serve`) on any always-on Linux or macOS host and connect paired desktop apps or the Mobile PWA over Noise IK hublink (SSH, WebRTC, or opt-in WSS — no TCP listener by default). Paired clients share terminals, layouts and chats, and what each user and device class may do comes from tag-based grants in the hub's database (every user has full access until grants say otherwise).
+- **Plugins and the right sidebar.** Features that come as plugins add panels, panes, commands and status bar items; each can be turned off in Settings › Plugins, and right-rail panel icons can be reordered by dragging or hidden locally; hold Cmd (Alt on Windows and Linux) and swipe up or down, back and forth, to pick one from a list and release the key to show it (with a tick of the trackpad on macOS).
 - **File explorer.** A tree of the machine's files that follows the focused terminal, with a whole-project filename filter (regular expressions included); drag rows onto a terminal to paste their paths or onto a chat to attach them; an editor with Markdown Preview/Split/Source modes whose saves never overwrite a change made on the machine; and a Scratchpad tab for quick notes, kept until you save them where you choose ([28](docs/features/28-file-explorer.md)).
-- **Browser.** A tab shows a machine's `localhost` service through an auto or manual port forward, managed from the **Port Forwards** panel with lazy HTTP/HTTPS protocol probing; forwards are made only when you open them ([32](docs/features/32-browser-and-ports.md)). In the desktop app browser tabs run in native `WebContentsView`s with detached DevTools, Web Apps pinned in the sidebar, and isolated identity profiles ([45](docs/features/45-web-apps.md)).
+- **Browser.** Native `WebContentsView` tabs show a machine's `localhost` service through an auto or manual port forward, managed from the **Port Forwards** panel (grouped by Hub across remote hubs) with lazy HTTP/HTTPS protocol probing, detached DevTools, Web Apps pinned in the sidebar, and isolated identity profiles; forwards are made only when you open them ([32](docs/features/32-browser-and-ports.md), [45](docs/features/45-web-apps.md)).
 - **Git.** VS Code's Source Control and Git Graph without VS Code, for the focused pane's repository on any machine: stage ranges, commit, branch, pull and push ([31](docs/features/31-git.md)).
 - **System monitor and task manager.** CPU, memory, GPUs, network and disks of each machine, hardware temperatures and fan speeds, and a process tree with guarded signals ([34](docs/features/34-system-monitor.md)).
 - **Project search.** A Search panel finds text in the files of a folder on any machine, as VS Code's search view: match case, whole word, regular expressions, include and exclude globs; a click opens the match. ripgrep where the machine has it, a bounded search of its own otherwise ([41](docs/features/41-project-search.md)).
@@ -35,7 +35,7 @@ A terminal-first, multi-machine, agent-native web IDE built on the [herdr-core](
 - **AI providers.** One list in Settings › AI of every way the app reaches a model: OpenAI, Anthropic and any OpenAI-compatible endpoint (several of each, keys kept on the hub host and never shown again), the coding agents signed in on the machines, and local models; each feature's purposes (chats with each agent, every AI assistant task) choose provider and model with one picker, and the models an entry shows are the same everywhere ([44](docs/features/44-ai-providers.md)).
 - **AI assistant.** Optional plugin (off by default) for Git commit descriptions from staged changes, hunk-by-hunk and batch diff review with a cache you can see and clear (kept when a change is staged or moved), explaining or translating code selections and chat messages, inline completion on local or API models with tuning and statistics, voice dictation into terminals, chats and editors that keeps listening until you end it, adding each sentence where the cursor is (Option/Alt push-to-talk, polish that learns your habits, undo) with statistics, and long-term usage statistics ([43](docs/features/43-ai-assistant.md)).
 - **Agent collaboration.** Per-workspace opt-in (default off) MCP interconnect for Claude Code, Codex, Antigravity, Kimi Code and Grok with 25 workspace-scoped tools, strict `(session, object, action)` approvals, a bounded SQLite mailbox and wake controller, and Git-backed managed config (`skills`, `agents`, `rules`, `MCP`) activated atomically on nodes into chat sessions only without touching `$HOME` ([47](docs/features/47-agent-collab.md)).
-- **Settings.** Language (English, Chinese), themes, terminal font and colors, notifications and every shortcut, in one searchable tab laid out as VS Code's, which each browser opens beside its terminals without changing the layout other clients see. Kept on the hub's host in two JSON files you can also edit by hand ([13](docs/features/13-settings-and-appearance.md)). In the desktop app on macOS and Windows 11 the window can be glass, the desktop showing through it blurred.
+- **Settings.** Language (English, Chinese), themes, terminal font and colors, notifications and every shortcut, in one searchable tab laid out as VS Code's, which each client opens beside its terminals without changing the layout other clients see. Kept on the hub's host in two JSON files you can also edit by hand ([13](docs/features/13-settings-and-appearance.md)). On macOS and Windows 11 the window can be glass, the desktop showing through it blurred.
 
 ## Screenshots
 
@@ -49,7 +49,7 @@ Click a screenshot to see it at full size.
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/windows.png"><img src="docs/images/windows.png" width="100%" alt="A fixed two-source interference plot from the GPU server, composed over the terminal that started it"></a>
-      <br><b>Program windows.</b> A matplotlib window on a remote Linux machine opens in a browser window of its own, with mouse and keyboard.
+      <br><b>Program windows.</b> A matplotlib window on a remote Linux machine opens in a dedicated app window, with mouse and keyboard.
     </td>
   </tr>
   <tr>
@@ -84,8 +84,8 @@ Click a screenshot to see it at full size.
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/images/security.png"><img src="docs/images/security.png" width="100%" alt="The VS Code browser risk confirmation with its acknowledgement checked"></a>
-      <br><b>Explicit browser security.</b> Enabling VS Code in a browser requires acknowledging what its extensions and webviews can access.
+      <a href="docs/images/security.png"><img src="docs/images/security.png" width="100%" alt="Access control, tag-based grants, and paired devices settings"></a>
+      <br><b>Access and paired devices.</b> Manage users, tag-based grants, pending pairing requests, and paired hublink devices directly in Settings.
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/browser.png"><img src="docs/images/browser.png" width="100%" alt="The remote training dashboard in a browser pane with its port-forward list"></a>
@@ -126,7 +126,9 @@ Click a screenshot to see it at full size.
 
 ## Quick start
 
-Install the CLI on Linux or macOS (`~/.local/bin/veldr`, verified against the release's `SHA256SUMS`):
+Download the [Desktop app](#desktop-app) from [GitHub Releases](https://github.com/davidliyutong/veldr/releases) to start right away on macOS, Windows or Linux.
+
+To run a headless hub on an always-on Linux or macOS host (listening only on `<run>/client.sock`, mode `0600`, for paired desktop apps and the Mobile PWA), install the CLI (`~/.local/bin/veldr`, verified against the release's `SHA256SUMS`):
 
 ```bash
 curl -fsSL https://veldr.app/cli/install.sh | sh
@@ -146,7 +148,7 @@ cd dist/packages/veldr-$(scripts/platform.sh)
 
 Or extract the matching archive from `dist/release/` and run `./veldr`; to download a release by hand, see [Download from GitHub Releases](#download-from-github-releases). Add SSH machines with **Add Machine…** in the sidebar. A hub from GitHub Releases has each machine download its platform's build. One built here serves machines of its own platform only, unless you build the others too (`TARGETS="linux/amd64 linux/arm64 …" make build`, its own among them) and start it with `--agent-dir dist/release`.
 
-Open <http://127.0.0.1:7780>. The status bar opens the command palette and the list of shortcuts. All flags are listed in [docs/reference.md](docs/reference.md).
+Pair a desktop client or Mobile PWA with `veldr pair` (or restricted SSH `veldr dial`); see [Remote access](#remote-access). The status bar opens the command palette and the list of shortcuts. All flags are listed in [docs/reference.md](docs/reference.md).
 
 ## Download from GitHub Releases
 
@@ -182,7 +184,7 @@ For the desktop app, download its package for your system from the same release 
 
 ## Desktop app
 
-The same UI in an Electron app with a hub of its own, which runs inside the app and listens on no port (instance `desktop`), for macOS, Windows and Linux. It serves only its own windows, never browsers (for those, run `veldr`). It keeps its settings, keybindings, machines and variable vault in `~/.veldr/`, as `veldr` run without `--instance` does, so while one of the two runs on a computer the other does not start; the machines' terminals and chats are shared with every hub of the default namespace. Download it from GitHub Releases:
+The primary client is an Electron desktop app for macOS, Windows and Linux with a built-in hub (`veldr desktop`, instance `desktop`) that runs over multiplexed stdio and listens on no port, and also connects to remote headless hubs over hublink (SSH, WebRTC, or opt-in WSS). The built-in hub keeps its settings, keybindings, machines and variable vault in `~/.veldr/`, as `veldr` run without `--instance` does, so while one of the two runs on a computer the other does not start; the machines' terminals and chats are shared with every hub of the default namespace. Download it from GitHub Releases:
 
 | | macOS | Windows | Linux |
 | --- | --- | --- | --- |
@@ -213,7 +215,7 @@ Quitting the app stops its hub; the machines' terminals keep running. See [deskt
 
 ## Remote access
 
-For browser access, veldr has no login of its own: keep it on `127.0.0.1` and put an authenticating reverse proxy with HTTPS in front (Tailscale, Caddy, nginx), then pass its origin with `--allowed-origin` and single identity header with `--user-header`. For remote desktop access without exposing a TCP port, `veldr serve` on Linux and macOS also listens on a `0600` Unix socket (`client.sock`) for end-to-end encrypted Noise IK hublink sessions over SSH (`veldr pair`, `veldr dial`, `veldr devices`, including restricted SSH `command="veldr dial --instance X",restrict` keys for non-owner users). Several users can use one hub at once: what each may do (view, operate, admin) comes from tag-based grants in the hub's database, never from a flag; a new database gives every user full access. Optional guardrails: a proxy secret header and an audit log. See [docs/deployment.md](docs/deployment.md), [46](docs/features/46-remote-mode.md) and [SECURITY.md](SECURITY.md).
+Headless `veldr serve` hubs bind no TCP port by default and serve no browser WebUI: on Linux and macOS the hub listens only on a `0600` Unix socket (`<run>/client.sock`) for end-to-end encrypted Noise IK hublink sessions, reached over SSH (`veldr pair`, `veldr dial`, `veldr devices`, including restricted SSH `command="veldr dial --instance X",restrict` keys for non-owner users), WebRTC, or an opt-in WSS direct endpoint. Paired desktop apps and the Mobile PWA (`device_class: "mobile"`) can use one hub at once: what each user may do (`view`, `operate`, `admin`) comes from tag-based grants and device classes in the hub's database, never from a flag; a new database gives every user full access. Use `--audit-log` to record security-relevant events. See [docs/deployment.md](docs/deployment.md), [46](docs/features/46-remote-mode.md) and [SECURITY.md](SECURITY.md).
 
 ## Air-gapped networks
 
@@ -222,7 +224,7 @@ Machines need no internet access. A machine that has it downloads its platform's
 ## Documentation
 
 - [docs/reference.md](docs/reference.md) – flags, shortcuts, environment, files
-- [docs/deployment.md](docs/deployment.md) – reverse proxies, air-gapped installs, remote resources, services
+- [docs/deployment.md](docs/deployment.md) – headless hubs, remote mode, air-gapped installs, remote resources, services
 - [docs/architecture.md](docs/architecture.md) – components and protocols
 - [docs/features/](docs/features/README.md) – one design document per feature, with the alternatives considered
 - [SECURITY.md](SECURITY.md) – threat model and reporting
@@ -230,8 +232,8 @@ Machines need no internet access. A machine that has it downloads its platform's
 ## Development
 
 ```bash
-make dev-hub       # hub on :7790 with --instance dev (terminal core session veldr-dev-<host id>)
-make dev-web       # UI with hot reload on :5173
+make dev-desktop   # desktop app in source mode (hot-reload UI + auto-restarting dev hub)
+make dev-hub       # compiled headless hub with --instance dev (client.sock only)
 make check test    # before sending a PR
 ```
 

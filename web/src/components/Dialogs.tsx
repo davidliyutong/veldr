@@ -29,7 +29,6 @@ export function Dialogs() {
   }, [req]);
   if (!req) return null;
   if (req.kind === 'confirm') return <ConfirmDialog req={req} />;
-  if (req.kind === 'risk') return <RiskDialog req={req} />;
   if (req.kind === 'download') return <DownloadDialog req={req} />;
   if (req.kind === 'unsaved') return <UnsavedDialog req={req} />;
   if (req.kind === 'saveAs') return <SaveAsDialog req={req} />;
@@ -140,44 +139,6 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
         </button>
         <button className="primary" autoFocus onClick={() => done('save')}>
           {t('unsaved.saveAll')}
-        </button>
-      </div>
-    </Frame>
-  );
-}
-
-/** A risk to accept (riskDialog): what is at risk, and the confirm button
- * only once the box is ticked; Cancel has the focus. */
-function RiskDialog({ req }: { req: Extract<DialogRequest, { kind: 'risk' }> }) {
-  const [accepted, setAccepted] = useState(false);
-  useEffect(() => setAccepted(false), [req]);
-  const done = (ok: boolean) => {
-    closeDialog(req);
-    req.resolve(ok);
-  };
-  return (
-    <Frame title={req.title} onCancel={() => done(false)}>
-      <div className="dialog-body risk-dialog">
-        <p>{req.intro}</p>
-        <ul>
-          {req.points.map((p) => (
-            <li key={p}>{p}</li>
-          ))}
-        </ul>
-        {req.outro.map((p) => (
-          <p key={p}>{p}</p>
-        ))}
-        <label className="row dialog-check">
-          <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />
-          <span>{req.check}</span>
-        </label>
-      </div>
-      <div className="dialog-actions">
-        <button autoFocus onClick={() => done(false)}>
-          {t('dialog.cancel')}
-        </button>
-        <button className="primary danger" data-answer="accept" disabled={!accepted} onClick={() => accepted && done(true)}>
-          {req.confirm}
         </button>
       </div>
     </Frame>

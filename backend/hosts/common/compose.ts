@@ -169,6 +169,10 @@ export function hostRoutes(
     devices?: PairedDevices;
     sshLogin: boolean;
     web: Files | null;
+    /** Whether to register static UI routes (GET/HEAD /*). Enabled for the
+     * built-in desktop hub and schema/contract checks; disabled on headless
+     * `serve` hubs which serve no browser WebUI. */
+    serveStaticUI?: boolean;
     pluginIds?: readonly string[];
   },
 ): () => void {
@@ -226,7 +230,7 @@ export function hostRoutes(
       capabilities: capabilitiesOf(c),
     }),
   );
-  serveUI(hub.http.app, o.web);
+  if (o.serveStaticUI !== false) serveUI(hub.http.app, o.web);
   return () => {
     stopPairApproval();
     stopAccess();
@@ -291,7 +295,9 @@ export interface ComposeOptions {
   only?: readonly string[];
   guard: Guard;
   audit: Audit;
-  userHeader?: string;
+  /** Whether to serve static web UI routes (default true for built-in desktop
+   * hub; false for headless `serve` hubs). */
+  serveStaticUI?: boolean;
   /** Delay before running one-off old-database maintenance in a worker thread
    * so it does not compete with startup I/O and CPU (default 5000 ms). */
   maintenanceDelayMs?: number;
@@ -399,7 +405,6 @@ export function composeHub(o: ComposeOptions): Composed {
     guard: o.guard,
     audit: o.audit,
     access: accessOf(settingsFile, logger),
-    userHeader: o.userHeader,
     logger,
     machines,
     settings,
@@ -433,7 +438,8 @@ export function composeHub(o: ComposeOptions): Composed {
     identity,
     devices,
     sshLogin: controlDir !== '',
-    web: payloads.web,
+    web: o.serveStaticUI === false ? null : payloads.web,
+    serveStaticUI: o.serveStaticUI,
     pluginIds: o.features.map((f) => f.id),
   });
 

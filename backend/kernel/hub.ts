@@ -23,8 +23,6 @@ export interface HubOptions {
   audit: Audit;
   /** The grants that give each request its level. */
   access: Access;
-  /** The header naming the authenticated user (--user-header). */
-  userHeader?: string;
   logger: Logger;
   machines: Machines;
   settings: Settings;
@@ -84,7 +82,6 @@ export function createHub(o: HubOptions): Hub {
     guard: o.guard,
     audit: o.audit,
     access: o.access,
-    userHeader: o.userHeader,
     logger: o.logger,
     machine: (id) => o.machines.get(id),
   });

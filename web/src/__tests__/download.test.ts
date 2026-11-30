@@ -141,14 +141,14 @@ describe('pane menu', () => {
     expect(store.useStore.getState().toasts.map((x) => x.msg)).toEqual(['Could not download missing.txt: not found']);
   });
 
-  it('has no downloads for the desktop app’s own machine', () => {
-    shell = {};
+  it('has no downloads for the desktop app’s own local machine, and enables them in remote mode', () => {
+    shell = { mode: 'local' };
     const local = menus.surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' }, link: { kind: 'path', text: 'a.txt' } });
     expect(labels(local).filter((l) => l.startsWith('Download'))).toEqual([]);
     const remote = menus.surfaceMenu({ ctx: { m: 'gpu', cwd: '/home/u' } });
     expect(labels(remote)).toEqual(['Copy', '-', 'Download files…']);
-    // A browser downloads from every machine, the hub's own too.
-    shell = undefined;
+    // In remote Hub mode, the remote Hub's `local` machine is remote to this desktop.
+    shell = { mode: 'remote' };
     expect(labels(menus.surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' } }))).toContain('Download files…');
   });
 });

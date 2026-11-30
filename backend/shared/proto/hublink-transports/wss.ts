@@ -22,8 +22,8 @@ import { URL } from 'node:url';
 
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 
-import { generateSelfSignedCert, verifyPeerCertSpki, type SelfSignedCertOptions } from './cert.ts';
-import { MIN_MAX_MESSAGE, type Lane, type Transport } from './transport.ts';
+import { generateSelfSignedCert, verifyPeerCertSpki, type SelfSignedCertOptions } from './cert';
+import { MIN_MAX_MESSAGE, type Lane, type Transport } from './transport';
 
 export type WssErrorCode =
   | 'wss_disabled'

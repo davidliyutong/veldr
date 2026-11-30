@@ -9,7 +9,7 @@ import { CHANNEL_PORT, type DesktopChannels } from '../../web/src/host/contract'
 import { channels } from './bridge';
 import { isChannelId } from './hub';
 import { executed, exposed, receive, sent } from './fakeElectron';
-import { isCodeFrame, setUpFrame } from './frames';
+import { setUpFrame } from './frames';
 import { APP_ORIGIN, codeOriginForLabels } from './origin';
 
 test("a frame of another origin gets nothing; the app's get their channels", () => {
@@ -38,11 +38,10 @@ test('a channel: its id and request to the shell, its port passed on to the page
   assert.equal(posted.length, before);
 });
 
-test("VS Code's frames get the WebSocket that opens channels", () => {
-  for (const p of ['/m/local/code/', '/m/a%20b/code', '/m/x/code/stable-1/static/out/index.html']) assert.ok(isCodeFrame(p), p);
-  for (const p of ['/', '/m/local/gui/1', '/code/', '/m/local/codex/', '/api/m/local/code/status']) assert.equal(isCodeFrame(p), false, p);
-  setUpFrame({ origin: APP_ORIGIN, pathname: '/m/local/code/' });
-  assert.deepEqual(executed, [{ func: installPortSocket, args: [true] }]);
+test('same-origin app frames do not get the VS Code PortSocket shim (isolated origins only)', () => {
+  executed.length = 0;
+  assert.equal(setUpFrame({ origin: APP_ORIGIN, pathname: '/m/local/code/' }), true);
+  assert.deepEqual(executed, []);
 });
 
 test('isolated VS Code origins receive desktopChannels and PortSocket WebSocket shim', () => {

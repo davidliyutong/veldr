@@ -43,7 +43,7 @@ export function serveUI(app: Hono<Env>, files: Files | null): void {
       name = 'index.html';
     }
     if (!body) return c.text(`${SLUG}: the web UI is not built into this binary; run scripts/build.sh\n`);
-    c.header('Content-Security-Policy', appCSP(c.req.header('Host') ?? '', c.var.client === 'desktop'));
+    c.header('Content-Security-Policy', appCSP());
     c.header('Cache-Control', name.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache');
     c.header('Content-Type', getMimeType(name) ?? 'application/octet-stream');
     c.header('Content-Length', String(body.length));

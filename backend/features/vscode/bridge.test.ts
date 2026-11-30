@@ -224,7 +224,7 @@ test('close, leave, download', async () => {
 describe('through a hub', () => {
   let vc: VSCodeHub;
   beforeAll(async () => {
-    vc = await vscodeHub({ desktopOn: false, browserOn: false });
+    vc = await vscodeHub({ enabled: false });
   });
   afterAll(() => vc.stop());
 
@@ -236,13 +236,11 @@ describe('through a hub', () => {
     return { sent, send: (m: object) => h.message(JSON.stringify(m)), bridge: () => sent.filter((m) => String(m.t).startsWith('bridge.')) };
   };
 
-  // Messages of VS Code's windows reach only the pages for which VS Code
-  // is on: a browser whose switch is off gets nothing of VS Code's while
-  // the desktop app's is on, and the other way round.
-  test("messages follow each client's switch; the pages' theme", async () => {
+  // Messages of VS Code's windows reach pages only while plugins.vscode.enabled is on;
+  // only non-viewer pages can update the theme.
+  test("messages follow the VS Code switch; the pages' theme", async () => {
     const desktop = page('desktop');
-    const browser = page('browser');
-    const watcher = page('browser', true);
+    const watcher = page('desktop', true);
     const conn = await vc.agents[0].open({ op: Op.Bridge });
     const reader = new Reader(conn.stream);
     // Off: the agent's stream is refused.
@@ -255,15 +253,14 @@ describe('through a hub', () => {
     say({ type: 'hello', id: 'w', folders: ['/x'] });
     say({ type: 'sendToAgent', text: '@x' });
     await waitFor('desktop', () => desktop.bridge().length === 1);
-    expect(browser.bridge()).toEqual([]);
     vc.settings.set('plugins.vscode.enabled', '', false);
-    vc.settings.set('plugins.vscode.browser', '', true);
     say({ type: 'sendToAgent', text: '@y' });
-    await waitFor('browser', () => browser.bridge().length === 1);
+    await sleep(50);
     expect(desktop.bridge().length).toBe(1);
+    vc.settings.set('plugins.vscode.enabled', '', true);
     // The pages' theme reaches the window; a viewer's does not.
     watcher.send({ t: 'theme', kind: 'light' });
-    browser.send({ t: 'theme', kind: 'dark' });
+    desktop.send({ t: 'theme', kind: 'dark' });
     expect(JSON.parse(await r.line(1 << 20))).toEqual({ type: 'theme', kind: 'dark' });
     w.stream.end();
   });

@@ -44,6 +44,7 @@ describe('backend API contract snapshot (spec/hub-api/)', () => {
     expect(snap.errorCodes).toContain('device_revoked');
     expect(snap.errorCodes).toContain('device_class_denied');
     expect(snap.errorCodes).toContain('pair_requests_full');
+    expect(snap.errorCodes).not.toContain('proxy_secret');
   });
 
   test('diffHubApiSnapshots detects breaking changes and requires api bump', () => {

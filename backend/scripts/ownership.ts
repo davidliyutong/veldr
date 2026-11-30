@@ -369,7 +369,7 @@ export function runAllOwnershipChecks(root = REPO_ROOT): string[] {
   const modules = hubModules(features);
   const settings = new Settings('', { modules });
   const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], proxySecret: '', logger: discard }),
+    guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: noAudit,
     access: new Access(),
     logger: discard,

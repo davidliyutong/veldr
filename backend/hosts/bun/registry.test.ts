@@ -28,9 +28,10 @@ describe("the composed hub's registry", () => {
       'settings.group.usageRefresh',
       'settings.gui.gpu.vglrun',
       'settings.section.codeServer',
-      'settings.plugins.vscode.browser',
+      'settings.plugins.vscode.enabled',
     ])
       expect(keys).toContain(k);
+    expect(keys).not.toContain('settings.plugins.vscode.browser');
   });
 
   // The switches in the order the UIs list them: the features' order.
@@ -42,7 +43,6 @@ describe("the composed hub's registry", () => {
       .map((d) => d.key);
     expect(switches).toEqual([
       'plugins.vscode.enabled',
-      'plugins.vscode.browser',
       ...[
         'browser',
         'files',

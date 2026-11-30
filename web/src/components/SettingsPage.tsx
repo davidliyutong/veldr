@@ -71,7 +71,7 @@ import {
   useCorePages,
   type Page,
 } from './settings/pages';
-import { acceptRisk, ensurePluginLoaded, pluginSwitch, sectionPlugin, usePluginList } from '../plugins/registry';
+import { ensurePluginLoaded, pluginSwitch, sectionPlugin, usePluginList } from '../plugins/registry';
 import type { PluginSettingsDef } from '../plugins/api';
 
 export function settingLabel(key: string): string {
@@ -604,8 +604,6 @@ function SettingRow({
     setError(undefined);
     if (v === undefined) return done(await resetSetting(d.key, machine?.id));
     if (JSON.stringify(v) === JSON.stringify(machine ? own : value)) return;
-    // VS Code's switch for browsers asks to accept its risk first.
-    if (v === true && !(await acceptRisk(d.key))) return;
     const err = await setSetting(d.key, v, machine?.id);
     done(err);
     if (!err && d.key === 'notifications.system' && v === true) void requestNotifyPermission({ force: true });

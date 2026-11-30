@@ -1,8 +1,8 @@
 // What each frame of the app's origin and each isolated-origin VS Code view
 // gets (the main window's preload and the other windows'/views' framePreload.ts):
 // the channels to the hub (desktopChannels), which stand in for WebSockets
-// since the hub does not listen, and in VS Code's frames / isolated code views
-// a WebSocket that opens one for the page's own host (web/src/lib/portSocket.ts).
+// since the hub does not listen, and in isolated VS Code views a WebSocket that
+// opens one for the page's own host (web/src/lib/portSocket.ts).
 // A frame of another origin gets nothing.
 // Each channel's MessagePort comes from the main process, which checks the
 // frame's origin (and bound machine for isolated code views) and hands the
@@ -13,9 +13,6 @@ import { installPortSocket } from '../../web/src/lib/portSocket';
 import { CHANNEL_PORT, type DesktopChannels } from '../../web/src/host/contract';
 import { channels } from './bridge';
 import { APP_ORIGIN, isCodeOrigin, isRemoteHubOrigin } from './origin';
-
-/** VS Code's frames: below /m/<machine>/code. */
-export const isCodeFrame = (path: string): boolean => /^\/m\/[^/]+\/code(?:\/|$)/.test(path);
 
 /** A channel's id: random, so that the page's other scripts cannot take
  * another's port. */
@@ -42,6 +39,6 @@ export function setUpFrame(where: { origin: string; pathname: string }): boolean
     const port = (event as { ports?: MessagePort[] }).ports?.[0];
     if (typeof id === 'string' && port) window.postMessage({ [CHANNEL_PORT]: id }, where.origin, [port]);
   });
-  if (isCode || isCodeFrame(where.pathname)) contextBridge.executeInMainWorld({ func: installPortSocket, args: [true] });
+  if (isCode) contextBridge.executeInMainWorld({ func: installPortSocket, args: [true] });
   return true;
 }

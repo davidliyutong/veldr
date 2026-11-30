@@ -196,7 +196,7 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
     const features = describedFeatures();
     const settings = new Settings('', { modules: hubModules(features) });
     const hub = createHub({
-      guard: new Guard({ allowedOrigins: [], proxySecret: '', logger: discard }),
+      guard: new Guard({ allowedOrigins: [], logger: discard }),
       audit,
       access,
       logger: discard,

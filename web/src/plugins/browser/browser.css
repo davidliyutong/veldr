@@ -7,13 +7,6 @@
   z-index: 2;
   pointer-events: none;
 }
-.browser-frame {
-  position: absolute;
-  display: none;
-  border: 0;
-  background: var(--bg);
-  pointer-events: auto;
-}
 .browser-pane {
   position: relative;
   flex: 1;

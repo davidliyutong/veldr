@@ -182,11 +182,15 @@ if [[ -d "$hl_dir" ]]; then
       spec=${entry#*:}
       case "$base" in
         transport.ts|framing.ts|stdio.ts|socket.ts|ssh.ts|memory.ts|index.ts)
-          # L0 + barrel: allow node:*, relative ./*, and (for ssh.ts) zero-import brand/bunenv only.
+          # L0 + barrel: allow node:*, relative ./*, (for ssh.ts) zero-import brand/bunenv,
+          # and (for index.ts barrel) ../hublink-transports/* re-exports only.
           if [[ "$spec" == node:* || "$spec" == ./* ]]; then
             continue
           fi
           if [[ "$base" == "ssh.ts" && ( "$spec" == "../../lib/brand" || "$spec" == "../../lib/bunenv" ) ]]; then
+            continue
+          fi
+          if [[ "$base" == "index.ts" && "$spec" == ../hublink-transports/* ]]; then
             continue
           fi
           echo "$f:$line: forbidden import '$spec' in hublink L0 (Node built-ins only)"

@@ -6,7 +6,7 @@ import { create } from 'zustand';
 import { hasMessage, t } from '../../i18n';
 import { actions, current } from '../../actions';
 import { useStore } from '../../state/store';
-import { hostCaps, type BrowserPopupOpen } from '../../host';
+import { host, hostCaps, type BrowserPopupOpen, type RemoteForwardsChangedEvent } from '../../host';
 import * as L from '../../term/layout';
 import { answer, failureOf, jsonInit, PluginError } from '../../lib/pluginApi';
 import { isLoopbackName, isOwnAddress } from '../../lib/webUrl';
@@ -25,9 +25,11 @@ export type ForwardMode = 'auto' | 'manual';
 
 export type PortProtocol = 'http' | 'https' | 'other' | 'unknown';
 
-/** A port of a machine reachable on the hub's host: Port on machine M is
- * on the loopback port Local there. */
+/** A port of a machine reachable on this computer's loopback: `port` on machine
+ * `m` is on loopback port `local`. In remote Hub mode, `hubId` identifies which
+ * paired Hub owns the forward and `suspended` flags tunnels awaiting reconnect. */
 export interface Forward {
+  hubId?: string;
   m: string;
   port: number;
   local: number;
@@ -35,6 +37,7 @@ export interface Forward {
   connections: number;
   mode?: ForwardMode;
   label?: string;
+  suspended?: boolean;
 }
 
 export interface ListeningPort {
@@ -77,12 +80,44 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
 const forwardsUrl = (m: string) => `/api/m/${encodeURIComponent(m)}/p/browser/forwards`;
 
 export const browserApi = {
-  forwards: () => send<{ forwards: Forward[]; available: boolean; rev?: number }>('/api/p/browser/forwards', { cache: 'no-store' }),
+  forwards: async (): Promise<{ forwards: Forward[]; available: boolean; rev?: number }> => {
+    if (hostCaps().forwards) {
+      const r = await host().forwards.list();
+      return { forwards: r.forwards ?? [], available: !!r.available, rev: r.rev };
+    }
+    return send<{ forwards: Forward[]; available: boolean; rev?: number }>('/api/p/browser/forwards', { cache: 'no-store' });
+  },
   /** Makes or finds the forward of a machine's port; it counts as a use. */
-  ensure: (m: string, port: number, opts?: ForwardChangeInput) => send<Forward>(forwardsUrl(m), jsonInit('POST', { port, ...opts })),
+  ensure: async (m: string, port: number, opts?: ForwardChangeInput): Promise<Forward> => {
+    if (hostCaps().forwards) {
+      const res = await host().forwards.open({
+        m,
+        port,
+        ...(opts?.local !== undefined ? { local: opts.local } : {}),
+        ...(opts?.label ? { label: opts.label } : {}),
+        ...(opts?.mode ? { mode: opts.mode } : {}),
+      });
+      if (!res.ok) throw new BrowserError(res.error, res.message ?? '');
+      return res.forward;
+    }
+    return send<Forward>(forwardsUrl(m), jsonInit('POST', { port, ...opts }));
+  },
   /** Creates or updates a forward (strict local port bind returns 409 port_in_use). */
-  set: (m: string, port: number, opts: ForwardChangeInput) => send<Forward>(`${forwardsUrl(m)}/${port}`, jsonInit('PUT', opts)),
-  stop: (m: string, port: number) => send<{ ok: boolean }>(`${forwardsUrl(m)}/${port}`, { method: 'DELETE' }),
+  set: async (m: string, port: number, opts: ForwardChangeInput): Promise<Forward> => {
+    if (hostCaps().forwards) {
+      const res = await host().forwards.set({ m, port, ...opts });
+      if (!res.ok) throw new BrowserError(res.error, res.message ?? '');
+      return res.forward;
+    }
+    return send<Forward>(`${forwardsUrl(m)}/${port}`, jsonInit('PUT', opts));
+  },
+  stop: async (m: string, port: number): Promise<{ ok: boolean }> => {
+    if (hostCaps().forwards) {
+      const ok = await host().forwards.stop({ m, port });
+      return { ok };
+    }
+    return send<{ ok: boolean }>(`${forwardsUrl(m)}/${port}`, { method: 'DELETE' });
+  },
   /** Lists TCP listening ports on machine `m`. Pass `probe = true` to include
    * detected protocol (`?probe=1`, lazily invoked when the Ports menu opens). */
   listening: (m: string, signal?: AbortSignal, probe = false) =>
@@ -169,6 +204,27 @@ export function browserMessage(_m: string, data: unknown): void {
   void loadForwards();
 }
 
+/** Applies a desktop-host `forwards.onChanged` event in remote Hub mode. */
+export function applyRemoteForwardsEvent(ev: RemoteForwardsChangedEvent): void {
+  if (Array.isArray(ev.stopped)) {
+    for (const item of ev.stopped) {
+      revokeForward(item.m, item.port);
+      markForwardStopped(item.m, item.port);
+      unloadForward(item.m, item.port);
+    }
+  }
+  const forwards = ev.forwards ?? [];
+  useForwards.setState((s) => ({
+    forwards,
+    available: true,
+    rev: ev.rev > s.rev ? ev.rev : s.rev,
+  }));
+  for (const f of forwards) {
+    clearForwardStopped(f.m, f.port);
+    updateForwardLocal(f.m, f.port, f.local);
+  }
+}
+
 // Which forwards this page may make. A forward leads into a machine, so it
 // is made only for a port the user asked for in this page: typed into a
 // pane's address field or chosen in its Ports, added in the Port Forwards
@@ -250,27 +306,6 @@ export const isLoopbackHost = (host: string): boolean => LOOPBACK.has(host.toLow
  * loopback of the computer they run on. */
 const belowLocalhost = (host: string): boolean => host.toLowerCase().endsWith('.localhost');
 
-/**
- * The loopback name a browser pane loads a forwarded or local service from,
- * or undefined when the UI cannot safely frame one. In a browser, cookies
- * ignore ports, so a page on the UI's host name would share its cookies: a
- * forwarded page loads from the other loopback name (the CSP allows frames
- * from these two names only). The desktop app renders panes in isolated native
- * WebContentsView partitions (`persist:browser` / `persist:profile-*`) and
- * serves the UI from `https://<slug>.localhost`, so localhost is always safe
- * and preferred.
- */
-export function otherHost(
-  uiHost: string = globalThis.location?.hostname ?? '',
-  embedded: boolean = hostCaps().browser,
-): 'localhost' | '127.0.0.1' | undefined {
-  if (embedded) return 'localhost';
-  const h = uiHost.toLowerCase();
-  if (h === '127.0.0.1') return 'localhost';
-  if (h === 'localhost') return '127.0.0.1';
-  return undefined;
-}
-
 /** What the address field made of what was typed. */
 export type Parsed =
   | { kind: 'empty' }
@@ -326,25 +361,21 @@ function rest(url: URL): string {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-/** The address a frame loads for a page of a machine's port shown through
- * the forward on local port `local`. */
-export function forwardedSrc(url: string, local: number, uiHost?: string, embedded?: boolean): string | undefined {
-  const host = otherHost(uiHost, embedded);
-  if (!host) return undefined;
+/** The address a native browser view loads for a page of a machine's port
+ * shown through the forward on local port `local`. */
+export function forwardedSrc(url: string, local: number): string | undefined {
   try {
-    return `http://${host}:${local}${rest(new URL(url))}`;
+    return `http://localhost:${local}${rest(new URL(url))}`;
   } catch {
     return undefined;
   }
 }
 
-/** The address a frame loads for a loopback page of this computer (no forward). */
-export function loopbackSrc(url: string, uiHost?: string, embedded?: boolean): string | undefined {
-  const host = otherHost(uiHost, embedded);
-  if (!host) return undefined;
+/** The address a native browser view loads for a loopback page of this computer (no forward). */
+export function loopbackSrc(url: string): string | undefined {
   try {
     const u = new URL(url);
-    return `${u.protocol}//${host}${u.port ? `:${u.port}` : ''}${rest(u)}`;
+    return `${u.protocol}//localhost${u.port ? `:${u.port}` : ''}${rest(u)}`;
   } catch {
     return undefined;
   }
@@ -363,12 +394,9 @@ export function meantUrl(real: string, port: number, local: number): string | un
   }
 }
 
-/** Where a page may be shown: in the frame, or only outside the app. A
- * browser frames loopback addresses only (the page's CSP); the desktop
- * app's native browser view takes any http or https address. */
+/** Whether a URL can be loaded in a native browser pane (any valid http or https page). */
 export function canFrame(url: string, theirs = false): boolean {
-  const p = parseAddress(url, theirs);
-  return p.kind === 'page' && (p.loopback || hostCaps().browser);
+  return parseAddress(url, theirs).kind === 'page';
 }
 
 /** The host and port of an address, for a title. */
@@ -380,10 +408,10 @@ export function hostPort(url: string): string {
   }
 }
 
-/** Whether m is a machine reached over ssh: its loopback is its own, and a
- * pane shows it through a forward. */
+/** Whether m is a remote machine whose loopback requires a port forward:
+ * SSH machines in local Hub mode, or any machine on a remote Hub. */
 export function isRemote(m: string): boolean {
-  return useStore.getState().machines[m]?.kind === 'ssh';
+  return hostCaps().forwards || hostCaps().mode === 'remote' || useStore.getState().machines[m]?.kind === 'ssh';
 }
 
 /** The view fields of the page at an address in a pane of machine m. */
@@ -408,10 +436,9 @@ export function linkPlace(m: string, url: string, mode: LinkMode): 'pane' | 'for
   const remote = isRemote(m);
   const p = parseAddress(url, remote);
   if (p.kind !== 'page') return 'outside';
-  const embedded = hostCaps().browser;
-  if (p.loopback) return remote ? 'forward' : otherHost() ? 'pane' : 'outside';
-  if (isLoopbackName(new URL(p.url).hostname)) return !remote && embedded ? 'pane' : 'outside';
-  return mode === 'all' && embedded ? 'pane' : 'outside';
+  if (p.loopback) return remote ? 'forward' : 'pane';
+  if (isLoopbackName(new URL(p.url).hostname)) return remote ? 'outside' : 'pane';
+  return mode === 'all' ? 'pane' : 'outside';
 }
 
 /** Opens a browser pane in a new tab of machine m: empty, or at an address. */

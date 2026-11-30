@@ -1,12 +1,10 @@
-// Active host adapter entry point for the web UI: selects the desktop adapter
-// when running inside the Electron shell and the browser adapter otherwise.
-import { browserHost } from './browser';
+// Active host adapter entry point for the web UI: desktop (Electron) is the
+// sole runtime, with `setHostForTest` providing injection for unit tests.
 import { capsOf, type HostCaps } from './caps';
 import type { HostMode } from './contract';
-import { currentDesktopHost } from './desktop';
+import { createDesktopHost, currentDesktopHost } from './desktop';
 import type { HostPorts } from './ports';
 
-export { browserHost, createBrowserHost } from './browser';
 export { capsOf, type HostCaps } from './caps';
 export { createDesktopHost } from './desktop';
 export * from './ports';
@@ -93,11 +91,13 @@ export {
 } from './contract';
 
 let overrideHost: HostPorts | undefined;
+const fallbackDesktopHost: HostPorts = createDesktopHost();
 
-/** Returns the active host adapter ports (desktop in Electron, browser otherwise). */
+/** Returns the active desktop host adapter ports (or test override / empty
+ * desktop fallback when running in jsdom unit tests without preload). */
 export function host(): HostPorts {
   if (overrideHost) return overrideHost;
-  return currentDesktopHost() ?? browserHost;
+  return currentDesktopHost() ?? fallbackDesktopHost;
 }
 
 /** Reports capability availability per host port so the UI decides what to show. */
@@ -105,7 +105,7 @@ export function hostCaps(): HostCaps {
   return capsOf(host());
 }
 
-/** True when the UI is running inside the desktop shell rather than a browser tab. */
+/** True when the UI is running inside the desktop shell (always true at runtime). */
 export function isDesktopHost(): boolean {
   return host().kind === 'desktop';
 }

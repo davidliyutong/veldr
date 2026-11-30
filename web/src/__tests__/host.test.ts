@@ -1,16 +1,14 @@
 // @vitest-environment jsdom
 //
 // Host adapter layer tests:
-// - Browser host reports unavailable for desktop-only ports and uses connected hub for speech.
+// - Desktop host is the sole runtime (safe empty desktop fallback when preload is absent in tests).
 // - Desktop host adapts window.desktopShell cleanly for local main, remote main, and detached windows.
 // - hostCaps() derives capability flags accurately across every host configuration.
 // - Contract decoders & limits behave consistently on the web side.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  browserHost,
   CONTRACT_LIMITS,
-  createBrowserHost,
   createDesktopHost,
   decodeEndpointParams,
   decodeEndpointResult,
@@ -129,24 +127,23 @@ describe('host adapter layer', () => {
     vi.unstubAllGlobals();
   });
 
-  it('uses browser host when window.desktopShell is absent and reports desktop-only capabilities unavailable', async () => {
+  it('falls back to a minimal desktop host when window.desktopShell is absent in tests', async () => {
     delete g.desktopShell;
     const h = host();
-    expect(h).toBe(browserHost);
-    expect(h.kind).toBe('browser');
-    expect(isDesktopHost()).toBe(false);
+    expect(h.kind).toBe('desktop');
+    expect(isDesktopHost()).toBe(true);
     expect(hostMode()).toBe('local');
 
     const caps = hostCaps();
     expect(caps).toEqual({
-      desktop: false,
+      desktop: true,
       mode: 'local',
       detached: false,
       menu: false,
       closeConfirm: false,
       windows: false,
       titlebar: false,
-      zoom: false,
+      zoom: true,
       metrics: false,
       notifications: false,
       badge: false,
@@ -156,7 +153,7 @@ describe('host adapter layer', () => {
       folderQueue: false,
       fullDiskAccess: false,
       vaultVerify: false,
-      speech: typeof WebSocket !== 'undefined',
+      speech: true,
       browser: false,
       nativeBrowser: false,
       browserKeyUp: false,
@@ -167,7 +164,7 @@ describe('host adapter layer', () => {
       forwards: false,
     });
 
-    // Browser ports degrade safely with no-ops and empty/false answers.
+    // Missing preload bridges degrade safely with no-ops and empty/false answers.
     expect(h.fileDrop.pathForFile(new File(['x'], 'a.txt'))).toBe('');
     expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(false);
     expect(await h.window.isOverMain(10, 20)).toBe(false);
@@ -175,7 +172,7 @@ describe('host adapter layer', () => {
     expect(await h.notifications.supported()).toBe(false);
     expect(await h.notifications.show({ title: 'hi' })).toBe(false);
     expect(h.vault.verifyUser).toBeUndefined();
-    expect(h.speech.target).toBe('connected-hub');
+    expect(h.speech.target).toBe('local-hub');
     expect(h.browser.nativeView).toBe(false);
     expect(await h.browser.create({ viewId: 'v1', url: 'https://example.com' })).toEqual({ ok: false, error: 'unavailable' });
     expect(await h.browser.open({ viewId: 'v1', url: 'https://example.com' })).toEqual({ ok: false, error: 'unavailable' });
@@ -428,7 +425,7 @@ describe('host adapter layer', () => {
     expect(caps.haptics).toBe(false);
   });
 
-  it('speech port delegates to local built-in hub on desktop and connected hub in browser', () => {
+  it('speech port delegates to local built-in hub on desktop', () => {
     const openedUrls: string[] = [];
     class FakeWebSocket {
       constructor(url: string) {
@@ -437,14 +434,11 @@ describe('host adapter layer', () => {
     }
     vi.stubGlobal('WebSocket', FakeWebSocket);
 
-    const browser = createBrowserHost();
-    browser.speech.openSocket();
     const desktop = createDesktopHost(fullShell());
     desktop.speech.openSocket();
 
-    expect(openedUrls).toHaveLength(2);
+    expect(openedUrls).toHaveLength(1);
     expect(openedUrls[0]).toMatch(new RegExp(`${SPEECH_WS_PATH.replaceAll('/', '\\/')}$`));
-    expect(openedUrls[1]).toMatch(new RegExp(`${SPEECH_WS_PATH.replaceAll('/', '\\/')}$`));
   });
 
   it('supports setHostForTest overrides and contract schema decoding', () => {
@@ -453,7 +447,7 @@ describe('host adapter layer', () => {
     expect(host()).toBe(custom);
     expect(hostCaps().material).toBe(false);
     setHostForTest(undefined);
-    expect(host().kind).toBe('browser');
+    expect(host().kind).toBe('desktop');
 
     expect(HOST_ENDPOINT_LIST.length).toBeGreaterThanOrEqual(30);
     expect(endpointPermits(HOST_ENDPOINTS['folderQueue.wanted'], 'main', 'local', 'darwin')).toBe(true);

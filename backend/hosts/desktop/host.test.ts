@@ -115,6 +115,7 @@ function stdioHost(opts: { maxMessage?: number; maxFrame?: number; onParentDisco
 
   return {
     parent,
+    child,
     replies,
     exits,
     toChild,
@@ -385,6 +386,22 @@ describe('channels of the app over stdio mux', () => {
     const c = u.channel('/ws');
     await waitFor('open', c.opened);
     c.client.close();
+  });
+
+  test('sequential HTTP requests past maxConcurrentStreams (1024) retire streams back to 0 on both ends', async () => {
+    const u = stdioHost();
+    await u.start();
+    const total = 1100;
+    for (let i = 0; i < total; i++) {
+      const path = i % 10 === 0 ? '/api/p/probe/empty' : '/api/p/probe/who';
+      const method = i % 15 === 0 ? 'HEAD' : 'GET';
+      const res = await u.fetch(path, { method, headers: sameOrigin });
+      expect(res.status).toBe(200);
+      await res.arrayBuffer();
+    }
+    await waitFor('parent and child openStreams to reach 0', () => u.parent.stats().openStreams === 0 && u.child.stats().openStreams === 0);
+    expect(u.parent.stats().openStreams).toBe(0);
+    expect(u.child.stats().openStreams).toBe(0);
   });
 });
 

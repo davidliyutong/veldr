@@ -142,19 +142,26 @@ describe('a popup of a page in a pane', () => {
 
 describe('the pane of a popup’s view', () => {
   let h: Harness | undefined;
+  let desktop: ReturnType<typeof import('./browserHarness').createFakeDesktopHost> | undefined;
+  beforeEach(async () => {
+    const { createFakeDesktopHost } = await import('./browserHarness');
+    desktop = createFakeDesktopHost();
+    desktop.install();
+  });
   afterEach(() => {
     h?.unmount();
     h = undefined;
+    desktop?.uninstall();
+    desktop = undefined;
     vi.unstubAllGlobals();
   });
-  const iframe = () => document.querySelector<HTMLIFrameElement>('.browser-layer iframe');
 
   it('loads a loopback address from this computer, with no forward and no question', async () => {
     const calls = fakeBrowserApi();
     // Machine a of the harness is a remote one.
     h = await mountPane({ url: 'http://localhost:2375/containers/json' });
     await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:2375/containers/json');
+    expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:2375/containers/json');
     expect(h.host.querySelector('.browser-chip')).toBeNull();
     expect(calls).toEqual([]);
   });
@@ -164,11 +171,11 @@ describe('the pane of a popup’s view', () => {
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     await flush();
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['GET /api/p/browser/forwards']);
-    expect(iframe()).toBeNull();
+    expect(desktop!.browserCreates).toEqual([]);
     expect(h.host.querySelector('.browser-slot')?.textContent).toContain(t('browser.ask', { machine: 'Box', port: 3000 }));
     await click([...h.host.querySelectorAll('button')].find((b) => b.textContent === t('browser.askForward')));
     await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:41000/');
+    expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:41000/');
   });
 });
 

@@ -1,13 +1,10 @@
 // VS Code (docs/features/05-vscode-panes.md) as a plugin: code-server's
-// windows in panes, the commands that open them (a folder, its changes,
-// Git Graph) and the buttons and menu items that offer them. Off, nothing
-// offers VS Code, its panes say so and the hub refuses its routes
-// (backend/features/vscode), so code-server is neither fetched nor started.
-// The layout keeps VS Code panes ({code: …}) whether it is on or off.
-// Its windows run on the UI's origin, so it has a switch for the desktop
-// app (plugins.vscode.enabled) and one for browsers
-// (plugins.vscode.browser), both off by default; turning the browsers' on
-// asks the user to accept that risk (browserRisk).
+// windows in isolated-origin native panes, the commands that open them
+// (a folder, its changes, Git Graph) and the buttons and menu items that
+// offer them. Off, nothing offers VS Code, its panes say so and the hub
+// refuses its routes (backend/features/vscode), so code-server is neither
+// fetched nor started. The layout keeps VS Code panes ({code: …}) whether
+// it is on or off. Controlled by plugins.vscode.enabled (off by default).
 import { actions, current, spotOpen } from '../../actions';
 import { canGo } from '../../paneHistory';
 import { useStore } from '../../state/store';
@@ -29,14 +26,6 @@ export const vscodePlugin: PluginDef = {
   title: 'plugins.vscode.title',
   description: 'plugins.vscode.description',
   icon: CodeIcon,
-  browserRisk: {
-    title: 'code.risk.title',
-    intro: 'code.risk.intro',
-    points: ['code.risk.terminals', 'code.risk.files', 'code.risk.app'],
-    outro: ['code.risk.source', 'code.risk.scope'],
-    check: 'code.risk.check',
-    confirm: 'code.risk.enable',
-  },
   // VS Code for the workspace's folder, as a tab of its own.
   newTabItems: () => [{ id: 'code', title: 'plugins.vscode.title', icon: CodeIcon, run: (m) => void actions.openCode(m) }],
   commands: {

@@ -31,8 +31,8 @@ import {
   type RtcLaneIdValue,
   type RtcSessionDescription,
   type RtcStdioFrame,
-} from './rtcProto.ts';
-import { MIN_MAX_MESSAGE, type Lane, type LaneClass, type Transport } from './transport.ts';
+} from './rtcProto';
+import { MIN_MAX_MESSAGE, type Lane, type LaneClass, type Transport } from './transport';
 
 export type RtcErrorCode =
   | 'remote_disabled'

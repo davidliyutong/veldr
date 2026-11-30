@@ -8,7 +8,7 @@ On Linux and macOS the hub's executable is the machine build of its own platform
 
 | Command | Description |
 | --- | --- |
-| `veldr [serve] [flags]` | Run the server (default command). On Linux and macOS also listens on `<run>/client.sock` (mode `0600`) for hublink sessions and local `pair`/`devices` commands ([46](features/46-remote-mode.md)). |
+| `veldr [serve] [flags]` | Run the headless hub (default command). On Linux and macOS listens only on `<run>/client.sock` (mode `0600`) for Noise IK hublink sessions and local `pair`/`devices` commands — never binds a TCP port by default ([46](features/46-remote-mode.md)). |
 | `veldr dial [--instance NAME]` | Pipe stdin/stdout to this account's running hub over `<run>/client.sock`, sending `DIAL_RELAY_MAGIC` first so the connection can only establish a Noise IK hublink session and never gains `socket-owner` privileges; safe for OpenSSH `authorized_keys` `command="veldr dial --instance NAME",restrict`. Exit 0: clean close; 1: error; 2: bad arguments; 3: hub not running (`hub_not_running`); 4: unsupported platform (Windows). Linux and macOS. |
 | `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--user USER] [--device-class desktop\|mobile]]` | Register a paired device's X25519 public key via `<run>/client.sock` (`socket-owner`, flags or JSON on stdin), printing `{hubId, pubkey, device}` as JSON; defaults to user `owner` (also restoring `owner` as an enabled admin for owner recovery) and `device_class: "desktop"`. Same exit codes as `dial` (`0/1/2/3/4`). Linux and macOS. |
 | `veldr devices [--instance NAME] [list \| revoke ID] [--json]` | List paired devices or revoke and immediately disconnect a paired device via `<run>/client.sock` (`socket-owner`). Same exit codes as `dial` (`0/1/2/3/4`). Linux and macOS. |
@@ -34,18 +34,12 @@ A flag given on the command line sets its setting ([settings](#settings)) for ev
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--listen` | `127.0.0.1:7780` | Address to listen on; on loopback also the same port on the other loopback address (`::1`) when free. Non-loopback needs `--proxy-secret-file` or `--insecure-listen`. |
-| `--allowed-origin` | – | Public origin of the reverse proxy, e.g. `https://ide.example.com` (repeatable). Host must be loopback or one of these; Origin must be one of these or, on loopback, the request's own host and port. |
-| `--proxy-secret-file` | – | File with a secret (≥ 16 characters) the proxy sends in `X-veldr-Proxy-Secret`; required for requests not from loopback. |
-| `--insecure-listen` | `false` | Accept a non-loopback `--listen` without a proxy secret. Anyone reaching the port gets shell access to every machine. |
 | `--audit-log` | – | Append security-relevant events (connections, mutating calls, uploads, VS Code and bridge use, the Agent SDK's installs on machines, denials) as JSON lines. |
-| `--user-header` | – | Single RFC 9110 HTTP header field name holding the authenticated user from your reverse proxy, whose grants apply ([08](features/08-web-access-and-security.md#users-and-authorization)) and whom the audit log names. No default: when unset, all proxy identity headers are ignored (`who.user` stays unset and requests match only `*` grants; the hub logs a startup warning if named-subject grants exist). Invalid header names fail fast at startup. |
 
 ### Machines
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--local-only` | `false` | Do not connect the stored SSH machines (`--ssh` targets still are). |
 | `--machine` | – | Connect only these machines, by id, label or ssh target (repeatable). |
 | `--ssh` | – | Extra ssh target (`~/.ssh/config` alias or `user@host`) for this run, not stored (repeatable). At most 255 bytes, not starting with `-`, without whitespace, control characters or ``! " $ & ' ( ) * ; < > ? \ ` { \| }``; the hub refuses to start otherwise. |
 | `--machine-download` | `true` | Have SSH machines download their platform's archive from the release before the hub uploads it (`false` skips the machine download). Setting `machines.download`, per machine. |
@@ -92,8 +86,7 @@ Boolean flags of settings also accept `on` and `off`. GUI settings apply to pane
 | --- | --- | --- |
 | `--agent-dir` | – | Directory of machine builds, the hub's first source of them: the release's `SHA256SUMS` with the archives (`veldr-<os>-<arch>[-musl].tar.gz`) or the executables in them (`veldr-<os>-<arch>[-musl]`), each checked against that `SHA256SUMS`, which must name the hub's own executable (offline sites, [deployment](deployment.md#air-gapped-networks)). |
 | `--ext-dir` | – | Directory containing `veldr-bridge.vsix`, used instead of the embedded one. |
-| `--web-dir` | – | Serve the UI from this directory instead of the embedded build. |
-| `--parent-stdio` | `false` | Launcher lifecycle (the end-to-end tests): write `{"event":"ready","url":"…"}` to stdout after binding, clean up when stdin closes (what stdin carries is not read). Does not change HTTP guards; every client is a browser. |
+| `--parent-stdio` | `false` | Launcher lifecycle (tests and embedded supervisors): write `{"event":"ready","socket":"…","hubId":"…","pubkey":"…"}` to stdout after binding `<run>/client.sock`, and clean up when stdin closes (what stdin carries is not read). |
 
 ## `fetch-assets` flags
 
@@ -155,7 +148,6 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `codeServer.path` | string | `""` | `--code-server-path` | per machine | `backend` |
 | `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
 | `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |
-| `plugins.vscode.browser` | `true`, `false` | `false` | – | – | `backend` |
 | `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `browser.forwardIdle` | integer, 0–1440 | `30` | – | – | `backend` |
 | `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -287,7 +279,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 }
 ```
 
-VS Code has two switches, both off by default ([05](features/05-vscode-panes.md)): `plugins.vscode.enabled` for the desktop app and `plugins.vscode.browser` for browsers. VS Code runs on the UI's origin, so its extensions can do whatever the page can; setting `plugins.vscode.browser` (in the UI's settings or by hand) accepts that risk.
+VS Code is off by default ([05](features/05-vscode-panes.md)): enable `plugins.vscode.enabled` to open code-server panes inside the desktop app's isolated-origin `WebContentsView`s.
 
 ## Keyboard shortcuts
 
@@ -402,7 +394,7 @@ With the mouse: double-click a pane title, tab or workspace to rename it; drag a
 
 ## HTTP and WebSocket endpoints
 
-Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md](../SECURITY.md)); those marked *writes* are refused below the `operate` level (`403 forbidden`), and a request whose user has no level is refused altogether ([08](features/08-web-access-and-security.md#users-and-authorization)). Messages are in [architecture](architecture.md); `{id}` is a machine's id. `make check` fails when a route of the hub is missing here (`backend/scripts/reference.ts`).
+Headless hubs accept these endpoints over authenticated hublink sessions on `client.sock` (and opt-in WSS when configured); the desktop app's built-in hub serves them to Electron windows over stdio/hublink. Every endpoint passes the hub's guards (Host, Origin, hublink peer authentication, [SECURITY.md](../SECURITY.md)); those marked *writes* are refused below the `operate` level (`403 forbidden`), and a request whose user has no level is refused altogether ([08](features/08-web-access-and-security.md#users-and-authorization)). Messages are in [architecture](architecture.md); `{id}` is a machine's id. `make check` fails when a route of the hub is missing here (`backend/scripts/reference.ts`).
 
 ### Hub
 
@@ -411,9 +403,9 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 | `GET /ws` | – | Backend event channel (WebSocket): machines, agents, program windows, downloads, VS Code bridge, plugin events, and legacy settings/keybindings pushes. |
 | `GET /api/ui/ws` | – | UI-side event channel (WebSocket): `ping`/`pong`, `ui.settings`, `keybindings`, and `webApps` pushes only. |
 | `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)). |
-| `GET /api/ui/config` | – | UI-side identity: `name`, `slug`, `version`, and `client` (`desktop` or `browser`). |
+| `GET /api/ui/config` | – | UI-side identity: `name`, `slug`, `version`, and `client` (`desktop`). |
 | `GET /api/backend/config` | – | Backend runtime info: `version`, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
-| `GET /api/config` | – | Combined config: name, slug, version, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `client` (`desktop` for the built-in desktop app, else `browser`), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
+| `GET /api/config` | – | Combined config: name, slug, version, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `client` (`desktop`), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
 | `GET /api/ui/settings` | – | UI-owned setting definitions (`owner: "ui"`, `scope: "app"`), values, problems, `level`, `file`, and `client`. |
 | `PUT /api/ui/settings` | writes | Sets one UI-owned value (`{"key", "value"}`); refuses backend-owned keys (`400 owner`) and per-machine scopes (`400 scope`). |
 | `DELETE /api/ui/settings` | writes | Removes one UI-owned value (`?key=`). |
@@ -427,10 +419,10 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 | `DELETE /api/settings/unknown` | writes | Removes the keys of the settings file no setting has (an earlier or later version's), globally and in machines' entries. |
 | `GET /api/keybindings` | – | Commands, default keys per platform, user rules, bindings in effect, conflicts, the user's `level`. |
 | `PUT /api/keybindings` | writes | Replaces the user's rules. |
-| `GET /api/web-apps` | – | UI-side Web Apps and Profile definitions (`{version: 1, apps, profiles, rev}`); desktop client only (`404` for browsers). |
-| `PUT /api/web-apps` | writes | Replaces UI-side Web Apps and Profile definitions (`max 64 apps`, `max 64 profiles`, `safeWebUrl`, stored in `web-apps.json` mode `0600`); desktop client only (`404` for browsers), audited as `webapps.set` without logging URLs, broadcasts `{t: "webApps", rev}` to desktop windows. |
+| `GET /api/web-apps` | – | UI-side Web Apps and Profile definitions (`{version: 1, apps, profiles, rev}`); desktop client only. |
+| `PUT /api/web-apps` | writes | Replaces UI-side Web Apps and Profile definitions (`max 64 apps`, `max 64 profiles`, `safeWebUrl`, stored in `web-apps.json` mode `0600`); desktop client only, audited as `webapps.set` without logging URLs, broadcasts `{t: "webApps", rev}` to desktop windows. |
 | `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "goroutines" (the event loop's active resources), "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
-| `/` | – | The web UI (`/licenses.md`: its bundle's notices); other paths get the app shell, except unknown `/api/…` paths (404). |
+| `/` | – | The built-in desktop hub's embedded UI assets (`/licenses.md`: its bundle's notices); not registered on headless `serve` hubs, and unknown `/api/…` paths return `404`. |
 
 ### Access
 
@@ -486,7 +478,7 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
-| `GET /api/m/{id}/code/status` | – | Whether code-server is installed and runs. The VS Code routes answer `404 plugin_disabled` while VS Code is off for the client kind. |
+| `GET /api/m/{id}/code/status` | – | Whether code-server is installed and runs. The VS Code routes answer `404 plugin_disabled` while `plugins.vscode.enabled` is off. |
 | `POST /api/m/{id}/code/start` | writes | Installs and starts code-server. |
 | `POST /api/m/{id}/code/stop` | – | Releases code-server (allowed to viewers). |
 | `/m/{id}/code/` | writes | code-server behind the hub's proxy (`/m/{id}/code` redirects here). |
@@ -613,7 +605,7 @@ Semantics (sessions, proofs, unlock entries, approvals, exemptions) are in [30](
 | `GET /api/p/ai/status` | – | The AI assistant's readiness per task (the entry and model its purpose names, or why it cannot run), the local engines and Hub-managed native runtime state (`runtime`: `bundled`, `installed`, `downloading`, `verifying`, `not_installed`, `unsupported`, with platform/version/progress, canonical error codes such as `checksum_mismatch`/`too_large`/`provider_error`, and `canInstall`/`canRemove`), the local models, and the review cache's totals ([43](features/43-ai-assistant.md)). |
 | `POST /api/p/ai/complete/warm` | writes | Loads the local completion model ahead of the first completion (`ready`, `loading` with `202`, or `unavailable` with a reason). |
 | `POST /api/p/ai/events` | writes | What the client saw of answers, counts only (at most 64): completions shown, accepted, partly accepted, rejected or ignored (by `completionId`), dictation inserted, undone or polished. |
-| `GET /api/p/ai/dictation/habits` | – | The user's last dictations polishing learns from (`habits`: `surface`, `raw` heard, `final` kept, `at`; newest first), with `limit` (20) and `days` (30): the user an authenticating proxy names, one list for requests that name none. |
+| `GET /api/p/ai/dictation/habits` | – | The user's last dictations polishing learns from (`habits`: `surface`, `raw` heard, `final` kept, `at`; newest first), with `limit` (20) and `days` (30): scoped to the authenticated hublink user, or one default list for the built-in desktop hub. |
 | `POST /api/p/ai/dictation/habits` | writes | Keeps one dictation the user kept (`{surface, raw, final}`, each at most 8 KiB, cut to 1000 characters); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`). |
 | `DELETE /api/p/ai/dictation/habits` | writes | Forgets the user's dictations (`removed`); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`) instead of returning `removed: 0`. |
 | `GET /api/p/ai/stats` | – | Inline completion and dictation statistics over `?range=` (requests, latency buckets with median and 90th percentile, accept and cancel rates; sessions, audio, characters, inserts, undos). |
@@ -692,7 +684,6 @@ The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `ba
 | Variable | Where | Description |
 | --- | --- | --- |
 | `VELDR_BRIDGE_SOCKET` | set by the agent for code-server | Socket of the VS Code bridge extension. |
-| `VELDR_HUB` | `pnpm -C web dev` | Hub URL the Vite dev server proxies to (default `http://127.0.0.1:7780`; `make dev-web` sets `DEV_LISTEN`'s). |
 | `VELDR_DESKTOP_DEV` | Electron | Isolated development instance: `1` for `dev`, or a name (lowercase letters, digits, dashes, ≤ 32, not `desktop`). Local-only, own Electron profile and lock. Always on for unpackaged Electron. |
 | `VELDR_DESKTOP_NO_OPEN` | Electron, development instances | Full Disk Access buttons print `no-open: …` to stderr instead of opening anything. |
 | `VELDR_DESKTOP_PAYLOAD` | Electron, development instances | A directory laid out as `dist/payload` (machine builds, herdr-core, encoders, the extension) for the hub instead of the repository's (the desktop smoke test's). |
@@ -731,7 +722,6 @@ Build scripts and tests:
 | `CSC_NAME` | `scripts/desktop.sh` on macOS | Developer ID identity in the keychain, instead of `CSC_LINK`. |
 | `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` | `scripts/desktop.sh` on macOS | Notarize with this Apple ID. |
 | `ELECTRON_SKIP_BINARY_DOWNLOAD` | `make deps` | `1` skips Electron's binary (enough for checks and tests). |
-| `DEV_LISTEN` | `make dev-hub`, `make dev-web` | Development hub address (default `127.0.0.1:7790`). |
 | `HC_TEST_BIN` | `make it` | herdr-core for integration tests (default: auto-fetched pinned binary in `dist/it/`, or `hc` on `PATH` when `IT_SKIP_FETCH=1`). |
 | `IT_SKIP_FETCH`, `IT_NO_DOCKER`, `IT_WITH_VSCODE` | `make it` | `1` disables auto-fetching herdr-core; disables the macOS/Xvfb-less Docker GUI fallback (`scripts/gui-it.sh`); or seeds and runs the real code-server integration test. |
 | `E2E_ARGS`, `E2E_DIR`, `SKIP_BUILD`, `SKIP_WEB` | `make e2e` | Playwright arguments; where the hub and fake agents under test are (default `dist/e2e`); `1` reuses an earlier build. |
@@ -794,7 +784,7 @@ Also on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>
 
 A release directory holds the hub, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses.md` and `licenses/` (`herdr-core/`, `herdr-detect/`, `encoder/`). These are not copied to SSH machines.
 
-In the browser, `localStorage` under `veldr.*` holds only that browser's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-browser editor word-wrap override (`files.wordWrap`), and the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents). Settings and layouts are the hub's.
+In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), and the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents). Settings and layouts are the hub's.
 
 Desktop artifacts in `dist/desktop/` (`make desktop-app` unpacked, `make desktop-dist` installers):
 

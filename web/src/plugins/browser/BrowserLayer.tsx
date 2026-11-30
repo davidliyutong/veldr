@@ -1,10 +1,7 @@
-// Browser panes' frames:
-// - Desktop mode (`hostCaps().nativeBrowser`): manages Electron native
-//   `WebContentsView` instances through `host().browser`, syncing slot geometry
-//   via `NativeViewCoordinator` (rAF-coalesced, `[data-float]` occlusion),
-//   subscribing to nav state, popups, view focus, and forwarded app shortcuts.
-// - Browser client fallback (`!hostCaps().nativeBrowser`): keeps one `<iframe>`
-//   per frame in `.browser-layer` placed over each pane's slot.
+// Browser panes' frames: manages Electron native `WebContentsView` instances
+// through `host().browser`, syncing slot geometry via `NativeViewCoordinator`
+// (rAF-coalesced, `[data-float]` occlusion), subscribing to nav state, popups,
+// view focus, forwarded app shortcuts, and remote forward updates.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { terms, useTerms } from '../../state/terms';
@@ -16,17 +13,13 @@ import { useKeys, type Binding } from '../../keybindings';
 import { applies, handleForwardedShortcut } from '../../keymap';
 import { nativeViewsFor, nudgeNativeViews } from '../../lib/nativeViews';
 import {
-  focusedFrame,
   forgetFrames,
   forwardKey,
   frameKey,
   frameKeyOfNativeViewId,
   isPopupFrame,
-  mountFrame,
   nativeViewId,
   nextFrames,
-  place,
-  placeAll,
   reportNav,
   setNativeFocused,
   setViewError,
@@ -39,7 +32,7 @@ import {
   type Frame,
   type Page,
 } from './frames';
-import { attachForward, errorText, meantUrl, openNativePopup, openPopup } from './api';
+import { applyRemoteForwardsEvent, attachForward, errorText, meantUrl, openNativePopup, openPopup } from './api';
 import { markProfileDeleted } from './webApps';
 import './browser.css';
 
@@ -144,8 +137,7 @@ function destroyNativeFrame(k: string) {
   else b.destroy(vid);
 }
 
-/** The browser panes' layer: native view coordinator in desktop mode, or
- * iframe overlay layer in browser mode; mounted once per page. */
+/** The browser panes' layer: native WebContentsView coordinator; mounted once per page. */
 export function BrowserLayer() {
   const frames = useFrames((s) => s.frames);
   const shown = useFrames((s) => s.shown);
@@ -153,58 +145,46 @@ export function BrowserLayer() {
   const views = useMemo(() => new Set(viewsList ? viewsList.split('\n') : []), [viewsList]);
   const detachedRecords = useDetachedTabs((s) => s.records);
   const detachedWin = isDetachedWindow();
-  const native = hostCaps().nativeBrowser;
   const effectiveBindings = useKeys((s) => s.effective);
 
-  // Maintain live frame set. In native desktop mode, keep alive hidden frames
-  // registered so main-process BrowserHost manages freeze/unload; destroy
-  // immediately when a view leaves the layout (not when merely detached).
+  // Maintain live frame set: keep alive hidden frames registered so main-process
+  // BrowserHost manages freeze/unload; destroy immediately when a view leaves
+  // the layout (not when merely moved to a detached window).
   useEffect(() => {
     const isDetached = (fr: Frame) => !detachedWin && !!detachedRecordForPane(fr.m, L.viewKey(fr.id), detachedRecords);
     const alive = (fr: Frame) => {
       if (isDetached(fr)) return false;
       return views.has(`${fr.m}|`) ? views.has(frameKey(fr.m, fr.id)) : undefined;
     };
-    const update = () => {
-      const s = useFrames.getState();
-      const next = nextFrames(s.frames, s.shown, alive, Date.now(), { keepHidden: native });
-      if (next !== s.frames) {
-        if (native) {
-          for (const [k, fr] of Object.entries(s.frames)) {
-            if (k in next) continue;
-            if (isDetached(fr)) {
-              // Tab moved to a detached window: hide without destroying so it
-              // reparents cleanly without reloading.
-              host().browser.place(nativeViewId(k), null);
-            } else {
-              destroyNativeFrame(k);
-            }
-          }
+    const s = useFrames.getState();
+    const next = nextFrames(s.frames, s.shown, alive, Date.now());
+    if (next !== s.frames) {
+      for (const [k, fr] of Object.entries(s.frames)) {
+        if (k in next) continue;
+        if (isDetached(fr)) {
+          // Tab moved to a detached window: hide without destroying so it
+          // reparents cleanly without reloading.
+          host().browser.place(nativeViewId(k), null);
+        } else {
+          destroyNativeFrame(k);
         }
-        useFrames.setState({ frames: next });
-        forgetFrames(next);
       }
-    };
-    update();
-    if (native) return;
-    // Browser iframe mode: expire off-screen iframes periodically.
-    const timer = window.setInterval(update, 60_000);
-    return () => window.clearInterval(timer);
-  }, [shown, views, detachedRecords, detachedWin, native]);
+      useFrames.setState({ frames: next });
+      forgetFrames(next);
+    }
+  }, [shown, views, detachedRecords, detachedWin]);
 
   // With the plugin turned off, destroy live non-detached native views and clear state.
   useEffect(() => {
     return () => {
       const cur = useFrames.getState().frames;
-      if (hostCaps().nativeBrowser) {
-        const records = useDetachedTabs.getState().records;
-        const det = isDetachedWindow();
-        for (const [k, fr] of Object.entries(cur)) {
-          if (!det && detachedRecordForPane(fr.m, L.viewKey(fr.id), records)) {
-            host().browser.place(nativeViewId(k), null);
-          } else {
-            destroyNativeFrame(k);
-          }
+      const records = useDetachedTabs.getState().records;
+      const det = isDetachedWindow();
+      for (const [k, fr] of Object.entries(cur)) {
+        if (!det && detachedRecordForPane(fr.m, L.viewKey(fr.id), records)) {
+          host().browser.place(nativeViewId(k), null);
+        } else {
+          destroyNativeFrame(k);
         }
       }
       forgetFrames({});
@@ -212,117 +192,93 @@ export function BrowserLayer() {
     };
   }, []);
 
-  // Register up to 64 canonical app shortcuts with main process when in native mode.
+  // Register up to 64 canonical app shortcuts with main process.
   useEffect(() => {
-    if (!native) return;
     const strokes = collectBrowserShortcuts(effectiveBindings);
     host().browser.setShortcuts(strokes);
-  }, [native, effectiveBindings]);
+  }, [effectiveBindings]);
 
-  // Subscribe to native browser host events (nav state, popups, view focus, shortcuts).
+  // Subscribe to native browser host events (nav state, popups, view focus,
+  // shortcuts) and remote forward updates.
   useEffect(() => {
     const b = host().browser;
     const offs: Array<() => void> = [];
     offs.push(b.onOpen((url) => void openPopup(url)));
-    if (native) {
-      offs.push(
-        b.onNavState((st) => {
-          const k = frameKeyOfNativeViewId(st.viewId);
-          const page = useFrames.getState().pages[k];
-          const url = page?.forward ? (meantUrl(st.url, page.forward.port, page.forward.local) ?? st.url) : st.url;
-          const away = !!page?.forward && meantUrl(st.url, page.forward.port, page.forward.local) === undefined;
-          reportNav(k, {
-            url,
-            title: st.title,
-            favicon: st.favicon,
-            loading: st.loading,
-            back: st.canGoBack,
-            forward: st.canGoForward,
-            error: st.error,
-            away,
-          });
-        }),
-      );
-      offs.push(b.onPopupOpen((popup) => void openNativePopup(popup)));
-      offs.push(
-        b.onPopupClosed((closed) => {
-          const k = frameKeyOfNativeViewId(closed.viewId);
-          const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
-          unbindPopupView(k);
-          if (fr) {
-            terms.mutate(fr.m, (l) => L.closePane(l, L.viewKey(fr.id)));
-          }
-          if (closed.openerViewId) {
-            const openerKey = frameKeyOfNativeViewId(closed.openerViewId);
-            const opener = useFrames.getState().frames[openerKey] ?? parseFrameKey(openerKey);
-            if (opener) actions.focusPane(opener.m, L.viewKey(opener.id));
-            b.focus(closed.openerViewId);
-          }
-        }),
-      );
-      offs.push(
-        b.onViewFocus((ev) => {
-          const k = frameKeyOfNativeViewId(ev.viewId);
-          setNativeFocused(k);
-          const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
-          if (fr) terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
-        }),
-      );
-      offs.push(
-        b.onShortcut((ev) => {
-          const k = frameKeyOfNativeViewId(ev.viewId);
-          const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
-          if (fr) terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
-          handleForwardedShortcut(ev.stroke, 'terminal');
-        }),
-      );
-      const onHostFocus = () => setNativeFocused(undefined);
-      window.addEventListener('focus', onHostFocus);
-      offs.push(() => window.removeEventListener('focus', onHostFocus));
+    offs.push(
+      b.onNavState((st) => {
+        const k = frameKeyOfNativeViewId(st.viewId);
+        const page = useFrames.getState().pages[k];
+        const url = page?.forward ? (meantUrl(st.url, page.forward.port, page.forward.local) ?? st.url) : st.url;
+        const away = !!page?.forward && meantUrl(st.url, page.forward.port, page.forward.local) === undefined;
+        reportNav(k, {
+          url,
+          title: st.title,
+          favicon: st.favicon,
+          loading: st.loading,
+          back: st.canGoBack,
+          forward: st.canGoForward,
+          error: st.error,
+          away,
+        });
+      }),
+    );
+    offs.push(b.onPopupOpen((popup) => void openNativePopup(popup)));
+    offs.push(
+      b.onPopupClosed((closed) => {
+        const k = frameKeyOfNativeViewId(closed.viewId);
+        const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
+        unbindPopupView(k);
+        if (fr) {
+          terms.mutate(fr.m, (l) => L.closePane(l, L.viewKey(fr.id)));
+        }
+        if (closed.openerViewId) {
+          const openerKey = frameKeyOfNativeViewId(closed.openerViewId);
+          const opener = useFrames.getState().frames[openerKey] ?? parseFrameKey(openerKey);
+          if (opener) actions.focusPane(opener.m, L.viewKey(opener.id));
+          b.focus(closed.openerViewId);
+        }
+      }),
+    );
+    offs.push(
+      b.onViewFocus((ev) => {
+        const k = frameKeyOfNativeViewId(ev.viewId);
+        setNativeFocused(k);
+        const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
+        if (fr) terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
+      }),
+    );
+    offs.push(
+      b.onShortcut((ev) => {
+        const k = frameKeyOfNativeViewId(ev.viewId);
+        const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
+        if (fr) terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
+        handleForwardedShortcut(ev.stroke, 'terminal');
+      }),
+    );
+    if (hostCaps().forwards) {
+      offs.push(host().forwards.onChanged(applyRemoteForwardsEvent));
     }
+    const onHostFocus = () => setNativeFocused(undefined);
+    window.addEventListener('focus', onHostFocus);
+    offs.push(() => window.removeEventListener('focus', onHostFocus));
     return () => {
       for (const off of offs) off();
     };
-  }, [native]);
-
-  // Browser iframe mode: keep iframes aligned to slots on resize and track blur focus.
-  const layer = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (native) return;
-    window.addEventListener('resize', placeAll);
-    const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(placeAll);
-    if (layer.current) ro?.observe(layer.current);
-    return () => {
-      window.removeEventListener('resize', placeAll);
-      ro?.disconnect();
-    };
-  }, [native]);
-
-  useEffect(() => {
-    if (native) return;
-    const onBlur = () =>
-      setTimeout(() => {
-        const k = focusedFrame();
-        const fr = k ? useFrames.getState().frames[k] : undefined;
-        if (fr) terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
-      });
-    window.addEventListener('blur', onBlur);
-    return () => window.removeEventListener('blur', onBlur);
-  }, [native]);
+  }, []);
 
   return (
-    <div className="browser-layer" ref={layer}>
-      {Object.entries(frames).map(([k, fr]) => (
-        <BrowserFrame key={native ? k : `${k}#${fr.load}`} k={k} frame={fr} native={native} />
+    <div className="browser-layer">
+      {Object.entries(frames).map(([k]) => (
+        <BrowserFrame key={k} k={k} />
       ))}
     </div>
   );
 }
 
-function BrowserFrame({ k, frame, native }: { k: string; frame: Frame; native: boolean }) {
+function BrowserFrame({ k }: { k: string }) {
   const page = useFrames((s) => s.pages[k]);
   if (!page) return null;
-  return native ? <NativeBrowserFrame k={k} page={page} /> : <PageFrame k={k} frame={frame} page={page} />;
+  return <NativeBrowserFrame k={k} page={page} />;
 }
 
 /** Manages a single native Electron `WebContentsView` for frame `k` without
@@ -429,26 +385,6 @@ function NativeBrowserFrame({ k, page }: { k: string; page: Page }) {
   return null;
 }
 
-function PageFrame({ k, frame, page }: { k: string; frame: Frame; page: Page }) {
-  const ref = useRef<HTMLIFrameElement>(null);
-  useLayoutEffect(() => mountFrame(k, ref.current!), [k]);
-  useKeepAlive(k, page);
-  return (
-    <iframe
-      ref={ref}
-      className="browser-frame"
-      data-frame={k}
-      data-m={frame.m}
-      src={page.src}
-      title={page.url}
-      // Pages of other origins that run scripts, and nothing of the UI's.
-      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
-      referrerPolicy="no-referrer"
-      allow="clipboard-write"
-    />
-  );
-}
-
 /** Uses a frame's forward every few minutes while the frame is mounted: a
  * forward that nothing uses ends idle. When the forward was explicitly stopped
  * (or its grant was revoked), it is NEVER auto-rebuilt by keepalive. */
@@ -479,19 +415,15 @@ function useKeepAlive(k: string, page: Page) {
   }, [k, m, port]);
 }
 
-/** The body of a browser pane on screen: the layer places the pane's frame
- * (or native WebContentsView) over it. */
+/** The body of a browser pane on screen: the layer places the pane's native
+ * WebContentsView over it. */
 export function BrowserSlot({ m, id, children }: { m: string; id: string; children?: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const k = frameKey(m, id);
   useLayoutEffect(() => showSlot({ m, id }, ref.current!), [m, id]);
   // The pane may have moved without changing its size.
   useLayoutEffect(() => {
-    if (hostCaps().nativeBrowser) {
-      if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
-    } else {
-      place(k);
-    }
+    if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
   });
   return (
     <div className="browser-slot" ref={ref} data-frame={k}>

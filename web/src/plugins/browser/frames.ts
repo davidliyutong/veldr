@@ -1,18 +1,14 @@
 // The frames of browser panes (view {plugin: 'browser', kind: 'page'}):
 //
-// In the desktop app (`hostCaps().nativeBrowser`), each browser tab maps to a
-// native Electron `WebContentsView` managed in the main process (`desktop/src/browserHost.ts`)
-// and placed over the pane's slot via `NativeViewCoordinator` (`lib/nativeViews.ts`)
-// with rAF coalescing and `[data-float]` occlusion. Hidden views stay alive in
-// the main process (which handles freezing/unloading), and closing a tab or
-// removing its view from the layout destroys the view immediately.
-//
-// In a browser client (`!hostCaps().nativeBrowser`), a frame is an `<iframe>`
-// kept in a layer over the panes (`BrowserLayer.tsx`) and placed over the
-// pane's body slot; back/forward follow the toolbar's trail.
+// Each browser tab maps to a native Electron `WebContentsView` managed in the
+// main process (`desktop/src/browserHost.ts`) and placed over the pane's slot
+// via `NativeViewCoordinator` (`lib/nativeViews.ts`) with rAF coalescing and
+// `[data-float]` occlusion. Hidden views stay alive in the main process (which
+// handles freezing/unloading), and closing a tab or removing its view from the
+// layout destroys the view immediately.
 
 import { create } from 'zustand';
-import { host, hostCaps, type BrowserViewError } from '../../host';
+import { host, type BrowserViewError } from '../../host';
 
 /** A browser view's frame in the page. */
 export interface Frame {
@@ -21,7 +17,7 @@ export interface Frame {
   id: string;
   /** When it went off screen; none while shown. */
   hidden?: number;
-  /** Counts the reloads asked for: each is a new iframe in browser mode. */
+  /** Counts the reloads asked for. */
   load: number;
 }
 
@@ -33,7 +29,7 @@ export interface ShownView {
 
 /** What a frame loads. */
 export interface Page {
-  /** The address loaded (through the forward, on the host the UI is not on). */
+  /** The address loaded (through the forward on localhost). */
   src: string;
   /** The address as the user means it (http://localhost:3000/docs). */
   url: string;
@@ -74,12 +70,6 @@ export interface Nav {
 export const frameKey = (m: string, id: string) => `${m}|${id}`;
 export const forwardKey = (m: string, port: number) => `${m}|${port}`;
 
-/** A frame off screen is unmounted after this long (browser iframe mode). */
-export const FRAME_TTL = 10 * 60_000;
-/** At most this many frames off screen stay mounted (browser iframe mode);
- * the ones hidden longest go first. */
-export const MAX_HIDDEN_FRAMES = 4;
-
 interface FramesState {
   frames: Record<string, Frame>;
   /** The browser panes on screen, by frameKey. */
@@ -108,32 +98,25 @@ export const useFrames = create<FramesState>(() => ({
 }));
 
 /**
- * The frames to keep: one for each pane on screen, and the others off screen,
- * without those whose view left its layout (`alive` says false; undefined while
- * its machine's layout is unknown). In iframe mode (`!opts.keepHidden`),
- * hidden frames expire after `FRAME_TTL` and cap at `MAX_HIDDEN_FRAMES`.
- * In native view mode (`opts.keepHidden = true`), all alive hidden frames stay
- * registered so the main process's lifecycle scheduler manages freeze/unload.
+ * The frames to keep: one for each pane on screen, and all alive hidden frames
+ * so the main process's lifecycle scheduler manages freeze/unload without
+ * discarding views whose layout entry still exists (`alive` says false when
+ * closed; undefined while its machine's layout is unknown).
  */
 export function nextFrames(
   frames: Record<string, Frame>,
   shown: Record<string, ShownView>,
   alive: (fr: Frame) => boolean | undefined,
   now: number,
-  opts: { keepHidden?: boolean } = {},
 ): Record<string, Frame> {
-  const hidden: [string, number][] = [];
-  for (const [k, fr] of Object.entries(frames)) {
-    if (shown[k] || alive(fr) === false) continue;
-    const h = fr.hidden ?? now;
-    if (opts.keepHidden || now - h < FRAME_TTL) hidden.push([k, h]);
-  }
-  hidden.sort((a, b) => b[1] - a[1]);
-  const keep = new Map(opts.keepHidden ? hidden : hidden.slice(0, MAX_HIDDEN_FRAMES));
   const next: Record<string, Frame> = {};
   for (const [k, fr] of Object.entries(frames)) {
-    if (shown[k]) next[k] = fr.hidden === undefined ? fr : { m: fr.m, id: fr.id, load: fr.load };
-    else if (keep.has(k)) next[k] = fr.hidden === keep.get(k) ? fr : { ...fr, hidden: keep.get(k) };
+    if (shown[k]) {
+      next[k] = fr.hidden === undefined ? fr : { m: fr.m, id: fr.id, load: fr.load };
+    } else if (alive(fr) !== false) {
+      const h = fr.hidden ?? now;
+      next[k] = fr.hidden === h ? fr : { ...fr, hidden: h };
+    }
   }
   for (const [k, v] of Object.entries(shown)) if (!next[k]) next[k] = { m: v.m, id: v.id, load: 0 };
   const same = Object.keys(next).length === Object.keys(frames).length && Object.entries(next).every(([k, fr]) => frames[k] === fr);
@@ -209,91 +192,33 @@ export function focusBrowserAddress(k: string): boolean {
   return true;
 }
 
-// The slots (pane bodies) and iframe elements on screen, placed by place().
+// The slots (pane bodies) on screen for NativeViewCoordinator placement.
 
 const slots = new Map<string, HTMLElement>();
-const elements = new Map<string, HTMLElement>();
 
 /** Returns the currently mounted slot element for frameKey `k`. */
 export const slotElement = (k: string): HTMLElement | undefined => slots.get(k);
 
-/** Places an iframe frame's element over its pane's slot, or hides it. */
-export function place(k: string) {
-  const el = elements.get(k);
-  if (!el) return;
-  const slot = slots.get(k);
-  const r = slot?.isConnected ? slot.getBoundingClientRect() : undefined;
-  if (!r || r.width < 1 || r.height < 1) {
-    el.style.display = 'none';
-    return;
-  }
-  // Relative to the layer, which lies over the workspace (BrowserLayer).
-  const o = el.parentElement?.getBoundingClientRect() ?? { left: 0, top: 0 };
-  Object.assign(el.style, {
-    display: 'block',
-    left: `${r.left - o.left}px`,
-    top: `${r.top - o.top}px`,
-    width: `${r.width}px`,
-    height: `${r.height}px`,
-  });
-}
-
-export function placeAll() {
-  for (const k of elements.keys()) place(k);
-}
-
-/** A browser pane on screen: registers its slot element (iframe placement in
- * browser mode, or native WebContentsView placement in desktop mode). Returns
- * a function that takes the pane off screen. */
+/** A browser pane on screen: registers its slot element for native
+ * WebContentsView placement. Returns a function that takes the pane off screen. */
 export function showSlot(view: ShownView, el: HTMLElement): () => void {
   const k = frameKey(view.m, view.id);
   slots.set(k, el);
-  const ro = !hostCaps().nativeBrowser && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => place(k)) : undefined;
-  ro?.observe(el);
   useFrames.setState((s) => ({ shown: { ...s.shown, [k]: { m: view.m, id: view.id } } }));
-  place(k);
   return () => {
-    ro?.disconnect();
     if (slots.get(k) !== el) return;
     slots.delete(k);
     useFrames.setState((s) => {
       const { [k]: _, ...shown } = s.shown;
       return { shown };
     });
-    place(k);
   };
 }
 
-/** A frame's iframe element of the layer; returns a function that forgets it. */
-export function mountFrame(k: string, el: HTMLElement): () => void {
-  elements.set(k, el);
-  place(k);
-  return () => {
-    if (elements.get(k) === el) elements.delete(k);
-  };
-}
-
-/** The iframe element of a frame, if it is mounted. */
-export const frameElement = (k: string): HTMLElement | undefined => elements.get(k);
-
-/** The frame that has the keyboard, when the page or native browser view has it. */
+/** The frame that has the keyboard, reported by `host().browser.onViewFocus`. */
 export function focusedFrame(): string | undefined {
-  if (hostCaps().nativeBrowser) return useFrames.getState().nativeFocused;
-  if (typeof document === 'undefined' || !document.hasFocus()) return undefined;
-  const a = document.activeElement as HTMLElement | null;
-  return a?.classList.contains('browser-frame') ? a.dataset.frame : undefined;
+  return useFrames.getState().nativeFocused;
 }
-
-// The addresses an iframe loaded, which back and forward go over.
-
-interface Trail {
-  entries: Page[];
-  at: number;
-}
-const trails = new Map<string, Trail>();
-
-const samePage = (a: Page | undefined, b: Page) =>
-  !!a && a.src === b.src && a.url === b.url && a.profile === b.profile && a.isApp === b.isApp;
 
 function setNav(k: string, patch: Partial<Nav>) {
   useFrames.setState((s) => {
@@ -338,37 +263,25 @@ export function clearForwardStopped(m: string, port: number) {
   });
 }
 
-/** Shows a page in frame k: a new address of the trail (the one before it,
- * if it is the same, is kept). */
+/** Shows a page in frame k. */
 export function showPage(k: string, page: Page) {
-  const tr = trails.get(k) ?? { entries: [], at: -1 };
-  if (!samePage(tr.entries[tr.at], page)) {
-    tr.entries = [...tr.entries.slice(0, tr.at + 1), page];
-    tr.at = tr.entries.length - 1;
-  } else tr.entries[tr.at] = page;
-  trails.set(k, tr);
   setViewError(k, undefined);
   useFrames.setState((s) => ({ pages: { ...s.pages, [k]: page } }));
   // A native view keeps its own history and pushes navState snapshots.
-  if (!hostCaps().nativeBrowser) setNav(k, { url: page.url, back: tr.at > 0, forward: false, error: undefined });
-  else setNav(k, { url: page.url, error: undefined });
+  setNav(k, { url: page.url, error: undefined });
 }
 
-/** Takes the page off a frame (its pane shows a start page, placeholder, or error).
- * In desktop native mode, also destroys the underlying WebContentsView so any
- * subsequent recovery ("Re-forward", "Open with default profile") creates a
- * fresh view with the new URL/profile instead of adopting the stale view via
- * same-window reparent. */
+/** Takes the page off a frame (its pane shows a start page, placeholder, or error)
+ * and destroys the underlying WebContentsView so any subsequent recovery
+ * ("Re-forward", "Open with default profile") creates a fresh view with the new
+ * URL/profile instead of adopting a stale view via same-window reparent. */
 export function clearPage(k: string) {
   if (!(k in useFrames.getState().pages)) return;
-  if (hostCaps().nativeBrowser) {
-    const vid = nativeViewId(k);
-    const b = host().browser;
-    if (isPopupFrame(k)) b.closePopup(vid);
-    else b.destroy(vid);
-    unbindPopupView(k);
-  }
-  trails.delete(k);
+  const vid = nativeViewId(k);
+  const b = host().browser;
+  if (isPopupFrame(k)) b.closePopup(vid);
+  else b.destroy(vid);
+  unbindPopupView(k);
   useFrames.setState((s) => {
     const { [k]: _, ...pages } = s.pages;
     const { [k]: __, ...nav } = s.nav;
@@ -403,59 +316,40 @@ export function updateForwardLocal(m: string, port: number, local: number) {
   }
 }
 
-/** Moves back or forward in frame k. An iframe goes over the trail and returns
- * the page it is at; a native view follows its own history. */
-export function stepPage(k: string, step: -1 | 1): Page | undefined {
-  if (hostCaps().nativeBrowser) {
-    const vid = nativeViewId(k);
-    if (step < 0) host().browser.goBack(vid);
-    else host().browser.goForward(vid);
-    return undefined;
-  }
-  const tr = trails.get(k);
-  const page = tr?.entries[tr.at + step];
-  if (!tr || !page) return undefined;
-  tr.at += step;
-  useFrames.setState((s) => ({ pages: { ...s.pages, [k]: page } }));
-  setNav(k, { url: page.url, back: tr.at > 0, forward: tr.at < tr.entries.length - 1, error: undefined });
-  return page;
+/** Moves back or forward in native browser view `k`. */
+export function stepPage(k: string, step: -1 | 1): void {
+  const vid = nativeViewId(k);
+  if (step < 0) host().browser.goBack(vid);
+  else host().browser.goForward(vid);
 }
 
-/** Loads frame k again: a native view reloads, an iframe is a new element.
- * Without a page (a start page, an error) the pane is asked to try again. */
+/** Reloads native browser view `k`. Without a page (a start page, an error)
+ * the pane is asked to try again. */
 export function reloadPage(k: string) {
   const s = useFrames.getState();
   if (!(k in s.pages)) {
     useFrames.setState({ retries: { ...s.retries, [k]: (s.retries[k] ?? 0) + 1 } });
     return;
   }
-  if (hostCaps().nativeBrowser) {
-    host().browser.reload(nativeViewId(k));
-    return;
-  }
-  const fr = s.frames[k];
-  if (fr) useFrames.setState({ frames: { ...s.frames, [k]: { ...fr, load: fr.load + 1 } } });
+  host().browser.reload(nativeViewId(k));
 }
 
 /** Stops an in-flight navigation on a native browser view. */
 export function stopPage(k: string) {
-  if (hostCaps().nativeBrowser) {
-    host().browser.stop(nativeViewId(k));
-  }
+  host().browser.stop(nativeViewId(k));
 }
 
 /** Opens detached DevTools for a native browser view. */
 export function openDevTools(k: string): Promise<boolean> {
-  if (!hostCaps().nativeBrowser) return Promise.resolve(false);
   return host().browser.devtools(nativeViewId(k));
 }
 
-/** Moves keyboard focus into a native browser view (no-op in iframe mode). */
+/** Moves keyboard focus into a native browser view. */
 export function focusNativePage(k: string) {
-  if (hostCaps().nativeBrowser) host().browser.focus(nativeViewId(k));
+  host().browser.focus(nativeViewId(k));
 }
 
-/** A frame went (its view left, it expired): its trail, nav and bindings go. */
+/** A frame went (its view left the layout): its nav and popup bindings go. */
 export function forgetFrames(keep: Record<string, Frame>) {
   const s = useFrames.getState();
   const gone = new Set<string>();
@@ -464,7 +358,6 @@ export function forgetFrames(keep: Record<string, Frame>) {
   for (const k of Object.keys(s.viewErrors)) if (!(k in keep)) gone.add(k);
   if (gone.size === 0) return;
   for (const k of gone) {
-    trails.delete(k);
     unbindPopupView(k);
   }
   useFrames.setState((st) => {
@@ -484,8 +377,6 @@ export function forgetFrames(keep: Record<string, Frame>) {
 /** Resets the frames (tests). */
 export function resetFrames() {
   slots.clear();
-  elements.clear();
-  trails.clear();
   popupViewIds.clear();
   popupFrameKeys.clear();
   popupOpeners.clear();

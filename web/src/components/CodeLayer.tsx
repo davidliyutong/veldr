@@ -1,29 +1,21 @@
-// VS Code panes:
-// - Desktop mode (`hostCaps().isolatedVscode`): mounts isolated-origin native
-//   Electron `WebContentsView` instances via `NativeCodeFrame` with rAF sync,
-//   `[data-float]` occlusion, and `host().vscode.onFocus` focus reporting.
-// - Browser client fallback (`!hostCaps().isolatedVscode`): keeps one
-//   same-origin `<iframe>` per VS Code pane in `.code-layer` over its slot.
+// VS Code panes: mounts isolated-origin native Electron `WebContentsView`
+// instances via `NativeCodeFrame` with rAF sync, `[data-float]` occlusion,
+// and `host().vscode.onFocus` focus reporting.
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { Power } from 'lucide-react';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import { registerPane } from '../state/panes';
-import { host, hostCaps } from '../host';
+import { host } from '../host';
 import { nudgeNativeViews } from '../lib/nativeViews';
 import * as L from '../term/layout';
 import {
-  codeUrl,
   focusFrame,
   forgetNativeFrames,
   frameKey,
-  frameLoaded,
-  mountFrame,
   nativeViewFocused,
   nextFrames,
-  place,
-  placeAll,
   setNativeFocused,
   setStopped,
   showSlot,
@@ -31,7 +23,6 @@ import {
   type Frame,
 } from '../codeFrames';
 import { t } from '../i18n';
-import { useSettings } from '../settings';
 import { setPluginSwitch, usePluginOn } from '../plugins/registry';
 import { NativeCodeFrame } from '../plugins/vscode/native';
 import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../detachedWindow';
@@ -90,8 +81,7 @@ export function useCodeOff(m: string): CodeOff | undefined {
   return !on ? 'plugin' : viewOnly ? 'viewOnly' : disabled ? 'disabled' : stopped ? 'stopped' : undefined;
 }
 
-/** The VS Code panes' layer: isolated native WebContentsView coordinator in
- * desktop mode, or iframe overlay layer in browser mode; once per page. */
+/** The VS Code panes' layer: isolated native WebContentsView coordinator; once per page. */
 export const CodeLayer = memo(function CodeLayer() {
   const frames = useFrames((s) => s.frames);
   const shown = useFrames((s) => s.shown);
@@ -104,7 +94,6 @@ export const CodeLayer = memo(function CodeLayer() {
   const views = useMemo(() => new Set(viewsList ? viewsList.split('\n') : []), [viewsList]);
   const detachedRecords = useDetachedTabs((s) => s.records);
   const detachedWin = isDetachedWindow();
-  const isolated = hostCaps().isolatedVscode;
 
   useEffect(() => {
     // Disabled and removed machines have no code-server, nor any with the
@@ -117,38 +106,28 @@ export const CodeLayer = memo(function CodeLayer() {
       if (isDetached(fr)) return false;
       return views.has(`${fr.m}|`) ? views.has(frameKey(fr.m, fr.id)) : undefined;
     };
-    const update = () => {
-      const s = useFrames.getState();
-      const next = nextFrames(s.frames, s.shown, alive, off, Date.now(), { keepHidden: isolated });
-      if (next !== s.frames) {
-        if (isolated) {
-          const v = host().vscode;
-          for (const [k, fr] of Object.entries(s.frames)) {
-            if (k in next) continue;
-            if (isDetached(fr) && !off(fr.m)) {
-              // Moved to a detached window: hide without destroying so it
-              // reparents cleanly without reloading.
-              v.place(k, null);
-            } else {
-              v.destroy(k);
-            }
-          }
-          forgetNativeFrames(next);
+    const s = useFrames.getState();
+    const next = nextFrames(s.frames, s.shown, alive, off, Date.now());
+    if (next !== s.frames) {
+      const v = host().vscode;
+      for (const [k, fr] of Object.entries(s.frames)) {
+        if (k in next) continue;
+        if (isDetached(fr) && !off(fr.m)) {
+          // Moved to a detached window: hide without destroying so it
+          // reparents cleanly without reloading.
+          v.place(k, null);
+        } else {
+          v.destroy(k);
         }
-        useFrames.setState({ frames: next });
       }
-    };
-    update();
-    if (isolated) return;
-    // Browser iframe mode: expire off-screen iframes periodically.
-    const timer = window.setInterval(update, 60_000);
-    return () => window.clearInterval(timer);
-  }, [shown, stopped, viewOnly, usable, views, on, detachedRecords, detachedWin, isolated]);
+      forgetNativeFrames(next);
+      useFrames.setState({ frames: next });
+    }
+  }, [shown, stopped, viewOnly, usable, views, on, detachedRecords, detachedWin]);
 
-  // Isolated native mode: subscribe to main-process focus events so bridge
-  // window matching works without touching iframe DOM.
+  // Subscribe to main-process focus events so bridge window matching works
+  // across isolated renderer processes.
   useEffect(() => {
-    if (!isolated) return;
     const offFocus = host().vscode.onFocus((ev) => {
       nativeViewFocused(ev.viewId);
     });
@@ -158,46 +137,16 @@ export const CodeLayer = memo(function CodeLayer() {
       offFocus();
       window.removeEventListener('focus', onHostFocus);
     };
-  }, [isolated]);
-
-  // Browser iframe mode: keep iframes aligned to slots on resize.
-  const layer = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (isolated) return;
-    window.addEventListener('resize', placeAll);
-    const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(placeAll);
-    if (layer.current) ro?.observe(layer.current);
-    return () => {
-      window.removeEventListener('resize', placeAll);
-      ro?.disconnect();
-    };
-  }, [isolated]);
+  }, []);
 
   return (
-    <div className="code-layer" ref={layer}>
-      {Object.entries(frames).map(([k, fr]) =>
-        isolated ? <NativeCodeFrame key={k} k={k} frame={fr} /> : <CodeFrame key={`${k}#${fr.load}`} k={k} frame={fr} />,
-      )}
+    <div className="code-layer">
+      {Object.entries(frames).map(([k, fr]) => (
+        <NativeCodeFrame key={k} k={k} frame={fr} />
+      ))}
     </div>
   );
 });
-
-function CodeFrame({ k, frame }: { k: string; frame: Frame }) {
-  const ref = useRef<HTMLIFrameElement>(null);
-  useLayoutEffect(() => mountFrame(k, ref.current!), [k]);
-  return (
-    <iframe
-      ref={ref}
-      className="code-frame"
-      data-frame={k}
-      data-m={frame.m}
-      src={codeUrl(frame.m, frame.folder)}
-      title={`VS Code ${frame.folder}`}
-      allow="clipboard-read; clipboard-write"
-      onLoad={() => ref.current && frameLoaded(k, ref.current)}
-    />
-  );
-}
 
 /** The body of a VS Code pane on screen: the layer places the pane's
  * window over it, or it says why there is none. */
@@ -209,11 +158,7 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
   useLayoutEffect(() => (off ? undefined : showSlot({ m, id: view.id, folder }, ref.current!)), [m, view.id, folder, off]);
   // The pane may have moved without changing its size.
   useLayoutEffect(() => {
-    if (hostCaps().isolatedVscode) {
-      if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
-    } else {
-      place(k);
-    }
+    if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
   });
   useEffect(() => registerPane(m, pane, { focus: () => focusFrame(k) }), [m, pane, k]);
   return (
@@ -226,15 +171,13 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
 function CodeOffNote({ m, off }: { m: string; off: CodeOff }) {
   const label = useStore((s) => s.machines[m]?.label ?? m);
   const viewOnly = useStore((s) => s.viewOnly);
-  // This kind of client's switch; a browser's asks to accept the risk.
-  const browser = useSettings((s) => s.client) === 'browser';
   if (off === 'plugin')
     return (
       <div className="code-off">
-        <span>{t(browser ? 'code.pluginOffBrowser' : 'code.pluginOff')}</span>
+        <span>{t('code.pluginOff')}</span>
         {!viewOnly && (
           <button onClick={() => void setPluginSwitch('vscode', true)}>
-            <Power /> {t(browser ? 'code.pluginTurnOnBrowser' : 'code.pluginTurnOn')}
+            <Power /> {t('code.pluginTurnOn')}
           </button>
         )}
       </div>

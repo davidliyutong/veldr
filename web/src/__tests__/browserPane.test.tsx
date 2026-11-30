@@ -1,52 +1,69 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://app.localhost/"}
 //
-// The browser pane with the UI on 127.0.0.1 (browser client iframe fallback):
-// forwards are made before pages load (on localhost, the other loopback name),
-// failures say what happened and retry, blank tabs focus the address bar
-// without probing ports, Ports lazily probes `?probe=1`, groups http(s) ports
-// first, collapses other ports, and opens the Port Forwards right panel.
+// The browser pane (desktop native WebContentsView):
+// forwards are made before pages load on localhost, failures say what happened
+// and retry, blank tabs focus the address bar without probing ports, Ports
+// lazily probes `?probe=1`, groups http(s) ports first, collapses other ports,
+// and opens the Port Forwards right panel.
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { t } from '../i18n';
 import { useFrames } from '../plugins/browser/frames';
 import type { MachineState } from '../lib/machine';
 import { browserApi, BrowserError, browserMessage, forwardGranted } from '../plugins/browser/api';
 import { useStore } from '../state/store';
-import { click, fakeBrowserApi, flush, json, mountPane, typeAddress, type Harness } from './browserHarness';
+import {
+  click,
+  createFakeDesktopHost,
+  fakeBrowserApi,
+  flush,
+  json,
+  mountPane,
+  typeAddress,
+  type FakeDesktopHost,
+  type Harness,
+} from './browserHarness';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 let h: Harness | undefined;
+let desktop: FakeDesktopHost | undefined;
+
+beforeEach(() => {
+  desktop = createFakeDesktopHost();
+  desktop.install();
+});
+
 afterEach(() => {
   h?.unmount();
   h = undefined;
+  desktop?.uninstall();
+  desktop = undefined;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-const iframe = () => document.querySelector<HTMLIFrameElement>('.browser-layer iframe');
 const text = () => h!.host.querySelector('.browser-slot')?.textContent ?? '';
 const button = (label: string) => [...h!.host.querySelectorAll('button')].find((b) => b.textContent === label);
 const requests = (calls: { method: string; url: string }[]) => calls.map((c) => `${c.method} ${c.url}`);
 const forwardOf = (port: number, local = port) => ({ m: 'a', port, local, created: '', connections: 0 });
+const loadedSrc = () => useFrames.getState().pages['a|p1']?.src;
 
 describe('a forwarded page', () => {
-  it('makes the forward, then loads the page from the other loopback name on its local port', async () => {
+  it('makes the forward, then loads the page on localhost at its local port in a native view', async () => {
     let answer!: (r: Response) => void;
     const calls = fakeBrowserApi({ forward: () => new Promise<Response>((r) => (answer = r)) });
     h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 }, { asked: true });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['POST /api/m/a/p/browser/forwards']);
     expect(calls[0].body).toEqual({ port: 3000 });
-    expect(iframe()).toBeNull();
+    expect(desktop!.browserCreates).toEqual([]);
     expect(text()).toBe(t('browser.starting', { machine: 'Box', port: 3000 }));
     await act(async () => answer(json({ m: 'a', port: 3000, local: 41000, created: '', connections: 0 })));
     await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:41000/docs');
-    expect(iframe()?.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads');
-    expect(iframe()?.getAttribute('referrerpolicy')).toBe('no-referrer');
-    expect(iframe()?.getAttribute('allow')).toBe('clipboard-write');
+    expect(document.querySelector('iframe')).toBeNull();
+    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:41000/docs', isApp: false }]);
     expect(h.host.querySelector('.browser-chip')?.textContent).toBe(t('browser.chipLocal', { machine: 'Box', port: 3000, local: 41000 }));
     expect(h.host.querySelector('.browser-note')?.textContent).toBe(t('browser.portNotice', { local: 41000, port: 3000 }));
     expect(h.host.querySelector<HTMLInputElement>('.browser-address')!.value).toBe('http://localhost:3000/docs');
@@ -56,7 +73,7 @@ describe('a forwarded page', () => {
     fakeBrowserApi();
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
     await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
+    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:3000/', isApp: false }]);
     expect(h.host.querySelector('.browser-chip')?.textContent).toBe(t('browser.chip', { machine: 'Box', port: 3000 }));
     expect(h.host.querySelector('.browser-note')).toBeNull();
   });
@@ -76,25 +93,23 @@ describe('a forwarded page', () => {
       h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
       await flush();
       expect(text()).toContain(message);
-      expect(iframe()).toBeNull();
+      expect(loadedSrc()).toBeUndefined();
       fail = false;
       const retry = [...h.host.querySelectorAll('button')].find((b) => b.textContent === t('browser.retry'));
       await click(retry);
       await flush();
       expect(calls.filter((c) => c.method === 'POST').length).toBe(2);
-      expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
+      expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:3000/');
     });
   }
 
-  it('is reloaded by the command, which makes a new element', async () => {
+  it('is reloaded by the command via host().browser.reload', async () => {
     fakeBrowserApi();
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
     await flush();
-    const first = iframe();
     const { reloadPage, frameKey } = await import('../plugins/browser/frames');
     await act(async () => reloadPage(frameKey('a', 'p1')));
-    expect(iframe()).not.toBe(first);
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
+    expect(desktop!.browserReloads).toEqual(['a|p1']);
   });
 });
 
@@ -104,7 +119,7 @@ describe('a view found in the layout', () => {
     h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 });
     await flush();
     expect(requests(calls)).toEqual(['GET /api/p/browser/forwards']);
-    expect(iframe()).toBeNull();
+    expect(loadedSrc()).toBeUndefined();
     expect(h.host.querySelector('[data-testid="browser-ask"]')).not.toBeNull();
     expect(text()).toBe(t('browser.ask', { machine: 'Box', port: 3000 }) + t('browser.askForward'));
     expect(forwardGranted('a', 3000)).toBe(false);
@@ -112,12 +127,12 @@ describe('a view found in the layout', () => {
     await act(async () => reloadPage(frameKey('a', 'p1')));
     await flush();
     expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
-    expect(iframe()).toBeNull();
+    expect(loadedSrc()).toBeUndefined();
     await click(button(t('browser.askForward')));
     await flush();
     expect(forwardGranted('a', 3000)).toBe(true);
     expect(calls.filter((c) => c.method === 'POST').map((c) => [c.url, c.body])).toEqual([['/api/m/a/p/browser/forwards', { port: 3000 }]]);
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/docs');
+    expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:3000/docs');
     expect(h.host.querySelector('[data-testid="browser-ask"]')).toBeNull();
   });
 
@@ -129,7 +144,7 @@ describe('a view found in the layout', () => {
     h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 });
     await flush();
     expect(requests(calls)).toEqual(['GET /api/p/browser/forwards', 'POST /api/m/a/p/browser/forwards']);
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:41000/docs');
+    expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:41000/docs');
     expect(h.host.querySelector('[data-testid="browser-ask"]')).toBeNull();
     expect(forwardGranted('a', 3000)).toBe(false);
   });
@@ -149,7 +164,7 @@ describe('a view found in the layout', () => {
     h = await mountPane({ url: 'http://localhost:3000/', m: 'b', port: 3000 }, { asked: true });
     await flush();
     expect(calls).toEqual([]);
-    expect(iframe()).toBeNull();
+    expect(loadedSrc()).toBeUndefined();
     expect(text()).toBe(t('browser.error.other_machine'));
     expect(button(t('browser.retry'))).toBeUndefined();
     expect(button(t('browser.askForward'))).toBeUndefined();
@@ -171,11 +186,11 @@ describe('a view found in the layout', () => {
     await flush();
     expect(text()).toContain(t('browser.error.network', { error: 'Failed to fetch' }));
     expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
-    expect(iframe()).toBeNull();
+    expect(loadedSrc()).toBeUndefined();
     fail = false;
     await click(button(t('browser.retry')));
     await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
+    expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:3000/');
   });
 
   it('does not offer a forward to a client that can use none', async () => {
@@ -194,19 +209,19 @@ describe('a view found in the layout', () => {
       const calls = fakeBrowserApi({ forwards: () => json({ forwards: exists ? [forwardOf(3000)] : [], available: true }) });
       h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
       await flush();
-      expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
+      expect(loadedSrc()).toBe('http://localhost:3000/');
       const posts = () => calls.filter((c) => c.method === 'POST').length;
       expect(posts()).toBe(1);
       await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
       await flush();
       expect(posts()).toBe(2);
-      expect(iframe()).not.toBeNull();
+      expect(loadedSrc()).toBe('http://localhost:3000/');
       exists = false;
       await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
       await flush();
       await flush();
       expect(posts()).toBe(2);
-      expect(iframe()).toBeNull();
+      expect(loadedSrc()).toBeUndefined();
       expect(useFrames.getState().pages).toEqual({});
       expect(h.host.querySelector('[data-testid="browser-ask"]')).not.toBeNull();
       await act(async () => void vi.advanceTimersByTime(15 * 60_000));
@@ -215,7 +230,7 @@ describe('a view found in the layout', () => {
       await click(button(t('browser.askForward')));
       await flush();
       expect(posts()).toBe(3);
-      expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
+      expect(loadedSrc()).toBe('http://localhost:3000/');
     } finally {
       vi.useRealTimers();
     }
@@ -223,7 +238,7 @@ describe('a view found in the layout', () => {
 });
 
 describe('the address field', () => {
-  it('focuses the address bar on blank tab without scanning ports, and navigates back/forward', async () => {
+  it('focuses the address bar on blank tab without scanning ports, navigates natively, and forwards back/forward', async () => {
     const calls = fakeBrowserApi();
     h = await mountPane({ url: '' });
     const addr = h.host.querySelector<HTMLInputElement>('.browser-address')!;
@@ -233,25 +248,34 @@ describe('the address field', () => {
     expect(calls.some((c) => c.url.includes('/listening'))).toBe(false);
     expect(h.host.querySelector('[data-testid="browser-blank"]')?.textContent).toBe(t('browser.blankHint'));
     expect(forwardGranted('a', 3000)).toBe(false);
+
     await typeAddress(h.host, '3000');
     expect(h.view()).toMatchObject({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     expect(forwardGranted('a', 3000)).toBe(true);
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
+    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:3000/', isApp: false }]);
+
     await typeAddress(h.host, 'localhost:4000/x');
     expect(h.view()).toMatchObject({ url: 'http://localhost:4000/x', m: 'a', port: 4000 });
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:4000/x');
+    expect(desktop!.browserNavigates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:4000/x' }]);
+
+    await act(async () => {
+      desktop!.emitNavState({
+        viewId: 'a|p1',
+        url: 'http://localhost:4000/x',
+        title: 'App',
+        favicon: '',
+        loading: false,
+        canGoBack: true,
+        canGoForward: true,
+      });
+    });
     const [back, forward] = h.host.querySelectorAll<HTMLButtonElement>('.browser-bar > button');
     expect(back.disabled).toBe(false);
-    expect(forward.disabled).toBe(true);
-    await click(back);
-    await flush();
-    expect(h.view()).toMatchObject({ url: 'http://localhost:3000/', port: 3000 });
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:3000/');
-    expect(h.host.querySelector<HTMLInputElement>('.browser-address')!.value).toBe('http://localhost:3000/');
     expect(forward.disabled).toBe(false);
+    await click(back);
+    expect(desktop!.browserBacks).toEqual(['a|p1']);
     await click(forward);
-    await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:4000/x');
+    expect(desktop!.browserForwards).toEqual(['a|p1']);
   });
 
   it('refuses other schemes and says so', async () => {
@@ -260,10 +284,10 @@ describe('the address field', () => {
     await typeAddress(h.host, 'javascript:alert(1)');
     expect(h.host.querySelector('.browser-error')?.textContent).toBe(t('browser.refused'));
     expect(h.view().url).toBe('');
-    expect(iframe()).toBeNull();
+    expect(desktop!.browserCreates).toEqual([]);
   });
 
-  it('refuses the hub’s own address on this computer', async () => {
+  it('refuses the app’s own host address on this computer', async () => {
     const calls = fakeBrowserApi();
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     h = await mountPane({ url: '' });
@@ -272,56 +296,31 @@ describe('the address field', () => {
         .getState()
         .setMachines([{ id: 'a', label: 'Mac', kind: 'local', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     });
-    for (const typed of ['localhost:5173', '5173', 'http://127.0.0.1:5173/api/m/a/hc/stop', 'http://[::1]:5173/']) {
+    for (const typed of ['https://app.localhost/', 'http://app.localhost/api/m/a/hc/stop', 'https://app.localhost./']) {
       await typeAddress(h.host, typed);
       expect(h.host.querySelector('.browser-error')?.textContent, typed).toBe(t('browser.refusedOwn'));
       expect(h.view().url, typed).toBe('');
     }
-    expect(iframe()).toBeNull();
+    expect(desktop!.browserCreates).toEqual([]);
     expect(open).not.toHaveBeenCalled();
     expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
     h.unmount();
-    h = await mountPane({ url: 'http://localhost:5173/' });
+    h = await mountPane({ url: 'https://app.localhost/' });
     await flush();
     expect(text()).toBe(t('browser.refusedOwn'));
-    expect(iframe()).toBeNull();
+    expect(desktop!.browserCreates).toEqual([]);
   });
 
-  it('takes the hub’s port number as a remote machine’s own port', async () => {
-    const calls = fakeBrowserApi();
-    const open = vi.spyOn(window, 'open').mockReturnValue(null);
-    h = await mountPane({ url: '' });
-    await typeAddress(h.host, '5173');
-    await flush();
-    expect(h.host.querySelector('.browser-error')).toBeNull();
-    expect(h.view()).toMatchObject({ url: 'http://localhost:5173/', m: 'a', port: 5173 });
-    expect(calls.filter((c) => c.method === 'POST').map((c) => [c.url, c.body])).toEqual([['/api/m/a/p/browser/forwards', { port: 5173 }]]);
-    expect(open).not.toHaveBeenCalled();
-  });
-
-  it('opens an address that cannot be framed outside, and the pane says so', async () => {
+  it('loads external https addresses directly inside the native browser view', async () => {
     fakeBrowserApi();
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     h = await mountPane({ url: '' });
     await typeAddress(h.host, 'example.com/docs');
-    expect(open).toHaveBeenCalledWith('https://example.com/docs', '_blank', 'noopener,noreferrer');
+    expect(open).not.toHaveBeenCalled();
     expect(h.view()).toMatchObject({ url: 'https://example.com/docs' });
-    expect(iframe()).toBeNull();
-    expect(text()).toContain(t('browser.outside'));
-    await click([...h.host.querySelectorAll('button')].find((b) => b.textContent === t('browser.outsideOpen')));
-    expect(open).toHaveBeenCalledTimes(2);
-  });
-
-  it('normalizes scheme-less outside layout URLs before opening externally', async () => {
-    fakeBrowserApi();
-    const open = vi.spyOn(window, 'open').mockReturnValue(null);
-    h = await mountPane({ url: 'example.com/path' });
-    await flush();
-    expect(h.host.querySelector('.browser-url')?.textContent).toBe('https://example.com/path');
-    await click([...h.host.querySelectorAll('button')].find((b) => b.textContent === t('browser.outsideOpen')));
-    expect(open).toHaveBeenCalledWith('https://example.com/path', '_blank', 'noopener,noreferrer');
+    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'https://example.com/docs', isApp: false }]);
     await click(h.host.querySelector(`[aria-label="${t('browser.openOutside')}"]`));
-    expect(open).toHaveBeenLastCalledWith('https://example.com/path', '_blank', 'noopener,noreferrer');
+    expect(open).toHaveBeenCalledWith('https://example.com/docs', '_blank', 'noopener,noreferrer');
   });
 
   it('opens the real address outside, from the toolbar', async () => {
@@ -381,7 +380,7 @@ describe('Ports', () => {
     expect(useStore.getState().panel).toBe('browser.forwards');
     expect(h.host.querySelector('.browser-popover')).toBeNull();
 
-    // Reopen and pick port 5174 -> grants forward and opens page.
+    // Reopen and pick port 5174 -> grants forward and navigates native view.
     await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
     await flush();
     expect(forwardGranted('a', 5174)).toBe(false);
@@ -390,7 +389,7 @@ describe('Ports', () => {
     expect(h.view()).toMatchObject({ url: 'http://localhost:5174/', m: 'a', port: 5174 });
     expect(forwardGranted('a', 5174)).toBe(true);
     expect(calls.filter((c) => c.method === 'POST').at(-1)?.body).toEqual({ port: 5174 });
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:5174/');
+    expect(desktop!.browserNavigates.at(-1)).toEqual({ viewId: 'a|p1', url: 'http://localhost:5174/' });
   });
 
   it('shows empty and error notes when listening ports cannot be read', async () => {

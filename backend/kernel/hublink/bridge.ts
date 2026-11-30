@@ -226,6 +226,11 @@ export class HublinkStreamPort implements StreamPort {
   private remoteClose(): void {
     if (this.remoteClosed) return;
     this.remoteClosed = true;
+    if (!this.localClosed) {
+      this.localClosed = true;
+      this.pending.length = 0;
+      this.stream.end();
+    }
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       this.onClose();
@@ -236,7 +241,7 @@ export class HublinkStreamPort implements StreamPort {
     if (this.localClosed) return;
     this.localClosed = true;
     this.pending.length = 0;
-    if (!this.remoteClosed) this.stream.end();
+    this.stream.end();
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       queueMicrotask(this.onClose);
@@ -465,12 +470,10 @@ export async function serveHublinkRequest(
     port.post({ t: 'head', head: { status: res.status, statusText: res.statusText, headers } } satisfies BridgeFrame);
     if (head.method === 'HEAD' || NULL_BODY.has(res.status)) {
       void res.body?.cancel().catch(() => {});
-      port.close();
       return;
     }
     if (!res.body) {
       port.post({ t: 'end' } satisfies BridgeFrame);
-      port.close();
       return;
     }
     try {
@@ -479,11 +482,10 @@ export async function serveHublinkRequest(
       }
     } catch (e) {
       if (!closed) port.post({ t: 'error', message: errMsg(e) } satisfies BridgeFrame);
-    } finally {
-      port.close();
     }
   } finally {
     sessionSignal?.removeEventListener('abort', onSessionAbort);
+    port.close();
   }
 }
 

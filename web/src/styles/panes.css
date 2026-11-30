@@ -1,24 +1,12 @@
 /* ---------- VS Code and preview panes ---------- */
-/* VS Code panes' windows (CodeLayer.tsx), placed over their panes' bodies
- * (.code-slot) by codeFrames.ts: above the panes' bodies, below the split
- * handles (4), a header's menu (5) and everything that floats. */
-/* The VS Code panes' iframes lie over the workspace's area of the grid and
- * are clipped to it: placed relative to it, they move with it when the
- * sidebar opens or changes width, and a frame not placed again yet never
- * covers the sidebar or the status bar. */
+/* VS Code panes' isolated native WebContentsViews (CodeLayer.tsx), placed over
+ * their panes' bodies (.code-slot) by NativeViewCoordinator. */
 .code-layer {
   grid-area: main;
   position: relative;
   overflow: hidden;
   z-index: 2;
   pointer-events: none;
-}
-.code-frame {
-  position: absolute;
-  display: none;
-  border: 0;
-  background: var(--bg);
-  pointer-events: auto;
 }
 .code-slot {
   position: relative;

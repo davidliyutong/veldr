@@ -5,9 +5,7 @@
 // starts with the plugin and its switch (PluginHeader) and says when the
 // plugin is off. A switch whose setting machines can have of their own
 // (program windows) sets the value of every machine without one, and says
-// so. A plugin whose content runs on the UI's origin (VS Code) shows this
-// kind of client's switch: in a browser, turning it on asks to accept the
-// risk first.
+// so.
 import { useState } from 'react';
 import { Settings as SettingsIcon } from 'lucide-react';
 import { useSettings } from '../../settings';
@@ -38,22 +36,12 @@ function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolea
 }
 
 /** What a plugin's row says besides its description: a switch of the
- * User value (per machine), this kind of client's switch (VS Code). */
+ * User value (per machine). */
 function SwitchNotes({ p }: { p: PluginDef }) {
   const defs = useSettings((s) => s.defs);
-  const client = useSettings((s) => s.client);
-  const key = enableSetting(p, client);
+  const key = enableSetting(p);
   const perMachine = !!key && defs.some((d) => d.key === key && d.scope !== 'app');
-  return (
-    <>
-      {perMachine && <div className="muted small plugin-per-machine">{t('plugins.page.perMachine')}</div>}
-      {p.browserRisk && (
-        <div className="muted small plugin-client">
-          {t(client === 'browser' ? 'plugins.page.browserSwitch' : 'plugins.page.desktopSwitch')}
-        </div>
-      )}
-    </>
-  );
+  return <>{perMachine && <div className="muted small plugin-per-machine">{t('plugins.page.perMachine')}</div>}</>;
 }
 
 /** The plugin, its description and switch: the top of its settings page;

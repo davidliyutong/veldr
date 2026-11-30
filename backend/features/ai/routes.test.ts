@@ -111,8 +111,6 @@ function makeAiHub(o: {
   enabled?: boolean;
   /** Every user's level (admin by default). */
   level?: Level;
-  /** Proxy header identifying the authenticated user (defaults to X-Forwarded-User for tests). */
-  userHeader?: string;
   settings?: Record<string, string | boolean>;
   /** API providers' keys, by type (openai, anthropic). */
   keys?: Record<string, string>;
@@ -136,7 +134,6 @@ function makeAiHub(o: {
     guard: new Guard(),
     audit: audit.audit,
     access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
-    userHeader: o.userHeader ?? 'X-Forwarded-User',
     logger: discard,
     machines,
     settings: settingsStore,
@@ -158,7 +155,7 @@ function makeAiHub(o: {
       headers.set('Host', host);
       if (r.origin) headers.set('Origin', r.origin);
       const req = new Request(`http://${host}${path}`, { method, headers, body: r.body });
-      return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, upgrade: r.upgrade });
+      return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, user: r.user, upgrade: r.upgrade });
     },
   };
 }
@@ -334,7 +331,7 @@ describe('AI feature routes & security guardrails', () => {
       },
       settings: { 'ai.polish.provider': 'openai' },
     });
-    const as = (user: string) => ({ headers: { 'X-Forwarded-User': user, 'Content-Type': 'application/json' } });
+    const as = (user: string) => ({ user, headers: { 'Content-Type': 'application/json' } });
     type Habits = { habits: { surface: string; raw: string; final: string; at: number }[]; limit: number; days: number };
     try {
       const add = await h.request('POST', '/api/p/ai/dictation/habits', {
@@ -1093,7 +1090,7 @@ describe('AI feature routes & security guardrails', () => {
       },
       settings: { 'ai.complete.enabled': true },
     });
-    const as = (user: string) => ({ headers: { 'X-Forwarded-User': user } });
+    const as = (user: string) => ({ user });
     try {
       // Install and warm the FIM model.
       expect((await h.request('POST', '/api/p/ai/models/qwen2.5-coder-1.5b-fim/install')).status).toBe(202);
@@ -1235,12 +1232,12 @@ describe('AI feature routes & security guardrails', () => {
       expect(hTimeout.audit.records().some((r) => r.event === 'ai.habits_clear' && r.error === 'timeout')).toBe(true);
       expect(hTimeout.audit.records().some((r) => r.event === 'ai.cache_clear' && r.error === 'timeout')).toBe(true);
 
-      const fh = await hFail.request('DELETE', '/api/p/ai/dictation/habits', { headers: { 'X-Forwarded-User': 'ann' } });
+      const fh = await hFail.request('DELETE', '/api/p/ai/dictation/habits', { user: 'ann' });
       expect(fh.status).toBe(500);
       expect(await fh.json()).toMatchObject({ error: 'io' });
-      const stillThere = (await (
-        await hFail.request('GET', '/api/p/ai/dictation/habits', { headers: { 'X-Forwarded-User': 'ann' } })
-      ).json()) as { habits: Array<{ final: string }> };
+      const stillThere = (await (await hFail.request('GET', '/api/p/ai/dictation/habits', { user: 'ann' })).json()) as {
+        habits: Array<{ final: string }>;
+      };
       expect(stillThere.habits.map((x) => x.final)).toEqual(['Hello, world.']);
       const fc = await hFail.request('DELETE', '/api/p/ai/cache', { body: JSON.stringify({ scope: 'all' }) });
       expect(fc.status).toBe(500);

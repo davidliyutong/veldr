@@ -1667,7 +1667,6 @@
     "provider_missing",
     "provider_off",
     "provider_unavailable",
-    "proxy_secret",
     "query_failed",
     "question_cancelled",
     "question_too_large",

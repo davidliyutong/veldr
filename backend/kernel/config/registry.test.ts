@@ -33,7 +33,7 @@ describe('hub modules', () => {
     });
     const modules = hubModules([
       { id: 'machines', toggle: false },
-      { id: 'vscode', defaultOff: true, browserRisk: true },
+      { id: 'vscode', defaultOff: true },
       { id: 'files', settings: files },
       extra,
     ]);
@@ -42,7 +42,7 @@ describe('hub modules', () => {
     const s = new Settings('', { modules });
     expect(s.lookup('plugins.machines.enabled')).toBeUndefined();
     expect(s.lookup('plugins.vscode.enabled')).toMatchObject({ default: false, order: 10 });
-    expect(s.lookup('plugins.vscode.browser')).toMatchObject({ default: false, order: 15 });
+    expect(s.lookup('plugins.vscode.browser')).toBeUndefined();
     expect(s.lookup('plugins.files.enabled')).toMatchObject({ default: true, order: 20 });
     expect(s.lookup('plugins.extra.enabled')).toMatchObject({ default: true, order: 30 });
     expect(s.lookup('files.showHidden')?.default).toBe(true);

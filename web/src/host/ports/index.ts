@@ -29,11 +29,10 @@ export type { VaultPort, VaultVerifyUser } from './vault';
 export type { VscodeHostPort } from './vscode';
 export type { WindowPort } from './window';
 
-export type HostKind = 'desktop' | 'browser';
+export type HostKind = 'desktop';
 
-/** Domain-split host adapter ports implemented by desktop (Electron preload)
- * and browser hosts. UI code accesses host services exclusively through these
- * ports. */
+/** Domain-split host adapter ports implemented by the desktop (Electron preload)
+ * host. UI code accesses host services exclusively through these ports. */
 export interface HostPorts {
   readonly kind: HostKind;
   readonly mode: HostMode;

@@ -61,10 +61,7 @@ export interface Section {
   plugin?: string;
 }
 
-/** The kind of client this page is, as the hub tells from its requests
- * (the desktop app's windows carry the token of its launch): which switch
- * of a plugin with one per kind of client applies here (plugins/api.ts
- * browserRisk). A browser until the hub answers. */
+/** The kind of client reported by the hub. */
 export type Client = 'browser' | 'desktop';
 
 interface SettingsStore {
@@ -107,7 +104,7 @@ export const useSettings = create<SettingsStore>(() => ({
   viewOnly: false,
   level: 'operate',
   file: '',
-  client: 'browser',
+  client: 'desktop',
 }));
 
 /** A setting's global value: the hub's, else the built-in default. */

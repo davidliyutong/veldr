@@ -400,7 +400,7 @@ export const WS_EVENTS: readonly WsEventOwnership[] = [
   ev('bridge.leave', 'out', 'backend', '/ws'),
   ev('plugin', 'out', 'backend', '/ws'),
   ev('settings', 'out', 'backend', '/ws'),
-  // Legacy mirror for all-in-one browser pages; UI-side clients use /api/ui/ws.
+  // All-in-one desktop mirror; remote mode subscribes to /api/ui/ws directly.
   ev('keybindings', 'out', 'ui', '/ws'),
   ev('webApps', 'out', 'ui', '/ws'),
 ];

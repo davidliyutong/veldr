@@ -127,7 +127,7 @@ describe('routes', () => {
     const csp = res.headers.get('Content-Security-Policy') ?? '';
     expect(csp).toContain("frame-ancestors 'self'");
     expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval';");
-    expect(csp).toContain("; frame-src 'self' http://127.0.0.1:*; ");
+    expect(csp).toContain("; frame-src 'self'; ");
   });
 
   // The routes that change something are refused from other sites and for

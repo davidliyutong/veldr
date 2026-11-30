@@ -28,7 +28,6 @@ import * as L from '../term/layout';
 import { useGui } from '../gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
 import { sendTarget } from '../lib/bridge';
-import { followVSCodeSwitch } from '../plugins/vscode/workers';
 import { pluginMessage, usePluginOn } from '../plugins/registry';
 import { actions, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
@@ -298,7 +297,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     });
 
     const offUnload = warnOnUnload();
-    const offWorkers = followVSCodeSwitch();
 
     // Sync unsaved count & handle close requests from Electron shell.
     let offUnsaved = () => {};
@@ -385,7 +383,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       sync.dispose();
       syncRef.current = undefined;
       offUnload();
-      offWorkers();
       offUnsaved();
       offCloseReq();
       offMenuCmd();

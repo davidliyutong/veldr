@@ -15,8 +15,7 @@ export function fakeSettingsApi() {
   });
 }
 
-/** Turns VS Code on for this page, a browser (the hub's verdict until it
- * answers), as a user who accepted its risk did; it is off by default. */
+/** Turns VS Code on in tests (plugins.vscode.enabled is off by default). */
 export function vscodeOn() {
-  useSettings.setState((s) => ({ values: { ...s.values, 'plugins.vscode.browser': { value: true, source: 'global' } } }));
+  useSettings.setState((s) => ({ values: { ...s.values, 'plugins.vscode.enabled': { value: true, source: 'global' } } }));
 }

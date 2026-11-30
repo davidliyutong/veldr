@@ -11,9 +11,11 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { Copy, ExternalLink, Globe, Pencil, Pin, Plus, RefreshCw, Square, Wrench } from 'lucide-react';
+import { host, hostCaps } from '../../host';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import {
+  applyRemoteForwardsEvent,
   browserApi,
   BrowserError,
   errorText,
@@ -35,11 +37,32 @@ export interface ForwardGroup {
   forwards: Forward[];
 }
 
-/** Groups forwards by Hub for P5c readiness (local hub only in Step 2). */
-export function groupForwardsByHub(forwards: readonly Forward[]): ForwardGroup[] {
+/** Groups forwards by Hub (`hubId ?? 'local'`), placing `'local'` first and
+ * sorting remote Hubs by display label (or ID) and rows by machine then port. */
+export function groupForwardsByHub(forwards: readonly Forward[], hubLabels?: Readonly<Record<string, string>>): ForwardGroup[] {
   if (!forwards.length) return [];
-  const sorted = [...forwards].sort((a, b) => a.m.localeCompare(b.m) || a.port - b.port);
-  return [{ hubId: 'local', forwards: sorted }];
+  const byHub = new Map<string, Forward[]>();
+  for (const f of forwards) {
+    const hubId = f.hubId || 'local';
+    let list = byHub.get(hubId);
+    if (!list) {
+      list = [];
+      byHub.set(hubId, list);
+    }
+    list.push(f);
+  }
+  const hubIds = [...byHub.keys()].sort((a, b) => {
+    if (a === 'local') return -1;
+    if (b === 'local') return 1;
+    const la = hubLabels?.[a] ?? a;
+    const lb = hubLabels?.[b] ?? b;
+    return la.localeCompare(lb) || a.localeCompare(b);
+  });
+  return hubIds.map((hubId) => ({
+    hubId,
+    hubLabel: hubLabels?.[hubId] ?? (hubId !== 'local' ? hubId : undefined),
+    forwards: [...byHub.get(hubId)!].sort((a, b) => a.m.localeCompare(b.m) || a.port - b.port),
+  }));
 }
 
 const isHttpProto = (p?: PortProtocol): p is 'http' | 'https' => p === 'http' || p === 'https';
@@ -71,13 +94,18 @@ export function ForwardsPanel() {
   const [rowError, setRowError] = useState<string>('');
   const [busyKey, setBusyKey] = useState<string | undefined>();
 
-  // Add-forward form state.
+  const caps = hostCaps();
+  const remoteMode = caps.forwards || caps.mode === 'remote';
+  const [hubLabels, setHubLabels] = useState<Record<string, string>>({});
+
+  // Add-forward form state: in remote Hub mode every machine on the remote Hub
+  // (including its own `local` machine) can be forwarded to this desktop.
   const remoteMachines = useMemo(
-    () => order.map((id) => machines[id]).filter((m): m is NonNullable<typeof m> => !!m && m.kind === 'ssh'),
-    [order, machines],
+    () => order.map((id) => machines[id]).filter((m): m is NonNullable<typeof m> => !!m && (remoteMode || m.kind === 'ssh')),
+    [order, machines, remoteMode],
   );
   const [addMachine, setAddMachine] = useState<string>(() =>
-    machineId && machines[machineId]?.kind === 'ssh' ? machineId : (remoteMachines[0]?.id ?? ''),
+    machineId && machines[machineId] && (remoteMode || machines[machineId].kind === 'ssh') ? machineId : (remoteMachines[0]?.id ?? ''),
   );
   const [addRemotePort, setAddRemotePort] = useState('');
   const [addLocalPort, setAddLocalPort] = useState('');
@@ -86,16 +114,40 @@ export function ForwardsPanel() {
   const [adding, setAdding] = useState(false);
 
   useEffect(() => {
-    if (machineId && machines[machineId]?.kind === 'ssh') {
+    if (machineId && machines[machineId] && (remoteMode || machines[machineId].kind === 'ssh')) {
       setAddMachine(machineId);
-    } else if (!addMachine || !machines[addMachine] || machines[addMachine].kind !== 'ssh') {
+    } else if (!addMachine || !machines[addMachine] || (!remoteMode && machines[addMachine].kind !== 'ssh')) {
       setAddMachine(remoteMachines[0]?.id ?? '');
     }
-  }, [machineId, machines, remoteMachines, addMachine]);
+  }, [machineId, machines, remoteMachines, addMachine, remoteMode]);
 
   useEffect(() => {
     void loadForwards();
-  }, []);
+    if (!caps.forwards) return;
+    return host().forwards.onChanged(applyRemoteForwardsEvent);
+  }, [caps.forwards]);
+
+  useEffect(() => {
+    if (!caps.hubs) return;
+    let dead = false;
+    const refresh = () => {
+      void host()
+        .hubs.list()
+        .then((snap) => {
+          if (dead) return;
+          const labels: Record<string, string> = {};
+          for (const h of snap.hubs) labels[h.id] = h.name || h.id;
+          setHubLabels(labels);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const off = host().hubs.onStatus(refresh);
+    return () => {
+      dead = true;
+      off();
+    };
+  }, [caps.hubs]);
 
   const visibleForwards = useMemo(
     () => (scope === 'all' || !machineId ? forwards : forwards.filter((f) => f.m === machineId)),
@@ -142,7 +194,7 @@ export function ForwardsPanel() {
     return () => ac.abort();
   }, [probeMachineList]);
 
-  const groups = useMemo(() => groupForwardsByHub(visibleForwards), [visibleForwards]);
+  const groups = useMemo(() => groupForwardsByHub(visibleForwards, hubLabels), [visibleForwards, hubLabels]);
   const readOnly = available === false || viewOnly;
 
   const handleCopy = async (f: Forward, proto?: PortProtocol) => {
@@ -341,6 +393,7 @@ export function ForwardsPanel() {
               {(groups.length > 1 || group.hubLabel) && <div className="forwards-group-head">{group.hubLabel ?? group.hubId}</div>}
               {group.forwards.map((f) => {
                 const k = `${f.m}|${f.port}`;
+                const rowKey = `${group.hubId}|${k}`;
                 const machine = machines[f.m];
                 const mLabel = machine?.label ?? f.m;
                 const status = machine?.status ?? 'offline';
@@ -351,7 +404,7 @@ export function ForwardsPanel() {
                 const busy = busyKey === k;
 
                 return (
-                  <div key={k} className="forward-row" data-testid={`forward-row-${f.m}-${f.port}`}>
+                  <div key={rowKey} className="forward-row" data-testid={`forward-row-${f.m}-${f.port}`}>
                     <div className="forward-row-top">
                       <span className={`mstatus ms-${status}`} title={status} aria-label={status} />
                       <span className="forward-mapping ellipsis" title={`${mLabel}:${f.port} → localhost:${f.local}`}>

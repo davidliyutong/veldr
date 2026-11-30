@@ -33,10 +33,10 @@ async function ready(vc: VSCodeHub, desktop = false): Promise<void> {
   throw new Error('not ready');
 }
 
-// VS Code's routes answer plugin_disabled to a client whose switch is off;
+// VS Code's routes answer plugin_disabled while plugins.vscode.enabled is off;
 // stopping code-server never does.
-test("routes follow their client's switch", async () => {
-  const vc = await newHub({ desktopOn: false, browserOn: false });
+test('routes follow the plugins.vscode.enabled switch', async () => {
+  const vc = await newHub({ enabled: false });
   const paths: Array<[string, string]> = [
     ['GET', '/api/m/nope/code/status'],
     ['POST', '/api/m/nope/code/start'],
@@ -44,23 +44,22 @@ test("routes follow their client's switch", async () => {
     ['GET', '/m/nope/code/'],
     ['GET', '/m/nope/code'],
   ];
-  const check = async (state: string, on: { desktop: boolean; browser: boolean }) => {
+  const check = async (state: string, on: boolean) => {
     for (const desktop of [true, false]) {
       for (const [method, path] of paths) {
         const res = await vc.request(method, path, { desktop, body: method === 'POST' ? '{}' : undefined });
         const refused = res.status === 404 && (await errorOf(res)) === 'plugin_disabled';
-        expect([state, desktop, method, path, refused]).toEqual([state, desktop, method, path, !(desktop ? on.desktop : on.browser)]);
+        expect([state, desktop, method, path, refused]).toEqual([state, desktop, method, path, !on]);
       }
       const stop = await vc.request('POST', '/api/m/nope/code/stop', { desktop });
       expect([state, await errorOf(stop)]).toEqual([state, 'unknown']);
     }
   };
-  await check('both off', { desktop: false, browser: false });
+  await check('off', false);
   vc.settings.set('plugins.vscode.enabled', '', true);
-  await check('the desktop app on', { desktop: true, browser: false });
+  await check('on', true);
   vc.settings.set('plugins.vscode.enabled', '', false);
-  vc.settings.set('plugins.vscode.browser', '', true);
-  await check('browsers on', { desktop: false, browser: true });
+  await check('off again', false);
 });
 
 // Requests from other sites are refused, and so is a viewer's request of
@@ -95,75 +94,59 @@ test('guards', async () => {
   expect(viewer.audit.records().find((r) => r.event === 'code_server.stop')).toMatchObject({ machine: 'local', status: 200 });
 });
 
-// Turning a client's switch off ends its WebSockets and requests; the
-// other client's stay.
-test('a switch turned off ends its work', async () => {
+// Turning plugins.vscode.enabled off ends open WebSockets and rejects new requests.
+test('turning the switch off ends WebSockets and requests', async () => {
   const vc = await newHub();
-  await ready(vc);
-  const browser = await vc.websocket('/m/local/code/stable');
+  await ready(vc, true);
   const desktop = await vc.websocket('/m/local/code/stable', { desktop: true });
-  await waitFor('both open', () => vc.cs.sockets.size === 2);
-  vc.settings.set('plugins.vscode.browser', '', false);
-  await waitFor('the browser closed', () => browser.closed() !== null);
-  expect(browser.closed()).toEqual({ code: 1001, reason: 'VS Code turned off' });
-  await waitFor('code-server closed', () => vc.cs.sockets.size === 1);
-  desktop.ch!.send('still');
-  await waitFor('echo', () => desktop.got.length === 1);
-  expect(desktop.closed()).toBeNull();
-  expect(await errorOf(await vc.request('GET', '/m/local/code/x'))).toBe('plugin_disabled');
-  expect(await (await vc.request('GET', '/m/local/code/x', { desktop: true })).text()).toBe('ok');
+  await waitFor('open', () => vc.cs.sockets.size === 1);
+  vc.settings.set('plugins.vscode.enabled', '', false);
+  await waitFor('closed', () => desktop.closed() !== null);
+  expect(desktop.closed()).toEqual({ code: 1001, reason: 'VS Code turned off' });
+  await waitFor('code-server closed', () => vc.cs.sockets.size === 0);
+  expect(await errorOf(await vc.request('GET', '/m/local/code/x', { desktop: true }))).toBe('plugin_disabled');
   // Turned on again: works again.
-  vc.settings.set('plugins.vscode.browser', '', true);
-  expect(await (await vc.request('GET', '/m/local/code/x')).text()).toBe('ok');
-  desktop.ch!.close(1000, '');
+  vc.settings.set('plugins.vscode.enabled', '', true);
+  expect(await (await vc.request('GET', '/m/local/code/x', { desktop: true })).text()).toBe('ok');
 });
 
-// A proxied request and a bridge command in flight follow their client's
-// switch too: turned off, both end at once, the other client's go on.
-test('a switch turned off ends its requests and bridge commands in flight', async () => {
+// Proxied requests and bridge commands in flight end immediately when the switch turns off.
+test('turning the switch off ends requests and bridge commands in flight', async () => {
   const vc = await newHub();
-  await ready(vc);
+  await ready(vc, true);
   const w = await vc.agents[0].open({ op: Op.Bridge });
   const r = new Reader(w.stream);
   expect(JSON.parse(await r.line(1 << 20))).toEqual({ ok: true });
   w.stream.write(JSON.stringify({ type: 'hello', id: 'w1', folders: ['/srv'] }) + '\n');
-  const held = vc.request('GET', '/m/local/code/hold');
-  const command = vc.request('POST', '/api/m/local/bridge', { body: JSON.stringify({ cmd: 'openFile', path: '/srv/a', folder: '/srv' }) });
+  const held = vc.request('GET', '/m/local/code/hold', { desktop: true });
+  const command = vc.request('POST', '/api/m/local/bridge', {
+    desktop: true,
+    body: JSON.stringify({ cmd: 'openFile', path: '/srv/a', folder: '/srv' }),
+  });
   expect(JSON.parse(await r.line(1 << 20))).toMatchObject({ cmd: 'openFile', type: 'command' }); // never acknowledged
-  const desktop = vc.request('GET', '/m/local/code/hold', { desktop: true });
-  await waitFor('both held', () => vc.cs.requests.filter((q) => q.path === '/hold').length === 2);
+  await waitFor('held', () => vc.cs.requests.filter((q) => q.path === '/hold').length === 1);
   const started = Date.now();
-  vc.settings.set('plugins.vscode.browser', '', false);
+  vc.settings.set('plugins.vscode.enabled', '', false);
   const [h, c] = await Promise.all([held, command]);
   expect([h.status, await errorOf(h)]).toEqual([502, 'code_server_unavailable']);
   expect([c.status, await errorOf(c)]).toEqual([503, 'VS Code turned off']);
   expect(Date.now() - started).toBeLessThan(5000);
-  // The desktop app's request is still held: it ends with its own switch.
-  expect(await Promise.race([desktop.then(() => 'answered'), sleep(100).then(() => 'held')])).toBe('held');
-  vc.settings.set('plugins.vscode.enabled', '', false);
-  expect((await desktop).status).toBe(502);
   w.stream.end();
 });
 
-// Off for every client, preparing code-server ends; off for one, it goes
-// on.
-test('preparations end with the last switch', async () => {
+// Preparing code-server ends when the switch turns off.
+test('preparations end when the switch turns off', async () => {
   const vc = await newHub();
   let release!: () => void;
   vc.agent.hold = new Promise<void>((r) => (release = r));
-  expect((await vc.request('POST', '/api/m/local/code/start')).status).toBe(202);
+  expect((await vc.request('POST', '/api/m/local/code/start', { desktop: true })).status).toBe(202);
   await waitFor('starting', () => vc.agent.headers.some((h) => h.action === 'start'));
-  vc.settings.set('plugins.vscode.browser', '', false);
-  await sleep(50);
-  expect(((await (await vc.request('GET', '/api/m/local/code/status', { desktop: true })).json()) as { phase: string }).phase).toBe(
-    'start',
-  );
   vc.settings.set('plugins.vscode.enabled', '', false);
-  vc.settings.set('plugins.vscode.browser', '', true);
+  vc.settings.set('plugins.vscode.enabled', '', true);
   let st: { phase: string; error?: string } = { phase: '' };
   await waitFor('ended', () => {
     void vc
-      .request('GET', '/api/m/local/code/status')
+      .request('GET', '/api/m/local/code/status', { desktop: true })
       .then((r) => r.json())
       .then((j) => (st = j as typeof st));
     return st.phase === 'error';

@@ -25,7 +25,7 @@ describe('serveUI', () => {
     expect(await index.text()).toBe('<!doctype html>shell');
     expect(index.headers.get('Content-Type')).toStartWith('text/html');
     expect(index.headers.get('Cache-Control')).toBe('no-cache');
-    expect(index.headers.get('Content-Security-Policy')).toBe(appCSP('127.0.0.1:7780', false));
+    expect(index.headers.get('Content-Security-Policy')).toBe(appCSP());
 
     const asset = await t.request('GET', '/assets/app-1.js');
     expect(await asset.text()).toBe('js');
@@ -47,11 +47,8 @@ describe('serveUI', () => {
   test("the desktop app's windows frame nothing but the UI's own", async () => {
     const t = hub(UI);
     const res = await t.request('GET', '/', { host: 'localhost:7780', desktop: true });
-    expect(res.headers.get('Content-Security-Policy')).toBe(appCSP('localhost:7780', true));
+    expect(res.headers.get('Content-Security-Policy')).toBe(appCSP());
     expect(res.headers.get('Content-Security-Policy')).toContain("frame-src 'self';");
-    // A browser's may frame the other loopback name's pages.
-    const browser = await t.request('GET', '/', { host: 'localhost:7780' });
-    expect(browser.headers.get('Content-Security-Policy')).toContain("frame-src 'self' http://127.0.0.1:*;");
   });
 
   test('HEAD has the length and no body', async () => {

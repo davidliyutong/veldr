@@ -119,30 +119,15 @@ describe('features', () => {
     expect(seen).toEqual(['/api/p/a/x']);
   });
 
-  // A feature whose content runs on the UI's origin has a switch of its own
-  // for browsers; the desktop app's windows use its toggle.
-  test('browserRisk', async () => {
-    const t = testHub({
-      features: [apiFeature('vs', { browserRisk: true })],
-      settings: { 'plugins.vs.enabled': true, 'plugins.vs.browser': false },
-    });
-    expect((await t.request('GET', '/api/p/vs', { desktop: true })).status).toBe(200);
-    expect((await t.request('GET', '/api/p/vs')).status).toBe(404);
-    t.settings['plugins.vs.enabled'] = false;
-    t.settings['plugins.vs.browser'] = true;
-    expect((await t.request('GET', '/api/p/vs', { desktop: true })).status).toBe(404);
-    expect((await t.request('GET', '/api/p/vs')).status).toBe(200);
-  });
-
   test('enabledFor', () => {
     let ctx!: FeatureContext;
     const t = testHub({
-      features: [defineFeature({ id: 'vs', browserRisk: true, setup: (c) => void (ctx = c) })],
+      features: [defineFeature({ id: 'vs', setup: (c) => void (ctx = c) })],
       settings: { 'plugins.vs.enabled': true },
     });
-    expect([ctx.enabledFor('desktop'), ctx.enabledFor('browser')]).toEqual([true, false]);
-    t.settings['plugins.vs.browser'] = true;
-    expect(ctx.enabledFor('browser')).toBe(true);
+    expect([ctx.enabledFor('desktop'), ctx.enabledFor('browser')]).toEqual([true, true]);
+    t.settings['plugins.vs.enabled'] = false;
+    expect([ctx.enabledFor('desktop'), ctx.enabledFor('browser')]).toEqual([false, false]);
   });
 
   // Two features may not serve the same agent op.
@@ -227,26 +212,26 @@ describe('mutating routes', () => {
     expect(t.audit.lines).toEqual([]);
   });
 
-  // Who did it: the proxy's X-Forwarded-For and the user named by the single
-  // configured --user-header (unconfigured headers are ignored).
+  // Who did it: authenticated Peer.user only (HTTP proxy headers are ignored).
   test('who', async () => {
-    const t = testHub({ features: [feature({ toggle: false })], userHeader: 'Remote-User' });
+    const t = testHub({ features: [feature({ toggle: false })] });
     await t.request('PUT', '/api/m/local/things/n1', {
       body: '{"v":1}',
-      headers: { 'X-Forwarded-For': '10.1.1.1', 'Tailscale-User-Login': 'spoofed', 'Remote-User': 'ann' },
+      user: 'ann',
+      headers: { 'X-Forwarded-For': '10.1.1.1', 'Tailscale-User-Login': 'spoofed', 'Remote-User': 'spoofed' },
       host: 'localhost:7780',
     });
     const r = t.audit.records()[0];
-    expect([r.remote, r.forwarded_for, r.user]).toEqual(['127.0.0.1', '10.1.1.1', 'ann']);
+    expect([r.remote, r.user]).toEqual(['127.0.0.1', 'ann']);
 
-    const noHeader = testHub({ features: [feature({ toggle: false })] });
-    await noHeader.request('PUT', '/api/m/local/things/n1', {
+    const noUser = testHub({ features: [feature({ toggle: false })] });
+    await noUser.request('PUT', '/api/m/local/things/n1', {
       body: '{"v":1}',
       headers: { 'X-Forwarded-For': '10.1.1.1', 'Remote-User': 'ann' },
       host: 'localhost:7780',
     });
-    const r2 = noHeader.audit.records()[0];
-    expect([r2.remote, r2.forwarded_for, r2.user]).toEqual(['127.0.0.1', '10.1.1.1', undefined]);
+    const r2 = noUser.audit.records()[0];
+    expect([r2.remote, r2.user]).toEqual(['127.0.0.1', undefined]);
   });
 });
 

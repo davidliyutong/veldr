@@ -18,6 +18,7 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { t } from '../i18n';
+import { createDesktopHost, setHostForTest, type RemoteForward, type RemoteForwardsChangedEvent } from '../host';
 import type { MachineState } from '../lib/machine';
 import { useStore } from '../state/store';
 import { ForwardsPanel, groupForwardsByHub } from '../plugins/browser/ForwardsPanel';
@@ -66,6 +67,7 @@ afterEach(() => {
   hostEl?.remove();
   root = undefined;
   hostEl = undefined;
+  setHostForTest(undefined);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -266,13 +268,193 @@ describe('Port Forwards right panel', () => {
     expect(row.querySelector(`[aria-label="${t('browser.forwardsPanel.changeLocal')}"]`)).toBeNull();
   });
 
-  it('groups forwards cleanly for per-Hub grouping readiness', () => {
-    const groups = groupForwardsByHub([
-      { m: 'b', port: 4000, local: 4000, created: '', connections: 0 },
-      { m: 'a', port: 3000, local: 3000, created: '', connections: 0 },
+  it('groups forwards by Hub with local first, sorted hub labels, and sorted machine/port rows', () => {
+    const groups = groupForwardsByHub(
+      [
+        { hubId: 'hub-z', m: 'b', port: 4000, local: 4000, created: '', connections: 0 },
+        { hubId: 'hub-a', m: 'local', port: 8080, local: 18080, created: '', connections: 0 },
+        { hubId: 'hub-a', m: 'local', port: 3000, local: 13000, created: '', connections: 0 },
+        { m: 'b', port: 4000, local: 4000, created: '', connections: 0 },
+        { m: 'a', port: 3000, local: 3000, created: '', connections: 0 },
+      ],
+      { 'hub-a': 'Alpha Lab', 'hub-z': 'Zeta GPU' },
+    );
+    expect(groups.map((g) => ({ hubId: g.hubId, hubLabel: g.hubLabel }))).toEqual([
+      { hubId: 'local', hubLabel: undefined },
+      { hubId: 'hub-a', hubLabel: 'Alpha Lab' },
+      { hubId: 'hub-z', hubLabel: 'Zeta GPU' },
     ]);
-    expect(groups).toHaveLength(1);
-    expect(groups[0].hubId).toBe('local');
     expect(groups[0].forwards.map((f) => `${f.m}:${f.port}`)).toEqual(['a:3000', 'b:4000']);
+    expect(groups[1].forwards.map((f) => `${f.m}:${f.port}`)).toEqual(['local:3000', 'local:8080']);
+    expect(groups[2].forwards.map((f) => `${f.m}:${f.port}`)).toEqual(['b:4000']);
+  });
+
+  it('delegates to host().forwards and renders named Hub group headings in remote mode', async () => {
+    const remoteForwards = [
+      { hubId: 'hub-lab', m: 'local', port: 3000, local: 13000, mode: 'manual' as const, created: '', connections: 1 },
+      { hubId: 'hub-gpu', m: 'b', port: 8888, local: 18888, mode: 'auto' as const, created: '', connections: 0 },
+    ];
+    setHostForTest(
+      createDesktopHost({
+        mode: 'remote',
+        hubs: {
+          list: async () => ({
+            activeHubId: 'hub-lab',
+            devicePubkey: 'aa'.repeat(32),
+            hubs: [
+              {
+                id: 'hub-lab',
+                name: 'Lab Server',
+                address: { kind: 'ssh', target: 'lab' },
+                pubkey: 'bb'.repeat(32),
+                notifications: true,
+                supportedAddress: true,
+                state: 'connected',
+              },
+              {
+                id: 'hub-gpu',
+                name: 'GPU Cluster',
+                address: { kind: 'ssh', target: 'gpu' },
+                pubkey: 'cc'.repeat(32),
+                notifications: true,
+                supportedAddress: true,
+                state: 'connected',
+              },
+            ],
+          }),
+          pairSsh: async () => ({ ok: false, error: 'unavailable' }),
+          remove: async () => true,
+          switchWindowHub: async () => true,
+          reconnect: async () => true,
+          setNotifications: async () => true,
+          onStatus: () => () => {},
+        },
+        forwards: {
+          open: async () => ({ ok: true, forward: remoteForwards[0] }),
+          set: async () => ({ ok: true, forward: remoteForwards[0] }),
+          stop: async () => true,
+          list: async () => ({ ok: true, available: true, rev: 2, forwards: remoteForwards }),
+          onChanged: () => () => {},
+        },
+      }),
+    );
+    const s = useStore.getState();
+    s.setMachines([
+      { id: 'local', label: 'Lab Host', kind: 'local', status: 'ready' } as unknown as MachineState,
+      { id: 'b', label: 'GPU Node', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+    ]);
+    s.selectMachine('local');
+
+    const el = await mountPanel();
+    await click(el.querySelector('[data-testid="forwards-scope-all"]'));
+    const headings = [...el.querySelectorAll('.forwards-group-head')].map((n) => n.textContent);
+    expect(headings).toEqual(['GPU Cluster', 'Lab Server']);
+    // Remote mode allows selecting the remote Hub's own `local` machine in Add Forward form.
+    const opts = [...el.querySelectorAll<HTMLOptionElement>('[data-testid="forwards-add-form"] select option')].map((o) => o.value);
+    expect(opts).toEqual(['local', 'b']);
+  });
+
+  it('routes browserApi.{forwards,ensure,set,stop} through host().forwards in remote mode for local and ssh machines and updates on onChanged', async () => {
+    const openCalls: Array<{ m: string; port: number; label?: string; mode?: string }> = [];
+    const setCalls: Array<{ m: string; port: number; label?: string | null; mode?: string }> = [];
+    const stopCalls: Array<{ m: string; port: number }> = [];
+    let onChangedCb: ((ev: RemoteForwardsChangedEvent) => void) | undefined;
+
+    const localFwd: RemoteForward = {
+      hubId: 'hub-lab',
+      m: 'local',
+      port: 3000,
+      local: 13000,
+      created: '2026-01-01T00:00:00Z',
+      connections: 0,
+      mode: 'auto',
+    };
+    const sshFwd: RemoteForward = {
+      hubId: 'hub-lab',
+      m: 'b',
+      port: 8888,
+      local: 18888,
+      created: '2026-01-01T00:00:00Z',
+      connections: 1,
+      mode: 'manual',
+      label: 'Jupyter',
+    };
+
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/forwards')) {
+        throw new Error(`remote mode forwards must not hit Hub HTTP: ${url}`);
+      }
+      return new Response(JSON.stringify({ ports: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    setHostForTest(
+      createDesktopHost({
+        mode: 'remote',
+        forwards: {
+          open: async (args) => {
+            openCalls.push(args);
+            return { ok: true, forward: args.m === 'local' ? localFwd : sshFwd };
+          },
+          set: async (args) => {
+            setCalls.push(args);
+            return { ok: true, forward: { ...sshFwd, label: args.label ?? undefined } };
+          },
+          stop: async (args) => {
+            stopCalls.push(args);
+            return true;
+          },
+          list: async () => ({ ok: true, available: true, rev: 1, forwards: [localFwd, sshFwd] }),
+          onChanged: (fn) => {
+            onChangedCb = fn;
+            return () => {
+              onChangedCb = undefined;
+            };
+          },
+        },
+      }),
+    );
+
+    const s = useStore.getState();
+    s.setMachines([
+      { id: 'local', label: 'Lab Host', kind: 'local', status: 'ready' } as unknown as MachineState,
+      { id: 'b', label: 'GPU Node', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+    ]);
+    s.selectMachine('local');
+
+    // Both the remote Hub's `local` machine and `ssh` machine require local loopback forwarding.
+    const { browserApi, forwardGranted, grantForward, isRemote, pageView } = await import('../plugins/browser/api');
+    expect(isRemote('local')).toBe(true);
+    expect(isRemote('b')).toBe(true);
+    expect(pageView('local', 'http://localhost:3000/app')).toEqual({
+      url: 'http://localhost:3000/app',
+      m: 'local',
+      port: 3000,
+    });
+
+    // All browserApi forward calls go through host().forwards, never HTTP fetch.
+    const listed = await browserApi.forwards();
+    expect(listed.available).toBe(true);
+    expect(listed.forwards).toHaveLength(2);
+    expect((await browserApi.ensure('local', 3000)).local).toBe(13000);
+    expect((await browserApi.ensure('b', 8888, { mode: 'manual', label: 'Jupyter' })).local).toBe(18888);
+    expect((await browserApi.set('b', 8888, { label: 'Updated' })).label).toBe('Updated');
+    expect((await browserApi.stop('local', 3000)).ok).toBe(true);
+    expect(openCalls).toHaveLength(2);
+    expect(setCalls).toEqual([{ m: 'b', port: 8888, label: 'Updated' }]);
+    expect(stopCalls).toEqual([{ m: 'local', port: 3000 }]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Mounting ForwardsPanel subscribes to host().forwards.onChanged and handles `stopped`.
+    grantForward('local', 3000);
+    await mountPanel();
+    expect(onChangedCb).toBeDefined();
+    await act(async () => {
+      onChangedCb!({ hubId: 'hub-lab', rev: 2, forwards: [sshFwd], stopped: [{ m: 'local', port: 3000 }] });
+    });
+    expect(useForwards.getState().forwards).toEqual([sshFwd]);
+    expect(useForwards.getState().rev).toBe(2);
+    expect(forwardGranted('local', 3000)).toBe(false);
   });
 });

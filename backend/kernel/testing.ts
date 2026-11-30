@@ -202,8 +202,6 @@ export interface TestHubOptions {
   level?: Level;
   /** Explicit grants table (overrides level). */
   grants?: readonly Grant[];
-  /** Configured trusted proxy user header (--user-header). */
-  userHeader?: string;
   guard?: GuardOptions;
   /** The booleans of the settings (fakeSettings). */
   settings?: Record<string, boolean>;
@@ -216,6 +214,8 @@ export interface RequestOptions {
   host?: string;
   /** The peer's address (127.0.0.1). */
   remote?: string;
+  /** Authenticated peer user (paired hublink session). */
+  user?: string;
   desktop?: boolean;
   headers?: Record<string, string>;
   upgrade?: Peer['upgrade'];
@@ -225,7 +225,7 @@ export interface TestHub {
   readonly hub: Hub;
   readonly settings: Record<string, boolean>;
   readonly audit: ReturnType<typeof memoryAudit>;
-  /** Sends a request as a browser on the hub's host would. */
+  /** Sends a request to the hub. */
   request(method: string, path: string, o?: RequestOptions): Promise<Response>;
 }
 
@@ -239,7 +239,6 @@ export function testHub(o: TestHubOptions): TestHub & { setSetting(key: string, 
     guard: new Guard(o.guard),
     audit: audit.audit,
     access: new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
-    userHeader: o.userHeader,
     logger: discard,
     machines: o.machines ?? testMachines([localSpec()]),
     settings: store,
@@ -256,7 +255,7 @@ export function testHub(o: TestHubOptions): TestHub & { setSetting(key: string, 
       headers.set('Host', host);
       if (r.origin) headers.set('Origin', r.origin);
       const req = new Request(`http://${host}${path}`, { method, headers, body: r.body });
-      return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, upgrade: r.upgrade });
+      return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, user: r.user, upgrade: r.upgrade });
     },
   };
 }

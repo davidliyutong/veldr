@@ -33,7 +33,7 @@ const UNAVAILABLE_FORWARD_LIST: RemoteForwardListResult = {
  * In `remote` mode, local-machine-only ports (fileDrop, folderQueue,
  * fullDiskAccess) report unavailable while speech, native browser views,
  * identity profiles, and isolated VS Code views continue delegating cleanly. */
-export function createDesktopHost(shell: DesktopShell): HostPorts {
+export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts {
   const modeOf = (): HostMode => (shell.mode === 'remote' ? 'remote' : 'local');
   const isLocal = () => modeOf() === 'local';
 
