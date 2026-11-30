@@ -1,0 +1,457 @@
+import { describe, expect, it } from 'vitest';
+import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/crypto.ts';
+import { FrameFlag, FrameType, decodeFrame, encodeFrame } from '../../../backend/shared/proto/hublink/frame.ts';
+import { createMemoryTransportPair } from '../../../backend/shared/proto/hublink/memory.ts';
+import { acceptServerSession } from '../../../backend/shared/proto/hublink/session.ts';
+import { base64UrlEncode, hexEncode, utf8Decode, utf8Encode } from '../../../backend/shared/push/hpke.ts';
+import { MobileCloudClient } from '../auth/cloudClient.ts';
+import { generateMobileDeviceKeyBundle } from '../storage/index.ts';
+import {
+  MAX_LEASE_TTL_MS,
+  MobileNoiseError,
+  MobileTransportError,
+  connectBrowserWebRtcTransport,
+  connectBrowserWssTransport,
+  openMobileNoiseSession,
+  type BrowserDataChannelLike,
+  type BrowserPeerConnectionLike,
+  type BrowserWebSocketLike,
+  type Transport,
+} from '../transport/index.ts';
+
+class MockWebSocket implements BrowserWebSocketLike {
+  readyState = 0;
+  bufferedAmount = 0;
+  binaryType = 'arraybuffer';
+  onopen: ((ev: unknown) => void) | null = null;
+  onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  readonly sent: Array<ArrayBuffer | ArrayBufferView | string> = [];
+  closedReason?: string;
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+
+  deliver(data: unknown): void {
+    this.onmessage?.({ data });
+  }
+
+  send(data: ArrayBuffer | ArrayBufferView | string): void {
+    this.sent.push(data);
+  }
+
+  close(_code?: number, reason?: string): void {
+    this.readyState = 3;
+    this.closedReason = reason;
+    this.onclose?.({ code: 1000, reason });
+  }
+}
+
+class MockDataChannel implements BrowserDataChannelLike {
+  readonly label: string;
+  readonly ordered: boolean;
+  readyState = 'connecting';
+  bufferedAmount = 0;
+  bufferedAmountLowThreshold = 0;
+  binaryType = 'arraybuffer';
+  onopen: ((ev: unknown) => void) | null = null;
+  onclose: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onbufferedamountlow: ((ev: unknown) => void) | null = null;
+  readonly sent: Uint8Array[] = [];
+
+  constructor(label: string, ordered = true) {
+    this.label = label;
+    this.ordered = ordered;
+  }
+
+  open(): void {
+    this.readyState = 'open';
+    this.onopen?.({});
+  }
+
+  send(data: ArrayBuffer | ArrayBufferView): void {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    this.sent.push(bytes.slice());
+  }
+
+  close(): void {
+    this.readyState = 'closed';
+    this.onclose?.({});
+  }
+}
+
+class MockPeerConnection implements BrowserPeerConnectionLike {
+  connectionState = 'new';
+  iceConnectionState = 'new';
+  sctp = { maxMessageSize: 131072 };
+  onicecandidate:
+    ((ev: { candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null } | null }) => void) | null = null;
+  onconnectionstatechange: ((ev: unknown) => void) | null = null;
+  oniceconnectionstatechange: ((ev: unknown) => void) | null = null;
+
+  readonly channels = new Map<string, MockDataChannel>();
+  readonly iceServers: unknown;
+  readonly remoteCandidates: unknown[] = [];
+  remoteDesc: { type: string; sdp?: string } | null = null;
+  offerCalls: Array<{ iceRestart?: boolean }> = [];
+  closed = false;
+
+  constructor(config: { iceServers: unknown }) {
+    this.iceServers = config.iceServers;
+  }
+
+  createDataChannel(label: string, init?: { ordered?: boolean }): BrowserDataChannelLike {
+    const dc = new MockDataChannel(label, init?.ordered ?? true);
+    this.channels.set(label, dc);
+    return dc;
+  }
+
+  async createOffer(options?: { iceRestart?: boolean }): Promise<{ type?: string; sdp?: string }> {
+    this.offerCalls.push(options ?? {});
+    return { type: 'offer', sdp: options?.iceRestart ? 'v=0\r\ns=restart\r\n' : 'v=0\r\ns=initial\r\n' };
+  }
+
+  async setLocalDescription(_desc: { type: string; sdp?: string }): Promise<void> {}
+
+  async setRemoteDescription(desc: { type: string; sdp?: string }): Promise<void> {
+    this.remoteDesc = desc;
+  }
+
+  async addIceCandidate(candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }): Promise<void> {
+    this.remoteCandidates.push(candidate);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.connectionState = 'closed';
+  }
+}
+
+describe('Browser Noise IK Client & Hub Static Public Key Pinning', () => {
+  it('completes Noise IK handshake with real backend hublink responder using non-extractable CryptoKey when Hub pubkey matches pin', async () => {
+    const hubStatic = generateX25519KeyPair();
+    const deviceKeys = await generateMobileDeviceKeyBundle('acc_mobile');
+    expect(deviceKeys.noisePrivateKey.extractable).toBe(false);
+
+    const { client: clientL0, server: serverL0 } = createMemoryTransportPair();
+
+    const serverPromise = acceptServerSession(serverL0, {
+      staticKeyPair: hubStatic,
+      hello: {
+        proto: { min: 1, max: 1 },
+        api: { min: 1, max: 1 },
+        caps: ['mobile.v1', 'inbox', 'chat', 'terminal'],
+        build: 'hub-test/1.0',
+      },
+      lookupDevice: (clientPub) => {
+        expect(base64UrlEncode(clientPub)).toBe(deviceKeys.noisePublicKeyB64Url);
+        return { status: 'ok', deviceId: 'dev_mobile_1' };
+      },
+    });
+
+    const clientPromise = openMobileNoiseSession(clientL0 as unknown as Transport, {
+      staticKeyPair: {
+        privateKey: deviceKeys.noisePrivateKey,
+        publicKey: deviceKeys.noisePublicKeyRaw,
+      },
+      pinnedHubPubkey: base64UrlEncode(hubStatic.publicKey),
+    });
+
+    const [clientSession, serverSession] = await Promise.all([clientPromise, serverPromise]);
+
+    expect(clientSession.encrypted).toBe(true);
+    expect(clientSession.proto).toBe(1);
+    expect(clientSession.api).toBe(1);
+    expect(clientSession.caps).toEqual(['mobile.v1', 'inbox', 'chat', 'terminal']);
+    expect(clientSession.peerBuild).toBe('hub-test/1.0');
+    expect(serverSession.deviceId).toBe('dev_mobile_1');
+    // Both sides MUST arrive at the exact same 32-byte Noise handshake hash `h`.
+    expect(hexEncode(clientSession.handshakeHash)).toBe(hexEncode(serverSession.handshakeHash!));
+
+    // Verify per-lane AEAD encrypted transport interoperability: send an L1 PING frame
+    // from the browser Noise session and assert the real Hub Mux replies with an encrypted PONG!
+    const pongPromise = new Promise<Uint8Array>((resolve) => {
+      clientSession.transport.lanes.control.onMessage((plain) => resolve(plain));
+    });
+    const pingNonce = utf8Encode('mobile-ping-42');
+    clientSession.transport.lanes.control.send(encodeFrame(FrameType.PING, 0, 0, 0, pingNonce));
+    const pongRaw = await pongPromise;
+    const pongFrame = decodeFrame(pongRaw);
+    expect(pongFrame.type).toBe(FrameType.PING);
+    expect((pongFrame.flags & FrameFlag.PONG) !== 0).toBe(true);
+    expect(utf8Decode(pongFrame.payload)).toBe('mobile-ping-42');
+
+    clientSession.close();
+    serverSession.close();
+  });
+
+  it('rejects MITM / mismatched Hub static public key immediately and closes transport', async () => {
+    const pinnedRealHub = generateX25519KeyPair();
+    const mitmHub = generateX25519KeyPair();
+    const deviceKeys = await generateMobileDeviceKeyBundle('acc_mobile');
+
+    const { client: clientL0, server: serverL0 } = createMemoryTransportPair();
+    let clientClosed = false;
+    clientL0.onClose(() => {
+      clientClosed = true;
+    });
+
+    // Responder holds the WRONG (MITM) static keypair, while client pinned `pinnedRealHub.publicKey`.
+    const serverPromise = acceptServerSession(serverL0, {
+      staticKeyPair: mitmHub,
+      hello: {
+        proto: { min: 1, max: 1 },
+        api: { min: 1, max: 1 },
+        caps: ['mobile.v1'],
+        build: 'mitm-hub/1.0',
+      },
+      lookupDevice: () => ({ status: 'ok', deviceId: 'dev_1' }),
+    }).catch((e: unknown) => e);
+
+    await expect(
+      openMobileNoiseSession(clientL0 as unknown as Transport, {
+        staticKeyPair: {
+          privateKey: deviceKeys.noisePrivateKey,
+          publicKey: deviceKeys.noisePublicKeyRaw,
+        },
+        pinnedHubPubkey: pinnedRealHub.publicKey,
+        handshakeTimeoutMs: 2_000,
+      }),
+    ).rejects.toThrow(MobileNoiseError);
+
+    const serverErr = await serverPromise;
+    expect(serverErr).toBeInstanceOf(Error);
+    expect(clientClosed).toBe(true);
+  });
+
+  it('surfaces device_revoked rejection cleanly from Hub responder', async () => {
+    const hubStatic = generateX25519KeyPair();
+    const deviceKeys = await generateMobileDeviceKeyBundle('acc_mobile');
+    const { client: clientL0, server: serverL0 } = createMemoryTransportPair();
+
+    const serverPromise = acceptServerSession(serverL0, {
+      staticKeyPair: hubStatic,
+      hello: { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, caps: ['mobile.v1'], build: 'hub/1.0' },
+      rejectCloseDelayMs: 10,
+      lookupDevice: () => ({ status: 'revoked', deviceId: 'dev_revoked' }),
+    }).catch((e: unknown) => e);
+
+    let caught: unknown;
+    try {
+      await openMobileNoiseSession(clientL0 as unknown as Transport, {
+        staticKeyPair: {
+          privateKey: deviceKeys.noisePrivateKey,
+          publicKey: deviceKeys.noisePublicKeyRaw,
+        },
+        pinnedHubPubkey: hubStatic.publicKey,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    await serverPromise;
+    expect(caught).toBeInstanceOf(MobileNoiseError);
+    expect((caught as MobileNoiseError).code).toBe('device_revoked');
+  });
+});
+
+describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
+  it('WSS adapter rejects insecure ws:// URLs and handles wss:// binary frames + backpressure', async () => {
+    expect(() => connectBrowserWssTransport({ url: 'ws://192.168.1.5:8443/hublink' })).toThrow(MobileTransportError);
+
+    expect(() => connectBrowserWssTransport({ url: 'wss://user:pass@hub.example.test/hublink' })).toThrow(MobileTransportError);
+
+    const mockWs = new MockWebSocket();
+    const connectPromise = connectBrowserWssTransport({
+      url: 'wss://hub.example.test/hublink',
+      highWaterMark: 65536,
+      lowWaterMark: 16384,
+      createWebSocket: () => mockWs,
+    });
+    mockWs.open();
+    const transport = await connectPromise;
+
+    expect(transport.kind).toBe('wss');
+    expect(transport.lanes.control).toBe(transport.lanes.events);
+    expect(transport.lanes.events).toBe(transport.lanes.bulk);
+
+    const received: string[] = [];
+    transport.lanes.control.onMessage((msg) => received.push(utf8Decode(msg)));
+    mockWs.deliver(utf8Encode('hello-wss').buffer);
+    expect(received).toEqual(['hello-wss']);
+
+    // Simulate backpressure
+    mockWs.bufferedAmount = 100_000;
+    expect(transport.lanes.control.send(utf8Encode('burst'))).toBe(false);
+    transport.close('done');
+  });
+
+  it('WebRTC adapter opens 3 ordered DataChannels (control/events/bulk), negotiates Cloud signaling + TURN, renews 5-min lease, and tears down on revocation', async () => {
+    let leaseRenewCalls = 0;
+    let revokeOnNextRenew = false;
+
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://api.example.test',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/v1/signal/tickets')) {
+          return new Response(
+            JSON.stringify({
+              ticketId: 'tkt_1',
+              ticket: 'one-time-ticket',
+              hubId: 'hub_1',
+              role: 'client',
+              deviceId: 'dev_1',
+              expiresAt: Date.now() + 60_000,
+              lease: {
+                lease: {
+                  id: 'lease_1',
+                  accountId: 'acc_1',
+                  hubId: 'hub_1',
+                  deviceId: 'dev_1',
+                  expiresAt: Date.now() + MAX_LEASE_TTL_MS,
+                  renewedCount: 0,
+                  revokedAt: null,
+                },
+                leaseToken: 'lease-secret-tok',
+                ttlMs: MAX_LEASE_TTL_MS,
+              },
+              turn: {
+                urls: ['turns:turn.example.test:5349'],
+                username: '1700000300:hub_1:dev_1',
+                credential: 'hmac-cred',
+                ttlSeconds: 300,
+                expiresAt: Date.now() + 300_000,
+              },
+            }),
+            { status: 201 },
+          );
+        }
+        if (url.includes('/v1/leases/lease_1/renew')) {
+          leaseRenewCalls++;
+          expect(init?.credentials).toBe('include');
+          if (revokeOnNextRenew) {
+            return new Response(JSON.stringify({ error: 'device_revoked', message: 'Device has been revoked' }), { status: 403 });
+          }
+          return new Response(
+            JSON.stringify({
+              lease: {
+                id: 'lease_1',
+                accountId: 'acc_1',
+                hubId: 'hub_1',
+                deviceId: 'dev_1',
+                expiresAt: Date.now() + MAX_LEASE_TTL_MS,
+                renewedCount: leaseRenewCalls,
+                revokedAt: null,
+              },
+              ttlMs: MAX_LEASE_TTL_MS,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+      },
+    });
+
+    let pc!: MockPeerConnection;
+    let signalWs!: MockWebSocket;
+    let revokedReason: string | null = null;
+    let closeReason: string | null = null;
+
+    const connectPromise = connectBrowserWebRtcTransport({
+      cloud,
+      hubId: 'hub_1',
+      deviceId: 'dev_1',
+      sessionId: 'sess_rtc_1',
+      highWaterMark: 65536,
+      lowWaterMark: 16384,
+      createPeerConnection: (cfg) => {
+        pc = new MockPeerConnection(cfg);
+        return pc;
+      },
+      createWebSocket: () => {
+        signalWs = new MockWebSocket();
+        return signalWs;
+      },
+      onRevoked: (reason) => {
+        revokedReason = reason;
+      },
+    });
+
+    // Wait a tick for signaling ticket fetch & PC creation
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pc).toBeDefined();
+    expect(pc.channels.size).toBe(3);
+    expect([...pc.channels.keys()].sort()).toEqual(['bulk', 'control', 'events']);
+    for (const dc of pc.channels.values()) {
+      expect(dc.ordered).toBe(true);
+    }
+
+    // Open signaling socket and simulate Cloud welcome + Hub answer + remote ICE
+    signalWs.open();
+    await new Promise((r) => setTimeout(r, 10));
+    const sentOffer = JSON.parse(String(signalWs.sent[0])) as { type: string; sessionId: string; sdp: string };
+    expect(sentOffer.type).toBe('offer');
+    expect(sentOffer.sessionId).toBe('sess_rtc_1');
+
+    signalWs.deliver(JSON.stringify({ type: 'answer', sessionId: 'sess_rtc_1', sdp: 'v=0\r\ns=hub-answer\r\n' }));
+    signalWs.deliver(
+      JSON.stringify({
+        type: 'ice',
+        sessionId: 'sess_rtc_1',
+        candidate: 'candidate:1 1 UDP 2122252543 10.0.0.2 54321 typ host',
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+      }),
+    );
+
+    // Open all 3 ordered DataChannels
+    pc.channels.get('control')!.open();
+    pc.channels.get('events')!.open();
+    pc.channels.get('bulk')!.open();
+
+    const rtc = await connectPromise;
+    rtc.onClose((reason) => {
+      closeReason = reason;
+    });
+
+    expect(rtc.kind).toBe('rtc');
+    expect(rtc.maxMessage).toBe(131072);
+    expect(rtc.leaseId).toBe('lease_1');
+
+    // Verify independent 3-lane backpressure & drain
+    const controlDc = pc.channels.get('control')!;
+    let drained = false;
+    rtc.lanes.control.onDrain(() => {
+      drained = true;
+    });
+    controlDc.bufferedAmount = 70_000;
+    expect(rtc.lanes.control.send(utf8Encode('cmd'))).toBe(false);
+    controlDc.bufferedAmount = 0;
+    controlDc.onbufferedamountlow?.({});
+    expect(drained).toBe(true);
+
+    // Verify in-place ICE restart does NOT close the L0 transport
+    await rtc.iceRestart();
+    expect(pc.offerCalls.some((c) => c.iceRestart === true)).toBe(true);
+    expect(closeReason).toBeNull();
+
+    // Verify explicit lease renewal succeeds and increments renewedCount
+    const renewed = await rtc.renewLeaseNow();
+    expect(renewed?.renewedCount).toBe(1);
+    expect(rtc.leaseRenewedCount).toBe(1);
+    expect(closeReason).toBeNull();
+
+    // Verify Cloud revocation during lease renewal IMMEDIATELY tears down WebRTC transport!
+    revokeOnNextRenew = true;
+    await rtc.renewLeaseNow();
+    expect(revokedReason).toBe('device_revoked');
+    expect(closeReason).toBe('device_revoked');
+    expect(pc.closed).toBe(true);
+  });
+});
