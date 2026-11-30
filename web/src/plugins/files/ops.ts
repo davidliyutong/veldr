@@ -449,9 +449,15 @@ export interface FileMenuOptions {
   reveal?: boolean;
 }
 
+/** Whether a file path has a recognized SQLite database extension. */
+export function isSqliteFile(path: string): boolean {
+  return /\.(?:db|sqlite|sqlite3)$/i.test(path);
+}
+
 /** The entries that open paths: Open (the files among them, several at
- * once), Open to the Side, Open Preview (one file), Open in VS Code and
- * Open in Terminal (one path). */
+ * once), Open to the Side, Open Preview (one file), Open as Database (SQLite
+ * files when databases plugin is enabled), Open in VS Code and Open in
+ * Terminal (one path). */
 function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): MenuEntry[] {
   const isDir = o.isDir ?? (() => false);
   const files = paths.filter((p) => !isDir(p));
@@ -465,6 +471,12 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
     });
   }
   if (one && files.length) out.push({ label: t('files.quickLook'), hint: keyLabel('space'), run: () => void quickLook(m, one, o.el) });
+  if (one && !isDir(one) && isPluginOn('databases') && isSqliteFile(one)) {
+    out.push({
+      label: t('files.openAsDatabase'),
+      run: () => void actions.openView(m, { plugin: 'databases', kind: 'explorer', source: 'sqlite', path: one }, { tab: true }),
+    });
+  }
   if (one && isPluginOn('vscode'))
     out.push({ label: t('files.openInCode'), run: () => void (isDir(one) ? actions.openCode(m, one) : actions.openInCode(m, one)) });
   if (one) out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, dirOf(one, isDir(one))) });

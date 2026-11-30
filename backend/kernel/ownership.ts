@@ -308,6 +308,25 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('DELETE', '/api/p/ai/runtime', 'backend'),
   // Realtime speech runs on the client's local built-in Hub even in remote mode.
   r('GET', '/api/p/ai/speech/ws', 'ui', 'ws'),
+
+  // Database viewer (external connections and machine-side SQLite).
+  r('GET', '/api/p/databases/connections', 'backend'),
+  r('POST', '/api/p/databases/connections', 'backend'),
+  r('PATCH', '/api/p/databases/connections/:connId', 'backend'),
+  r('DELETE', '/api/p/databases/connections/:connId', 'backend'),
+  r('POST', '/api/p/databases/connections/:connId/test', 'backend'),
+  r('DELETE', '/api/p/databases/connections/:connId/session', 'backend'),
+  r('GET', '/api/p/databases/connections/:connId/schema', 'backend'),
+  r('GET', '/api/p/databases/connections/:connId/rows', 'backend'),
+  r('POST', '/api/p/databases/connections/:connId/rows', 'backend'),
+  r('PATCH', '/api/p/databases/connections/:connId/rows', 'backend'),
+  r('POST', '/api/p/databases/connections/:connId/rows/delete', 'backend'),
+  r('GET', '/api/m/:id/p/databases/sqlite/schema', 'backend'),
+  r('GET', '/api/m/:id/p/databases/sqlite/rows', 'backend'),
+  r('POST', '/api/m/:id/p/databases/sqlite/rows', 'backend'),
+  r('PATCH', '/api/m/:id/p/databases/sqlite/rows', 'backend'),
+  r('POST', '/api/m/:id/p/databases/sqlite/rows/delete', 'backend'),
+  r('DELETE', '/api/m/:id/p/databases/sqlite/session', 'backend'),
 ];
 
 /** Every WebSocket-capable endpoint (explicit WS upgrades and HTTP+WS proxies). */

@@ -13,6 +13,7 @@ import { en as agentsEn } from '../plugins/agents/i18n/en';
 import { en as chatEn } from '../plugins/chat/i18n/en';
 import { en as historyEn } from '../plugins/history/i18n/en';
 import { en as aiEn } from '../plugins/ai/i18n/en';
+import { en as databasesEn } from '../plugins/databases/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 
@@ -1061,6 +1062,10 @@ export const en = {
   // ai assistant plugin
   'settings.plugins.ai.enabled': 'AI Assistant',
   'settings.plugins.ai.enabled.desc': 'Enable Hub-managed AI helpers across browser and desktop clients (off by default).',
+  // database viewer plugin
+  'settings.plugins.databases.enabled': 'Database Viewer',
+  'settings.plugins.databases.enabled.desc':
+    'Inspect PostgreSQL, MySQL, MongoDB and machine SQLite databases from a Database Explorer tab (off by default).',
   // unsaved changes
   'unsaved.title': 'Unsaved Changes',
   'unsaved.one': 'Do you want to save the changes you made to {name}?',
@@ -1171,6 +1176,7 @@ export const en = {
   ...chatEn,
   ...historyEn,
   ...aiEn,
+  ...databasesEn,
   ...aiProvidersEn,
   ...conversationEn,
 } as const;

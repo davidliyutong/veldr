@@ -51,6 +51,7 @@ import { chatFeature } from '#features/chat/hub.ts';
 import { aiFeature, type AiOptions } from '#features/ai/hub.ts';
 import { AI_PURPOSES } from '#features/ai/settings.ts';
 import { CHAT_PURPOSES } from '#features/chat/settings.ts';
+import { databasesFeature } from '#features/databases/hub.ts';
 import { providersFeature } from '#features/providers/hub.ts';
 import { vscodeFeatures } from '#features/vscode/hub.ts';
 
@@ -114,6 +115,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     }),
     historyFeature(),
     aiFeature({ ...o.ai, registry: providers.registry }),
+    databasesFeature(),
   ];
 }
 

@@ -370,6 +370,11 @@
       "when": "terminal"
     },
     {
+      "id": "databases.open",
+      "section": "tab",
+      "when": "terminal"
+    },
+    {
       "id": "pane.splitRight",
       "section": "pane",
       "when": "terminal"
@@ -563,6 +568,7 @@
     "command.code.diff",
     "command.code.gitGraph",
     "command.code.open",
+    "command.databases.open",
     "command.find.next",
     "command.find.open",
     "command.find.previous",
@@ -721,6 +727,8 @@
     "settings.codeServer.install.existing",
     "settings.codeServer.install.push",
     "settings.codeServer.path",
+    "settings.databases.maxSessions",
+    "settings.databases.sessionIdle",
     "settings.files.confirmTrash",
     "settings.files.exclude",
     "settings.files.followFocus",
@@ -807,6 +815,7 @@
     "settings.plugins.ai.enabled",
     "settings.plugins.browser.enabled",
     "settings.plugins.chat.enabled",
+    "settings.plugins.databases.enabled",
     "settings.plugins.files.enabled",
     "settings.plugins.git.enabled",
     "settings.plugins.history.enabled",
@@ -835,6 +844,7 @@
     "settings.section.chat",
     "settings.section.codeServer",
     "settings.section.colors",
+    "settings.section.databases",
     "settings.section.files",
     "settings.section.git",
     "settings.section.gui",
@@ -1735,6 +1745,8 @@
     "chat.retentionDays": "backend",
     "codeServer.install": "backend",
     "codeServer.path": "backend",
+    "databases.maxSessions": "backend",
+    "databases.sessionIdle": "backend",
     "files.confirmTrash": "ui",
     "files.exclude": "ui",
     "files.followFocus": "ui",
@@ -1775,6 +1787,7 @@
     "plugins.ai.enabled": "backend",
     "plugins.browser.enabled": "backend",
     "plugins.chat.enabled": "backend",
+    "plugins.databases.enabled": "backend",
     "plugins.files.enabled": "backend",
     "plugins.git.enabled": "backend",
     "plugins.history.enabled": "backend",
@@ -1896,6 +1909,8 @@
     "chat.retentionDays": 30,
     "codeServer.install": "push",
     "codeServer.path": "",
+    "databases.maxSessions": 16,
+    "databases.sessionIdle": 10,
     "files.confirmTrash": false,
     "files.exclude": [
       ".git",
@@ -1945,6 +1960,7 @@
     "plugins.ai.enabled": false,
     "plugins.browser.enabled": true,
     "plugins.chat.enabled": true,
+    "plugins.databases.enabled": false,
     "plugins.files.enabled": true,
     "plugins.git.enabled": true,
     "plugins.history.enabled": true,

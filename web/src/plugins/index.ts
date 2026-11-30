@@ -6,6 +6,7 @@
 import { createElement, lazy } from 'react';
 import {
   Activity,
+  Database,
   FileDiff,
   FilePen,
   Files,
@@ -251,6 +252,29 @@ const aiPlugin = lazyPlugin(
   () => import('./ai').then((m) => m.aiPlugin),
 );
 
+const databasesPlugin = lazyPlugin(
+  {
+    id: 'databases',
+    title: 'databases.title',
+    description: 'databases.description',
+    icon: Database,
+    settings: { section: 'databases' },
+    paneViews: {
+      explorer: {
+        icon: Database,
+        title: (_m, v) =>
+          v.source === 'sqlite' && typeof v.path === 'string' && v.path ? baseName(v.path) || t('databases.title') : t('databases.title'),
+        path: (_m, v) => (v.source === 'sqlite' && typeof v.path === 'string' && v.path ? v.path : undefined),
+      },
+    },
+    commands: {
+      'databases.open': { enabled: () => !!actions.focusedContext() },
+    },
+    newTabItems: [{ id: 'databases', title: 'databases.title', icon: Database }],
+  },
+  () => import('./databases').then((m) => m.databasesPlugin),
+);
+
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
 definePlugins([
   transfersPlugin,
@@ -267,4 +291,5 @@ definePlugins([
   chatPlugin,
   historyPlugin,
   aiPlugin,
+  databasesPlugin,
 ]);

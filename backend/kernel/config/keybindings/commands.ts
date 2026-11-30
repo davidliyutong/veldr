@@ -149,6 +149,8 @@ export const COMMANDS: readonly Command[] = [
   // machine has more than one). No default: the agents' own keys stay
   // theirs.
   cmd('chat.new', 'tab'),
+  // The database viewer plugin: a new tab with the database explorer.
+  cmd('databases.open', 'tab'),
 
   cmd('pane.splitRight', 'pane', on(macApp, 'cmd+d'), on(winApp, 'alt+shift+equal'), on(linuxApp, 'ctrl+shift+d')),
   cmd('pane.splitDown', 'pane', on(macApp, 'cmd+shift+d'), on(winApp, 'alt+shift+minus'), on(linuxApp, 'ctrl+shift+o')),

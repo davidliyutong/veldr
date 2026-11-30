@@ -11,6 +11,7 @@ import { zhCN as agentsZhCN } from '../plugins/agents/i18n/zh-CN';
 import { zhCN as chatZhCN } from '../plugins/chat/i18n/zh-CN';
 import { zhCN as historyZhCN } from '../plugins/history/i18n/zh-CN';
 import { zhCN as aiZhCN } from '../plugins/ai/i18n/zh-CN';
+import { zhCN as databasesZhCN } from '../plugins/databases/i18n/zh-CN';
 import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
 
@@ -1026,6 +1027,9 @@ export const zhCN: Messages = {
   // ai assistant plugin
   'settings.plugins.ai.enabled': 'AI 助手',
   'settings.plugins.ai.enabled.desc': '在浏览器与桌面端启用由 Hub 统一管理的 AI 辅助功能（默认关闭）。',
+  // database viewer plugin
+  'settings.plugins.databases.enabled': '数据库查看器',
+  'settings.plugins.databases.enabled.desc': '通过数据库标签页查看 PostgreSQL、MySQL、MongoDB 与节点 SQLite 数据库（默认关闭）。',
   // unsaved changes
   'unsaved.title': '未保存的更改',
   'unsaved.one': '要保存对 {name} 的更改吗？',
@@ -1136,6 +1140,7 @@ export const zhCN: Messages = {
   ...chatZhCN,
   ...historyZhCN,
   ...aiZhCN,
+  ...databasesZhCN,
   ...aiProvidersZhCN,
   ...conversationZhCN,
 };
