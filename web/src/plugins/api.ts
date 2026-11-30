@@ -8,7 +8,7 @@ import type { MenuEntry } from '../contextMenu';
 import type { MessageKey } from '../i18n';
 import type { AgentStatus } from '../lib/machine';
 import type { SettingDef, SettingValue } from '../settings';
-import type { NotificationTarget } from '../shell';
+import type { NotificationTarget } from '../host';
 import type { PluginView, TerminalLeaf } from '../term/layout';
 
 /** An icon: lucide's, or one drawn the same way (components/icons.tsx). */

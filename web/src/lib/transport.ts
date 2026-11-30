@@ -3,7 +3,7 @@
 // channel its shell opens to the hub (DesktopChannels), with the same
 // interface. Requests need nothing of this: the app's shell answers its
 // origin's fetches itself.
-import type { DesktopChannels } from '../shell';
+import type { DesktopChannels } from '../host/contract';
 import { installPortSocket, type PortSocketClass } from './portSocket';
 
 const desktopChannels = (globalThis as { desktopChannels?: DesktopChannels }).desktopChannels;

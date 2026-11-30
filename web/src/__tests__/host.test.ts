@@ -1,0 +1,349 @@
+// @vitest-environment jsdom
+//
+// Host adapter layer tests:
+// - Browser host reports unavailable for desktop-only ports and uses connected hub for speech.
+// - Desktop host adapts window.desktopShell cleanly for local main, remote main, and detached windows.
+// - hostCaps() derives capability flags accurately across every host configuration.
+// - Contract decoders & limits behave consistently on the web side.
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  browserHost,
+  CONTRACT_LIMITS,
+  createBrowserHost,
+  createDesktopHost,
+  decodeEndpointParams,
+  decodeEndpointResult,
+  endpointPermits,
+  host,
+  HOST_ENDPOINT_LIST,
+  HOST_ENDPOINTS,
+  hostCaps,
+  hostMode,
+  isDesktopHost,
+  setHostForTest,
+  SPEECH_WS_PATH,
+} from '../host';
+import type { DesktopShell, OpenedFolders } from '../host/contract';
+
+function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
+  return {
+    mode: 'local',
+    onCommand: () => () => {},
+    pathForFile: (f) => `/disk/${f.name}`,
+    onOpenFolders: () => () => {},
+    setDisabledCommands: () => {},
+    setUnsaved: () => {},
+    onCloseRequest: () => () => {},
+    answerClose: () => {},
+    materials: ['glass'],
+    haptic: () => {},
+    titlebar: {
+      kind: 'mac',
+      inset: 84,
+      minHeight: 44,
+      topSpace: 4,
+      onFullScreen: () => () => {},
+    },
+    privacy: {
+      openFullDiskAccess: () => {},
+      revealTerminalCore: () => {},
+      relaunch: () => {},
+    },
+    notifications: {
+      supported: async () => true,
+      show: async () => true,
+      close: () => {},
+      setBadgeCount: () => {},
+      onClick: () => () => {},
+    },
+    windows: {
+      openTab: async () => true,
+      focusMain: () => {},
+      isOverMain: async () => true,
+    },
+    browser: {
+      onOpen: () => () => {},
+      onKeyUp: () => () => {},
+    },
+    verifyUser: {
+      available: async () => 'touchid',
+      canUnlock: async () => true,
+      prove: async () => 'ab'.repeat(32),
+      unlock: async () => ({ id: 'E'.repeat(22), relay: 'relay' }),
+      enroll: async () => ({ mac: 'ab'.repeat(32), relay: 'relay' }),
+    },
+    metrics: async () => [{ type: 'Browser', name: '', cpu: 1, memory: 1024 }],
+    ...overrides,
+  };
+}
+
+describe('host adapter layer', () => {
+  const g = globalThis as { desktopShell?: DesktopShell };
+  const origShell = g.desktopShell;
+
+  afterEach(() => {
+    setHostForTest(undefined);
+    if (origShell === undefined) delete g.desktopShell;
+    else g.desktopShell = origShell;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('uses browser host when window.desktopShell is absent and reports desktop-only capabilities unavailable', async () => {
+    delete g.desktopShell;
+    const h = host();
+    expect(h).toBe(browserHost);
+    expect(h.kind).toBe('browser');
+    expect(isDesktopHost()).toBe(false);
+    expect(hostMode()).toBe('local');
+
+    const caps = hostCaps();
+    expect(caps).toEqual({
+      desktop: false,
+      mode: 'local',
+      detached: false,
+      menu: false,
+      closeConfirm: false,
+      windows: false,
+      titlebar: false,
+      zoom: false,
+      metrics: false,
+      notifications: false,
+      badge: false,
+      material: false,
+      haptics: false,
+      fileDrop: false,
+      folderQueue: false,
+      fullDiskAccess: false,
+      vaultVerify: false,
+      speech: typeof WebSocket !== 'undefined',
+      browser: false,
+      browserKeyUp: false,
+      webApps: false,
+      profiles: false,
+      forwards: false,
+    });
+
+    // Browser ports degrade safely with no-ops and empty/false answers.
+    expect(h.fileDrop.pathForFile(new File(['x'], 'a.txt'))).toBe('');
+    expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(false);
+    expect(await h.window.isOverMain(10, 20)).toBe(false);
+    expect(await h.window.metrics()).toBeUndefined();
+    expect(await h.notifications.supported()).toBe(false);
+    expect(await h.notifications.show({ title: 'hi' })).toBe(false);
+    expect(h.vault.verifyUser).toBeUndefined();
+    expect(h.speech.target).toBe('connected-hub');
+    expect(h.browser.nativeView).toBe(false);
+    expect(h.profiles.available).toBe(false);
+    expect(h.forwards.available).toBe(false);
+    expect(() => {
+      h.menu.onCommand(() => {})();
+      h.menu.setDisabledCommands(['tab.close']);
+      h.closeConfirm.setUnsaved(1);
+      h.closeConfirm.onCloseRequest(() => {})();
+      h.closeConfirm.answerClose('stay');
+      h.window.focusMain();
+      h.notifications.close('tag');
+      h.notifications.setBadgeCount(3);
+      h.notifications.onClick(() => {})();
+      h.haptics.tick();
+      h.folderQueue.onOpenFolders(() => {})();
+      h.fullDiskAccess.openFullDiskAccess();
+      h.fullDiskAccess.revealTerminalCore();
+      h.fullDiskAccess.relaunch();
+      h.browser.onOpen(() => {})();
+      h.browser.onKeyUp(() => {})();
+    }).not.toThrow();
+  });
+
+  it('adapts a full local desktop shell and delegates every port cleanly', async () => {
+    const calls: string[] = [];
+    const opened: OpenedFolders[] = [];
+    let folderCb: ((o: OpenedFolders) => void) | undefined;
+    let cmdCb: ((c: string) => void) | undefined;
+
+    g.desktopShell = fullShell({
+      onCommand: (fn) => ((cmdCb = fn), () => (cmdCb = undefined)),
+      setDisabledCommands: (cmds) => void calls.push(`disabled:${cmds.join(',')}`),
+      setUnsaved: (n) => void calls.push(`unsaved:${n}`),
+      answerClose: (a) => void calls.push(`close:${a}`),
+      haptic: () => void calls.push('haptic'),
+      onOpenFolders: (fn) => ((folderCb = fn), () => (folderCb = undefined)),
+      privacy: {
+        openFullDiskAccess: () => calls.push('fda:open'),
+        revealTerminalCore: () => calls.push('fda:reveal'),
+        relaunch: () => calls.push('fda:relaunch'),
+      },
+      windows: {
+        openTab: async (opts) => (calls.push(`openTab:${opts.m}:${opts.pane}`), true),
+        focusMain: () => void calls.push('focusMain'),
+        isOverMain: async (x, y) => (calls.push(`over:${x},${y}`), true),
+      },
+    });
+
+    const h = host();
+    expect(h.kind).toBe('desktop');
+    expect(isDesktopHost()).toBe(true);
+    expect(hostMode()).toBe('local');
+    expect(hostCaps()).toEqual({
+      desktop: true,
+      mode: 'local',
+      detached: false,
+      menu: true,
+      closeConfirm: true,
+      windows: true,
+      titlebar: true,
+      zoom: true,
+      metrics: true,
+      notifications: true,
+      badge: true,
+      material: true,
+      haptics: true,
+      fileDrop: true,
+      folderQueue: true,
+      fullDiskAccess: true,
+      vaultVerify: true,
+      speech: true,
+      browser: true,
+      browserKeyUp: true,
+      webApps: false,
+      profiles: false,
+      forwards: false,
+    });
+
+    const seenCmds: string[] = [];
+    const offCmd = h.menu.onCommand((c) => seenCmds.push(c));
+    cmdCb?.('tab.new');
+    offCmd();
+    expect(seenCmds).toEqual(['tab.new']);
+
+    const offFolders = h.folderQueue.onOpenFolders((o) => opened.push(o));
+    folderCb?.({ folders: ['/proj'], skipped: 1 });
+    offFolders();
+    expect(opened).toEqual([{ folders: ['/proj'], skipped: 1 }]);
+
+    h.menu.setDisabledCommands(['tab.close']);
+    h.closeConfirm.setUnsaved(2);
+    h.closeConfirm.answerClose('asking');
+    h.haptics.tick();
+    h.fullDiskAccess.openFullDiskAccess();
+    h.fullDiskAccess.revealTerminalCore();
+    h.fullDiskAccess.relaunch();
+    expect(h.fileDrop.pathForFile(new File(['x'], 'doc.md'))).toBe('/disk/doc.md');
+    expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(true);
+    h.window.focusMain();
+    expect(await h.window.isOverMain(10, 20)).toBe(true);
+    expect(await h.window.metrics()).toEqual([{ type: 'Browser', name: '', cpu: 1, memory: 1024 }]);
+    expect(await h.vault.verifyUser?.available()).toBe('touchid');
+    expect(h.speech.target).toBe('local-hub');
+
+    expect(calls).toEqual([
+      'disabled:tab.close',
+      'unsaved:2',
+      'close:asking',
+      'haptic',
+      'fda:open',
+      'fda:reveal',
+      'fda:relaunch',
+      'openTab:local:t1',
+      'focusMain',
+      'over:10,20',
+    ]);
+  });
+
+  it('disables local-only ports in remote mode while keeping vault verifyUser and local-hub speech', () => {
+    const fdaSpy = vi.fn();
+    g.desktopShell = fullShell({
+      mode: 'remote',
+      privacy: { openFullDiskAccess: fdaSpy, revealTerminalCore: fdaSpy, relaunch: fdaSpy },
+    });
+
+    const h = host();
+    const caps = hostCaps();
+    expect(caps.desktop).toBe(true);
+    expect(caps.mode).toBe('remote');
+    expect(caps.fileDrop).toBe(false);
+    expect(caps.folderQueue).toBe(false);
+    expect(caps.fullDiskAccess).toBe(false);
+    expect(caps.vaultVerify).toBe(true);
+    expect(caps.speech).toBe(true);
+    expect(h.speech.target).toBe('local-hub');
+
+    expect(h.fileDrop.pathForFile(new File(['a'], 'a.txt'))).toBe('');
+    h.fullDiskAccess.openFullDiskAccess();
+    h.fullDiskAccess.revealTerminalCore();
+    h.fullDiskAccess.relaunch();
+    expect(fdaSpy).not.toHaveBeenCalled();
+  });
+
+  it('reports narrow capabilities for detached desktop windows', () => {
+    g.desktopShell = {
+      detached: true,
+      mode: 'local',
+      onCommand: () => () => {},
+      pathForFile: (f) => `/disk/${f.name}`,
+      setUnsaved: () => {},
+      onCloseRequest: () => () => {},
+      answerClose: () => {},
+      windows: { openTab: async () => true, focusMain: () => {}, isOverMain: async () => true },
+      browser: { onOpen: () => () => {}, onKeyUp: () => () => {} },
+      materials: ['glass'],
+    };
+
+    const caps = hostCaps();
+    expect(caps.desktop).toBe(true);
+    expect(caps.detached).toBe(true);
+    expect(caps.menu).toBe(true);
+    expect(caps.closeConfirm).toBe(true);
+    expect(caps.windows).toBe(true);
+    expect(caps.browser).toBe(true);
+    expect(caps.material).toBe(true);
+    expect(caps.zoom).toBe(true);
+    // Main-only ports are unavailable in detached windows.
+    expect(caps.titlebar).toBe(false);
+    expect(caps.notifications).toBe(false);
+    expect(caps.badge).toBe(false);
+    expect(caps.folderQueue).toBe(false);
+    expect(caps.fullDiskAccess).toBe(false);
+    expect(caps.vaultVerify).toBe(false);
+    expect(caps.metrics).toBe(false);
+    expect(caps.haptics).toBe(false);
+  });
+
+  it('speech port delegates to local built-in hub on desktop and connected hub in browser', () => {
+    const openedUrls: string[] = [];
+    class FakeWebSocket {
+      constructor(url: string) {
+        openedUrls.push(url);
+      }
+    }
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+
+    const browser = createBrowserHost();
+    browser.speech.openSocket();
+    const desktop = createDesktopHost(fullShell());
+    desktop.speech.openSocket();
+
+    expect(openedUrls).toHaveLength(2);
+    expect(openedUrls[0]).toMatch(new RegExp(`${SPEECH_WS_PATH.replaceAll('/', '\\/')}$`));
+    expect(openedUrls[1]).toMatch(new RegExp(`${SPEECH_WS_PATH.replaceAll('/', '\\/')}$`));
+  });
+
+  it('supports setHostForTest overrides and contract schema decoding', () => {
+    const custom = createDesktopHost(fullShell({ materials: [] }));
+    setHostForTest(custom);
+    expect(host()).toBe(custom);
+    expect(hostCaps().material).toBe(false);
+    setHostForTest(undefined);
+    expect(host().kind).toBe('browser');
+
+    expect(HOST_ENDPOINT_LIST.length).toBeGreaterThanOrEqual(30);
+    expect(endpointPermits(HOST_ENDPOINTS['folderQueue.wanted'], 'main', 'local', 'darwin')).toBe(true);
+    expect(endpointPermits(HOST_ENDPOINTS['folderQueue.wanted'], 'main', 'remote', 'darwin')).toBe(false);
+    expect(decodeEndpointParams('closeConfirm.setUnsaved', CONTRACT_LIMITS.maxUnsavedCount).ok).toBe(true);
+    expect(decodeEndpointParams('closeConfirm.setUnsaved', CONTRACT_LIMITS.maxUnsavedCount + 1).ok).toBe(false);
+    expect(decodeEndpointResult('vault.available', 'touchid')).toEqual({ ok: true, value: 'touchid' });
+    expect(decodeEndpointResult('vault.available', 'bogus').ok).toBe(false);
+  });
+});

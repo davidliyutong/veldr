@@ -5,7 +5,7 @@
 // A page in a browser cannot know its own share of the processor: there
 // only the hub's is shown.
 import { paneUsage } from './vt/pane';
-import { desktopShell, type ProcessUsage } from './shell';
+import { host, type ProcessUsage } from './host';
 
 export interface PageUsage {
   /** Script memory in use and its limit, in bytes (Chromium only). */
@@ -95,7 +95,7 @@ export function cpuShare(cpuMs: number, wallMs: number): number | undefined {
 
 /** Measures now; prev (the sample before) gives the hub's share of a processor. */
 export async function sample(prev?: Usage): Promise<Usage> {
-  const [hub, processes] = await Promise.all([hubUsage(), desktopShell?.metrics?.()]);
+  const [hub, processes] = await Promise.all([hubUsage(), host().window.metrics()]);
   const at = performance.now();
   // A hub that started again counts from zero: no share for that step.
   const hubCpu = hub && prev?.hub && hub.uptime_ms > prev.hub.uptime_ms ? cpuShare(hub.cpu_ms - prev.hub.cpu_ms, at - prev.at) : undefined;

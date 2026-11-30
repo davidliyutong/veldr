@@ -6,13 +6,11 @@
 // with the matching action after asking. The command opens System Settings
 // and the row.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DesktopShell } from '../shell';
+import type { DesktopShell } from '../host/contract';
 
 const bridge = vi.hoisted(() => ({ shell: undefined as DesktopShell | undefined }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return bridge.shell;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => bridge.shell,
 }));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
 

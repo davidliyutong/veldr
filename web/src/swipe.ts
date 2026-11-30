@@ -38,8 +38,8 @@ import { shownTabs } from './detachedWindow';
 import { keyContext } from './keymap';
 import { isMac } from './keys';
 import { getPrefs, type SwipeDirection } from './prefs';
+import { host, hostCaps } from './host';
 import { railPool, sidebarPanel } from './railPool';
-import { desktopShell } from './shell';
 import { tabId } from './state/multiSelect';
 import { useStore } from './state/store';
 import { STREAM_GAP_MS, STROKE_GAP_MS, SwipeSteps, type Step } from './swipeSteps';
@@ -192,7 +192,7 @@ export function keyboardFrames(doc: Document | undefined = typeof document === '
   while (doc) {
     const el = doc.activeElement;
     const tag = el?.tagName;
-    if (tag === 'WEBVIEW') return { windows, reached: !!desktopShell?.browser?.onKeyUp };
+    if (tag === 'WEBVIEW') return { windows, reached: hostCaps().browserKeyUp };
     if (tag === 'OBJECT' || tag === 'EMBED') return { windows, reached: false };
     if (tag !== 'IFRAME' && tag !== 'FRAME') return { windows, reached: true };
     let inner: Document | undefined;
@@ -308,7 +308,7 @@ function step(dir: Step) {
     useSwipe.setState({ index: next });
   }
   moved = true;
-  desktopShell?.haptic?.();
+  host().haptics.tick();
 }
 
 /** Ends the swipe under way: the pick is shown (take) or all stays as it was. */
@@ -365,7 +365,7 @@ export function followSwipe(): () => void {
   // The window left with the key held: the pick is taken, an agent's dropped.
   const onBlur = () => endSwipe(!agentPicked());
   // The key released in a browser pane's webview (the desktop app's shell).
-  const offShell = desktopShell?.browser?.onKeyUp?.((key) => {
+  const offShell = host().browser.onKeyUp((key) => {
     if (key !== (isMac ? 'Meta' : 'Alt')) return;
     upSince = true;
     if (active()) endSwipe(true);

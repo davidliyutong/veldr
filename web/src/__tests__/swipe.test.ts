@@ -11,18 +11,12 @@
 // each direction's way through the items set by layout.swipeTools and
 // layout.swipeTabs.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DesktopShell } from '../shell';
+import type { DesktopShell } from '../host/contract';
 
 const bridge = vi.hoisted(() => ({ shell: undefined as Partial<DesktopShell> | undefined }));
-vi.mock('../shell', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../shell')>();
-  return {
-    ...actual,
-    get desktopShell() {
-      return bridge.shell;
-    },
-  };
-});
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => bridge.shell,
+}));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { createElement } from 'react';

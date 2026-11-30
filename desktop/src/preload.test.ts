@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './fakeWindow';
-import type { DesktopShell, OpenedFolders } from '../../web/src/shell';
+import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type DesktopShell, type OpenedFolders } from '../../web/src/host/contract';
 import { channels } from './bridge';
 import { answers, exposed, invoked, onDisk, receive, sent } from './fakeElectron';
 import { desktopShellFor } from './preload';
@@ -12,6 +12,7 @@ const common = [
   'browser',
   'materials',
   'metrics',
+  'mode',
   'notifications',
   'onCloseRequest',
   'onCommand',
@@ -110,7 +111,7 @@ test('a dropped file has its path; other files and objects have none', () => {
 test('folders opened with the app reach the page while it listens, which it tells the shell', () => {
   sent.length = 0;
   const got: OpenedFolders[] = [];
-  const off = shell.onOpenFolders((o) => got.push(o));
+  const off = shell.onOpenFolders!((o) => got.push(o));
   assert.deepEqual(sent, [{ channel: channels.foldersWanted, value: true }]);
   receive(channels.openFolders, { folders: ['/Users/u/Projects/app'], skipped: 1 });
   for (const bad of ['/Users/u/x', { folders: [1], skipped: 0 }, { folders: [], skipped: -1 }, { folders: ['/a'] }, null])
@@ -127,8 +128,8 @@ test('folders opened with the app reach the page while it listens, which it tell
 
 test('the page tells the shell which commands to disable, as strings', () => {
   sent.length = 0;
-  shell.setDisabledCommands(['tab.close', 7 as unknown as string, 'pane.zoom']);
-  shell.setDisabledCommands('tab.close' as unknown as string[]);
+  shell.setDisabledCommands!(['tab.close', 7 as unknown as string, 'pane.zoom']);
+  shell.setDisabledCommands!('tab.close' as unknown as string[]);
   assert.deepEqual(sent, [{ channel: channels.menuState, value: ['tab.close', 'pane.zoom'] }]);
 });
 
@@ -171,6 +172,7 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     'browser',
     'detached',
     'materials',
+    'mode',
     'onCloseRequest',
     'onCommand',
     'pathForFile',
@@ -472,4 +474,86 @@ test('notifications validates options and targets in both directions', async () 
     { channel: channels.notifyClickWanted, value: true },
     { channel: channels.notifyClickWanted, value: false },
   ]);
+});
+
+test('bridge channels align 1-to-1 with HOST_ENDPOINTS (plus frame hub channels)', () => {
+  const contractChannels = new Set<string>(HOST_ENDPOINT_LIST.map((ep) => ep.channel));
+  assert.equal(contractChannels.size, HOST_ENDPOINT_LIST.length, 'every endpoint has a distinct channel');
+  const bridgeChannels = new Set<string>(Object.values(channels));
+  for (const ch of contractChannels) {
+    assert.ok(bridgeChannels.has(ch), `bridge.ts includes contract channel ${ch}`);
+  }
+  const extra = [...bridgeChannels].filter((ch) => !contractChannels.has(ch)).sort();
+  assert.deepEqual(extra, [channels.channelPort, channels.openChannel]);
+  for (const [name, ep] of Object.entries(HOST_ENDPOINTS)) {
+    assert.equal(ep.name, name);
+    assert.ok(ep.channel.startsWith('desktop:'), ep.channel);
+    assert.ok(ep.windows.length > 0, name);
+    assert.ok(ep.modes.length > 0, name);
+    if (ep.kind === 'call') assert.ok(ep.result, `${name} call endpoint defines a result schema`);
+  }
+});
+
+test('remote mode omits local-only preload APIs and blocks pathForFile while keeping remote-allowed ones', () => {
+  const remoteMac = desktopShellFor('darwin', false, '15.5.0', 'remote');
+  assert.equal(remoteMac.mode, 'remote');
+  assert.equal('onOpenFolders' in remoteMac, false);
+  assert.equal('privacy' in remoteMac, false);
+  assert.ok(remoteMac.titlebar);
+  assert.ok(remoteMac.haptic);
+  assert.ok(remoteMac.verifyUser);
+  assert.ok(remoteMac.notifications);
+  assert.ok(remoteMac.windows);
+  assert.ok(remoteMac.browser);
+  assert.ok(remoteMac.metrics);
+
+  const file = new File([], 'local-file.txt');
+  onDisk.set(file, '/Users/u/local-file.txt');
+  assert.equal(remoteMac.pathForFile(file), '');
+  assert.equal(desktopShellFor('darwin', true, '15.5.0', 'remote').pathForFile(file), '');
+  assert.equal(desktopShellFor('darwin', false, '15.5.0', 'local').pathForFile(file), '/Users/u/local-file.txt');
+});
+
+test('preload enforces contract parameter and event payload limits', async () => {
+  // Nonces outside 20..128 base64url chars never cross IPC.
+  invoked.length = 0;
+  answers.set(channels.verifyProve, 'ab'.repeat(32));
+  for (const bad of ['', 'short', 'n'.repeat(19), 'n'.repeat(129), 'bad nonce!'.padEnd(24, 'a')]) {
+    assert.equal(await shell.verifyUser!.prove(bad), null, bad);
+    assert.equal(await shell.verifyUser!.unlock(bad), null, bad);
+    assert.equal(await shell.verifyUser!.enroll(bad), null, bad);
+  }
+  assert.deepEqual(invoked, []);
+
+  // Screen coordinates beyond contract limits never cross IPC.
+  assert.equal(await shell.windows!.isOverMain(CONTRACT_LIMITS.maxScreenCoord + 1, 0), false);
+  assert.equal(await shell.windows!.isOverMain(0, -(CONTRACT_LIMITS.maxScreenCoord + 1)), false);
+  assert.deepEqual(invoked, []);
+
+  // Oversized or control-char event payloads are dropped.
+  const cmds: string[] = [];
+  const offCmd = shell.onCommand((c) => cmds.push(c));
+  receive(channels.command, '');
+  receive(channels.command, 'tab.new\n');
+  receive(channels.command, 'a'.repeat(CONTRACT_LIMITS.maxCommandLen + 1));
+  receive(channels.command, 'view.panel.files');
+  offCmd();
+  assert.deepEqual(cmds, ['view.panel.files']);
+
+  const urls: string[] = [];
+  const offUrl = shell.browser!.onOpen((u) => urls.push(u));
+  receive(channels.browserOpen, `https://example.com/${'a'.repeat(CONTRACT_LIMITS.maxWebUrlLen)}`);
+  receive(channels.browserOpen, 'https://example.com/ok');
+  offUrl();
+  assert.deepEqual(urls, ['https://example.com/ok']);
+
+  const batches: OpenedFolders[] = [];
+  const offFolders = shell.onOpenFolders!((b) => batches.push(b));
+  receive(channels.openFolders, { folders: Array(CONTRACT_LIMITS.maxOpenFolders + 1).fill('/a'), skipped: 0 });
+  receive(channels.openFolders, { folders: ['/' + 'a'.repeat(CONTRACT_LIMITS.maxFolderPathLen)], skipped: 0 });
+  receive(channels.openFolders, { folders: ['/a'], skipped: 0, extra: true });
+  receive(channels.openFolders, { folders: ['/ok'], skipped: 0 });
+  offFolders();
+  assert.deepEqual(batches, [{ folders: ['/ok'], skipped: 0 }]);
+  sent.length = 0;
 });

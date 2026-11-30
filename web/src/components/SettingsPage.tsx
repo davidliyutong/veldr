@@ -48,7 +48,7 @@ import {
 import { KeyboardShortcuts } from './KeyboardShortcuts';
 import { DeployProgress } from './DeployProgress';
 import { FontPicker, type FontPickerKind } from './settings/FontPicker';
-import { desktopShell } from '../shell';
+import { hostCaps } from '../host';
 import { notificationPermission, onPermissionChange, requestNotifyPermission } from '../notify';
 import { hubMachine, openHubFile } from '../settingsFile';
 import { ZOOM_KEY } from '../zoom';
@@ -128,7 +128,7 @@ export function problemText(p: SettingProblem): string {
 function shownInRows(d: SettingDef): boolean {
   if (d.key.startsWith('terminal.colors.')) return false;
   if (d.key === 'terminal.optionIsMeta' && !isMac) return false;
-  if (d.key === ZOOM_KEY && !desktopShell) return false;
+  if (d.key === ZOOM_KEY && !hostCaps().zoom) return false;
   if ((d.key === 'window.material' || d.key === 'window.opacity') && !materialsAvailable()) return false;
   return true;
 }

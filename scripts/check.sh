@@ -25,6 +25,9 @@
 #      backend/scripts/codex-schema.ts)
 #  13. Anthropic's Agent SDK is imported for its types only outside the
 #      tests, and is no production dependency: no executable carries it
+#  14. desktopShell is referenced only inside web/src/host/desktop/ (plus
+#      web/src/host/contract.ts and test mocks under web/src/__tests__/), and
+#      web/src/host/contract.ts has zero imports
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -76,6 +79,29 @@ if [[ -n "$hits" ]]; then
 fi
 if grep -qE '"@anthropic-ai/claude-agent-sdk"' <(sed -n '/"dependencies"/,/}/p' backend/package.json); then
   echo "@anthropic-ai/claude-agent-sdk is in backend/package.json's dependencies: it is a development dependency only"
+  fail=1
+fi
+
+echo "==> desktopShell confined to web/src/host/desktop"
+# The web UI talks to the desktop shell exclusively through web/src/host/ ports.
+# Direct desktopShell references are permitted only in web/src/host/desktop/,
+# web/src/host/contract.ts (its derived interface), and test mocks under
+# web/src/__tests__/.
+hits=$(grep -rnE --include='*.ts' --include='*.tsx' '\bdesktopShell\b' web/src --exclude-dir=node_modules 2>/dev/null \
+  | grep -vE '^web/src/(host/desktop/|host/contract\.ts:|__tests__/)' \
+  | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
+if [[ -n "$hits" ]]; then
+  echo "desktopShell referenced outside web/src/host/desktop/ (use web/src/host/ ports instead):"
+  echo "$hits"
+  fail=1
+fi
+
+echo "==> host contract has zero imports"
+hits=$(grep -rnE '^\s*(import|export\s+.*\s+from)\b|require\(' web/src/host/contract.ts 2>/dev/null \
+  | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
+if [[ -n "$hits" ]]; then
+  echo "web/src/host/contract.ts must have zero imports:"
+  echo "$hits"
   fail=1
 fi
 

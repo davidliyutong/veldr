@@ -9,8 +9,8 @@
 
 import { create } from 'zustand';
 import { APP_SLUG } from './brand';
+import { host } from './host';
 import { t } from './i18n';
-import { desktopShell } from './shell';
 import { useStore } from './state/store';
 import { terms } from './state/terms';
 import * as L from './term/layout';
@@ -102,7 +102,7 @@ export function parseDetachedTab(
 
 /** True when this page is running as a detached standalone tab window. */
 export function isDetachedWindow(): boolean {
-  return desktopShell?.detached === true || !!parseDetachedTab();
+  return host().window.detached || !!parseDetachedTab();
 }
 
 /** Tracks tabs currently open in detached windows (used by the main window to
@@ -339,10 +339,11 @@ export function focusDetachedWindow(winId: string) {
  * focus changes inside the detached tab. */
 export async function focusDetachedRecord(rec: DetachedRecord, title?: string): Promise<boolean> {
   focusDetachedWindow(rec.winId);
-  if (desktopShell?.windows) {
+  const winPort = host().window;
+  if (winPort.canOpenTab) {
     const targetPane = rec.initialPane || rec.panes[0];
     if (targetPane) {
-      return await desktopShell.windows.openTab({ m: rec.m, pane: targetPane, title });
+      return await winPort.openTab({ m: rec.m, pane: targetPane, title });
     }
   }
   return true;
@@ -430,8 +431,9 @@ export async function openDetachedTab(
   const y = typeof opts.screenY === 'number' ? Math.round(opts.screenY - 24) : undefined;
 
   let opened = false;
-  if (desktopShell?.windows) {
-    opened = await desktopShell.windows.openTab({ m, pane: livePane, x, y, width, height, title: opts.title });
+  const winPort = host().window;
+  if (winPort.canOpenTab) {
+    opened = await winPort.openTab({ m, pane: livePane, x, y, width, height, title: opts.title });
   } else {
     const parts = [`popup`, `width=${width}`, `height=${height}`];
     if (x !== undefined) parts.push(`left=${Math.max(0, x)}`);

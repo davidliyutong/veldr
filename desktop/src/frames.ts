@@ -9,7 +9,7 @@
 // it on to the page as a window message of the page's own origin.
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import { installPortSocket } from '../../web/src/lib/portSocket';
-import { CHANNEL_PORT, type DesktopChannels } from '../../web/src/shell';
+import { CHANNEL_PORT, type DesktopChannels } from '../../web/src/host/contract';
 import { channels } from './bridge';
 import { APP_ORIGIN } from './origin';
 

@@ -18,7 +18,7 @@ import { followViewsSeen, paneFocused, terminalOnScreen } from './seen';
 import { mutedAgents, playSound, soundFor } from './sound';
 import { onViewStatus, viewOpenTarget, viewPaneOf, viewStatus, viewUnopened } from './plugins/registry';
 import { showPanel } from './panelPanes';
-import { desktopShell, type NotificationTarget } from './shell';
+import { host, hostCaps, type NotificationTarget } from './host';
 import { isDetachedWindow } from './detachedWindow';
 import { parseGuiPath } from './gui/state';
 import * as L from './term/layout';
@@ -74,7 +74,7 @@ export function onPermissionChange(fn: () => void): () => void {
 
 /** Current notification permission state for UI feedback. */
 export function notificationPermission(): NotificationPermission | 'desktop' | 'unsupported' {
-  if (desktopShell?.notifications) return 'desktop';
+  if (hostCaps().notifications) return 'desktop';
   if (typeof Notification === 'undefined') return 'unsupported';
   return Notification.permission;
 }
@@ -83,7 +83,7 @@ export function notificationPermission(): NotificationPermission | 'desktop' | '
  * (once per session on first pointer gesture, or immediately when force=true
  * from an explicit user action in Settings). Never prompts in Electron desktop. */
 export async function requestNotifyPermission(opts?: { force?: boolean }): Promise<NotificationPermission | 'unsupported'> {
-  if (desktopShell?.notifications) return 'granted';
+  if (hostCaps().notifications) return 'granted';
   if (typeof Notification === 'undefined') return 'unsupported';
   if (!getPrefs().notifySystem) return Notification.permission;
   if (Notification.permission !== 'default') return Notification.permission;
@@ -132,9 +132,10 @@ export function focusNotificationTarget(target: NotificationTarget) {
 /** Closes an active OS/Web notification by tag, if tracked. */
 export function closeNotification(tag: string) {
   if (!tag) return;
-  if (desktopShell?.notifications) {
+  const native = host().notifications;
+  if (native.available) {
     activeDesktopTags.delete(tag);
-    desktopShell.notifications.close(tag);
+    native.close(tag);
   }
   const existing = activeWeb.get(tag);
   if (existing) {
@@ -211,8 +212,8 @@ export async function dispatchNotification(opts: NotifyOptions): Promise<boolean
   const suppress = opts.suppressWhenFocused ?? true;
 
   if (prefs.notifySystem && !(suppress && visible)) {
-    const native = desktopShell?.notifications;
-    if (native) {
+    const native = host().notifications;
+    if (native.available) {
       const shown = await native
         .show({
           title: opts.title,
@@ -314,8 +315,9 @@ export function notifyAgent(m: string, ev: AgentStatusEvent, sound: boolean) {
  * for the pane currently focused by the user. */
 export function initNotifications(): () => void {
   const offs: Array<() => void> = [];
-  if (desktopShell?.notifications) {
-    offs.push(desktopShell.notifications.onClick((target) => focusNotificationTarget(target)));
+  const native = host().notifications;
+  if (native.available) {
+    offs.push(native.onClick((target) => focusNotificationTarget(target)));
   }
   const clearFocused = () => {
     if (!isPageVisible()) return;
@@ -391,7 +393,7 @@ export function updateBadge(force = false) {
   document.title = n ? `(${n}) ${APP_NAME}` : APP_NAME;
   if (!force && n === shown) return;
   shown = n;
-  desktopShell?.notifications?.setBadgeCount?.(n);
+  host().notifications.setBadgeCount(n);
   const nav = navigator as BadgeNavigator;
   if (n) nav.setAppBadge?.(n).catch(() => {});
   else nav.clearAppBadge?.().catch(() => {});

@@ -8,6 +8,7 @@
 // working/waiting/starting chat panes are protected from idle LRU eviction
 // (up to MAX_PROTECTED_CHAT_PANES) while up to MAX_KEPT_CHAT_PANES idle chat
 // panes also stay mounted hidden.
+import { isDesktopHost } from './host';
 import * as L from './term/layout';
 import { mediaExt } from './terminal/links';
 
@@ -48,10 +49,9 @@ export const MAX_PROTECTED_CHAT_PANES = 16;
 /** Desktop app safety cap for protected actively working hidden chat panes. */
 export const DESKTOP_MAX_PROTECTED_CHAT_PANES = 24;
 
-const isDesktop = () => Boolean((globalThis as { desktopShell?: unknown }).desktopShell);
-export const keptFilePaneLimit = () => (isDesktop() ? DESKTOP_MAX_KEPT_FILE_PANES : MAX_KEPT_FILE_PANES);
-export const keptChatPaneLimit = () => (isDesktop() ? DESKTOP_MAX_KEPT_CHAT_PANES : MAX_KEPT_CHAT_PANES);
-export const protectedChatPaneLimit = () => (isDesktop() ? DESKTOP_MAX_PROTECTED_CHAT_PANES : MAX_PROTECTED_CHAT_PANES);
+export const keptFilePaneLimit = () => (isDesktopHost() ? DESKTOP_MAX_KEPT_FILE_PANES : MAX_KEPT_FILE_PANES);
+export const keptChatPaneLimit = () => (isDesktopHost() ? DESKTOP_MAX_KEPT_CHAT_PANES : MAX_KEPT_CHAT_PANES);
+export const protectedChatPaneLimit = () => (isDesktopHost() ? DESKTOP_MAX_PROTECTED_CHAT_PANES : MAX_PROTECTED_CHAT_PANES);
 
 let recent: KeptPane[] = [];
 let recentFiles: KeptFilePane[] = [];

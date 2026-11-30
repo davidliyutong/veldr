@@ -2,8 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The page runs in the desktop app: its shell zooms the windows to the setting.
-vi.mock('../shell', () => ({
-  desktopShell: { onCommand: () => () => {}, pathForFile: () => '', onOpenFolders: () => () => {}, setDisabledCommands: () => {} },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => ({
+    onCommand: () => () => {},
+    pathForFile: () => '',
+    onOpenFolders: () => () => {},
+    setDisabledCommands: () => {},
+  }),
 }));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 

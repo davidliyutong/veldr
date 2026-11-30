@@ -35,10 +35,8 @@ vi.mock('../lib/conn', () => ({
 }));
 
 let shell: unknown;
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell,
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

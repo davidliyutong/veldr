@@ -8,7 +8,7 @@
 import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
 import { canOperate } from './access';
-import { desktopShell } from './shell';
+import { isDesktopHost } from './host';
 import { hasMessage, t } from './i18n';
 
 export type When = 'terminal' | 'editor' | 'vscode' | 'dialog' | 'always';
@@ -47,7 +47,7 @@ import { osPlatform, type OS } from './keys';
 
 /** The platform whose bindings apply: the desktop app or a browser, on
  * macOS, Windows or Linux. Browsers keep Cmd+T and the like for themselves. */
-export function platform(os: OS | boolean = osPlatform, app = !!desktopShell): Platform {
+export function platform(os: OS | boolean = osPlatform, app = isDesktopHost()): Platform {
   const kind: OS = typeof os === 'boolean' ? (os ? 'mac' : 'linux') : os;
   return app ? kind : `${kind}-browser`;
 }

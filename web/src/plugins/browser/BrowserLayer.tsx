@@ -6,7 +6,7 @@
 import { createElement, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from 'react';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { desktopShell } from '../../shell';
+import { host, hostCaps } from '../../host';
 import { focusPaneInLayout } from '../../actions';
 import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
 import {
@@ -117,7 +117,7 @@ export function BrowserLayer() {
   }, []);
 
   // A popup of a webview opens as a new browser tab.
-  useEffect(() => desktopShell?.browser?.onOpen((url) => void openPopup(url)), []);
+  useEffect(() => host().browser.onOpen((url) => void openPopup(url)), []);
 
   return (
     <div className="browser-layer" ref={layer}>
@@ -131,7 +131,7 @@ export function BrowserLayer() {
 function BrowserFrame({ k, frame }: { k: string; frame: Frame }) {
   const page = useFrames((s) => s.pages[k]);
   if (!page) return null;
-  return desktopShell?.browser ? <Webview k={k} frame={frame} page={page} /> : <PageFrame k={k} frame={frame} page={page} />;
+  return hostCaps().browser ? <Webview k={k} frame={frame} page={page} /> : <PageFrame k={k} frame={frame} page={page} />;
 }
 
 function PageFrame({ k, frame, page }: { k: string; frame: Frame; page: Page }) {

@@ -11,6 +11,23 @@ export function isInternal(url: string, origin: string): boolean {
   }
 }
 
+export interface FrameOriginLike {
+  readonly origin: string;
+  readonly url: string;
+}
+
+/** Whether an IPC event's senderFrame is the top-level frame of an app window
+ * at the expected origin. Checking both frame.origin (the document's origin,
+ * which is 'null' for sandboxed opaque documents) and isInternal(frame.url)
+ * keeps subframes and foreign/sandboxed pages off desktopShell IPC channels. */
+export function isTrustedTopFrame(
+  senderFrame: FrameOriginLike | null | undefined,
+  mainFrame: FrameOriginLike | null | undefined,
+  origin: string,
+): boolean {
+  return !!senderFrame && !!mainFrame && senderFrame === mainFrame && senderFrame.origin === origin && isInternal(senderFrame.url, origin);
+}
+
 export function isExternal(url: string): boolean {
   try {
     const parsed = new URL(url);

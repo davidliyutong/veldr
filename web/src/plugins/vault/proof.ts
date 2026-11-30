@@ -9,7 +9,7 @@
 // app answers sealed for the hub; a credential's PRF output), and only
 // within vault.passphraseDays of the passphrase.
 import { APP_NAME } from '../../brand';
-import type { DesktopVerifyUser } from '../../shell';
+import { host, type VaultVerifyUser } from '../../host';
 import {
   addAuthenticator,
   openSessionWithUnlock,
@@ -81,8 +81,8 @@ export function localhostUrl(): string | null {
 
 /** The desktop app's prompt, when this page runs in the app. Read at the
  * call, not at load, which is also what lets a test supply one. */
-export function verifyUser(): DesktopVerifyUser | undefined {
-  return (globalThis as { desktopShell?: { verifyUser?: DesktopVerifyUser } }).desktopShell?.verifyUser;
+export function verifyUser(): VaultVerifyUser | undefined {
+  return host().vault.verifyUser;
 }
 
 export interface Ways {

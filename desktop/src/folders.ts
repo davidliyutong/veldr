@@ -5,7 +5,7 @@
 // wait while no page takes them: the app is starting, or the page is
 // reloading.
 
-import type { OpenedFolders } from '../../web/src/shell';
+import type { OpenedFolders } from '../../web/src/host/contract';
 
 export class FolderQueue {
   private waiting: OpenedFolders[] = [];

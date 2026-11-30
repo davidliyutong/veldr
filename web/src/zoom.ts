@@ -5,8 +5,8 @@
 // use. In a browser there is no shell: the commands do not run and the
 // browser's own zoom keys work as ever.
 
+import { hostCaps } from './host';
 import { resetSetting, setSetting, settingValue } from './settings';
-import { desktopShell } from './shell';
 
 export const ZOOM_KEY = 'window.zoom';
 
@@ -30,12 +30,12 @@ export function currentZoom(): number {
 /** Whether the zoom can change here: in the desktop app, on a page that may
  * change settings. */
 export function zoomAvailable(viewOnly: boolean): boolean {
-  return !!desktopShell && !viewOnly;
+  return hostCaps().zoom && !viewOnly;
 }
 
 /** Zooms in (1), out (-1) or back to 100% (0). */
 export function zoom(dir: 1 | -1 | 0) {
-  if (!desktopShell) return;
+  if (!hostCaps().zoom) return;
   if (dir === 0) {
     if (currentZoom() !== 100) void resetSetting(ZOOM_KEY);
     return;

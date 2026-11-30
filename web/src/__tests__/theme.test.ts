@@ -16,10 +16,8 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 const shell = vi.hoisted(() => ({ current: undefined as undefined | { materials?: readonly string[] } }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell.current,
 }));
 
 import { usePrefs } from '../prefs';
