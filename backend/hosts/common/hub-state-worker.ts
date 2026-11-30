@@ -6,6 +6,8 @@ import type { Kept } from '#features/usage/history.ts';
 import { AccessLog } from '#features/vault/accesslog.ts';
 import { ModelCacheStore } from '#features/providers/modelcache.ts';
 import type { ModelInfo } from '#features/providers/types.ts';
+import { WhiteboardStore } from '#features/whiteboard/store.ts';
+import type { CreateBoardInput, SaveBoardInput, WhiteboardListFilter, WorkspaceRef } from '#features/whiteboard/types.ts';
 import { serveStateWorker, stateLog } from '#shared/lib/state-worker.ts';
 import { tidyHubDBs } from '#shared/store/hubdb.ts';
 
@@ -13,6 +15,7 @@ export type HubWorkerData =
   | { kind: 'ai'; path: string; readOnly?: boolean }
   | { kind: 'usage'; path: string }
   | { kind: 'providers'; path: string }
+  | { kind: 'whiteboard'; path: string }
   | { kind: 'vault'; options: Omit<ConstructorParameters<typeof AccessLog>[0], 'logger'> }
   | { kind: 'maintenance' };
 
@@ -57,6 +60,20 @@ export function providersOperations(path: string) {
   };
 }
 
+export function whiteboardOperations(path: string) {
+  const store = new WhiteboardStore(path, stateLog);
+  return {
+    list: (_signal: AbortSignal, filter?: WhiteboardListFilter) => store.list(filter),
+    get: (_signal: AbortSignal, id: string) => store.get(id),
+    create: (_signal: AbortSignal, input: CreateBoardInput) => store.create(input),
+    save: (_signal: AbortSignal, id: string, input: SaveBoardInput) => store.save(id, input),
+    setWorkspaces: (_signal: AbortSignal, id: string, workspaces: WorkspaceRef[], nowMs?: number) =>
+      store.setWorkspaces(id, workspaces, nowMs),
+    delete: (_signal: AbortSignal, id: string) => store.delete(id),
+    forgetMachine: (_signal: AbortSignal, machine: string) => store.forgetMachine(machine),
+  };
+}
+
 export function accessOperations(options: Omit<ConstructorParameters<typeof AccessLog>[0], 'logger'>) {
   const log = new AccessLog({ ...options, logger: stateLog });
   return {
@@ -88,6 +105,9 @@ switch (data.kind) {
     break;
   case 'providers':
     serveStateWorker(providersOperations(data.path));
+    break;
+  case 'whiteboard':
+    serveStateWorker(whiteboardOperations(data.path));
     break;
   case 'vault':
     serveStateWorker(accessOperations(data.options));

@@ -370,6 +370,11 @@
       "when": "terminal"
     },
     {
+      "id": "whiteboard.open",
+      "section": "tab",
+      "when": "terminal"
+    },
+    {
       "id": "pane.splitRight",
       "section": "pane",
       "when": "terminal"
@@ -623,6 +628,7 @@
     "command.view.zoomIn",
     "command.view.zoomOut",
     "command.view.zoomReset",
+    "command.whiteboard.open",
     "command.workspace.close",
     "command.workspace.closeOthers",
     "command.workspace.edit",
@@ -816,6 +822,7 @@
     "settings.plugins.vault.enabled",
     "settings.plugins.vscode.browser",
     "settings.plugins.vscode.enabled",
+    "settings.plugins.whiteboard.enabled",
     "settings.purpose.ai.commit",
     "settings.purpose.ai.complete",
     "settings.purpose.ai.explain",
@@ -1784,6 +1791,7 @@
     "plugins.vault.enabled": "backend",
     "plugins.vscode.browser": "backend",
     "plugins.vscode.enabled": "backend",
+    "plugins.whiteboard.enabled": "backend",
     "purpose.ai.commit": "backend",
     "purpose.ai.complete": "backend",
     "purpose.ai.explain": "backend",
@@ -1954,6 +1962,7 @@
     "plugins.vault.enabled": true,
     "plugins.vscode.browser": false,
     "plugins.vscode.enabled": false,
+    "plugins.whiteboard.enabled": true,
     "purpose.ai.commit": "",
     "purpose.ai.complete": "",
     "purpose.ai.explain": "",

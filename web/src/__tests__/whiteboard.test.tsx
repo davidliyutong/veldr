@@ -1,0 +1,520 @@
+// @vitest-environment jsdom
+//
+// Whiteboard web plugin tests: local Excalidraw asset path, layout storing
+// boardId only, debounced autosave with optimistic version tracking, 409
+// version conflict reload & overwrite flows, 16 MiB cap notice, light/dark
+// theme sync, multi-workspace binding selector, and view-only gating.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { ExcalidrawCanvasHandle, ExcalidrawCanvasProps } from '../plugins/whiteboard/ExcalidrawCanvas';
+
+const canvasSpy: {
+  lastProps?: ExcalidrawCanvasProps;
+  updateScene: ReturnType<typeof vi.fn>;
+  addFiles: ReturnType<typeof vi.fn>;
+} = {
+  updateScene: vi.fn(),
+  addFiles: vi.fn(),
+};
+
+vi.mock('../plugins/whiteboard/ExcalidrawCanvas', () => ({
+  ExcalidrawCanvas: (props: ExcalidrawCanvasProps) => {
+    canvasSpy.lastProps = props;
+    props.onApiReady?.({
+      updateScene: canvasSpy.updateScene as ExcalidrawCanvasHandle['updateScene'],
+      addFiles: canvasSpy.addFiles as ExcalidrawCanvasHandle['addFiles'],
+    });
+    return createElement('div', {
+      className: 'mock-excalidraw',
+      'data-theme': props.theme,
+      'data-readonly': String(props.readOnly),
+      'data-board-key': props.boardKey,
+    });
+  },
+}));
+
+import { actions } from '../actions';
+import { useSystemDark } from '../appearance';
+import { usePrefs } from '../prefs';
+import { useStore } from '../state/store';
+import { terms, useTerms } from '../state/terms';
+import * as L from '../term/layout';
+import { EXCALIDRAW_ASSET_PATH, ensureExcalidrawAssetPath } from '../plugins/whiteboard/excalidrawAssets';
+import { serializeScene } from '../plugins/whiteboard/scene';
+import { openExistingWhiteboard, openNewWhiteboard, useWhiteboards } from '../plugins/whiteboard/state';
+import { WhiteboardPane } from '../plugins/whiteboard/WhiteboardPane';
+import type { WhiteboardRecord, WhiteboardSummary } from '../plugins/whiteboard/api';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeRecord(overrides: Partial<WhiteboardRecord> = {}): WhiteboardRecord {
+  return {
+    id: 'board-1',
+    title: 'Design Board',
+    version: 1,
+    bytes: 64,
+    createdAt: 1000,
+    updatedAt: 1000,
+    workspaces: [{ machine: 'local', workspace: 'ws-a' }],
+    data: { elements: [{ id: 'e1', type: 'rectangle' }], appState: { viewBackgroundColor: '#ffffff' }, files: {} },
+    ...overrides,
+  };
+}
+
+function toSummary(r: WhiteboardRecord): WhiteboardSummary {
+  const { data: _data, ...summary } = r;
+  return summary;
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe('whiteboard plugin', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    canvasSpy.lastProps = undefined;
+    canvasSpy.updateScene.mockClear();
+    canvasSpy.addFiles.mockClear();
+    useWhiteboards.setState({ boards: {}, order: [], loaded: false, deleted: {}, lastChange: {} });
+    useStore.setState({
+      viewOnly: false,
+      machines: {
+        local: { id: 'local', label: 'Local', kind: 'local', state: 'connected' } as never,
+        gpu: { id: 'gpu', label: 'GPU Box', kind: 'ssh', state: 'connected' } as never,
+      },
+    });
+    const localLayout: L.Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        {
+          id: 'ws-a',
+          name: 'Frontend',
+          cwd: '/repo/a',
+          selected: 0,
+          tabs: [{ root: { view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' } }, focused: 'view:v1' }],
+        },
+        {
+          id: 'ws-b',
+          name: 'Backend',
+          cwd: '/repo/b',
+          selected: 0,
+          tabs: [],
+        },
+      ],
+    };
+    const gpuLayout: L.Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [{ id: 'ml', name: 'Training', cwd: '/ml', selected: 0, tabs: [] }],
+    };
+    useTerms.setState({
+      machines: {
+        local: { layout: localLayout } as never,
+        gpu: { layout: gpuLayout } as never,
+      },
+    });
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    act(() => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('configures local bundled EXCALIDRAW_ASSET_PATH with zero CDN URL', () => {
+    delete window.EXCALIDRAW_ASSET_PATH;
+    const configured = ensureExcalidrawAssetPath();
+    expect(configured).toBe(EXCALIDRAW_ASSET_PATH);
+    expect(window.EXCALIDRAW_ASSET_PATH).toBe('/assets/excalidraw/');
+    expect(String(window.EXCALIDRAW_ASSET_PATH)).not.toMatch(/^https?:\/\//);
+  });
+
+  it('stores boardId ONLY in the layout view when opening new or existing whiteboards', async () => {
+    const rec = makeRecord({ id: 'abc123', title: 'Secret Title', data: { elements: [{ id: 'big' }], appState: {}, files: {} } });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(rec, 201)),
+    );
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:wb1');
+
+    await openNewWhiteboard('local', 'ws-a');
+    expect(openView).toHaveBeenCalledTimes(1);
+    const [, createdView, createdOpts] = openView.mock.calls[0];
+    expect(createdView).toEqual({ plugin: 'whiteboard', kind: 'board', boardId: 'abc123' });
+    expect(Object.keys(createdView).sort()).toEqual(['boardId', 'kind', 'plugin']);
+    expect(createdOpts).toEqual({ tab: true });
+
+    openView.mockClear();
+    await openExistingWhiteboard('local', 'xyz789');
+    expect(openView).toHaveBeenCalledTimes(1);
+    const [, existingView] = openView.mock.calls[0];
+    expect(existingView).toEqual({ plugin: 'whiteboard', kind: 'board', boardId: 'xyz789' });
+    expect(Object.keys(existingView).sort()).toEqual(['boardId', 'kind', 'plugin']);
+  });
+
+  it('serializes only persistent scene state and strips deleted elements and unreferenced files', () => {
+    const s1 = serializeScene(
+      [
+        { id: 'r1', type: 'rectangle', isDeleted: false },
+        { id: 'r2', type: 'rectangle', isDeleted: true },
+        { id: 'img1', type: 'image', fileId: 'f1', isDeleted: false },
+      ],
+      { viewBackgroundColor: '#fff', selectedElementIds: { r1: true }, scrollX: 42 },
+      { f1: { id: 'f1', dataURL: 'data:image/png;base64,AA==' }, fUnused: { id: 'fUnused', dataURL: 'data:image/png;base64,BB==' } },
+    );
+    const s2 = serializeScene(
+      [
+        { id: 'r1', type: 'rectangle', isDeleted: false },
+        { id: 'img1', type: 'image', fileId: 'f1', isDeleted: false },
+      ],
+      { viewBackgroundColor: '#fff', selectedElementIds: {}, scrollX: 999 },
+      { f1: { id: 'f1', dataURL: 'data:image/png;base64,AA==' } },
+    );
+    expect(s1.fingerprint).toBe(s2.fingerprint);
+    expect(s1.data.elements).toHaveLength(2);
+    expect(Object.keys(s1.data.files ?? {})).toEqual(['f1']);
+    expect(s1.data.appState).toEqual({ viewBackgroundColor: '#fff' });
+  });
+
+  it('debounces autosave and increments optimistic version across saves', async () => {
+    vi.useFakeTimers();
+    let current = makeRecord();
+    const putBodies: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/p/whiteboard/boards' && method === 'GET') {
+        return jsonResponse({ boards: [toSummary(current)] });
+      }
+      if (url === `/api/p/whiteboard/boards/${current.id}` && method === 'GET') {
+        return jsonResponse(current);
+      }
+      if (url === `/api/p/whiteboard/boards/${current.id}` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { version: number; title?: string; data?: WhiteboardRecord['data'] };
+        putBodies.push(body);
+        current = {
+          ...current,
+          version: body.version + 1,
+          title: body.title ?? current.title,
+          data: body.data ?? current.data,
+          updatedAt: current.updatedAt + 100,
+        };
+        return jsonResponse(toSummary(current));
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' },
+          focused: true,
+          debounceMs: 300,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(canvasSpy.lastProps).toBeDefined();
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v1');
+
+    // Transient selection/viewport change alone must NOT trigger a save.
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange(current.data.elements, { viewBackgroundColor: '#ffffff', selectedElementIds: { e1: true } }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(putBodies).toHaveLength(0);
+
+    // Rapid edits coalesce into a single debounced PUT after 300ms.
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'e1' }, { id: 'e2' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    expect(putBodies).toHaveLength(0);
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await flushMicrotasks();
+
+    expect(putBodies).toHaveLength(1);
+    expect(putBodies[0]).toMatchObject({
+      version: 1,
+      title: 'Design Board',
+      data: { elements: [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }] },
+    });
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v2');
+
+    // Next edit uses updated base version 2.
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'e4' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await flushMicrotasks();
+
+    expect(putBodies).toHaveLength(2);
+    expect(putBodies[1]).toMatchObject({ version: 2 });
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v3');
+  });
+
+  it('surfaces 409 version_conflict banner and supports both reload-latest and overwrite flows', async () => {
+    vi.useFakeTimers();
+    let serverRecord = makeRecord({ version: 1 });
+    let nextPutConflictVersion: number | null = 4;
+    const putVersions: number[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/p/whiteboard/boards' && method === 'GET') {
+        return jsonResponse({ boards: [toSummary(serverRecord)] });
+      }
+      if (url === `/api/p/whiteboard/boards/${serverRecord.id}` && method === 'GET') {
+        return jsonResponse(serverRecord);
+      }
+      if (url === `/api/p/whiteboard/boards/${serverRecord.id}` && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { version: number; title?: string; data?: WhiteboardRecord['data'] };
+        putVersions.push(body.version);
+        if (nextPutConflictVersion !== null && body.version !== nextPutConflictVersion) {
+          return jsonResponse(
+            { error: 'version_conflict', message: 'version mismatch', version: nextPutConflictVersion, updatedAt: 9999 },
+            409,
+          );
+        }
+        nextPutConflictVersion = null;
+        serverRecord = {
+          ...serverRecord,
+          version: body.version + 1,
+          title: body.title ?? serverRecord.title,
+          data: body.data ?? serverRecord.data,
+        };
+        return jsonResponse(toSummary(serverRecord));
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' },
+          focused: true,
+          debounceMs: 200,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // Edit triggers debounced save with v1 -> server replies 409 (server at v4).
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'local-edit' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    await flushMicrotasks();
+
+    const banner = host.querySelector('[data-whiteboard-conflict]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('v4');
+    expect(banner?.textContent).toContain('v1');
+
+    // Further edits while in conflict do not spam PUT requests.
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'local-edit-2' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(putVersions).toEqual([1]);
+
+    // Click "Reload latest": fetches fresh server v4 and updates Excalidraw scene.
+    serverRecord = makeRecord({
+      version: 4,
+      title: 'Remote Title',
+      data: { elements: [{ id: 'remote-v4' }], appState: { viewBackgroundColor: '#eeeeee' }, files: {} },
+    });
+    const reloadBtn = banner!.querySelectorAll('button')[0];
+    await act(async () => {
+      reloadBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+    expect(canvasSpy.updateScene).toHaveBeenCalledWith({
+      elements: [{ id: 'remote-v4' }],
+      appState: { viewBackgroundColor: '#eeeeee' },
+    });
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v4');
+
+    // Trigger another conflict (server at v7) and resolve with "Keep mine & overwrite".
+    nextPutConflictVersion = 7;
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'overwrite-me' }], { viewBackgroundColor: '#eeeeee' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    await flushMicrotasks();
+
+    const banner2 = host.querySelector('[data-whiteboard-conflict]');
+    expect(banner2).not.toBeNull();
+    const overwriteBtn = banner2!.querySelectorAll('button')[1];
+    await act(async () => {
+      overwriteBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(putVersions).toEqual([1, 4, 7]);
+    expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v8');
+  });
+
+  it('synchronizes light/dark theme and updates multi-workspace bindings without polluting layout', async () => {
+    const rec = makeRecord({ workspaces: [{ machine: 'local', workspace: 'ws-a' }] });
+    let lastBoundWorkspaces: unknown = null;
+    const mutateSpy = vi.spyOn(terms, 'mutate');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: [toSummary(rec)] });
+        if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'GET') return jsonResponse(rec);
+        if (url === `/api/p/whiteboard/boards/${rec.id}/workspaces` && method === 'PUT') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { workspaces: WorkspaceRef[] };
+          lastBoundWorkspaces = body.workspaces;
+          return jsonResponse({ id: rec.id, version: rec.version, workspaces: body.workspaces, updatedAt: 2000 });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    usePrefs.setState((s) => ({ prefs: { ...s.prefs, theme: 'dark' } }));
+    useSystemDark.setState({ dark: true });
+
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' },
+          focused: true,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(host.querySelector('.mock-excalidraw')?.getAttribute('data-theme')).toBe('dark');
+
+    // Switch app theme to light -> Excalidraw updates immediately.
+    await act(async () => {
+      usePrefs.setState((s) => ({ prefs: { ...s.prefs, theme: 'light' } }));
+    });
+    expect(host.querySelector('.mock-excalidraw')?.getAttribute('data-theme')).toBe('light');
+
+    // Open workspace bindings selector and bind a second workspace (gpu / ml).
+    const wsButton = host.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]');
+    expect(wsButton).not.toBeNull();
+    await act(async () => {
+      wsButton!.click();
+    });
+    const checkboxes = [...host.querySelectorAll<HTMLInputElement>('.whiteboard-popover input[type="checkbox"]')];
+    expect(checkboxes.length).toBeGreaterThanOrEqual(3);
+    // Toggle GPU Box / Training (third workspace option).
+    await act(async () => {
+      checkboxes[2].click();
+    });
+    await flushMicrotasks();
+
+    expect(lastBoundWorkspaces).toEqual([
+      { machine: 'local', workspace: 'ws-a' },
+      { machine: 'gpu', workspace: 'ml' },
+    ]);
+    // Binding workspaces must never mutate the layout document.
+    expect(mutateSpy).not.toHaveBeenCalled();
+  });
+
+  it('respects viewOnly mode by setting readOnly and blocking saves', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    let putCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'PUT') putCount++;
+        if (url === '/api/p/whiteboard/boards') return jsonResponse({ boards: [toSummary(rec)] });
+        if (url === `/api/p/whiteboard/boards/${rec.id}`) return jsonResponse(rec);
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    useStore.setState({ viewOnly: true });
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' },
+          focused: true,
+          debounceMs: 100,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(host.querySelector('.mock-excalidraw')?.getAttribute('data-readonly')).toBe('true');
+    expect(host.querySelector<HTMLInputElement>('.whiteboard-title-input')?.disabled).toBe(true);
+
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'attempted' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(putCount).toBe(0);
+  });
+});
+
+interface WorkspaceRef {
+  machine: string;
+  workspace: string;
+}

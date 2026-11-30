@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
@@ -72,8 +73,80 @@ function bundledLicenses(): Plugin {
           `\n## VSCodium logo (VSCodium ca7f7b44b5e5, MIT)\n\n${read('./src/assets/vscodium/LICENSE')}\n` +
           `\n## AI service marks (Lobe Icons, @lobehub/icons-static-svg 1.102.0, MIT)\n\n${read('./src/assets/ai-logos/LICENSE')}\n` +
           `\n## Third-party notices of monaco-editor\n\n${read('./node_modules/monaco-editor/ThirdPartyNotices.txt')}\n` +
-          `\n## Third-party notices of the code grammars (tm-grammars ${grammarsVersion()}, through Shiki)\n\n${read('./node_modules/tm-grammars/NOTICE')}\n`;
+          `\n## Third-party notices of the code grammars (tm-grammars ${grammarsVersion()}, through Shiki)\n\n${read('./node_modules/tm-grammars/NOTICE')}\n` +
+          `\n## Excalidraw bundled fonts (@excalidraw/excalidraw, OFL-1.1 / MIT)\n\nExcalifont, Virgil, Cascadia Code, Assistant, Comic Shanns, Liberation Sans, Lilita One, Nunito, and Xiaolai font subsets bundled from @excalidraw/excalidraw for offline whiteboard rendering.\n`;
       },
+    },
+  };
+}
+
+// Excalidraw loads its hand-drawn and UI fonts at runtime from
+// window.EXCALIDRAW_ASSET_PATH (defaulting to an external CDN if unset).
+// Bundle all fonts from @excalidraw/excalidraw/dist/prod/fonts into
+// assets/excalidraw/fonts/ and serve them in Vite dev so offline web and
+// desktop builds make zero external CDN fetches.
+function excalidrawAssets(): Plugin {
+  const fontsRoot = resolve(fileURLToPath(new URL('./node_modules/@excalidraw/excalidraw/dist/prod/fonts', import.meta.url)));
+  const urlPrefix = '/assets/excalidraw/fonts/';
+  const mimeTypes: Record<string, string> = {
+    '.woff2': 'font/woff2',
+    '.woff': 'font/woff',
+    '.ttf': 'font/ttf',
+    '.otf': 'font/otf',
+    '.css': 'text/css; charset=utf-8',
+  };
+
+  function walk(dir: string, out: string[] = []): string[] {
+    if (!existsSync(dir)) return out;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full, out);
+      else if (entry.isFile()) out.push(full);
+    }
+    return out;
+  }
+
+  return {
+    name: 'excalidraw-assets',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url?.split('?')[0] ?? '';
+        if (!rawUrl.startsWith(urlPrefix)) return next();
+        let rel: string;
+        try {
+          rel = decodeURIComponent(rawUrl.slice(urlPrefix.length));
+        } catch {
+          res.statusCode = 400;
+          res.end();
+          return;
+        }
+        const target = resolve(fontsRoot, rel);
+        if (target !== fontsRoot && !target.startsWith(fontsRoot + sep)) {
+          res.statusCode = 403;
+          res.end();
+          return;
+        }
+        try {
+          if (!statSync(target).isFile()) return next();
+          const data = readFileSync(target);
+          res.setHeader('Content-Type', mimeTypes[extname(target).toLowerCase()] ?? 'application/octet-stream');
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.end(data);
+        } catch {
+          next();
+        }
+      });
+    },
+    generateBundle() {
+      const files = walk(fontsRoot).sort();
+      for (const abs of files) {
+        const rel = relative(fontsRoot, abs).split(sep).join('/');
+        this.emitFile({
+          type: 'asset',
+          fileName: `assets/excalidraw/fonts/${rel}`,
+          source: readFileSync(abs),
+        });
+      }
     },
   };
 }
@@ -177,7 +250,17 @@ const reactCompilerPilot = babel({
 });
 
 export default defineConfig({
-  plugins: [dynamicLocale(), react(), reactCompilerPilot, brand(), bundledLicenses(), katexWoff2(), monacoWithoutMaps(), preloadWasm()],
+  plugins: [
+    dynamicLocale(),
+    react(),
+    reactCompilerPilot,
+    brand(),
+    bundledLicenses(),
+    excalidrawAssets(),
+    katexWoff2(),
+    monacoWithoutMaps(),
+    preloadWasm(),
+  ],
   worker: { plugins: () => [monacoWithoutMaps()] },
   build: {
     outDir: 'dist',

@@ -308,6 +308,14 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('DELETE', '/api/p/ai/runtime', 'backend'),
   // Realtime speech runs on the client's local built-in Hub even in remote mode.
   r('GET', '/api/p/ai/speech/ws', 'ui', 'ws'),
+
+  // Whiteboard (backend SQLite storage).
+  r('GET', '/api/p/whiteboard/boards', 'backend'),
+  r('POST', '/api/p/whiteboard/boards', 'backend'),
+  r('GET', '/api/p/whiteboard/boards/:boardId', 'backend'),
+  r('PUT', '/api/p/whiteboard/boards/:boardId', 'backend'),
+  r('PUT', '/api/p/whiteboard/boards/:boardId/workspaces', 'backend'),
+  r('DELETE', '/api/p/whiteboard/boards/:boardId', 'backend'),
 ];
 
 /** Every WebSocket-capable endpoint (explicit WS upgrades and HTTP+WS proxies). */
