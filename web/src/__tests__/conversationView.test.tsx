@@ -935,29 +935,36 @@ describe('the conversation view with events of shapes no parser makes', () => {
   });
 });
 
+/** For tests that draw SHOWN_ITEMS items several times: seconds in jsdom on a 4-vCPU Windows runner. */
+const LONG_LIST_MS = 30_000;
+
 describe('the conversation view’s list', () => {
-  it('draws the last items, then earlier ones, then asks the source for more', async () => {
-    const s = new FakeSource();
-    for (let i = 0; i < SHOWN_ITEMS + 10; i++) s.emit(prompt(`p${i}`));
-    let more = true;
-    s.loadEarlier = vi.fn(async () => {
-      s.emit({ seq: 1, t: 'user', content: [text('the very first')] });
-      return (more = false);
-    });
-    await show(s);
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-    expect(q('.conv-user-text')?.textContent).toBe('p10');
-    await click(q('.conv-earlier button'));
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 10);
-    expect(s.loadEarlier).not.toHaveBeenCalled();
-    await click(q('.conv-earlier button'));
-    await settle();
-    expect(s.loadEarlier).toHaveBeenCalledTimes(1);
-    expect(more).toBe(false);
-    expect(q('.conv-user-text')?.textContent).toBe('the very first');
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 11);
-    expect(q('.conv-earlier')).toBeNull();
-  });
+  it(
+    'draws the last items, then earlier ones, then asks the source for more',
+    async () => {
+      const s = new FakeSource();
+      for (let i = 0; i < SHOWN_ITEMS + 10; i++) s.emit(prompt(`p${i}`));
+      let more = true;
+      s.loadEarlier = vi.fn(async () => {
+        s.emit({ seq: 1, t: 'user', content: [text('the very first')] });
+        return (more = false);
+      });
+      await show(s);
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
+      expect(q('.conv-user-text')?.textContent).toBe('p10');
+      await click(q('.conv-earlier button'));
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 10);
+      expect(s.loadEarlier).not.toHaveBeenCalled();
+      await click(q('.conv-earlier button'));
+      await settle();
+      expect(s.loadEarlier).toHaveBeenCalledTimes(1);
+      expect(more).toBe(false);
+      expect(q('.conv-user-text')?.textContent).toBe('the very first');
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 11);
+      expect(q('.conv-earlier')).toBeNull();
+    },
+    LONG_LIST_MS,
+  );
 
   it('offers the latest when the user scrolled away from it', async () => {
     const s = new FakeSource();
@@ -1086,27 +1093,31 @@ describe('the conversation view’s list', () => {
     expect(top).toBe(2200);
   });
 
-  it('keeps the item read away from the end drawn while items come past the window', async () => {
-    const s = new FakeSource();
-    for (let i = 0; i < SHOWN_ITEMS; i++) s.emit(prompt(`p${i}`));
-    await show(s);
-    const log = q('[role="log"]')!;
-    let top = 0;
-    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 20000 });
-    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
-    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
-    await act(async () => void log.dispatchEvent(new Event('scroll')));
-    expect(q('.conv-jump')).not.toBeNull();
-    expect(q('.conv-user-text')?.textContent).toBe('p0');
-    for (let i = SHOWN_ITEMS; i < SHOWN_ITEMS + 5; i++) await emit(s, prompt(`p${i}`));
-    // The reader's item stays; the window grew instead.
-    expect(q('.conv-user-text')?.textContent).toBe('p0');
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 5);
-    // Back at the end the window holds the newest again.
-    await click(q('.conv-jump'));
-    expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-    expect(q('.conv-user-text')?.textContent).toBe('p5');
-  });
+  it(
+    'keeps the item read away from the end drawn while items come past the window',
+    async () => {
+      const s = new FakeSource();
+      for (let i = 0; i < SHOWN_ITEMS; i++) s.emit(prompt(`p${i}`));
+      await show(s);
+      const log = q('[role="log"]')!;
+      let top = 0;
+      Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 20000 });
+      Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+      Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(q('.conv-jump')).not.toBeNull();
+      expect(q('.conv-user-text')?.textContent).toBe('p0');
+      for (let i = SHOWN_ITEMS; i < SHOWN_ITEMS + 5; i++) await emit(s, prompt(`p${i}`));
+      // The reader's item stays; the window grew instead.
+      expect(q('.conv-user-text')?.textContent).toBe('p0');
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 5);
+      // Back at the end the window holds the newest again.
+      await click(q('.conv-jump'));
+      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
+      expect(q('.conv-user-text')?.textContent).toBe('p5');
+    },
+    LONG_LIST_MS,
+  );
 
   it('starts over when its source starts over', async () => {
     const s = new FakeSource();

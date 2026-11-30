@@ -6,8 +6,11 @@ import { join } from 'node:path';
 import { HAPTIC_MODULE, hapticPath, hapticsFor, loadHaptic, MIN_GAP_MS } from './haptics';
 
 test("the module is the packaged app's Contents/Resources, or desktop/dist/helper unpackaged", () => {
-  assert.equal(hapticPath('/A.app/Contents/Resources', '/A.app/Contents/Resources/app.asar'), `/A.app/Contents/Resources/${HAPTIC_MODULE}`);
-  assert.equal(hapticPath(undefined, '/src/desktop'), `/src/desktop/dist/helper/${HAPTIC_MODULE}`);
+  assert.equal(
+    hapticPath('/A.app/Contents/Resources', '/A.app/Contents/Resources/app.asar'),
+    join('/A.app/Contents/Resources', HAPTIC_MODULE),
+  );
+  assert.equal(hapticPath(undefined, '/src/desktop'), join('/src/desktop', 'dist', 'helper', HAPTIC_MODULE));
 });
 
 test('loading takes only an absolute path to a file there, whose exports are a function', () => {

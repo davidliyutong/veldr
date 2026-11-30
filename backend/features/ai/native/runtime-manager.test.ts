@@ -80,6 +80,9 @@ function makeStreamFetch(
 
 const TEST_PLAT: AiRuntimePlatform = process.platform === 'darwin' ? 'darwin-arm64' : 'linux-amd64';
 
+/** Whether an install is still running (a failed one ends not_installed, its error logged). */
+const busy = (m: RuntimeManager) => ['downloading', 'verifying'].includes(m.status().state);
+
 describe('Hub AI RuntimeManager & manifest', () => {
   test('manifest defines all 5 platforms, valid SHA-256 digests, and host detection excludes musl/unsupported', () => {
     expect(MAX_AI_RUNTIME_ARCHIVE).toBe(1024 << 20);
@@ -124,6 +127,7 @@ describe('Hub AI RuntimeManager & manifest', () => {
       const mock = makeStreamFetch(archive, { chunkSize: 32 });
       let beforeRemoveCalled = false;
       let filesExistedDuringHook = false;
+      const logs: string[] = [];
 
       const mgr = new RuntimeManager({
         runtimeDir: '',
@@ -137,7 +141,7 @@ describe('Hub AI RuntimeManager & manifest', () => {
           const dir = mgr.resolvedDir();
           filesExistedDuringHook = Boolean(dir && existsSync(join(dir, `${SLUG}-llama-worker`)));
         },
-        logger: discard,
+        logger: (m) => logs.push(m),
       });
 
       expect(mgr.resolvedDir()).toBeUndefined();
@@ -155,7 +159,8 @@ describe('Hub AI RuntimeManager & manifest', () => {
       expect(started.state).toBe('downloading');
       expect(started.canInstall).toBe(false);
 
-      await waitFor('runtime installed', () => mgr.status().state === 'installed');
+      await waitFor('runtime install to finish', () => !busy(mgr));
+      expect(logs).toEqual([]);
       const done = mgr.status();
       expect(done).toMatchObject({
         platform: TEST_PLAT,
@@ -332,6 +337,7 @@ describe('Hub AI RuntimeManager & manifest', () => {
 
       // Place verified seed archive -> installs cleanly offline without touching network.
       writeFileSync(join(seedDir, release.artifacts[TEST_PLAT]!.name), archive);
+      const logs: string[] = [];
       const offlineSeeded = new RuntimeManager({
         runtimeDir: '',
         cacheDir,
@@ -340,10 +346,11 @@ describe('Hub AI RuntimeManager & manifest', () => {
         offline: true,
         seedDirs: [seedDir],
         fetch: noNetFetch,
-        logger: discard,
+        logger: (m) => logs.push(m),
       });
       offlineSeeded.startInstall();
-      await waitFor('seeded runtime installed', () => offlineSeeded.status().state === 'installed');
+      await waitFor('seeded runtime install to finish', () => !busy(offlineSeeded));
+      expect(logs).toEqual([]);
       expect(offlineSeeded.resolvedDir()).toBe(join(cacheDir, '0.1.0-test', TEST_PLAT));
       expect(existsSync(join(offlineSeeded.resolvedDir()!, `${SLUG}-llama-worker`))).toBe(true);
     } finally {

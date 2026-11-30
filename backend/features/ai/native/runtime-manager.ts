@@ -189,32 +189,42 @@ async function execCaptureAsync(cmd: string, args: string[], signal: AbortSignal
   return stdout;
 }
 
+/** Windows' own bsdtar (System32, Windows 10 1803 and later), which reads
+ * tar.gz and zip and takes drive-letter paths. A tar found earlier in PATH,
+ * such as Git's GNU tar, reads `C:\…` as a remote host `C:`. */
+const windowsTar = () => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+
+const lines = (out: string) => out.split(/\r?\n/).filter(Boolean);
+
 async function listArchiveEntriesAsync(archivePath: string, signal: AbortSignal): Promise<string[]> {
+  if (process.platform === 'win32') return lines(await execCaptureAsync(windowsTar(), ['-tf', archivePath], signal));
   if (archivePath.endsWith('.zip')) {
     try {
-      return (await execCaptureAsync('unzip', ['-Z1', archivePath], signal)).split('\n').filter(Boolean);
+      return lines(await execCaptureAsync('unzip', ['-Z1', archivePath], signal));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
     try {
-      return (await execCaptureAsync('tar', ['-tf', archivePath], signal)).split('\n').filter(Boolean);
+      return lines(await execCaptureAsync('tar', ['-tf', archivePath], signal));
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
-    return (
+    return lines(
       await execCaptureAsync(
         'python3',
         ['-c', 'import sys, zipfile; print("\\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))', archivePath],
         signal,
-      )
-    )
-      .split('\n')
-      .filter(Boolean);
+      ),
+    );
   }
-  return (await execCaptureAsync('tar', ['-tzf', archivePath], signal)).split('\n').filter(Boolean);
+  return lines(await execCaptureAsync('tar', ['-tzf', archivePath], signal));
 }
 
 async function unpackArchiveToDirAsync(archivePath: string, destDir: string, signal: AbortSignal): Promise<void> {
+  if (process.platform === 'win32') {
+    await execCaptureAsync(windowsTar(), ['-xf', archivePath, '-C', destDir], signal);
+    return;
+  }
   if (archivePath.endsWith('.zip')) {
     try {
       await execCaptureAsync('unzip', ['-qo', archivePath, '-d', destDir], signal);
@@ -227,18 +237,6 @@ async function unpackArchiveToDirAsync(archivePath: string, destDir: string, sig
       return;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-    }
-    if (process.platform === 'win32') {
-      await execCaptureAsync(
-        'powershell',
-        [
-          '-NoProfile',
-          '-Command',
-          `Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${destDir.replaceAll("'", "''")}' -Force`,
-        ],
-        signal,
-      );
-      return;
     }
     await execCaptureAsync(
       'python3',

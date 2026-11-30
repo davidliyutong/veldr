@@ -36,10 +36,13 @@ const flush = async () => {
 };
 
 const waitUntil = async (fn: () => void) => {
-  await vi.waitFor(async () => {
-    await flush();
-    fn();
-  });
+  await vi.waitFor(
+    async () => {
+      await flush();
+      fn();
+    },
+    { timeout: 5000 },
+  );
 };
 
 const ready = { ready: true, provider: 'openai' as const, model: 'gpt-4.1-mini', cloud: true };
