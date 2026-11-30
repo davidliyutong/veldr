@@ -9,6 +9,211 @@ theirs under Added, Changed and Fixed, after
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-30
+
+- **Breaking:** the hub keeps its settings, keybindings, machines list,
+  variable vault and database in its namespace's directory on its own
+  computer, `~/.veldr/` (`~/.veldr-<instance>/` with `--instance`,
+  `%USERPROFILE%\.veldr\` on Windows), and no longer reads the user
+  configuration directory (`~/Library/Application Support/veldr/`,
+  `~/.config/veldr/`, `%AppData%\veldr\`). Nothing is moved: to keep
+  them, copy `settings.json`, `keybindings.json`, `machines.json` and
+  `vault.json` into the new directory, dropping the instance from their
+  names (the desktop app's `settings-desktop.json` becomes
+  `~/.veldr/settings.json`); the vault's access log and the AI usage
+  history start fresh. Terminals, workspaces and chats on machines are
+  not affected. One hub of a namespace runs on a computer: the desktop
+  app and `veldr` without `--instance` share these files, and while one
+  of them runs the other does not start (with `--instance`, the command
+  line's hub has files and machine terminals of its own).
+
+- **Breaking:** what each user may do comes from the hub's grants, kept
+  in its database: `view` watches, `operate` also makes changes, and
+  `admin` also manages AI providers and opens the hub's own files on its
+  computer. Every user is `admin` until the grants say otherwise, and the
+  desktop app's windows always are. `--read-only` is gone, and a hub
+  started with it stops with an error: grant every user (`*`) `view` for
+  a watch-only hub, or give `view` to the users who should only watch
+  (the `access_grants` table; "Users and levels" in the deployment
+  guide).
+
+- **Breaking:** `--user-header` no longer has a default list of headers.
+  Behind an authenticating proxy, pass the one header it sets and
+  overwrites (`--user-header Tailscale-User-Login`, for example); without
+  it every request is anonymous, the audit log names no user, and only
+  grants for every user (`*`) apply.
+
+- The **AI Assistant** plugin, off by default (**Settings → Plugins**),
+  works from the hub, whose computer alone holds the keys and local
+  models: **Generate** writes a commit message from the changes staged
+  in **Source Control**; diffs explain their changed hunks on request, a
+  file's (**Review File**) or a whole change's, with a cache of
+  explanations you can see and clear; **AI: Explain Selection** and **AI:
+  Translate** work in editors, and **Translate** on chat messages;
+  editors suggest code as you type; and voice dictation writes into
+  terminals, chats and editors (hold Option or Alt, or **AI: Start
+  Dictation**), with **Polish after dictating** tidying each sentence
+  after your recent dictations. Its settings page shows each task's
+  statistics and long-term use. The desktop app carries the local models'
+  runtime; the command line's hub downloads, checks and removes it under
+  **Local AI runtime**. The desktop app lets only its own page use the
+  microphone, never VS Code or browser panes.
+
+- **Settings → AI** lists every way the app reaches a model, under
+  **Providers** and **Purposes**: OpenAI, Anthropic and OpenAI-compatible
+  endpoints (several of each, with **Test Connection**; their keys stay
+  on the hub's computer and are never shown again), the coding agents
+  signed in on the machines (**Subscription**) and local models. Each
+  purpose, a chat agent's or an AI Assistant task's, chooses provider and
+  model with one picker, and the models checked for a provider are the
+  ones offered everywhere. Adding, removing and connecting providers
+  needs `admin`.
+
+- **Agent Chats** are now **Chats**, and run Antigravity too
+  (**Antigravity Chat** in the new-tab menu), showing its subagents.
+  **Switch Agent** hands a conversation to another agent with a bounded
+  digest of it (**Handoff & Markdown export budget**, 96 KB by default;
+  Codex takes it as history), **Fork Chat** continues it in a new chat
+  (from a summary, after asking, where the agent cannot fork), **Rewind
+  Chat** goes back to an earlier message, and **Export** saves it as
+  Markdown or raw JSON. Background tasks and subagents are listed, each
+  with a stop button, and clicking the context ring compacts the
+  conversation (**Show options before compacting** asks for focus
+  instructions first).
+
+- Messages written during an agent's turn wait in a queue where each can
+  be edited, withdrawn, steered into the turn (**Steer**) or sent at
+  once, stopping the turn (**Send now**); one the agent has taken shows
+  **Steered**. `@` completes paths anywhere below the chat's folder,
+  skipping ignored files, a file picker attaches files, the composer
+  continues lists, quotes and code fences and previews Markdown, and an
+  agent's icon marks its tab and composer. Making a workspace checks
+  which agents its machine can start, and menus offer only those.
+
+- **Settings → Chats** sets a permission mode per agent. New chats start
+  with the model their purpose names, a fixed one or the last one
+  chosen, skipping models no longer offered, so Claude Code no longer
+  fails to start on a withdrawn model. Long chats open at their end and
+  load earlier messages as you scroll up, keep your reading position and
+  come back at once when you return to them, and twice as many stay open
+  per page. A finished background task or foreground command no longer
+  stays listed as running.
+
+- Antigravity in terminals is tracked by its session, as Claude Code and
+  Codex are: the status bar shows its context and cost, and a workspace
+  that comes back resumes the session it ran.
+
+- The variable vault sorts variables into groups (**New Group**, **Move
+  to Group…**) and combines variables and groups into presets (**New
+  Preset**). A preset linked to workspaces (**Link Workspaces**, or
+  **Vault presets** in the workspace dialog) gives its variables to new
+  terminals and chats there while the vault is unlocked, in the kinds of
+  clients the vault is enabled for, without writing them to the
+  machine's disk; terminals on machines of earlier releases start without
+  them. Adding to what a linked preset gives needs the passphrase.
+
+- **Move to New Window**, or dragging a tab out of the window, shows a
+  tab in a window of its own, in browsers and the desktop app; it stays
+  in the machine's layout, asks about unsaved edits before it closes, and
+  **Move Back to Main Window** docks it again. The right sidebar's panel
+  icons can be dragged into another order or hidden per browser (**Show
+  All Panels**, **Reset Order**).
+
+- Hold Cmd (Alt on Windows and Linux) and swipe with two fingers left or
+  right to pick a tab, up or down to pick a sidebar tool, or over the
+  left sidebar a workspace or an agent of its **Agents** section; release
+  the key to show it (marking an agent's finished turn read), or press
+  Escape. The desktop app on macOS ticks the trackpad at each step, and
+  **Settings → Panes and Tabs** can reverse either direction.
+
+- **Undo Close** is now `cmd+shift+t` (`ctrl+shift+t` on Windows and
+  Linux), and **New Tab** on Windows and Linux `ctrl+t`. `cmd+[` and
+  `cmd+]` go back and forward from editors too, which no longer indent
+  or outdent with them (Tab does); `cmd+1`…`cmd+9` (`alt+1`…`alt+9`
+  elsewhere) switch tabs from editors, and `cmd+w` closes an open dialog
+  or the palette instead of a pane. Closing the shown tab shows the tab
+  used most recently.
+
+- Settings open in a tab, searchable and laid out as VS Code's, beside
+  each browser's terminals without changing what other clients show. A
+  settings file that cannot be read leaves the defaults in use and offers
+  to open it, and **Remove the unknown entries from the file** clears
+  entries no setting has. The interface and terminals each take a Latin
+  and a Chinese/CJK font. On macOS and Windows 11 the desktop app's
+  **Window material** can be **Glass**, showing the desktop blurred
+  through the window as far as **Window opacity** allows.
+
+- **Explorer**'s filter finds file names anywhere below its folder, with
+  **Use Regular Expression** if you like, and Git colors cover the
+  repositories inside a folder such as `~/Projects`. Markdown files open
+  as **Markdown Preview**, **Split Preview** or **Markdown Source**
+  (`cmd+shift+v`, `ctrl+shift+v` elsewhere, toggles the preview),
+  editors have **Toggle Word Wrap** (`alt+z`), and a **Scratchpad** from
+  the new-tab menu keeps Markdown notes in the browser until **Save As…**
+  puts them on a machine. Rows dropped on a terminal paste their paths,
+  and on a chat attach them. Every folder field has the same path bar and
+  completion.
+
+- `cmd`/`ctrl`-click on a file path in a terminal opens the file in a
+  preview editor beside it, which the next link replaces, and **Project
+  Search** results open in the same preview (**Open file links in**
+  chooses VS Code for both instead); a folder is revealed in
+  **Explorer**. Paths with Chinese characters or line ranges, and paths a
+  terminal wrapped onto the next row or a program drew inside borders,
+  are found whole.
+
+- **AI Usage** merges several accounts of one provider into one estimate
+  weighted by what each is worth, with a compact summary and collapsible
+  cards; the status bar can show the 5-hour or 7-day window or both
+  (**Status bar window**) and a chosen provider while no agent has the
+  focus (**Default status bar provider**). Antigravity's Gemini quota
+  comes first, quotas an account is not entitled to raise no alerts,
+  disabled machines keep their last numbers, and Antigravity's check no
+  longer opens a browser sign-in on a machine where it was never set up.
+
+- While a machine connects or retries, its row offers only **Stop**,
+  which leaves it for **Retry** or **Disable**. An ssh connection that
+  times out, now after 5 seconds, waits for **Retry** instead of trying
+  again in the background, and an offline machine is disabled without
+  asking. An SSH machine's host can be changed in its settings (**Edit**,
+  suggesting hosts from `~/.ssh/config`): it reconnects as a new machine
+  in the same place with the same name, without its vault permissions and
+  per-machine settings. A machine that has only an earlier build is used
+  through it at once while the new one installs in the background, and
+  workspaces come back more reliably after a machine reboots or is
+  disabled and enabled again.
+
+- Tabs and panels reading the same thing from a machine (Git, the
+  monitor, AI usage, ports, agent sessions) share one read, panels drop
+  reads you switched away from, the app starts faster, and after a
+  reconnect terminals attach a few at a time, retrying busy ones with
+  growing delays. Chat panes stay loaded across tab switches, as
+  terminals and editors do.
+
+- **Project Search** on machines without ripgrep and **Explorer**'s
+  filter match regular expressions in linear time, so an expression can
+  no longer hold up a machine's service; backreferences and lookaround
+  are refused, as ripgrep refuses them.
+
+- Terminals run on herdr-core 0.1.22, and a herdr-core program run in a
+  terminal, such as herdr's app, no longer takes over the machine's
+  terminal core. Terminals in no pane (another app's, or a closed one
+  awaiting **Undo Close**) are no longer listed, notified or counted, and
+  muted tabs and workspaces show no blocked or done badges and no longer
+  count in the app's badge. Program windows on a machine whose
+  `/tmp/.X11-unix` is unsafe say why, with the commands to fix it.
+
+- **Amend** in **Source Control** starts from the last commit's message,
+  and staging no longer makes the list jump. A workspace with a folder of
+  its own keeps that folder's name while its panes go elsewhere.
+
+- `curl -fsSL https://veldr.app/cli/install.sh | sh` installs the
+  command line on Linux and macOS, checked against the release's
+  `SHA256SUMS`.
+
+- The desktop app runs on Electron 45.4.1, with the fixes it backports
+  from Chromium and V8.
+
 ## [0.6.0] - 2026-11-26
 
 - **Breaking:** renamed from herdr-ide to veldr: the executable, the
