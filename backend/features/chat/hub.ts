@@ -64,6 +64,9 @@ export interface ChatOptions {
     logFailed?: boolean;
     corrupt?: boolean;
   }>;
+  /** Optional session-only managed config env variables injected into chat-host
+   * sessions when Managed Config is enabled for (machine, workspace) (feature 47). */
+  collabEnv?: (machine: string, workspace: string) => Promise<Record<string, string>>;
 }
 
 export interface ChatFeature extends FeatureDef {
@@ -105,7 +108,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         limits: { ...DEFAULT_LIMITS, ...o.limits },
       });
       board = h;
-      routes(ctx, h, timing, o.workspaceEnv);
+      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv);
       const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('browser');
       const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
       o.registry?.().extend('agent', {

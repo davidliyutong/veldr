@@ -166,6 +166,8 @@ export interface WorkspaceEnvLookup {
   }>;
 }
 
+export type CollabEnvLookup = (machine: string, workspace: string) => Promise<Record<string, string>>;
+
 const OK = {};
 
 /** The request's own signal, bounded by ms. */
@@ -174,7 +176,13 @@ const bounded = (c: Ctx, ms: number) => AbortSignal.any([c.req.raw.signal, Abort
 /** The request's user is below operate (kernel/access). */
 const viewer = (c: Ctx): boolean => !atLeast(c.var.level, 'operate');
 
-export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timing, workspaceEnv?: WorkspaceEnvLookup): void {
+export function routes(
+  ctx: FeatureContext,
+  board: ChatSwitchboard,
+  timing: Timing,
+  workspaceEnv?: WorkspaceEnvLookup,
+  collabEnv?: CollabEnvLookup,
+): void {
   const api = ctx.machineApi;
   const query = (c: Ctx, name: string) => c.req.query(name) ?? '';
   /** One request of the machine's chat host within ms: start starts the
@@ -214,22 +222,33 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
   }> => {
     if (workspace && (Buffer.byteLength(workspace) > 128 || /[\x00-\x1f\x7f]/.test(workspace)))
       throw badRequest('workspace: a workspace id');
-    if (!workspace || !workspaceEnv) return { env: undefined, vault: undefined };
-    const resolved = await workspaceEnv(c.var.machine.id, workspace, c.var.client);
-    if (resolved.presets.length === 0 && !resolved.corrupt) return { env: undefined, vault: undefined };
+    if (!workspace) return { env: undefined, vault: undefined };
     let env: Record<string, string> | undefined;
-    if (resolved.names.length) {
-      env = resolved.env;
-      c.var.audit.vault_env = resolved.names;
-      c.var.audit.vault_presets = resolved.presets;
+    let vault: { injected: number; locked?: boolean; missing?: string[]; logFailed?: boolean; corrupt?: boolean } | undefined;
+    if (workspaceEnv) {
+      const resolved = await workspaceEnv(c.var.machine.id, workspace, c.var.client);
+      if (resolved.presets.length > 0 || resolved.corrupt) {
+        if (resolved.names.length) {
+          env = { ...resolved.env };
+          c.var.audit.vault_env = resolved.names;
+          c.var.audit.vault_presets = resolved.presets;
+        }
+        vault = {
+          injected: resolved.names.length,
+          ...(resolved.locked ? { locked: true } : {}),
+          ...(resolved.missing.length ? { missing: resolved.missing } : {}),
+          ...(resolved.logFailed ? { logFailed: true } : {}),
+          ...(resolved.corrupt ? { corrupt: true } : {}),
+        };
+      }
     }
-    const vault = {
-      injected: resolved.names.length,
-      ...(resolved.locked ? { locked: true } : {}),
-      ...(resolved.missing.length ? { missing: resolved.missing } : {}),
-      ...(resolved.logFailed ? { logFailed: true } : {}),
-      ...(resolved.corrupt ? { corrupt: true } : {}),
-    };
+    if (collabEnv) {
+      const extra = await collabEnv(c.var.machine.id, workspace);
+      if (Object.keys(extra).length > 0) {
+        // Vault env takes precedence if a key overlaps; collab config vars only inject into chat-host sessions.
+        env = { ...extra, ...(env ?? {}) };
+      }
+    }
     return { env, vault };
   };
 

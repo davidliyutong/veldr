@@ -18,6 +18,7 @@ import {
   History,
   KeyRound,
   MessagesSquare,
+  Network,
   PenTool,
   Sparkles,
   StickyNote,
@@ -35,6 +36,7 @@ import { guiPlugin } from './gui';
 import { vscodePlugin } from './vscode';
 import { agentsPlugin } from './agents';
 import { vaultMessage } from './vault/api';
+import { collabMessage } from './collab/api';
 // The AI providers' registry: its settings page and messages (always on).
 import '../ai';
 import { registerProviderPanel } from '../ai/panels';
@@ -325,6 +327,20 @@ const databasesPlugin = lazyPlugin(
   () => import('./databases').then((m) => m.databasesPlugin),
 );
 
+const collabPlugin = lazyPlugin(
+  {
+    id: 'collab',
+    title: 'plugins.collab.title',
+    description: 'plugins.collab.description',
+    icon: Network,
+    settings: { section: 'collab' },
+    panels: [{ id: 'collab', title: 'plugins.collab.title', icon: Network, command: 'view.panel.collab' }],
+    hasBackgroundStatus: true,
+    onMessage: collabMessage,
+  },
+  () => import('./collab').then((m) => m.collabPlugin),
+);
+
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
 definePlugins([
   transfersPlugin,
@@ -343,4 +359,5 @@ definePlugins([
   aiPlugin,
   whiteboardPlugin,
   databasesPlugin,
+  collabPlugin,
 ]);

@@ -218,6 +218,8 @@ export const COMMANDS: readonly Command[] = [
   // The Project Search plugin's panel (web/src/plugins/search); as VS
   // Code's search view. Other systems keep Ctrl+Shift+F for Find.
   cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f')),
+  // The Agent Collaboration plugin's panel (web/src/plugins/collab).
+  cmd('view.panel.collab', 'view'),
 
   cmd('find.open', 'find', on(macAll, 'cmd+f'), on(winLinuxAll, 'ctrl+shift+f')),
   cmd('find.next', 'find', on(macApp, 'cmd+g')),

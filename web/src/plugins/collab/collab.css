@@ -1,0 +1,186 @@
+/* Agent Collaboration plugin (web/src/plugins/collab) */
+.collab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px 10px 16px;
+}
+.collab-panel .lucide,
+.collab-overlays .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex-shrink: 0;
+}
+.collab-panel-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.collab-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1;
+}
+.collab-tab {
+  font-size: var(--fs-sm);
+  padding: 4px 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+.collab-tab.active {
+  background: var(--bg-3);
+  color: var(--fg);
+  border-color: var(--accent);
+}
+.collab-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.collab-hint {
+  margin: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}
+.collab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.collab-row,
+.collab-form,
+.collab-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+}
+.collab-confirm-box {
+  border-color: var(--accent);
+}
+.collab-row-head,
+.collab-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+}
+.collab-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: var(--radius);
+  background: var(--bg-3);
+  color: var(--fg-dim);
+}
+.collab-left {
+  margin-left: auto;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.collab-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.collab-toggle,
+.collab-select-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+}
+.collab-select-row select {
+  margin-left: auto;
+}
+.collab-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--fs-sm);
+}
+.collab-form-title {
+  font-weight: 600;
+  font-size: var(--fs-sm);
+}
+.collab-textarea {
+  font-family: var(--mono);
+  resize: vertical;
+}
+.collab-file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--fs-sm);
+}
+.collab-message-body {
+  margin: 0;
+  padding: 6px 8px;
+  background: var(--bg-2);
+  border-radius: var(--radius);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.collab-exec-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--fs-sm);
+}
+
+/* Portal overlay for live approvals, ask_user prompts & notifications */
+.collab-overlays {
+  position: fixed;
+  right: 16px;
+  bottom: 40px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 420px;
+  width: calc(100vw - 32px);
+}
+.collab-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+.collab-card-meta {
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+  word-break: break-word;
+}
+.collab-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.collab-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.collab-question-form {
+  display: flex;
+  gap: 6px;
+}
+.collab-question-form .input {
+  flex: 1;
+  min-width: 0;
+}
+.collab-dismiss {
+  margin-left: auto;
+}

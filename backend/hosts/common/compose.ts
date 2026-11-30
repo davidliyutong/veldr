@@ -55,6 +55,8 @@ import { databasesFeature } from '#features/databases/hub.ts';
 import { providersFeature } from '#features/providers/hub.ts';
 import { vscodeFeatures } from '#features/vscode/hub.ts';
 import { whiteboardFeature } from '#features/whiteboard/hub.ts';
+import { collabFeature } from '#features/collab/hub.ts';
+import { buildCollabChatBridge, buildCollabTerminalBridge } from './collab-bridge.ts';
 
 /** What the features take from the host. */
 export interface FeatureInputs {
@@ -94,6 +96,17 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   // Every way to reach a model, and what each feature uses (first: the
   // features that serve or use its entries set up after it).
   const providers = providersFeature({ purposes: [...CHAT_PURPOSES, ...AI_PURPOSES] });
+  let collab!: ReturnType<typeof collabFeature>;
+  const chat = chatFeature({
+    sdk: o.chatSdk,
+    registry: providers.registry,
+    workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
+    collabEnv: (m, ws) => collab.workspaceConfigEnv(m, ws),
+  });
+  collab = collabFeature({
+    terminals: () => buildCollabTerminalBridge(terminals),
+    chats: () => buildCollabChatBridge(chat),
+  });
   return [
     providers,
     machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, pty: o.pty }),
@@ -109,15 +122,12 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     usageFeature(),
     vault,
     agentsFeature(),
-    chatFeature({
-      sdk: o.chatSdk,
-      registry: providers.registry,
-      workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
-    }),
+    chat,
     historyFeature(),
     aiFeature({ ...o.ai, registry: providers.registry }),
     whiteboardFeature(),
     databasesFeature(),
+    collab,
   ];
 }
 

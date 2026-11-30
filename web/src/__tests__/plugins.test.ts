@@ -107,6 +107,7 @@ describe('plugins', () => {
       'ai',
       'whiteboard',
       'databases',
+      'collab',
     ]);
     expect(pluginOn(git)).toBe(true);
     setValue('plugins.git.enabled', false);

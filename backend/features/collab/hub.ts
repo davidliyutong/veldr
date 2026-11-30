@@ -1,0 +1,420 @@
+// Agent Collaboration feature on the hub (P8, docs/features/47-agent-collab.md):
+//   - MCP JSON-RPC 2.0 endpoint (/api/p/collab/mcp) exposing all 25 tools (§9.3)
+//   - Per-workspace toggles for Collaboration MCP and Managed Config (default OFF)
+//   - Workspace scoping, permission intersection, strict (session, object, action) approvals (§9.2)
+//   - SQLite mailbox (16 KiB/msg, 500/mailbox, 7-day retention) & wake controller (§9.4)
+//   - Git-backed managed config publishing & atomic node activation (§9.4)
+import { dirname, join } from 'node:path';
+import { z } from 'zod';
+import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
+import { Fail } from '#kernel/fail.ts';
+import { readBody } from '#kernel/http/app.ts';
+import type { Ctx } from '#kernel/http/env.ts';
+import { hubDBBeside } from '#shared/store/index.ts';
+import { ManagedConfigRepo } from './managedConfig.ts';
+import { handleMcpJsonRpc } from './mcp.ts';
+import { collabProtocol } from './protocol.ts';
+import { CollabService, type NodeSummary } from './service.ts';
+import { COLLAB_APPROVAL_TIMEOUT, COLLAB_MANAGED_CONFIG_DEFAULT, COLLAB_MCP_DEFAULT, COLLAB_WAIT_TIMEOUT, settings } from './settings.ts';
+import { CollabStore } from './store.ts';
+import { FIRST_WAVE_AGENT_KINDS, type BrowserExtractorBridge, type ChatBridge, type TerminalBridge, validCollabId } from './types.ts';
+
+const MAX_JSON_BODY = 5 * 1024 * 1024;
+const MAX_SMALL_BODY = 64 * 1024;
+const RETENTION_INTERVAL_MS = 60 * 60 * 1000;
+
+async function parseJson<S extends z.ZodType>(c: Ctx, schema: S, limit = MAX_SMALL_BODY): Promise<z.output<S>> {
+  const bytes = await readBody(c.req.raw, limit);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(Buffer.from(bytes).toString('utf8'));
+  } catch (e) {
+    throw new Fail('bad_request', 400, `invalid JSON: ${(e as Error).message}`);
+  }
+  const r = schema.safeParse(raw);
+  if (!r.success) {
+    throw new Fail('bad_request', 400, r.error.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '));
+  }
+  return r.data;
+}
+
+export interface CollabOptions {
+  /** Overrides hub state DB path (empty uses settings path's hub DB, or in-memory). */
+  dbPath?: string;
+  /** Overrides Git managed config repo directory. */
+  configRepoDir?: string;
+  /** Fixed hub ID (tests). */
+  hubId?: string;
+  /** Clock in ms (tests). */
+  now?: () => number;
+  /** Wait poll interval in ms (tests). */
+  pollIntervalMs?: number;
+  /** Bridges wired by compose.ts (or mocked in tests). */
+  terminals?: TerminalBridge | (() => TerminalBridge | undefined);
+  chats?: ChatBridge | (() => ChatBridge | undefined);
+  browser?: BrowserExtractorBridge;
+  /** Overrides node config activation push (tests). */
+  pushConfigToNode?: NonNullable<ConstructorParameters<typeof CollabService>[0]['pushConfigToNode']>;
+  /** Overrides node session config env fetch (tests). */
+  fetchSessionConfigEnv?: NonNullable<ConstructorParameters<typeof CollabService>[0]['fetchSessionConfigEnv']>;
+}
+
+export interface CollabFeature extends FeatureDef {
+  service(): CollabService | undefined;
+  /** Returns session-only managed config env vars for chat-host sessions when
+   * Managed Config is enabled for (nodeId, workspaceId); empty when OFF. */
+  workspaceConfigEnv(
+    nodeId: string,
+    workspaceId: string,
+    agentKind?: string,
+    sessionId?: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, string>>;
+}
+
+function lazyTerminalBridge(src?: TerminalBridge | (() => TerminalBridge | undefined)): TerminalBridge | undefined {
+  if (!src) return undefined;
+  if (typeof src !== 'function') return src;
+  const get = () => {
+    const b = src();
+    if (!b) throw new Fail('terminals_unavailable', 503, 'terminal bridge unavailable');
+    return b;
+  };
+  return {
+    list: (n, s) => get().list(n, s),
+    readScreen: (n, t, o) => get().readScreen(n, t, o),
+    sendText: (n, t, txt, s) => get().sendText(n, t, txt, s),
+    sendKeys: (n, t, d, s) => get().sendKeys(n, t, d, s),
+    spawn: (n, o) => get().spawn(n, o),
+    close: (n, t, s) => get().close(n, t, s),
+  };
+}
+
+function lazyChatBridge(src?: ChatBridge | (() => ChatBridge | undefined)): ChatBridge | undefined {
+  if (!src) return undefined;
+  if (typeof src !== 'function') return src;
+  const get = () => {
+    const b = src();
+    if (!b) throw new Fail('chat_unavailable', 503, 'chat bridge unavailable');
+    return b;
+  };
+  return {
+    startAgent: (o) => get().startAgent(o),
+    wakeAgent: (o) => get().wakeAgent(o),
+    handoffAgent: (o) => (get().handoffAgent ? get().handoffAgent!(o) : Promise.resolve()),
+  };
+}
+
+export function collabFeature(opts: CollabOptions = {}): CollabFeature {
+  let svc: CollabService | undefined;
+
+  const def = defineFeature({
+    id: 'collab',
+    settings,
+    setup(ctx: FeatureContext) {
+      const settingsFile = ctx.settings.path;
+      const dbPath = opts.dbPath ?? (settingsFile ? hubDBBeside(settingsFile, 'settings') : '');
+      const configDir = opts.configRepoDir ?? (settingsFile ? join(dirname(settingsFile), 'collab-config') : '');
+      const store = new CollabStore({ dbPath, hubId: opts.hubId, now: opts.now });
+      const configRepo = configDir ? new ManagedConfigRepo(configDir, opts.now) : undefined;
+
+      const listNodes = (): NodeSummary[] =>
+        ctx.machines.states().map((st) => ({
+          id: st.id,
+          label: st.label,
+          status: st.status,
+          local: st.kind === 'local',
+          ...(st.platform ? { platform: st.platform } : {}),
+        }));
+
+      const pushConfigToNode =
+        opts.pushConfigToNode ??
+        (async (nodeId, bundle, signal) => {
+          const m = ctx.machines.get(nodeId);
+          if (!m) throw new Fail('machine_offline', 409, `node ${nodeId} not found`);
+          return ctx.call(m, collabProtocol, 'activateConfig', bundle, { signal });
+        });
+
+      const fetchSessionConfigEnv =
+        opts.fetchSessionConfigEnv ??
+        (async (nodeId, params, signal) => {
+          const m = ctx.machines.get(nodeId);
+          if (!m) return { env: {}, configDir: null, version: null };
+          return ctx.call(m, collabProtocol, 'sessionConfigEnv', params, { signal });
+        });
+
+      const readBool = (key: string, fallback: boolean): boolean => {
+        try {
+          return ctx.settings.bool(key);
+        } catch {
+          return fallback;
+        }
+      };
+      const readInt = (key: string, fallback: number): number => {
+        try {
+          return ctx.settings.number(key);
+        } catch {
+          return fallback;
+        }
+      };
+
+      const service = new CollabService({
+        store,
+        configRepo,
+        terminals: lazyTerminalBridge(opts.terminals),
+        chats: lazyChatBridge(opts.chats),
+        browser: opts.browser,
+        listNodes,
+        pushConfigToNode,
+        fetchSessionConfigEnv,
+        isPluginEnabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
+        defaultMcpEnabled: () => readBool(COLLAB_MCP_DEFAULT, false),
+        defaultManagedConfigEnabled: () => readBool(COLLAB_MANAGED_CONFIG_DEFAULT, false),
+        approvalTimeoutMs: () => readInt(COLLAB_APPROVAL_TIMEOUT, 60) * 1000,
+        defaultWaitSeconds: () => readInt(COLLAB_WAIT_TIMEOUT, 30),
+        pollIntervalMs: opts.pollIntervalMs,
+        now: opts.now,
+        broadcast: (data, machine) => ctx.broadcast(data, machine),
+      });
+      svc = service;
+
+      // React to settings changes: disabling plugin or default MCP cancels pending wakes/approvals immediately.
+      const unsubSettings = ctx.settings.onChange((changes) => {
+        for (const ch of changes) {
+          if (ch.key === 'plugins.collab.enabled' && !ctx.enabledFor('desktop') && !ctx.enabledFor('browser')) {
+            service.disableAll();
+          } else if (ch.key === COLLAB_MCP_DEFAULT && !readBool(COLLAB_MCP_DEFAULT, false)) {
+            service.handleDefaultMcpDisabled();
+          }
+        }
+      });
+
+      const { api } = ctx;
+
+      // 1. Overall snapshot
+      api.get('/', (c) => c.json(service.snapshot()));
+
+      // 2. MCP JSON-RPC 2.0 endpoint
+      api.post('/mcp', ctx.mutating('mcp'), async (c) => {
+        const bytes = await readBody(c.req.raw, 512 * 1024);
+        let raw: unknown;
+        try {
+          raw = JSON.parse(Buffer.from(bytes).toString('utf8'));
+        } catch {
+          return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
+        }
+        const sessionHeader = c.req.header('x-collab-session') ?? '';
+        const response = await handleMcpJsonRpc(service, raw, {
+          sessionId: sessionHeader,
+          client: c.var.client,
+          signal: c.req.raw.signal,
+        });
+        if (response === null) return c.body(null, 204);
+        return c.json(response);
+      });
+
+      // 3. Workspaces list & toggle update
+      api.get('/workspaces', (c) => c.json({ hubId: service.hubId(), workspaces: store.listWorkspaces() }));
+
+      const workspaceBody = z.object({
+        mcpEnabled: z.boolean().optional(),
+        managedConfigEnabled: z.boolean().optional(),
+        crossWorkspaceMode: z.enum(['always_ask', 'full_access']).optional(),
+      });
+      api.put('/workspaces/:node/:workspace', ctx.mutating('workspace'), async (c) => {
+        const nodeId = c.req.param('node');
+        const workspaceId = c.req.param('workspace');
+        const b = await parseJson(c, workspaceBody);
+        const result = service.setWorkspace(nodeId, workspaceId, b);
+        c.var.audit.node = nodeId;
+        c.var.audit.workspace = workspaceId;
+        c.var.audit.mcp_enabled = result.workspace.mcpEnabled;
+        c.var.audit.managed_config_enabled = result.workspace.managedConfigEnabled;
+        return c.json(result);
+      });
+
+      // 4. Sessions registry, wake opt-in & permissions
+      api.get('/sessions', (c) => {
+        const nodeId = c.req.query('node') || undefined;
+        const workspaceId = c.req.query('workspace') || undefined;
+        return c.json({ hubId: service.hubId(), sessions: store.listSessions({ nodeId, workspaceId }) });
+      });
+
+      const registerSessionBody = z.object({
+        sessionId: z.string().min(1).max(128).optional(),
+        nodeId: z.string().min(1).max(128),
+        workspaceId: z.string().min(1).max(128),
+        agentKind: z.enum(FIRST_WAVE_AGENT_KINDS),
+        cwd: z.string().min(1).max(4096),
+        tier: z.enum(['restricted', 'standard', 'full_access']).optional(),
+        crossWorkspace: z.enum(['always_ask', 'full_access']).optional(),
+      });
+      api.post('/sessions', ctx.mutating('session_register'), async (c) => {
+        const b = await parseJson(c, registerSessionBody);
+        const session = service.registerSession(b);
+        c.var.audit.session = session.sessionId;
+        c.var.audit.agent_kind = session.agentKind;
+        return c.json({ session });
+      });
+
+      api.delete('/sessions/:sessionId', ctx.mutating('session_end'), (c) => {
+        const sessionId = c.req.param('sessionId');
+        if (!validCollabId(sessionId)) throw new Fail('invalid_session_id', 400, 'invalid sessionId');
+        const removed = service.endSession(sessionId);
+        if (!removed) throw new Fail('session_not_found', 404, 'session not found');
+        c.var.audit.session = sessionId;
+        return c.json({ ok: true });
+      });
+
+      const wakeBody = z.object({ enabled: z.boolean() });
+      api.put('/sessions/:sessionId/wake', ctx.mutating('wake_toggle'), async (c) => {
+        const sessionId = c.req.param('sessionId');
+        const b = await parseJson(c, wakeBody);
+        const session = service.setSessionWake(sessionId, b.enabled);
+        c.var.audit.session = sessionId;
+        c.var.audit.wake_enabled = session.wakeEnabled;
+        return c.json({ session });
+      });
+
+      const permBody = z.object({
+        tier: z.enum(['restricted', 'standard', 'full_access']).optional(),
+        crossWorkspace: z.enum(['always_ask', 'full_access']).optional(),
+      });
+      api.put('/sessions/:sessionId/permissions', ctx.mutating('permissions'), async (c) => {
+        const sessionId = c.req.param('sessionId');
+        const b = await parseJson(c, permBody);
+        const session = service.setSessionPermissions(sessionId, b);
+        c.var.audit.session = sessionId;
+        c.var.audit.tier = session.permissions.tier;
+        c.var.audit.cross_workspace = session.permissions.crossWorkspace;
+        return c.json({ session });
+      });
+
+      // 5. Approvals
+      api.get('/approvals', (c) => {
+        const pendingOnly = c.req.query('all') !== '1';
+        return c.json({ approvals: service.approvals.list({ pendingOnly }) });
+      });
+
+      const approvalDecisionBody = z.object({ decision: z.enum(['approve', 'deny']) });
+      api.post('/approvals/:id', ctx.mutating('approval'), async (c) => {
+        const id = c.req.param('id');
+        const b = await parseJson(c, approvalDecisionBody);
+        const resolved = service.approvals.resolve(id, b.decision, c.var.who.user ?? c.var.client);
+        c.var.audit.approval = id;
+        c.var.audit.decision = b.decision;
+        c.var.audit.action = resolved.action;
+        return c.json({ approval: resolved });
+      });
+
+      // 6. User questions (`ask_user`)
+      api.get('/questions', (c) => {
+        const pendingOnly = c.req.query('all') !== '1';
+        return c.json({ questions: service.questions.list({ pendingOnly }) });
+      });
+
+      const questionAnswerBody = z.object({
+        answer: z.string().max(4096).optional(),
+        cancelled: z.boolean().optional(),
+      });
+      api.post('/questions/:id', ctx.mutating('question'), async (c) => {
+        const id = c.req.param('id');
+        const b = await parseJson(c, questionAnswerBody);
+        const resolved = service.questions.answer(id, b);
+        c.var.audit.question = id;
+        c.var.audit.status = resolved.status;
+        return c.json({ question: resolved });
+      });
+
+      // 7. Mailbox viewer
+      api.get('/mailbox/:sessionId', (c) => {
+        const sessionId = c.req.param('sessionId');
+        if (!validCollabId(sessionId)) throw new Fail('invalid_session_id', 400, 'invalid sessionId');
+        const unreadOnly = c.req.query('unreadOnly') === '1';
+        const limitRaw = Number(c.req.query('limit') ?? '100');
+        const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 100;
+        const messages = store.listInbox(sessionId, { unreadOnly, limit, markRead: false });
+        return c.json({ sessionId, total: store.countInbox(sessionId), messages });
+      });
+
+      // 8. Managed Config (Git-backed)
+      api.get('/config', async (c) => {
+        const releases = store.listConfigReleases();
+        const activations = store.listNodeActivations();
+        const currentFiles = configRepo ? await configRepo.readFiles('HEAD').catch(() => []) : [];
+        return c.json({ releases, activations, files: currentFiles });
+      });
+
+      const publishBody = z.object({
+        files: z.array(z.object({ path: z.string().min(1).max(512), content: z.string().max(256 * 1024) })).max(256),
+        summary: z.string().max(200).optional(),
+        confirmExecutableMcp: z.boolean().optional(),
+        confirmationToken: z.string().max(128).optional(),
+      });
+      api.post('/config/publish', ctx.mutating('config_publish'), async (c) => {
+        const b = await parseJson(c, publishBody, MAX_JSON_BODY);
+        const result = await service.publishConfig({
+          ...b,
+          publisher: c.var.who.user ?? c.var.client,
+        });
+        if (result.status === 'confirmation_required') {
+          c.var.audit.confirmation_required = true;
+          return c.json(
+            {
+              error: 'executable_mcp_confirmation_required',
+              confirmationToken: result.confirmationToken,
+              bundleDigest: result.bundleDigest,
+              executableMcp: result.executableMcp,
+            },
+            409,
+          );
+        }
+        c.var.audit.version = result.release.version;
+        c.var.audit.has_executable_mcp = result.release.hasExecutableMcp;
+        return c.json({ release: result.release, files: result.files });
+      });
+
+      const activateBody = z.object({
+        version: z.string().max(64).optional(),
+        nodeIds: z.array(z.string().min(1).max(128)).min(1).max(64),
+      });
+      api.post('/config/activate', ctx.mutating('config_activate'), async (c) => {
+        const b = await parseJson(c, activateBody);
+        const activations = await service.activateConfig(b, c.req.raw.signal);
+        c.var.audit.nodes = b.nodeIds;
+        c.var.audit.version = activations[0]?.activeVersion ?? '';
+        return c.json({ activations });
+      });
+
+      // Background retention pruning & graceful shutdown.
+      ctx.service('retention', async (signal) => {
+        const timer = setInterval(() => {
+          try {
+            store.pruneExpiredMessages();
+          } catch (e) {
+            ctx.logger(`collab retention: ${(e as Error).message}`);
+          }
+        }, RETENTION_INTERVAL_MS);
+        timer.unref?.();
+        await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+        clearInterval(timer);
+        unsubSettings();
+        service.disableAll();
+        store.close();
+      });
+
+      ctx.onForget((nodeId) => {
+        for (const s of store.listSessions({ nodeId })) {
+          service.endSession(s.sessionId);
+        }
+        store.forgetNode(nodeId);
+      });
+    },
+  });
+
+  return Object.assign(def, {
+    service: () => svc,
+    workspaceConfigEnv: (nodeId: string, workspaceId: string, agentKind = 'claude', sessionId?: string, signal?: AbortSignal) =>
+      svc ? svc.resolveSessionConfigEnv(nodeId, workspaceId, agentKind, sessionId, signal) : Promise.resolve({}),
+  });
+}

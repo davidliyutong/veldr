@@ -15,6 +15,7 @@ import { en as historyEn } from '../plugins/history/i18n/en';
 import { en as aiEn } from '../plugins/ai/i18n/en';
 import { en as whiteboardEn } from '../plugins/whiteboard/i18n/en';
 import { en as databasesEn } from '../plugins/databases/i18n/en';
+import { en as collabEn } from '../plugins/collab/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 
@@ -1039,6 +1040,9 @@ export const en = {
   'settings.plugins.vault.enabled.desc':
     'Keep API keys and other variables encrypted on the server’s computer and let coding agents (Claude Code, Codex…) on your machines read them through an MCP server, with your approval.',
   'command.view.panel.vault': 'Show Variable Vault',
+  'settings.plugins.collab.enabled': 'Agent Collaboration',
+  'settings.plugins.collab.enabled.desc': 'Workspace-scoped agent interconnect MCP, mailbox, wake rules, approvals, and managed config.',
+  'command.view.panel.collab': 'Show Agent Collaboration',
   'settings.plugins.usage.enabled': 'AI usage',
   'command.view.panel.usage': 'Show AI Usage',
   'settings.plugins.browser.enabled': 'Browser panes',
@@ -1193,6 +1197,7 @@ export const en = {
   ...aiEn,
   ...whiteboardEn,
   ...databasesEn,
+  ...collabEn,
   ...aiProvidersEn,
   ...conversationEn,
 } as const;

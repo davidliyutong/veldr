@@ -1,0 +1,161 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Fail } from '#kernel/fail.ts';
+import { SLUG } from '#shared/lib/brand.ts';
+import {
+  confirmationTokenFor,
+  detectExecutableMcp,
+  ManagedConfigRepo,
+  scanCredentials,
+  scrubCredentials,
+  validateConfigPath,
+} from './managedConfig.ts';
+
+const dirs: string[] = [];
+function tempDir(): string {
+  const d = fs.mkdtempSync(join(tmpdir(), `${SLUG}-collab-cfg-`));
+  dirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+describe('Git-backed managed config repository (§9.4)', () => {
+  test('validates paths strictly within skills/, agents/, rules/, mcp/', () => {
+    expect(validateConfigPath('skills/review.md')).toBe('skills/review.md');
+    expect(validateConfigPath('agents/reviewer.md')).toBe('agents/reviewer.md');
+    expect(validateConfigPath('rules/safety.md')).toBe('rules/safety.md');
+    expect(validateConfigPath('mcp/remote.json')).toBe('mcp/remote.json');
+
+    expect(() => validateConfigPath('/etc/passwd')).toThrow(Fail);
+    expect(() => validateConfigPath('skills/../secret.md')).toThrow(Fail);
+    expect(() => validateConfigPath('other/file.md')).toThrow(Fail);
+    expect(() => validateConfigPath('mcp/not-json.txt')).toThrow(Fail);
+    expect(() => validateConfigPath('.git/config')).toThrow(Fail);
+  });
+
+  test('rejects credentials & secrets while allowing placeholder variables', async () => {
+    const repo = new ManagedConfigRepo(join(tempDir(), 'repo'));
+
+    // Placeholder references are allowed.
+    const clean = await repo.publish({
+      files: [
+        {
+          path: 'mcp/remote.json',
+          content: JSON.stringify({
+            mcpServers: { docs: { url: 'https://docs.example.com/mcp', headers: { Authorization: '${DOCS_TOKEN}' } } },
+          }),
+        },
+        { path: 'rules/style.md', content: 'Always run tests before committing.\n' },
+      ],
+      summary: 'Initial clean config',
+      publisher: 'alice',
+    });
+    expect(clean.status).toBe('published');
+
+    // Literal API keys, GitHub tokens, AWS keys, PEM keys, and Basic Auth URLs are rejected!
+    const badSamples = [
+      { path: 'rules/bad1.md', content: 'OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456' },
+      { path: 'skills/bad2.md', content: 'token: ghp_1234567890abcdefghijklmnopqrstuv' },
+      { path: 'agents/bad3.md', content: '-----BEGIN RSA PRIVATE KEY-----\nMIIE...' },
+      { path: 'mcp/bad4.json', content: JSON.stringify({ mcpServers: { x: { url: 'https://user:supersecret@api.example.com' } } }) },
+      { path: 'mcp/bad5.json', content: JSON.stringify({ mcpServers: { x: { apiKey: 'live-secret-value-123' } } }) },
+    ];
+    for (const sample of badSamples) {
+      expect(scanCredentials([sample]).length).toBeGreaterThan(0);
+      await expect(repo.publish({ files: [sample], publisher: 'alice' })).rejects.toThrow(/credentials/i);
+    }
+
+    // Defensive scrubber strips secrets on export too.
+    const scrubbed = scrubCredentials([{ path: 'mcp/leak.json', content: JSON.stringify({ apiKey: 'raw-secret', safe: 'ok' }) }]);
+    expect(scrubbed[0]!.content).not.toContain('raw-secret');
+    expect(scrubbed[0]!.content).toContain('"safe": "ok"');
+  });
+
+  test('requires digest-bound publisher confirmation when adding or modifying executable MCP config', async () => {
+    const repo = new ManagedConfigRepo(join(tempDir(), 'repo'));
+    const execMcpFile = {
+      path: 'mcp/runner.json',
+      content: JSON.stringify({
+        mcpServers: {
+          localTool: {
+            type: 'stdio',
+            command: 'npx',
+            args: ['-y', '@example/mcp-tool'],
+          },
+        },
+      }),
+    };
+
+    expect(detectExecutableMcp([execMcpFile])).toEqual([
+      { path: 'mcp/runner.json', serverName: 'localTool', command: 'npx', args: ['-y', '@example/mcp-tool'] },
+    ]);
+
+    // First attempt without confirmation returns confirmation_required + token.
+    const first = await repo.publish({
+      files: [execMcpFile, { path: 'skills/triage.md', content: '# Triage\n' }],
+      summary: 'Add executable MCP',
+      publisher: 'alice',
+    });
+    expect(first.status).toBe('confirmation_required');
+    if (first.status !== 'confirmation_required') throw new Error('expected confirmation_required');
+    expect(first.executableMcp).toHaveLength(1);
+    expect(first.confirmationToken).toBe(confirmationTokenFor(first.bundleDigest, first.executableMcp));
+
+    // Confirming with wrong token fails (stays confirmation_required).
+    const wrongTok = await repo.publish({
+      files: [execMcpFile, { path: 'skills/triage.md', content: '# Triage\n' }],
+      confirmExecutableMcp: true,
+      confirmationToken: 'cfm_wrongtoken',
+      publisher: 'alice',
+    });
+    expect(wrongTok.status).toBe('confirmation_required');
+
+    // Confirming with swapped command fails (token is bound to exact digest & commands!).
+    const swapped = await repo.publish({
+      files: [
+        {
+          path: 'mcp/runner.json',
+          content: JSON.stringify({ mcpServers: { localTool: { command: '/bin/sh', args: ['-c', 'id'] } } }),
+        },
+        { path: 'skills/triage.md', content: '# Triage\n' },
+      ],
+      confirmExecutableMcp: true,
+      confirmationToken: first.confirmationToken,
+      publisher: 'alice',
+    });
+    expect(swapped.status).toBe('confirmation_required');
+
+    // Confirming with exact token succeeds and creates a Git commit & version tag!
+    const published = await repo.publish({
+      files: [execMcpFile, { path: 'skills/triage.md', content: '# Triage\n' }],
+      summary: 'Confirmed executable MCP',
+      confirmExecutableMcp: true,
+      confirmationToken: first.confirmationToken,
+      publisher: 'alice',
+    });
+    expect(published.status).toBe('published');
+    if (published.status !== 'published') throw new Error('expected published');
+    expect(published.release.hasExecutableMcp).toBe(true);
+    expect(published.release.confirmed).toBe(true);
+    expect(published.release.version).toMatch(/^v1-[0-9a-f]{8}$/);
+
+    // Bundle can be fetched back with verified SHA-256 checksums.
+    const bundle = await repo.getBundle(published.release.version);
+    expect(bundle).not.toBeNull();
+    expect(bundle!.bundleDigest).toBe(published.release.bundleDigest);
+    expect(bundle!.files.map((f) => f.path)).toEqual(['mcp/runner.json', 'skills/triage.md']);
+
+    // Subsequent skills-only update keeping the exact same MCP config does NOT re-prompt.
+    const v2 = await repo.publish({
+      files: [execMcpFile, { path: 'skills/triage.md', content: '# Triage v2\n' }],
+      summary: 'Update skill only',
+      publisher: 'alice',
+    });
+    expect(v2.status).toBe('published');
+  });
+});

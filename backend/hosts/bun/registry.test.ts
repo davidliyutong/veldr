@@ -57,6 +57,7 @@ describe("the composed hub's registry", () => {
         'ai',
         'whiteboard',
         'databases',
+        'collab',
       ].map((id) => `plugins.${id}.enabled`),
     ]);
   });
