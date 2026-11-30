@@ -1,0 +1,48 @@
+name = "veldr-cloud"
+main = "src/worker.ts"
+compatibility_date = "2025-09-01"
+workers_dev = false
+
+routes = [
+  { pattern = "api.veldr.app", custom_domain = true }
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "veldr-cloud"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "HUB_SIGNALING"
+class_name = "HubSignalingDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["HubSignalingDO"]
+
+[[queues.producers]]
+binding = "PUSH_QUEUE"
+queue = "veldr-push-relay"
+
+[[queues.consumers]]
+queue = "veldr-push-relay"
+max_batch_size = 20
+max_batch_timeout = 2
+max_retries = 3
+
+[vars]
+DEVICE_VERIFY_URL = "https://veldr.app/device"
+TURN_URLS = "turns:turn.veldr.app:5349?transport=tcp,turn:turn.veldr.app:3478?transport=udp"
+TURN_HMAC_ALG = "SHA-1"
+VAPID_SUBJECT = "mailto:push@veldr.app"
+CORS_ALLOWED_ORIGINS = "https://veldr.app,https://m.veldr.app"
+
+# Configure secrets with `wrangler secret put`:
+#   OTP_PEPPER
+#   TURN_SHARED_SECRET
+#   VAPID_PUBLIC_KEY
+#   VAPID_PRIVATE_KEY_JWK
+#   OIDC_PROVIDERS_JSON
+#   EMAIL_WEBHOOK_URL
+#   EMAIL_WEBHOOK_TOKEN
