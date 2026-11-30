@@ -4,6 +4,12 @@ import react from '@vitejs/plugin-react';
 import { APP_NAME } from './src/brand';
 
 const hub = process.env.VELDR_HUB ?? 'http://127.0.0.1:7780';
+const desktopHmrPort = (() => {
+  const raw = process.env.VITE_DESKTOP_HMR_PORT;
+  if (!raw || !/^\d+$/.test(raw)) return 0;
+  const n = Number(raw);
+  return n >= 1 && n <= 65535 ? n : 0;
+})();
 
 // index.html title and the PWA manifest come from src/brand.ts.
 function brand(): Plugin {
@@ -145,18 +151,29 @@ export default defineConfig({
     // Licenses of the bundled dependencies, shipped inside the embedded UI.
     license: { fileName: 'licenses.md' },
   },
-  server: {
-    port: 5173,
-    proxy: {
-      '/ws': { target: hub, ws: true },
-      // The terminals' WebSocket (and the ssh login's) under /api.
-      '/api': { target: hub, ws: true },
-      '/m': {
-        target: hub,
-        ws: true,
-        // Pages of GUI windows are the app itself.
-        bypass: (req) => (/^\/m\/[^/]+\/gui\/\d+\/?(\?|$)/.test(req.url ?? '') ? '/index.html' : undefined),
+  server: desktopHmrPort
+    ? {
+        host: '127.0.0.1',
+        port: desktopHmrPort,
+        strictPort: true,
+        ws: {
+          protocol: 'ws',
+          host: '127.0.0.1',
+          clientPort: desktopHmrPort,
+        },
+      }
+    : {
+        port: 5173,
+        proxy: {
+          '/ws': { target: hub, ws: true },
+          // The terminals' WebSocket (and the ssh login's) under /api.
+          '/api': { target: hub, ws: true },
+          '/m': {
+            target: hub,
+            ws: true,
+            // Pages of GUI windows are the app itself.
+            bypass: (req) => (/^\/m\/[^/]+\/gui\/\d+\/?(\?|$)/.test(req.url ?? '') ? '/index.html' : undefined),
+          },
+        },
       },
-    },
-  },
 });

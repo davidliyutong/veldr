@@ -50,3 +50,35 @@ test("the session's https handler: the app's origin to the hub, the rest passed 
   ]);
   assert.deepEqual(passed, [['https://open-vsx.org/api', true]]);
 });
+
+test('serveApp devProxy intercepts matched app-origin requests and falls through to the hub otherwise', async () => {
+  let handler: ((req: Request) => Response | Promise<Response>) | undefined;
+  const ses: HandlingSession = {
+    protocol: {
+      handle(_scheme, h) {
+        handler = h;
+      },
+    },
+    fetch: async (req) => new Response(`bypass:${req.url}`),
+  };
+  const toHub: string[] = [];
+  serveApp(
+    ses,
+    {
+      request: async (req) => {
+        toHub.push(req.url);
+        return new Response('hub');
+      },
+    },
+    {
+      devProxy(req, bypass) {
+        if (new URL(req.url).pathname.startsWith('/api/')) return undefined;
+        return bypass(new Request(`http://127.0.0.1:5173${new URL(req.url).pathname}`));
+      },
+    },
+  );
+  assert.equal(await (await handler!(new Request(`${APP_ORIGIN}/src/main.tsx`))).text(), 'bypass:http://127.0.0.1:5173/src/main.tsx');
+  assert.equal(await (await handler!(new Request(`${APP_ORIGIN}/api/config`))).text(), 'hub');
+  assert.equal(await (await handler!(new Request('https://example.com/a'))).text(), 'bypass:https://example.com/a');
+  assert.deepEqual(toHub, [`${APP_ORIGIN}/api/config`]);
+});

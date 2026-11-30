@@ -44,6 +44,12 @@ The user grants Full Disk Access in System Settings to the process macOS holds r
 
 The Terminal settings' **Permissions** row (`web/src/fullDiskAccess.ts`, `desktop/src/privacy.ts`) shows both: `GET /api/m/{id}/privacy` opens and closes a folder only Full Disk Access opens, in the agent and through the terminal core (`backend/machine/privacy.ts`), reading nothing. Its buttons open System Settings, reveal herdr-core in Finder and offer **Restart Terminal Service…** or **Quit and Reopen…**, which relaunches through Launch Services so the new app is its own responsible process. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
 
+### Development and debugging
+
+- **Source mode (`make dev-desktop`, `scripts/dev-desktop.sh`)**: spawns the hub directly from TypeScript source with `bun` (`backend/hosts/bun/main.ts desktop`) on an isolated development instance (`dev` by default, never `desktop`) and starts a loopback Vite dev server (`web/vite.config.ts`). The main process proxies non-hub paths under `https://<slug>.localhost` to Vite (`desktop/src/devMode.ts`, `desktop/src/protocol.ts`) with a dev-only CSP that keeps framing and object restrictions intact while permitting Vite's React Fast Refresh preamble and HMR HTTP/WS connections strictly to Vite's loopback origin. When runtime files under `backend/` change, the main process gracefully stops the old hub child (releasing its instance lock) and starts a fresh one (`HubHost.restart` and `createDevHubRestarter`), keeping all open Electron windows intact and reattaching listeners cleanly without counting against the crash-restart budget.
+- **Full-build mode (`make dev-desktop-build`, `scripts/desktop.sh dev`)**: runs the Stage 1 full build and launches unpackaged Electron against the compiled hub executable and all 6 staged machine archives.
+- **CDP debug port (`desktop/src/devMode.ts`)**: unpackaged dev builds accept `--remote-debugging-port` (with `make dev-desktop` passing `--remote-debugging-port=0` for an OS-assigned random port unless `DEV_CDP=0`) and force `--remote-debugging-address=127.0.0.1` so the debug server listens strictly on loopback; non-loopback `--remote-debugging-address` values are rejected. Playwright connects with `connectOverCDP` to inspect every window and `WebContentsView` target. Packaged apps (`app.isPackaged`) unconditionally reject `--remote-debugging-port`, `--remote-debugging-address` and `--remote-debugging-pipe`, stripping the switches and exiting before startup.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -73,9 +79,10 @@ Following [Electron's security guidance](https://www.electronjs.org/docs/latest/
 - Only the main and detached tab windows have the shell's preload, which accepts messages only from their top frames on the app's origin and checks their shape; browser-pane webviews get none, in a sandboxed partition of their own (`desktop/src/policy.ts`, [32](32-browser-and-ports.md)).
 - Navigation stays on the app's origin; external links only credential-free HTTP(S); permissions limited to notifications, clipboard, File System Access, local fonts, and audio-only microphone access (`media`) strictly for the top-level app shell frame (excluding `/m/*` subpaths, video, subframes and browser guests; backed on macOS by `desktop/entitlements.mac.plist` with `com.apple.security.device.audio-input` and `systemPreferences.askForMediaAccess('microphone')`, [43](43-ai-assistant.md)).
 - Neither shell nor hub listens on anything; Full Disk Access actions carry nothing from the page; release builds get no secret but the macOS signing credentials.
+- Packaged builds unconditionally reject `--remote-debugging-port` (and `--remote-debugging-address` / `--remote-debugging-pipe`) and ignore all dev-mode overrides (`DEV_VITE_URL`, `DEV_HUB_SOURCE`, `DEV_BACKEND_DIR`); unpackaged dev builds restrict CDP strictly to `127.0.0.1` and allow Vite asset proxying only to validated loopback origins.
 
 ## Testing
 
-- `desktop/src/*.test.ts` (fake Electron, no network): the hub's lifecycle and channels, per-system menus and keys, the bridge, policies, close guards, notifications, the vault's prompts.
+- `desktop/src/*.test.ts` (fake Electron, no network): the hub's lifecycle, deliberate dev restarts and channels, per-system menus and keys, the bridge, policies, close guards, notifications, the vault's prompts, and `devMode.test.ts` (packaged app rejecting `--remote-debugging-port`, dev build loopback-only CDP binding, dev CSP, Vite proxy routing, backend source filtering, and Hub restart preserving window references).
 - `web/src/__tests__/` (`quitGuard`, `desktop`, `zoom`, `drop`, `fullDiskAccess`); `backend/machine/housekeeping.test.ts` (privacy probes).
 - CI packages the unpacked app on Ubuntu, macOS and Windows; `e2e/tests/desktop.spec.ts` runs the unpackaged app on an isolated instance (no TCP listener, a terminal, an ssh login, a hub restart, a VS Code window).

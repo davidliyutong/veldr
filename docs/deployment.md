@@ -160,7 +160,15 @@ SSH machines keep their state in their own `~/.veldr/` ([remote resources](#remo
 make dev-desktop
 ```
 
-This runs unpackaged Electron with the UI of `web/dist` (no hot reload) and the payloads of `dist/payload`, instance `dev` and local-only connections (on Windows it connects no machine). Quit other development hubs of the `dev` instance first. `make e2e` runs the desktop smoke test (`e2e/tests/desktop.spec.ts`) when the desktop's packages are installed.
+This runs unpackaged Electron in source mode (`scripts/dev-desktop.sh`): the hub runs directly from TypeScript source with `bun` on isolated instance `dev` (local-only; on Windows it connects no machine) and restarts automatically when `backend/` source files change while keeping open windows attached, renderer static assets are proxied behind `https://veldr.localhost` to a loopback Vite dev server preserving HMR, and Chromium's CDP debug port is opened on a random loopback (`127.0.0.1`) port for Playwright `connectOverCDP` (set `DEV_CDP=0` to omit it).
+
+To run the full Stage 1 compiled build in unpackaged Electron (with `web/dist` and all 6 staged machine archives):
+
+```bash
+make dev-desktop-build
+```
+
+Quit other development hubs of the `dev` instance first. `make e2e` runs the desktop smoke test (`e2e/tests/desktop.spec.ts`) when the desktop's packages are installed.
 
 For packaged smoke tests, set `VELDR_DESKTOP_DEV`: `1` for the `dev` instance, or a name of its own (not `desktop`):
 
