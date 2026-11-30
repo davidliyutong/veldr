@@ -1123,6 +1123,7 @@ export const zhCN: Messages = {
   'access.error.limit_exceeded': '已达到条目数量上限。',
   'access.error.pair_requests_full': '待确认配对请求队列已满（最多 16 条）。',
   'access.error.database_read_only': '授权数据库当前为只读。',
+  'access.error.conflict': '该条目的操作正在进行中。',
   'access.error.failed': '请求失败。',
   ...filesZhCN,
   ...gitZhCN,

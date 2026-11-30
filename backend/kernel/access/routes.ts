@@ -116,7 +116,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
           .filter(Boolean)
       : undefined;
     const knownMachines = machines ? machines.states().map((m) => m.id) : [];
-    const machineIds = machineParam ? (knownMachines.includes(machineParam) ? [machineParam] : [machineParam]) : knownMachines;
+    const machineIds = machineParam ? [machineParam] : knownMachines;
     return c.json(
       access.capabilitiesFor(c.var.who, c.var.client, {
         deviceClass: c.var.deviceClass,

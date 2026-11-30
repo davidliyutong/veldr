@@ -417,6 +417,65 @@ describe('pending pairing requests (cap 16, 24h TTL, approve/reject hooks)', () 
     now += PAIR_REQUEST_TTL_MS + 1;
     await expect(access.approvePairRequest(req3.id, 'alice')).rejects.toThrow('not found or expired');
   });
+
+  test('approve rejects concurrent duplicate approval so onPairApproved runs at most once', async () => {
+    const access = new Access();
+    access.createUser({ id: 'alice', name: 'Alice', defaultLevel: 'operate' });
+    const req = access.submitPairRequest({ pubkey: pubkey(10), deviceName: 'Mac', deviceClass: 'desktop' });
+
+    let hookCalls = 0;
+    let releaseHook!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseHook = r;
+    });
+    const slowHook = async () => {
+      hookCalls++;
+      await gate;
+    };
+
+    const first = access.approvePairRequest(req.id, 'alice', slowHook);
+    const second = access.approvePairRequest(req.id, 'alice', slowHook);
+    await expect(second).rejects.toThrow('already in progress');
+    expect(() => access.rejectPairRequest(req.id)).toThrow('approval is in progress');
+
+    releaseHook();
+    const approved = await first;
+    expect(approved.userId).toBe('alice');
+    expect(hookCalls).toBe(1);
+    expect(access.listPendingPairRequests()).toEqual([]);
+
+    // Failed hook releases the in-flight lock so a subsequent approval can succeed.
+    const req2 = access.submitPairRequest({ pubkey: pubkey(11), deviceName: 'RetryMac', deviceClass: 'desktop' });
+    await expect(
+      access.approvePairRequest(req2.id, 'alice', async () => {
+        throw new Error('transient');
+      }),
+    ).rejects.toThrow('transient');
+    const retried = await access.approvePairRequest(req2.id, 'alice');
+    expect(retried.requestId).toBe(req2.id);
+  });
+
+  test('approve on a read-only newer database fails before invoking onPairApproved hook', async () => {
+    const dbPath = join(temp(), 'pair-ro.db');
+    const writable = Access.open(dbPath);
+    writable.createUser({ id: 'alice', name: 'Alice', defaultLevel: 'operate' });
+    const req = writable.submitPairRequest({ pubkey: pubkey(20), deviceName: 'Box', deviceClass: 'desktop' });
+
+    const db = openShared(dbPath);
+    db.run(`UPDATE store_features SET version = 9 WHERE feature = 'access'`);
+    db.close();
+
+    let hookCalls = 0;
+    const ro = Access.open(dbPath, {
+      onPairApproved: () => {
+        hookCalls++;
+      },
+    });
+    expect(ro.readOnly).toBe(true);
+    await expect(ro.approvePairRequest(req.id, 'alice')).rejects.toThrow('read-only');
+    expect(hookCalls).toBe(0);
+    expect(ro.listPendingPairRequests()).toHaveLength(1);
+  });
 });
 
 describe('loadGrants & SQLite migrations', () => {

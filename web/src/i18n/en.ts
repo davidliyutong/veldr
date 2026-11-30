@@ -1158,6 +1158,7 @@ export const en = {
   'access.error.limit_exceeded': 'Maximum number of entries reached.',
   'access.error.pair_requests_full': 'Pending pairing request queue is full (16 max).',
   'access.error.database_read_only': 'The access database is read-only.',
+  'access.error.conflict': 'An operation on this item is already in progress.',
   'access.error.failed': 'Request failed.',
   ...filesEn,
   ...gitEn,

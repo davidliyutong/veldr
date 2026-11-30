@@ -105,6 +105,8 @@ export class Access {
   private resourceTags = new Map<string, ResourceTag[]>();
   /** Map from request id -> PendingPairRequest. */
   private pairRequests = new Map<string, PendingPairRequest>();
+  /** In-flight pairing request approvals, preventing concurrent double-approval races. */
+  private readonly approving = new Set<string>();
   private readonly listeners = new Set<(ev: AccessChangeEvent) => void>();
 
   constructor(grants: readonly Grant[] = DEFAULT_GRANTS, opts: AccessOptions = {}) {
@@ -609,13 +611,20 @@ export class Access {
   /** Approves pending pairing request id and binds it to userId. Invokes
    * onApproved (or the instance's onPairApproved hook for paired_devices)
    * before deleting the pending entry so a failed registration preserves the
-   * pending request. */
+   * pending request. Refuses read-only databases before invoking hooks and
+   * rejects concurrent duplicate approvals for the same request id. */
   async approvePairRequest(id: string, userId: string, onApproved?: OnPairApproved): Promise<ApprovedPairDevice> {
+    if (this.readOnly) {
+      throw new Fail('database_read_only', 409, 'access database was migrated by a newer version and is read-only');
+    }
     const now = this.now();
     this.pruneExpiredPairRequests();
     const req = this.pairRequests.get(id);
     if (!req || req.expiresAt <= now) {
       throw new Fail('not_found', 404, `pending pairing request ${id} not found or expired`);
+    }
+    if (this.approving.has(req.id)) {
+      throw new Fail('conflict', 409, `pairing request ${req.id} approval is already in progress`);
     }
     const uid = userId.trim();
     if (!validUserId(uid)) throw new Fail('invalid', 400, 'invalid user id');
@@ -631,18 +640,26 @@ export class Access {
       userId: uid,
       approvedAt: now,
     };
-    const hook = onApproved ?? this.onPairApproved;
-    if (hook) await hook(approved);
+    this.approving.add(req.id);
+    try {
+      const hook = onApproved ?? this.onPairApproved;
+      if (hook) await hook(approved);
 
-    if (this.store) this.store.deletePendingPairRequest(req.id);
-    this.pairRequests.delete(req.id);
-    this.emit('pair_request');
-    return approved;
+      if (this.store) this.store.deletePendingPairRequest(req.id);
+      this.pairRequests.delete(req.id);
+      this.emit('pair_request');
+      return approved;
+    } finally {
+      this.approving.delete(req.id);
+    }
   }
 
   /** Rejects and removes a pending pairing request. */
   rejectPairRequest(id: string): void {
     this.pruneExpiredPairRequests();
+    if (this.approving.has(id)) {
+      throw new Fail('conflict', 409, `pairing request ${id} approval is in progress`);
+    }
     if (!this.pairRequests.has(id)) {
       throw new Fail('not_found', 404, `pending pairing request ${id} not found or expired`);
     }
