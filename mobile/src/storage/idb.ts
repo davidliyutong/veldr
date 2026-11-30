@@ -1,0 +1,375 @@
+// IndexedDB storage with strict `(accountId, hubId)` namespace isolation (PLAN.md §8.4).
+//
+// Stores:
+//   - `device_keys`: non-extractable Web Crypto key bundles per account
+//   - `push_keys`:   non-extractable HPKE push private keys per `(accountId, hubId)` (read by Service Worker!)
+//   - `pairings`:    paired Hub records with pinned Hub static public key, scoped by `(accountId, hubId)`
+//   - `sessions`:    active session lease & uncertain-action queue, scoped by `(accountId, hubId)`
+//   - `ui_state`:    inbox seen markers, selected chat/terminal & drafts, scoped by `(accountId, hubId)`
+//
+// Zero DOM-only dependencies so both the main PWA and Service Worker (`sw.ts`)
+// open and read the exact same IndexedDB stores cleanly.
+
+import { MOBILE_IDB_NAME } from '../brand.ts';
+import type { HpkePushKeyRecord, MobileDeviceKeyBundle } from './keys.ts';
+
+export const IDB_VERSION = 1;
+
+export type StoreName = 'device_keys' | 'push_keys' | 'pairings' | 'sessions' | 'ui_state';
+
+const ALL_STORES: readonly StoreName[] = ['device_keys', 'push_keys', 'pairings', 'sessions', 'ui_state'];
+
+export interface DirectEndpointRecord {
+  readonly kind: 'wss' | 'rtc' | 'lan';
+  readonly url?: string;
+  readonly certPin?: string;
+  readonly priority: number;
+}
+
+/** Paired Hub record strictly scoped to `(accountId, hubId)`. */
+export interface HubPairingRecord {
+  readonly nsKey: string;
+  readonly accountId: string;
+  readonly hubId: string;
+  readonly hubName: string;
+  /** Pinned 32-byte Hub static X25519 public key (base64url) captured from QR pairing. */
+  readonly hubPubkey: string;
+  readonly deviceId: string;
+  readonly deviceName: string;
+  readonly directEndpoints: readonly DirectEndpointRecord[];
+  readonly pushRoutingId: string | null;
+  readonly pushPubkey: string | null;
+  readonly pairedAt: number;
+  readonly revoked: boolean;
+}
+
+export interface UncertainActionRecord {
+  readonly id: string;
+  readonly kind: 'approval' | 'chat' | 'terminal';
+  readonly targetId: string;
+  readonly summary: string;
+  readonly payload: Record<string, unknown>;
+  readonly sentAt: number;
+  readonly disconnectedAt: number;
+}
+
+/** Active session lease & reconnect safety state strictly scoped to `(accountId, hubId)`. */
+export interface IsolatedSessionRecord {
+  readonly nsKey: string;
+  readonly accountId: string;
+  readonly hubId: string;
+  readonly leaseId: string | null;
+  readonly leaseToken: string | null;
+  readonly leaseExpiresAt: number | null;
+  readonly lastTransportKind: 'rtc' | 'wss' | null;
+  readonly lastConnectedAt: number | null;
+  /** Actions whose outcome became unknown on disconnect — NEVER auto-resent on reconnect. */
+  readonly uncertainActions: readonly UncertainActionRecord[];
+}
+
+/** UI workspace state strictly scoped to `(accountId, hubId)`. */
+export interface IsolatedUiStateRecord {
+  readonly nsKey: string;
+  readonly accountId: string;
+  readonly hubId: string;
+  readonly activeTab: 'inbox' | 'chat' | 'terminal' | 'hubs';
+  readonly selectedChatId: string | null;
+  readonly selectedTerminalId: string | null;
+  readonly chatDrafts: Readonly<Record<string, string>>;
+  readonly seenEventIds: readonly string[];
+  readonly updatedAt: number;
+}
+
+/**
+ * Collision-free, length-prefixed composite key for `(accountId, hubId)`.
+ * Guarantees that `("a|b", "c")` and `("a", "b|c")` ALWAYS produce distinct keys.
+ */
+export function encodeNamespaceKey(accountId: string, hubId: string): string {
+  const acc = accountId.trim();
+  const hub = hubId.trim();
+  if (!acc || !hub) {
+    throw new Error('accountId and hubId must be non-empty for namespace isolation');
+  }
+  return `${acc.length}:${acc}|${hub.length}:${hub}`;
+}
+
+/** Low-level key-value store abstraction implemented by both real IndexedDB and in-memory test driver. */
+export interface MobileIdbDriver {
+  get<T>(store: StoreName, key: string): Promise<T | undefined>;
+  put<T>(store: StoreName, key: string, value: T): Promise<void>;
+  delete(store: StoreName, key: string): Promise<void>;
+  getAll<T>(store: StoreName): Promise<T[]>;
+  clear(store: StoreName): Promise<void>;
+  close(): void;
+}
+
+/** Real browser & Service Worker IndexedDB driver (stores non-extractable CryptoKeys natively). */
+export class BrowserIndexedDbDriver implements MobileIdbDriver {
+  private readonly dbName: string;
+  private dbPromise: Promise<IDBDatabase> | null = null;
+
+  constructor(dbName: string = MOBILE_IDB_NAME) {
+    this.dbName = dbName;
+  }
+
+  private open(): Promise<IDBDatabase> {
+    if (this.dbPromise) return this.dbPromise;
+    if (typeof indexedDB === 'undefined') {
+      return Promise.reject(new Error('IndexedDB is unavailable in this environment'));
+    }
+    this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(this.dbName, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        for (const name of ALL_STORES) {
+          if (!db.objectStoreNames.contains(name)) {
+            db.createObjectStore(name);
+          }
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        this.dbPromise = null;
+        reject(req.error ?? new Error('Failed to open IndexedDB'));
+      };
+    });
+    return this.dbPromise;
+  }
+
+  async get<T>(store: StoreName, key: string): Promise<T | undefined> {
+    const db = await this.open();
+    return new Promise<T | undefined>((resolve, reject) => {
+      const tx = db.transaction(store, 'readonly');
+      const req = tx.objectStore(store).get(key);
+      req.onsuccess = () => resolve(req.result as T | undefined);
+      req.onerror = () => reject(req.error ?? new Error(`IDB get failed on ${store}`));
+    });
+  }
+
+  async put<T>(store: StoreName, key: string, value: T): Promise<void> {
+    const db = await this.open();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      tx.objectStore(store).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error(`IDB put failed on ${store}`));
+      tx.onabort = () => reject(tx.error ?? new Error(`IDB put aborted on ${store}`));
+    });
+  }
+
+  async delete(store: StoreName, key: string): Promise<void> {
+    const db = await this.open();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      tx.objectStore(store).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error(`IDB delete failed on ${store}`));
+    });
+  }
+
+  async getAll<T>(store: StoreName): Promise<T[]> {
+    const db = await this.open();
+    return new Promise<T[]>((resolve, reject) => {
+      const tx = db.transaction(store, 'readonly');
+      const req = tx.objectStore(store).getAll();
+      req.onsuccess = () => resolve((req.result as T[]) ?? []);
+      req.onerror = () => reject(req.error ?? new Error(`IDB getAll failed on ${store}`));
+    });
+  }
+
+  async clear(store: StoreName): Promise<void> {
+    const db = await this.open();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      tx.objectStore(store).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error(`IDB clear failed on ${store}`));
+    });
+  }
+
+  close(): void {
+    if (!this.dbPromise) return;
+    const p = this.dbPromise;
+    this.dbPromise = null;
+    void p.then((db) => db.close()).catch(() => {});
+  }
+}
+
+/**
+ * In-memory IndexedDB-compatible driver for tests and fallback environments.
+ * Preserves live non-extractable `CryptoKey` handles just like IndexedDB structured cloning.
+ */
+export class MemoryIndexedDbDriver implements MobileIdbDriver {
+  private readonly stores = new Map<StoreName, Map<string, unknown>>(ALL_STORES.map((s) => [s, new Map()]));
+
+  async get<T>(store: StoreName, key: string): Promise<T | undefined> {
+    return this.stores.get(store)?.get(key) as T | undefined;
+  }
+
+  async put<T>(store: StoreName, key: string, value: T): Promise<void> {
+    this.stores.get(store)!.set(key, value);
+  }
+
+  async delete(store: StoreName, key: string): Promise<void> {
+    this.stores.get(store)!.delete(key);
+  }
+
+  async getAll<T>(store: StoreName): Promise<T[]> {
+    return [...(this.stores.get(store)?.values() ?? [])] as T[];
+  }
+
+  async clear(store: StoreName): Promise<void> {
+    this.stores.get(store)!.clear();
+  }
+
+  close(): void {
+    // No-op for memory driver.
+  }
+}
+
+/**
+ * High-level Mobile vault & state store enforcing strict `(accountId, hubId)`
+ * isolation across pairings, sessions, UI state, and non-extractable keys.
+ */
+export class MobileNamespaceStore {
+  private readonly driver: MobileIdbDriver;
+
+  constructor(driver?: MobileIdbDriver) {
+    this.driver = driver ?? (typeof indexedDB !== 'undefined' ? new BrowserIndexedDbDriver() : new MemoryIndexedDbDriver());
+  }
+
+  // ---- Per-account non-extractable device keys ----
+
+  async getDeviceKeys(accountId: string): Promise<MobileDeviceKeyBundle | undefined> {
+    return this.driver.get<MobileDeviceKeyBundle>('device_keys', accountId.trim());
+  }
+
+  async saveDeviceKeys(bundle: MobileDeviceKeyBundle): Promise<void> {
+    if (bundle.noisePrivateKey.extractable || bundle.signingPrivateKey.extractable || bundle.pushPrivateKey.extractable) {
+      throw new Error('Refusing to persist extractable private CryptoKey');
+    }
+    await this.driver.put('device_keys', bundle.accountId.trim(), bundle);
+  }
+
+  // ---- Scoped non-extractable HPKE push keys (accessible from Service Worker) ----
+
+  async savePushKey(record: HpkePushKeyRecord): Promise<void> {
+    if (record.privateKey.extractable) {
+      throw new Error('Refusing to persist extractable HPKE push private CryptoKey');
+    }
+    const key = encodeNamespaceKey(record.accountId, record.hubId);
+    await this.driver.put('push_keys', key, record);
+  }
+
+  async getPushKey(accountId: string, hubId: string): Promise<HpkePushKeyRecord | undefined> {
+    return this.driver.get<HpkePushKeyRecord>('push_keys', encodeNamespaceKey(accountId, hubId));
+  }
+
+  /** Lists all stored non-extractable HPKE push keys (used by Service Worker on incoming push). */
+  async listAllPushKeys(): Promise<HpkePushKeyRecord[]> {
+    const scoped = await this.driver.getAll<HpkePushKeyRecord>('push_keys');
+    const bundles = await this.driver.getAll<MobileDeviceKeyBundle>('device_keys');
+    const seen = new Set(scoped.map((k) => k.publicKeyB64Url));
+    const combined: HpkePushKeyRecord[] = [...scoped];
+    for (const b of bundles) {
+      if (!seen.has(b.pushPublicKeyB64Url)) {
+        combined.push({
+          id: `acct:${b.accountId}`,
+          accountId: b.accountId,
+          hubId: '*',
+          privateKey: b.pushPrivateKey,
+          publicKeyRaw: b.pushPublicKeyRaw,
+          publicKeyB64Url: b.pushPublicKeyB64Url,
+          createdAt: b.createdAt,
+        });
+      }
+    }
+    return combined;
+  }
+
+  // ---- Pairings isolated by (accountId, hubId) ----
+
+  async savePairing(record: Omit<HubPairingRecord, 'nsKey'>): Promise<HubPairingRecord> {
+    const nsKey = encodeNamespaceKey(record.accountId, record.hubId);
+    const full: HubPairingRecord = { ...record, nsKey };
+    await this.driver.put('pairings', nsKey, full);
+    return full;
+  }
+
+  async getPairing(accountId: string, hubId: string): Promise<HubPairingRecord | undefined> {
+    const rec = await this.driver.get<HubPairingRecord>('pairings', encodeNamespaceKey(accountId, hubId));
+    if (!rec || rec.accountId !== accountId || rec.hubId !== hubId) return undefined;
+    return rec;
+  }
+
+  async listPairingsForAccount(accountId: string): Promise<HubPairingRecord[]> {
+    const all = await this.driver.getAll<HubPairingRecord>('pairings');
+    return all.filter((p) => p.accountId === accountId).sort((a, b) => b.pairedAt - a.pairedAt);
+  }
+
+  // ---- Sessions isolated by (accountId, hubId) ----
+
+  async saveSession(record: Omit<IsolatedSessionRecord, 'nsKey'>): Promise<IsolatedSessionRecord> {
+    const nsKey = encodeNamespaceKey(record.accountId, record.hubId);
+    const full: IsolatedSessionRecord = { ...record, nsKey };
+    await this.driver.put('sessions', nsKey, full);
+    return full;
+  }
+
+  async getSession(accountId: string, hubId: string): Promise<IsolatedSessionRecord | undefined> {
+    const rec = await this.driver.get<IsolatedSessionRecord>('sessions', encodeNamespaceKey(accountId, hubId));
+    if (!rec || rec.accountId !== accountId || rec.hubId !== hubId) return undefined;
+    return rec;
+  }
+
+  // ---- UI state isolated by (accountId, hubId) ----
+
+  async saveUiState(record: Omit<IsolatedUiStateRecord, 'nsKey'>): Promise<IsolatedUiStateRecord> {
+    const nsKey = encodeNamespaceKey(record.accountId, record.hubId);
+    const full: IsolatedUiStateRecord = { ...record, nsKey };
+    await this.driver.put('ui_state', nsKey, full);
+    return full;
+  }
+
+  async getUiState(accountId: string, hubId: string): Promise<IsolatedUiStateRecord | undefined> {
+    const rec = await this.driver.get<IsolatedUiStateRecord>('ui_state', encodeNamespaceKey(accountId, hubId));
+    if (!rec || rec.accountId !== accountId || rec.hubId !== hubId) return undefined;
+    return rec;
+  }
+
+  // ---- Namespace & Account Purge ----
+
+  /** Deletes all pairing, session, push-key, and UI state for one `(accountId, hubId)` namespace. */
+  async purgeHubNamespace(accountId: string, hubId: string): Promise<void> {
+    const nsKey = encodeNamespaceKey(accountId, hubId);
+    await Promise.all([
+      this.driver.delete('pairings', nsKey),
+      this.driver.delete('sessions', nsKey),
+      this.driver.delete('ui_state', nsKey),
+      this.driver.delete('push_keys', nsKey),
+    ]);
+  }
+
+  /** Deletes all local data belonging to `accountId` without touching any other account's namespaces. */
+  async purgeAccount(accountId: string): Promise<void> {
+    const [pairings, sessions, uiStates, pushKeys] = await Promise.all([
+      this.driver.getAll<HubPairingRecord>('pairings'),
+      this.driver.getAll<IsolatedSessionRecord>('sessions'),
+      this.driver.getAll<IsolatedUiStateRecord>('ui_state'),
+      this.driver.getAll<HpkePushKeyRecord>('push_keys'),
+    ]);
+    await Promise.all([
+      this.driver.delete('device_keys', accountId.trim()),
+      ...pairings.filter((p) => p.accountId === accountId).map((p) => this.driver.delete('pairings', p.nsKey)),
+      ...sessions.filter((s) => s.accountId === accountId).map((s) => this.driver.delete('sessions', s.nsKey)),
+      ...uiStates.filter((u) => u.accountId === accountId).map((u) => this.driver.delete('ui_state', u.nsKey)),
+      ...pushKeys
+        .filter((k) => k.accountId === accountId)
+        .map((k) => this.driver.delete('push_keys', encodeNamespaceKey(k.accountId, k.hubId))),
+    ]);
+  }
+
+  close(): void {
+    this.driver.close();
+  }
+}

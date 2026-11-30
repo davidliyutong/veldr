@@ -1,0 +1,501 @@
+// Browser RTCPeerConnection L0 Transport adapter (PLAN.md §6.2, §8.3, §8.4).
+//
+// Features:
+//   - Creates 3 ordered, reliable DataChannels matching hublink lanes (`control`, `events`, `bulk`).
+//   - Exchanges SDP offer/answer and trickle ICE candidates through the Cloud Worker
+//     signaling WebSocket (`/v1/signal/:hubId?ticket=...`) with short-lived TURN credentials.
+//   - Maintains the <=5-minute Cloud discovery session lease (`POST /v1/leases/:id/renew`)
+//     and immediately tears down the WebRTC transport if the device or lease is revoked.
+//   - Handles per-lane backpressure via DataChannel `bufferedAmount` & `bufferedamountlow`.
+//   - Supports in-process ICE restart (`iceRestart()`) without resetting Noise or upper sessions.
+
+import { CloudApiError, type CloudSessionLease, type MobileCloudClient } from '../auth/cloudClient.ts';
+import { LANE_CLASSES, MIN_MAX_MESSAGE, MobileTransportError, type Lane, type LaneClass, type Transport } from './transport.ts';
+import type { BrowserWebSocketLike, WebSocketFactory } from './wss.ts';
+
+/** Hard upper bound for cloud-discovered session lease TTL (PLAN.md §8.3). */
+export const MAX_LEASE_TTL_MS = 5 * 60_000;
+
+export interface BrowserDataChannelLike {
+  readonly label: string;
+  readonly readyState: string;
+  readonly bufferedAmount: number;
+  bufferedAmountLowThreshold: number;
+  binaryType: string;
+  onopen: ((ev: unknown) => void) | null;
+  onclose: ((ev: unknown) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onbufferedamountlow: ((ev: unknown) => void) | null;
+  send(data: ArrayBuffer | ArrayBufferView): void;
+  close(): void;
+}
+
+export interface BrowserPeerConnectionLike {
+  readonly connectionState?: string;
+  readonly iceConnectionState?: string;
+  readonly sctp?: { readonly maxMessageSize?: number } | null;
+  onicecandidate: ((ev: { candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null } | null }) => void) | null;
+  onconnectionstatechange: ((ev: unknown) => void) | null;
+  oniceconnectionstatechange: ((ev: unknown) => void) | null;
+  createDataChannel(label: string, init?: { ordered?: boolean }): BrowserDataChannelLike;
+  createOffer(options?: { iceRestart?: boolean }): Promise<{ type?: string; sdp?: string }>;
+  setLocalDescription(desc: { type: string; sdp?: string }): Promise<void>;
+  setRemoteDescription(desc: { type: string; sdp?: string }): Promise<void>;
+  addIceCandidate(candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }): Promise<void>;
+  close(): void;
+}
+
+export type PeerConnectionFactory = (config: {
+  iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+}) => BrowserPeerConnectionLike;
+
+export interface BrowserWebRtcConnectOptions {
+  readonly cloud: MobileCloudClient;
+  readonly hubId: string;
+  readonly deviceId: string;
+  readonly sessionId?: string;
+  readonly requirePairing?: boolean;
+  readonly leaseTtlMs?: number;
+  readonly leaseRenewRatio?: number;
+  readonly connectTimeoutMs?: number;
+  readonly highWaterMark?: number;
+  readonly lowWaterMark?: number;
+  readonly stunUrls?: readonly string[];
+  readonly createPeerConnection?: PeerConnectionFactory;
+  readonly createWebSocket?: WebSocketFactory;
+  readonly onLeaseRenewed?: (lease: CloudSessionLease) => void;
+  readonly onRevoked?: (reason: string) => void;
+}
+
+export interface BrowserWebRtcTransport extends Transport {
+  readonly kind: 'rtc';
+  readonly sessionId: string;
+  readonly leaseId: string | null;
+  readonly leaseExpiresAt: number | null;
+  readonly leaseRenewedCount: number;
+  /** Triggers an in-place ICE restart without closing the L0 Transport or resetting Noise IK. */
+  iceRestart(): Promise<void>;
+  /** Forces an immediate session lease renewal check against Cloud. */
+  renewLeaseNow(): Promise<CloudSessionLease | null>;
+}
+
+const DEFAULT_HIGH_WATER = 512 * 1024;
+const DEFAULT_LOW_WATER = 128 * 1024;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const WS_OPEN = 1;
+
+function randomSessionId(): string {
+  const bytes = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = '';
+  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+  return `rtc_${hex}`;
+}
+
+function defaultPeerConnectionFactory(config: {
+  iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+}): BrowserPeerConnectionLike {
+  if (typeof RTCPeerConnection === 'undefined') {
+    throw new MobileTransportError('webrtc_unavailable', 'Browser RTCPeerConnection is unavailable');
+  }
+  return new RTCPeerConnection(config as RTCConfiguration) as unknown as BrowserPeerConnectionLike;
+}
+
+function defaultWebSocketFactory(url: string): BrowserWebSocketLike {
+  if (typeof WebSocket === 'undefined') {
+    throw new MobileTransportError('ws_unavailable', 'Browser WebSocket API is unavailable');
+  }
+  return new WebSocket(url) as unknown as BrowserWebSocketLike;
+}
+
+/**
+ * Opens a browser WebRTC L0 Transport (`kind: 'rtc'`) with 3 ordered DataChannels
+ * (`control`, `events`, `bulk`) signaled via Cloud Worker DO + automatic <=5-minute
+ * session lease renewal.
+ */
+export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOptions): Promise<BrowserWebRtcTransport> {
+  const requestedLeaseTtl = Math.min(opts.leaseTtlMs ?? MAX_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
+  const ticketRes = await opts.cloud.issueClientSignalingTicket({
+    hubId: opts.hubId,
+    deviceId: opts.deviceId,
+    requirePairing: opts.requirePairing,
+    leaseTtlMs: requestedLeaseTtl,
+  });
+
+  const sessionId = opts.sessionId ?? randomSessionId();
+  const signalUrl = opts.cloud.signalingWebSocketUrl(opts.hubId, ticketRes.ticket);
+  const highWater = Math.max(MIN_MAX_MESSAGE, opts.highWaterMark ?? DEFAULT_HIGH_WATER);
+  const lowWater = Math.min(highWater >> 1, opts.lowWaterMark ?? DEFAULT_LOW_WATER);
+  const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const renewRatio = Math.max(0.2, Math.min(0.85, opts.leaseRenewRatio ?? 0.6));
+
+  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [];
+  if (opts.stunUrls?.length) {
+    iceServers.push({ urls: [...opts.stunUrls] });
+  }
+  if (ticketRes.turn.urls.length > 0) {
+    iceServers.push({
+      urls: [...ticketRes.turn.urls],
+      username: ticketRes.turn.username,
+      credential: ticketRes.turn.credential,
+    });
+  }
+
+  const pc = (opts.createPeerConnection ?? defaultPeerConnectionFactory)({ iceServers });
+  const ws = (opts.createWebSocket ?? defaultWebSocketFactory)(signalUrl);
+
+  let closed = false;
+  let allLanesReady = false;
+  let leaseId: string | null = ticketRes.lease?.lease.id ?? null;
+  const leaseToken: string | null = ticketRes.lease?.leaseToken ?? null;
+  let leaseExpiresAt: number | null = ticketRes.lease?.lease.expiresAt ?? null;
+  let leaseTtlMs: number = Math.min(ticketRes.lease?.ttlMs ?? requestedLeaseTtl, MAX_LEASE_TTL_MS);
+  let leaseRenewedCount = ticketRes.lease?.lease.renewedCount ?? 0;
+  let leaseTimer: ReturnType<typeof setTimeout> | null = null;
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const closeListeners = new Set<(reason: string) => void>();
+  const channels = {} as Record<LaneClass, BrowserDataChannelLike>;
+  const lanes = {} as Record<LaneClass, Lane>;
+  const openSet = new Set<LaneClass>();
+
+  const clearTimers = () => {
+    if (leaseTimer !== null) {
+      clearTimeout(leaseTimer);
+      leaseTimer = null;
+    }
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
+
+  let rejectConnect: ((err: Error) => void) | null = null;
+  let resolveConnect: ((t: BrowserWebRtcTransport) => void) | null = null;
+
+  const tearDown = (reason: string, notifyRevoked = false) => {
+    if (closed) return;
+    closed = true;
+    clearTimers();
+    for (const laneName of LANE_CLASSES) {
+      try {
+        channels[laneName]?.close();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      pc.close();
+    } catch {
+      // ignore
+    }
+    try {
+      ws.close(1000, reason.slice(0, 120));
+    } catch {
+      // ignore
+    }
+    if (notifyRevoked) {
+      opts.onRevoked?.(reason);
+    }
+    if (!allLanesReady && rejectConnect) {
+      const rej = rejectConnect;
+      rejectConnect = null;
+      resolveConnect = null;
+      rej(new MobileTransportError(notifyRevoked ? 'device_revoked' : 'rtc_connect_failed', reason));
+      return;
+    }
+    const list = [...closeListeners];
+    closeListeners.clear();
+    for (const fn of list) fn(reason);
+  };
+
+  const sendSignal = (payload: Record<string, unknown>) => {
+    if (closed || ws.readyState !== WS_OPEN) return;
+    ws.send(JSON.stringify(payload));
+  };
+
+  const renewLeaseNow = async (): Promise<CloudSessionLease | null> => {
+    if (closed || !leaseId || !leaseToken) return null;
+    try {
+      const renewed = await opts.cloud.renewSessionLease(leaseId, leaseToken, leaseTtlMs);
+      if (closed) return null;
+      leaseExpiresAt = renewed.lease.expiresAt;
+      leaseTtlMs = Math.min(renewed.ttlMs, MAX_LEASE_TTL_MS);
+      leaseRenewedCount = renewed.lease.renewedCount;
+      opts.onLeaseRenewed?.(renewed.lease);
+      scheduleLeaseRenewal();
+      return renewed.lease;
+    } catch (err) {
+      if (
+        err instanceof CloudApiError &&
+        (err.code === 'device_revoked' ||
+          err.code === 'lease_revoked' ||
+          err.code === 'lease_expired' ||
+          err.code === 'pairing_revoked' ||
+          err.code === 'account_disabled' ||
+          err.status === 403 ||
+          err.status === 410)
+      ) {
+        tearDown(err.code, true);
+        return null;
+      }
+      // Transient error: if past expiry, tear down; otherwise retry shortly.
+      if (leaseExpiresAt !== null && Date.now() >= leaseExpiresAt) {
+        tearDown('lease_expired', true);
+        return null;
+      }
+      if (!closed) {
+        leaseTimer = setTimeout(() => {
+          void renewLeaseNow();
+        }, 5_000);
+      }
+      return null;
+    }
+  };
+
+  const scheduleLeaseRenewal = () => {
+    if (closed || !leaseId || !leaseToken) return;
+    if (leaseTimer !== null) clearTimeout(leaseTimer);
+    const delayMs = Math.max(1_000, Math.min(Math.floor(leaseTtlMs * renewRatio), MAX_LEASE_TTL_MS - 10_000));
+    leaseTimer = setTimeout(() => {
+      void renewLeaseNow();
+    }, delayMs);
+  };
+
+  const getMaxMessage = (): number => {
+    const sctpMax = pc.sctp?.maxMessageSize;
+    if (typeof sctpMax === 'number' && Number.isFinite(sctpMax) && sctpMax >= MIN_MAX_MESSAGE) {
+      return Math.floor(sctpMax);
+    }
+    return MIN_MAX_MESSAGE;
+  };
+
+  // Create the 3 ordered, reliable hublink DataChannels (`control`, `events`, `bulk`).
+  for (const laneName of LANE_CLASSES) {
+    const dc = pc.createDataChannel(laneName, { ordered: true });
+    dc.binaryType = 'arraybuffer';
+    dc.bufferedAmountLowThreshold = lowWater;
+    channels[laneName] = dc;
+
+    let receiver: ((msg: Uint8Array) => void) | null = null;
+    const preQueue: Uint8Array[] = [];
+    const drainListeners = new Set<() => void>();
+    let paused = false;
+
+    dc.onbufferedamountlow = () => {
+      if (closed || !paused) return;
+      paused = false;
+      for (const fn of [...drainListeners]) fn();
+    };
+
+    dc.onmessage = (ev) => {
+      if (closed) return;
+      let bytes: Uint8Array;
+      if (ev.data instanceof ArrayBuffer) {
+        bytes = new Uint8Array(ev.data);
+      } else if (ArrayBuffer.isView(ev.data)) {
+        bytes = new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength).slice();
+      } else {
+        tearDown(`non_binary_frame_on_${laneName}`);
+        return;
+      }
+      if (receiver) receiver(bytes);
+      else preQueue.push(bytes);
+    };
+
+    dc.onopen = () => {
+      if (closed) return;
+      openSet.add(laneName);
+      if (openSet.size === LANE_CLASSES.length && !allLanesReady) {
+        allLanesReady = true;
+        if (connectTimer !== null) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        scheduleLeaseRenewal();
+        if (resolveConnect) {
+          const res = resolveConnect;
+          resolveConnect = null;
+          rejectConnect = null;
+          res(transport);
+        }
+      }
+    };
+
+    dc.onclose = () => {
+      if (!closed) tearDown(`datachannel_${laneName}_closed`);
+    };
+
+    dc.onerror = () => {
+      if (!closed) tearDown(`datachannel_${laneName}_error`);
+    };
+
+    lanes[laneName] = {
+      send(msg: Uint8Array): boolean {
+        if (closed || dc.readyState !== 'open') return false;
+        const limit = getMaxMessage();
+        if (msg.byteLength > limit) {
+          throw new MobileTransportError('message_too_large', `Message ${msg.byteLength} exceeds maxMessage ${limit}`);
+        }
+        dc.send(msg);
+        if (dc.bufferedAmount >= highWater) {
+          paused = true;
+          return false;
+        }
+        return true;
+      },
+      onDrain(fn) {
+        drainListeners.add(fn);
+      },
+      onMessage(fn) {
+        receiver = fn;
+        while (!closed && preQueue.length > 0 && receiver) {
+          receiver(preQueue.shift()!);
+        }
+      },
+    };
+  }
+
+  pc.onicecandidate = (ev) => {
+    if (closed || !ev.candidate) return;
+    sendSignal({
+      type: 'ice',
+      sessionId,
+      candidate: ev.candidate.candidate,
+      sdpMid: ev.candidate.sdpMid ?? null,
+      sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
+    });
+  };
+
+  pc.onconnectionstatechange = () => {
+    const state = pc.connectionState;
+    if (state === 'failed' || state === 'closed') {
+      tearDown(`rtc_connection_${state}`);
+    }
+  };
+
+  const iceRestart = async (): Promise<void> => {
+    if (closed) throw new MobileTransportError('session_closed', 'Cannot ICE-restart a closed WebRTC transport');
+    sendSignal({ type: 'ice_restart', sessionId });
+    const offer = await pc.createOffer({ iceRestart: true });
+    if (!offer.sdp) throw new MobileTransportError('rtc_offer_failed', 'ICE restart offer missing SDP');
+    await pc.setLocalDescription({ type: 'offer', sdp: offer.sdp });
+    sendSignal({ type: 'offer', sessionId, sdp: offer.sdp });
+  };
+
+  const transport: BrowserWebRtcTransport = {
+    kind: 'rtc',
+    sessionId,
+    get maxMessage() {
+      return getMaxMessage();
+    },
+    get leaseId() {
+      return leaseId;
+    },
+    get leaseExpiresAt() {
+      return leaseExpiresAt;
+    },
+    get leaseRenewedCount() {
+      return leaseRenewedCount;
+    },
+    lanes,
+    iceRestart,
+    renewLeaseNow,
+    close(reason = 'closed') {
+      tearDown(reason);
+    },
+    onClose(fn) {
+      if (closed) {
+        queueMicrotask(() => fn('closed'));
+        return;
+      }
+      closeListeners.add(fn);
+    },
+  };
+
+  let offerSent = false;
+  const sendInitialOffer = async () => {
+    if (offerSent || closed) return;
+    offerSent = true;
+    try {
+      const offer = await pc.createOffer();
+      if (!offer.sdp) throw new Error('Offer missing SDP');
+      await pc.setLocalDescription({ type: 'offer', sdp: offer.sdp });
+      sendSignal({ type: 'offer', sessionId, sdp: offer.sdp });
+    } catch (err) {
+      tearDown(`offer_failed:${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  ws.onopen = () => {
+    if (!closed) void sendInitialOffer();
+  };
+
+  ws.onmessage = (ev) => {
+    if (closed || typeof ev.data !== 'string') return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(ev.data) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'welcome') {
+      void sendInitialOffer();
+      return;
+    }
+
+    if (msg.type === 'revoked') {
+      tearDown(typeof msg.reason === 'string' ? msg.reason : 'device_revoked', true);
+      return;
+    }
+
+    if (msg.type === 'answer' && msg.sessionId === sessionId && typeof msg.sdp === 'string') {
+      void pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch((err) => {
+        tearDown(`set_remote_answer_failed:${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+
+    if (msg.type === 'ice' && msg.sessionId === sessionId && typeof msg.candidate === 'string') {
+      void pc
+        .addIceCandidate({
+          candidate: msg.candidate,
+          sdpMid: typeof msg.sdpMid === 'string' ? msg.sdpMid : null,
+          sdpMLineIndex: typeof msg.sdpMLineIndex === 'number' ? msg.sdpMLineIndex : null,
+        })
+        .catch(() => {
+          // Ignore stale trickle ICE candidates.
+        });
+      return;
+    }
+
+    if (msg.type === 'error' && !allLanesReady) {
+      const code = typeof msg.code === 'string' ? msg.code : 'signaling_error';
+      tearDown(code);
+    }
+  };
+
+  ws.onerror = () => {
+    if (!allLanesReady) tearDown('signaling_ws_error');
+  };
+
+  ws.onclose = (ev) => {
+    // Once DataChannels are open, signaling socket disconnect does NOT drop the P2P link;
+    // before DataChannels open, signaling close aborts connection setup.
+    if (!allLanesReady) {
+      tearDown(ev?.reason || 'signaling_closed_before_open');
+    }
+  };
+
+  return new Promise<BrowserWebRtcTransport>((resolve, reject) => {
+    resolveConnect = resolve;
+    rejectConnect = reject;
+    if (connectTimeoutMs > 0) {
+      connectTimer = setTimeout(() => {
+        if (!allLanesReady) tearDown('rtc_connect_timeout');
+      }, connectTimeoutMs);
+    }
+  });
+}
