@@ -2,11 +2,13 @@
 // unavailable (`available: false`) with safe no-op stubs so UI code stays free
 // of platform/bridge branching.
 import { openChannel } from '../../lib/transport';
+import type { BrowserViewResult } from '../contract';
 import { SPEECH_WS_PATH, type HostPorts } from '../ports';
 
 const noop = () => {};
 const noopOff = () => noop;
 const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
+const UNAVAILABLE_BROWSER: BrowserViewResult = { ok: false, error: 'unavailable' };
 
 /** Creates a browser HostPorts instance where desktop-only ports report
  * unavailable. */
@@ -97,11 +99,46 @@ export function createBrowserHost(): HostPorts {
       available: false,
       nativeView: false,
       canTrackKeyUp: false,
+      create: () => Promise.resolve(UNAVAILABLE_BROWSER),
+      open: () => Promise.resolve(UNAVAILABLE_BROWSER),
+      place: noop,
+      navigate: () => Promise.resolve(UNAVAILABLE_BROWSER),
+      goBack: noop,
+      goForward: noop,
+      reload: noop,
+      stop: noop,
+      devtools: () => Promise.resolve(false),
+      setShortcuts: noop,
+      reparent: () => Promise.resolve(false),
+      destroy: noop,
+      closePopup: noop,
+      focus: noop,
       onOpen: noopOff,
       onKeyUp: noopOff,
+      onNavState: noopOff,
+      onPopupOpen: noopOff,
+      onPopupClosed: noopOff,
+      onViewFocus: noopOff,
+      onShortcut: noopOff,
     },
 
-    profiles: { available: false },
+    profiles: {
+      available: false,
+      canDeletePartition: false,
+      deletePartition: () => Promise.resolve(false),
+      syncProfiles: () => Promise.resolve({ ok: false, profiles: [] }),
+    },
+
+    vscode: {
+      available: false,
+      open: () => Promise.resolve(false),
+      place: noop,
+      destroy: noop,
+      focus: noop,
+      reparent: () => Promise.resolve(false),
+      onFocus: noopOff,
+    },
+
     forwards: { available: false },
   };
 }

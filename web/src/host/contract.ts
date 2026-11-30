@@ -129,6 +129,131 @@ export interface DesktopChannels {
 /** The member of the window message that carries a channel's port. */
 export const CHANNEL_PORT = 'desktopChannelPort';
 
+/** Rectangle in CSS pixels relative to the host window's viewport. */
+export interface ViewRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Error codes returned by native browser view operations. */
+export type BrowserViewError =
+  'unknown_profile' | 'deleted_profile' | 'invalid_url' | 'not_found' | 'limit_reached' | 'window_closed' | 'unavailable';
+
+export type BrowserViewResult = { ok: true } | { ok: false; error: BrowserViewError };
+
+/** Options for creating or registering a native browser WebContentsView. */
+export interface BrowserCreateOptions {
+  viewId: string;
+  url: string;
+  profile?: string;
+  isApp?: boolean;
+}
+
+/** Placement update for a native browser WebContentsView (`null` hides it). */
+export interface BrowserPlaceArgs {
+  viewId: string;
+  rect: ViewRect | null;
+}
+
+/** Navigation command for an existing native browser view. */
+export interface BrowserNavigateArgs {
+  viewId: string;
+  url: string;
+}
+
+/** Destination window for reparenting an existing WebContentsView without reload. */
+export type ReparentTarget = { window: 'main' } | { window: 'self' } | { window: 'detached'; m: string; pane: string };
+
+/** Request to move an existing WebContentsView into another app window. */
+export interface BrowserReparentArgs {
+  viewId: string;
+  target: ReparentTarget;
+}
+
+/** Load failure reported for a native browser view's main frame. */
+export interface BrowserNavError {
+  code?: number;
+  text: string;
+  url?: string;
+}
+
+/** Navigation state snapshot pushed from main process to host window. */
+export interface BrowserNavState {
+  viewId: string;
+  url: string;
+  title: string;
+  favicon: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  error?: BrowserNavError;
+}
+
+/** Popup tab opened by a browser view via window.open (inheriting opener's profile). */
+export interface BrowserPopupOpen {
+  viewId: string;
+  openerViewId: string;
+  url: string;
+  profile?: string;
+}
+
+/** Notification that a popup browser view closed itself via window.close(). */
+export interface BrowserPopupClosed {
+  viewId: string;
+  openerViewId?: string;
+}
+
+/** Focus event reported when a native browser WebContentsView receives keyboard focus. */
+export interface BrowserViewFocus {
+  viewId: string;
+}
+
+/** App shortcut intercepted in a native browser WebContentsView and forwarded to its host window. */
+export interface BrowserShortcutEvent {
+  viewId: string;
+  stroke: string;
+  key: string;
+  code: string;
+  meta: boolean;
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+}
+
+/** Result of refreshing the main process's profile partition whitelist from /api/web-apps. */
+export interface ProfileSyncResult {
+  ok: boolean;
+  profiles: string[];
+}
+
+/** Options for opening or registering an isolated-origin VS Code WebContentsView. */
+export interface VscodeOpenArgs {
+  viewId: string;
+  machineId: string;
+  folder?: string;
+  hubId?: string;
+}
+
+/** Placement update for an isolated-origin VS Code WebContentsView (`null` hides it). */
+export interface VscodePlaceArgs {
+  viewId: string;
+  rect: ViewRect | null;
+}
+
+/** Request to reparent an isolated-origin VS Code WebContentsView across windows. */
+export interface VscodeReparentArgs {
+  viewId: string;
+  target: ReparentTarget;
+}
+
+/** Focus event reported when an isolated-origin VS Code WebContentsView receives keyboard focus. */
+export interface VscodeViewFocus {
+  viewId: string;
+  machineId: string;
+}
+
 // ---- Contract parameter limits ----
 
 export const CONTRACT_LIMITS = {
@@ -159,6 +284,18 @@ export const CONTRACT_LIMITS = {
   minTabHeight: 300,
   maxTabHeight: 2160,
   maxScreenCoord: 1_000_000,
+  maxViewIdLen: 160,
+  maxProfileIdLen: 64,
+  maxProfiles: 64,
+  maxBrowserShortcuts: 64,
+  maxShortcutLen: 64,
+  maxShortcutKeyLen: 32,
+  maxNavTitleLen: 512,
+  maxFaviconLen: 49_152,
+  maxNavErrorTextLen: 512,
+  maxViewDim: 16_384,
+  maxMachineIdLen: 128,
+  maxHubIdLen: 64,
 } as const;
 
 // ---- Schema & decoder primitives ----
@@ -198,6 +335,33 @@ const HEX64_RE = /^[0-9a-f]{64}$/;
 const RELAY_RE = /^[A-Za-z0-9_-]+$/;
 const ENTRY_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const SAFE_TAB_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
+const VIEW_ID_RE = /^[A-Za-z0-9._:|/-]{1,160}$/;
+const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SHORTCUT_STROKE_RE = /^[a-z0-9+]{1,64}$/;
+const BROWSER_VIEW_ERRORS: ReadonlySet<string> = new Set([
+  'unknown_profile',
+  'deleted_profile',
+  'invalid_url',
+  'not_found',
+  'limit_reached',
+  'window_closed',
+  'unavailable',
+]);
+const BROWSER_CREATE_KEYS: ReadonlySet<string> = new Set(['viewId', 'url', 'profile', 'isApp']);
+const BROWSER_NAV_STATE_KEYS: ReadonlySet<string> = new Set([
+  'viewId',
+  'url',
+  'title',
+  'favicon',
+  'loading',
+  'canGoBack',
+  'canGoForward',
+  'error',
+]);
+const BROWSER_NAV_ERROR_KEYS: ReadonlySet<string> = new Set(['code', 'text', 'url']);
+const BROWSER_POPUP_OPEN_KEYS: ReadonlySet<string> = new Set(['viewId', 'openerViewId', 'url', 'profile']);
+const BROWSER_POPUP_CLOSED_KEYS: ReadonlySet<string> = new Set(['viewId', 'openerViewId']);
+const VSCODE_OPEN_KEYS: ReadonlySet<string> = new Set(['viewId', 'machineId', 'folder', 'hubId']);
 const NOTIFY_OPTION_KEYS: ReadonlySet<string> = new Set(['title', 'body', 'tag', 'silent', 'urgency', 'target']);
 const NOTIFY_URGENCIES: ReadonlySet<string> = new Set(['normal', 'critical', 'low']);
 const OPEN_TAB_KEYS: ReadonlySet<string> = new Set(['m', 'pane', 'x', 'y', 'width', 'height', 'title']);
@@ -636,6 +800,366 @@ const screenPointSchema: Schema<ScreenPoint> = {
   },
 };
 
+const viewIdSchema: Schema<string> = {
+  description: 'native view id',
+  limits: { maxLen: CONTRACT_LIMITS.maxViewIdLen },
+  decode(raw) {
+    return typeof raw === 'string' && VIEW_ID_RE.test(raw) ? ok(raw) : fail('invalid viewId');
+  },
+};
+
+const profileIdSchema: Schema<string> = {
+  description: 'browser profile id',
+  limits: { maxLen: CONTRACT_LIMITS.maxProfileIdLen },
+  decode(raw) {
+    return typeof raw === 'string' && PROFILE_ID_RE.test(raw) ? ok(raw) : fail('invalid profileId');
+  },
+};
+
+function decodeViewRect(raw: unknown): ViewRect | undefined {
+  if (!hasExactKeys(raw, ['x', 'y', 'width', 'height'])) return undefined;
+  const { x, y, width, height } = raw;
+  if (
+    typeof x !== 'number' ||
+    typeof y !== 'number' ||
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    Math.abs(x) > CONTRACT_LIMITS.maxScreenCoord ||
+    Math.abs(y) > CONTRACT_LIMITS.maxScreenCoord ||
+    width < 0 ||
+    width > CONTRACT_LIMITS.maxViewDim ||
+    height < 0 ||
+    height > CONTRACT_LIMITS.maxViewDim
+  ) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
+function decodeReparentTarget(raw: unknown): ReparentTarget | undefined {
+  if (!isPlainObject(raw) || typeof raw.window !== 'string') return undefined;
+  if (raw.window === 'main' || raw.window === 'self') {
+    return Object.keys(raw).length === 1 ? { window: raw.window } : undefined;
+  }
+  if (raw.window === 'detached') {
+    if (!hasExactKeys(raw, ['window', 'm', 'pane'])) return undefined;
+    if (typeof raw.m !== 'string' || !SAFE_TAB_ID_RE.test(raw.m)) return undefined;
+    if (typeof raw.pane !== 'string' || !SAFE_TAB_ID_RE.test(raw.pane)) return undefined;
+    return { window: 'detached', m: raw.m, pane: raw.pane };
+  }
+  return undefined;
+}
+
+const browserViewResultSchema: Schema<BrowserViewResult> = {
+  description: 'native browser view operation result',
+  decode(raw) {
+    if (!isPlainObject(raw) || typeof raw.ok !== 'boolean') return fail('invalid browser view result');
+    if (raw.ok) {
+      return Object.keys(raw).length === 1 ? ok({ ok: true }) : fail('unexpected keys on ok result');
+    }
+    if (hasExactKeys(raw, ['ok', 'error']) && typeof raw.error === 'string' && BROWSER_VIEW_ERRORS.has(raw.error)) {
+      return ok({ ok: false, error: raw.error as BrowserViewError });
+    }
+    return fail('invalid browser view error');
+  },
+};
+
+const browserCreateSchema: Schema<BrowserCreateOptions> = {
+  description: 'create native browser view options',
+  limits: {
+    maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen,
+    maxUrlLen: CONTRACT_LIMITS.maxWebUrlLen,
+    maxProfileIdLen: CONTRACT_LIMITS.maxProfileIdLen,
+  },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!BROWSER_CREATE_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (
+      typeof raw.url !== 'string' ||
+      raw.url.length === 0 ||
+      raw.url.length > CONTRACT_LIMITS.maxWebUrlLen ||
+      CONTROL_CHARS.test(raw.url)
+    ) {
+      return fail('invalid url');
+    }
+    const out: BrowserCreateOptions = { viewId: raw.viewId, url: raw.url };
+    if (raw.profile !== undefined && raw.profile !== '') {
+      if (typeof raw.profile !== 'string' || !PROFILE_ID_RE.test(raw.profile)) return fail('invalid profile');
+      out.profile = raw.profile;
+    }
+    if (raw.isApp !== undefined) {
+      if (typeof raw.isApp !== 'boolean') return fail('invalid isApp');
+      out.isApp = raw.isApp;
+    }
+    return ok(out);
+  },
+};
+
+const browserPlaceSchema: Schema<BrowserPlaceArgs> = {
+  description: 'native browser view placement',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen, maxViewDim: CONTRACT_LIMITS.maxViewDim, maxCoord: CONTRACT_LIMITS.maxScreenCoord },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['viewId', 'rect'])) return fail('expected {viewId, rect}');
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (raw.rect === null) return ok({ viewId: raw.viewId, rect: null });
+    const rect = decodeViewRect(raw.rect);
+    return rect ? ok({ viewId: raw.viewId, rect }) : fail('invalid rect');
+  },
+};
+
+const browserNavigateSchema: Schema<BrowserNavigateArgs> = {
+  description: 'native browser view navigate command',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen, maxUrlLen: CONTRACT_LIMITS.maxWebUrlLen },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['viewId', 'url'])) return fail('expected {viewId, url}');
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (
+      typeof raw.url !== 'string' ||
+      raw.url.length === 0 ||
+      raw.url.length > CONTRACT_LIMITS.maxWebUrlLen ||
+      CONTROL_CHARS.test(raw.url)
+    ) {
+      return fail('invalid url');
+    }
+    return ok({ viewId: raw.viewId, url: raw.url });
+  },
+};
+
+const browserShortcutsSchema: Schema<string[]> = {
+  description: 'app shortcut list forwarded from browser views',
+  limits: { maxItems: CONTRACT_LIMITS.maxBrowserShortcuts, maxItemLen: CONTRACT_LIMITS.maxShortcutLen },
+  decode(raw) {
+    if (!Array.isArray(raw)) return fail('expected array');
+    if (raw.length > CONTRACT_LIMITS.maxBrowserShortcuts) return fail(`exceeds max ${CONTRACT_LIMITS.maxBrowserShortcuts} shortcuts`);
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item !== 'string' || !SHORTCUT_STROKE_RE.test(item)) return fail('invalid shortcut stroke');
+      out.push(item);
+    }
+    return ok(out);
+  },
+};
+
+const browserReparentSchema: Schema<BrowserReparentArgs> = {
+  description: 'reparent native view to another window',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen, maxTabIdLen: CONTRACT_LIMITS.maxTabIdLen },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['viewId', 'target'])) return fail('expected {viewId, target}');
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    const target = decodeReparentTarget(raw.target);
+    return target ? ok({ viewId: raw.viewId, target }) : fail('invalid reparent target');
+  },
+};
+
+const browserNavStateSchema: Schema<BrowserNavState> = {
+  description: 'native browser view navigation state event',
+  limits: {
+    maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen,
+    maxUrlLen: CONTRACT_LIMITS.maxWebUrlLen,
+    maxTitleLen: CONTRACT_LIMITS.maxNavTitleLen,
+    maxFaviconLen: CONTRACT_LIMITS.maxFaviconLen,
+  },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!BROWSER_NAV_STATE_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (typeof raw.url !== 'string' || raw.url.length > CONTRACT_LIMITS.maxWebUrlLen || CONTROL_CHARS.test(raw.url)) {
+      return fail('invalid url');
+    }
+    if (typeof raw.title !== 'string' || raw.title.length > CONTRACT_LIMITS.maxNavTitleLen) return fail('invalid title');
+    if (typeof raw.favicon !== 'string' || raw.favicon.length > CONTRACT_LIMITS.maxFaviconLen) return fail('invalid favicon');
+    if (raw.favicon && !/^(?:data:image\/|https?:\/\/)/i.test(raw.favicon)) return fail('invalid favicon scheme');
+    if (typeof raw.loading !== 'boolean' || typeof raw.canGoBack !== 'boolean' || typeof raw.canGoForward !== 'boolean') {
+      return fail('invalid navigation flags');
+    }
+    const out: BrowserNavState = {
+      viewId: raw.viewId,
+      url: raw.url,
+      title: raw.title,
+      favicon: raw.favicon,
+      loading: raw.loading,
+      canGoBack: raw.canGoBack,
+      canGoForward: raw.canGoForward,
+    };
+    if (raw.error !== undefined) {
+      if (!isPlainObject(raw.error)) return fail('invalid nav error');
+      for (const k of Object.keys(raw.error)) {
+        if (!BROWSER_NAV_ERROR_KEYS.has(k)) return fail('unexpected nav error key');
+      }
+      if (typeof raw.error.text !== 'string' || raw.error.text.length > CONTRACT_LIMITS.maxNavErrorTextLen) {
+        return fail('invalid nav error text');
+      }
+      const err: BrowserNavError = { text: raw.error.text };
+      if (raw.error.code !== undefined) {
+        if (typeof raw.error.code !== 'number' || !Number.isInteger(raw.error.code)) return fail('invalid nav error code');
+        err.code = raw.error.code;
+      }
+      if (raw.error.url !== undefined) {
+        if (typeof raw.error.url !== 'string' || raw.error.url.length > CONTRACT_LIMITS.maxWebUrlLen) return fail('invalid nav error url');
+        err.url = raw.error.url;
+      }
+      out.error = err;
+    }
+    return ok(out);
+  },
+};
+
+const browserPopupOpenSchema: Schema<BrowserPopupOpen> = {
+  description: 'native browser popup open event',
+  limits: {
+    maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen,
+    maxUrlLen: CONTRACT_LIMITS.maxWebUrlLen,
+    maxProfileIdLen: CONTRACT_LIMITS.maxProfileIdLen,
+  },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!BROWSER_POPUP_OPEN_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (typeof raw.openerViewId !== 'string' || !VIEW_ID_RE.test(raw.openerViewId)) return fail('invalid openerViewId');
+    const urlRes = webUrlSchema.decode(raw.url);
+    if (!urlRes.ok) return fail(urlRes.reason);
+    const out: BrowserPopupOpen = { viewId: raw.viewId, openerViewId: raw.openerViewId, url: urlRes.value };
+    if (raw.profile !== undefined) {
+      if (typeof raw.profile !== 'string' || !PROFILE_ID_RE.test(raw.profile)) return fail('invalid profile');
+      out.profile = raw.profile;
+    }
+    return ok(out);
+  },
+};
+
+const browserPopupClosedSchema: Schema<BrowserPopupClosed> = {
+  description: 'native browser popup closed event',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!BROWSER_POPUP_CLOSED_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    const out: BrowserPopupClosed = { viewId: raw.viewId };
+    if (raw.openerViewId !== undefined) {
+      if (typeof raw.openerViewId !== 'string' || !VIEW_ID_RE.test(raw.openerViewId)) return fail('invalid openerViewId');
+      out.openerViewId = raw.openerViewId;
+    }
+    return ok(out);
+  },
+};
+
+const browserViewFocusSchema: Schema<BrowserViewFocus> = {
+  description: 'native browser view focus event',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['viewId'])) return fail('expected {viewId}');
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    return ok({ viewId: raw.viewId });
+  },
+};
+
+const browserShortcutEventSchema: Schema<BrowserShortcutEvent> = {
+  description: 'forwarded shortcut event from native browser view',
+  limits: {
+    maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen,
+    maxShortcutLen: CONTRACT_LIMITS.maxShortcutLen,
+    maxKeyLen: CONTRACT_LIMITS.maxShortcutKeyLen,
+  },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['viewId', 'stroke', 'key', 'code', 'meta', 'ctrl', 'alt', 'shift'])) return fail('invalid shortcut event');
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (typeof raw.stroke !== 'string' || !SHORTCUT_STROKE_RE.test(raw.stroke)) return fail('invalid stroke');
+    if (
+      typeof raw.key !== 'string' ||
+      raw.key.length > CONTRACT_LIMITS.maxShortcutKeyLen ||
+      CONTROL_CHARS.test(raw.key) ||
+      typeof raw.code !== 'string' ||
+      raw.code.length > CONTRACT_LIMITS.maxShortcutKeyLen ||
+      CONTROL_CHARS.test(raw.code)
+    ) {
+      return fail('invalid key/code');
+    }
+    if (typeof raw.meta !== 'boolean' || typeof raw.ctrl !== 'boolean' || typeof raw.alt !== 'boolean' || typeof raw.shift !== 'boolean') {
+      return fail('invalid modifier flags');
+    }
+    return ok({
+      viewId: raw.viewId,
+      stroke: raw.stroke,
+      key: raw.key,
+      code: raw.code,
+      meta: raw.meta,
+      ctrl: raw.ctrl,
+      alt: raw.alt,
+      shift: raw.shift,
+    });
+  },
+};
+
+const profileSyncResultSchema: Schema<ProfileSyncResult> = {
+  description: 'profile partition whitelist sync result',
+  limits: { maxProfiles: CONTRACT_LIMITS.maxProfiles, maxProfileIdLen: CONTRACT_LIMITS.maxProfileIdLen },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['ok', 'profiles'])) return fail('expected {ok, profiles}');
+    if (typeof raw.ok !== 'boolean') return fail('invalid ok');
+    if (!Array.isArray(raw.profiles) || raw.profiles.length > CONTRACT_LIMITS.maxProfiles) return fail('invalid profiles array');
+    const profiles: string[] = [];
+    for (const item of raw.profiles) {
+      if (typeof item !== 'string' || !PROFILE_ID_RE.test(item)) return fail('invalid profile id');
+      profiles.push(item);
+    }
+    return ok({ ok: raw.ok, profiles });
+  },
+};
+
+const vscodeOpenSchema: Schema<VscodeOpenArgs> = {
+  description: 'open isolated-origin VS Code view options',
+  limits: {
+    maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen,
+    maxMachineIdLen: CONTRACT_LIMITS.maxMachineIdLen,
+    maxFolderPathLen: CONTRACT_LIMITS.maxFolderPathLen,
+    maxHubIdLen: CONTRACT_LIMITS.maxHubIdLen,
+  },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!VSCODE_OPEN_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (typeof raw.machineId !== 'string' || !SAFE_TAB_ID_RE.test(raw.machineId)) return fail('invalid machineId');
+    const out: VscodeOpenArgs = { viewId: raw.viewId, machineId: raw.machineId };
+    if (raw.folder !== undefined && raw.folder !== '') {
+      if (typeof raw.folder !== 'string' || raw.folder.length > CONTRACT_LIMITS.maxFolderPathLen || CONTROL_CHARS.test(raw.folder)) {
+        return fail('invalid folder');
+      }
+      out.folder = raw.folder;
+    }
+    if (raw.hubId !== undefined && raw.hubId !== '') {
+      if (typeof raw.hubId !== 'string' || !PROFILE_ID_RE.test(raw.hubId)) return fail('invalid hubId');
+      out.hubId = raw.hubId;
+    }
+    return ok(out);
+  },
+};
+
+const vscodeViewFocusSchema: Schema<VscodeViewFocus> = {
+  description: 'isolated-origin VS Code view focus event',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen, maxMachineIdLen: CONTRACT_LIMITS.maxMachineIdLen },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['viewId', 'machineId'])) return fail('expected {viewId, machineId}');
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (typeof raw.machineId !== 'string' || !SAFE_TAB_ID_RE.test(raw.machineId)) return fail('invalid machineId');
+    return ok({ viewId: raw.viewId, machineId: raw.machineId });
+  },
+};
+
 // ---- Endpoint table ----
 
 export interface EndpointSpec<P = unknown, R = unknown> {
@@ -827,7 +1351,7 @@ export const HOST_ENDPOINTS = {
     fallback: [] as ProcessUsage[],
   },
 
-  // Browser guest events (extended with native views in Step 2)
+  // Native browser views (WebContentsView) and guest events
   'browser.open': {
     name: 'browser.open',
     channel: 'desktop:browser-open',
@@ -843,6 +1367,234 @@ export const HOST_ENDPOINTS = {
     windows: ALL_WINDOWS,
     modes: ALL_MODES,
     params: swipeKeySchema,
+  },
+  'browser.create': {
+    name: 'browser.create',
+    channel: 'desktop:browser-create',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserCreateSchema,
+    result: browserViewResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as BrowserViewResult,
+  },
+  'browser.place': {
+    name: 'browser.place',
+    channel: 'desktop:browser-place',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserPlaceSchema,
+  },
+  'browser.navigate': {
+    name: 'browser.navigate',
+    channel: 'desktop:browser-navigate',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserNavigateSchema,
+    result: browserViewResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as BrowserViewResult,
+  },
+  'browser.goBack': {
+    name: 'browser.goBack',
+    channel: 'desktop:browser-go-back',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'browser.goForward': {
+    name: 'browser.goForward',
+    channel: 'desktop:browser-go-forward',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'browser.reload': {
+    name: 'browser.reload',
+    channel: 'desktop:browser-reload',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'browser.stop': {
+    name: 'browser.stop',
+    channel: 'desktop:browser-stop',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'browser.devtools': {
+    name: 'browser.devtools',
+    channel: 'desktop:browser-devtools',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'browser.setShortcuts': {
+    name: 'browser.setShortcuts',
+    channel: 'desktop:browser-set-shortcuts',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserShortcutsSchema,
+  },
+  'browser.reparent': {
+    name: 'browser.reparent',
+    channel: 'desktop:browser-reparent',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserReparentSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'browser.destroy': {
+    name: 'browser.destroy',
+    channel: 'desktop:browser-destroy',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'browser.closePopup': {
+    name: 'browser.closePopup',
+    channel: 'desktop:browser-close-popup',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'browser.focus': {
+    name: 'browser.focus',
+    channel: 'desktop:browser-focus',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'browser.navState': {
+    name: 'browser.navState',
+    channel: 'desktop:browser-nav-state',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserNavStateSchema,
+  },
+  'browser.popupOpen': {
+    name: 'browser.popupOpen',
+    channel: 'desktop:browser-popup-open',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserPopupOpenSchema,
+  },
+  'browser.popupClosed': {
+    name: 'browser.popupClosed',
+    channel: 'desktop:browser-popup-closed',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserPopupClosedSchema,
+  },
+  'browser.viewFocus': {
+    name: 'browser.viewFocus',
+    channel: 'desktop:browser-view-focus',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserViewFocusSchema,
+  },
+  'browser.shortcut': {
+    name: 'browser.shortcut',
+    channel: 'desktop:browser-shortcut',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserShortcutEventSchema,
+  },
+
+  // Browser identity partitions & Web Apps whitelist
+  'profiles.deletePartition': {
+    name: 'profiles.deletePartition',
+    channel: 'desktop:profiles-delete-partition',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: profileIdSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'profiles.sync': {
+    name: 'profiles.sync',
+    channel: 'desktop:profiles-sync',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: voidSchema,
+    result: profileSyncResultSchema,
+    fallback: { ok: false, profiles: [] } as ProfileSyncResult,
+  },
+
+  // Isolated-origin VS Code views (WebContentsView per hub+machine)
+  'vscode.open': {
+    name: 'vscode.open',
+    channel: 'desktop:vscode-open',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: vscodeOpenSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'vscode.place': {
+    name: 'vscode.place',
+    channel: 'desktop:vscode-place',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserPlaceSchema,
+  },
+  'vscode.destroy': {
+    name: 'vscode.destroy',
+    channel: 'desktop:vscode-destroy',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'vscode.focus': {
+    name: 'vscode.focus',
+    channel: 'desktop:vscode-focus',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: viewIdSchema,
+  },
+  'vscode.reparent': {
+    name: 'vscode.reparent',
+    channel: 'desktop:vscode-reparent',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserReparentSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'vscode.viewFocus': {
+    name: 'vscode.viewFocus',
+    channel: 'desktop:vscode-view-focus',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: vscodeViewFocusSchema,
   },
 
   // Integrated titlebar (macOS)
@@ -1015,6 +1767,38 @@ export interface DesktopNotifications {
 export interface DesktopBrowser {
   onOpen: EventMethod<'browser.open'>;
   onKeyUp?: EventMethod<'browser.keyUp'>;
+  create?: CallMethod<'browser.create'>;
+  place?: SendMethod<'browser.place'>;
+  navigate?: CallMethod<'browser.navigate'>;
+  goBack?: SendMethod<'browser.goBack'>;
+  goForward?: SendMethod<'browser.goForward'>;
+  reload?: SendMethod<'browser.reload'>;
+  stop?: SendMethod<'browser.stop'>;
+  devtools?: CallMethod<'browser.devtools'>;
+  setShortcuts?: SendMethod<'browser.setShortcuts'>;
+  reparent?: CallMethod<'browser.reparent'>;
+  destroy?: SendMethod<'browser.destroy'>;
+  closePopup?: SendMethod<'browser.closePopup'>;
+  focus?: SendMethod<'browser.focus'>;
+  onNavState?: EventMethod<'browser.navState'>;
+  onPopupOpen?: EventMethod<'browser.popupOpen'>;
+  onPopupClosed?: EventMethod<'browser.popupClosed'>;
+  onViewFocus?: EventMethod<'browser.viewFocus'>;
+  onShortcut?: EventMethod<'browser.shortcut'>;
+}
+
+export interface DesktopProfiles {
+  deletePartition?: CallMethod<'profiles.deletePartition'>;
+  sync: CallMethod<'profiles.sync'>;
+}
+
+export interface DesktopVscode {
+  open: CallMethod<'vscode.open'>;
+  place: SendMethod<'vscode.place'>;
+  destroy: SendMethod<'vscode.destroy'>;
+  focus: SendMethod<'vscode.focus'>;
+  reparent: CallMethod<'vscode.reparent'>;
+  onFocus: EventMethod<'vscode.viewFocus'>;
 }
 
 export interface DesktopVerifyUser {
@@ -1055,6 +1839,8 @@ export interface DesktopShell {
   answerClose: SendMethod<'closeConfirm.answer'>;
   verifyUser?: DesktopVerifyUser;
   browser?: DesktopBrowser;
+  profiles?: DesktopProfiles;
+  vscode?: DesktopVscode;
   metrics?: CallMethod<'metrics.sample'>;
   notifications?: DesktopNotifications;
   windows?: DesktopWindows;
@@ -1064,8 +1850,19 @@ export interface DesktopShell {
 
 /** Narrow per-window bridge exposed to detached tab windows (least privilege:
  * omits main-window-only privacy, titlebar, vault biometric, notifications,
- * metrics, opened-folder queue, and menu-state controls). */
+ * metrics, opened-folder queue, profile partition deletion, and menu-state controls). */
 export type DetachedDesktopShell = Pick<
   DesktopShell,
-  'detached' | 'mode' | 'onCommand' | 'pathForFile' | 'setUnsaved' | 'onCloseRequest' | 'answerClose' | 'windows' | 'browser' | 'materials'
+  | 'detached'
+  | 'mode'
+  | 'onCommand'
+  | 'pathForFile'
+  | 'setUnsaved'
+  | 'onCloseRequest'
+  | 'answerClose'
+  | 'windows'
+  | 'browser'
+  | 'profiles'
+  | 'vscode'
+  | 'materials'
 >;

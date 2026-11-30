@@ -21,9 +21,11 @@ import {
   type EventEndpointName,
   type HostMode,
   type HostWindow,
+  type SendEndpointName,
 } from '../../web/src/host/contract';
 import { setUpFrame } from './frames';
 import { materialsFor } from './material';
+import { APP_ORIGIN } from './origin';
 import { MAC_TITLEBAR_INSET, MAC_TITLEBAR_MIN_HEIGHT, MAC_TITLEBAR_TOP_SPACE } from './titlebar';
 
 /** The system's version (sandboxed preloads have process.getSystemVersion). */
@@ -41,6 +43,12 @@ function listenEndpoint<K extends EventEndpointName>(name: K, fn: (value: Endpoi
   return () => {
     ipcRenderer.removeListener(ep.channel, listener);
   };
+}
+
+/** Sends a validated argument on a contract `send` endpoint; drops invalid payloads. */
+function sendValidated<K extends SendEndpointName>(name: K, arg: EndpointParams<K>): void {
+  const decoded = decodeEndpointParams(name, arg);
+  if (decoded.ok) ipcRenderer.send(HOST_ENDPOINTS[name].channel, decoded.value);
 }
 
 /** Invokes a contract `call` endpoint with no arguments and decodes the reply
@@ -67,6 +75,14 @@ async function invokeWith<K extends CallEndpointName>(name: K, arg: EndpointPara
   } catch {
     return ep.fallback as EndpointResult<K>;
   }
+}
+
+/** Validates arg before invoking a contract `call` endpoint, returning fallback on invalid input. */
+async function invokeValidated<K extends CallEndpointName>(name: K, arg: EndpointParams<K>): Promise<EndpointResult<K>> {
+  const ep = HOST_ENDPOINTS[name];
+  const decoded = decodeEndpointParams(name, arg);
+  if (!decoded.ok) return ep.fallback as EndpointResult<K>;
+  return await invokeWith(name, decoded.value);
 }
 
 const isString = (v: unknown): v is string => typeof v === 'string';
@@ -102,8 +118,7 @@ const shared = {
   },
   onCloseRequest: (fn: (reason?: 'close' | 'quit') => void) => listenEndpoint('closeConfirm.request', (reason) => fn(reason)),
   answerClose(answer: EndpointParams<'closeConfirm.answer'>) {
-    const decoded = decodeEndpointParams('closeConfirm.answer', answer);
-    if (decoded.ok) ipcRenderer.send(HOST_ENDPOINTS['closeConfirm.answer'].channel, decoded.value);
+    sendValidated('closeConfirm.answer', answer);
   },
   windows: {
     async openTab(opts: EndpointParams<'windows.openTab'>) {
@@ -115,14 +130,45 @@ const shared = {
       ipcRenderer.send(HOST_ENDPOINTS['windows.focusMain'].channel);
     },
     async isOverMain(screenX: number, screenY: number) {
-      const decoded = decodeEndpointParams('windows.isOverMain', { x: screenX, y: screenY });
-      if (!decoded.ok) return false;
-      return await invokeWith('windows.isOverMain', decoded.value);
+      return await invokeValidated('windows.isOverMain', { x: screenX, y: screenY });
     },
   },
   browser: {
     onOpen: (fn: (url: string) => void) => listenEndpoint('browser.open', fn),
     onKeyUp: (fn: (key: 'Meta' | 'Alt') => void) => listenEndpoint('browser.keyUp', fn),
+    create: (opts: EndpointParams<'browser.create'>) => invokeValidated('browser.create', opts),
+    place: (args: EndpointParams<'browser.place'>) => sendValidated('browser.place', args),
+    navigate: (args: EndpointParams<'browser.navigate'>) => invokeValidated('browser.navigate', args),
+    goBack: (viewId: string) => sendValidated('browser.goBack', viewId),
+    goForward: (viewId: string) => sendValidated('browser.goForward', viewId),
+    reload: (viewId: string) => sendValidated('browser.reload', viewId),
+    stop: (viewId: string) => sendValidated('browser.stop', viewId),
+    devtools: (viewId: string) => invokeValidated('browser.devtools', viewId),
+    setShortcuts: (shortcuts: string[]) => sendValidated('browser.setShortcuts', shortcuts),
+    reparent: (args: EndpointParams<'browser.reparent'>) => invokeValidated('browser.reparent', args),
+    destroy: (viewId: string) => sendValidated('browser.destroy', viewId),
+    closePopup: (viewId: string) => sendValidated('browser.closePopup', viewId),
+    focus: (viewId: string) => sendValidated('browser.focus', viewId),
+    onNavState: (fn: (state: EndpointParams<'browser.navState'>) => void) => listenEndpoint('browser.navState', fn),
+    onPopupOpen: (fn: (popup: EndpointParams<'browser.popupOpen'>) => void) => listenEndpoint('browser.popupOpen', fn),
+    onPopupClosed: (fn: (closed: EndpointParams<'browser.popupClosed'>) => void) => listenEndpoint('browser.popupClosed', fn),
+    onViewFocus: (fn: (focus: EndpointParams<'browser.viewFocus'>) => void) => listenEndpoint('browser.viewFocus', fn),
+    onShortcut: (fn: (shortcut: EndpointParams<'browser.shortcut'>) => void) => listenEndpoint('browser.shortcut', fn),
+  },
+  profilesMain: {
+    deletePartition: (profileId: string) => invokeValidated('profiles.deletePartition', profileId),
+    sync: () => invokeVoid('profiles.sync'),
+  },
+  profilesDetached: {
+    sync: () => invokeVoid('profiles.sync'),
+  },
+  vscode: {
+    open: (opts: EndpointParams<'vscode.open'>) => invokeValidated('vscode.open', opts),
+    place: (args: EndpointParams<'vscode.place'>) => sendValidated('vscode.place', args),
+    destroy: (viewId: string) => sendValidated('vscode.destroy', viewId),
+    focus: (viewId: string) => sendValidated('vscode.focus', viewId),
+    reparent: (args: EndpointParams<'vscode.reparent'>) => invokeValidated('vscode.reparent', args),
+    onFocus: (fn: (focus: EndpointParams<'vscode.viewFocus'>) => void) => listenEndpoint('vscode.viewFocus', fn),
   },
   metrics: () => invokeVoid('metrics.sample'),
   notifications: {
@@ -133,8 +179,7 @@ const shared = {
       return await invokeWith('notifications.show', valid);
     },
     close(tag: string) {
-      const decoded = decodeEndpointParams('notifications.close', tag);
-      if (decoded.ok) ipcRenderer.send(HOST_ENDPOINTS['notifications.close'].channel, decoded.value);
+      sendValidated('notifications.close', tag);
     },
     setBadgeCount(count: number) {
       if (typeof count === 'number' && Number.isInteger(count) && count >= 0) {
@@ -152,22 +197,10 @@ const shared = {
   },
   verifyUser: {
     available: () => invokeVoid('vault.available'),
-    async prove(nonce: string) {
-      const decoded = decodeEndpointParams('vault.prove', nonce);
-      if (!decoded.ok) return null;
-      return await invokeWith('vault.prove', decoded.value);
-    },
+    prove: (nonce: string) => invokeValidated('vault.prove', nonce),
     canUnlock: () => invokeVoid('vault.canUnlock'),
-    async unlock(nonce: string) {
-      const decoded = decodeEndpointParams('vault.unlock', nonce);
-      if (!decoded.ok) return null;
-      return await invokeWith('vault.unlock', decoded.value);
-    },
-    async enroll(nonce: string) {
-      const decoded = decodeEndpointParams('vault.enroll', nonce);
-      if (!decoded.ok) return null;
-      return await invokeWith('vault.enroll', decoded.value);
-    },
+    unlock: (nonce: string) => invokeValidated('vault.unlock', nonce),
+    enroll: (nonce: string) => invokeValidated('vault.enroll', nonce),
   },
 };
 
@@ -205,6 +238,8 @@ export function desktopShellFor(
       answerClose: shared.answerClose,
       windows: shared.windows,
       browser: shared.browser,
+      profiles: shared.profilesDetached,
+      vscode: shared.vscode,
       materials,
     };
   }
@@ -220,6 +255,8 @@ export function desktopShellFor(
     answerClose: shared.answerClose,
     windows: shared.windows,
     browser: shared.browser,
+    profiles: shared.profilesMain,
+    vscode: shared.vscode,
     metrics: shared.metrics,
     notifications: shared.notifications,
     verifyUser: shared.verifyUser,
@@ -250,8 +287,8 @@ export function desktopShellFor(
   };
 }
 
-// The shell's bridge is the app window's top frame's, not its subframes' (VS
-// Code's among them).
+// The shell's bridge is the app window's top frame's (exact APP_ORIGIN only),
+// never its subframes' or isolated VS Code views'.
 const isDetachedPage = location.pathname === '/window/tab' || location.pathname === '/window/tab/';
-if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && window.top === window)
+if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && self.origin === APP_ORIGIN && window.top === window)
   contextBridge.exposeInMainWorld('desktopShell', desktopShellFor(process.platform, isDetachedPage));
