@@ -43,6 +43,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 42 | [The backend in TypeScript](42-typescript-backend.md) | The hub and the agent in TypeScript: one Bun executable per platform that is both hub and machine build, run by the desktop app as a child process without a listener; the chat host's adapters on official SDKs. |
 | 43 | [AI Assistant](43-ai-assistant.md) | Default-off AI helpers (commit descriptions, hunk/batch diff review with a visible cache, explain and translate, inline completion with tuning and statistics, voice dictation in chats, terminals and editors with polish, undo and statistics), each task on the model its purpose names. |
 | 44 | [AI providers](44-ai-providers.md) | Every way to reach a model in one list (API endpoints with keys kept on the hub, coding agents, the local engine) and the purposes features assign to them; shared model visibility. |
+| 45 | [Desktop Web Apps and identity pools](45-web-apps.md) | Native `WebContentsView` browser panes, whitelisted per-profile persistent sessions, UI-side Web Apps definitions, OAuth popups, DevTools, and tiered tab lifecycle. |
 
 ## Writing a feature document
 

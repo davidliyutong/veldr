@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { WebPreferences } from 'electron';
+import { APP_NAME, APP_SLUG } from '../../web/src/brand';
 import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type HostMode, type HostPlatform } from '../../web/src/host/contract';
 import { channels } from './bridge';
 import {
@@ -12,24 +12,33 @@ import {
   type IpcSenderPolicy,
   type IpcWebContentsLike,
 } from './ipcContract';
-import { APP_HOST, APP_ORIGIN } from './origin';
+import { APP_HOST, APP_ORIGIN, codeOriginForLabels } from './origin';
 import {
+  allowCodePermission,
   allowGuestPermission,
   allowPermission,
   APP_PARTITION,
+  applyBrowserSwitches,
   appWindowPreferences,
   BROWSER_PARTITION,
+  browserUserAgent,
+  browserViewPreferences,
   detachedWindowPreferences,
+  disabledBrowserFeatures,
   guestMayNavigate,
-  guestPreferences,
   hostResolver,
+  isBrowserPartition,
   isExternal,
+  isGoogleAccountsUrl,
   isInternal,
   isTrustedTopFrame,
   mainWindowPreferences,
   POPUP_LIMIT,
   POPUP_WINDOW_MS,
   popupGate,
+  profilePartition,
+  safeWebUrl,
+  vscodeViewPreferences,
   webPreferences,
 } from './policy';
 
@@ -111,67 +120,32 @@ test('permissions require both the requesting frame and top window to belong to 
   assert.equal(app.sandbox, true);
   assert.equal(app.nodeIntegration, false);
   const main = mainWindowPreferences('/app/preload.cjs');
-  assert.deepEqual(
-    { ...main, autoplayPolicy: undefined, webviewTag: undefined },
-    { ...appWindowPreferences('/app/preload.cjs'), autoplayPolicy: undefined, webviewTag: undefined },
-  );
-  // Main and detached windows may hold webviews; only main relaxes autoplay.
-  assert.equal(main.webviewTag, true);
+  assert.deepEqual({ ...main, autoplayPolicy: undefined }, { ...appWindowPreferences('/app/preload.cjs'), autoplayPolicy: undefined });
+  // Native WebContentsView replaces <webview>, so webviewTag is disabled everywhere.
+  assert.equal(main.webviewTag, false);
   assert.equal(webPreferences.webviewTag, false);
   assert.equal(main.autoplayPolicy, 'no-user-gesture-required');
   assert.equal('autoplayPolicy' in webPreferences, false);
   const det = detachedWindowPreferences('/app/preload.cjs');
-  assert.deepEqual(det, { ...appWindowPreferences('/app/preload.cjs'), webviewTag: true });
+  assert.deepEqual(det, appWindowPreferences('/app/preload.cjs'));
+  assert.equal(det.webviewTag, false);
   assert.equal('autoplayPolicy' in det, false);
   assert.notEqual(APP_PARTITION, BROWSER_PARTITION);
 });
 
-test('a webview attaches only for the browser partition and an http(s) address without credentials that is not the hub’s', () => {
-  const ok = { partition: BROWSER_PARTITION, src: 'https://example.com/a' };
-  assert.ok(guestPreferences({}, ok, origin));
-  assert.ok(guestPreferences({}, { ...ok, src: 'http://localhost:3000' }, origin));
-  const refused: Array<Record<string, string>> = [
-    // The app's own host, under any scheme and port.
-    { ...ok, src: `${origin}/` },
-    { ...ok, src: `http://${APP_HOST}/m/local/code/` },
-    { ...ok, src: `https://${APP_HOST.toUpperCase()}:8443/` },
-    { ...ok, partition: 'persist:other' },
-    { ...ok, partition: '' },
-    { src: ok.src },
-    { ...ok, src: 'file:///etc/passwd' },
-    { ...ok, src: 'javascript:alert(1)' },
-    { ...ok, src: 'data:text/html,x' },
-    { ...ok, src: 'https://user:pw@example.com/' },
-    { ...ok, src: 'not a url' },
-    { partition: ok.partition },
-  ];
-  for (const params of refused) {
-    const prefs: WebPreferences = { nodeIntegration: true };
-    assert.equal(guestPreferences(prefs, params, origin), false, JSON.stringify(params));
-    assert.equal(prefs.nodeIntegration, true, 'a refused attach leaves the preferences alone');
+test('browserViewPreferences and vscodeViewPreferences harden native WebContentsViews with validated partitions', () => {
+  assert.equal(profilePartition('work'), 'persist:profile-work');
+  assert.equal(profilePartition('Work_1-a'), 'persist:profile-Work_1-a');
+  for (const bad of ['', '../x', 'bad id', '-leading', 'a'.repeat(65)]) {
+    assert.equal(profilePartition(bad), undefined, bad);
+    assert.equal(isBrowserPartition(`persist:profile-${bad}`), false, bad);
   }
-  // Without the hub's origin nothing attaches.
-  assert.equal(guestPreferences({}, ok, ''), false);
-});
+  assert.equal(isBrowserPartition(BROWSER_PARTITION), true);
+  assert.equal(isBrowserPartition(APP_PARTITION), false);
+  assert.equal(isBrowserPartition('persist:other'), false);
 
-test('an allowed attach resets every dangerous preference of the guest', () => {
-  const prefs = {
-    nodeIntegration: true,
-    nodeIntegrationInSubFrames: true,
-    nodeIntegrationInWorker: true,
-    contextIsolation: false,
-    sandbox: false,
-    webSecurity: false,
-    allowRunningInsecureContent: true,
-    webviewTag: true,
-    plugins: true,
-    experimentalFeatures: true,
-    preload: '/tmp/evil.js',
-    preloadURL: 'file:///tmp/evil.js',
-    partition: 'default',
-  };
-  assert.ok(guestPreferences(prefs as WebPreferences, { partition: BROWSER_PARTITION, src: 'https://example.com' }, origin));
-  assert.deepEqual(prefs, {
+  const defPrefs = browserViewPreferences(BROWSER_PARTITION);
+  assert.deepEqual(defPrefs, {
     nodeIntegration: false,
     nodeIntegrationInSubFrames: false,
     nodeIntegrationInWorker: false,
@@ -184,6 +158,64 @@ test('an allowed attach resets every dangerous preference of the guest', () => {
     experimentalFeatures: false,
     partition: BROWSER_PARTITION,
   });
+  assert.equal('preload' in defPrefs, false);
+  assert.equal(browserViewPreferences('persist:profile-work').partition, 'persist:profile-work');
+  assert.throws(() => browserViewPreferences(APP_PARTITION));
+  assert.throws(() => browserViewPreferences('persist:profile-../escape'));
+
+  const codePrefs = vscodeViewPreferences('persist:code-local-gpu-1', '/app/frames.cjs');
+  assert.equal(codePrefs.partition, 'persist:code-local-gpu-1');
+  assert.equal(codePrefs.preload, '/app/frames.cjs');
+  assert.equal(codePrefs.sandbox, true);
+  assert.equal(codePrefs.contextIsolation, true);
+  assert.equal(codePrefs.webviewTag, false);
+  assert.throws(() => vscodeViewPreferences(APP_PARTITION, '/app/frames.cjs'));
+  assert.throws(() => vscodeViewPreferences('persist:code-BAD', '/app/frames.cjs'));
+});
+
+test('browserUserAgent strips Electron/ and app name by default, preserves Electron/ for accounts.google.com, and switches disable FedCM + macOS passkeys', () => {
+  const base = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${APP_NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
+  const def = browserUserAgent(base, APP_NAME, 'https://example.com/', APP_SLUG);
+  assert.equal(def.includes('Electron/'), false);
+  assert.equal(def.includes(`${APP_NAME}/`), false);
+  assert.ok(def.includes('Chrome/136.0.0.0'));
+
+  assert.equal(isGoogleAccountsUrl('https://accounts.google.com/o/oauth2/auth'), true);
+  assert.equal(isGoogleAccountsUrl('https://accounts.google.com./signin'), true);
+  assert.equal(isGoogleAccountsUrl('https://gemini.google.com/app'), false);
+  assert.equal(isGoogleAccountsUrl('https://accounts.google.com.evil.test/'), false);
+
+  const google = browserUserAgent(base, APP_NAME, 'https://accounts.google.com/signin', APP_SLUG);
+  assert.ok(google.includes('Electron/45.4.1'));
+  assert.equal(google.includes(`${APP_NAME}/`), false);
+
+  assert.deepEqual(disabledBrowserFeatures('linux'), ['FedCm']);
+  assert.deepEqual(disabledBrowserFeatures('win32'), ['FedCm']);
+  assert.ok(disabledBrowserFeatures('darwin').includes('FedCm'));
+  assert.ok(disabledBrowserFeatures('darwin').includes('WebAuthenticationMacOsPasskeys'));
+  assert.ok(disabledBrowserFeatures('darwin').includes('WebAuthenticationTouchIdAuthenticator'));
+
+  const switches = new Map<string, string>([['disable-features', 'ExistingFeature']]);
+  const mergedMac = applyBrowserSwitches(
+    {
+      getSwitchValue: (k) => switches.get(k) ?? '',
+      appendSwitch: (k, v = '') => switches.set(k, v),
+    },
+    'darwin',
+  );
+  assert.equal(mergedMac, 'ExistingFeature,FedCm,WebAuthenticationMacOsPasskeys,WebAuthenticationTouchIdAuthenticator');
+});
+
+test('allowCodePermission scopes VS Code permissions strictly to its isolated origin and denies media/local-fonts', () => {
+  const codeOrigin = codeOriginForLabels('local', 'gpu-1');
+  for (const perm of ['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fileSystem']) {
+    assert.equal(allowCodePermission(perm, `${codeOrigin}/m/gpu-1/code/`, `${codeOrigin}/m/gpu-1/code/`, codeOrigin), true, perm);
+    assert.equal(allowCodePermission(perm, `${APP_ORIGIN}/`, `${codeOrigin}/m/gpu-1/code/`, codeOrigin), false, perm);
+    assert.equal(allowCodePermission(perm, 'https://example.com/', `${codeOrigin}/m/gpu-1/code/`, codeOrigin), false, perm);
+  }
+  for (const denied of ['media', 'local-fonts', 'geolocation', 'openExternal']) {
+    assert.equal(allowCodePermission(denied, `${codeOrigin}/m/gpu-1/code/`, `${codeOrigin}/m/gpu-1/code/`, codeOrigin), false, denied);
+  }
 });
 
 test('a guest navigates to http(s) addresses without credentials only', () => {
@@ -203,9 +235,9 @@ test('a guest navigates to http(s) addresses without credentials only', () => {
   }
 });
 
-test("a guest never navigates to the app's own host", () => {
-  // The app's session alone takes the app's origin to the hub; a page in
-  // a pane must not load the UI's address or open it as a tab.
+test("a guest never navigates to the app's own host or reserved subdomains", () => {
+  // The app's session and isolated VS Code / remote hub partitions own
+  // `<slug>.localhost` and `*.<slug>.localhost`: no browser pane may load them.
   for (const url of [
     origin,
     `${origin}/`,
@@ -215,7 +247,11 @@ test("a guest never navigates to the app's own host", () => {
     `https://${APP_HOST}./`,
     `http://${APP_HOST}.:8080/api/x`,
     `https://${APP_HOST.toUpperCase()}../`,
+    `https://local.code.local.${APP_HOST}/m/local/code/`,
+    `https://h1.hub.${APP_HOST}/`,
+    `https://x.${APP_HOST}/`,
   ]) {
+    assert.equal(safeWebUrl(url, origin), false, url);
     assert.equal(guestMayNavigate(url, origin), false, url);
   }
   // Every other address is another program's, the loopback's too.
@@ -224,10 +260,10 @@ test("a guest never navigates to the app's own host", () => {
     'http://localhost/',
     'https://localhost/',
     'http://[::1]:3000/',
-    `https://x.${APP_HOST}/`,
     'https://app.localhost/',
     'http://192.168.1.5:7781/',
   ]) {
+    assert.equal(safeWebUrl(url, origin), true, url);
     assert.equal(guestMayNavigate(url, origin), true, url);
   }
   // An origin that does not read is nobody's: nothing is allowed by it.
@@ -534,6 +570,46 @@ test('IPC validation enforces parameter limits and rejects extra arguments and u
     false,
   );
   assert.equal(validateIpcCall(channels.windowIsOverMain, 'call', f.detachedEvent, [{ x: 1, y: 2, z: 3 }], f.policy).ok, false);
+
+  // Step 2 endpoints: shortcuts cap (64), view placement bounds, profiles.deletePartition main-only, vscode.open validation.
+  assert.equal(validateIpcCall(channels.browserSetShortcuts, 'send', f.mainEvent, [Array(64).fill('cmd+l')], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.browserSetShortcuts, 'send', f.mainEvent, [Array(65).fill('cmd+l')], f.policy).ok, false);
+  assert.equal(validateIpcCall(channels.browserSetShortcuts, 'send', f.mainEvent, [['BAD SHORTCUT']], f.policy).ok, false);
+  assert.equal(
+    validateIpcCall(
+      channels.browserPlace,
+      'send',
+      f.mainEvent,
+      [{ viewId: 'local|v1', rect: { x: 0, y: 0, width: 500, height: 400 } }],
+      f.policy,
+    ).ok,
+    true,
+  );
+  assert.equal(validateIpcCall(channels.browserPlace, 'send', f.mainEvent, [{ viewId: 'local|v1', rect: null }], f.policy).ok, true);
+  assert.equal(
+    validateIpcCall(
+      channels.browserPlace,
+      'send',
+      f.mainEvent,
+      [{ viewId: 'local|v1', rect: { x: 0, y: 0, width: -1, height: 10 } }],
+      f.policy,
+    ).ok,
+    false,
+  );
+  assert.deepEqual(validateIpcCall(channels.profilesDeletePartition, 'call', f.detachedEvent, ['work'], f.policy), {
+    ok: false,
+    code: 'window_not_allowed',
+  });
+  assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, ['work'], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.profilesDeletePartition, 'call', f.mainEvent, ['../escape'], f.policy).ok, false);
+  assert.equal(
+    validateIpcCall(channels.vscodeOpen, 'call', f.mainEvent, [{ viewId: 'local|c1', machineId: 'local', folder: '/tmp' }], f.policy).ok,
+    true,
+  );
+  assert.equal(
+    validateIpcCall(channels.vscodeOpen, 'call', f.mainEvent, [{ viewId: 'local|c1', machineId: 'bad id' }], f.policy).ok,
+    false,
+  );
 });
 
 test('createIpcRouter guards ipcMain listeners, rejects unlisted/duplicate registrations, and tracks completeness', async () => {

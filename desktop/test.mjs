@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 const dir = await mkdtemp(join(tmpdir(), 'desktop-tests-'));
 // The tests, built and run from one list: none is built without running.
 const tests = [
+  'browserHost',
   'closeGuard',
   'detached',
   'devMode',
@@ -30,6 +31,8 @@ const tests = [
   'titlebar',
   'unlockStore',
   'verify',
+  'vscodeHost',
+  'webApps',
   'windowsHello',
 ];
 // One group at a time: pnpm test -- hub runs the files whose name holds hub.

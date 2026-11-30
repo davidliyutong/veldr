@@ -49,13 +49,63 @@ export const channels = {
   /** page → shell, answered: what the app's processes use now
    * (ProcessUsage[] of web/src/host/contract.ts), for the settings' Performance page. */
   metrics: HOST_ENDPOINTS['metrics.sample'].channel,
-  /** shell → page: the address a page in a browser pane's webview opened in
-   * a window of its own (a URL string); the page shows it in a new tab. */
+  /** shell → page: legacy popup URL string opened by a browser view. */
   browserOpen: HOST_ENDPOINTS['browser.open'].channel,
-  /** shell → page: Cmd or Alt let go in a browser pane's webview ('Meta' or
-   * 'Alt'), whose keys the page does not get: the release a swipe waits for
-   * (web/src/swipe.ts). */
+  /** shell → page: Cmd or Alt let go in a browser view ('Meta' or 'Alt'),
+   * whose keys the page does not get: the release a swipe/push-to-talk waits for. */
   browserKeyUp: HOST_ENDPOINTS['browser.keyUp'].channel,
+  /** page → shell, answered: register a native browser WebContentsView. */
+  browserCreate: HOST_ENDPOINTS['browser.create'].channel,
+  /** page → shell: position/hide a native browser WebContentsView. */
+  browserPlace: HOST_ENDPOINTS['browser.place'].channel,
+  /** page → shell, answered: navigate an existing browser view. */
+  browserNavigate: HOST_ENDPOINTS['browser.navigate'].channel,
+  /** page → shell: navigate back in a browser view. */
+  browserGoBack: HOST_ENDPOINTS['browser.goBack'].channel,
+  /** page → shell: navigate forward in a browser view. */
+  browserGoForward: HOST_ENDPOINTS['browser.goForward'].channel,
+  /** page → shell: reload a browser view. */
+  browserReload: HOST_ENDPOINTS['browser.reload'].channel,
+  /** page → shell: stop loading a browser view. */
+  browserStop: HOST_ENDPOINTS['browser.stop'].channel,
+  /** page → shell, answered: open detached DevTools for an owned browser view. */
+  browserDevtools: HOST_ENDPOINTS['browser.devtools'].channel,
+  /** page → shell: register up to 64 app shortcuts intercepted from browser views. */
+  browserSetShortcuts: HOST_ENDPOINTS['browser.setShortcuts'].channel,
+  /** page → shell, answered: reparent an existing browser view to another window. */
+  browserReparent: HOST_ENDPOINTS['browser.reparent'].channel,
+  /** page → shell: immediately destroy a browser view. */
+  browserDestroy: HOST_ENDPOINTS['browser.destroy'].channel,
+  /** page → shell: close a popup browser view and refocus its opener. */
+  browserClosePopup: HOST_ENDPOINTS['browser.closePopup'].channel,
+  /** page → shell: move keyboard focus into a visible browser view. */
+  browserFocus: HOST_ENDPOINTS['browser.focus'].channel,
+  /** shell → page: navigation state update for a native browser view. */
+  browserNavState: HOST_ENDPOINTS['browser.navState'].channel,
+  /** shell → page: popup opened via window.open (inheriting opener's profile). */
+  browserPopupOpen: HOST_ENDPOINTS['browser.popupOpen'].channel,
+  /** shell → page: popup view closed itself via window.close(). */
+  browserPopupClosed: HOST_ENDPOINTS['browser.popupClosed'].channel,
+  /** shell → page: native browser view received keyboard focus. */
+  browserViewFocus: HOST_ENDPOINTS['browser.viewFocus'].channel,
+  /** shell → page: app shortcut intercepted inside a native browser view. */
+  browserShortcut: HOST_ENDPOINTS['browser.shortcut'].channel,
+  /** page → shell (main only), answered: clear and remove a deleted profile's partition. */
+  profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
+  /** page → shell, answered: refresh profile whitelist from built-in Hub /api/web-apps. */
+  profilesSync: HOST_ENDPOINTS['profiles.sync'].channel,
+  /** page → shell, answered: register an isolated-origin VS Code view. */
+  vscodeOpen: HOST_ENDPOINTS['vscode.open'].channel,
+  /** page → shell: position/hide an isolated-origin VS Code view. */
+  vscodePlace: HOST_ENDPOINTS['vscode.place'].channel,
+  /** page → shell: immediately destroy an isolated-origin VS Code view. */
+  vscodeDestroy: HOST_ENDPOINTS['vscode.destroy'].channel,
+  /** page → shell: move keyboard focus into an isolated-origin VS Code view. */
+  vscodeFocus: HOST_ENDPOINTS['vscode.focus'].channel,
+  /** page → shell, answered: reparent an isolated-origin VS Code view across windows. */
+  vscodeReparent: HOST_ENDPOINTS['vscode.reparent'].channel,
+  /** shell → page: isolated-origin VS Code view received keyboard focus. */
+  vscodeViewFocus: HOST_ENDPOINTS['vscode.viewFocus'].channel,
   /** shell → page (macOS): whether the main window is in native full screen,
    * where macOS hides the traffic lights from the window chrome. */
   fullScreen: HOST_ENDPOINTS['titlebar.fullScreen'].channel,
@@ -79,8 +129,8 @@ export const channels = {
   windowFocusMain: HOST_ENDPOINTS['windows.focusMain'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
   windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
-  /** frame → shell, any frame of the app's origin: a channel to the hub
-   * (id, path, WebSocket subprotocols; frames.ts). */
+  /** frame → shell, any frame of the app's or VS Code's origin: a channel to
+   * the hub (id, path, WebSocket subprotocols; frames.ts). */
   openChannel: 'desktop:open-channel',
   /** shell → frame: the channel's id, with its MessagePort. */
   channelPort: 'desktop:channel-port',

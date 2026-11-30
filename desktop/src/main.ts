@@ -13,8 +13,10 @@ import {
   session,
   shell,
   systemPreferences,
+  WebContentsView,
   type BaseWindow,
   type BrowserWindowConstructorOptions,
+  type Session,
   type WebContents,
 } from 'electron';
 import { spawn } from 'node:child_process';
@@ -24,10 +26,17 @@ import { electronPort, refuseChannel, type ElectronPort } from '../../backend/ho
 import registry from '../../spec/generated/registry.json';
 import tokens from '../../spec/tokens.json';
 import { APP_NAME, APP_SLUG } from '../../web/src/brand';
-import type { OpenedFolders, OpenTabWindowOptions } from '../../web/src/host/contract';
+import type { OpenedFolders, OpenTabWindowOptions, ReparentTarget } from '../../web/src/host/contract';
 import { detectLocale, translate } from '../../web/src/i18n';
 import type { MessageKey } from '../../web/src/i18n/en';
 import { channels } from './bridge';
+import {
+  BrowserHost,
+  type BrowserHostWindowLike,
+  type BrowserSessionLike,
+  type BrowserWebContentsLike,
+  type BrowserWebContentsViewLike,
+} from './browserHost';
 import { closeGuard, type CloseGuard } from './closeGuard';
 import {
   clampWindowBounds,
@@ -41,7 +50,7 @@ import {
   pointInBounds,
   type QuitWindow,
 } from './detached';
-import { createIpcRouter } from './ipcContract';
+import { createIpcRouter, type ResolvedIpcSender } from './ipcContract';
 import {
   channelHead,
   HubHost,
@@ -66,19 +75,16 @@ import { createNotifications } from './notifications';
 import { APP_ORIGIN } from './origin';
 import { APP_ID, hubResources, foldersOf, keyPlatform, quitsWithLastWindow, type Platform } from './platform';
 import {
-  allowGuestPermission,
   allowPermission,
   APP_PARTITION,
+  applyBrowserSwitches,
   appWindowPreferences,
   BROWSER_PARTITION,
   detachedWindowPreferences,
-  guestMayNavigate,
-  guestPreferences,
   hostResolver,
   isExternal,
   isInternal,
   mainWindowPreferences,
-  popupGate,
 } from './policy';
 import {
   createDevHubRestarter,
@@ -95,6 +101,15 @@ import { macTrafficLightPosition, windowFrameOptions } from './titlebar';
 import { codeIdentity, instanceFiles, KEYCHAIN_RECORD, keychainMigration, runTool, safeStorageItem, securityKeychain } from './keychain';
 import { UNLOCK_FILE, unlockStore, type Prepared } from './unlockStore';
 import { verifier, type Verifier } from './verify';
+import {
+  DEFAULT_LOCAL_HUB_ID,
+  VscodeHost,
+  type VscodeHostWindowLike,
+  type VscodeSessionLike,
+  type VscodeWebContentsLike,
+  type VscodeWebContentsViewLike,
+} from './vscodeHost';
+import { FaviconCache, ProfileWhitelist } from './webApps';
 import { helloFor, helloKeysFor, HELLO_TIMEOUT_MS, POWERSHELL_ARGS, powershellPath, type RunPowerShell } from './windowsHello';
 
 const platform = process.platform as Platform;
@@ -103,6 +118,7 @@ app.setName(APP_NAME);
 // one its installer gives the Start menu shortcut.
 if (platform === 'win32') app.setAppUserModelId(APP_ID);
 app.enableSandbox();
+applyBrowserSwitches(app.commandLine, platform);
 const debugPort = enforceDebugPort({ isPackaged: app.isPackaged, argv: process.argv, commandLine: app.commandLine });
 if (debugPort.kind === 'rejected') {
   process.stderr.write(`${APP_SLUG}: ${debugPort.reason}\n`);
@@ -130,10 +146,23 @@ const leadingArgs = process.defaultApp ? 2 : 1;
 
 // The hub, once the app is ready (hub.ts).
 let hub: HubHost | undefined;
+let profileWhitelist: ProfileWhitelist | undefined;
+let browserHost: BrowserHost | undefined;
+let vscodeHost: VscodeHost | undefined;
+const managedBrowserSessions = new WeakSet<Session>();
+const managedVscodeSessions = new WeakSet<Session>();
+const rawViews = new WeakMap<object, WebContentsView>();
+const windowAdapters = new WeakMap<BrowserWindow, BrowserHostWindowLike & VscodeHostWindowLike>();
+const browserSessionAdapters = new WeakMap<Session, BrowserSessionLike>();
+const vscodeSessionAdapters = new WeakMap<Session, VscodeSessionLike>();
+const browserContentsAdapters = new WeakMap<WebContents, BrowserWebContentsLike>();
+const vscodeContentsAdapters = new WeakMap<WebContents, VscodeWebContentsLike>();
+
 let mainWindow: BrowserWindow | undefined;
 // The main window's page asks about unsaved changes before it closes.
 let guard: CloseGuard | undefined;
 interface DetachedEntry {
+  key: string;
   win: BrowserWindow;
   guard: CloseGuard;
   docking: boolean;
@@ -141,6 +170,191 @@ interface DetachedEntry {
 }
 // Standalone detached tab windows (keyed by `${m}\n${pane}`), each with its own close guard.
 const detachedWindows = new Map<string, DetachedEntry>();
+
+const MAIN_WINDOW_ID = 'main';
+const detachedWindowId = (key: string) => `detached:${key}`;
+
+function windowIdOf(ctx: ResolvedIpcSender<DetachedEntry>): string {
+  return ctx.window === 'detached' && ctx.detached ? detachedWindowId(ctx.detached.key) : MAIN_WINDOW_ID;
+}
+
+function resolveTargetWindowId(callerWindowId: string, target: ReparentTarget): string {
+  if (target.window === 'main') return MAIN_WINDOW_ID;
+  if (target.window === 'self') return callerWindowId;
+  return detachedWindowId(`${target.m}\n${target.pane}`);
+}
+
+function adaptHostWindow(id: string, win: BrowserWindow): BrowserHostWindowLike & VscodeHostWindowLike {
+  let adapted = windowAdapters.get(win);
+  if (!adapted) {
+    adapted = {
+      id,
+      isDestroyed: () => win.isDestroyed(),
+      getScaleFactor: () => (win.isDestroyed() || win.webContents.isDestroyed() ? 1 : win.webContents.getZoomFactor()),
+      addChildView(view) {
+        const raw = rawViews.get(view);
+        if (raw && !win.isDestroyed()) win.contentView.addChildView(raw);
+      },
+      removeChildView(view) {
+        const raw = rawViews.get(view);
+        if (raw && !win.isDestroyed()) win.contentView.removeChildView(raw);
+      },
+      focusContents() {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.focus();
+      },
+      send(channel, payload) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+      },
+    };
+    windowAdapters.set(win, adapted);
+  }
+  return adapted;
+}
+
+function getHostWindow(windowId: string): (BrowserHostWindowLike & VscodeHostWindowLike) | undefined {
+  if (windowId === MAIN_WINDOW_ID) {
+    return mainWindow && !mainWindow.isDestroyed() ? adaptHostWindow(MAIN_WINDOW_ID, mainWindow) : undefined;
+  }
+  if (!windowId.startsWith('detached:')) return undefined;
+  const entry = detachedWindows.get(windowId.slice('detached:'.length));
+  return entry && !entry.win.isDestroyed() ? adaptHostWindow(windowId, entry.win) : undefined;
+}
+
+function adaptBrowserContents(wc: WebContents): BrowserWebContentsLike {
+  let adapted = browserContentsAdapters.get(wc);
+  if (!adapted) {
+    adapted = {
+      isDestroyed: () => wc.isDestroyed(),
+      isCurrentlyAudible: () => !wc.isDestroyed() && wc.isCurrentlyAudible(),
+      isDevToolsOpened: () => !wc.isDestroyed() && wc.isDevToolsOpened(),
+      debugger: wc.debugger,
+      loadURL: (url) => wc.loadURL(url),
+      getURL: () => (wc.isDestroyed() ? '' : wc.getURL()),
+      getTitle: () => (wc.isDestroyed() ? '' : wc.getTitle()),
+      canGoBack: () => !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
+      canGoForward: () => !wc.isDestroyed() && wc.navigationHistory.canGoForward(),
+      goBack: () => {
+        if (!wc.isDestroyed()) wc.navigationHistory.goBack();
+      },
+      goForward: () => {
+        if (!wc.isDestroyed()) wc.navigationHistory.goForward();
+      },
+      reload: () => {
+        if (!wc.isDestroyed()) wc.reload();
+      },
+      stop: () => {
+        if (!wc.isDestroyed()) wc.stop();
+      },
+      focus: () => {
+        if (!wc.isDestroyed()) wc.focus();
+      },
+      close: () => {
+        if (!wc.isDestroyed()) wc.close();
+      },
+      setUserAgent: (ua) => {
+        if (!wc.isDestroyed()) wc.setUserAgent(ua);
+      },
+      openDevTools: (opts) => {
+        if (!wc.isDestroyed()) wc.openDevTools(opts);
+      },
+      setWindowOpenHandler: (handler) => wc.setWindowOpenHandler(handler),
+      on: ((event: string, listener: (...args: unknown[]) => void) => {
+        wc.on(event as never, listener as never);
+      }) as BrowserWebContentsLike['on'],
+    };
+    browserContentsAdapters.set(wc, adapted);
+  }
+  return adapted;
+}
+
+function adaptBrowserSession(ses: Session): BrowserSessionLike {
+  managedBrowserSessions.add(ses);
+  let adapted = browserSessionAdapters.get(ses);
+  if (!adapted) {
+    adapted = {
+      getUserAgent: () => ses.getUserAgent(),
+      setUserAgent: (ua) => ses.setUserAgent(ua),
+      setPermissionRequestHandler: (handler) => ses.setPermissionRequestHandler(handler),
+      setPermissionCheckHandler: (handler) => ses.setPermissionCheckHandler(handler),
+      onBeforeSendHeaders: (listener) => ses.webRequest.onBeforeSendHeaders(listener),
+      onWillDownload: (listener) => {
+        ses.on('will-download', (_ev, item, wc) => listener(item, adaptBrowserContents(wc)));
+      },
+      fetch: (url, init) => ses.fetch(url, init),
+      clearStorageData: () => ses.clearStorageData(),
+      clearCache: () => ses.clearCache(),
+    };
+    browserSessionAdapters.set(ses, adapted);
+  }
+  return adapted;
+}
+
+function adaptBrowserView(raw: WebContentsView): BrowserWebContentsViewLike {
+  const wrapper: BrowserWebContentsViewLike = {
+    webContents: adaptBrowserContents(raw.webContents),
+    setBounds: (rect) => raw.setBounds(rect),
+    setVisible: (visible) => raw.setVisible(visible),
+  };
+  rawViews.set(wrapper, raw);
+  return wrapper;
+}
+
+function adaptVscodeContents(wc: WebContents): VscodeWebContentsLike {
+  let adapted = vscodeContentsAdapters.get(wc);
+  if (!adapted) {
+    adapted = {
+      isDestroyed: () => wc.isDestroyed(),
+      isCurrentlyAudible: () => !wc.isDestroyed() && wc.isCurrentlyAudible(),
+      isDevToolsOpened: () => !wc.isDestroyed() && wc.isDevToolsOpened(),
+      debugger: wc.debugger,
+      loadURL: (url) => wc.loadURL(url),
+      getURL: () => (wc.isDestroyed() ? '' : wc.getURL()),
+      focus: () => {
+        if (!wc.isDestroyed()) wc.focus();
+      },
+      close: () => {
+        if (!wc.isDestroyed()) wc.close();
+      },
+      setZoomFactor: (factor) => {
+        if (!wc.isDestroyed()) wc.setZoomFactor(factor);
+      },
+      setWindowOpenHandler: (handler) => wc.setWindowOpenHandler(handler),
+      on: ((event: string, listener: (...args: unknown[]) => void) => {
+        wc.on(event as never, listener as never);
+      }) as VscodeWebContentsLike['on'],
+    };
+    vscodeContentsAdapters.set(wc, adapted);
+  }
+  return adapted;
+}
+
+function adaptVscodeSession(ses: Session): VscodeSessionLike {
+  managedVscodeSessions.add(ses);
+  let adapted = vscodeSessionAdapters.get(ses);
+  if (!adapted) {
+    adapted = {
+      protocol: ses.protocol,
+      fetch: (req, init) => ses.fetch(req, init),
+      setPermissionRequestHandler: (handler) => ses.setPermissionRequestHandler(handler),
+      setPermissionCheckHandler: (handler) => ses.setPermissionCheckHandler(handler),
+      onWillDownload: (listener) => {
+        ses.on('will-download', (_ev, item, wc) => listener(item, adaptVscodeContents(wc)));
+      },
+    };
+    vscodeSessionAdapters.set(ses, adapted);
+  }
+  return adapted;
+}
+
+function adaptVscodeView(raw: WebContentsView): VscodeWebContentsViewLike {
+  const wrapper: VscodeWebContentsViewLike = {
+    webContents: adaptVscodeContents(raw.webContents),
+    setBounds: (rect) => raw.setBounds(rect),
+    setVisible: (visible) => raw.setVisible(visible),
+  };
+  rawViews.set(wrapper, raw);
+  return wrapper;
+}
 
 function detachedForContents(contents: WebContents) {
   for (const entry of detachedWindows.values()) {
@@ -270,6 +484,8 @@ async function fail(error: unknown) {
   // Stop before showing a modal dialog, including after a startup timeout.
   stopDevWatch();
   stopFollowing();
+  browserHost?.dispose();
+  vscodeHost?.dispose();
   if (!serving && mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
   await hub?.stop();
   if (quitting) return;
@@ -287,45 +503,11 @@ function openExternal(url: string) {
   if (isExternal(url)) void shell.openExternal(url).catch(console.error);
 }
 
-// Install on every window, including program windows and standalone VS Code.
+// Install on every app window (program windows, standalone windows); native
+// browser WebContentsViews and isolated VS Code WebContentsViews install their
+// own stricter handlers in browserHost.ts / vscodeHost.ts.
 app.on('web-contents-created', (_event, contents) => {
-  // A webview attaches only in the main window's own page, and only as the
-  // browser panes' guest, at an address that is not the hub's (policy.ts
-  // guestPreferences).
-  contents.on('will-attach-webview', (event, prefs, params) => {
-    const isAppWindow = (!!mainWindow && contents === mainWindow.webContents) || !!detachedForContents(contents);
-    const ok = isAppWindow && isInternal(contents.getURL(), origin) && guestPreferences(prefs, params, origin);
-    if (!ok) event.preventDefault();
-  });
-  if (contents.getType() === 'webview') {
-    // A guest is a web page of the browser pane: it follows http(s) links
-    // itself, never to the hub's own address, and a popup becomes a new
-    // browser tab in the page, a few at a time (policy.ts popupGate). Its
-    // scripts never hand anything to the system's browser, and it gets no
-    // menu.
-    contents.on('will-navigate', (event, url) => {
-      if (!guestMayNavigate(url, origin)) event.preventDefault();
-    });
-    contents.on('will-redirect', (event, url) => {
-      if (!guestMayNavigate(url, origin)) event.preventDefault();
-    });
-    // The page gets none of the guest's keys: Cmd or Alt let go is passed on,
-    // the release a swipe over the page waits for.
-    contents.on('before-input-event', (_event, input) => {
-      if (input.type !== 'keyUp' || (input.key !== 'Meta' && input.key !== 'Alt')) return;
-      const host = contents.hostWebContents;
-      if (host && !host.isDestroyed() && host.mainFrame) host.mainFrame.send(channels.browserKeyUp, input.key);
-    });
-    const mayPopup = popupGate();
-    contents.setWindowOpenHandler(({ url }) => {
-      const host = contents.hostWebContents;
-      if (guestMayNavigate(url, origin) && host && !host.isDestroyed() && host.mainFrame && mayPopup()) {
-        host.mainFrame.send(channels.browserOpen, url);
-      }
-      return { action: 'deny' };
-    });
-    return;
-  }
+  if (managedBrowserSessions.has(contents.session) || managedVscodeSessions.has(contents.session)) return;
   contents.on('will-navigate', (event, url) => {
     if (!isInternal(url, origin)) {
       event.preventDefault();
@@ -336,7 +518,7 @@ app.on('web-contents-created', (_event, contents) => {
     if (isMainFrame && !isInternal(url, origin)) event.preventDefault();
   });
   contents.setWindowOpenHandler(({ url }) => {
-    // The app's other windows (program windows, VS Code's own): its
+    // The app's other windows (program windows, standalone windows): its
     // session, and the channels to the hub in each frame.
     if (isInternal(url, origin)) {
       return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: appWindowPreferences(join(__dirname, 'frames.cjs')) } };
@@ -417,13 +599,14 @@ function applyDisabled(next: Set<string>) {
   syncMenuEnabled();
 }
 
-/** Zooms the main window and any detached tab windows to the zoom setting. */
+/** Zooms the main window, detached tab windows, and isolated VS Code views to the zoom setting. */
 function applyZoom() {
   const apply = (contents: WebContents | undefined) => {
     if (contents && !contents.isDestroyed() && contents.getZoomFactor() !== zoomFactor) contents.setZoomFactor(zoomFactor);
   };
   apply(mainWindow?.webContents);
   for (const entry of detachedWindows.values()) apply(entry.win.webContents);
+  vscodeHost?.applyZoom(zoomFactor);
 }
 
 /** Keeps the macOS traffic lights vertically centered in the integrated header
@@ -590,6 +773,45 @@ ipc.handle('vault.prove', async (_ctx, nonce) => (verify ? await verify.prove(no
 ipc.handle('vault.canUnlock', async () => (verify ? await verify.canUnlock() : false));
 ipc.handle('vault.unlock', async (_ctx, nonce) => (verify ? await verify.unlock(nonce) : null));
 ipc.handle('vault.enroll', async (_ctx, nonce) => (verify ? await verify.enroll(nonce) : null));
+
+// Native browser WebContentsView endpoints (browserHost.ts)
+ipc.handle('browser.create', (ctx, opts) =>
+  browserHost ? browserHost.create(windowIdOf(ctx), opts) : ({ ok: false, error: 'unavailable' } as const),
+);
+ipc.on('browser.place', (ctx, { viewId, rect }) => browserHost?.place(windowIdOf(ctx), viewId, rect));
+ipc.handle('browser.navigate', (ctx, { viewId, url }) =>
+  browserHost ? browserHost.navigate(windowIdOf(ctx), viewId, url) : ({ ok: false, error: 'unavailable' } as const),
+);
+ipc.on('browser.goBack', (ctx, viewId) => browserHost?.goBack(windowIdOf(ctx), viewId));
+ipc.on('browser.goForward', (ctx, viewId) => browserHost?.goForward(windowIdOf(ctx), viewId));
+ipc.on('browser.reload', (ctx, viewId) => browserHost?.reload(windowIdOf(ctx), viewId));
+ipc.on('browser.stop', (ctx, viewId) => browserHost?.stop(windowIdOf(ctx), viewId));
+ipc.handle('browser.devtools', (ctx, viewId) => (browserHost ? browserHost.openDevTools(windowIdOf(ctx), viewId) : false));
+ipc.on('browser.setShortcuts', (ctx, shortcuts) => browserHost?.setShortcuts(windowIdOf(ctx), shortcuts));
+ipc.handle('browser.reparent', (ctx, { viewId, target }) => {
+  const caller = windowIdOf(ctx);
+  return browserHost ? browserHost.reparent(caller, viewId, resolveTargetWindowId(caller, target)) : false;
+});
+ipc.on('browser.destroy', (ctx, viewId) => browserHost?.destroy(windowIdOf(ctx), viewId));
+ipc.on('browser.closePopup', (ctx, viewId) => browserHost?.closePopup(windowIdOf(ctx), viewId));
+ipc.on('browser.focus', (ctx, viewId) => browserHost?.focus(windowIdOf(ctx), viewId));
+
+// Browser identity profile partition endpoints (webApps.ts)
+ipc.handle('profiles.deletePartition', async (_ctx, profileId) =>
+  profileWhitelist ? await profileWhitelist.deletePartition(profileId) : false,
+);
+ipc.handle('profiles.sync', async () => (profileWhitelist ? await profileWhitelist.sync() : { ok: false, profiles: [] }));
+
+// Isolated-origin VS Code WebContentsView endpoints (vscodeHost.ts)
+ipc.handle('vscode.open', (ctx, opts) => (vscodeHost ? vscodeHost.open(windowIdOf(ctx), opts) : false));
+ipc.on('vscode.place', (ctx, { viewId, rect }) => vscodeHost?.place(windowIdOf(ctx), viewId, rect));
+ipc.on('vscode.destroy', (ctx, viewId) => vscodeHost?.destroy(windowIdOf(ctx), viewId));
+ipc.on('vscode.focus', (ctx, viewId) => vscodeHost?.focus(windowIdOf(ctx), viewId));
+ipc.handle('vscode.reparent', (ctx, { viewId, target }) => {
+  const caller = windowIdOf(ctx);
+  return vscodeHost ? vscodeHost.reparent(caller, viewId, resolveTargetWindowId(caller, target)) : false;
+});
+
 const unwiredIpc = ipc.missingEndpoints();
 if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
 
@@ -609,14 +831,17 @@ async function proofPurpose(nonce: string): Promise<unknown> {
   return res.ok ? await res.json() : undefined;
 }
 
-// A channel to the hub for a frame of the app's origin (frames.ts): the
-// main process checks the frame and builds the request from what it knows
-// of it, hands one end to the hub and the other to the frame. A request
-// it refuses gets a channel that is closed at once.
+// A channel to the hub for a frame of the app's origin or an isolated VS Code
+// view's origin (frames.ts): the main process checks the frame (and for VS Code
+// views restricts paths strictly to that bound machine's `/m/<id>/code/*`),
+// hands one end to the hub and the other to the frame. A request it refuses
+// gets a channel that is closed at once.
 ipcMain.on(channels.openChannel, (event, id: unknown, path: unknown, protocols: unknown) => {
   const frame = event.senderFrame;
   if (!frame || !isChannelId(id)) return;
-  const head = channelHead(frame.origin, path, protocols);
+  const appHead = channelHead(frame.origin, path, protocols);
+  const codeResolved = appHead ? undefined : vscodeHost?.resolveChannelHead(frame.origin, path, protocols);
+  const head = appHead ?? codeResolved?.head;
   const { port1, port2 } = new MessageChannelMain();
   if (head && hub) void hub.connect(head, port1);
   else refuseChannel(electronPort(port1), 'refused');
@@ -755,6 +980,8 @@ function createWindow() {
     else if (!reportingError && !quitting && !win.isDestroyed()) win.show();
   });
   win.on('closed', () => {
+    browserHost?.destroyWindow(MAIN_WINDOW_ID);
+    vscodeHost?.destroyWindow(MAIN_WINDOW_ID);
     g.reset();
     if (guard === g) guard = undefined;
     nativeTheme.off('updated', onTheme);
@@ -830,7 +1057,7 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
       return () => clearTimeout(t);
     },
   });
-  const entry: DetachedEntry = { win, guard: g, docking: false };
+  const entry: DetachedEntry = { key, win, guard: g, docking: false };
   detachedWindows.set(key, entry);
   const onTheme = () => {
     if (!win.isDestroyed()) win.setBackgroundColor(windowBackground());
@@ -871,6 +1098,9 @@ function openDetachedTabWindow(req: OpenTabWindowOptions): boolean {
     if (!reportingError && !quitting && !win.isDestroyed()) win.show();
   });
   win.on('closed', () => {
+    const winId = detachedWindowId(key);
+    browserHost?.destroyWindow(winId);
+    vscodeHost?.destroyWindow(winId);
     clearTimeout(entry.dockTimer);
     g.reset();
     nativeTheme.off('updated', onTheme);
@@ -902,6 +1132,8 @@ app.on('before-quit', (event) => {
   bootGate?.abort();
   stopDevWatch();
   stopFollowing();
+  browserHost?.dispose();
+  vscodeHost?.dispose();
   notifications.closeAll();
   if (stopped) return;
   if (systemShutdown) {
@@ -1060,13 +1292,44 @@ if (debugPort.kind === 'rejected') {
       ses.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
         return allowPermission(permission, details.requestingUrl || requestingOrigin, contents?.getURL() || '', origin, details);
       });
-      // The browser panes' guests live in their own partition, so they share
-      // nothing with the app, and the app's origin is not the hub's there.
-      // A guest gets no permission but full screen; downloads keep
-      // Electron's save dialog (no will-download handler saves by itself).
-      const guests = session.fromPartition(BROWSER_PARTITION);
-      guests.setPermissionRequestHandler((_contents, permission, callback) => callback(allowGuestPermission(permission)));
-      guests.setPermissionCheckHandler((_contents, permission) => allowGuestPermission(permission));
+      // Native browser views live in isolated partitions (`persist:browser` and
+      // whitelisted `persist:profile-<id>`), configured uniformly with fullscreen
+      // permission only, system DNS/proxy, default Chromium cert checks, no preload,
+      // and User-Agent stripping (preserving `Electron/` on accounts.google.com).
+      const userDataDir = app.getPath('userData');
+      const profiles = new ProfileWhitelist({
+        hub: host,
+        userDataDir,
+        platform,
+        onProfileRemoved: (profileId) => browserHost?.clearProfile(profileId),
+      });
+      profileWhitelist = profiles;
+      const favicons = new FaviconCache({ dir: join(userDataDir, 'browser-favicons') });
+      browserHost = new BrowserHost({
+        origin,
+        appName: APP_NAME,
+        appSlug: APP_SLUG,
+        profiles,
+        favicons,
+        getWindow: getHostWindow,
+        getSession: (part) => adaptBrowserSession(session.fromPartition(part)),
+        createView: ({ webPreferences, adoptWebContents }) => {
+          const raw = new WebContentsView(
+            adoptWebContents ? { webContents: adoptWebContents as WebContents, webPreferences } : { webPreferences },
+          );
+          return adaptBrowserView(raw);
+        },
+      });
+      browserHost.configureSession(BROWSER_PARTITION);
+      vscodeHost = new VscodeHost({
+        framePreloadPath: join(__dirname, 'frames.cjs'),
+        getHub: (hubId) => (hubId === DEFAULT_LOCAL_HUB_ID ? host : undefined),
+        getWindow: getHostWindow,
+        getSession: (part) => adaptVscodeSession(session.fromPartition(part)),
+        createView: (webPreferences) => adaptVscodeView(new WebContentsView({ webPreferences })),
+        openExternal,
+        getZoomFactor: () => zoomFactor,
+      });
       verify = verifier(key, {
         platform,
         canPromptTouchID: () => platform === 'darwin' && systemPreferences.canPromptTouchID(),
@@ -1081,7 +1344,7 @@ if (debugPort.kind === 'rejected') {
           enclave: enclaveFor(helperRunner(helperPath(app.isPackaged ? process.resourcesPath : undefined, app.getAppPath()))),
         }),
         ...(platform === 'win32' && { helloKeys: helloKeysFor(runPowerShell) }),
-        unlockStore: unlockStore(app.getPath('userData'), safeStorage, { prepare: keychainStep() }),
+        unlockStore: unlockStore(userDataDir, safeStorage, { prepare: keychainStep() }),
       });
       if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'assets', 'icon.png'));
       // Windows and Linux show these in About (macOS reads its bundle).
@@ -1092,13 +1355,19 @@ if (debugPort.kind === 'rejected') {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
       });
       bootGate = gate;
-      stopFollowing = followHub(host, keys, { bindings: applyBindings, settings: applySettings });
+      const syncWebApps = () => {
+        void profiles.sync();
+      };
+      stopFollowing = followHub(host, keys, { bindings: applyBindings, settings: applySettings, webApps: syncWebApps });
       createWindow();
       await starting;
       serving = true;
       if (quitting || reportingError) return;
+      // Sync whitelisted profile partitions from the built-in Hub and sweep
+      // orphaned `profile-*` directories on startup.
+      void profiles.sync();
       if (debugPort.kind === 'enabled') {
-        const endpoint = readDevToolsEndpoint(app.getPath('userData'));
+        const endpoint = readDevToolsEndpoint(userDataDir);
         if (endpoint) process.stderr.write(`[dev] CDP endpoint: ${endpoint.httpUrl}\n`);
       }
       if (devMode.watchBackendDir) {
@@ -1110,7 +1379,7 @@ if (debugPort.kind === 'rejected') {
           ],
           onReattached: () => {
             stopFollowing();
-            stopFollowing = followHub(host, keys, { bindings: applyBindings, settings: applySettings });
+            stopFollowing = followHub(host, keys, { bindings: applyBindings, settings: applySettings, webApps: syncWebApps });
           },
           log: (line) => process.stderr.write(line),
         });

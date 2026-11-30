@@ -27,10 +27,11 @@ export interface HostCaps {
   readonly vaultVerify: boolean;
   readonly speech: boolean;
   readonly browser: boolean;
+  readonly nativeBrowser: boolean;
   readonly browserKeyUp: boolean;
-  /** Step 2 extension points (false in Step 1). */
   readonly webApps: boolean;
   readonly profiles: boolean;
+  readonly isolatedVscode: boolean;
   readonly forwards: boolean;
 }
 
@@ -56,9 +57,11 @@ export function capsOf(ports: HostPorts): HostCaps {
     vaultVerify: ports.vault.available,
     speech: ports.speech.available,
     browser: ports.browser.available,
+    nativeBrowser: ports.browser.nativeView,
     browserKeyUp: ports.browser.canTrackKeyUp,
     webApps: ports.profiles.available,
     profiles: ports.profiles.available,
+    isolatedVscode: ports.vscode.available,
     forwards: ports.forwards.available,
   };
 }

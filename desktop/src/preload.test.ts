@@ -18,9 +18,11 @@ const common = [
   'onCommand',
   'onOpenFolders',
   'pathForFile',
+  'profiles',
   'setDisabledCommands',
   'setUnsaved',
   'verifyUser',
+  'vscode',
   'windows',
 ];
 
@@ -176,13 +178,18 @@ test('detached tab windows bridge exposes only per-window methods and validates 
     'onCloseRequest',
     'onCommand',
     'pathForFile',
+    'profiles',
     'setUnsaved',
+    'vscode',
     'windows',
   ];
   for (const platform of ['darwin', 'linux', 'win32']) {
     const det = desktopShellFor(platform, true);
     assert.equal(det.detached, true);
     assert.deepEqual(Object.keys(det).sort(), expectedDetached);
+    assert.equal('deletePartition' in det.profiles!, false, 'detached windows cannot delete profile partitions');
+    assert.equal(typeof det.profiles!.sync, 'function');
+    assert.ok(det.vscode);
     assert.equal('titlebar' in det, false);
     assert.equal('privacy' in det, false);
     assert.equal('verifyUser' in det, false);
@@ -555,5 +562,77 @@ test('preload enforces contract parameter and event payload limits', async () =>
   receive(channels.openFolders, { folders: ['/ok'], skipped: 0 });
   offFolders();
   assert.deepEqual(batches, [{ folders: ['/ok'], skipped: 0 }]);
+  sent.length = 0;
+});
+
+test('Step 2 native browser, profiles, and isolated VS Code preload bridges validate arguments and events', async () => {
+  invoked.length = 0;
+  sent.length = 0;
+  answers.set(channels.browserCreate, { ok: true });
+  answers.set(channels.browserDevtools, true);
+  answers.set(channels.profilesSync, { ok: true, profiles: ['work'] });
+  answers.set(channels.profilesDeletePartition, true);
+  answers.set(channels.vscodeOpen, true);
+
+  // Invalid browser view creation drops before IPC.
+  assert.deepEqual(await shell.browser!.create!({ viewId: 'bad view', url: 'https://example.com' }), { ok: false, error: 'unavailable' });
+  assert.deepEqual(await shell.browser!.create!({ viewId: 'local|v1', url: 'https://example.com', profile: '../evil' }), {
+    ok: false,
+    error: 'unavailable',
+  });
+  assert.deepEqual(await shell.browser!.create!({ viewId: 'local|v1', url: 'https://example.com', profile: 'work' }), { ok: true });
+  assert.equal(await shell.browser!.devtools!('local|v1'), true);
+  shell.browser!.place!({ viewId: 'local|v1', rect: { x: 1, y: 2, width: 300, height: 200 } });
+  shell.browser!.place!({ viewId: 'local|v1', rect: null });
+  shell.browser!.setShortcuts!(['cmd+l', 'ctrl+shift+p']);
+  shell.browser!.setShortcuts!(Array(65).fill('cmd+l')); // exceeds 64 cap -> dropped
+
+  assert.deepEqual(await shell.profiles!.sync(), { ok: true, profiles: ['work'] });
+  assert.equal(await shell.profiles!.deletePartition!('../escape'), false);
+  assert.equal(await shell.profiles!.deletePartition!('work'), true);
+
+  assert.equal(await shell.vscode!.open({ viewId: 'local|c1', machineId: 'local', folder: '/tmp' }), true);
+  shell.vscode!.place({ viewId: 'local|c1', rect: { x: 0, y: 0, width: 400, height: 300 } });
+
+  assert.deepEqual(
+    invoked.map((i) => i.channel),
+    [channels.browserCreate, channels.browserDevtools, channels.profilesSync, channels.profilesDeletePartition, channels.vscodeOpen],
+  );
+  assert.deepEqual(
+    sent.map((s) => s.channel),
+    [channels.browserPlace, channels.browserPlace, channels.browserSetShortcuts, channels.vscodePlace],
+  );
+
+  // Event decoders drop malformed payloads and deliver valid ones.
+  const navs: unknown[] = [];
+  const offNav = shell.browser!.onNavState!((n) => navs.push(n));
+  receive(channels.browserNavState, {
+    viewId: 'local|v1',
+    url: 'https://example.com',
+    title: 'Example',
+    favicon: 'javascript:alert(1)',
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+  });
+  receive(channels.browserNavState, {
+    viewId: 'local|v1',
+    url: 'https://example.com',
+    title: 'Example',
+    favicon: 'data:image/png;base64,AA==',
+    loading: false,
+    canGoBack: true,
+    canGoForward: false,
+  });
+  offNav();
+  assert.equal(navs.length, 1);
+
+  const codeFocus: unknown[] = [];
+  const offCodeFocus = shell.vscode!.onFocus((f) => codeFocus.push(f));
+  receive(channels.vscodeViewFocus, { viewId: 'local|c1', machineId: 'local' });
+  receive(channels.vscodeViewFocus, { viewId: 'bad id', machineId: 'local' });
+  offCodeFocus();
+  assert.deepEqual(codeFocus, [{ viewId: 'local|c1', machineId: 'local' }]);
+  invoked.length = 0;
   sent.length = 0;
 });

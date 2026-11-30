@@ -1,7 +1,7 @@
 // Desktop (Electron) implementation of HostPorts backed by window.desktopShell.
 // Only files under web/src/host/desktop/ may reference DesktopShell / desktopShell.
 import { openChannel } from '../../lib/transport';
-import type { DesktopShell, HostMode } from '../contract';
+import type { BrowserViewResult, DesktopShell, HostMode } from '../contract';
 import { SPEECH_WS_PATH, type HostPorts } from '../ports';
 import { readDesktopShell } from './bridge';
 
@@ -9,11 +9,12 @@ export { readDesktopShell } from './bridge';
 
 const noop = () => {};
 const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
+const UNAVAILABLE_BROWSER: BrowserViewResult = { ok: false, error: 'unavailable' };
 
 /** Adapts an Electron preload DesktopShell bridge into domain-split HostPorts.
  * In `remote` mode, local-machine-only ports (fileDrop, folderQueue,
- * fullDiskAccess) report unavailable while speech still delegates to the local
- * built-in hub. */
+ * fullDiskAccess) report unavailable while speech, native browser views,
+ * identity profiles, and isolated VS Code views continue delegating cleanly. */
 export function createDesktopHost(shell: DesktopShell): HostPorts {
   const modeOf = (): HostMode => (shell.mode === 'remote' ? 'remote' : 'local');
   const isLocal = () => modeOf() === 'local';
@@ -182,9 +183,53 @@ export function createDesktopHost(shell: DesktopShell): HostPorts {
       get available() {
         return Boolean(shell.browser);
       },
-      nativeView: false,
+      get nativeView() {
+        return typeof shell.browser?.create === 'function' && typeof shell.browser?.place === 'function';
+      },
       get canTrackKeyUp() {
         return typeof shell.browser?.onKeyUp === 'function';
+      },
+      create(opts) {
+        return shell.browser?.create ? shell.browser.create(opts) : Promise.resolve(UNAVAILABLE_BROWSER);
+      },
+      open(opts) {
+        return shell.browser?.create ? shell.browser.create(opts) : Promise.resolve(UNAVAILABLE_BROWSER);
+      },
+      place(viewId, rect) {
+        shell.browser?.place?.({ viewId, rect });
+      },
+      navigate(viewId, url) {
+        return shell.browser?.navigate ? shell.browser.navigate({ viewId, url }) : Promise.resolve(UNAVAILABLE_BROWSER);
+      },
+      goBack(viewId) {
+        shell.browser?.goBack?.(viewId);
+      },
+      goForward(viewId) {
+        shell.browser?.goForward?.(viewId);
+      },
+      reload(viewId) {
+        shell.browser?.reload?.(viewId);
+      },
+      stop(viewId) {
+        shell.browser?.stop?.(viewId);
+      },
+      devtools(viewId) {
+        return shell.browser?.devtools ? shell.browser.devtools(viewId) : Promise.resolve(false);
+      },
+      setShortcuts(shortcuts) {
+        shell.browser?.setShortcuts?.(shortcuts);
+      },
+      reparent(args) {
+        return shell.browser?.reparent ? shell.browser.reparent(args) : Promise.resolve(false);
+      },
+      destroy(viewId) {
+        shell.browser?.destroy?.(viewId);
+      },
+      closePopup(viewId) {
+        shell.browser?.closePopup?.(viewId);
+      },
+      focus(viewId) {
+        shell.browser?.focus?.(viewId);
       },
       onOpen(fn) {
         return shell.browser?.onOpen ? shell.browser.onOpen(fn) : noop;
@@ -192,9 +237,62 @@ export function createDesktopHost(shell: DesktopShell): HostPorts {
       onKeyUp(fn) {
         return shell.browser?.onKeyUp ? shell.browser.onKeyUp(fn) : noop;
       },
+      onNavState(fn) {
+        return shell.browser?.onNavState ? shell.browser.onNavState(fn) : noop;
+      },
+      onPopupOpen(fn) {
+        return shell.browser?.onPopupOpen ? shell.browser.onPopupOpen(fn) : noop;
+      },
+      onPopupClosed(fn) {
+        return shell.browser?.onPopupClosed ? shell.browser.onPopupClosed(fn) : noop;
+      },
+      onViewFocus(fn) {
+        return shell.browser?.onViewFocus ? shell.browser.onViewFocus(fn) : noop;
+      },
+      onShortcut(fn) {
+        return shell.browser?.onShortcut ? shell.browser.onShortcut(fn) : noop;
+      },
     },
 
-    profiles: { available: false },
+    profiles: {
+      get available() {
+        return Boolean(shell.profiles);
+      },
+      get canDeletePartition() {
+        return typeof shell.profiles?.deletePartition === 'function';
+      },
+      deletePartition(profileId) {
+        return shell.profiles?.deletePartition ? shell.profiles.deletePartition(profileId) : Promise.resolve(false);
+      },
+      syncProfiles() {
+        return shell.profiles ? shell.profiles.sync() : Promise.resolve({ ok: false, profiles: [] });
+      },
+    },
+
+    vscode: {
+      get available() {
+        return Boolean(shell.vscode);
+      },
+      open(opts) {
+        return shell.vscode ? shell.vscode.open(opts) : Promise.resolve(false);
+      },
+      place(viewId, rect) {
+        shell.vscode?.place({ viewId, rect });
+      },
+      destroy(viewId) {
+        shell.vscode?.destroy(viewId);
+      },
+      focus(viewId) {
+        shell.vscode?.focus(viewId);
+      },
+      reparent(args) {
+        return shell.vscode ? shell.vscode.reparent(args) : Promise.resolve(false);
+      },
+      onFocus(fn) {
+        return shell.vscode ? shell.vscode.onFocus(fn) : noop;
+      },
+    },
+
     forwards: { available: false },
   };
 }

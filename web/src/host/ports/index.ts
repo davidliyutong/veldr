@@ -11,6 +11,7 @@ import type { MenuPort } from './menu';
 import type { NotificationsPort } from './notifications';
 import type { SpeechPort } from './speech';
 import type { VaultPort } from './vault';
+import type { VscodeHostPort } from './vscode';
 import type { WindowPort } from './window';
 
 export type { BrowserHostPort } from './browser';
@@ -25,6 +26,7 @@ export type { MenuPort } from './menu';
 export type { NotificationsPort } from './notifications';
 export { SPEECH_WS_PATH, type SpeechPort } from './speech';
 export type { VaultPort, VaultVerifyUser } from './vault';
+export type { VscodeHostPort } from './vscode';
 export type { WindowPort } from './window';
 
 export type HostKind = 'desktop' | 'browser';
@@ -46,10 +48,12 @@ export interface HostPorts {
   readonly fullDiskAccess: FullDiskAccessPort;
   readonly vault: VaultPort;
   readonly speech: SpeechPort;
-  /** Embedded browser pane host integration (extended in Step 2 with native views). */
+  /** Embedded browser pane host integration (native WebContentsView on desktop). */
   readonly browser: BrowserHostPort;
-  /** Step 2 extension point: browser identity pools & desktop Web Apps. */
+  /** Desktop browser identity partitions & Web Apps whitelist management. */
   readonly profiles: ProfilesPort;
-  /** Step 2 / Step 3 extension point: host-managed loopback port forwarding. */
+  /** Isolated-origin VS Code WebContentsView host integration (desktop). */
+  readonly vscode: VscodeHostPort;
+  /** Step 3 extension point: host-managed loopback port forwarding. */
   readonly forwards: ForwardsPort;
 }

@@ -1,18 +1,29 @@
-// The app's origin in the app's session: each request to it goes to the
-// hub (hub.ts HubHost.request), which answers it in process; requests
-// to other addresses (VS Code's extension gallery, say) go to the network
-// as they would without the handler.
+// Protocol handlers for the app's session and isolated VS Code partitions:
+//
+// 1. App session (`serveApp`): intercepts `https://<slug>.localhost` and hands
+//    requests to the hub (or Vite dev proxy in dev mode); requests to other
+//    hosts go to the network as without the handler.
+//
+// 2. Isolated VS Code partition (`serveCodeOrigin`): intercepts `https` on a
+//    per-(hubId, machineId) partition `persist:code-<hubLabel>-<machineLabel>`
+//    and forwards ONLY requests to `https://<machineLabel>.code.<hubLabel>.<slug>.localhost`
+//    whose path targets that exact machine's code-server proxy (`/m/<id>/code/*`)
+//    or code-server preparation status/start (`/api/m/<id>/code/status`,
+//    `POST /api/m/<id>/code/start`). All other Hub APIs, other machines,
+//    code-server port proxy routes (`/proxy/`, `/absproxy/`), and `APP_ORIGIN`
+//    are refused with 403; external HTTPS hosts (extension marketplace) pass
+//    through to the network.
 //
 // What Chromium does for a request over the network it does not do for
 // one a handler answers: the handler sees no Origin header (Electron also
 // removes an "Origin: null") and no Sec-Fetch-* headers, and any page may
-// read the answer, CORS or not, a sandboxed frame's or another site's in a
-// VS Code window included. Who asked is the request's initiatorOrigin,
-// which Electron sets from the frame that made it and the page cannot
-// change ("null" for an opaque origin; none for a request the browser
-// started itself, such as the window's first load): the hub gets it as
-// the request's Origin, and its guard refuses every origin but the app's.
-import { APP_HOST } from './origin';
+// read the answer, CORS or not. The main process therefore checks
+// `initiatorOrigin` (which the page cannot forge) and passes the verified
+// Origin to the hub.
+import type { ChannelHead } from '../../backend/hosts/desktop/bridge';
+import { APP_HOST, APP_ORIGIN } from './origin';
+
+const normalizeHost = (host: string) => host.toLowerCase().replace(/\.+$/, '');
 
 /** Whether url is of the app's origin. */
 export function forHub(url: string): boolean {
@@ -22,6 +33,13 @@ export function forHub(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Whether hostname is the app's own host or any reserved subdomain below it
+ * (e.g. isolated VS Code origins or remote hub origins). */
+export function isReservedAppHost(hostname: string): boolean {
+  const h = normalizeHost(hostname);
+  return h === APP_HOST || h.endsWith(`.${APP_HOST}`);
 }
 
 /** What the handler uses of a session (Electron's Session). */
@@ -52,4 +70,151 @@ export function serveApp(
     if (!forHub(req.url)) return bypass(req);
     return options?.devProxy?.(req, bypass) ?? hub.request(req, req.initiatorOrigin);
   });
+}
+
+/** Binding of an isolated VS Code partition to a single `(hubId, machineId)`. */
+export interface CodeOriginBinding {
+  readonly hubId: string;
+  readonly machineId: string;
+  readonly host: string;
+  readonly origin: string;
+}
+
+function isPortProxySubpath(subpath: string): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(subpath);
+  } catch {
+    // Malformed percent encoding is refused closed.
+    return true;
+  }
+  const lower = decoded.toLowerCase();
+  return ['/proxy', '/absproxy'].some((p) => lower === p || lower.startsWith(`${p}/`));
+}
+
+/** Whether `pathname` (with `method`) is strictly permitted for an isolated
+ * VS Code view bound to `machineId`:
+ * - `/m/<encodedMachineId>/code` and `/m/<encodedMachineId>/code/*` (except port proxy)
+ * - `GET /api/m/<encodedMachineId>/code/status` and `POST /api/m/<encodedMachineId>/code/start`
+ *   (used by the loading page while preparing code-server).
+ * Rejects path traversal, other machines, and every other Hub route. */
+export function isAllowedCodePath(pathname: string, method: string, machineId: string, websocketOnly = false): boolean {
+  if (!pathname.startsWith('/') || pathname.includes('\\')) return false;
+  let normalized: string;
+  try {
+    const u = new URL(pathname, APP_ORIGIN);
+    if (u.origin !== APP_ORIGIN) return false;
+    normalized = u.pathname;
+  } catch {
+    return false;
+  }
+  // Reject encoded path-traversal segments (`%2e%2e`, `%2f`, `%5c`) in the prefix.
+  const encodedId = encodeURIComponent(machineId);
+  const codeBase = `/m/${encodedId}/code`;
+  if (normalized === codeBase || normalized.startsWith(`${codeBase}/`)) {
+    const below = normalized.slice(codeBase.length) || '/';
+    return !isPortProxySubpath(below);
+  }
+  if (websocketOnly) return false;
+  const upper = method.toUpperCase();
+  if (upper === 'GET' && normalized === `/api/m/${encodedId}/code/status`) return true;
+  if (upper === 'POST' && normalized === `/api/m/${encodedId}/code/start`) return true;
+  return false;
+}
+
+/** Rewrites an intercepted request from an isolated VS Code origin to the
+ * Hub's internal origin while stripping caller-supplied Host/Origin headers. */
+function rewriteToHub(req: Request, u: URL): Request {
+  const headers = new Headers();
+  req.headers.forEach((v, k) => {
+    const lower = k.toLowerCase();
+    if (lower === 'host' || lower === 'origin') return;
+    headers.append(k, v);
+  });
+  headers.set('host', APP_HOST);
+  const target = new URL(u.pathname + u.search, APP_ORIGIN);
+  const init: RequestInit & { duplex?: 'half' } = {
+    method: req.method,
+    headers,
+    signal: req.signal,
+  };
+  if (req.body !== null && req.method !== 'GET' && req.method !== 'HEAD') {
+    init.body = req.body;
+    init.duplex = 'half';
+  }
+  return new Request(target, init);
+}
+
+/** Intercepts https in an isolated VS Code partition:
+ * - Requests to `binding.origin` are checked against `binding.origin` initiator
+ *   and `isAllowedCodePath(..., binding.machineId)` before forwarding to `hub`.
+ * - Requests to `APP_ORIGIN` or any other `*.<slug>.localhost` host are refused
+ *   with 403 (never reaching the Hub or another machine's workbench).
+ * - External HTTPS requests (marketplace/extensions) bypass to the network. */
+export function serveCodeOrigin(
+  ses: HandlingSession,
+  hub: { request(req: Request, origin: string | undefined): Promise<Response> },
+  binding: CodeOriginBinding,
+): void {
+  const bypass = (req: Request) => ses.fetch(req, { bypassCustomProtocolHandlers: true });
+  const expectedHost = binding.host.toLowerCase();
+  ses.protocol.handle('https', (req: InterceptedRequest) => {
+    let u: URL;
+    try {
+      u = new URL(req.url);
+    } catch {
+      return new Response('bad request', { status: 400 });
+    }
+    if (u.protocol === 'https:' && u.host.toLowerCase() === expectedHost) {
+      if (req.initiatorOrigin !== undefined && req.initiatorOrigin !== binding.origin) {
+        return new Response('forbidden', { status: 403 });
+      }
+      if (!isAllowedCodePath(u.pathname, req.method, binding.machineId)) {
+        return new Response('forbidden', { status: 403 });
+      }
+      const forwarded = rewriteToHub(req, u);
+      return hub.request(forwarded, req.initiatorOrigin !== undefined ? APP_ORIGIN : undefined);
+    }
+    if (isReservedAppHost(u.hostname)) {
+      return new Response('forbidden', { status: 403 });
+    }
+    return bypass(req);
+  });
+}
+
+/** Builds a WebSocket ChannelHead for an isolated VS Code view frame:
+ * strictly enforces exact `binding.origin` and `/m/<machineId>/code/*` path
+ * (never `/ws`, never `/api/v1/term`, never other machines, never port proxy). */
+export function codeChannelHead(
+  frameOrigin: string | undefined,
+  binding: CodeOriginBinding,
+  path: unknown,
+  protocols: unknown,
+): ChannelHead | undefined {
+  if (frameOrigin !== binding.origin) return undefined;
+  if (typeof path !== 'string' || path.length > 8192 || !path.startsWith('/') || path.startsWith('//')) return undefined;
+  let u: URL;
+  try {
+    u = new URL(path, binding.origin);
+  } catch {
+    return undefined;
+  }
+  if (u.origin !== binding.origin) return undefined;
+  if (!isAllowedCodePath(u.pathname, 'GET', binding.machineId, true)) return undefined;
+  if (
+    !Array.isArray(protocols) ||
+    protocols.length > 16 ||
+    !protocols.every((p) => typeof p === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/.test(p))
+  ) {
+    return undefined;
+  }
+  const hubUrl = new URL(u.pathname + u.search, APP_ORIGIN);
+  const headers: [string, string][] = [
+    ['host', APP_HOST],
+    ['origin', APP_ORIGIN],
+    ['upgrade', 'websocket'],
+    ['connection', 'Upgrade'],
+  ];
+  if (protocols.length) headers.push(['sec-websocket-protocol', protocols.join(', ')]);
+  return { url: hubUrl.href, headers };
 }

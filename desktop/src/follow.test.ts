@@ -82,8 +82,14 @@ test('reads the state once the channel is open, then follows its messages', asyn
     '/api/settings': { values: { 'appearance.theme': { value: 'dark' } } },
     '/api/keybindings': { commands: [], effective: { mac: [{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }] } },
   });
-  const got: { bindings: Binding[][]; settings: ShellSettings[] } = { bindings: [], settings: [] };
-  const stop = followHub(hub, 'mac', { bindings: (b) => got.bindings.push(b), settings: (s) => got.settings.push(s) });
+  const got: { bindings: Binding[][]; settings: ShellSettings[]; webApps: number } = { bindings: [], settings: [], webApps: 0 };
+  const stop = followHub(hub, 'mac', {
+    bindings: (b) => got.bindings.push(b),
+    settings: (s) => got.settings.push(s),
+    webApps: () => {
+      got.webApps++;
+    },
+  });
   assert.equal(sockets[0].path, '/ws');
   assert.deepEqual(fetched, []);
   sockets[0].on.open();
@@ -91,16 +97,19 @@ test('reads the state once the channel is open, then follows its messages', asyn
   assert.deepEqual(fetched.sort(), ['/api/keybindings', '/api/settings']);
   assert.deepEqual(got.settings, [{ theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque' }]);
   assert.deepEqual(got.bindings, [[{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }]]);
+  assert.equal(got.webApps, 1);
 
   // A rebinding arrives as a push, with the bindings of every platform.
   sockets[0].push({ t: 'keybindings', effective: { mac: [{ key: 'cmd+shift+t', command: 'tab.new', when: 'terminal' }], pc: [] } });
   sockets[0].push({ t: 'settings', values: { 'appearance.language': { value: 'zh-CN' }, 'window.zoom': { value: 90 } } });
+  sockets[0].push({ t: 'webApps', rev: 2 });
   sockets[0].push({ t: 'machines', list: [] });
   sockets[0].on.message('not json');
   sockets[0].on.message(new Uint8Array([1]));
   assert.deepEqual(got.bindings.at(-1), [{ key: 'cmd+shift+t', command: 'tab.new', when: 'terminal' }]);
   assert.deepEqual(got.settings.at(-1), { theme: 'system', language: 'zh-CN', zoom: 0.9, uiFontSize: 13, material: 'opaque' });
   assert.equal(got.bindings.length, 2);
+  assert.equal(got.webApps, 2);
 
   stop();
   assert.ok(sockets[0].closed);

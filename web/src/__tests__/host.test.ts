@@ -65,6 +65,36 @@ function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
     browser: {
       onOpen: () => () => {},
       onKeyUp: () => () => {},
+      create: async () => ({ ok: true }),
+      place: () => {},
+      navigate: async () => ({ ok: true }),
+      goBack: () => {},
+      goForward: () => {},
+      reload: () => {},
+      stop: () => {},
+      devtools: async () => true,
+      setShortcuts: () => {},
+      reparent: async () => true,
+      destroy: () => {},
+      closePopup: () => {},
+      focus: () => {},
+      onNavState: () => () => {},
+      onPopupOpen: () => () => {},
+      onPopupClosed: () => () => {},
+      onViewFocus: () => () => {},
+      onShortcut: () => () => {},
+    },
+    profiles: {
+      deletePartition: async () => true,
+      sync: async () => ({ ok: true, profiles: ['work'] }),
+    },
+    vscode: {
+      open: async () => true,
+      place: () => {},
+      destroy: () => {},
+      focus: () => {},
+      reparent: async () => true,
+      onFocus: () => () => {},
     },
     verifyUser: {
       available: async () => 'touchid',
@@ -119,9 +149,11 @@ describe('host adapter layer', () => {
       vaultVerify: false,
       speech: typeof WebSocket !== 'undefined',
       browser: false,
+      nativeBrowser: false,
       browserKeyUp: false,
       webApps: false,
       profiles: false,
+      isolatedVscode: false,
       forwards: false,
     });
 
@@ -135,7 +167,18 @@ describe('host adapter layer', () => {
     expect(h.vault.verifyUser).toBeUndefined();
     expect(h.speech.target).toBe('connected-hub');
     expect(h.browser.nativeView).toBe(false);
+    expect(await h.browser.create({ viewId: 'v1', url: 'https://example.com' })).toEqual({ ok: false, error: 'unavailable' });
+    expect(await h.browser.open({ viewId: 'v1', url: 'https://example.com' })).toEqual({ ok: false, error: 'unavailable' });
+    expect(await h.browser.navigate('v1', 'https://example.com')).toEqual({ ok: false, error: 'unavailable' });
+    expect(await h.browser.devtools('v1')).toBe(false);
+    expect(await h.browser.reparent({ viewId: 'v1', target: { window: 'main' } })).toBe(false);
     expect(h.profiles.available).toBe(false);
+    expect(h.profiles.canDeletePartition).toBe(false);
+    expect(await h.profiles.deletePartition('work')).toBe(false);
+    expect(await h.profiles.syncProfiles()).toEqual({ ok: false, profiles: [] });
+    expect(h.vscode.available).toBe(false);
+    expect(await h.vscode.open({ viewId: 'c1', machineId: 'local' })).toBe(false);
+    expect(await h.vscode.reparent({ viewId: 'c1', target: { window: 'main' } })).toBe(false);
     expect(h.forwards.available).toBe(false);
     expect(() => {
       h.menu.onCommand(() => {})();
@@ -152,8 +195,26 @@ describe('host adapter layer', () => {
       h.fullDiskAccess.openFullDiskAccess();
       h.fullDiskAccess.revealTerminalCore();
       h.fullDiskAccess.relaunch();
+      h.browser.place('v1', null);
+      h.browser.goBack('v1');
+      h.browser.goForward('v1');
+      h.browser.reload('v1');
+      h.browser.stop('v1');
+      h.browser.setShortcuts(['cmd+l']);
+      h.browser.destroy('v1');
+      h.browser.closePopup('v1');
+      h.browser.focus('v1');
       h.browser.onOpen(() => {})();
       h.browser.onKeyUp(() => {})();
+      h.browser.onNavState(() => {})();
+      h.browser.onPopupOpen(() => {})();
+      h.browser.onPopupClosed(() => {})();
+      h.browser.onViewFocus(() => {})();
+      h.browser.onShortcut(() => {})();
+      h.vscode.place('c1', null);
+      h.vscode.destroy('c1');
+      h.vscode.focus('c1');
+      h.vscode.onFocus(() => {})();
     }).not.toThrow();
   });
 
@@ -206,9 +267,11 @@ describe('host adapter layer', () => {
       vaultVerify: true,
       speech: true,
       browser: true,
+      nativeBrowser: true,
       browserKeyUp: true,
-      webApps: false,
-      profiles: false,
+      webApps: true,
+      profiles: true,
+      isolatedVscode: true,
       forwards: false,
     });
 
@@ -237,6 +300,11 @@ describe('host adapter layer', () => {
     expect(await h.window.metrics()).toEqual([{ type: 'Browser', name: '', cpu: 1, memory: 1024 }]);
     expect(await h.vault.verifyUser?.available()).toBe('touchid');
     expect(h.speech.target).toBe('local-hub');
+    expect(await h.browser.create({ viewId: 'v1', url: 'https://example.com' })).toEqual({ ok: true });
+    expect(await h.browser.devtools('v1')).toBe(true);
+    expect(await h.profiles.syncProfiles()).toEqual({ ok: true, profiles: ['work'] });
+    expect(await h.profiles.deletePartition('work')).toBe(true);
+    expect(await h.vscode.open({ viewId: 'c1', machineId: 'local' })).toBe(true);
 
     expect(calls).toEqual([
       'disabled:tab.close',
@@ -287,7 +355,21 @@ describe('host adapter layer', () => {
       onCloseRequest: () => () => {},
       answerClose: () => {},
       windows: { openTab: async () => true, focusMain: () => {}, isOverMain: async () => true },
-      browser: { onOpen: () => () => {}, onKeyUp: () => () => {} },
+      browser: {
+        onOpen: () => () => {},
+        onKeyUp: () => () => {},
+        create: async () => ({ ok: true }),
+        place: () => {},
+      },
+      profiles: { sync: async () => ({ ok: true, profiles: [] }) },
+      vscode: {
+        open: async () => true,
+        place: () => {},
+        destroy: () => {},
+        focus: () => {},
+        reparent: async () => true,
+        onFocus: () => () => {},
+      },
       materials: ['glass'],
     };
 
@@ -298,6 +380,10 @@ describe('host adapter layer', () => {
     expect(caps.closeConfirm).toBe(true);
     expect(caps.windows).toBe(true);
     expect(caps.browser).toBe(true);
+    expect(caps.nativeBrowser).toBe(true);
+    expect(caps.webApps).toBe(true);
+    expect(caps.isolatedVscode).toBe(true);
+    expect(host().profiles.canDeletePartition).toBe(false);
     expect(caps.material).toBe(true);
     expect(caps.zoom).toBe(true);
     // Main-only ports are unavailable in detached windows.
