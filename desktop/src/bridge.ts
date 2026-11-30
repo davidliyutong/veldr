@@ -129,7 +129,31 @@ export const channels = {
   windowFocusMain: HOST_ENDPOINTS['windows.focusMain'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
   windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
-  /** frame → shell, any frame of the app's or VS Code's origin: a channel to
+  /** page → shell, answered: list paired remote hubs + active hub. */
+  hubsList: HOST_ENDPOINTS['hubs.list'].channel,
+  /** page → shell, answered: pair a remote hub via SSH (or submit P6 pair request). */
+  hubsPairSsh: HOST_ENDPOINTS['hubs.pairSsh'].channel,
+  /** page → shell, answered: remove a paired remote hub (revoke, clear partition, delete entry). */
+  hubsRemove: HOST_ENDPOINTS['hubs.remove'].channel,
+  /** page → shell, answered: switch this window to local or a paired remote hub. */
+  hubsSwitchWindowHub: HOST_ENDPOINTS['hubs.switchWindowHub'].channel,
+  /** page → shell, answered: reconnect a paired remote hub. */
+  hubsReconnect: HOST_ENDPOINTS['hubs.reconnect'].channel,
+  /** page → shell, answered: toggle background notifications for a paired remote hub. */
+  hubsSetNotifications: HOST_ENDPOINTS['hubs.setNotifications'].channel,
+  /** shell → page: live connection state update for a paired remote hub. */
+  hubsStatus: HOST_ENDPOINTS['hubs.status'].channel,
+  /** remote page → shell, answered: open a local loopback port forward over hublink. */
+  forwardsOpen: HOST_ENDPOINTS['forwards.open'].channel,
+  /** remote page → shell, answered: update a local loopback port forward. */
+  forwardsSet: HOST_ENDPOINTS['forwards.set'].channel,
+  /** remote page → shell, answered: stop a local loopback port forward. */
+  forwardsStop: HOST_ENDPOINTS['forwards.stop'].channel,
+  /** remote page → shell, answered: list local loopback port forwards for this remote hub. */
+  forwardsList: HOST_ENDPOINTS['forwards.list'].channel,
+  /** shell → remote page: live update when remote loopback forwards change. */
+  forwardsChanged: HOST_ENDPOINTS['forwards.changed'].channel,
+  /** frame → shell, any frame of the app's, remote hub's, or VS Code's origin: a channel to
    * the hub (id, path, WebSocket subprotocols; frames.ts). */
   openChannel: 'desktop:open-channel',
   /** shell → frame: the channel's id, with its MessagePort. */

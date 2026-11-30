@@ -1,7 +1,7 @@
 import type { HostMode } from '../contract';
 import type { BrowserHostPort } from './browser';
 import type { CloseConfirmPort } from './closeConfirm';
-import type { ForwardsPort, ProfilesPort } from './extensions';
+import type { ForwardsPort, HubsPort, ProfilesPort } from './extensions';
 import type { FileDropPort } from './fileDrop';
 import type { FolderQueuePort } from './folderQueue';
 import type { FullDiskAccessPort } from './fullDiskAccess';
@@ -16,7 +16,7 @@ import type { WindowPort } from './window';
 
 export type { BrowserHostPort } from './browser';
 export type { CloseConfirmPort } from './closeConfirm';
-export type { ForwardsPort, ProfilesPort } from './extensions';
+export type { ForwardsPort, HubsPort, ProfilesPort } from './extensions';
 export type { FileDropPort } from './fileDrop';
 export type { FolderQueuePort } from './folderQueue';
 export type { FullDiskAccessPort } from './fullDiskAccess';
@@ -54,6 +54,8 @@ export interface HostPorts {
   readonly profiles: ProfilesPort;
   /** Isolated-origin VS Code WebContentsView host integration (desktop). */
   readonly vscode: VscodeHostPort;
-  /** Step 3 extension point: host-managed loopback port forwarding. */
+  /** Paired remote Hubs management & switching (desktop main window). */
+  readonly hubs: HubsPort;
+  /** Step 3 extension point: host-managed loopback port forwarding (remote mode). */
   readonly forwards: ForwardsPort;
 }

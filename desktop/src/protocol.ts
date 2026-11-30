@@ -21,7 +21,8 @@
 // `initiatorOrigin` (which the page cannot forge) and passes the verified
 // Origin to the hub.
 import type { ChannelHead } from '../../backend/hosts/desktop/bridge';
-import { APP_HOST, APP_ORIGIN } from './origin';
+import { routeOwner } from '../../backend/kernel/ownership';
+import { APP_HOST, APP_ORIGIN, parseRemoteHubOrigin } from './origin';
 
 const normalizeHost = (host: string) => host.toLowerCase().replace(/\.+$/, '');
 
@@ -70,6 +71,79 @@ export function serveApp(
     if (!forHub(req.url)) return bypass(req);
     return options?.devProxy?.(req, bypass) ?? hub.request(req, req.initiatorOrigin);
   });
+}
+
+/** Intercepts https in a remote hub window's partition (`persist:hub-<hubId>`):
+ * - Requests to `hubOrigin` (`https://<hubId>.hub.<slug>.localhost`) route through
+ *   `router` (which dispatches `ui` routes to the local built-in Hub and `backend`
+ *   routes over the remote hublink session; static UI assets honor `devProxy` in
+ *   dev mode).
+ * - Requests to `APP_ORIGIN` or any other `*.<slug>.localhost` host are refused
+ *   with 403 so a remote window cannot reach the local backend or another hub directly.
+ * - External HTTPS hosts bypass to the network. */
+export function serveRemoteHub(
+  ses: HandlingSession,
+  router: { request(req: Request, origin: string | undefined): Promise<Response> },
+  hubOrigin: string,
+  options?: ServeAppOptions,
+): void {
+  const parsed = parseRemoteHubOrigin(hubOrigin);
+  if (!parsed) throw new Error(`invalid remote hub origin: ${hubOrigin}`);
+  const expectedHost = new URL(hubOrigin).host.toLowerCase();
+  const bypass = (req: Request) => ses.fetch(req, { bypassCustomProtocolHandlers: true });
+  ses.protocol.handle('https', (req: InterceptedRequest) => {
+    let u: URL;
+    try {
+      u = new URL(req.url);
+    } catch {
+      return new Response('bad request', { status: 400 });
+    }
+    if (u.protocol === 'https:' && u.host.toLowerCase() === expectedHost) {
+      if (options?.devProxy && routeOwner(req.method, u.pathname) === 'ui' && !u.pathname.startsWith('/api/')) {
+        const proxied = options.devProxy(req, bypass);
+        if (proxied) return proxied;
+      }
+      return router.request(req, req.initiatorOrigin);
+    }
+    if (isReservedAppHost(u.hostname)) {
+      return new Response('forbidden', { status: 403 });
+    }
+    return bypass(req);
+  });
+}
+
+/** Builds a WebSocket ChannelHead for a window at `expectedOrigin` (`APP_ORIGIN`
+ * or `https://<hubId>.hub.<slug>.localhost`). */
+export function windowChannelHead(
+  frameOrigin: string | undefined,
+  expectedOrigin: string,
+  path: unknown,
+  protocols: unknown,
+): ChannelHead | undefined {
+  if (frameOrigin !== expectedOrigin) return undefined;
+  if (typeof path !== 'string' || path.length > 8192 || !path.startsWith('/') || path.startsWith('//')) return undefined;
+  let u: URL;
+  try {
+    u = new URL(path, expectedOrigin);
+  } catch {
+    return undefined;
+  }
+  if (u.origin !== expectedOrigin) return undefined;
+  if (
+    !Array.isArray(protocols) ||
+    protocols.length > 16 ||
+    !protocols.every((p) => typeof p === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/.test(p))
+  ) {
+    return undefined;
+  }
+  const headers: [string, string][] = [
+    ['host', u.host],
+    ['origin', expectedOrigin],
+    ['upgrade', 'websocket'],
+    ['connection', 'Upgrade'],
+  ];
+  if (protocols.length) headers.push(['sec-websocket-protocol', protocols.join(', ')]);
+  return { url: u.href, headers };
 }
 
 /** Binding of an isolated VS Code partition to a single `(hubId, machineId)`. */

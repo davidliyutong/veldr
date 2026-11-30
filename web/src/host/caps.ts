@@ -32,6 +32,7 @@ export interface HostCaps {
   readonly webApps: boolean;
   readonly profiles: boolean;
   readonly isolatedVscode: boolean;
+  readonly hubs: boolean;
   readonly forwards: boolean;
 }
 
@@ -62,6 +63,7 @@ export function capsOf(ports: HostPorts): HostCaps {
     webApps: ports.profiles.available,
     profiles: ports.profiles.available,
     isolatedVscode: ports.vscode.available,
+    hubs: ports.hubs.available,
     forwards: ports.forwards.available,
   };
 }

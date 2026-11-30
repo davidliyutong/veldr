@@ -88,6 +88,15 @@ function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
       deletePartition: async () => true,
       sync: async () => ({ ok: true, profiles: ['work'] }),
     },
+    hubs: {
+      list: async () => ({ activeHubId: 'local', devicePubkey: 'aa'.repeat(32), hubs: [] }),
+      pairSsh: async () => ({ ok: false, error: 'ssh_failed' }),
+      remove: async () => true,
+      switchWindowHub: async () => true,
+      reconnect: async () => true,
+      setNotifications: async () => true,
+      onStatus: () => () => {},
+    },
     vscode: {
       open: async () => true,
       place: () => {},
@@ -153,6 +162,7 @@ describe('host adapter layer', () => {
       browserKeyUp: false,
       webApps: false,
       profiles: false,
+      hubs: false,
       isolatedVscode: false,
       forwards: false,
     });
@@ -271,6 +281,7 @@ describe('host adapter layer', () => {
       browserKeyUp: true,
       webApps: true,
       profiles: true,
+      hubs: true,
       isolatedVscode: true,
       forwards: false,
     });
@@ -320,11 +331,24 @@ describe('host adapter layer', () => {
     ]);
   });
 
-  it('disables local-only ports in remote mode while keeping vault verifyUser and local-hub speech', () => {
+  it('disables local-only ports in remote mode while keeping vault verifyUser, hubs, remote forwards, and local-hub speech', async () => {
     const fdaSpy = vi.fn();
     g.desktopShell = fullShell({
       mode: 'remote',
       privacy: { openFullDiskAccess: fdaSpy, revealTerminalCore: fdaSpy, relaunch: fdaSpy },
+      forwards: {
+        open: async () => ({
+          ok: true,
+          forward: { hubId: 'lab', m: 'local', port: 3000, local: 3000, mode: 'auto', created: '2026-01-01T00:00:00Z', connections: 0 },
+        }),
+        set: async () => ({
+          ok: true,
+          forward: { hubId: 'lab', m: 'local', port: 3000, local: 3000, mode: 'manual', created: '2026-01-01T00:00:00Z', connections: 0 },
+        }),
+        stop: async () => true,
+        list: async () => ({ ok: true, available: true, rev: 1, forwards: [] }),
+        onChanged: () => () => {},
+      },
     });
 
     const h = host();
@@ -334,9 +358,16 @@ describe('host adapter layer', () => {
     expect(caps.fileDrop).toBe(false);
     expect(caps.folderQueue).toBe(false);
     expect(caps.fullDiskAccess).toBe(false);
+    expect(caps.hubs).toBe(true);
+    expect(caps.forwards).toBe(true);
     expect(caps.vaultVerify).toBe(true);
     expect(caps.speech).toBe(true);
     expect(h.speech.target).toBe('local-hub');
+    expect(h.forwards.available).toBe(true);
+    expect(await h.forwards.open({ m: 'local', port: 3000 })).toEqual({
+      ok: true,
+      forward: { hubId: 'lab', m: 'local', port: 3000, local: 3000, mode: 'auto', created: '2026-01-01T00:00:00Z', connections: 0 },
+    });
 
     expect(h.fileDrop.pathForFile(new File(['a'], 'a.txt'))).toBe('');
     h.fullDiskAccess.openFullDiskAccess();

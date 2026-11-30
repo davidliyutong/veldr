@@ -2,13 +2,23 @@
 // unavailable (`available: false`) with safe no-op stubs so UI code stays free
 // of platform/bridge branching.
 import { openChannel } from '../../lib/transport';
-import type { BrowserViewResult } from '../contract';
+import type { BrowserViewResult, HubListSnapshot, PairSshResult, RemoteForwardListResult, RemoteForwardResult } from '../contract';
 import { SPEECH_WS_PATH, type HostPorts } from '../ports';
 
 const noop = () => {};
 const noopOff = () => noop;
 const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
 const UNAVAILABLE_BROWSER: BrowserViewResult = { ok: false, error: 'unavailable' };
+const EMPTY_HUBS: HubListSnapshot = { activeHubId: 'local', devicePubkey: '', hubs: [] };
+const UNAVAILABLE_PAIR: PairSshResult = { ok: false, error: 'unavailable' };
+const UNAVAILABLE_FORWARD: RemoteForwardResult = { ok: false, error: 'unavailable' };
+const UNAVAILABLE_FORWARD_LIST: RemoteForwardListResult = {
+  ok: false,
+  available: false,
+  rev: 0,
+  forwards: [],
+  error: 'unavailable',
+};
 
 /** Creates a browser HostPorts instance where desktop-only ports report
  * unavailable. */
@@ -139,7 +149,25 @@ export function createBrowserHost(): HostPorts {
       onFocus: noopOff,
     },
 
-    forwards: { available: false },
+    hubs: {
+      available: false,
+      list: () => Promise.resolve(EMPTY_HUBS),
+      pairSsh: () => Promise.resolve(UNAVAILABLE_PAIR),
+      remove: () => Promise.resolve(false),
+      switchWindowHub: () => Promise.resolve(false),
+      reconnect: () => Promise.resolve(false),
+      setNotifications: () => Promise.resolve(false),
+      onStatus: noopOff,
+    },
+
+    forwards: {
+      available: false,
+      open: () => Promise.resolve(UNAVAILABLE_FORWARD),
+      set: () => Promise.resolve(UNAVAILABLE_FORWARD),
+      stop: () => Promise.resolve(false),
+      list: () => Promise.resolve(UNAVAILABLE_FORWARD_LIST),
+      onChanged: noopOff,
+    },
   };
 }
 

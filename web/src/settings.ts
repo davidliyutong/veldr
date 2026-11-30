@@ -8,6 +8,7 @@
 import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
 import { canOperate, type Level } from './access';
+import { hostCaps } from './host';
 import { hasMessage, t } from './i18n';
 
 export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'list';
@@ -105,17 +106,82 @@ export function settingValue(key: string): SettingValue | undefined {
   return useSettings.getState().values[key]?.value ?? builtinDefaults[key];
 }
 
-/** Applies a "settings" push (or a change's reply): every value and the problems. */
-export function applySettings(m: { values?: unknown; problems?: unknown }) {
+/** Applies a "settings" push (or a change's reply): every value and the problems.
+ * In remote mode, `owner` restricts updates to either `'ui'` (local built-in Hub)
+ * or `'backend'` (remote Hub) keys so the two halves never clobber each other. */
+export function applySettings(m: { values?: unknown; problems?: unknown }, owner?: 'ui' | 'backend') {
   if (!m.values || typeof m.values !== 'object') return;
+  const incoming = m.values as Record<string, SettingState>;
+  const incomingProblems = Array.isArray(m.problems) ? (m.problems as SettingProblem[]) : [];
+  if (!owner) {
+    useSettings.setState({
+      values: incoming,
+      problems: incomingProblems,
+    });
+    return;
+  }
+  const prev = useSettings.getState();
+  const defsByKey = new Map(prev.defs.map((d) => [d.key, d.owner]));
+  const nextValues: Record<string, SettingState> = { ...prev.values };
+  for (const [k, v] of Object.entries(incoming)) {
+    const defOwner = defsByKey.get(k);
+    if (!defOwner || defOwner === owner) nextValues[k] = v;
+  }
+  const keepProblems = prev.problems.filter((p) => {
+    const pOwner = p.key ? defsByKey.get(p.key) : undefined;
+    return pOwner !== undefined && pOwner !== owner;
+  });
   useSettings.setState({
-    values: m.values as Record<string, SettingState>,
-    problems: Array.isArray(m.problems) ? (m.problems as SettingProblem[]) : [],
+    values: nextValues,
+    problems: [...keepProblems, ...incomingProblems],
   });
 }
 
-/** Reads the definitions and values. */
+function mergeSections(a: Section[], b: Section[]): Section[] {
+  const byId = new Map<string, Section>();
+  for (const s of [...a, ...b]) {
+    if (!byId.has(s.id)) byId.set(s.id, s);
+  }
+  return [...byId.values()].sort((x, y) => x.order - y.order);
+}
+
+/** Reads the definitions and values. In remote mode, reads UI-owned settings
+ * from the local built-in Hub (`/api/ui/settings`) and backend-owned settings
+ * from the remote Hub (`/api/backend/settings`) in parallel and merges them. */
 export async function loadSettings(): Promise<boolean> {
+  if (hostCaps().mode === 'remote') {
+    const readJson = async (url: string) => {
+      try {
+        const r = await fetch(url);
+        return r.ok ? await r.json() : null;
+      } catch {
+        return null;
+      }
+    };
+    const [ui, be] = await Promise.all([readJson('/api/ui/settings'), readJson('/api/backend/settings')]);
+    if (!ui && !be) return false;
+    const sections = mergeSections(ui?.sections ?? [], be?.sections ?? []);
+    const defs: SettingDef[] = [...(ui?.definitions ?? []), ...(be?.definitions ?? [])];
+    const values: Record<string, SettingState> = {
+      ...useSettings.getState().values,
+      ...(be?.values ?? {}),
+      ...(ui?.values ?? {}),
+    };
+    const problems: SettingProblem[] = [...(ui?.problems ?? []), ...(be?.problems ?? [])];
+    const levelSource = be ?? ui;
+    useSettings.setState({
+      loaded: true,
+      sections,
+      defs,
+      values,
+      problems,
+      viewOnly: !canOperate(levelSource?.level),
+      level: levelSource?.level === 'admin' || levelSource?.level === 'operate' ? levelSource.level : 'view',
+      file: be?.file ?? ui?.file ?? '',
+      client: ui?.client === 'desktop' ? 'desktop' : be?.client === 'desktop' ? 'desktop' : 'browser',
+    });
+    return true;
+  }
   try {
     const r = await fetch('/api/settings');
     if (!r.ok) return false;
@@ -150,6 +216,7 @@ async function change(
   url: string,
   body?: unknown,
   before?: SettingsStore['values'],
+  owner?: 'ui' | 'backend',
 ): Promise<string | undefined> {
   const shown = useSettings.getState().values;
   const restore = () => {
@@ -166,12 +233,17 @@ async function change(
       restore();
       return errorText(j);
     }
-    applySettings(j);
+    applySettings(j, owner);
     return undefined;
   } catch {
     restore();
     return t('settings.error.network');
   }
+}
+
+function remoteOwnerFor(key: string): 'ui' | 'backend' {
+  const def = useSettings.getState().defs.find((d) => d.key === key);
+  return def?.owner === 'ui' ? 'ui' : 'backend';
 }
 
 /** Saves a value, globally or as a machine's own; resolves to an error
@@ -183,12 +255,20 @@ export function setSetting(key: string, value: SettingValue, machine?: string): 
   if (!machine && !cur?.locked) {
     useSettings.setState({ values: { ...s.values, [key]: { ...(cur ?? { source: 'global' }), value, source: 'global' } } });
   }
+  if (hostCaps().mode === 'remote') {
+    const owner = remoteOwnerFor(key);
+    const endpoint = owner === 'ui' ? '/api/ui/settings' : '/api/backend/settings';
+    return change('PUT', endpoint, { key, value, machine: machine || undefined }, s.values, owner);
+  }
   return change('PUT', '/api/settings', { key, value, machine: machine || undefined }, s.values);
 }
 
 /** Removes the keys of the settings file no setting has; the error's
  * text, if any. */
 export function removeUnknownSettings(): Promise<string | undefined> {
+  if (hostCaps().mode === 'remote') {
+    return change('DELETE', '/api/backend/settings/unknown', undefined, undefined, 'backend');
+  }
   return change('DELETE', '/api/settings/unknown');
 }
 
@@ -197,5 +277,10 @@ export function removeUnknownSettings(): Promise<string | undefined> {
 export function resetSetting(key: string, machine?: string): Promise<string | undefined> {
   const q = new URLSearchParams({ key });
   if (machine) q.set('machine', machine);
+  if (hostCaps().mode === 'remote') {
+    const owner = remoteOwnerFor(key);
+    const endpoint = owner === 'ui' ? `/api/ui/settings?${q}` : `/api/backend/settings?${q}`;
+    return change('DELETE', endpoint, undefined, undefined, owner);
+  }
   return change('DELETE', `/api/settings?${q}`);
 }

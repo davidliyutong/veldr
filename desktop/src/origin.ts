@@ -14,15 +14,56 @@ import { APP_SLUG } from '../../web/src/brand';
 export const APP_HOST = `${APP_SLUG}.localhost`;
 export const APP_ORIGIN = `https://${APP_HOST}`;
 
+export const HUB_PARTITION_PREFIX = 'persist:hub-';
+export const HUB_DIR_PREFIX = 'hub-';
 export const CODE_PARTITION_PREFIX = 'persist:code-';
 
 /** RFC 1123 lowercase DNS label (1..63 chars, alphanumeric + interior hyphens). */
 export const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 const ESCAPED_APP_HOST = APP_HOST.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const REMOTE_HUB_ORIGIN_RE = new RegExp(`^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\\.hub\\.${ESCAPED_APP_HOST}$`);
 const CODE_ORIGIN_RE = new RegExp(
   `^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\\.code\\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\\.${ESCAPED_APP_HOST}$`,
 );
+
+export interface ParsedRemoteHubOrigin {
+  readonly hubId: string;
+}
+
+/** Parses a remote hub window origin `https://<hubId>.hub.<slug>.localhost`. */
+export function parseRemoteHubOrigin(origin: string): ParsedRemoteHubOrigin | undefined {
+  const m = REMOTE_HUB_ORIGIN_RE.exec(origin);
+  if (!m) return undefined;
+  return { hubId: m[1]! };
+}
+
+/** Whether `origin` is a valid remote hub window origin for this app. */
+export function isRemoteHubOrigin(origin: string): boolean {
+  return parseRemoteHubOrigin(origin) !== undefined;
+}
+
+/** Whether `origin` is either the local app origin or a valid remote hub origin. */
+export function isAppOrRemoteHubOrigin(origin: string): boolean {
+  return origin === APP_ORIGIN || isRemoteHubOrigin(origin);
+}
+
+/** Builds the remote hub window host `<hubId>.hub.<slug>.localhost`. */
+export function remoteHubHost(hubId: string): string {
+  if (!DNS_LABEL_RE.test(hubId)) throw new Error('invalid remote hub id');
+  return `${hubId}.hub.${APP_HOST}`;
+}
+
+/** Builds the remote hub window origin `https://<hubId>.hub.<slug>.localhost`. */
+export function remoteHubOrigin(hubId: string): string {
+  return `https://${remoteHubHost(hubId)}`;
+}
+
+/** Builds the remote hub session partition `persist:hub-<hubId>`. */
+export function remoteHubPartition(hubId: string): string {
+  if (!DNS_LABEL_RE.test(hubId)) throw new Error('invalid remote hub partition id');
+  return `${HUB_PARTITION_PREFIX}${hubId}`;
+}
 
 export interface ParsedCodeOrigin {
   readonly hubLabel: string;
