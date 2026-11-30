@@ -5,7 +5,7 @@ import { t } from '../../i18n';
 
 export type CrossWorkspaceMode = 'always_ask' | 'full_access';
 export type PermissionTier = 'restricted' | 'standard' | 'full_access';
-export type ApprovalReason = 'close_user_terminal' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace';
+export type ApprovalReason = 'close_user_terminal' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace' | 'browser_automation';
 
 export interface CollabWorkspace {
   hubId: string;

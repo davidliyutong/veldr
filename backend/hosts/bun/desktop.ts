@@ -9,7 +9,7 @@ import { noAudit } from '#kernel/audit.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
 import { composeHub, hubFeatures, type Composed } from '#hosts/common/compose.ts';
-import type { HubStart, Port } from '#hosts/desktop/bridge.ts';
+import type { DesktopControlChannel, HubStart, Port } from '#hosts/desktop/bridge.ts';
 import { startProblem } from '#hosts/desktop/check.ts';
 import { muxChild } from '#hosts/desktop/mux.ts';
 import { serveParent } from '#hosts/desktop/serve.ts';
@@ -17,7 +17,7 @@ import { openPayloads } from './payloads.ts';
 import { createBunSubscriptionRunner } from './ai-subscriptions.ts';
 import { bunPty } from './pty.ts';
 
-async function startDesktopHub(s: HubStart, logger: Logger): Promise<Composed> {
+async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: DesktopControlChannel): Promise<Composed> {
   const problem = startProblem(s);
   if (problem) throw new Error(problem);
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(s.instance);
@@ -36,6 +36,7 @@ async function startDesktopHub(s: HubStart, logger: Logger): Promise<Composed> {
     pty: process.platform === 'win32' ? undefined : bunPty,
     codeServer: { seedDirs: s.seedDirs ?? [], offline: false, idle: 20 * 60_000 },
     chatSdk: { seedDirs: s.seedDirs ?? [] },
+    desktopControl,
     ai: {
       subscriptions: createBunSubscriptionRunner({
         nodeInstance: s.nodeInstance,
@@ -82,9 +83,9 @@ export async function desktopServe(): Promise<void> {
   process.stdin.resume();
 
   serveParent<Port>(parent, {
-    start: (s) => {
+    start: (s, desktopControl) => {
       started = true;
-      return startDesktopHub(s, logger);
+      return startDesktopHub(s, logger, desktopControl);
     },
     port: (p) => p,
     logger,

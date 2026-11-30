@@ -17,7 +17,14 @@ import { collabProtocol } from './protocol.ts';
 import { CollabService, type NodeSummary } from './service.ts';
 import { COLLAB_APPROVAL_TIMEOUT, COLLAB_MANAGED_CONFIG_DEFAULT, COLLAB_MCP_DEFAULT, COLLAB_WAIT_TIMEOUT, settings } from './settings.ts';
 import { CollabStore } from './store.ts';
-import { FIRST_WAVE_AGENT_KINDS, type BrowserExtractorBridge, type ChatBridge, type TerminalBridge, validCollabId } from './types.ts';
+import {
+  FIRST_WAVE_AGENT_KINDS,
+  type BrowserCdpBridge,
+  type BrowserExtractorBridge,
+  type ChatBridge,
+  type TerminalBridge,
+  validCollabId,
+} from './types.ts';
 
 const MAX_JSON_BODY = 5 * 1024 * 1024;
 const MAX_SMALL_BODY = 64 * 1024;
@@ -53,6 +60,8 @@ export interface CollabOptions {
   terminals?: TerminalBridge | (() => TerminalBridge | undefined);
   chats?: ChatBridge | (() => ChatBridge | undefined);
   browser?: BrowserExtractorBridge;
+  browserCdp?: BrowserCdpBridge;
+  forbiddenBrowserOrigins?: readonly string[];
   /** Overrides node config activation push (tests). */
   pushConfigToNode?: NonNullable<ConstructorParameters<typeof CollabService>[0]['pushConfigToNode']>;
   /** Overrides node session config env fetch (tests). */
@@ -164,6 +173,8 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         terminals: lazyTerminalBridge(opts.terminals),
         chats: lazyChatBridge(opts.chats),
         browser: opts.browser,
+        browserCdp: opts.browserCdp,
+        forbiddenBrowserOrigins: opts.forbiddenBrowserOrigins,
         listNodes,
         pushConfigToNode,
         fetchSessionConfigEnv,
@@ -204,8 +215,10 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
           return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
         }
         const sessionHeader = c.req.header('x-collab-session') ?? '';
+        const nodeHeader = c.req.header('x-collab-node') ?? '';
         const response = await handleMcpJsonRpc(service, raw, {
           sessionId: sessionHeader,
+          ...(nodeHeader ? { verifiedNodeId: nodeHeader } : {}),
           client: c.var.client,
           signal: c.req.raw.signal,
         });
@@ -384,6 +397,29 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         c.var.audit.nodes = b.nodeIds;
         c.var.audit.version = activations[0]?.activeVersion ?? '';
         return c.json({ activations });
+      });
+
+      // 9. P9 Browser CDP Takeover & Re-authorization
+      api.get('/browser/:viewId/status', async (c) => {
+        const viewId = c.req.param('viewId');
+        const status = await service.getBrowserTakeoverStatus(viewId, c.var.client, c.req.raw.signal);
+        return c.json(status);
+      });
+
+      api.post('/browser/:viewId/takeover', ctx.mutating('browser_takeover'), async (c) => {
+        const viewId = c.req.param('viewId');
+        const status = await service.takeOverBrowserView(viewId, c.var.client, c.req.raw.signal);
+        c.var.audit.view = viewId;
+        c.var.audit.taken_over = status.takenOver;
+        return c.json(status);
+      });
+
+      api.post('/browser/:viewId/reauthorize', ctx.mutating('browser_reauthorize'), async (c) => {
+        const viewId = c.req.param('viewId');
+        const status = await service.reauthorizeBrowserView(viewId, c.var.client, c.req.raw.signal);
+        c.var.audit.view = viewId;
+        c.var.audit.taken_over = status.takenOver;
+        return c.json(status);
       });
 
       // Background retention pruning & graceful shutdown.

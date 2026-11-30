@@ -31,6 +31,8 @@ import type { OpenedFolders, OpenTabWindowOptions, ReparentTarget } from '../../
 import { detectLocale, translate } from '../../web/src/i18n';
 import type { MessageKey } from '../../web/src/i18n/en';
 import { channels } from './bridge';
+import { BrowserCdpController } from './browserCdp';
+import { BrowserExtractor } from './browserExtractor';
 import {
   BrowserHost,
   buildBrowserViewOptions,
@@ -39,6 +41,7 @@ import {
   type BrowserWebContentsLike,
   type BrowserWebContentsViewLike,
 } from './browserHost';
+import { DesktopBrowserBridge } from './hubBridge';
 import { closeGuard, type CloseGuard } from './closeGuard';
 import {
   clampWindowBounds,
@@ -150,6 +153,8 @@ const leadingArgs = process.defaultApp ? 2 : 1;
 let hub: HubHost | undefined;
 let profileWhitelist: ProfileWhitelist | undefined;
 let browserHost: BrowserHost | undefined;
+let browserCdp: BrowserCdpController | undefined;
+let desktopBrowserBridge: DesktopBrowserBridge | undefined;
 let vscodeHost: VscodeHost | undefined;
 const managedBrowserSessions = new WeakSet<Session>();
 const managedVscodeSessions = new WeakSet<Session>();
@@ -259,10 +264,21 @@ function adaptBrowserContents(wc: WebContents): BrowserWebContentsLike {
       openDevTools: (opts) => {
         if (!wc.isDestroyed()) wc.openDevTools(opts);
       },
+      executeJavaScriptInIsolatedWorld: (worldId, scripts, userGesture) =>
+        wc.isDestroyed()
+          ? Promise.reject(new Error('webContents destroyed'))
+          : wc.executeJavaScriptInIsolatedWorld(
+              worldId,
+              scripts.map((s) => ({ code: s.code, ...(s.url ? { url: s.url } : {}) })),
+              userGesture,
+            ),
       setWindowOpenHandler: (handler) => wc.setWindowOpenHandler(handler),
       on: ((event: string, listener: (...args: unknown[]) => void) => {
         wc.on(event as never, listener as never);
       }) as BrowserWebContentsLike['on'],
+      off: (event: string, listener: (...args: unknown[]) => void) => {
+        wc.off(event as never, listener as never);
+      },
     };
     browserContentsAdapters.set(wc, adapted);
   }
@@ -487,6 +503,8 @@ async function fail(error: unknown) {
   // Stop before showing a modal dialog, including after a startup timeout.
   stopDevWatch();
   stopFollowing();
+  desktopBrowserBridge?.dispose();
+  browserCdp?.dispose();
   browserHost?.dispose();
   vscodeHost?.dispose();
   if (!serving && mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
@@ -1135,6 +1153,8 @@ app.on('before-quit', (event) => {
   bootGate?.abort();
   stopDevWatch();
   stopFollowing();
+  desktopBrowserBridge?.dispose();
+  browserCdp?.dispose();
   browserHost?.dispose();
   vscodeHost?.dispose();
   notifications.closeAll();
@@ -1322,6 +1342,10 @@ if (debugPort.kind === 'rejected') {
         },
       });
       browserHost.configureSession(BROWSER_PARTITION);
+      const browserExtractor = new BrowserExtractor({ host: browserHost, origin });
+      browserCdp = new BrowserCdpController({ host: browserHost, origin });
+      desktopBrowserBridge = new DesktopBrowserBridge({ extractor: browserExtractor, cdp: browserCdp });
+      desktopBrowserBridge.attachLocalHub(host);
       vscodeHost = new VscodeHost({
         framePreloadPath: join(__dirname, 'frames.cjs'),
         getHub: (hubId) => (hubId === DEFAULT_LOCAL_HUB_ID ? host : undefined),

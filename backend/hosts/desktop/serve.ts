@@ -5,7 +5,18 @@
 // reach the hub only through its main process.
 import type { Hub } from '#kernel/hub.ts';
 import type { Composed } from '#hosts/common/compose.ts';
-import { serveChannel, serveRequest, type HubStart, type FromHub, type Port, type ToHub } from './bridge.ts';
+import {
+  serveChannel,
+  serveRequest,
+  type DesktopControlChannel,
+  type DesktopRpcEvent,
+  type DesktopRpcRequest,
+  type DesktopRpcResponse,
+  type HubStart,
+  type FromHub,
+  type Port,
+  type ToHub,
+} from './bridge.ts';
 
 /** What the parent control channel gives: a message's data and the virtual
  * ports sent with it (muxChild on stdio, or a test's stand-in). */
@@ -15,7 +26,7 @@ export interface Parent<P> {
 }
 
 export interface ServeOptions<P> {
-  start(s: HubStart): Composed | Promise<Composed>;
+  start(s: HubStart, desktopControl?: DesktopControlChannel): Composed | Promise<Composed>;
   /** The bridge's view of a port the main process sent. */
   port(p: P): Port;
   logger: (line: string) => void;
@@ -34,6 +45,53 @@ export function serveParent<P>(parent: Parent<P>, o: ServeOptions<P>): void {
   let hub: Hub | undefined;
   let starting = false;
   const stop = o.stop ?? new AbortController();
+  const rpcResponseListeners = new Set<(res: DesktopRpcResponse) => void>();
+  const rpcEventListeners = new Set<(ev: DesktopRpcEvent) => void>();
+  const disconnectListeners = new Set<() => void>();
+  let controlConnected = true;
+
+  const notifyDisconnect = () => {
+    if (!controlConnected) return;
+    controlConnected = false;
+    for (const fn of [...disconnectListeners]) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+  stop.signal.addEventListener('abort', notifyDisconnect, { once: true });
+
+  const desktopControl: DesktopControlChannel = {
+    get connected() {
+      return controlConnected && !stop.signal.aborted;
+    },
+    transportKind: 'stdio',
+    sendRpc(req: DesktopRpcRequest) {
+      if (!controlConnected || stop.signal.aborted) throw new Error('desktop control channel disconnected');
+      parent.postMessage({ t: 'rpc', req });
+    },
+    onRpcResponse(fn) {
+      rpcResponseListeners.add(fn);
+      return () => {
+        rpcResponseListeners.delete(fn);
+      };
+    },
+    onEvent(fn) {
+      rpcEventListeners.add(fn);
+      return () => {
+        rpcEventListeners.delete(fn);
+      };
+    },
+    onDisconnect(fn) {
+      disconnectListeners.add(fn);
+      return () => {
+        disconnectListeners.delete(fn);
+      };
+    },
+  };
+
   // Requests of the app's windows: the main process vouches that they are
   // its windows' (the client is the desktop app's); none came over a
   // network.
@@ -48,7 +106,7 @@ export function serveParent<P>(parent: Parent<P>, o: ServeOptions<P>): void {
         if (hub || starting || stop.signal.aborted) return;
         starting = true;
         void Promise.resolve()
-          .then(() => o.start(m.start))
+          .then(() => o.start(m.start, desktopControl))
           .then(
             (composed) => {
               hub = composed.hub;
@@ -62,6 +120,7 @@ export function serveParent<P>(parent: Parent<P>, o: ServeOptions<P>): void {
               );
             },
             (err) => {
+              notifyDisconnect();
               parent.postMessage({ t: 'failed', message: (err as Error).message });
               o.exit(1);
             },
@@ -77,7 +136,14 @@ export function serveParent<P>(parent: Parent<P>, o: ServeOptions<P>): void {
             maxMessage: o.maxMessage,
           }).catch((err) => o.logger(`channel: ${(err as Error).message}`));
         return;
+      case 'rpc_res':
+        for (const fn of [...rpcResponseListeners]) fn(m.res);
+        return;
+      case 'rpc_event':
+        for (const fn of [...rpcEventListeners]) fn(m.event);
+        return;
       case 'stop':
+        notifyDisconnect();
         if (!hub && !starting) return o.exit(0);
         stop.abort();
         return;

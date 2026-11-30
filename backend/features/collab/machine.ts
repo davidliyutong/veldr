@@ -308,6 +308,26 @@ export interface CollabMachineOptions {
   maxRetained?: number;
 }
 
+export interface NodeCollabMcpRelayOptions {
+  /** Verified node id of this machine node. */
+  nodeId: string;
+  /** Sends a JSON-RPC 2.0 MCP request from this Node to the Backend Hub. */
+  forwardToHub: (payload: unknown, meta: { nodeId: string; sessionId: string; signal?: AbortSignal }) => Promise<unknown>;
+}
+
+/** Node-side MCP relay for the `agent -> Node -> Backend` call chain (§10):
+ * attaches the Node's verified `nodeId` and agent `sessionId` before forwarding
+ * MCP JSON-RPC calls to the Backend Hub. */
+export function createNodeCollabMcpRelay(opts: NodeCollabMcpRelayOptions) {
+  return {
+    readonlyNodeId: opts.nodeId,
+    async call(sessionId: string, rpcRequest: unknown, signal?: AbortSignal): Promise<unknown> {
+      if (!sessionId) throw new Fail('invalid_session', 401, 'node collab relay requires a sessionId');
+      return opts.forwardToHub(rpcRequest, { nodeId: opts.nodeId, sessionId, signal });
+    },
+  };
+}
+
 export function collabMachine(opts: CollabMachineOptions = {}) {
   return defineMachine(collabProtocol, (env: MachineEnv) => {
     const receiver = new ManagedConfigReceiver(join(env.base, 'collab-config'), {

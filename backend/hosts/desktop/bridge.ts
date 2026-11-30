@@ -139,13 +139,51 @@ export interface HubStart {
   aiRuntimeDir?: string;
 }
 
+/** RPC call sent from the hub to the desktop main process over the stdio
+ * control channel (or over a hublink session in remote mode). */
+export interface DesktopRpcRequest {
+  id: string;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+/** Reply sent from the desktop main process back to the hub for a DesktopRpcRequest. */
+export interface DesktopRpcResponse {
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: { code: string; message: string };
+}
+
+/** Unsolicited event pushed from the desktop main process to the hub (e.g. user takeover). */
+export interface DesktopRpcEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+/** Transport-agnostic hub<->desktop control channel for RPC requests, responses,
+ * and unsolicited desktop events (implemented over local stdio mux or remote hublink). */
+export interface DesktopControlChannel {
+  readonly connected: boolean;
+  readonly transportKind: 'stdio' | 'hublink';
+  sendRpc(req: DesktopRpcRequest): void;
+  onRpcResponse(fn: (res: DesktopRpcResponse) => void): () => void;
+  onEvent(fn: (ev: DesktopRpcEvent) => void): () => void;
+  onDisconnect(fn: () => void): () => void;
+}
+
 /** The main process's messages to the hub; request and channel carry a
  * virtual port. */
 export type ToHub =
-  { t: 'start'; start: HubStart } | { t: 'request'; head: RequestHead } | { t: 'channel'; head: ChannelHead } | { t: 'stop' };
+  | { t: 'start'; start: HubStart }
+  | { t: 'request'; head: RequestHead }
+  | { t: 'channel'; head: ChannelHead }
+  | { t: 'rpc_res'; res: DesktopRpcResponse }
+  | { t: 'rpc_event'; event: DesktopRpcEvent }
+  | { t: 'stop' };
 
-/** The hub process's: started, or why not. */
-export type FromHub = { t: 'ready' } | { t: 'failed'; message: string };
+/** The hub process's: started, or why not, plus hub->desktop RPC calls. */
+export type FromHub = { t: 'ready' } | { t: 'failed'; message: string } | { t: 'rpc'; req: DesktopRpcRequest };
 
 // ---- requests
 

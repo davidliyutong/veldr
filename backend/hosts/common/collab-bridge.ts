@@ -1,11 +1,26 @@
-// Host-level composition bridges connecting collabFeature to terminalsFeature
-// and chatFeature without features importing each other directly.
+// Host-level composition bridges connecting collabFeature to terminalsFeature,
+// chatFeature, and the Desktop browser extractor / CDP automation channel
+// (stdio local OR remote hublink) without features importing each other directly.
+import { randomBytes } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
 import { HIDDEN_LABEL, hidden } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { ChatFeature } from '#features/chat/hub.ts';
 import type { TerminalsFeature } from '#features/terminals/hub.ts';
-import type { ChatBridge, TerminalBridge, TerminalInfo } from '#features/collab/types.ts';
+import { sanitizeBrowserCdpResult, sanitizeBrowserReadResult, sanitizeBrowserUrl } from '#features/collab/browser.ts';
+import type {
+  BrowserCdpActionResult,
+  BrowserCdpBridge,
+  BrowserExtractorBridge,
+  BrowserReadResult,
+  BrowserTakeoverEvent,
+  BrowserTakeoverStatus,
+  BrowserViewInfo,
+  ChatBridge,
+  TerminalBridge,
+  TerminalInfo,
+} from '#features/collab/types.ts';
+import type { DesktopControlChannel, DesktopRpcEvent, DesktopRpcResponse } from '#hosts/desktop/bridge.ts';
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -151,6 +166,364 @@ export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
       } finally {
         c.close();
       }
+    },
+  };
+}
+
+const DEFAULT_DESKTOP_RPC_TIMEOUT_MS = 35_000;
+
+export interface DesktopBrowserBridgeController extends BrowserExtractorBridge, BrowserCdpBridge {
+  /** Attaches (or replaces) the active Desktop control channel (local stdio or
+   * remote hublink session). Returns a detach callback. */
+  attachTransport(channel: DesktopControlChannel): () => void;
+  /** Detaches the current Desktop control channel, failing in-flight calls as `unavailable`. */
+  detachTransport(): void;
+  /** Whether a Desktop transport is currently attached and connected. */
+  isConnected(): boolean;
+  /** Current transport kind ('stdio' | 'hublink'), or null when offline. */
+  transportKind(): 'stdio' | 'hublink' | null;
+}
+
+interface PendingRpc {
+  resolve: (res: DesktopRpcResponse) => void;
+  timer: ReturnType<typeof setTimeout>;
+  cleanupSignal?: () => void;
+}
+
+/** Connects collabFeature's P8 `read_browser`/`list_browser` and P9 CDP
+ * `browser_act` / takeover controls to the Desktop app over either the built-in
+ * stdio control channel or a remote hublink RPC transport (P5c). */
+export function buildCollabDesktopBrowserBridge(
+  initialChannel?: DesktopControlChannel,
+  opts: { rpcTimeoutMs?: number } = {},
+): DesktopBrowserBridgeController {
+  const rpcTimeoutMs = Math.max(100, opts.rpcTimeoutMs ?? DEFAULT_DESKTOP_RPC_TIMEOUT_MS);
+  const pending = new Map<string, PendingRpc>();
+  const takeoverListeners = new Set<(ev: BrowserTakeoverEvent) => void>();
+
+  let current: DesktopControlChannel | undefined;
+  let unsubs: Array<() => void> = [];
+
+  const failAllPending = (code: string, message: string) => {
+    for (const [id, entry] of [...pending.entries()]) {
+      pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.cleanupSignal?.();
+      entry.resolve({ id, ok: false, error: { code, message } });
+    }
+  };
+
+  const handleEvent = (ev: DesktopRpcEvent) => {
+    if (!ev || ev.event !== 'browser.takeover' || !isObject(ev.data)) return;
+    const kind = ev.data.kind;
+    const viewId = typeof ev.data.viewId === 'string' ? ev.data.viewId : '';
+    if (!viewId || (kind !== 'user_takeover' && kind !== 'takeover_cleared' && kind !== 'view_closed')) return;
+    const reason =
+      ev.data.reason === 'user_input' ||
+      ev.data.reason === 'explicit' ||
+      ev.data.reason === 'devtools' ||
+      ev.data.reason === 'reauthorized' ||
+      ev.data.reason === 'destroyed'
+        ? ev.data.reason
+        : undefined;
+    const at = typeof ev.data.at === 'number' && Number.isFinite(ev.data.at) ? ev.data.at : Date.now();
+    const parsed: BrowserTakeoverEvent = { kind, viewId, ...(reason ? { reason } : {}), at };
+    for (const fn of [...takeoverListeners]) {
+      try {
+        fn(parsed);
+      } catch {
+        // ignore listener error
+      }
+    }
+  };
+
+  const detachTransport = () => {
+    for (const u of unsubs.splice(0)) {
+      try {
+        u();
+      } catch {
+        // ignore
+      }
+    }
+    current = undefined;
+    failAllPending('unavailable', 'desktop browser bridge disconnected');
+  };
+
+  const attachTransport = (channel: DesktopControlChannel): (() => void) => {
+    detachTransport();
+    current = channel;
+    unsubs.push(
+      channel.onRpcResponse((res) => {
+        if (!res || typeof res.id !== 'string') return;
+        const entry = pending.get(res.id);
+        if (!entry) return;
+        pending.delete(res.id);
+        clearTimeout(entry.timer);
+        entry.cleanupSignal?.();
+        entry.resolve(res);
+      }),
+      channel.onEvent(handleEvent),
+      channel.onDisconnect(() => {
+        if (current === channel) detachTransport();
+      }),
+    );
+    return () => {
+      if (current === channel) detachTransport();
+    };
+  };
+
+  if (initialChannel) attachTransport(initialChannel);
+
+  const sendRpc = (method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<DesktopRpcResponse> => {
+    const ch = current;
+    if (!ch || !ch.connected) {
+      return Promise.resolve({
+        id: '',
+        ok: false,
+        error: { code: 'unavailable', message: 'desktop browser bridge is offline' },
+      });
+    }
+    const id = `drpc_${randomBytes(10).toString('hex')}`;
+    return new Promise<DesktopRpcResponse>((resolve) => {
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        const isTakeover = reason instanceof Fail && reason.code === 'user_takeover';
+        resolve({
+          id,
+          ok: false,
+          error: {
+            code: isTakeover ? 'user_takeover' : 'unavailable',
+            message: isTakeover ? 'user took control of browser view' : 'request aborted',
+          },
+        });
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        const entry = pending.get(id);
+        if (!entry) return;
+        pending.delete(id);
+        entry.cleanupSignal?.();
+        try {
+          if (current === ch && ch.connected) {
+            ch.sendRpc({ id: `cancel_${id}`, method: 'browser.cancel', params: { requestId: id } });
+          }
+        } catch {
+          // ignore cancel failure
+        }
+        resolve({ id, ok: false, error: { code: 'timeout', message: `desktop RPC '${method}' timed out` } });
+      }, rpcTimeoutMs);
+      timer.unref?.();
+
+      let cleanupSignal: (() => void) | undefined;
+      if (signal) {
+        const onAbort = () => {
+          const entry = pending.get(id);
+          if (!entry) return;
+          pending.delete(id);
+          clearTimeout(entry.timer);
+          try {
+            if (current === ch && ch.connected) {
+              ch.sendRpc({ id: `cancel_${id}`, method: 'browser.cancel', params: { requestId: id } });
+            }
+          } catch {
+            // ignore
+          }
+          const reason = signal.reason;
+          const isTakeover = reason instanceof Fail && reason.code === 'user_takeover';
+          resolve({
+            id,
+            ok: false,
+            error: {
+              code: isTakeover ? 'user_takeover' : 'unavailable',
+              message: isTakeover ? 'user took control of browser view' : 'request aborted',
+            },
+          });
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanupSignal = () => signal.removeEventListener('abort', onAbort);
+      }
+
+      pending.set(id, { resolve, timer, cleanupSignal });
+      try {
+        ch.sendRpc({ id, method, params });
+      } catch (e) {
+        const entry = pending.get(id);
+        if (entry) {
+          pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.cleanupSignal?.();
+        }
+        resolve({
+          id,
+          ok: false,
+          error: { code: 'unavailable', message: e instanceof Error ? e.message : 'failed to send desktop RPC' },
+        });
+      }
+    });
+  };
+
+  return {
+    attachTransport,
+    detachTransport,
+    isConnected: () => Boolean(current && current.connected),
+    transportKind: () => (current && current.connected ? current.transportKind : null),
+
+    async listViews(ctx) {
+      if (ctx.client === 'browser') {
+        return { status: 'unsupported', code: 'unsupported', views: [] };
+      }
+      if (!current || !current.connected) {
+        return { status: 'unavailable', code: 'unavailable', views: [] };
+      }
+      const res = await sendRpc('browser.list', {}, ctx.signal);
+      if (!res.ok || !isObject(res.result)) {
+        return { status: 'unavailable', code: 'unavailable', views: [] };
+      }
+      const rawViews = Array.isArray(res.result.views) ? res.result.views : [];
+      const views: BrowserViewInfo[] = [];
+      for (const v of rawViews) {
+        if (!isObject(v) || typeof v.viewId !== 'string') continue;
+        const url = sanitizeBrowserUrl(typeof v.url === 'string' ? v.url : '');
+        if (!url) continue;
+        views.push({
+          viewId: v.viewId,
+          ...(ctx.nodeId ? { nodeId: ctx.nodeId } : {}),
+          ...(ctx.workspaceId ? { workspaceId: ctx.workspaceId } : {}),
+          url,
+          title: typeof v.title === 'string' ? v.title.slice(0, 256) : '',
+        });
+      }
+      return { status: 'ok', views };
+    },
+
+    async readView(viewId, ctx): Promise<BrowserReadResult> {
+      if (ctx.client === 'browser') {
+        return {
+          status: 'unsupported',
+          code: 'unsupported',
+          message: 'cross-origin iframe reading is unsupported in WebUI',
+        };
+      }
+      if (!current || !current.connected) {
+        return {
+          status: 'unavailable',
+          code: 'unavailable',
+          message: 'desktop browser extractor is offline',
+        };
+      }
+      const res = await sendRpc('browser.read', { viewId }, ctx.signal);
+      if (!res.ok) {
+        return {
+          status: 'unavailable',
+          code: res.error?.code === 'timeout' ? 'timeout' : 'unavailable',
+          message: res.error?.message ?? 'desktop browser extractor is unavailable',
+        };
+      }
+      if (!isObject(res.result)) {
+        return { status: 'unavailable', code: 'extract_failed', message: 'malformed desktop extractor reply' };
+      }
+      return sanitizeBrowserReadResult(res.result as unknown as BrowserReadResult);
+    },
+
+    async act(req, ctx): Promise<BrowserCdpActionResult> {
+      if (ctx.client === 'browser') {
+        return {
+          status: 'unsupported',
+          code: 'unsupported',
+          message: 'CDP browser automation is unsupported in WebUI',
+          viewId: req.viewId,
+          action: req.action,
+        };
+      }
+      if (!current || !current.connected) {
+        return {
+          status: 'unavailable',
+          code: 'unavailable',
+          message: 'desktop browser automation controller is offline',
+          viewId: req.viewId,
+          action: req.action,
+        };
+      }
+      const res = await sendRpc('browser.act', { viewId: req.viewId, action: req.action, params: req.params }, ctx.signal);
+      if (!res.ok) {
+        const code = res.error?.code;
+        if (code === 'user_takeover') {
+          return {
+            status: 'user_takeover',
+            code: 'user_takeover',
+            message: res.error?.message ?? 'user took control of browser view',
+            viewId: req.viewId,
+            action: req.action,
+          };
+        }
+        return {
+          status: code === 'unavailable' ? 'unavailable' : 'error',
+          code: (code as BrowserCdpActionResult['code']) ?? 'unavailable',
+          message: res.error?.message ?? 'desktop browser automation call failed',
+          viewId: req.viewId,
+          action: req.action,
+        };
+      }
+      if (!isObject(res.result)) {
+        return {
+          status: 'error',
+          code: 'action_failed',
+          message: 'malformed desktop CDP reply',
+          viewId: req.viewId,
+          action: req.action,
+        };
+      }
+      return sanitizeBrowserCdpResult(res.result as unknown as BrowserCdpActionResult);
+    },
+
+    async takeOver(viewId, ctx): Promise<BrowserTakeoverStatus> {
+      if (ctx.client === 'browser') {
+        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+      }
+      if (!current || !current.connected) {
+        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: true, reason: ctx.reason ?? 'explicit' };
+      }
+      const res = await sendRpc('browser.takeover', { viewId, reason: ctx.reason ?? 'explicit' }, ctx.signal);
+      if (!res.ok || !isObject(res.result)) {
+        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: true, reason: ctx.reason ?? 'explicit' };
+      }
+      return res.result as unknown as BrowserTakeoverStatus;
+    },
+
+    async reauthorize(viewId, ctx): Promise<BrowserTakeoverStatus> {
+      if (ctx.client === 'browser') {
+        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+      }
+      if (!current || !current.connected) {
+        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
+      }
+      const res = await sendRpc('browser.reauthorize', { viewId }, ctx.signal);
+      if (!res.ok || !isObject(res.result)) {
+        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
+      }
+      return res.result as unknown as BrowserTakeoverStatus;
+    },
+
+    async takeoverStatus(viewId, ctx): Promise<BrowserTakeoverStatus> {
+      if (ctx.client === 'browser') {
+        return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+      }
+      if (!current || !current.connected) {
+        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
+      }
+      const res = await sendRpc('browser.takeoverStatus', { viewId }, ctx.signal);
+      if (!res.ok || !isObject(res.result)) {
+        return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
+      }
+      return res.result as unknown as BrowserTakeoverStatus;
+    },
+
+    onTakeoverEvent(listener) {
+      takeoverListeners.add(listener);
+      return () => {
+        takeoverListeners.delete(listener);
+      };
     },
   };
 }

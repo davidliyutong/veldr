@@ -659,7 +659,7 @@ The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `ba
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
 | `GET /api/p/collab` | – | Overall snapshot: `hubId`, supported first-wave agent kinds, workspaces, active sessions, pending approvals and questions, managed config releases, and node activations. |
-| `POST /api/p/collab/mcp` | writes | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`) exposing all 25 workspace-scoped collaboration tools (`X-Collab-Session` header or `_meta.sessionId`). |
+| `POST /api/p/collab/mcp` | writes | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`) exposing all 27 workspace-scoped collaboration and browser CDP tools (`X-Collab-Session` header or `_meta.sessionId`; optional fail-closed `X-Collab-Node` header for Node-relayed calls). |
 | `GET /api/p/collab/workspaces` | – | Lists per-workspace Collaboration MCP, Managed Config, and cross-workspace access states. |
 | `PUT /api/p/collab/workspaces/{node}/{workspace}` | writes | Updates per-workspace `mcpEnabled`, `managedConfigEnabled`, and `crossWorkspaceMode` (`always_ask` \| `full_access`); turning `mcpEnabled` off immediately cancels all pending wakes, approvals, questions, and waits for that workspace. |
 | `GET /api/p/collab/sessions` | – | Lists active collaboration agent sessions (`?node=&workspace=`). |
@@ -675,6 +675,9 @@ The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `ba
 | `GET /api/p/collab/config` | – | Lists published managed config versions, current files, and per-node activations. |
 | `POST /api/p/collab/config/publish` | writes | Publishes a Git-versioned managed config bundle (`skills/`, `agents/`, `rules/`, `mcp/*.json`); rejects credentials (`400 credentials_forbidden`) and returns `409 executable_mcp_confirmation_required` with a digest-bound `confirmationToken` when adding or changing executable MCP commands. |
 | `POST /api/p/collab/config/activate` | writes | Pushes and atomically activates a published config version on target nodes (`{version?, nodeIds}`), retaining the last 3 versions per node. |
+| `GET /api/p/collab/browser/{viewId}/status` | – | Returns desktop CDP takeover lock and active automation status for tracked browser view `{viewId}` ([48](features/48-agent-browser-cdp.md)). |
+| `POST /api/p/collab/browser/{viewId}/takeover` | writes | Explicit user takeover of browser view `{viewId}`: aborts any in-flight agent CDP operation, cancels pending `browser_act:*` approvals, detaches `webContents.debugger`, and locks out agent automation until re-authorized. |
+| `POST /api/p/collab/browser/{viewId}/reauthorize` | writes | Explicitly clears a user takeover lockout on browser view `{viewId}` so future per-action approved `browser_act` calls may run again. |
 
 ## Environment variables
 

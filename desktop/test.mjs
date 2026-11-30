@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 const dir = await mkdtemp(join(tmpdir(), 'desktop-tests-'));
 // The tests, built and run from one list: none is built without running.
 const tests = [
+  'browserCdp',
   'browserHost',
   'closeGuard',
   'detached',
