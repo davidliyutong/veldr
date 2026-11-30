@@ -106,6 +106,7 @@ import { RemoteForwardsManager } from './remoteForwards';
 import { RemoteWindowRouter } from './remoteRouter';
 import { RemoteVaultRouter } from './remoteVault';
 import { bundleOf, privacyActions, terminalCoreExecutable } from './privacy';
+import { applyScreenshotSwitches, applyScreenshotWindow, resolveScreenshotMode, screenshotWindowOptions } from './screenshotMode';
 import { sameBindings, startupGate, type StartupGate } from './startup';
 import { macTrafficLightPosition, windowFrameOptions } from './titlebar';
 import { codeIdentity, instanceFiles, KEYCHAIN_RECORD, keychainMigration, runTool, safeStorageItem, securityKeychain } from './keychain';
@@ -129,6 +130,13 @@ app.setName(APP_NAME);
 if (platform === 'win32') app.setAppUserModelId(APP_ID);
 app.enableSandbox();
 applyBrowserSwitches(app.commandLine, platform);
+const screenshotMode = resolveScreenshotMode({
+  env: process.env,
+  argv: process.argv,
+  commandLine: app.commandLine,
+  envPrefix: ENV_PREFIX,
+});
+applyScreenshotSwitches(screenshotMode, app.commandLine);
 const debugPort = enforceDebugPort({ isPackaged: app.isPackaged, argv: process.argv, commandLine: app.commandLine });
 if (debugPort.kind === 'rejected') {
   process.stderr.write(`${APP_SLUG}: ${debugPort.reason}\n`);
@@ -795,8 +803,9 @@ function applySettings(s: ShellSettings) {
   uiFontSize = s.uiFontSize;
   applyZoom();
   applyWindowButtons();
-  if (s.material !== material) {
-    material = s.material;
+  const nextMaterial = screenshotMode.disableMaterial ? DEFAULT_MATERIAL : s.material;
+  if (nextMaterial !== material) {
+    material = nextMaterial;
     if (mainWindow) applyMaterial(mainWindow);
     for (const entry of detachedWindows.values()) applyMaterial(entry.win);
   }
@@ -1078,9 +1087,10 @@ ipcMain.on(channels.openChannel, (event, id: unknown, path: unknown, protocols: 
 });
 
 /** What the shell draws behind a window's page for the material setting;
- * undefined when it is opaque or this system has no such material. */
+ * undefined when it is opaque, disabled in screenshot mode, or this system
+ * has no such material. */
 function drawnMaterial() {
-  return windowMaterial(platform, process.getSystemVersion(), material);
+  return windowMaterial(platform, process.getSystemVersion(), material, { disabled: screenshotMode.disableMaterial });
 }
 
 /** The page's background (color.background in spec/tokens.json), shown
@@ -1103,6 +1113,7 @@ function applyMaterial(win: BrowserWindow) {
 /** The options of a window for its material: on macOS the vibrancy stays
  * vivid while another app is in front, as a terminal's background does. */
 function materialOptions(): Pick<BrowserWindowConstructorOptions, 'visualEffectState'> {
+  if (screenshotMode.disableMaterial) return {};
   return platform === 'darwin' ? { visualEffectState: 'active' } : {};
 }
 
@@ -1122,22 +1133,23 @@ function createWindow(opts?: { bounds?: Electron.Rectangle; maximized?: boolean 
   const winPartition = windowPartitionFor(mainHubId);
   const win = new BrowserWindow({
     title: APP_NAME,
-    x: opts?.bounds?.x,
-    y: opts?.bounds?.y,
-    width: opts?.bounds?.width ?? 1440,
-    height: opts?.bounds?.height ?? 900,
+    ...(!screenshotMode.enabled && { x: opts?.bounds?.x, y: opts?.bounds?.y }),
+    width: screenshotMode.enabled ? screenshotMode.width : (opts?.bounds?.width ?? 1440),
+    height: screenshotMode.enabled ? screenshotMode.height : (opts?.bounds?.height ?? 900),
     minWidth: 800,
     minHeight: 500,
     show: false,
     backgroundColor: windowBackground(),
     ...materialOptions(),
     ...windowFrameOptions(platform, uiFontSize, zoomFactor),
+    ...screenshotWindowOptions(screenshotMode, platform),
     // Linux takes the window's icon from the window (macOS and Windows from
     // the application).
     ...(platform === 'linux' && { icon: join(app.getAppPath(), 'assets', 'icon.png') }),
     webPreferences: mainWindowPreferences(join(__dirname, 'preload.cjs'), winPartition),
   });
-  if (opts?.maximized) win.maximize();
+  if (screenshotMode.enabled) applyScreenshotWindow(win, screenshotMode, platform);
+  else if (opts?.maximized) win.maximize();
   mainWindow = win;
   if (drawnMaterial()) applyMaterial(win);
   const g = closeGuard({

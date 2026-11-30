@@ -1,13 +1,18 @@
-// One isolated instance of the hub for a test, run from the command
-// line: a home of its own (home.ts: instance name, settings, environment,
-// nothing of the user's), a free loopback port and --local-only.
+// One isolated headless Hub backend instance for a test, listening ONLY on its
+// `client.sock` (no TCP listener, no `--listen`, no `--local-only`): a home of
+// its own (home.ts: instance name, settings, environment, nothing of the
+// user's) and `--parent-stdio`.
 //
-// The hub runs with --parent-stdio: it stops when its stdin closes, also
-// when the test runner dies. The local machine's node and terminal core
-// outlive it, so stop() stops them: the terminal core first through the
-// instance's own API, then the home's remove() (the node with `node stop
-// --instance <name>`, and failing the API the terminal core with the
-// instance's own herdr-core executable on the instance's own socket).
+// The harness pairs an ephemeral X25519 control identity directly via
+// `client.sock` (`socket-owner`) and speaks authenticated Noise IK hublink for
+// `api()`, `fetch()`, and `openChannel()` (including `TermClient`).
+//
+// The hub stops when its stdin closes, also when the test runner dies. The
+// local machine's node and terminal core outlive it, so stop() stops them:
+// the terminal core first through the instance's own API, then the home's
+// remove() (the node with `node stop --instance <name>`, and failing the API
+// the terminal core with the instance's own herdr-core executable on the
+// instance's own socket).
 //
 // One hub of a namespace runs on a host (the hub's lock): hubs that share
 // a machine's node are other hosts' (docs/architecture.md#product-model).
@@ -20,6 +25,17 @@ import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } fro
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TestHome } from './home';
+import {
+  findClientSocket,
+  generateX25519KeyPair,
+  HublinkClient,
+  listDevicesOnSocket,
+  pairOnSocket,
+  revokeDeviceOnSocket,
+  type ChannelClient,
+  type PairedDeviceInfo,
+  type X25519KeyPair,
+} from './hublink';
 import { paths } from './paths';
 import { waitFor } from './wait';
 
@@ -38,16 +54,27 @@ export function nodeProcesses(name: string): string[] {
 }
 
 export class Instance {
+  /** Shared node namespace (`--node-instance`, where `serve.ts` binds `client.sock`). */
   readonly name: string;
+  /** Per-hub `--instance` identifier (differs from `name` for `peer()` hubs). */
+  readonly instance: string;
   readonly home: string;
   /** A directory for the test's files (the workspace the tests open). */
   readonly work: string;
   /** First in the hub's PATH: the ssh of SSH machines (harness/sshd.ts). */
   readonly bin: string;
+  /** Path to this Hub's Unix domain `client.sock`. */
+  socketPath = '';
+  /** Backend Hub's persistent DNS-label hubId. */
+  hubId = '';
+  /** Backend Hub's 64-char hex static X25519 public key. */
+  pubkey = '';
+  /** Device id of the harness's internal admin hublink session. */
+  harnessDeviceId = '';
   private readonly h: TestHome;
   private stopped?: Promise<void>;
-  baseURL = '';
   private proc?: ChildProcess;
+  private client?: HublinkClient;
   private readonly codeServerSeed?: string;
   private log: string[] = [];
   private exited?: Promise<void>;
@@ -67,6 +94,7 @@ export class Instance {
     this.h = options.home ?? of?.h ?? new TestHome(options.settings);
     this.codeServerSeed = options.codeServerSeed ?? of?.codeServerSeed;
     this.name = this.h.name;
+    this.instance = this.h.instance;
     this.home = this.h.dir;
     this.work = this.h.work;
     this.bin = this.h.bin;
@@ -92,7 +120,7 @@ export class Instance {
     if (!only.length) throw new Error('a peer reaches the SSH machines of its hub: add one first');
     const inst = new Instance(undefined, { home, only, codeServerSeed: this.codeServerSeed });
     try {
-      await inst.launch(true, exe);
+      await inst.launch(exe);
       await waitFor(async () => (await inst.machines()).every((m) => m.status === 'ready'), {
         what: "the peer's machines to connect",
         timeout: 60_000,
@@ -119,7 +147,7 @@ export class Instance {
     return inst;
   }
 
-  /** Starts a hub on a new instance and waits until its terminal core runs. */
+  /** Starts a headless hub on a new instance and waits until its terminal core runs. */
   static async start(options: { settings?: Record<string, unknown>; codeServerSeed?: string } = {}): Promise<Instance> {
     const inst = new Instance(undefined, options);
     try {
@@ -132,14 +160,12 @@ export class Instance {
     return inst;
   }
 
-  private async launch(stored = false, exe = paths.hub) {
-    // --local-only leaves out stored machines only: the SSH machines a
-    // test adds while the hub runs connect. --agent-dir holds the Linux
-    // machine build they get (scripts/e2e.sh).
-    const args = ['--instance', this.h.instance, '--node-instance', this.name, '--listen', '127.0.0.1:0', '--parent-stdio'];
-    args.push('--agent-dir', paths.agentsOf(exe));
+  private async launch(exe = paths.hub) {
+    // Headless Hub listens strictly on `client.sock` (no TCP listener, no
+    // `--listen`, no `--local-only`). `--agent-dir` holds the Linux machine
+    // builds that SSH machines receive (scripts/e2e.sh).
+    const args = ['--instance', this.h.instance, '--node-instance', this.name, '--parent-stdio', '--agent-dir', paths.agentsOf(exe)];
     if (this.codeServerSeed) args.push('--seed-dir', this.codeServerSeed);
-    if (!stored) args.push('--local-only');
     for (const id of this.only) args.push('--machine', id);
     const proc = spawn(exe, args, {
       cwd: this.home,
@@ -149,14 +175,14 @@ export class Instance {
     this.proc = proc;
     this.exited = new Promise((resolve) => proc.once('exit', () => resolve()));
     createInterface({ input: proc.stderr! }).on('line', (l) => this.log.push(l));
-    const url = await new Promise<string>((resolve, reject) => {
+    const ready = await new Promise<{ socket?: string; hubId?: string; pubkey?: string }>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the hub did not get ready:\n' + this.logs())), 20_000);
       createInterface({ input: proc.stdout! }).on('line', (l) => {
         try {
-          const m = JSON.parse(l) as { event?: string; url?: string };
-          if (m.event === 'ready' && m.url) {
+          const m = JSON.parse(l) as { event?: string; socket?: string; hubId?: string; pubkey?: string };
+          if (m.event === 'ready') {
             clearTimeout(timer);
-            resolve(m.url);
+            resolve(m);
           }
         } catch {
           this.log.push(l);
@@ -167,7 +193,28 @@ export class Instance {
         reject(new Error(`the hub exited (${code}):\n${this.logs()}`));
       });
     });
-    this.baseURL = url;
+
+    // `serve.ts` binds `client.sock` under `nodeInstance` (`this.name`), even for
+    // `peer()` hubs whose `--instance` (`this.instance`) differs from `this.name`.
+    this.socketPath = ready.socket || findClientSocket(this.home, this.name);
+    if (ready.hubId) this.hubId = ready.hubId;
+    if (ready.pubkey) this.pubkey = ready.pubkey;
+
+    const kp = generateX25519KeyPair();
+    const pubHex = Buffer.from(kp.publicKey).toString('hex');
+    const paired = await pairOnSocket(this.socketPath, {
+      pubkey: pubHex,
+      name: 'e2e-harness',
+      user: 'owner',
+      deviceClass: 'desktop',
+    });
+    this.hubId = paired.hubId;
+    this.pubkey = paired.pubkey;
+    this.harnessDeviceId = paired.device.id;
+    this.client = await HublinkClient.connect(this.socketPath, {
+      keyPair: kp,
+      serverPubkeyHex: paired.pubkey,
+    });
   }
 
   private async ready() {
@@ -189,6 +236,11 @@ export class Instance {
     return this.log.slice(-60).join('\n');
   }
 
+  private requireClient(): HublinkClient {
+    if (!this.client) throw new Error('hublink client is not connected');
+    return this.client;
+  }
+
   async machine(): Promise<Machine> {
     const list = await this.api<Machine[]>('GET', '/api/machines');
     const m = list.find((x) => x.id === 'local');
@@ -196,21 +248,46 @@ export class Instance {
     return m;
   }
 
-  /** A request to the hub's API, its JSON answer; throws on an error status. */
-  async api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
-    const res = await this.fetch(method, path, body);
-    const text = await res.text();
-    if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${text}`);
-    return (text ? JSON.parse(text) : undefined) as T;
+  /** A request to the hub's API over hublink, its JSON answer; throws on an error status. */
+  api<T = unknown>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+    return this.requireClient().api<T>(method, path, body, headers);
   }
 
-  /** A request to the hub's API, its response as it came. */
-  fetch(method: string, path: string, body?: unknown): Promise<Response> {
-    return fetch(this.baseURL + path, {
-      method,
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
-    });
+  /** A request to the hub's API over hublink, its response as it came. */
+  fetch(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response> {
+    return this.requireClient().fetch(method, path, body, headers);
+  }
+
+  /** Opens a WebSocket channel over this instance's hublink session (e.g. `/api/v1/term`). */
+  openChannel(
+    path: string,
+    on: { open?(): void; message(data: string | Uint8Array): void; close?(code: number, reason: string): void },
+  ): ChannelClient {
+    return this.requireClient().openChannel(path, on);
+  }
+
+  /** Pairs a device pubkey directly via this Hub's `client.sock` (`socket-owner`). */
+  pairDevice(
+    pubkeyHex: string,
+    name: string,
+    opts?: { user?: string; deviceClass?: 'desktop' | 'mobile' },
+  ): Promise<{ hubId: string; pubkey: string; device: PairedDeviceInfo }> {
+    return pairOnSocket(this.socketPath, { pubkey: pubkeyHex, name, ...opts });
+  }
+
+  /** Lists paired devices via this Hub's `client.sock` (`socket-owner`). */
+  listDevices(): Promise<{ hubId: string; pubkey: string; devices: PairedDeviceInfo[] }> {
+    return listDevicesOnSocket(this.socketPath);
+  }
+
+  /** Revokes a paired device via this Hub's `client.sock` (`socket-owner`). */
+  revokeDevice(id: string): Promise<{ revoked: string; disconnected: number }> {
+    return revokeDeviceOnSocket(this.socketPath, id);
+  }
+
+  /** Opens a new Noise IK hublink client session to this Hub's `client.sock` using `keyPair`. */
+  openHublinkClient(keyPair: X25519KeyPair, build = 'e2e'): Promise<HublinkClient> {
+    return HublinkClient.connect(this.socketPath, { keyPair, serverPubkeyHex: this.pubkey, build });
   }
 
   /** The machines of the hub, as GET /api/machines lists them. */
@@ -239,12 +316,16 @@ export class Instance {
    * gone). */
   async stopHub(terminalCore = true) {
     // A peer has no local machine: its terminal core is the first hub's.
-    if (terminalCore && !this.only.length && this.baseURL && this.proc?.exitCode === null) {
+    if (terminalCore && !this.only.length && this.client && !this.client.closed && this.proc?.exitCode === null) {
       try {
         await this.api('POST', '/api/m/local/hc/stop');
       } catch {
         // stopped below with its own executable
       }
+    }
+    if (this.client) {
+      this.client.close('stopHub');
+      this.client = undefined;
     }
     if (this.proc && this.proc.exitCode === null) {
       this.proc.stdin?.end();

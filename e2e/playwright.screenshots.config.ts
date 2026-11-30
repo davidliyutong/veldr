@@ -1,6 +1,9 @@
 import { defineConfig } from '@playwright/test';
 import base from './playwright.config';
 
+// Drives the real Electron desktop app in deterministic screenshot mode
+// (2000×1141 content area, opaque material, --force-device-scale-factor=1)
+// paired to isolated demo backend Hubs via `client.sock`.
 export default defineConfig({
   ...base,
   testDir: './screenshots',
@@ -13,8 +16,6 @@ export default defineConfig({
   outputDir: `../dist/e2e/screenshots-results/${process.pid}`,
   use: {
     ...base.use,
-    viewport: { width: 2000, height: 1141 },
-    deviceScaleFactor: 1,
     colorScheme: 'dark',
     reducedMotion: 'reduce',
   },

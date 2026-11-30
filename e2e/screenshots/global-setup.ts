@@ -8,6 +8,9 @@ import { IMAGE } from '../harness/sshd';
 import { checkCoverage, dockerImage, stageImages, wants } from './manifest';
 
 export default function globalSetup() {
+  // Enable deterministic 2000×1141 opaque screenshot mode for all Electron
+  // workers spawned by this Playwright run.
+  process.env.E2E_SCREENSHOT_MODE = '1';
   baseSetup();
   checkCoverage();
   mkdirSync(join(dirname(paths.hub), 'results'), { recursive: true });

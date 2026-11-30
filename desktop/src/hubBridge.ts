@@ -61,12 +61,24 @@ export class DesktopBrowserBridge {
 
   /** Attaches the built-in local `HubHost` over its stdio control channel. */
   attachLocalHub(hub: Omit<DesktopHubRpcPeer, 'transportKind'>): () => void {
-    return this.attachPeer({ ...hub, transportKind: 'stdio' });
+    return this.attachPeer({
+      transportKind: 'stdio',
+      onRpc: (fn) => hub.onRpc(fn),
+      sendRpcResponse: (res) => hub.sendRpcResponse(res),
+      sendRpcEvent: (ev) => hub.sendRpcEvent(ev),
+      onClose: hub.onClose ? (fn) => hub.onClose!(fn) : undefined,
+    });
   }
 
   /** Attaches a remote hublink RPC peer (ready for P5c remote mode). */
   attachHublinkPeer(peer: Omit<DesktopHubRpcPeer, 'transportKind'>): () => void {
-    return this.attachPeer({ ...peer, transportKind: 'hublink' });
+    return this.attachPeer({
+      transportKind: 'hublink',
+      onRpc: (fn) => peer.onRpc(fn),
+      sendRpcResponse: (res) => peer.sendRpcResponse(res),
+      sendRpcEvent: (ev) => peer.sendRpcEvent(ev),
+      onClose: peer.onClose ? (fn) => peer.onClose!(fn) : undefined,
+    });
   }
 
   /** Attaches any `DesktopHubRpcPeer` and returns its detach function. */

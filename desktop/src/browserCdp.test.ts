@@ -1041,3 +1041,53 @@ test('concurrent act() calls on a frozen view serialize via startingOps/activeOp
     cdp.dispose();
   }
 });
+
+test('DesktopBrowserBridge attachLocalHub and attachHublinkPeer delegate class-instance prototype methods', async () => {
+  const { bridge, cdp, host } = makeHarness();
+
+  // Prototype-defined methods (as on `class HubHost`), with no own method properties.
+  class ClassRpcPeer {
+    handler?: (req: DesktopRpcRequest) => void;
+    readonly responses: DesktopRpcResponse[] = [];
+    readonly events: DesktopRpcEvent[] = [];
+    onRpc(fn: (req: DesktopRpcRequest) => void): () => void {
+      this.handler = fn;
+      return () => {
+        if (this.handler === fn) this.handler = undefined;
+      };
+    }
+    sendRpcResponse(res: DesktopRpcResponse): void {
+      this.responses.push(res);
+    }
+    sendRpcEvent(ev: DesktopRpcEvent): void {
+      this.events.push(ev);
+    }
+  }
+
+  try {
+    const localPeer = new ClassRpcPeer();
+    const remotePeer = new ClassRpcPeer();
+    assert.equal(Object.hasOwn(localPeer, 'onRpc'), false);
+    const detachLocal = bridge.attachLocalHub(localPeer);
+    const detachRemote = bridge.attachHublinkPeer(remotePeer);
+
+    localPeer.handler!({ id: 'cls-local-1', method: BROWSER_RPC_METHODS.list, params: {} });
+    remotePeer.handler!({ id: 'cls-remote-1', method: BROWSER_RPC_METHODS.list, params: {} });
+    for (let i = 0; i < 40 && (localPeer.responses.length === 0 || remotePeer.responses.length === 0); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(localPeer.responses[0]?.id, 'cls-local-1');
+    assert.equal(localPeer.responses[0]?.ok, true);
+    assert.equal(remotePeer.responses[0]?.id, 'cls-remote-1');
+    assert.equal(remotePeer.responses[0]?.ok, true);
+
+    detachLocal();
+    detachRemote();
+    assert.equal(localPeer.handler, undefined);
+    assert.equal(remotePeer.handler, undefined);
+  } finally {
+    bridge.dispose();
+    cdp.dispose();
+    host.dispose();
+  }
+});

@@ -1,7 +1,9 @@
-// A client of the hub's terminal protocol (/api/v1/term) for checks the
-// page draws on a canvas: the terminals' records, their screens and the
-// layout document. Reads only, as a test's observer.
+// A client of the hub's terminal protocol (/api/v1/term) over hublink
+// (`client.sock` + Noise IK) for checks the page draws on a canvas: the
+// terminals' records, their screens and the layout document. Reads only,
+// as a test's observer.
 
+import type { ChannelClient, HublinkClient } from './hublink';
 import { waitFor } from './wait';
 
 export type TerminalRecord = Record<string, unknown> & { address: string; state?: string; name?: string };
@@ -18,60 +20,84 @@ export interface AgentState {
 }
 
 export class TermClient {
-  private ws: WebSocket;
+  private readonly ch: ChannelClient;
   /** The agents of the machine's terminals, from the subscription's
    * snapshot and its agent events (terminal.list is herdr-core's own). */
   private readonly agents = new Map<string, AgentState>();
   private rid = 0;
-  private waiting = new Map<number, (m: Msg) => void>();
+  private waiting = new Map<number, { resolve: (m: Msg) => void; reject: (err: Error) => void }>();
   private opened: Promise<void>;
   private ready: Promise<void>;
   private onReady = () => {};
+  private closed = false;
 
-  /** A client of the terminals of machine m (the local one by default). */
+  /** A client of the terminals of machine m (the local one by default) over hublink. */
   constructor(
-    baseURL: string,
+    client: Pick<HublinkClient, 'openChannel'>,
     readonly m = 'local',
   ) {
-    this.ws = new WebSocket(baseURL.replace(/^http/, 'ws') + '/api/v1/term');
+    let resolveOpen!: () => void;
+    let rejectOpen!: (err: Error) => void;
     this.ready = new Promise((resolve) => (this.onReady = resolve));
     this.opened = new Promise((resolve, reject) => {
-      this.ws.addEventListener(
-        'open',
-        () => {
-          this.ws.send(JSON.stringify({ t: 'sub', m: this.m }));
-          resolve();
-        },
-        { once: true },
-      );
-      this.ws.addEventListener('error', () => reject(new Error('terminal protocol: connection failed')), { once: true });
+      resolveOpen = resolve;
+      rejectOpen = reject;
     });
-    this.ws.addEventListener('message', (ev) => {
-      if (typeof ev.data !== 'string') return;
-      const m = JSON.parse(ev.data) as Msg;
-      if (m.t === 'backend' && m.state === 'ready' && m.m === this.m) this.onReady();
-      if (m.t === 'snapshot' && m.m === this.m && Array.isArray(m.terminals))
-        for (const r of m.terminals as TerminalRecord[]) this.agents.set(r.address, agentOf(r));
-      if (m.t === 'event' && m.type === 'agent' && m.m === this.m && typeof m.terminal === 'string')
-        this.agents.set(m.terminal, agentOf(m.data as Record<string, unknown>));
-      if (m.t === 'res' && typeof m.rid === 'number') {
-        this.waiting.get(m.rid)?.(m);
-        this.waiting.delete(m.rid);
-      }
+    // Avoid unhandled rejection if the channel closes before any call() awaits `opened`.
+    this.opened.catch(() => {});
+
+    this.ch = client.openChannel('/api/v1/term', {
+      open: () => {
+        this.ch.send(JSON.stringify({ t: 'sub', m: this.m }));
+        resolveOpen();
+      },
+      message: (data) => {
+        if (typeof data !== 'string') return;
+        const msg = JSON.parse(data) as Msg;
+        if (msg.t === 'backend' && msg.state === 'ready' && msg.m === this.m) this.onReady();
+        if (msg.t === 'snapshot' && msg.m === this.m && Array.isArray(msg.terminals))
+          for (const r of msg.terminals as TerminalRecord[]) this.agents.set(r.address, agentOf(r));
+        if (msg.t === 'event' && msg.type === 'agent' && msg.m === this.m && typeof msg.terminal === 'string')
+          this.agents.set(msg.terminal, agentOf(msg.data as Record<string, unknown>));
+        if (msg.t === 'res' && typeof msg.rid === 'number') {
+          const w = this.waiting.get(msg.rid);
+          if (w) {
+            this.waiting.delete(msg.rid);
+            w.resolve(msg);
+          }
+        }
+      },
+      close: (code, reason) => {
+        this.closed = true;
+        const err = new Error(`terminal protocol closed (${code}): ${reason || 'closed'}`);
+        rejectOpen(err);
+        for (const [, w] of this.waiting) w.reject(err);
+        this.waiting.clear();
+      },
     });
   }
 
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}, m = this.m): Promise<T> {
     await this.opened;
     await this.ready;
+    if (this.closed) throw new Error(`${method}: channel closed`);
     const rid = ++this.rid;
     const res = await new Promise<Msg>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${method}: no answer`)), 15_000);
-      this.waiting.set(rid, (x) => {
-        clearTimeout(timer);
-        resolve(x);
+      const timer = setTimeout(() => {
+        this.waiting.delete(rid);
+        reject(new Error(`${method}: no answer`));
+      }, 15_000);
+      this.waiting.set(rid, {
+        resolve: (x) => {
+          clearTimeout(timer);
+          resolve(x);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
-      this.ws.send(JSON.stringify({ t: 'call', rid, m, method, params }));
+      this.ch.send(JSON.stringify({ t: 'call', rid, m, method, params }));
     });
     const err = res.error as { kind?: string; message?: string } | undefined;
     if (err) throw new Error(`${method}: ${err.kind} ${err.message ?? ''}`);
@@ -121,7 +147,8 @@ export class TermClient {
   }
 
   close() {
-    this.ws.close();
+    this.closed = true;
+    this.ch.close();
   }
 }
 

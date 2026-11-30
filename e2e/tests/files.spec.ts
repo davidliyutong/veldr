@@ -10,8 +10,7 @@ test.beforeEach(async ({ instance }) => {
   writeFileSync(join(instance.work, 'docs', 'deep', 'inner.md'), '# Inner\n');
 });
 
-test('the explorer follows the terminal, opens files and copies with the keyboard', async ({ app, instance, term, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+test('the explorer follows the terminal, opens files and copies with the keyboard', async ({ app, instance, term }) => {
   await newTerminalTab(app);
   await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
   const tree = await explorer(app);

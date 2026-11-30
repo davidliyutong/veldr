@@ -1,20 +1,36 @@
 import { expect, type Page } from '@playwright/test';
+import type { Desktop } from '../harness/desktop';
 import { test } from '../harness/fixtures';
 import { TermClient } from '../harness/term';
 import { run, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 import { browserPage } from './demo';
-import { dockerImage, HEIGHT, imagePath, wants, WIDTH, type Locale } from './manifest';
-import { addRemote, allowLoopbackForwards, capture, newTerminal, prepare, showMachine } from './support';
+import { dockerImage, imagePath, wants, type Locale } from './manifest';
+import { addRemote, capture, newTerminal, prepare, showMachine } from './support';
 
 test.beforeEach(async ({ app, instance }) => {
   await prepare(app, instance);
 });
 
-(wants('browser') ? test : test.skip)('browser pane screenshot', async ({ app, instance, sshd }) => {
-  const remote = await addRemote(app, instance);
-  void remote;
-  await allowLoopbackForwards(app, instance);
+/** Waits until a native Browser WebContentsView has rendered the demo page. */
+async function waitNativeBrowserDemo(desktop: Desktop) {
+  await waitFor(
+    async () =>
+      desktop.app.evaluate(async ({ webContents }) => {
+        for (const wc of webContents.getAllWebContents()) {
+          const url = wc.getURL();
+          if (!/^https?:\/\/(?:127\.0\.0\.1|localhost):\d+/.test(url)) continue;
+          const ok = await wc.executeJavaScript(`Boolean(document.body?.textContent?.includes('training run 042'))`).catch(() => false);
+          if (ok) return true;
+        }
+        return false;
+      }),
+    { what: 'native Browser WebContentsView to render demo service', timeout: 30_000 },
+  );
+}
+
+(wants('browser') ? test : test.skip)('browser pane screenshot', async ({ app, instance, remoteClient, sshd }) => {
+  await addRemote(app, instance);
   await showMachine(app, 'gpu-server');
   await sshd.user(
     `mkdir -p demo-site\ncat > demo-site/index.html <<'EOF'\n${browserPage}\nEOF\ncd demo-site && e2e-http >/tmp/e2e-http.log 2>&1 &\nsleep 0.2\nwget -qO- http://127.0.0.1:3000/ | grep 'training run 042'`,
@@ -23,16 +39,27 @@ test.beforeEach(async ({ app, instance }) => {
   await app.getByRole('menuitem', { name: /^(?:Browser|浏览器)$/ }).click();
   await app.locator('.browser-address').fill('localhost:3000');
   await app.locator('.browser-address').press('Enter');
-  await expect(app.locator('.browser-layer iframe.browser-frame')).toBeVisible({ timeout: 30_000 });
+  await waitNativeBrowserDemo(remoteClient.desktop);
   await expect(app.locator('.browser-cover')).toHaveCount(0);
-  await capture(app, instance, 'browser', async () => {
+
+  await capture(app, remoteClient.desktop, 'browser', async () => {
     await expect(app.locator('.browser-chip')).toContainText('gpu-server');
-    await expect(app.locator('.browser-layer iframe.browser-frame')).toBeVisible({ timeout: 30_000 });
-    await expect(app.locator('.browser-layer iframe.browser-frame')).toHaveAttribute('src', /127\.0\.0\.1|localhost/);
     const ports = app.locator('.browser-bar button').filter({ has: app.locator('svg.lucide-network') });
-    if ((await ports.getAttribute('aria-expanded')) !== 'true') await ports.click();
+    // Ensure popover is closed first so the native WebContentsView is visible
+    // and can be snapshotted before the `[data-float]` Ports popover hides it.
+    if ((await ports.getAttribute('aria-expanded')) === 'true') await ports.click();
+    await waitNativeBrowserDemo(remoteClient.desktop);
+    const viewSnapshots = await waitFor(
+      async () => {
+        const list = await remoteClient.desktop.captureVisibleChildViews();
+        return list.length > 0 ? list : null;
+      },
+      { what: 'visible native Browser WebContentsView bounds', timeout: 15_000 },
+    );
+    await ports.click();
     await expect(app.locator('.browser-popover')).toContainText('3000');
     await expect(app.locator('.browser-popover')).toContainText('gpu-server');
+    return viewSnapshots;
   });
 });
 
@@ -42,8 +69,7 @@ interface GuiState {
   windows: { id: number; title: string }[];
 }
 
-async function composite(app: Page, gui: Page, name: 'windows', locale: Locale) {
-  await app.setViewportSize({ width: WIDTH, height: HEIGHT });
+async function composite(app: Page, desktop: Desktop, gui: Page, name: 'windows', locale: Locale) {
   await expect(app.locator('.term-host')).toBeVisible();
   const shot = await gui.locator('.gui-stage').screenshot({ animations: 'disabled' });
   await app.evaluate((data) => {
@@ -72,18 +98,19 @@ async function composite(app: Page, gui: Page, name: 'windows', locale: Locale) 
   }, shot.toString('base64'));
   await app.evaluate(() => document.fonts.ready);
   await app.waitForTimeout(250);
-  await app.screenshot({ path: imagePath(name, locale), animations: 'disabled', caret: 'hide' });
+  await desktop.captureScreenshot(imagePath(name, locale), { animations: 'disabled', caret: 'hide' });
   await app.locator('#screenshot-program-window').evaluate((el) => el.remove());
 }
 
 test.describe('remote program windows', () => {
   test.use({ sshdOptions: { image: dockerImage } });
 
-  (wants('windows') ? test : test.skip)('remote program window screenshot', async ({ app, instance, browser, sshd }) => {
+  (wants('windows') ? test : test.skip)('remote program window screenshot', async ({ app, instance, remoteClient, sshd }) => {
+    void sshd;
     test.setTimeout(300_000);
     const remote = await addRemote(app, instance);
     await showMachine(app, 'gpu-server');
-    const term = new TermClient(instance.baseURL, remote);
+    const term = new TermClient(instance, remote);
     let gui: Page | undefined;
     try {
       await newTerminal(app);
@@ -97,29 +124,20 @@ test.describe('remote program windows', () => {
         },
         { what: 'the matplotlib window', timeout: 90_000 },
       );
-      const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, locale: 'en-US', timezoneId: 'UTC' });
-      const origin = new URL(instance.baseURL).origin;
-      await context.route(
-        (url) => !url.href.startsWith(origin + '/') && /^https?:/.test(url.protocol),
-        (route) => route.abort(),
-      );
-      gui = await context.newPage();
-      await gui.goto(`${instance.baseURL}/m/${encodeURIComponent(remote)}/gui/${win.id}`);
-      await expect(gui.locator('.gui-stage canvas').first()).toBeVisible({ timeout: 30_000 });
-      await expect(gui.locator('.gui-overlay')).toHaveCount(0, { timeout: 30_000 });
-      await composite(app, gui, 'windows', 'en');
-      await instance.api('PUT', '/api/settings', { key: 'appearance.language', value: 'zh-CN' });
+      gui = await remoteClient.openGuiWindow(remote, win.id, { width: 1400, height: 900 });
+      await composite(app, remoteClient.desktop, gui, 'windows', 'en');
+      await remoteClient.setUiSetting('appearance.language', 'zh-CN');
       await app.reload();
       await expect(app.locator('html')).toHaveAttribute('lang', 'zh-CN');
-      await composite(app, gui, 'windows', 'zh-CN');
+      await composite(app, remoteClient.desktop, gui, 'windows', 'zh-CN');
     } finally {
-      await gui?.context().close();
+      await gui?.close().catch(() => {});
       term.close();
     }
   });
 });
 
-(wants('terminal-history') ? test : test.skip)('terminal history screenshot', async ({ app, instance, term }) => {
+(wants('terminal-history') ? test : test.skip)('terminal history screenshot', async ({ app, instance, remoteClient, term }) => {
   await instance.api('PUT', '/api/settings', { key: 'history.capture', value: true });
   await instance.api('PUT', '/api/settings', { key: 'history.interval', value: 10 });
   await newTerminal(app);
@@ -150,8 +168,8 @@ test.describe('remote program windows', () => {
   await expect(app.locator('.pane-header')).toHaveCount(2);
   await app.reload();
   await expect(app.locator('.statusbar .conn.on')).toBeVisible();
-  await expect(app.locator('.term-host canvas').first()).toBeVisible();
-  await capture(app, instance, 'terminal-history', async () => {
+  await expect(app.locator('.term-host').first()).toHaveAttribute('data-renderer', /./);
+  await capture(app, remoteClient.desktop, 'terminal-history', async () => {
     await expect(app.locator('.pane-header')).toHaveCount(2);
     await expect(app.locator('.term-host')).toHaveCount(2);
     const history = await instance.api<{ terminals: unknown[] }>('GET', '/api/m/local/p/history');

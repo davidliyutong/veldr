@@ -1,6 +1,7 @@
 import { expect, type Locator, type Page } from '@playwright/test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { CapturedChildView, Desktop } from '../harness/desktop';
 import type { Instance } from '../harness/instance';
 import { ALIAS } from '../harness/sshd';
 import type { TermClient } from '../harness/term';
@@ -17,11 +18,30 @@ export async function seedWorkspace(home: { work: string }) {
   }
 }
 
+/** Prepares the demo Hub machine label and dark/opaque English UI settings on
+ * the Electron desktop's local built-in Hub, verifying exact 2000×1141 @1x. */
 export async function prepare(page: Page, instance: Instance) {
   await instance.api('PUT', '/api/m/local/label', { label: 'workstation' });
-  await instance.api('PUT', '/api/settings', { key: 'appearance.theme', value: 'dark' });
-  await instance.api('PUT', '/api/settings', { key: 'appearance.language', value: 'en' });
+  await page.evaluate(async () => {
+    const setUi = async (key: string, value: unknown) => {
+      const r = await fetch('/api/ui/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key, value, machine: '' }),
+      });
+      if (!r.ok) throw new Error(`PUT /api/ui/settings ${key}: ${r.status} ${await r.text()}`);
+    };
+    await setUi('appearance.theme', 'dark');
+    await setUi('appearance.language', 'en');
+    await setUi('window.material', 'opaque');
+  });
   await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  const dims = await page.evaluate(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    dpr: window.devicePixelRatio,
+  }));
+  expect(dims).toEqual({ width: WIDTH, height: HEIGHT, dpr: 1 });
 }
 
 export async function showPanel(page: Page, id: string): Promise<Locator> {
@@ -82,35 +102,60 @@ export async function showMachine(page: Page, label: string) {
   await expect(machine.locator('.ws-item.selected')).toBeVisible({ timeout: 30_000 });
 }
 
-export async function allowLoopbackForwards(page: Page, instance: Instance) {
-  const hub = new URL(instance.baseURL);
-  await page.context().route('**/*', async (route) => {
-    const url = new URL(route.request().url());
-    const loopback = ['127.0.0.1', 'localhost', '::1'].includes(url.hostname);
-    if (loopback && url.port !== hub.port) {
-      await route.fulfill({ response: await route.fetch() });
-    } else await route.continue();
-  });
+/** Intercepts same-origin `fetch()` calls matching `pattern` in the renderer.
+ * Electron's custom `session.protocol.handle('https', ...)` bypasses CDP
+ * `page.route()`, so wrapping `window.fetch` (both immediately and via
+ * `addInitScript` across `page.reload()`) keeps mock data deterministic across
+ * both English and Chinese captures. */
+async function installJsonFetchMock(page: Page, routes: Array<{ pattern: string; body: unknown }>) {
+  const apply = (entries: Array<{ pattern: string; body: string }>) => {
+    const g = window as unknown as {
+      __e2eOrigFetch?: typeof window.fetch;
+      __e2eFetchMocks?: Array<{ re: RegExp; body: string }>;
+    };
+    g.__e2eFetchMocks ??= [];
+    for (const { pattern, body } of entries) {
+      g.__e2eFetchMocks.push({ re: new RegExp(pattern), body });
+    }
+    if (!g.__e2eOrigFetch) {
+      const orig = window.fetch.bind(window);
+      g.__e2eOrigFetch = orig;
+      window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        let pathname = '';
+        try {
+          pathname = new URL(raw, window.location.href).pathname;
+        } catch {
+          pathname = raw;
+        }
+        for (const mock of g.__e2eFetchMocks ?? []) {
+          if (mock.re.test(pathname)) {
+            return new Response(mock.body, { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+        }
+        return orig(input, init);
+      };
+    }
+  };
+  const serialized = routes.map(({ pattern, body }) => ({ pattern, body: JSON.stringify(body) }));
+  await page.addInitScript(apply, serialized);
+  await page.evaluate(apply, serialized);
 }
 
 export async function installMonitorData(page: Page) {
-  await page.route(/\/api\/m\/[^/]+\/p\/monitor\/(metrics|processes)$/, async (route) => {
-    const metricsPath = route.request().url().endsWith('/metrics');
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(metricsPath ? metrics : processes) });
-  });
+  await installJsonFetchMock(page, [
+    { pattern: '/api/m/[^/]+/p/monitor/metrics$', body: metrics },
+    { pattern: '/api/m/[^/]+/p/monitor/processes$', body: processes },
+  ]);
 }
 
 export async function installUsageData(page: Page, instance: Instance) {
   await instance.api('PUT', '/api/settings', { key: 'usage.refresh', value: 'manual' });
   await page.clock.setFixedTime(DEMO_NOW);
-  await page.route(/\/api\/p\/usage(?:\/cost)?(?:\?.*)?$/, async (route) => {
-    const path = new URL(route.request().url()).pathname;
-    if (path === '/api/p/usage') {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(usageSnapshot) });
-    } else if (path === '/api/p/usage/cost') {
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(costReport) });
-    } else await route.continue();
-  });
+  await installJsonFetchMock(page, [
+    { pattern: '^/api/p/usage$', body: usageSnapshot },
+    { pattern: '^/api/p/usage/cost$', body: costReport },
+  ]);
 }
 
 async function settle(page: Page) {
@@ -118,25 +163,28 @@ async function settle(page: Page) {
   await page.waitForTimeout(250);
 }
 
+/** Captures an English & Simplified Chinese 2000×1141 PNG pair from the
+ * Electron window in screenshot mode. Optional `again` prepares/restores scene
+ * state per locale and may return extra captured native `WebContentsView`s
+ * (for scenes where a `data-float` popover hides the native view). */
 export async function capture(
   page: Page,
-  instance: Instance,
+  desktop: Desktop,
   name: SceneName,
-  again?: (locale: Locale) => Promise<void>,
+  again?: (locale: Locale) => Promise<CapturedChildView[] | void>,
   parkMouse = true,
 ) {
-  await page.setViewportSize({ width: WIDTH, height: HEIGHT });
-  await again?.('en');
+  const enViews = (await again?.('en')) ?? [];
   if (parkMouse) await page.mouse.move(1, 1);
   await settle(page);
-  await page.screenshot({ path: imagePath(name, 'en'), animations: 'disabled', caret: 'hide' });
+  await desktop.captureScreenshot(imagePath(name, 'en'), { animations: 'disabled', caret: 'hide', extraViews: enViews });
 
-  await instance.api('PUT', '/api/settings', { key: 'appearance.language', value: 'zh-CN' });
+  await desktop.setUiSetting('appearance.language', 'zh-CN');
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
   await expect(page.locator('.statusbar')).toBeVisible();
-  await again?.('zh-CN');
+  const zhViews = (await again?.('zh-CN')) ?? [];
   if (parkMouse) await page.mouse.move(1, 1);
   await settle(page);
-  await page.screenshot({ path: imagePath(name, 'zh-CN'), animations: 'disabled', caret: 'hide' });
+  await desktop.captureScreenshot(imagePath(name, 'zh-CN'), { animations: 'disabled', caret: 'hide', extraViews: zhViews });
 }

@@ -67,7 +67,7 @@ test('an SSH machine added from the sidebar runs terminals and shows its files',
   // A terminal on the machine: input and output go through the page, and
   // its shell runs in the container.
   await showMachine(app);
-  const term = new TermClient(instance.baseURL, m.id);
+  const term = new TermClient(instance, m.id);
   try {
     const addr = await remoteTerminal(app, term);
     await run(app, term, addr, 'echo "$(uname -s) $(hostname) $(whoami) $((6*7))"', new RegExp(`^Linux ${sshd.hostname} ${USER} 42$`, 'm'));
@@ -87,7 +87,7 @@ test('an SSH machine added from the sidebar runs terminals and shows its files',
 test('an SSH machine that drops shows offline, then comes back with its terminals', async ({ app, instance, sshd }) => {
   const id = await addMachine(instance);
   await showMachine(app);
-  const term = new TermClient(instance.baseURL, id);
+  const term = new TermClient(instance, id);
   try {
     const addr = await remoteTerminal(app, term);
     await run(app, term, addr, 'echo "before-$((6*7))"', /^before-42$/m);

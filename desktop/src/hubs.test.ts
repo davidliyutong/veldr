@@ -45,7 +45,7 @@ import { hubPartition, HUB_DIR_PREFIX } from './policy';
 import { serveRemoteHub } from './protocol';
 import { openRelay, relayKey } from './relay';
 import { RemoteForwardsManager } from './remoteForwards';
-import { AUX_JSON, HublinkStreamPort, RemoteWindowRouter } from './remoteRouter';
+import { AUX_JSON, HublinkStreamPort, RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
 import { RemoteVaultRouter } from './remoteVault';
 import { proofMac, verifier } from './verify';
 
@@ -1215,5 +1215,35 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     mgr.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('HublinkStreamPort closes both ends so >1024 sequential requests leave zero open mux streams', async () => {
+  const remote = createMockRemoteHub('stream-cleanup');
+  const devKey = generateX25519KeyPair();
+  const { client, server } = createMemoryTransportPair();
+  const [cSession, sSession] = await Promise.all([
+    openClientSession(client, {
+      hello: makeServerHello(),
+      staticKeyPair: devKey,
+      serverStaticPubKey: remote.keyPair.publicKey,
+    }),
+    remote.acceptTransport(server),
+  ]);
+  try {
+    const count = 1100;
+    const origin = remoteHubOrigin('stream-cleanup');
+    for (let i = 0; i < count; i++) {
+      const res = await sendHublinkRequest(cSession, new Request(`${origin}/api/ping?i=${i}`));
+      assert.equal(res.status, 200);
+      await res.text();
+    }
+    // Allow final FIN frames to flush on both sides.
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(cSession.mux.stats().openStreams, 0);
+    assert.equal(sSession.mux.stats().openStreams, 0);
+  } finally {
+    cSession.close('done');
+    sSession.close('done');
   }
 });

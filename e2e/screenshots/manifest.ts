@@ -11,7 +11,7 @@ export const scenes = {
     title: 'Machines, workspaces, agents and split terminals',
     features: ['02', '04', '07', '10', '11', '12', '21', '22', '25', '26', '39', '40', '42'],
   },
-  chat: { title: 'Headless agent chats and persisted transcripts', features: ['35', '37', '38'] },
+  chat: { title: 'Headless agent chats, collaboration and persisted transcripts', features: ['35', '37', '38', '47'] },
   files: { title: 'File explorer and conflict-safe editor', features: ['28'] },
   quicklook: { title: 'Media preview and downloads', features: ['06'] },
   search: { title: 'Project search', features: ['41'] },
@@ -19,14 +19,14 @@ export const scenes = {
   usage: { title: 'Subscription windows and API-equivalent spend', features: ['29'] },
   vault: { title: 'Encrypted variable vault', features: ['30'] },
   monitor: { title: 'Resource dashboard and task manager', features: ['34'] },
-  browser: { title: 'Browser pane and loopback port forwarding', features: ['32'] },
+  browser: { title: 'Native browser pane, Web Apps and loopback port forwarding', features: ['32', '45', '48'] },
   windows: { title: 'Program windows from a remote Linux machine', features: ['14'] },
-  vscode: { title: 'VS Code panes and verified provisioning', features: ['05', '09'] },
+  vscode: { title: 'Isolated VS Code panes and verified provisioning', features: ['05', '09'] },
   settings: { title: 'Settings, keybindings, themes and plugins', features: ['13', '24', '27', '43', '44'] },
-  security: { title: 'VS Code browser switch and explicit risk acceptance', features: ['08'] },
+  security: { title: 'Access control, users and tag-based grants', features: ['08'] },
   formula: { title: 'LaTeX formulas in terminal panes', features: ['19'] },
   'terminal-history': { title: 'Workspace restore and terminal history', features: ['33', '36'] },
-  desktop: { title: 'Desktop app with its in-process hub', features: ['16'] },
+  desktop: { title: 'Desktop app with its in-process hub and remote mode', features: ['16', '46'] },
 } as const;
 
 export type SceneName = keyof typeof scenes;

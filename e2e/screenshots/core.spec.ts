@@ -13,7 +13,7 @@ test.beforeEach(async ({ app, instance }) => {
   await prepare(app, instance);
 });
 
-(wants('chat') ? test : test.skip)('agent chat screenshot', async ({ app, instance }) => {
+(wants('chat') ? test : test.skip)('agent chat screenshot', async ({ app, remoteClient }) => {
   const pane = await newChat(app);
   await sendChat(pane, 'demo review');
   await expect(pane).toContainText('Training review');
@@ -24,7 +24,7 @@ test.beforeEach(async ({ app, instance }) => {
   await sendChat(pane, 'permission train.py');
   await expect(pane.locator('.chat-state')).toHaveText('Waiting for you');
   await showPanel(app, 'chat');
-  await capture(app, instance, 'chat', async () => {
+  await capture(app, remoteClient.desktop, 'chat', async () => {
     await showPanel(app, 'chat');
     const chatHost = app.locator('.pane:has(.chat-pane)');
     await expect(chatHost).toContainText('Training review');
@@ -47,34 +47,34 @@ async function workspaceTerminal(
   return addr;
 }
 
-(wants('files') ? test : test.skip)('file explorer screenshot', async ({ app, instance, term }) => {
+(wants('files') ? test : test.skip)('file explorer screenshot', async ({ app, instance, remoteClient, term }) => {
   await workspaceTerminal(app, instance, term);
   const tree = await explorer(app);
   await tree.getByRole('treeitem', { name: 'train.py', exact: true }).click();
   await expect(app.locator('.files-editor .monaco-editor')).toContainText('log_interval');
-  await capture(app, instance, 'files', async () => {
+  await capture(app, remoteClient.desktop, 'files', async () => {
     await restoreEditor(app, 'train.py');
     await expect(app.locator('.files-editor .monaco-editor')).toContainText('learning_rate');
     await expect(app.getByRole('navigation', { name: /Folder shown|文件夹/ })).toHaveAttribute('title', instance.work);
   });
 });
 
-(wants('quicklook') ? test : test.skip)('Quick Look screenshot', async ({ app, instance, term }) => {
+(wants('quicklook') ? test : test.skip)('Quick Look screenshot', async ({ app, instance, remoteClient, term }) => {
   await workspaceTerminal(app, instance, term);
   const tree = await explorer(app);
   await tree.getByRole('treeitem', { name: 'plots', exact: true }).click();
   await tree.getByRole('treeitem', { name: 'loss.svg', exact: true }).click();
   await expect(app.locator('.files-editor img')).toBeVisible();
   await expect.poll(() => app.locator('.files-editor img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1200);
-  await capture(app, instance, 'quicklook', async () => {
+  await capture(app, remoteClient.desktop, 'quicklook', async () => {
     await restoreEditor(app, 'loss.svg');
     await expect(app.locator('.files-editor img')).toBeVisible();
   });
 });
 
-(wants('search') ? test : test.skip)('project search screenshot', async ({ app, instance, term }) => {
+(wants('search') ? test : test.skip)('project search screenshot', async ({ app, instance, remoteClient, term }) => {
   await workspaceTerminal(app, instance, term);
-  await capture(app, instance, 'search', async () => {
+  await capture(app, remoteClient.desktop, 'search', async () => {
     const panel = await showPanel(app, 'search');
     await panel.locator('.search-input').first().fill('learning_rate');
     await panel.locator('.search-scope button').last().click();
@@ -141,7 +141,7 @@ function seedGit(instance: Parameters<typeof gitConfig>[0]) {
   writeFileSync(join(instance.work, 'evaluate.py'), '"""Run a fixed evaluation batch."""\nprint("val/loss=2.147")\n');
 }
 
-(wants('git') ? test : test.skip)('Git graph and diff screenshot', async ({ app, instance, term }) => {
+(wants('git') ? test : test.skip)('Git graph and diff screenshot', async ({ app, instance, remoteClient, term }) => {
   await workspaceTerminal(app, instance, term);
   seedGit(instance);
   const panel = await showPanel(app, 'git');
@@ -152,7 +152,7 @@ function seedGit(instance: Parameters<typeof gitConfig>[0]) {
   await expect(app.locator('.git-detail')).toContainText('Ada Research');
   await app.locator('.git-detail .git-file').filter({ hasText: 'train.py' }).click();
   await expect(app.locator('.git-diff')).toBeVisible();
-  await capture(app, instance, 'git', async () => {
+  await capture(app, remoteClient.desktop, 'git', async () => {
     await app.clock.setFixedTime(DEMO_NOW);
     await showPanel(app, 'git');
     if (await app.locator('.git-history.open').isVisible()) await app.locator('.git-history-head').click();
