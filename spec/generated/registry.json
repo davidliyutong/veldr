@@ -335,6 +335,11 @@
       "when": "terminal"
     },
     {
+      "id": "tab.closeSelected",
+      "section": "tab",
+      "when": "terminal"
+    },
+    {
       "id": "tab.pin",
       "section": "tab",
       "when": "terminal"
@@ -593,6 +598,7 @@
     "command.tab.close",
     "command.tab.closeOthers",
     "command.tab.closeRight",
+    "command.tab.closeSelected",
     "command.tab.mute",
     "command.tab.new",
     "command.tab.next",

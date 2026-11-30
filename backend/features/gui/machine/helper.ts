@@ -21,7 +21,7 @@ export interface Carried {
   digest: string;
 }
 
-/** Messages to the helper. */
+/** Messages to the helper (scripts/gui-helper/src/proto.zig). */
 export const In = {
   Focus: 1,
   Close: 2,
@@ -33,9 +33,15 @@ export const In = {
   Capture: 8,
   VideoClose: 9,
   Encoder: 10,
+  /** Sets the X11 CLIPBOARD selection: [u32 seq][u32 len][utf8 bytes]. */
+  ClipboardSet: 11,
+  /** Requests the current X11 CLIPBOARD selection: [u32 seq]. */
+  ClipboardRequest: 12,
+  /** Maps a transient X11 keycode to a KeySym via ChangeKeyboardMapping: [u8 keycode][u32 keysym]. */
+  KeySymMap: 13,
 } as const;
 
-/** Messages of the helper. */
+/** Messages of the helper (scripts/gui-helper/src/proto.zig). */
 export const Out = {
   Ready: 1,
   Window: 2,
@@ -46,6 +52,22 @@ export const Out = {
   Cursor: 7,
   Frame: 8,
   BatchDone: 9,
+  /** X11 CLIPBOARD selection change (XFIXES) or reply to ClipboardRequest:
+   * [u32 seq][u32 ownerWin][u32 len][utf8 bytes]. */
+  Clipboard: 10,
+  /** External X11 MappingNotify invalidated transient keycode mappings:
+   * optional [u8 freeCount][u8... freeKeycodes]. */
+  KeymapReset: 11,
+} as const;
+
+/** Capability bits advertised in Out.Ready's optional trailing u32 field
+ * (older veldr-gui-helper binaries send the 5-byte Ready without caps,
+ * decoded as caps = 0). */
+export const HelperCaps = {
+  /** Helper implements X11 CLIPBOARD selection and XFIXES notifications. */
+  Clipboard: 1 << 0,
+  /** Helper implements In.KeySymMap (XChangeKeyboardMapping) for transient Unicode KeySyms. */
+  UnicodeKeymap: 1 << 1,
 } as const;
 
 /** Frame encodings (agentproto's GUIEnc; 0: nothing to send). */
@@ -60,6 +82,10 @@ export const JOB_LEN = 29;
 export const MAX_JOBS = 1024;
 /** The most pixels of one batch (proto.zig max_batch_pixels). */
 export const MAX_BATCH_PIXELS = 256 << 20;
+/** Max UTF-8 bytes of one X11 CLIPBOARD payload (fits inside viewerMessageBytes=64 KiB JSON). */
+export const MAX_CLIPBOARD_BYTES = 48 << 10;
+/** Max transient keycode slots advertised by the helper. */
+export const MAX_FREE_KEYCODES = 64;
 /** The longest message the helper takes. */
 export const MAX_IN = 1 << 20;
 /** The longest message the helper sends: a frame of a whole window. */
@@ -138,7 +164,7 @@ export class HelperInput {
       }
       return;
     }
-    if (b[4]! <= In.Release) this.pointer = undefined;
+    if (b[4]! <= In.Release || b[4] === In.KeySymMap) this.pointer = undefined;
     if (this.pipe.writableLength + b.length > 2 * MAX_IN) {
       this.close();
       this.full();
@@ -167,6 +193,12 @@ const u32s = (...v: number[]) => {
   return b;
 };
 
+const u32u = (...v: number[]) => {
+  const b = Buffer.alloc(v.length * 4);
+  v.forEach((x, i) => b.writeUInt32LE(x >>> 0, i * 4));
+  return b;
+};
+
 /** The input messages (the window manager's commands of the controller). */
 export const input = {
   focus: (win: number) => message(In.Focus, u32s(win)),
@@ -178,6 +210,18 @@ export const input = {
   key: (win: number, keycode: number, down: boolean) =>
     message(In.Key, Buffer.concat([u32s(win), Buffer.from([keycode & 0xff, down ? 1 : 0])])),
   release: () => message(In.Release),
+  clipboardSet: (seq: number, text: string) => {
+    const data = Buffer.from(text, 'utf8');
+    if (data.length > MAX_CLIPBOARD_BYTES) throw new Error(`gui: clipboard payload of ${data.length} bytes exceeds limit`);
+    return message(In.ClipboardSet, Buffer.concat([u32u(seq, data.length), data]));
+  },
+  clipboardRequest: (seq: number) => message(In.ClipboardRequest, u32u(seq)),
+  keysymMap: (keycode: number, keysym: number) => {
+    const b = Buffer.alloc(5);
+    b[0] = keycode & 0xff;
+    b.writeUInt32LE(keysym >>> 0, 1);
+    return message(In.KeySymMap, b);
+  },
 };
 
 // What the helper says.
@@ -213,8 +257,15 @@ export interface HFrame {
   data: Buffer;
 }
 
+export interface HClipboard {
+  t: typeof Out.Clipboard;
+  seq: number;
+  owner: number;
+  text: string;
+}
+
 export type HelperMessage =
-  | { t: typeof Out.Ready; shm: boolean; width: number; height: number }
+  | { t: typeof Out.Ready; shm: boolean; width: number; height: number; caps: number; freeKeycodes: number[] }
   | HWindow
   | { t: typeof Out.Gone; id: number }
   | { t: typeof Out.Layer; id: number; owner: number; x: number; y: number; w: number; h: number }
@@ -222,7 +273,9 @@ export type HelperMessage =
   | { t: typeof Out.Damage; rects: Array<{ drawable: number; x: number; y: number; w: number; h: number }> }
   | { t: typeof Out.Cursor; xhot: number; yhot: number; png: Buffer }
   | HFrame
-  | { t: typeof Out.BatchDone };
+  | { t: typeof Out.BatchDone }
+  | HClipboard
+  | { t: typeof Out.KeymapReset; freeKeycodes: number[] };
 
 const utf8 = new TextDecoder();
 
@@ -238,9 +291,28 @@ export function decode(type: number, p: Buffer): HelperMessage {
   const u32 = () => (need(4), (o += 4), p.readUInt32LE(o - 4));
   const i32 = () => (need(4), (o += 4), p.readInt32LE(o - 4));
   const str = (n: number) => (need(n), (o += n), utf8.decode(p.subarray(o - n, o)));
+  const readKeycodes = (): number[] => {
+    if (o >= p.length) return [];
+    const n = u8();
+    if (n > MAX_FREE_KEYCODES) throw new Error(`gui: too many free keycodes (${n})`);
+    need(n);
+    const out: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const kc = u8();
+      if (kc >= 8 && kc <= 255) out.push(kc);
+    }
+    return out;
+  };
   switch (type) {
-    case Out.Ready:
-      return { t: Out.Ready, shm: u8() === 1, width: u16(), height: u16() };
+    case Out.Ready: {
+      const shm = u8() === 1;
+      const width = u16();
+      const height = u16();
+      // Backward compatible with older veldr-gui-helper binaries that send a 5-byte Ready.
+      const caps = o + 4 <= p.length ? u32() : 0;
+      const freeKeycodes = readKeycodes();
+      return { t: Out.Ready, shm, width, height, caps, freeKeycodes };
+    }
     case Out.Window: {
       const id = u32();
       const w = u16();
@@ -286,6 +358,15 @@ export function decode(type: number, p: Buffer): HelperMessage {
     }
     case Out.BatchDone:
       return { t: Out.BatchDone };
+    case Out.Clipboard: {
+      const seq = u32();
+      const owner = u32();
+      const len = u32();
+      if (len > MAX_CLIPBOARD_BYTES) throw new Error(`gui: clipboard message of ${len} bytes exceeds limit`);
+      return { t: Out.Clipboard, seq, owner, text: str(len) };
+    }
+    case Out.KeymapReset:
+      return { t: Out.KeymapReset, freeKeycodes: readKeycodes() };
   }
   throw new Error(`gui: unknown message ${type} of the helper`);
 }

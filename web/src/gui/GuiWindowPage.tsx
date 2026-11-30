@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { canOperate } from '../access';
 import { t } from '../i18n';
+import { useStore } from '../state/store';
+import { loadGuiImeMode, type GuiImeMode } from './ime';
 import { GuiSession, type SessionStatus } from './session';
 import { openGuiWindow, type GuiWindow } from './state';
 import type { StatsView } from './stats';
@@ -15,6 +17,8 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
   const [stats, setStats] = useState<StatsView | undefined>();
   const [viewOnly, setViewOnly] = useState(false);
   const [canControl, setCanControl] = useState(false);
+  const [imeMode, setImeMode] = useState<GuiImeMode>(() => loadGuiImeMode());
+  const toasts = useStore((s) => s.toasts);
   const sessionRef = useRef<GuiSession>(undefined);
   const showStats = useRef(wantsStats());
 
@@ -70,11 +74,30 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
     return () => clearTimeout(timer);
   }, [status]);
 
+  const toggleImeMode = () => {
+    const next: GuiImeMode = imeMode === 'keysym' ? 'paste' : 'keysym';
+    setImeMode(next);
+    sessionRef.current?.setImeMode(next);
+  };
+
   return (
     <div className="gui-page">
       <div className="gui-host" ref={host} />
       {status !== 'open' && <div className="gui-overlay">{t(`gui.status.${status}`)}</div>}
       {stats && <StatsPanel s={stats} />}
+      {status === 'open' && canControl && !viewOnly && (
+        <div className="gui-ime-bar">
+          <button
+            type="button"
+            className={`sm gui-ime-toggle ${imeMode === 'paste' ? 'active' : ''}`}
+            aria-pressed={imeMode === 'paste'}
+            title={t(imeMode === 'paste' ? 'gui.ime.pasteHint' : 'gui.ime.keysymHint')}
+            onClick={toggleImeMode}
+          >
+            {t(imeMode === 'paste' ? 'gui.ime.paste' : 'gui.ime.keysym')}
+          </button>
+        </div>
+      )}
       {viewOnly && status === 'open' && (
         <div className="gui-banner">
           <div className="gui-banner-row">
@@ -100,6 +123,26 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
               >
                 {t('gui.open')}
               </button>
+            </div>
+          ))}
+        </div>
+      )}
+      {toasts.length > 0 && (
+        <div className="toasts">
+          {toasts.map((toast) => (
+            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
+              <span>{toast.msg}</span>
+              {toast.action && (
+                <button
+                  className="sm"
+                  onClick={() => {
+                    toast.action!.run();
+                    useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== toast.id) }));
+                  }}
+                >
+                  {toast.action.label}
+                </button>
+              )}
             </div>
           ))}
         </div>

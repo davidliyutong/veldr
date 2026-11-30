@@ -132,6 +132,10 @@ export const zhCN: Messages = {
   'gui.status.gone': '窗口已关闭',
   'gui.viewOnly': '仅查看：程序窗口由另一个连接控制',
   'gui.takeControl': '接管控制',
+  'gui.ime.keysym': '输入法：KeySym',
+  'gui.ime.keysymHint': '中文与输入法文字通过 X11 Unicode KeySym 输入。若应用不兼容，点击切换为剪贴板粘贴备选方式。',
+  'gui.ime.paste': '输入法：剪贴板粘贴',
+  'gui.ime.pasteHint': '中文与输入法文字当前使用剪贴板粘贴备选方式。点击切换回 X11 Unicode KeySym。',
   'gui.state.viewOnly': '仅查看',
   'gui.stats.browser': '浏览器：{fps} 帧/s · {kb} kB/帧 · {mbps} Mbit/s · 解码 {decode} ms · 绘制 {draw} ms · 跳过 {skipped}/s',
   'gui.stats.machine':
@@ -269,6 +273,7 @@ export const zhCN: Messages = {
   'command.workspace.closeOthers': '关闭其他工作区',
   'command.tab.closeOthers': '关闭其他标签页',
   'command.tab.closeRight': '关闭右侧标签页',
+  'command.tab.closeSelected': '关闭选中标签页',
   'command.tab.pin': '固定标签页',
   'command.tab.unpin': '取消固定标签页',
   'command.tab.mute': '静音标签页',

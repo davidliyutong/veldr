@@ -11,6 +11,8 @@
 // machine's windows (role {control: false}) the window is only viewed: no
 // input is sent until this one takes control (takeControl).
 
+import { GuiClipboardBridge, isRemotePasteShortcut, type GuiCaps } from './clipboard';
+import { GuiImeController, loadGuiImeMode, type GuiImeMode } from './ime';
 import { xKeycode } from './keycodes';
 import type { GuiWindow } from './state';
 import { FrameStats, type StatsView } from './stats';
@@ -38,6 +40,8 @@ export interface SessionEvents {
   stats?(s: StatsView): void;
   /** Whether this connection controls the window or only views it. */
   role?(control: boolean): void;
+  /** Optional helper capabilities advertised by the machine (clipboard, unicode). */
+  caps?(caps: GuiCaps): void;
 }
 
 const FRAME_HEADER = 21;
@@ -69,6 +73,10 @@ export class GuiSession {
   private video?: VideoStream;
   private ctx = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
   private control = true;
+  private caps: GuiCaps = { clipboard: false, unicode: false };
+  private clipboard: GuiClipboardBridge;
+  private ime?: GuiImeController;
+  private suppressedPasteKeyup?: string;
 
   constructor(
     private m: string,
@@ -82,6 +90,12 @@ export class GuiSession {
     this.base = document.createElement('canvas');
     this.stage.appendChild(this.base);
     host.appendChild(this.stage);
+    this.clipboard = new GuiClipboardBridge({
+      machine: m,
+      canControl: () => input && this.control,
+      caps: () => this.caps,
+      send: (cmd) => this.input(cmd),
+    });
     this.listen(window, 'resize', () => this.fit());
     // Closing this browser window closes the program window (the hub waits
     // briefly, so a reload keeps it). A keepalive request survives the page
@@ -101,9 +115,21 @@ export class GuiSession {
     this.disposed = true;
     window.clearTimeout(this.retry);
     for (const f of this.cleanup) f();
+    this.ime?.dispose();
     this.ws?.close();
     this.video?.close();
     this.stage.remove();
+  }
+
+  /** Switches IME text injection between remote Unicode KeySyms ('keysym') and
+   * clipboard-paste fallback ('paste'). */
+  setImeMode(mode: GuiImeMode) {
+    this.ime?.setMode(mode);
+  }
+
+  /** Returns the current IME text injection mode. */
+  getImeMode(): GuiImeMode {
+    return this.ime?.getMode() ?? loadGuiImeMode();
   }
 
   private listen<K extends keyof WindowEventMap>(
@@ -196,7 +222,15 @@ export class GuiSession {
         break;
       case 'role':
         this.control = !!ev.control;
+        if (!this.control) this.ime?.reset();
         this.on.role?.(this.control);
+        break;
+      case 'caps':
+        this.caps = { clipboard: !!ev.caps?.clipboard, unicode: !!ev.caps?.unicode };
+        this.on.caps?.(this.caps);
+        break;
+      case 'clipboard':
+        if (typeof ev.clipboard?.text === 'string') this.clipboard.onRemoteClipboard(ev.clipboard.text);
         break;
     }
   }
@@ -332,6 +366,14 @@ export class GuiSession {
 
   private bindInput() {
     const el = this.host;
+    this.ime = new GuiImeController({
+      host: el,
+      canControl: () => this.control,
+      onCommit: (text, mode) => {
+        this.clipboard.recordInput();
+        this.input({ cmd: 'text', text, mode });
+      },
+    });
     this.listen(el, 'pointermove', (e) => {
       // At most one motion per animation frame.
       const first = !this.pending;
@@ -344,11 +386,15 @@ export class GuiSession {
     });
     this.listen(el, 'pointerdown', (e) => {
       if (!this.control) return;
+      this.clipboard.recordInput();
       el.setPointerCapture(e.pointerId);
+      const rect = el.getBoundingClientRect();
+      this.ime?.focus(e.clientX - rect.left, e.clientY - rect.top);
       this.input({ cmd: 'button', ...this.point(e), button: BUTTONS[e.button] ?? 1, down: true });
       e.preventDefault();
     });
     this.listen(el, 'pointerup', (e) => {
+      this.clipboard.recordRelease();
       this.input({ cmd: 'button', ...this.point(e), button: BUTTONS[e.button] ?? 1, down: false });
     });
     this.listen(el, 'contextmenu', (e) => e.preventDefault());
@@ -371,17 +417,47 @@ export class GuiSession {
       { passive: false },
     );
     const key = (down: boolean) => (e: KeyboardEvent) => {
-      // Command-key shortcuts stay with the browser (close, copy, reload).
-      if (e.metaKey || !this.control) return;
+      if (!this.control) return;
+      // Keep IME composition events isolated from physical X11 keycodes.
+      if (down ? this.ime?.shouldIgnoreKeyDown(e) : this.ime?.shouldIgnoreKeyUp(e)) return;
+      // Command-key shortcuts stay with the browser (close, copy, paste, reload).
+      if (e.metaKey) return;
       const keycode = xKeycode(e.code);
       if (keycode === undefined) return;
+      if (!down && this.suppressedPasteKeyup && e.code === this.suppressedPasteKeyup) {
+        this.suppressedPasteKeyup = undefined;
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
+      if (down) this.clipboard.recordInput();
+      else this.clipboard.recordRelease();
+      // Before forwarding Ctrl+V / Shift+Insert, sync local clipboard to X11 CLIPBOARD when available.
+      if (down && this.caps.clipboard && isRemotePasteShortcut(e) && typeof navigator.clipboard?.readText === 'function') {
+        this.suppressedPasteKeyup = e.code;
+        void this.clipboard.syncLocalToRemote().finally(() => {
+          this.input({ cmd: 'key', keycode, down: true });
+          this.input({ cmd: 'key', keycode, down: false });
+        });
+        return;
+      }
       this.input({ cmd: 'key', keycode, down });
     };
     this.listen(window, 'keydown', key(true));
     this.listen(window, 'keyup', key(false));
-    this.listen(window, 'focus', () => this.input({ cmd: 'focus' }));
+    this.listen(window, 'copy', (e) => void this.clipboard.handleCopyEvent(e));
+    this.listen(window, 'paste', (e) => {
+      if (this.clipboard.handlePasteEvent(e, this.getImeMode()) && this.ime) this.ime.input.value = '';
+    });
+    this.listen(window, 'focus', () => {
+      this.ime?.focus();
+      this.input({ cmd: 'focus' });
+    });
     // Keys held when focus leaves would stay pressed in the program.
-    this.listen(window, 'blur', () => this.input({ cmd: 'release' }));
+    this.listen(window, 'blur', () => {
+      this.suppressedPasteKeyup = undefined;
+      this.ime?.reset();
+      this.input({ cmd: 'release' });
+    });
   }
 }

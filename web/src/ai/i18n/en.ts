@@ -12,6 +12,7 @@ export const en = {
   'aiProviders.add.chatOnly': '{agent} (chats only)',
   'aiProviders.type.openai': 'OpenAI API',
   'aiProviders.type.anthropic': 'Anthropic API',
+  'aiProviders.type.gemini': 'Google Gemini API',
   'aiProviders.type.openai-compatible': 'OpenAI-compatible API',
   'aiProviders.type.agent': 'Subscription',
   'aiProviders.type.local': 'Local models',

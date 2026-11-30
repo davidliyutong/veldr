@@ -654,4 +654,148 @@ describe('routes', () => {
       await h.stop();
     }
   });
+
+  test('Google Gemini provider lists generateContent models, sends x-goog-api-key header only, strips thoughts, and falls back on 422 schema', async () => {
+    let calls = 0;
+    const f = fakeFetch((url, init) => {
+      calls++;
+      if (url.endsWith('/models?pageSize=1000')) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/text-embedding-004', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { generationConfig?: { responseJsonSchema?: unknown } };
+      if (body.generationConfig?.responseJsonSchema) {
+        return new Response(JSON.stringify({ error: { code: 422, message: 'schema unsupported', status: 'INVALID_ARGUMENT' } }), {
+          status: 422,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          modelVersion: 'gemini-2.5-flash-001',
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: 'internal reasoning', thought: true },
+                  { text: '{"items":[{"hunkId":"p0_h1","summary":"Gemini review."}]}' },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 9 },
+        }),
+        { status: 200 },
+      );
+    });
+    const h = makeHub({ fetch: f });
+    try {
+      const created = (await (await h.request('POST', '/', { type: 'gemini', apiKey: 'AIzaSyTestKey1234567890abcdef' })).json()) as {
+        id: string;
+        baseUrl: string;
+        type: string;
+      };
+      expect(created.type).toBe('gemini');
+      expect(created.baseUrl).toBe('https://generativelanguage.googleapis.com/v1beta');
+
+      const modelsRes = await h.request('POST', `/${created.id}/models`, {});
+      expect(modelsRes.status).toBe(200);
+      expect(((await modelsRes.json()) as { models: { id: string }[] }).models.map((m) => m.id)).toEqual(['gemini-2.5-flash']);
+
+      const out = await h.registry.generate(created.id, {
+        model: 'gemini-2.5-flash',
+        system: 'review',
+        user: 'diff',
+        maxOutputTokens: 128,
+        jsonSchema: { name: 'review', schema: { type: 'object' } },
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(out.text).toBe('{"items":[{"hunkId":"p0_h1","summary":"Gemini review."}]}');
+      expect(out.model).toBe('gemini-2.5-flash-001');
+      expect(out.inputTokens).toBe(15);
+      expect(out.outputTokens).toBe(9);
+      expect(calls).toBe(3); // listModels + schema attempt (422) + plain fallback
+      for (const s of f.sent) {
+        expect(s.url).not.toContain('AIzaSy');
+        expect((s.init?.headers as Record<string, string>)['x-goog-api-key']).toBe('AIzaSyTestKey1234567890abcdef');
+      }
+      expect(sanitize('bad key AIzaSyTestKey1234567890abcdef x-goog-api-key: secret')).not.toContain('AIzaSy');
+      expect(parseErrorBody('{"error":{"code":400,"message":"bad","status":"INVALID_ARGUMENT"}}')).toEqual({
+        code: 'INVALID_ARGUMENT',
+        message: 'bad',
+      });
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test('openai-compatible and openai clients fall back on 422/501 schema rejections and read content-part arrays', async () => {
+    const f = fakeFetch((url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { response_format?: unknown; text?: unknown };
+      if (url.endsWith('/chat/completions')) {
+        if (body.response_format) {
+          return new Response(JSON.stringify({ error: { message: 'json_schema not implemented' } }), { status: 501 });
+        }
+        return new Response(
+          JSON.stringify({
+            model: 'deepseek-chat',
+            choices: [
+              {
+                message: {
+                  content: [
+                    { type: 'text', text: 'Part 1 ' },
+                    { type: 'text', text: 'Part 2' },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/responses')) {
+        if (body.text) return new Response(JSON.stringify({ error: { message: 'schema unsupported' } }), { status: 422 });
+        return new Response(JSON.stringify({ model: 'gpt-5-mini', output_text: 'fallback ok' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    const h = makeHub({ fetch: f });
+    try {
+      const compat = h.registry.create({
+        type: 'openai-compatible',
+        name: 'DeepSeek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-ds-1234567890',
+      });
+      const res1 = await h.registry.generate(compat.id, {
+        model: 'deepseek-chat',
+        system: 's',
+        user: 'u',
+        maxOutputTokens: 64,
+        jsonSchema: { name: 'r', schema: { type: 'object' } },
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(res1.text).toBe('Part 1 Part 2');
+
+      const oa = h.registry.create({ type: 'openai', name: 'OpenAI', apiKey: 'sk-oa-1234567890' });
+      const res2 = await h.registry.generate(oa.id, {
+        model: 'gpt-5-mini',
+        system: 's',
+        user: 'u',
+        maxOutputTokens: 64,
+        jsonSchema: { name: 'r', schema: { type: 'object' } },
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(res2.text).toBe('fallback ok');
+    } finally {
+      await h.stop();
+    }
+  });
 });

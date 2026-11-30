@@ -31,14 +31,16 @@
 // pictures. The stream ends after VIDEO_IDLE without changes, when viewers
 // change, the window is resized (a new one starts) or the encoder fails
 // (pictures until the retry delay has passed).
-import type { GUICommand } from '#shared/proto/agentproto/index.ts';
+import type { GUICommand, GUITextMode } from '#shared/proto/agentproto/index.ts';
 import { GUIEnc, GUIMessage, marshalFrameHeader } from '#shared/proto/agentproto/index.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Flow, NO_RECT, after, clip, isEmpty, tiles, union, type Rect } from './flow.ts';
 import {
   Enc,
+  HelperCaps,
   In,
   MAX_BATCH_PIXELS,
+  MAX_CLIPBOARD_BYTES,
   MAX_JOBS,
   Out,
   encodeJobs,
@@ -48,6 +50,15 @@ import {
   type HelperMessage,
   type Job,
 } from './helper.ts';
+import {
+  MAX_IME_TEXT_BYTES,
+  UnicodeKeycodePool,
+  X11_CTRL_L_KEYCODE,
+  X11_KEY_V_KEYCODE,
+  X11_SHIFT_L_KEYCODE,
+  asciiKeystrokes,
+  textToKeysyms,
+} from './keymap.ts';
 
 /** The shortest interval between frames (60 per second). */
 export const TICK = 16;
@@ -360,6 +371,12 @@ export class WindowManager {
   retired: Vid[] = [];
   /** The helper captures through shared memory. */
   shm = false;
+  /** Capability bitmask advertised by Out.Ready (0 on older helper binaries). */
+  helperCaps = 0;
+  /** Transient X11 keycode pool for dynamic Unicode KeySym injection. */
+  readonly keymap = new UnicodeKeycodePool();
+  private clipboardSeq = 0;
+  private lastClipboardSent: { seq: number; text: string; at: number } | null = null;
   private streamSeq = 0;
   /** The encoder the helper was told to start streams with. */
   private encoder = '';
@@ -395,6 +412,14 @@ export class WindowManager {
     if (!this.ended_) this.o.send(b);
   }
 
+  get hasClipboard(): boolean {
+    return (this.helperCaps & HelperCaps.Clipboard) !== 0;
+  }
+
+  get hasUnicode(): boolean {
+    return (this.helperCaps & HelperCaps.UnicodeKeymap) !== 0;
+  }
+
   // What the helper says.
 
   /** Applies a message of the helper. Frames are applied in order, each
@@ -403,6 +428,9 @@ export class WindowManager {
     switch (m.t) {
       case Out.Ready:
         this.shm = m.shm;
+        this.helperCaps = m.caps;
+        this.keymap.reset(m.freeKeycodes.length ? m.freeKeycodes : undefined);
+        if (this.helperCaps !== 0) this.emit(this.capsEvent());
         return;
       case Out.Window: {
         let w = this.wins.get(m.id);
@@ -494,7 +522,23 @@ export class WindowManager {
       case Out.BatchDone:
         this.frames = this.frames.then(() => this.batch?.done());
         return;
+      case Out.Clipboard: {
+        if (!m.text) return;
+        const own = this.lastClipboardSent;
+        if (own && ((m.seq !== 0 && m.seq === own.seq) || (m.seq === 0 && m.text === own.text && this.now() - own.at < 2000))) {
+          return;
+        }
+        this.controller()?.event({ ev: 'clipboard', clipboard: { text: m.text } });
+        return;
+      }
+      case Out.KeymapReset:
+        this.keymap.reset(m.freeKeycodes.length ? m.freeKeycodes : undefined);
+        return;
     }
+  }
+
+  private capsEvent(): object {
+    return { ev: 'caps', caps: { clipboard: this.hasClipboard, unicode: this.hasUnicode } };
   }
 
   private cursorEvent(): object | null {
@@ -550,6 +594,7 @@ export class WindowManager {
     }
     const cur = this.cursorEvent();
     if (cur) c.event(cur);
+    if (this.helperCaps !== 0) c.event(this.capsEvent());
   }
 
   /** The client in control; null without clients. */
@@ -685,6 +730,18 @@ export class WindowManager {
       case 'release':
         if (cl.control) this.send(input.release());
         return;
+      case 'clipboard': {
+        if (!cl.control || !this.hasClipboard || typeof c.text !== 'string') return;
+        if (Buffer.byteLength(c.text, 'utf8') > MAX_CLIPBOARD_BYTES) return;
+        this.setRemoteClipboard(c.text);
+        return;
+      }
+      case 'clipboard_request': {
+        if (!cl.control || !this.hasClipboard) return;
+        const seq = this.nextClipboardSeq();
+        this.send(input.clipboardRequest(seq));
+        return;
+      }
     }
     const m = this.wins.get(c.id);
     if (!m) return;
@@ -764,6 +821,66 @@ export class WindowManager {
         if (k >= 8 && k <= 255) this.send(input.key(m.id, k, !!c.down));
         return;
       }
+      case 'text': {
+        const text = c.text;
+        if (typeof text !== 'string' || text.length === 0) return;
+        if (Buffer.byteLength(text, 'utf8') > MAX_IME_TEXT_BYTES) return;
+        this.injectText(m.id, text, c.mode === 'paste' ? 'paste' : 'keysym');
+        return;
+      }
+    }
+  }
+
+  private nextClipboardSeq(): number {
+    this.clipboardSeq = (this.clipboardSeq + 1) >>> 0;
+    if (this.clipboardSeq === 0) this.clipboardSeq = 1;
+    return this.clipboardSeq;
+  }
+
+  private setRemoteClipboard(text: string): void {
+    const seq = this.nextClipboardSeq();
+    this.lastClipboardSent = { seq, text, at: this.now() };
+    this.send(input.clipboardSet(seq, text));
+  }
+
+  private sendClipboardPaste(winId: number, text: string): void {
+    this.setRemoteClipboard(text);
+    this.send(input.key(winId, X11_CTRL_L_KEYCODE, true));
+    this.send(input.key(winId, X11_KEY_V_KEYCODE, true));
+    this.send(input.key(winId, X11_KEY_V_KEYCODE, false));
+    this.send(input.key(winId, X11_CTRL_L_KEYCODE, false));
+  }
+
+  /** Injects committed IME/Unicode text into winId:
+   * - mode === 'paste' (when helper supports Clipboard): sets CLIPBOARD + Ctrl+V
+   * - default 'keysym' (when helper supports UnicodeKeymap): dynamic KeySym keycode pool
+   * - fallback when UnicodeKeymap absent but Clipboard present: Clipboard + Ctrl+V
+   * - fallback for older helper binaries (caps === 0): ASCII physical keystrokes only */
+  private injectText(winId: number, text: string, mode: GUITextMode): void {
+    if (mode === 'paste' && this.hasClipboard) {
+      this.sendClipboardPaste(winId, text);
+      return;
+    }
+    if (this.hasUnicode) {
+      for (const ks of textToKeysyms(text)) {
+        const { keycode, remap } = this.keymap.allocate(ks);
+        if (remap) this.send(input.keysymMap(keycode, ks));
+        this.send(input.key(winId, keycode, true));
+        this.send(input.key(winId, keycode, false));
+      }
+      return;
+    }
+    if (this.hasClipboard) {
+      this.sendClipboardPaste(winId, text);
+      return;
+    }
+    // Older helper without Clipboard or UnicodeKeymap: type ASCII safely without
+    // sending unsupported opcodes.
+    for (const stroke of asciiKeystrokes(text)) {
+      if (stroke.shift) this.send(input.key(winId, X11_SHIFT_L_KEYCODE, true));
+      this.send(input.key(winId, stroke.keycode, true));
+      this.send(input.key(winId, stroke.keycode, false));
+      if (stroke.shift) this.send(input.key(winId, X11_SHIFT_L_KEYCODE, false));
     }
   }
 

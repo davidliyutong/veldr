@@ -134,6 +134,8 @@ export const COMMANDS: readonly Command[] = [
   // As browsers offer them; at once, with one Undo, as Close Tab.
   cmd('tab.closeOthers', 'tab'),
   cmd('tab.closeRight', 'tab'),
+  // Closes tabs selected together via Shift+Click or Cmd/Ctrl+Click (one Undo).
+  cmd('tab.closeSelected', 'tab'),
   // Pinned tabs stay first and Close Others and Close to the Right leave
   // them; as VS Code and browsers offer, without a key.
   cmd('tab.pin', 'tab'),

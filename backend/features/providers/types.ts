@@ -7,11 +7,11 @@
 // is kept apart (files.ts Credentials) and never leaves the hub.
 
 /** The kinds of entry, in the order the Add menu lists them. */
-export const PROVIDER_TYPES = ['openai', 'anthropic', 'openai-compatible', 'agent', 'local'] as const;
+export const PROVIDER_TYPES = ['openai', 'anthropic', 'gemini', 'openai-compatible', 'agent', 'local'] as const;
 export type ProviderType = (typeof PROVIDER_TYPES)[number];
 
 /** The entries that are HTTP endpoints with a base URL and a key. */
-export const API_TYPES = ['openai', 'anthropic', 'openai-compatible'] as const;
+export const API_TYPES = ['openai', 'anthropic', 'gemini', 'openai-compatible'] as const;
 export type ApiType = (typeof API_TYPES)[number];
 export const isApiType = (t: string): t is ApiType => (API_TYPES as readonly string[]).includes(t);
 
@@ -40,9 +40,10 @@ export const MAX_NAME = 64;
 /** What an entry (or one of its models) can do for a purpose. */
 export type Capability = 'text' | 'fim' | 'speech' | `chat:${AgentKind}`;
 
-export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic', string> = {
+export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic' | 'gemini', string> = {
   openai: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
 };
 
 interface EntryBase {

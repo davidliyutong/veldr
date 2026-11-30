@@ -77,6 +77,15 @@ describe('computeReviewCacheKey & parseReviewOutput', () => {
       'Adds retry.',
     );
     expect(parseReviewOutput('Summary: {"items":[{"hunkId":"h3","summary":"Refactors loop."}]} done.').get('h3')).toBe('Refactors loop.');
+    expect(
+      parseReviewOutput('<think>Analyzing diff...</think>\n```json\n{"items":[{"hunkId":"h4","summary":"Handles empty list."}]}\n```').get(
+        'h4',
+      ),
+    ).toBe('Handles empty list.');
+    expect(parseReviewOutput('```ts\nconst x = 1;\n```\n```json\n[{"hunkId":"h5","summary":"Array fallback."}]\n```').get('h5')).toBe(
+      'Array fallback.',
+    );
+    expect(parseReviewOutput('{"hunkId":"h6","summary":"Single object fallback."}').get('h6')).toBe('Single object fallback.');
     expect(parseReviewOutput('not json at all').size).toBe(0);
   });
 });

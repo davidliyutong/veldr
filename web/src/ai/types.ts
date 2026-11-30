@@ -1,19 +1,20 @@
 // The AI provider registry as the hub's routes show it
 // (backend/features/providers/types.ts; docs/features/44-ai-providers.md).
 
-export type ProviderType = 'openai' | 'anthropic' | 'openai-compatible' | 'agent' | 'local';
-export type ApiType = 'openai' | 'anthropic' | 'openai-compatible';
+export type ProviderType = 'openai' | 'anthropic' | 'gemini' | 'openai-compatible' | 'agent' | 'local';
+export type ApiType = 'openai' | 'anthropic' | 'gemini' | 'openai-compatible';
 export type AgentKind = 'claude' | 'codex' | 'agy' | 'kimi' | 'grok';
 export type FimStyle = 'completions-suffix' | 'mistral-fim';
 export type Capability = 'text' | 'fim' | 'speech' | `chat:${AgentKind}`;
 
-export const API_TYPES: readonly ApiType[] = ['openai', 'anthropic', 'openai-compatible'];
+export const API_TYPES: readonly ApiType[] = ['openai', 'anthropic', 'gemini', 'openai-compatible'];
 export const FIM_STYLES: readonly FimStyle[] = ['completions-suffix', 'mistral-fim'];
 export const isApiType = (t: string): t is ApiType => (API_TYPES as readonly string[]).includes(t);
 
-export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic', string> = {
+export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic' | 'gemini', string> = {
   openai: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
 };
 
 export interface EntryStatus {

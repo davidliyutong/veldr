@@ -17,7 +17,7 @@ import {
   type ReviewRunRequest,
   type ReviewRunResponse,
 } from '../protocol.ts';
-import { buildReviewPrompt, PROMPT_VERSION } from '../prompts.ts';
+import { buildReviewPrompt, PROMPT_VERSION, stripThinkingBlocks } from '../prompts.ts';
 import type { ReviewExecContext } from '../routes.ts';
 import type { AiPersistence, ReviewCacheEntry } from '../store.ts';
 
@@ -103,22 +103,37 @@ function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 /** Parses structured {"items":[{"hunkId","summary"}]} from model output,
- * tolerating markdown code fences when a provider (e.g. Anthropic) wraps JSON. */
+ * tolerating reasoning blocks (<think>...</think>), multiple markdown code
+ * fences, and bare array or single-item JSON fallbacks from compatible/local
+ * models that do not enforce JSON Schema natively. */
 export function parseReviewOutput(raw: string): Map<string, string> {
-  const trimmed = raw.trim();
-  const candidates = [trimmed];
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  if (fenced?.[1]) candidates.push(fenced[1].trim());
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  const cleaned = stripThinkingBlocks(raw);
+  const candidates: string[] = [cleaned];
+  for (const m of cleaned.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (m[1]) candidates.push(m[1].trim());
+  }
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) candidates.push(cleaned.slice(firstBracket, lastBracket + 1));
 
   for (const text of candidates) {
     try {
-      const parsed = JSON.parse(text) as { items?: Array<{ hunkId?: unknown; summary?: unknown }> };
-      if (!parsed || !Array.isArray(parsed.items)) continue;
+      const parsed = JSON.parse(text) as
+        | { items?: Array<{ hunkId?: unknown; summary?: unknown }>; hunkId?: unknown; summary?: unknown }
+        | Array<{ hunkId?: unknown; summary?: unknown }>;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray(parsed.items)
+          ? parsed.items
+          : parsed && typeof parsed === 'object' && typeof parsed.hunkId === 'string' && typeof parsed.summary === 'string'
+            ? [parsed]
+            : undefined;
+      if (!list) continue;
       const out = new Map<string, string>();
-      for (const item of parsed.items) {
+      for (const item of list) {
         if (typeof item?.hunkId === 'string' && typeof item?.summary === 'string' && item.summary.trim()) {
           out.set(item.hunkId, item.summary.trim());
         }

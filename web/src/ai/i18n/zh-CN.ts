@@ -13,6 +13,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'aiProviders.add.chatOnly': '{agent}（仅对话）',
   'aiProviders.type.openai': 'OpenAI API',
   'aiProviders.type.anthropic': 'Anthropic API',
+  'aiProviders.type.gemini': 'Google Gemini API',
   'aiProviders.type.openai-compatible': 'OpenAI 兼容 API',
   'aiProviders.type.agent': '订阅',
   'aiProviders.type.local': '本地模型',

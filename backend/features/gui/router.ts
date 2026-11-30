@@ -5,7 +5,15 @@
 // the agent; one that falls behind skips frames and gets the whole window
 // again (a key frame for video); a frame no viewer got is acknowledged
 // here so that the agent does not wait for it.
-import { GUIEnc, parseFrameHeader, type GUICommand, type GUILayer, type GUIWindow } from '#shared/proto/agentproto/index.ts';
+import {
+  GUIEnc,
+  MAX_GUI_CLIPBOARD_BYTES,
+  MAX_GUI_IME_TEXT_BYTES,
+  parseFrameHeader,
+  type GUICommand,
+  type GUILayer,
+  type GUIWindow,
+} from '#shared/proto/agentproto/index.ts';
 import type { Limits, Timing } from './timing.ts';
 import type { Viewer } from './viewer.ts';
 import { parseAgentEvent, roleEvent, sharedCodecs, windowEvent, windowOf } from './wire.ts';
@@ -22,7 +30,7 @@ export interface RouterDeps {
 
 /** The commands of viewers passed on to the agent as input, only from the
  * hub in control and never from a viewer (a user below operate). */
-const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release']);
+const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release', 'clipboard', 'clipboard_request', 'text']);
 
 export class Router {
   /** The windows, in the order they appeared. */
@@ -30,6 +38,8 @@ export class Router {
   readonly layers = new Map<number, GUILayer>();
   /** The pointer image (the agent's cursor event). */
   cursor: string | null = null;
+  /** Helper capabilities advertised by the agent (caps event). */
+  caps: string | null = null;
   /** Each window's current video stream (its video event), for viewers
    * that join; codecs: what its viewers were last said to decode. */
   readonly video = new Map<number, string>();
@@ -53,6 +63,7 @@ export class Router {
    * numbers frames from the start and has no video streams yet. */
   attached(): void {
     this.viewOnly = false;
+    this.caps = null;
     this.windows.clear();
     this.layers.clear();
     this.acked.clear();
@@ -154,6 +165,19 @@ export class Router {
           targets = this.viewersOf(ev.video.window);
         }
         break;
+      case 'caps':
+        if (ev.caps) {
+          this.caps = Buffer.from(payload).toString('utf8');
+          targets = this.allViewers();
+        }
+        break;
+      case 'clipboard':
+        // Never cached across attaches; forwarded only while this hub controls
+        // the display and bounded to MAX_GUI_CLIPBOARD_BYTES.
+        if (ev.clipboard && !this.viewOnly && Buffer.byteLength(ev.clipboard.text, 'utf8') <= MAX_GUI_CLIPBOARD_BYTES) {
+          targets = this.allViewers();
+        }
+        break;
     }
     if (targets.length) {
       text ??= Buffer.from(payload).toString('utf8');
@@ -246,6 +270,7 @@ export class Router {
     this.stopClosing(id);
     v.send(windowEvent('window', w));
     if (this.cursor) v.send(this.cursor);
+    if (this.caps) v.send(this.caps);
     v.send(roleEvent(!this.viewOnly));
     const stream = this.video.get(id);
     if (stream) {
@@ -333,7 +358,21 @@ export class Router {
         return;
     }
     if (INPUT.has(c.cmd) && input && !this.viewOnly) {
-      const { codecs: _, ...rest } = c;
+      if (c.cmd === 'clipboard') {
+        if (typeof c.text !== 'string' || Buffer.byteLength(c.text, 'utf8') > MAX_GUI_CLIPBOARD_BYTES) return;
+        this.d.send({ cmd: 'clipboard', id, text: c.text });
+        return;
+      }
+      if (c.cmd === 'clipboard_request') {
+        this.d.send({ cmd: 'clipboard_request', id });
+        return;
+      }
+      if (c.cmd === 'text') {
+        if (typeof c.text !== 'string' || c.text.length === 0 || Buffer.byteLength(c.text, 'utf8') > MAX_GUI_IME_TEXT_BYTES) return;
+        this.d.send({ cmd: 'text', id, text: c.text, ...(c.mode ? { mode: c.mode } : {}) });
+        return;
+      }
+      const { codecs: _, text: _t, mode: _m, ...rest } = c;
       this.d.send({ ...rest, id });
     }
   }

@@ -9,6 +9,7 @@
 // out when it is read.
 
 import { create } from 'zustand';
+import { detachedRecordForTab, useDetachedTabs } from '../detachedWindow';
 import * as L from '../term/layout';
 import { terms } from './terms';
 import { useStore } from './store';
@@ -38,7 +39,10 @@ export function rowIds(scope: MultiScope): string[] {
   const layout = scope.m ? terms.layout(scope.m) : undefined;
   if (!layout) return [];
   if (scope.kind === 'workspace') return layout.workspaces.map((w) => w.id);
-  return layout.workspaces.find((w) => w.id === scope.ws)?.tabs.map(tabId) ?? [];
+  const ws = layout.workspaces.find((w) => w.id === scope.ws);
+  if (!ws) return [];
+  const records = useDetachedTabs.getState().records;
+  return ws.tabs.filter((tb) => !detachedRecordForTab(scope.m!, tb, records)).map(tabId);
 }
 
 /** The rows selected in a list that are still there, in the list's order;

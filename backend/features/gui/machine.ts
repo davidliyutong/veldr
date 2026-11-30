@@ -23,6 +23,7 @@ import {
   ChunkReader,
   GUIDisplay,
   GUIMessage,
+  MAX_GUI_CLIPBOARD_BYTES,
   Op,
   readGUI,
   writeGUI,
@@ -107,6 +108,14 @@ export function parseCommand(b: Buffer): GUICommand | null {
   if (o.codecs !== undefined && o.codecs !== null) {
     if (!Array.isArray(o.codecs) || !o.codecs.every((x) => typeof x === 'string')) return null;
     c.codecs = o.codecs as string[];
+  }
+  if (o.text !== undefined && o.text !== null) {
+    if (typeof o.text !== 'string' || Buffer.byteLength(o.text, 'utf8') > MAX_GUI_CLIPBOARD_BYTES) return null;
+    c.text = o.text;
+  }
+  if (o.mode !== undefined && o.mode !== null) {
+    if (o.mode !== 'keysym' && o.mode !== 'paste') return null;
+    c.mode = o.mode;
   }
   return c;
 }
