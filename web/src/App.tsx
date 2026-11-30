@@ -27,7 +27,9 @@ import {
   pendingChord,
   runCommand,
 } from './keymap';
-import { applySettings, loadSettings } from './settings';
+import { applySettings, loadSettings, useSettings } from './settings';
+import { canOperate, loadCapabilities, notifyAccessChanged } from './access';
+import './components/settings/accessRegister';
 import { followSettingsFile } from './settingsFile';
 import { applyKeybindings, loadKeybindings, useKeys } from './keybindings';
 import { t } from './i18n';
@@ -181,6 +183,15 @@ export function App() {
       onGui: (st) => useGui.getState().setState(st),
       onSettings: (m) => applySettings(m),
       onKeybindings: (m) => applyKeybindings(m),
+      onAccess: (m) => {
+        notifyAccessChanged(m);
+        void loadCapabilities().then((caps) => {
+          if (!caps) return;
+          const viewOnly = !canOperate(caps.level);
+          useStore.setState({ viewOnly });
+          useSettings.setState({ viewOnly, level: caps.level ?? 'view' });
+        });
+      },
       onPlugin: (plugin, m, data) => pluginMessage(plugin, m, data),
     });
     const offTerms = followTerms();

@@ -392,7 +392,7 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 | --- | --- | --- |
 | `GET /ws` | – | Event channel (WebSocket): machines, agents, settings, keybindings, program windows, downloads. |
 | `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)). |
-| `GET /api/config` | – | Name, slug, version, `level` (the user's: `view`, `operate` or `admin`), `ssh_login` (false on Windows), `client` (`desktop` with the app's launch token cookie, else `browser`). |
+| `GET /api/config` | – | Name, slug, version, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `client` (`desktop` for the built-in desktop app, else `browser`), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
 | `GET /api/settings` | – | Setting definitions, values (per machine too), problems, the user's `level`, and `client`. |
 | `PUT /api/settings` | writes | Sets one value (`{"key", "value", "machine"?}`). |
 | `DELETE /api/settings` | writes | Removes one value. |
@@ -401,6 +401,28 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 | `PUT /api/keybindings` | writes | Replaces the user's rules. |
 | `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "goroutines" (the event loop's active resources), "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
 | `/` | – | The web UI (`/licenses.md`: its bundle's notices); other paths get the app shell, except unknown `/api/…` paths (404). |
+
+### Access
+
+Backend-owned authorization endpoints ([08](features/08-web-access-and-security.md#users-and-authorization)); management endpoints require `admin` (and a `desktop` device class), audit every mutation (`access.*`), take effect immediately without restart, and reconcile open `/ws` pages via `{t: "access"}`.
+
+| Endpoint | Writes | Purpose |
+| --- | --- | --- |
+| `GET /api/access/capabilities` | – | Effective global level, `deviceClass`, allowed `operations`, and per-resource capabilities (`machines`, `workspaces`, `plugins`, plus optional `?tags=` and `?machine=`) for the authenticated caller. |
+| `GET /api/access` | – | Full authorization management snapshot (`users`, `grants`, `resourceTags`, `pendingPairRequests`, `limits`); `admin` only. |
+| `GET /api/access/users` | – | Lists users in `access_users`; `admin` only. |
+| `POST /api/access/users` | writes | Creates a user (`{"id", "name"?, "defaultLevel"?, "disabled"?}`); `admin` only. |
+| `PATCH /api/access/users/{uid}` | writes | Updates a user's display name, default level or `disabled` flag (disabling revokes access and closes open `/ws` sessions immediately); `admin` only. |
+| `DELETE /api/access/users/{uid}` | writes | Deletes a user and their named grants (`?keepGrants=1` keeps grants); `admin` only. |
+| `GET /api/access/grants` | – | Lists tag-based grant rules in `access_grants`; `admin` only. |
+| `PUT /api/access/grants` | writes | Upserts a grant rule (`{"subject", "tag", "level"}`); `tag` accepts `*`, a single tag, or comma-separated multi-tag conjunctions (`gpu,prod`); `admin` only. |
+| `DELETE /api/access/grants` | writes | Deletes a grant rule (`?subject=&tag=`); `admin` only. |
+| `GET /api/access/tags` | – | Lists custom resource tags (`?kind=&resourceId=`); `admin` only. |
+| `PUT /api/access/tags` | writes | Replaces custom tags on a machine, workspace or plugin (`{"kind", "resourceId", "tags"}`); `admin` only. |
+| `DELETE /api/access/tags` | writes | Removes one tag (`&tag=`) or all custom tags from a resource (`?kind=&resourceId=`); `admin` only. |
+| `GET /api/access/pair-requests` | – | Lists non-expired pending device pairing requests (prunes entries past the 24-hour TTL); `admin` only. |
+| `POST /api/access/pair-requests/{rid}/approve` | writes | Approves a pending pairing request, binds it to an active user (`{"user"}`), invokes the `paired_devices` hook and removes the pending entry; `admin` only. |
+| `DELETE /api/access/pair-requests/{rid}` | writes | Rejects and deletes a pending pairing request; `admin` only. |
 
 ### Machines
 

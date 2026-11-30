@@ -8,8 +8,8 @@ import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { Access, DEFAULT_GRANTS, type Grant } from '#kernel/access/index.ts';
-import { loadGrants } from '#kernel/access/store.ts';
+import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
+import { accessRoutes } from '#kernel/access/routes.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
@@ -133,28 +133,52 @@ export function describedFeatures(): FeatureDef[] {
  * settings' pushes. */
 export function hostRoutes(
   hub: Hub,
-  o: { settings: Settings; keybindings: Keybindings; sshLogin: boolean; web: Files | null },
+  o: { settings: Settings; keybindings: Keybindings; sshLogin: boolean; web: Files | null; pluginIds?: readonly string[] },
 ): () => void {
-  const stop = settingsRoutes(hub.http, { settings: o.settings, keybindings: o.keybindings, pages: hub.pages });
-  hub.http.app.get('/api/config', (c) =>
-    c.json({ name: NAME, slug: SLUG, version: VERSION, level: c.var.level, ssh_login: o.sshLogin, client: c.var.client }),
-  );
+  const stopSettings = settingsRoutes(hub.http, { settings: o.settings, keybindings: o.keybindings, pages: hub.pages });
+  const stopAccess = accessRoutes(hub.http, {
+    access: hub.http.options.access,
+    pages: hub.pages,
+    machines: hub.machines,
+    pluginIds: () => o.pluginIds ?? [],
+  });
+  hub.http.app.get('/api/config', (c) => {
+    const capabilities = hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
+      deviceClass: c.var.deviceClass,
+      machineIds: hub.machines.states().map((m) => m.id),
+      pluginIds: o.pluginIds ?? [],
+    });
+    return c.json({
+      name: NAME,
+      slug: SLUG,
+      version: VERSION,
+      level: c.var.hubLevel ?? null,
+      ssh_login: o.sshLogin,
+      client: c.var.client,
+      device_class: c.var.deviceClass,
+      user: c.var.who.user ?? null,
+      capabilities,
+    });
+  });
   serveUI(hub.http.app, o.web);
-  return stop;
+  return () => {
+    stopAccess();
+    stopSettings();
+  };
 }
 
-/** The grants in the hub's database beside the settings file; without
- * one (no settings file) the default grants. Grants that cannot be read
- * give nobody access but the desktop app's windows: authorization fails
- * closed. */
-function grantsOf(settingsFile: string, logger: Logger): readonly Grant[] {
+/** The live Access model backed by the hub's database beside the settings file;
+ * without one (no settings file) the default grants in memory. A database that
+ * cannot be read gives nobody access but the desktop app's windows: authorization
+ * fails closed. */
+function accessOf(settingsFile: string, logger: Logger): Access {
   const db = hubDBBeside(settingsFile, 'settings');
-  if (!db) return DEFAULT_GRANTS;
+  if (!db) return new Access(DEFAULT_GRANTS);
   try {
-    return loadGrants(db);
+    return Access.open(db);
   } catch (e) {
     logger(`grants: ${(e as Error).message}; browsers have no access until the hub can read them`);
-    return [];
+    return new Access([]);
   }
 }
 
@@ -279,7 +303,7 @@ export function composeHub(o: ComposeOptions): Composed {
   const hub = createHub({
     guard: o.guard,
     audit: o.audit,
-    access: new Access(grantsOf(settingsFile, logger)),
+    access: accessOf(settingsFile, logger),
     userHeader: o.userHeader,
     logger,
     machines,
@@ -291,6 +315,7 @@ export function composeHub(o: ComposeOptions): Composed {
     keybindings,
     sshLogin: controlDir !== '',
     web: payloads.web,
+    pluginIds: o.features.map((f) => f.id),
   });
 
   return {
