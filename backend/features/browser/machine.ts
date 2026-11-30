@@ -9,8 +9,9 @@ import { Fail } from '#shared/lib/fail.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { defineMachine } from '#machine/feature.ts';
 import { pipe } from '#machine/hcop.ts';
-import { browserProtocol } from './protocol.ts';
+import { browserProtocol, MAX_PROBE_PORTS } from './protocol.ts';
 import { listening, tidy, type Port } from './machine/listening.ts';
+import { probePorts } from './machine/probe.ts';
 
 export interface BrowserMachineOptions {
   /** Bounds connecting to a service of the machine itself (5 s). */
@@ -19,6 +20,13 @@ export interface BrowserMachineOptions {
   listeningMs?: number;
   /** How long a listening-ports scan is reused on the machine (2 s). */
   listeningCacheMs?: number;
+  /** Override listening-ports reader (tests). */
+  listPorts?: (signal: AbortSignal) => Promise<Port[]>;
+  /** Probe timing and concurrency overrides (tests). */
+  probeBannerMs?: number;
+  probePortMs?: number;
+  probeTotalMs?: number;
+  probeConcurrency?: number;
   /** Clock function for the machine-side listening cache (tests). */
   now?: () => number;
 }
@@ -98,9 +106,34 @@ export function browserMachine(o: BrowserMachineOptions = {}) {
         },
         listening: async (_, ctx) => {
           const ports = await listeningCache.get('listening', { signal: ctx.signal, timeoutMs: o.listeningMs ?? 10_000 }, async (signal) =>
-            tidy(await listening(signal)),
+            tidy(await (o.listPorts ?? listening)(signal)),
           );
           return { ports };
+        },
+        // Probes only ports present in the machine's listening list, at most
+        // MAX_PROBE_PORTS (64), on loopback only.
+        probe: async (p, ctx) => {
+          const listed = await listeningCache.get('listening', { signal: ctx.signal, timeoutMs: o.listeningMs ?? 10_000 }, async (signal) =>
+            tidy(await (o.listPorts ?? listening)(signal)),
+          );
+          const allowed = new Set(listed.map((x) => x.port));
+          const requested = p.ports ?? listed.map((x) => x.port);
+          const targets: number[] = [];
+          const seen = new Set<number>();
+          for (const port of requested) {
+            if (!allowed.has(port) || seen.has(port)) continue;
+            seen.add(port);
+            targets.push(port);
+            if (targets.length >= MAX_PROBE_PORTS) break;
+          }
+          const results = await probePorts(targets, {
+            signal: ctx.signal,
+            bannerMs: o.probeBannerMs,
+            perPortMs: o.probePortMs,
+            totalMs: o.probeTotalMs,
+            concurrency: o.probeConcurrency,
+          });
+          return { results };
         },
       },
     };

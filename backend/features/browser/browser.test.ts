@@ -16,8 +16,9 @@ import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, checkGuarded, localSpec, memoryAudit, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
-import { browserFeature, LISTENING_CACHE_TTL_MS, type BrowserOptions } from './hub.ts';
-import { Forwards, listenLoopback, MAX_FORWARDS, temporary, type Listening } from './forwards.ts';
+import { browserFeature, LISTENING_CACHE_TTL_MS, PROBE_CACHE_TTL_MS, type BrowserOptions } from './hub.ts';
+import { Forwards, listenLoopback, MAX_FORWARDS, MAX_LABEL_LEN, sanitizeLabel, temporary, type Listening } from './forwards.ts';
+import { Fail } from '#kernel/fail.ts';
 import { DEFAULT_IDLE, settings } from './settings.ts';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -25,16 +26,25 @@ afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-/** Serves the browser actions as the Go agent does, on this host. */
-const browserAgent = (listening: () => Reply) => async (h: Header, conn: AgentStream) => {
+/** Serves the browser actions as the agent does, on this host. */
+const browserAgent = (listening: () => Reply, probe?: (params: { ports?: number[] }) => Reply) => async (h: Header, conn: AgentStream) => {
   if (h.op !== Op.Plugin || h.plugin !== 'browser') {
     await writeLine(conn.stream, { ok: false, error: 'unsupported' }).catch(() => {});
     conn.reader.release();
     return closeStream(conn.stream);
   }
-  const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as { port?: number };
+  const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as {
+    port?: number;
+    ports?: number[];
+  };
   if (h.action === 'listening') {
     await writeLine(conn.stream, listening());
+    conn.reader.release();
+    return closeStream(conn.stream);
+  }
+  if (h.action === 'probe') {
+    const reply = probe ? probe(params) : { ok: false, code: 'bad_params', error: 'unknown action "probe"' };
+    await writeLine(conn.stream, reply);
     conn.reader.release();
     return closeStream(conn.stream);
   }
@@ -69,15 +79,20 @@ interface Setup {
   forwards: Forwards;
   settings: Settings;
   audit: ReturnType<typeof memoryAudit>;
+  events: Array<Record<string, unknown>>;
   logs: string[];
   forget(m: string): void;
 }
 
 /** The feature in a hub with two machines: x, an ssh machine whose agent
  * reaches the test's loopback, and the local one (not connected). */
-async function setup(o: BrowserOptions & { run?: boolean; listening?: () => Reply } = {}): Promise<Setup> {
+async function setup(
+  o: BrowserOptions & { run?: boolean; listening?: () => Reply; probe?: (params: { ports?: number[] }) => Reply; level?: Level } = {},
+): Promise<Setup> {
   const listening = o.listening ?? (() => ({ ok: true, plugin: { ports: [] } }));
-  const machines = testMachines([sshSpec('x'), localSpec('here', false)], { dial: agentDialer({ serve: browserAgent(listening) }) });
+  const machines = testMachines([sshSpec('x'), localSpec('here', false)], {
+    dial: agentDialer({ serve: browserAgent(listening, o.probe) }),
+  });
   const feature = browserFeature(o);
   const st = new Settings('', { modules: hubModules([feature]) });
   const audit = memoryAudit();
@@ -85,12 +100,18 @@ async function setup(o: BrowserOptions & { run?: boolean; listening?: () => Repl
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    access: new Access(),
+    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: (l) => logs.push(l),
     machines,
     settings: st,
     features: [feature],
   });
+  const events: Array<Record<string, unknown>> = [];
+  hub.pages.connect(
+    { send: (d) => void events.push(JSON.parse(d as string) as Record<string, unknown>), buffered: 0, close() {} },
+    { client: 'browser', level: 'admin', who: {} },
+  );
+  audit.lines.length = 0;
   // The hub's services run only where a test asks; the machines always.
   cleanups.push(o.run ? running(hub) : running(machines));
   cleanups.push(() => feature.forwards()!.close());
@@ -110,6 +131,7 @@ async function setup(o: BrowserOptions & { run?: boolean; listening?: () => Repl
     forwards: feature.forwards()!,
     settings: st,
     audit,
+    events,
     logs,
     forget: (m) => hub.forget(m),
   };
@@ -546,7 +568,357 @@ test('guards', async () => {
     });
   const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'x' });
   expect(problems).toEqual([]);
-  expect(checked.sort()).toEqual(['DELETE /api/m/:id/p/browser/forwards/:port', 'POST /api/m/:id/p/browser/forwards']);
+  expect(checked.sort()).toEqual([
+    'DELETE /api/m/:id/p/browser/forwards/:port',
+    'POST /api/m/:id/p/browser/forwards',
+    'PUT /api/m/:id/p/browser/forwards/:port',
+  ]);
+});
+
+// Helper: finds an unused loopback port above 1024.
+async function freeLoopbackPort(): Promise<number> {
+  const srv = createServer();
+  await new Promise<void>((res) => srv.listen(0, '127.0.0.1', () => res()));
+  const port = (srv.address() as AddressInfo).port;
+  await new Promise((res) => srv.close(res));
+  return port;
+}
+
+// Helper: holds a loopback port on host until cleanup.
+async function holdPort(host: '127.0.0.1' | '::1'): Promise<number | null> {
+  const srv = createServer();
+  try {
+    await new Promise<void>((res, rej) => srv.once('error', rej).listen({ host, port: 0, ipv6Only: host.includes(':') }, () => res()));
+  } catch {
+    return null;
+  }
+  cleanups.push(() => void srv.close());
+  return (srv.address() as AddressInfo).port;
+}
+
+// Manual forwards are exempt from browser.forwardIdle, keep sanitized labels
+// (max 64 chars, control chars stripped), and still end on explicit stop,
+// machine removal, plugin disable, and hub exit.
+test('manual forwards, label sanitization, and lifecycle', async () => {
+  expect(sanitizeLabel('  hello\x00\n\x1bworld\u200b  ')).toBe('helloworld');
+  expect(sanitizeLabel('\x00\n\t  ')).toBeUndefined();
+  expect(sanitizeLabel('a'.repeat(80))).toBe('a'.repeat(MAX_LABEL_LEN));
+
+  const c = clock();
+  const t = await setup({ now: c.now, run: true, reapEveryMs: 10 });
+  t.settings.set('browser.forwardIdle', '', 5);
+
+  const autoPort = await echo();
+  const manualPort = await echo();
+
+  // POST creates an auto forward by default.
+  let r = await t.request('POST', '/api/m/x/p/browser/forwards', { body: JSON.stringify({ port: autoPort }) });
+  expect([r.status, r.body.mode]).toEqual([200, 'auto']);
+  expect(r.body.label).toBeUndefined();
+
+  // PUT creates a manual forward with sanitized label.
+  const rawLabel = `  API\x00\n\x1bServer ${'z'.repeat(80)}  `;
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${manualPort}`, {
+    body: JSON.stringify({ label: rawLabel }),
+  });
+  expect(r.status).toBe(200);
+  expect(r.body.mode).toBe('manual');
+  expect(r.body.label).toBe(`APIServer ${'z'.repeat(MAX_LABEL_LEN - 10)}`);
+
+  // Re-asking via POST keeps existing manual mode and label.
+  r = await t.request('POST', '/api/m/x/p/browser/forwards', { body: JSON.stringify({ port: manualPort }) });
+  expect([r.status, r.body.mode, r.body.label]).toEqual([200, 'manual', `APIServer ${'z'.repeat(MAX_LABEL_LEN - 10)}`]);
+
+  // Idle reaping expires the auto forward but keeps the manual forward alive.
+  c.t += 60 * MIN;
+  await waitFor('auto forward reaped', () => t.forwards.list().length === 1);
+  expect(t.forwards.list().map((f) => [f.port, f.mode])).toEqual([[manualPort, 'manual']]);
+
+  // Manual forward still serves traffic after idle period.
+  const manualLocal = t.forwards.list()[0]!.local;
+  expect(await (await dial('127.0.0.1', manualLocal)).line('manual-ok')).toBe('echo: manual-ok');
+
+  // Clearing label via empty string or null omits label from response.
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${manualPort}`, { body: JSON.stringify({ label: '' }) });
+  expect(r.status).toBe(200);
+  expect('label' in r.body).toBe(false);
+
+  // Manual forward ends when the plugin is turned off.
+  t.settings.set('plugins.browser.enabled', '', false);
+  await waitFor('manual forward ended with plugin off', () => t.forwards.list().length === 0);
+  t.settings.set('plugins.browser.enabled', '', true);
+
+  // Manual forward ends on machine removal.
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${manualPort}`, { body: JSON.stringify({ mode: 'manual', label: 'temp' }) });
+  expect([r.status, t.forwards.list().length]).toEqual([200, 1]);
+  t.forget('x');
+  expect(t.forwards.list().length).toBe(0);
+
+  // Manual forward ends on explicit stop.
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${manualPort}`, { body: JSON.stringify({ mode: 'manual' }) });
+  expect(r.status).toBe(200);
+  r = await t.request('DELETE', `/api/m/x/p/browser/forwards/${manualPort}`);
+  expect([r.status, t.forwards.list().length]).toEqual([200, 0]);
+
+  // Manual forward ends when the hub exits.
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${manualPort}`, { body: JSON.stringify({ mode: 'manual' }) });
+  expect(r.status).toBe(200);
+  const exitLocal = r.body.local as number;
+  await cleanups.shift()!(); // stop hub
+  expect(t.forwards.list()).toEqual([]);
+  expect(await refusedAt('127.0.0.1', exitLocal)).toBe(true);
+});
+
+// Strict listenLoopback returns 409 port_in_use when occupied on either
+// 127.0.0.1 or ::1; PUT rebind binds the new port first and preserves the
+// existing forward unchanged on failure.
+test('strict listenLoopback, port_in_use, and atomic rebind', async () => {
+  const taken4 = (await holdPort('127.0.0.1'))!;
+  await expect(listenLoopback(taken4, { strict: true })).rejects.toMatchObject({ code: 'port_in_use', status: 409 });
+
+  const taken6 = await holdPort('::1');
+  if (taken6 !== null) {
+    let caught: unknown;
+    try {
+      await listenLoopback(taken6, { strict: true });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Fail);
+    expect([(caught as Fail).code, (caught as Fail).status]).toEqual(['port_in_use', 409]);
+    // 127.0.0.1 was NOT left bound after ::1 failed.
+    const probe4 = createServer();
+    await new Promise<void>((res, rej) => probe4.once('error', rej).listen({ host: '127.0.0.1', port: taken6 }, () => res()));
+    await new Promise((res) => probe4.close(res));
+  }
+
+  await expect(listenLoopback(80, { strict: true })).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+
+  const t = await setup();
+  const port = await echo();
+  const origLocal = await forward(t, port);
+  const live = await dial('127.0.0.1', origLocal);
+  expect(await live.line('before')).toBe('echo: before');
+
+  // Rebind to an occupied port fails 409 port_in_use and leaves existing
+  // forward, mode, label, and live connection completely untouched.
+  const revBefore = t.forwards.rev;
+  const eventsBefore = t.events.length;
+  let r = await t.request('PUT', `/api/m/x/p/browser/forwards/${port}`, {
+    body: JSON.stringify({ local: taken4, label: 'should-not-apply', mode: 'manual' }),
+  });
+  expect([r.status, r.body.error]).toEqual([409, 'port_in_use']);
+  expect(t.forwards.list()).toMatchObject([{ m: 'x', port, local: origLocal, mode: 'auto' }]);
+  expect(t.forwards.list()[0]!.label).toBeUndefined();
+  expect(t.forwards.rev).toBe(revBefore);
+  expect(t.events.length).toBe(eventsBefore);
+  expect(await live.line('still-alive')).toBe('echo: still-alive');
+
+  // Creating a new forward on an occupied strict local port also returns 409 port_in_use.
+  const otherPort = await echo();
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${otherPort}`, {
+    body: JSON.stringify({ local: taken4 }),
+  });
+  expect([r.status, r.body.error]).toEqual([409, 'port_in_use']);
+  expect(t.forwards.list().length).toBe(1);
+
+  // Updating with the same local port succeeds without self-conflict and keeps connections.
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${port}`, {
+    body: JSON.stringify({ local: origLocal, label: 'Same Port', mode: 'manual' }),
+  });
+  expect([r.status, r.body.local, r.body.label, r.body.mode]).toEqual([200, origLocal, 'Same Port', 'manual']);
+  expect(await live.line('same-local')).toBe('echo: same-local');
+
+  // Rebinding to a free local port swaps cleanly and closes the old listener.
+  const nextLocal = await freeLoopbackPort();
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${port}`, {
+    body: JSON.stringify({ local: nextLocal, label: 'Moved' }),
+  });
+  expect([r.status, r.body.local, r.body.label, r.body.mode]).toEqual([200, nextLocal, 'Moved', 'manual']);
+  expect(await live.ended()).toBe(true);
+  expect(await refusedAt('127.0.0.1', origLocal)).toBe(true);
+  expect(await (await dial('127.0.0.1', nextLocal)).line('after')).toBe('echo: after');
+});
+
+// PUT enforces sameHost, local_machine, port ranges, operate level, and
+// audits browser.forward_set without logging raw labels.
+test('PUT auth level, refusals, and audit without raw label', async () => {
+  const t = await setup();
+  const port = await echo();
+  const secretLabel = 'TOP_SECRET_LABEL_9f8e7d6c';
+
+  // Non-same-host client receives 403 forward_local_only.
+  let r = await t.request('PUT', `/api/m/x/p/browser/forwards/${port}`, {
+    body: JSON.stringify({ label: secretLabel }),
+    remote: '10.0.0.5',
+  });
+  expect([r.status, r.body.error]).toEqual([403, 'forward_local_only']);
+
+  // Local machine refused with 400 local_machine.
+  r = await t.request('PUT', `/api/m/local/p/browser/forwards/${port}`, {
+    body: JSON.stringify({ label: secretLabel }),
+  });
+  expect([r.status, r.body.error]).toEqual([400, 'local_machine']);
+
+  // Bad remote port or bad local port or bad mode -> 400 bad_request.
+  for (const [path, body] of [
+    ['/api/m/x/p/browser/forwards/0', '{}'],
+    ['/api/m/x/p/browser/forwards/65536', '{}'],
+    ['/api/m/x/p/browser/forwards/http', '{}'],
+    [`/api/m/x/p/browser/forwards/${port}`, '{"local":80}'],
+    [`/api/m/x/p/browser/forwards/${port}`, '{"local":1023}'],
+    [`/api/m/x/p/browser/forwards/${port}`, '{"local":65536}'],
+    [`/api/m/x/p/browser/forwards/${port}`, '{"mode":"sticky"}'],
+    [`/api/m/x/p/browser/forwards/${port}`, 'not-json'],
+  ]) {
+    r = await t.request('PUT', path, { body });
+    expect([path, body, r.status, r.body.error]).toEqual([path, body, 400, 'bad_request']);
+  }
+
+  // Successful PUT audits browser.forward_set and NEVER records raw label.
+  r = await t.request('PUT', `/api/m/x/p/browser/forwards/${port}`, {
+    body: JSON.stringify({ label: secretLabel, mode: 'manual' }),
+  });
+  expect(r.status).toBe(200);
+  const rec = t.audit.records().at(-1);
+  expect(rec).toMatchObject({
+    event: 'browser.forward_set',
+    plugin: 'browser',
+    machine: 'x',
+    port: String(port),
+    local: r.body.local,
+    mode: 'manual',
+    status: 200,
+  });
+  expect(t.audit.text()).not.toContain(secretLabel);
+
+  // Viewer cannot call PUT (403 forbidden).
+  const viewer = await setup({ level: 'view' });
+  r = await viewer.request('PUT', `/api/m/x/p/browser/forwards/${port}`, { body: '{}' });
+  expect([r.status, r.body.error]).toEqual([403, 'forbidden']);
+});
+
+// Broadcasts {t:'forwards', rev, stopped?}: stopped lists ONLY explicitly
+// stopped forwards, never idle-reaped or machine-removed ones.
+test('forwards broadcasts and stopped field', async () => {
+  const c = clock();
+  const t = await setup({ now: c.now });
+  const p1 = await echo();
+  const p2 = await echo();
+  const p3 = await echo();
+
+  const fwEvents = () =>
+    t.events
+      .filter((e) => e.t === 'plugin' && e.plugin === 'browser')
+      .map((e) => e.data as { t: string; rev: number; stopped?: Array<{ m: string; port: number }> });
+
+  await forward(t, p1);
+  expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 1 });
+  expect((await t.request('GET', '/api/p/browser/forwards')).body.rev).toBe(1);
+
+  // Updating via PUT bumps rev without stopped.
+  await t.request('PUT', `/api/m/x/p/browser/forwards/${p1}`, { body: JSON.stringify({ label: 'Web' }) });
+  expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 2 });
+
+  // Explicit DELETE includes stopped: [{m, port}].
+  await t.request('DELETE', `/api/m/x/p/browser/forwards/${p1}`);
+  expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 3, stopped: [{ m: 'x', port: p1 }] });
+
+  // Idle reap broadcasts WITHOUT stopped.
+  await forward(t, p2);
+  expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 4 });
+  c.t += (DEFAULT_IDLE + 1) * MIN;
+  t.forwards.reap(DEFAULT_IDLE * MIN);
+  expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 5 });
+  expect('stopped' in fwEvents().at(-1)!).toBe(false);
+
+  // Machine removal broadcasts WITHOUT stopped.
+  await forward(t, p3);
+  expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 6 });
+  t.forget('x');
+  expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 7 });
+  expect('stopped' in fwEvents().at(-1)!).toBe(false);
+});
+
+// GET /listening?probe=1 caches probe results for 30 s and falls back to
+// protocol: 'unknown' on older nodes that do not implement probe.
+test('listening?probe=1 cache and older-node fallback', async () => {
+  const c = clock();
+  let probeCalls = 0;
+  let lastProbedPorts: number[] | undefined;
+  const ports = [
+    { port: 3000, process: 'node' },
+    { port: 5432, process: 'postgres' },
+  ];
+  const t = await setup({
+    now: c.now,
+    listening: () => ({ ok: true, plugin: { ports } }),
+    probe: (p) => {
+      probeCalls++;
+      lastProbedPorts = p.ports;
+      return {
+        ok: true,
+        plugin: {
+          results: [
+            { port: 3000, protocol: 'http' },
+            { port: 5432, protocol: 'other' },
+          ],
+        },
+      };
+    },
+  });
+
+  // Plain /listening does not call probe and omits protocol.
+  let r = await t.request('GET', '/api/m/x/p/browser/listening');
+  expect([r.status, probeCalls, r.body]).toEqual([200, 0, { ports }]);
+
+  // ?probe=1 calls probe once and attaches protocol.
+  r = await t.request('GET', '/api/m/x/p/browser/listening?probe=1');
+  expect([r.status, probeCalls, lastProbedPorts]).toEqual([200, 1, [3000, 5432]]);
+  expect(r.body).toEqual({
+    ports: [
+      { port: 3000, process: 'node', protocol: 'http' },
+      { port: 5432, process: 'postgres', protocol: 'other' },
+    ],
+  });
+
+  // Past listening TTL (3 s) but within probe TTL (30 s): probe is served from cache.
+  c.t += LISTENING_CACHE_TTL_MS + 5_000;
+  r = await t.request('GET', '/api/m/x/p/browser/listening?probe=1');
+  expect([r.status, probeCalls]).toEqual([200, 1]);
+
+  // Past probe TTL (30 s): re-probes.
+  c.t += PROBE_CACHE_TTL_MS;
+  r = await t.request('GET', '/api/m/x/p/browser/listening?probe=1');
+  expect([r.status, probeCalls]).toEqual([200, 2]);
+
+  // Older node without probe action (bad_params / unsupported / bare error):
+  // returns 'unknown' protocol for every listening port and caches for 30 s.
+  for (const oldReply of [
+    { ok: false, code: 'bad_params', error: 'unknown action "probe"' },
+    { ok: false, error: 'unsupported' },
+  ] satisfies Reply[]) {
+    const oc = clock();
+    let oldCalls = 0;
+    const old = await setup({
+      now: oc.now,
+      listening: () => ({ ok: true, plugin: { ports } }),
+      probe: () => {
+        oldCalls++;
+        return oldReply;
+      },
+    });
+    const res1 = await old.request('GET', '/api/m/x/p/browser/listening?probe=1');
+    expect([res1.status, oldCalls]).toEqual([200, 1]);
+    expect(res1.body).toEqual({
+      ports: [
+        { port: 3000, process: 'node', protocol: 'unknown' },
+        { port: 5432, process: 'postgres', protocol: 'unknown' },
+      ],
+    });
+    const res2 = await old.request('GET', '/api/m/x/p/browser/listening?probe=1');
+    expect([res2.status, oldCalls]).toEqual([200, 1]);
+  }
 });
 
 // The links' setting: loopback addresses in a pane by default; anything

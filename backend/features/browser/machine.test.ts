@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { createServer as createTLSServer } from 'node:tls';
 import type { Fail } from '#shared/lib/fail.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
@@ -8,7 +9,7 @@ import { AgentError } from '#kernel/machines/transport/session.ts';
 import { rig, machineOf, until, type Rig } from '#machine/testing.ts';
 import { browserMachine } from './machine.ts';
 import { MAX_PORTS, listeners, parseLsof, reachable, tidy } from './machine/listening.ts';
-import { browserProtocol } from './protocol.ts';
+import { browserProtocol, MAX_PROBE_PORTS } from './protocol.ts';
 
 let r: Rig | undefined;
 const servers: Server[] = [];
@@ -200,5 +201,228 @@ describe('listening', () => {
       { port: 5000, process: 'python3' },
       { port: 5002, process: 'python3' },
     ]);
+  });
+});
+
+// Self-signed ECDSA P-256 test certificate for loopback TLS probe tests.
+const TEST_TLS_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+mfAimGL9gAs1cJB
+IDdThXsI674i+c8M2UOd+6CoNqehRANCAAQQCcVtTHr0L43Fs9iqWAXt4pNdeRhe
+p8zqA7rn4M+oyHQOHTqOFyyUt70EXLtdJXkWYYENtGylbKH+BqeT3C56
+-----END PRIVATE KEY-----`;
+
+const TEST_TLS_CERT = `-----BEGIN CERTIFICATE-----
+MIIBfDCCASOgAwIBAgIUdE3R4dXLhU78HhungskTdm2Fc68wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEzMDE2MTEyNFoXDTM2MTEyNzE2
+MTEyNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEEAnFbUx69C+NxbPYqlgF7eKTXXkYXqfM6gO65+DPqMh0Dh06jhcslLe9
+BFy7XSV5FmGBDbRspWyh/gank9wueqNTMFEwHQYDVR0OBBYEFOebcDzGSsN+/nML
+GbeAghdsTduyMB8GA1UdIwQYMBaAFOebcDzGSsN+/nMLGbeAghdsTduyMA8GA1Ud
+EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgfV0wpYt/oIwcwtPN3ezocSqV
+YCrn2cbrbRoO9PhN5IoCID1vRk/GArdALveY1if2uQ4EgdGmpQciEe6CuGdZmC0F
+-----END CERTIFICATE-----`;
+
+async function rawServer(handler: (c: Socket) => void, host = '127.0.0.1'): Promise<number | null> {
+  const srv = createServer((c) => {
+    c.on('error', () => {});
+    handler(c);
+  });
+  try {
+    await new Promise<void>((res, rej) => srv.once('error', rej).listen(0, host, () => res()));
+  } catch {
+    return null;
+  }
+  servers.push(srv);
+  return (srv.address() as AddressInfo).port;
+}
+
+describe('probe', () => {
+  test('detects server banner, HTTP (no Host header, 512 B cap), self-signed TLS, non-HTTP TCP, and silent timeouts', async () => {
+    // 1. Server-initiated banner (e.g. SSH): must NOT receive HTTP probe.
+    let bannerGotInput = false;
+    const bannerPort = (await rawServer((c) => {
+      c.write('SSH-2.0-OpenSSH_9.0\r\n');
+      c.on('data', () => {
+        bannerGotInput = true;
+      });
+    }))!;
+
+    // 2. Plain HTTP server: records the exact request sent by probe.
+    let httpReceived = '';
+    const httpPort = (await rawServer((c) => {
+      c.on('data', (d) => {
+        httpReceived += d.toString('latin1');
+        if (httpReceived.includes('\r\n\r\n')) {
+          c.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+        }
+      });
+    }))!;
+
+    // 3. Large HTTP response (> 512 bytes) still classified cleanly without over-reading.
+    const bigHttpPort = (await rawServer((c) => {
+      c.once('data', () => {
+        c.write('HTTP/1.0 200 OK\r\nX-Pad: ' + 'A'.repeat(16_384) + '\r\n\r\n');
+      });
+    }))!;
+
+    // 4. Self-signed TLS server (HTTPS).
+    const tlsSrv = createTLSServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (c) => {
+      c.on('error', () => {});
+      c.end();
+    });
+    await new Promise<void>((res) => tlsSrv.listen(0, '127.0.0.1', () => res()));
+    servers.push(tlsSrv);
+    const tlsPort = (tlsSrv.address() as AddressInfo).port;
+
+    // 5. Non-HTTP, non-TLS request/response protocol (like Redis).
+    const redisPort = (await rawServer((c) => {
+      c.once('data', () => {
+        c.end("-ERR unknown command 'HEAD'\r\n");
+      });
+    }))!;
+
+    // 6. Silent blackhole TCP server (times out -> unknown).
+    const silentPort = (await rawServer((_c) => {
+      // keep open and never reply
+    }))!;
+
+    // 7. Unlisted listening port: must NEVER be dialed by probe.
+    let unlistedDialed = false;
+    const unlistedPort = (await rawServer((c) => {
+      unlistedDialed = true;
+      c.end('HTTP/1.1 200 OK\r\n\r\n');
+    }))!;
+
+    const listedPorts = [bannerPort, httpPort, bigHttpPort, tlsPort, redisPort, silentPort];
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => listedPorts.map((port) => ({ port })),
+          probeBannerMs: 60,
+          probePortMs: 400,
+          probeTotalMs: 3_000,
+        }),
+      ],
+    });
+
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', {
+      ports: [...listedPorts, unlistedPort],
+    });
+    const byPort = Object.fromEntries(results.map((x) => [x.port, x.protocol]));
+    expect(byPort).toEqual({
+      [bannerPort]: 'other',
+      [httpPort]: 'http',
+      [bigHttpPort]: 'http',
+      [tlsPort]: 'https',
+      [redisPort]: 'other',
+      [silentPort]: 'unknown',
+    });
+    expect(unlistedPort in byPort).toBe(false);
+    expect(unlistedDialed).toBe(false);
+    expect(bannerGotInput).toBe(false);
+    // Exact HTTP probe request: HEAD / HTTP/1.0 with no Host header.
+    expect(httpReceived).toBe('HEAD / HTTP/1.0\r\n\r\n');
+    expect(httpReceived.toLowerCase()).not.toContain('host:');
+  });
+
+  test('probes IPv6 ::1 loopback services', async () => {
+    const http6 = await rawServer((c) => {
+      c.once('data', () => c.end('HTTP/1.1 405 Method Not Allowed\r\n\r\n'));
+    }, '::1');
+    if (http6 === null) return; // host without IPv6 loopback
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => [{ port: http6 }],
+          probeBannerMs: 40,
+          probePortMs: 500,
+        }),
+      ],
+    });
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', {});
+    expect(results).toEqual([{ port: http6, protocol: 'http' }]);
+  });
+
+  test('enforces max 64 ports, concurrency limit, and total budget', async () => {
+    let active = 0;
+    let peak = 0;
+    const held: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      const p = (await rawServer((c) => {
+        active++;
+        if (active > peak) peak = active;
+        setTimeout(() => {
+          c.end('SSH-2.0-Slow\r\n');
+        }, 50);
+        c.once('close', () => {
+          active--;
+        });
+      }))!;
+      held.push(p);
+    }
+
+    // 1. Concurrency capped at configured 4 (default 8) and max 64 ports enforced.
+    // Put extraFake above held ports (or use low ports separately) so held ports
+    // are inside the first 64 sorted ports.
+    const extraFake = Array.from({ length: 80 }, (_, i) => 65_000 + i).filter((p) => p <= 65535);
+    const padLow = Array.from({ length: 80 - extraFake.length }, (_, i) => 1 + i);
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => [...held, ...extraFake].map((port) => ({ port })),
+          probeBannerMs: 200,
+          probePortMs: 300,
+          probeTotalMs: 2_000,
+          probeConcurrency: 4,
+        }),
+      ],
+    });
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', { ports: held });
+    expect(results.length).toBe(held.length);
+    expect(peak).toBeGreaterThan(0);
+    expect(peak).toBeLessThanOrEqual(4);
+    for (const p of held) {
+      expect(results.find((x) => x.port === p)?.protocol).toBe('other');
+    }
+    await r.close();
+
+    // Max 64 ports cap when listening list exceeds 64 entries.
+    const manyPorts = [...padLow, ...extraFake].slice(0, 80);
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => manyPorts.map((port) => ({ port })),
+          probeBannerMs: 5,
+          probePortMs: 50,
+          probeTotalMs: 2_000,
+          probeConcurrency: 8,
+        }),
+      ],
+    });
+    const capped = await call(machineOf(r.session), browserProtocol, 'probe', {});
+    expect(capped.results.length).toBe(MAX_PROBE_PORTS);
+    await r.close();
+
+    // 2. Total budget stops slow probes and returns 'unknown' for unfinished ports.
+    const slowPorts: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      slowPorts.push((await rawServer((_c) => {}))!);
+    }
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => slowPorts.map((port) => ({ port })),
+          probeBannerMs: 200,
+          probePortMs: 1_500,
+          probeTotalMs: 150,
+          probeConcurrency: 2,
+        }),
+      ],
+    });
+    const start = Date.now();
+    const bounded = await call(machineOf(r.session), browserProtocol, 'probe', { ports: slowPorts });
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(1_000);
+    expect(bounded.results).toEqual(slowPorts.map((port) => ({ port, protocol: 'unknown' })));
   });
 });

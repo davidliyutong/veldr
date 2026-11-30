@@ -399,6 +399,8 @@ Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md]
 | `DELETE /api/settings/unknown` | writes | Removes the keys of the settings file no setting has (an earlier or later version's), globally and in machines' entries. |
 | `GET /api/keybindings` | – | Commands, default keys per platform, user rules, bindings in effect, conflicts, the user's `level`. |
 | `PUT /api/keybindings` | writes | Replaces the user's rules. |
+| `GET /api/web-apps` | – | UI-side Web Apps and Profile definitions (`{version: 1, apps, profiles, rev}`); desktop client only (`404` for browsers). |
+| `PUT /api/web-apps` | writes | Replaces UI-side Web Apps and Profile definitions (`max 64 apps`, `max 64 profiles`, `safeWebUrl`, stored in `web-apps.json` mode `0600`); desktop client only (`404` for browsers), audited as `webapps.set` without logging URLs, broadcasts `{t: "webApps", rev}` to desktop windows. |
 | `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "goroutines" (the event loop's active resources), "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
 | `/` | – | The web UI (`/licenses.md`: its bundle's notices); other paths get the app shell, except unknown `/api/…` paths (404). |
 
@@ -459,10 +461,11 @@ Plugin routes answer `404 plugin_disabled` while their plugin is off; changes ar
 | `GET /api/m/{id}/p/git/{read}` | – | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos` (the repositories below `?dir=`, found by their `.git` without running git: `&depth=` 1–4, default 3, `&limit=` ≤ 512, default 256, `&hidden=1` searches dot directories; at most 4000 directories looked at, `truncated` when a bound stopped it). |
 | `POST /api/m/{id}/p/git/summaries` | – | Git read with a JSON body `{"repos": [...]}` (≤ 64 top levels): each repository's branch, ahead, behind and counts of staged, unstaged, untracked and conflicted files from a status without ignored files, or its `error` code; three at a time, 20 s for all. |
 | `POST /api/m/{id}/p/git/{change}` | writes | Git changes (JSON ≤ 5 MiB): `stage`, `unstage`, `applyPatch`, `discard`, `commit`, `checkout`, `branchCreate`, `branchDelete`, `branchRename`, `merge`, `rebase`, `abort`, `continue`, `cherryPick`, `revert`, `reset`, `tagCreate`, `tagDelete`, `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `fetch`, `pull`, `push`. |
-| `GET /api/p/browser/forwards` | – | Port forwards and whether this client can use them ([32](features/32-browser-and-ports.md)). |
-| `POST /api/m/{id}/p/browser/forwards` | writes | Makes or reuses the forward of `{"port"}`; hub-host clients only, at most 32. |
-| `DELETE /api/m/{id}/p/browser/forwards/{port}` | writes | Stops a forward and its connections. |
-| `GET /api/m/{id}/p/browser/listening` | – | TCP ports the user's programs listen on. |
+| `GET /api/p/browser/forwards` | – | Port forwards (`mode`, optional `label`, `rev`) and whether this client can use them ([32](features/32-browser-and-ports.md)). |
+| `POST /api/m/{id}/p/browser/forwards` | writes | Makes or reuses the forward of `{"port", "local"?, "label"?, "mode"?}`; hub-host clients only (`403 forward_local_only`), at most 32. |
+| `PUT /api/m/{id}/p/browser/forwards/{port}` | writes | Creates or updates a forward (`{"local"?, "label"?, "mode"?}`); strict local rebind fails `409 port_in_use` while preserving the existing forward; hub-host clients only (`403 forward_local_only`), audited as `browser.forward_set` without logging raw labels. |
+| `DELETE /api/m/{id}/p/browser/forwards/{port}` | writes | Stops a forward and its connections, broadcasting `{t: "forwards", rev, stopped}`. |
+| `GET /api/m/{id}/p/browser/listening` | – | TCP ports the user's programs listen on; `?probe=1` adds detected `protocol` (`http`, `https`, `other`, `unknown`) cached for 30 s (`unknown` on older nodes without `probe`). |
 | `GET /api/m/{id}/p/monitor/metrics` | – | Live CPU, memory, GPU, network and disk figures ([34](features/34-system-monitor.md)). |
 | `GET /api/m/{id}/p/monitor/processes` | – | The machine's process table. |
 | `POST /api/m/{id}/p/monitor/signal` | writes | Sends an allowlisted signal (`{"pid", "signal"}`, default `TERM`); `pid` > 1. |
@@ -665,6 +668,7 @@ On the hub host, in the data directory of the hub's namespace (`--node-instance`
 | --- | --- |
 | `settings.json` | Settings; hand-editable, reread within two seconds, unknown entries kept. |
 | `keybindings.json` | Keybinding rules; hand-editable, reread within two seconds. |
+| `web-apps.json` | UI-side Web Apps and Profile definitions (`{"version": 1, "apps": [{id, name, url, profile?}], "profiles": [{id, name, color}]}`, 0600, at most 64 apps and 64 profiles; desktop app only, reread within two seconds). |
 | `hub-<host>[-<id>].lock` | Held by the namespace's hub on this host while it runs (an exclusive SQLite lock, which the system drops when the hub ends), so a second hub of the namespace there does not start. |
 | `machines.json` | `{"version": 1, "machines": [{id, label, kind, target, enabled}], "order": [ids]}`: SSH machines, the local machine once changed, and the order. Read when the hub starts, written from the first change; unknown fields kept. A change over a file edited on disk meanwhile is refused (`409 machines_changed`) and the edit is taken at the next start; a file that is no machines file is left alone, the hub starting without its machines. |
 | `vault.json` | Variable vault, values encrypted under a key derived from the passphrase ([30](features/30-variable-vault.md)). Read when the store opens; the hub keeps its unlock in memory; a write over a file changed on disk meanwhile (edited, restored from a backup) is refused (`409 vault_changed`) and the file is taken at the next start. |
