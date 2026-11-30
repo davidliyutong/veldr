@@ -14,12 +14,13 @@
 import type { AttachOptions, Display, StreamHandler } from '../term/connection';
 import { CORE_ENDED, TermError } from '../term/protocol';
 import { retryDelay } from '../lib/retry';
-import { displayColors, type Appearance } from '../appearance';
+import { displayColors, sameAppearanceVisual, type Appearance } from '../appearance';
 import { isCjkText } from '../terminal/fonts';
 import { loadVt, type Vt } from './module';
 import { Terminal, WIDE_HEAD, newFrame, type Frame, type Row } from './terminal';
 import { createRenderer, replaceCanvas, lookOf, hexColor, type Cells, type Look, type Overlay, type Renderer } from './renderer';
-import { measureCell, type Metrics } from './atlas';
+import { measureCell, sameMetrics, type Metrics } from './atlas';
+import { slotTrackerFor } from './slotTracker';
 import { keyInput, isMac, modsOf, mouseButton, textInput, wheelLines } from './input';
 import { forgetProgramClipboard, programClipboard, programClipboardCopied, programCopied, userInput, userRelease } from './clipboard';
 import { findResult, useFind } from './find';
@@ -197,6 +198,9 @@ export interface PaneOptions {
   onAttached?(): void;
   /** The terminal's last size reported by the machine's core, if known. */
   remoteSize?(): { cols: number; rows: number } | undefined;
+  /** True for modal/overlay terminals (e.g. AuthDialog) that render on their
+   * own 2D canvas rather than through the window's background shared WebGL2 canvas. */
+  standalone?: boolean;
 }
 
 const overPopover = (target: EventTarget | null | undefined) => !!(target as Element | null)?.closest?.('.math-popover');
@@ -272,11 +276,20 @@ export class TermPane {
   /** Output bytes written but not yet acknowledged. */
   private unacked = 0;
   private raf?: number;
+  private cancelDraw?: () => void;
+  private findRaf?: number;
+  private findPendingSelect = false;
   private disposed = false;
   private focused = false;
   private blinkOn = true;
   /** Where the cursor was last drawn (cursorMoved). */
-  private cursorAt = '';
+  private cursorX = -1;
+  private cursorY = -1;
+  private cursorVis = false;
+  private cursorBlink = false;
+  private lastTaLeft = '';
+  private lastTaTop = '';
+  private lastTaHeight = '';
   private blinkTimer?: number;
   private held = false;
   private heldSince = 0;
@@ -295,8 +308,12 @@ export class TermPane {
   private composing = false;
   private readonly preedit: HTMLDivElement;
   private readonly ro: ResizeObserver;
+  private readonly offWinResize: () => void;
   private dprQuery?: MediaQueryList;
   private dpr = 1;
+  private lastPxW = 0;
+  private lastPxH = 0;
+  private lastMeasureDpr = 0;
   private grid = { cols: 0, rows: 0 };
   /** The grid last sent to the core on the current attach/stream. */
   private sentGrid = { cols: 0, rows: 0 };
@@ -344,16 +361,20 @@ export class TermPane {
   private program?: number;
   private streamProgram?: number;
   private endedProgram?: number;
-  private lastBar = '';
+  private lastBarTotal = -1;
+  private lastBarOffset = -1;
+  private lastBarLen = -1;
   private readonly measureCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-  /** Rendering with Canvas 2D was asked for (no WebGL2, or the context was lost). */
+  /** Rendering with Canvas 2D was asked for (no WebGL2, standalone modal, or unrecoverable context loss). */
   private preferCanvas = false;
+  /** True when this pane lazily created its own fallback 2D <canvas>. */
+  private ownCanvas = false;
   /** Ends the pane's event listeners. */
   private readonly listeners = new AbortController();
 
   constructor(
     private readonly host: HTMLElement,
-    private canvas: HTMLCanvasElement,
+    private canvas: HTMLCanvasElement | null,
     private readonly textarea: HTMLTextAreaElement,
     private readonly o: PaneOptions,
     appearance: Appearance,
@@ -364,9 +385,10 @@ export class TermPane {
     host.appendChild(this.preedit);
     const mc = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(8, 8) : document.createElement('canvas');
     this.measureCtx = mc.getContext('2d') as CanvasRenderingContext2D;
-    this.preferCanvas = /(?:^|[?&])renderer=canvas(?:&|$)/.test(location.search);
+    this.preferCanvas = !!o.standalone || /(?:^|[?&])renderer=canvas(?:&|$)/.test(location.search);
     this.ro = new ResizeObserver(() => this.measureSize());
     this.ro.observe(host);
+    this.offWinResize = slotTrackerFor(host.ownerDocument ?? document).onWindowResize(() => this.measureSize());
     this.offConnection = o.onConnection((up) => {
       if (!up) return;
       // The connection or the machine's terminals are back: a new round
@@ -394,7 +416,44 @@ export class TermPane {
 
   // ---- appearance and size ----
 
-  setAppearance(a: Appearance) {
+  private ensureCanvas(): HTMLCanvasElement {
+    if (this.canvas) {
+      if (!this.canvas.isConnected) this.host.prepend(this.canvas);
+      return this.canvas;
+    }
+    const doc = this.host.ownerDocument ?? document;
+    const c = doc.createElement('canvas');
+    c.className = 'term-canvas';
+    this.host.prepend(c);
+    this.canvas = c;
+    this.ownCanvas = true;
+    return c;
+  }
+
+  private removeOwnCanvas() {
+    if (!this.ownCanvas || !this.canvas) return;
+    this.canvas.remove();
+    this.canvas = null;
+    this.ownCanvas = false;
+  }
+
+  /** Updates scrollback limit without flushing the glyph atlas or redrawing. */
+  setScrollback(lines: number) {
+    this.term?.setScrollback(lines);
+  }
+
+  /** Updates macOS Option-as-Meta key handling without redrawing. */
+  setOptionIsMeta(on: boolean) {
+    if (this.appearance.optionIsMeta === on) return;
+    this.appearance = { ...this.appearance, optionIsMeta: on };
+  }
+
+  setAppearance(a: Appearance, opts?: { forceMetrics?: boolean }) {
+    const forceMetrics = !!opts?.forceMetrics;
+    if (this.renderer && !forceMetrics && sameAppearanceVisual(this.appearance, a)) {
+      this.appearance = a;
+      return;
+    }
     this.appearance = a;
     this.look = lookOf(a.colors.selection, a.colors.background, a.cursorWidth, a.backgroundAlpha);
     if (!this.vt) return;
@@ -409,23 +468,43 @@ export class TermPane {
       this.dpr = dpr;
       this.watchDpr();
     }
-    this.metrics = measureCell(this.measureCtx, a, dpr);
-    // A see-through background needs a canvas with an alpha channel, which
-    // is fixed when its context is made: another canvas, another renderer.
+    const nextMetrics = measureCell(this.measureCtx, a, dpr);
+    const metricsChanged = forceMetrics || !sameMetrics(this.metrics, nextMetrics);
+    this.metrics = nextMetrics;
+    // Canvas 2D fixes its alpha channel at context creation; shared WebGL2
+    // always carries an alpha channel and switches opacity without recreation.
     const translucent = a.backgroundAlpha < 1;
-    if (this.renderer && this.renderer.translucent !== translucent) {
+    if (this.renderer && !this.renderer.shared && this.renderer.translucent !== translucent) {
       this.renderer.dispose();
       this.renderer = undefined;
-      this.canvas = replaceCanvas(this.canvas);
+      if (this.canvas) this.canvas = replaceCanvas(this.canvas);
     }
+    let created = false;
     if (!this.renderer) {
-      this.renderer = createRenderer(this.canvas, this.preferCanvas ? 'canvas' : 'webgl', translucent);
+      this.renderer = createRenderer(
+        this.preferCanvas ? this.ensureCanvas() : this.canvas,
+        this.preferCanvas ? 'canvas' : 'webgl',
+        translucent,
+        {
+          host: this.host,
+          ensureCanvas: () => this.ensureCanvas(),
+        },
+      );
+      if (this.renderer.shared) this.removeOwnCanvas();
+      this.renderer.onContextEvents?.(
+        () => this.redrawNow(),
+        () => this.fallbackToCanvas(),
+      );
       this.o.onRenderer?.(this.renderer.kind);
+      created = true;
     }
-    this.renderer.setMetrics(this.metrics);
-    this.o.onCell?.(this.metrics.cw / dpr, this.metrics.ch / dpr);
+    if (created || metricsChanged) {
+      if (forceMetrics && !created) this.renderer.invalidateAtlas?.();
+      this.renderer.setMetrics(this.metrics);
+      this.o.onCell?.(this.metrics.cw / dpr, this.metrics.ch / dpr);
+    }
     if (this.term) this.configure(this.term);
-    this.measureSize();
+    this.measureSize(created || metricsChanged);
     this.renderer.invalidate();
     this.schedule();
   }
@@ -479,28 +558,39 @@ export class TermPane {
   }
 
   private onDprChange = () => {
-    if ((window.devicePixelRatio || 1) !== this.dpr) this.setAppearance(this.appearance);
+    if ((window.devicePixelRatio || 1) !== this.dpr) this.setAppearance(this.appearance, { forceMetrics: true });
   };
 
   /** The grid that fits the pane; a new one resizes the terminal and the program's. */
-  private measureSize() {
+  private measureSize(force = false) {
     const m = this.metrics;
     if (this.disposed || this.hidden || !m || !this.renderer) return;
     // A zoom changes the pixel ratio and the pane's size at once; the size
     // may be seen first. The cells are measured again for the new ratio
     // (setAppearance measures the size after them), so text stays sharp.
-    if ((window.devicePixelRatio || 1) !== this.dpr) return this.setAppearance(this.appearance);
+    if ((window.devicePixelRatio || 1) !== this.dpr) return this.setAppearance(this.appearance, { forceMetrics: true });
     const w = Math.round(this.host.clientWidth * this.dpr);
     const h = Math.round(this.host.clientHeight * this.dpr);
     if (w <= 0 || h <= 0) {
       this.collapsed = true;
+      this.lastPxW = 0;
+      this.lastPxH = 0;
       return;
     }
     const wasCollapsed = this.collapsed;
     this.collapsed = false;
+    // Deduplicate overlapping ResizeObserver and window.resize notifications.
+    if (!force && !wasCollapsed && this.term && w === this.lastPxW && h === this.lastPxH && this.dpr === this.lastMeasureDpr) {
+      return;
+    }
+    this.lastPxW = w;
+    this.lastPxH = h;
+    this.lastMeasureDpr = this.dpr;
     this.renderer.resize(w, h);
-    this.canvas.style.width = `${w / this.dpr}px`;
-    this.canvas.style.height = `${h / this.dpr}px`;
+    if (!this.renderer.shared && this.canvas) {
+      this.canvas.style.width = `${w / this.dpr}px`;
+      this.canvas.style.height = `${h / this.dpr}px`;
+    }
     const cols = Math.max(2, Math.floor(w / m.cw));
     const rows = Math.max(1, Math.floor(h / m.ch));
     const changed = cols !== this.grid.cols || rows !== this.grid.rows;
@@ -520,7 +610,9 @@ export class TermPane {
       this.attachTimer = undefined;
       this.attach();
     }
-    this.schedule();
+    // In shared WebGL2 mode, a sub-cell resize that keeps cols/rows unchanged
+    // already triggered recompositing via renderer.resize() without redrawing glyphs.
+    if (changed || wasCollapsed || force || !this.renderer.shared) this.schedule();
   }
 
   private sendResize(stream: number, cols: number, rows: number) {
@@ -585,7 +677,10 @@ export class TermPane {
     this.configure(term);
     this.term = term;
     this.frame = newFrame(this.grid.cols, this.grid.rows);
-    this.cursorAt = '';
+    this.cursorX = -1;
+    this.cursorY = -1;
+    this.cursorVis = false;
+    this.cursorBlink = false;
     this.startBlink();
     this.renderer?.invalidate();
     window.clearTimeout(this.paintTimer);
@@ -622,7 +717,14 @@ export class TermPane {
             if (this.term !== term) return;
             term.write(data);
             this.unacked += data.length;
-            if (!this.painting) return this.schedule();
+            if (!this.painting) {
+              // Kept-alive hidden terminals immediately return credit without scheduling a rAF.
+              if (this.hidden) {
+                this.ack();
+                return;
+              }
+              return this.schedule();
+            }
             const limit = ensurePaintLimit();
             // Credit is returned at once: the rest of the paint waits for it.
             this.ack();
@@ -635,7 +737,7 @@ export class TermPane {
           resized: (cols, rows) => {
             if (this.term !== term) return;
             term.resize(cols, rows);
-            this.schedule();
+            if (!this.hidden) this.schedule();
           },
           closed: (reason, exitCode) => {
             if (this.term !== term) return;
@@ -882,24 +984,38 @@ export class TermPane {
 
   /** Shows the pane again, or keeps it while its tab is not shown: a kept
    * pane stays attached and its emulator takes the output, so it is shown
-   * as it was left, but it draws nothing, keeps the size it had and gives
-   * up what it draws with (a WebGL context, of which a page has few, and
-   * its glyphs' texture), made again when it is shown. A kept pane that
-   * was never attached does not attach while kept. */
+   * as it was left, but it draws nothing, keeps the size it had and releases
+   * its GPU resources (offscreen FBO in shared WebGL2 mode, or 2D canvas
+   * fallback). A kept pane that was never attached does not attach while kept. */
   setShown(shown: boolean) {
     if (this.hidden === !shown || this.disposed) return;
     this.hidden = !shown;
     this.startBlink();
-    if (shown) return this.setAppearance(this.appearance);
+    if (shown) {
+      this.lastPxW = 0;
+      this.lastPxH = 0;
+      this.setAppearance(this.appearance);
+      if (this.findQuery && this.term && !this.term.findComplete()) this.scheduleFindTick();
+      return;
+    }
+    this.cancelScheduledDraw();
+    this.cancelFindRaf();
     this.cancelHoldTimer();
     this.hideMath();
+    this.ack();
     if (this.renderer) {
+      const wasShared = !!this.renderer.shared;
       this.renderer.dispose();
       this.renderer = undefined;
-      // A canvas keeps the context it gave up: the next renderer gets a new one.
-      this.canvas = replaceCanvas(this.canvas);
-      // No pixels are held for it meanwhile; shown again, it is sized anew.
-      this.canvas.width = this.canvas.height = 0;
+      if (!wasShared) {
+        if (this.ownCanvas) {
+          this.removeOwnCanvas();
+        } else if (this.canvas) {
+          // A caller-owned canvas keeps the context it gave up: replace it for next time.
+          this.canvas = replaceCanvas(this.canvas);
+          this.canvas.width = this.canvas.height = 0;
+        }
+      }
     }
   }
 
@@ -910,9 +1026,31 @@ export class TermPane {
 
   // ---- drawing ----
 
+  private cancelScheduledDraw() {
+    if (this.raf !== undefined) {
+      cancelAnimationFrame(this.raf);
+      this.raf = undefined;
+    }
+    if (this.cancelDraw) {
+      this.cancelDraw();
+      this.cancelDraw = undefined;
+    }
+  }
+
   private schedule() {
-    if (this.raf !== undefined || this.disposed) return;
-    if (!this.hidden && !this.painting && this.renderer && this.waitForHold()) return;
+    if (this.raf !== undefined || this.cancelDraw || this.disposed) return;
+    if (this.hidden) {
+      this.ack();
+      return;
+    }
+    if (!this.painting && this.renderer && this.waitForHold()) return;
+    if (this.renderer?.scheduleFrame) {
+      this.cancelDraw = this.renderer.scheduleFrame(() => {
+        this.cancelDraw = undefined;
+        this.draw();
+      });
+      return;
+    }
     this.raf = requestAnimationFrame(() => {
       this.raf = undefined;
       this.draw();
@@ -937,6 +1075,23 @@ export class TermPane {
     return true;
   }
 
+  private fallbackToCanvas() {
+    if (this.disposed || this.preferCanvas) return;
+    this.cancelScheduledDraw();
+    this.renderer?.dispose();
+    this.preferCanvas = true;
+    this.renderer = undefined;
+    if (!this.ownCanvas && this.canvas) this.canvas = replaceCanvas(this.canvas);
+    this.setAppearance(this.appearance, { forceMetrics: true });
+  }
+
+  /** Synchronously redraws the full screen into the current renderer (used on WebGL context restore). */
+  private redrawNow() {
+    if (this.disposed || this.hidden || this.painting || !this.term || !this.renderer) return;
+    this.renderer.invalidate();
+    this.draw();
+  }
+
   private draw() {
     const term = this.term;
     if (!term) return;
@@ -949,20 +1104,15 @@ export class TermPane {
     const changed = term.update(this.frame);
     this.cursorMoved();
     if (changed && useFind.getState().terminal === this.o.address && useFind.getState().m === this.o.m && this.findQuery) {
-      term.findRefresh();
-      this.matchesChanged();
+      const done = term.findFeed(4);
+      this.matchesChanged(false);
+      if (!done) this.scheduleFindTick();
     }
-    this.overlay = { ...this.overlay, focused: this.focused, blinkOn: this.blinkOn };
+    this.overlay.focused = this.focused;
+    this.overlay.blinkOn = this.blinkOn;
     r.render(this.frame, this.look, this.overlay);
     if ('contextLost' in r && (r as { contextLost: boolean }).contextLost) {
-      // The GPU took the context away (a reset, or the browser's limit of
-      // contexts): draw with Canvas 2D from now on, on a canvas of its own,
-      // rather than take another context from a terminal that has one.
-      r.dispose();
-      this.preferCanvas = true;
-      this.renderer = undefined;
-      this.canvas = replaceCanvas(this.canvas);
-      this.setAppearance(this.appearance);
+      this.fallbackToCanvas();
     }
     this.ack();
     this.placeTextarea();
@@ -978,16 +1128,36 @@ export class TermPane {
   private reportScroll() {
     const bar = this.term?.scrollbar();
     if (!bar) return;
-    const key = `${bar.total} ${bar.offset} ${bar.len}`;
-    if (key === this.lastBar) return;
-    this.lastBar = key;
+    if (bar.total === this.lastBarTotal && bar.offset === this.lastBarOffset && bar.len === this.lastBarLen) return;
+    this.lastBarTotal = bar.total;
+    this.lastBarOffset = bar.offset;
+    this.lastBarLen = bar.len;
     this.o.onScroll?.(bar);
   }
 
-  /** Draws every row again (overlays changed). */
-  private redraw() {
-    this.renderer?.invalidate();
-    this.schedule();
+  /** Marks only rows touched by previous or next overlay cell spans dirty. */
+  private markCellsDirty(prev: Cells[] | undefined, next: Cells[] | undefined, schedule = true) {
+    const rows = this.frame.rows;
+    let marked = false;
+    if (prev) {
+      for (let i = 0; i < prev.length; i++) {
+        const y = prev[i].y;
+        if (y >= 0 && y < rows) {
+          this.frame.dirty.add(y);
+          marked = true;
+        }
+      }
+    }
+    if (next) {
+      for (let i = 0; i < next.length; i++) {
+        const y = next[i].y;
+        if (y >= 0 && y < rows) {
+          this.frame.dirty.add(y);
+          marked = true;
+        }
+      }
+    }
+    if (schedule && marked) this.schedule();
   }
 
   /** Keeps the hidden textarea at the cursor, where input methods show their candidates. */
@@ -995,9 +1165,21 @@ export class TermPane {
     const m = this.metrics;
     if (!m) return;
     const c = this.frame.cursor;
-    this.textarea.style.left = `${(c.x * m.cw) / this.dpr}px`;
-    this.textarea.style.top = `${(c.y * m.ch) / this.dpr}px`;
-    this.textarea.style.height = `${m.ch / this.dpr}px`;
+    const left = `${(c.x * m.cw) / this.dpr}px`;
+    const top = `${(c.y * m.ch) / this.dpr}px`;
+    const height = `${m.ch / this.dpr}px`;
+    if (left !== this.lastTaLeft) {
+      this.lastTaLeft = left;
+      this.textarea.style.left = left;
+    }
+    if (top !== this.lastTaTop) {
+      this.lastTaTop = top;
+      this.textarea.style.top = top;
+    }
+    if (height !== this.lastTaHeight) {
+      this.lastTaHeight = height;
+      this.textarea.style.height = height;
+    }
   }
 
   /** A blinking cursor stays lit while it moves, as in other terminals:
@@ -1005,9 +1187,11 @@ export class TermPane {
    * arrow key, or followed while typing, never goes dark. */
   private cursorMoved() {
     const c = this.frame.cursor;
-    const at = `${c.x} ${c.y} ${c.visible} ${c.blinking}`;
-    if (at === this.cursorAt) return;
-    this.cursorAt = at;
+    if (c.x === this.cursorX && c.y === this.cursorY && c.visible === this.cursorVis && c.blinking === this.cursorBlink) return;
+    this.cursorX = c.x;
+    this.cursorY = c.y;
+    this.cursorVis = c.visible;
+    this.cursorBlink = c.blinking;
     this.startBlink();
     this.frame.dirty.add(c.y);
   }
@@ -1093,12 +1277,7 @@ export class TermPane {
     window.addEventListener('mouseup', this.onMouseUp, { signal });
     window.addEventListener('keydown', this.onModifier, { signal });
     window.addEventListener('keyup', this.onModifier, { signal });
-    window.addEventListener('resize', this.onWindowResize, { signal });
   }
-
-  private onWindowResize = () => {
-    this.measureSize();
-  };
 
   private onKeyDown = (ev: KeyboardEvent) => {
     this.hideMath();
@@ -1114,10 +1293,10 @@ export class TermPane {
     // Consumed here: no keypress or input event follows.
     ev.preventDefault();
     forgetProgramClipboard();
-    // Typing ends a selection, as in Ghostty.
+    // Typing ends a selection, as in Ghostty (marks only affected rows dirty).
     if (term.hasSelection) {
       term.clearSelection();
-      this.frameAll();
+      this.schedule();
     }
     this.send(bytes);
   };
@@ -1244,7 +1423,7 @@ export class TermPane {
 
   /** The cell under a client position and the position in device pixels. */
   private cellAt(clientX: number, clientY: number) {
-    const r = this.canvas.getBoundingClientRect();
+    const r = this.host.getBoundingClientRect();
     const m = this.metrics ?? { cw: 8, ch: 16 };
     const px = (clientX - r.left) * this.dpr;
     const py = (clientY - r.top) * this.dpr;
@@ -1290,14 +1469,8 @@ export class TermPane {
     const cell = this.clampCell(c);
     term.selectPress(cell.col, cell.row, c.px, c.py, ev.timeStamp || performance.now());
     this.drag = { kind: 'select', x: ev.clientX, y: ev.clientY };
-    this.frameAll();
-  };
-
-  /** The selection changed: rows' highlights are read again. */
-  private frameAll() {
-    for (let y = 0; y < this.frame.rows; y++) this.frame.dirty.add(y);
     this.schedule();
-  }
+  };
 
   private onMouseMove = (ev: MouseEvent) => {
     const d = this.drag;
@@ -1313,7 +1486,7 @@ export class TermPane {
     d.y = ev.clientY;
     const cell = this.clampCell(c);
     term.selectDrag(cell.col, cell.row, c.px, c.py);
-    this.frameAll();
+    this.schedule();
     this.autoscroll();
   };
 
@@ -1333,7 +1506,7 @@ export class TermPane {
       const c = this.cellAt(d.x, d.y);
       const cell = this.clampCell(c);
       this.term.selectAutoscroll(cell.col, cell.row, c.px, c.py);
-      this.frameAll();
+      this.schedule();
       this.autoscroll();
     }, 50);
   }
@@ -1560,11 +1733,12 @@ export class TermPane {
     const c = this.cellAt(ev.clientX, ev.clientY);
     const next = ev.metaKey || ev.ctrlKey ? this.linkAt(c.col, c.row) : undefined;
     if (cellsKey(next?.cells) === cellsKey(this.hover?.cells)) return;
+    const prevHover = this.overlay.hover;
     this.hover = next;
     this.host.style.cursor = next ? 'pointer' : '';
     this.o.setTitle(next ? linkTitle(next.link) : '');
     this.overlay = { ...this.overlay, hover: next?.cells };
-    this.redraw();
+    this.markCellsDirty(prevHover, next?.cells);
   }
 
   /** Shows the formula under the pointer, rendered, once the pointer rests
@@ -1644,10 +1818,11 @@ export class TermPane {
 
   private setMath(m: ShownMath | undefined) {
     if (m === this.math) return;
+    const prevMath = this.overlay.math;
     this.math = m;
     this.o.onMath?.(m);
     this.overlay = { ...this.overlay, math: m?.cells };
-    this.redraw();
+    this.markCellsDirty(prevMath, m?.cells);
   }
 
   /** Typing, clicking and scrolling move on from a formula. */
@@ -1663,6 +1838,36 @@ export class TermPane {
 
   // ---- find ----
 
+  private cancelFindRaf() {
+    if (this.findRaf !== undefined) {
+      cancelAnimationFrame(this.findRaf);
+      this.findRaf = undefined;
+    }
+  }
+
+  private scheduleFindTick() {
+    if (this.findRaf !== undefined || this.disposed || this.hidden) return;
+    this.findRaf = requestAnimationFrame(() => {
+      this.findRaf = undefined;
+      this.stepFind();
+    });
+  }
+
+  /** Runs one time-bounded incremental search slice, continuing on rAF until complete. */
+  private stepFind() {
+    const term = this.term;
+    if (this.disposed || !term || !this.findQuery) return;
+    const done = term.findTick(4);
+    let stepped = false;
+    if (this.findPendingSelect && term.findState().total > 0) {
+      stepped = term.findStep(1);
+      this.findPendingSelect = false;
+    }
+    this.matchesChanged();
+    if (stepped) this.schedule();
+    if (!done && !this.hidden) this.scheduleFindTick();
+  }
+
   private findChanged(st: ReturnType<typeof useFind.getState>, prev: ReturnType<typeof useFind.getState>) {
     const term = this.term;
     const mine = st.m === this.o.m && st.terminal === this.o.address;
@@ -1670,36 +1875,48 @@ export class TermPane {
     if (!term) return;
     if (!mine) {
       if (was) {
+        this.cancelFindRaf();
+        this.findPendingSelect = false;
         this.findQuery = '';
-        term.find('');
+        term.findStart('');
         this.matchesChanged();
       }
       return;
     }
     if (st.query !== this.findQuery || !was) {
+      this.cancelFindRaf();
       this.findQuery = st.query;
-      term.find(st.query);
-      // The newest match is current.
-      if (st.query) term.findStep(1);
-      this.matchesChanged();
-      this.schedule();
+      term.findStart(st.query);
+      if (!st.query) {
+        this.findPendingSelect = false;
+        this.matchesChanged();
+      } else {
+        // Scan incrementally (4ms budget per frame); small buffers finish immediately.
+        this.findPendingSelect = true;
+        this.stepFind();
+      }
     } else if (st.stepSeq !== prev.stepSeq) {
-      term.findStep(st.step);
+      if (!term.findStep(st.step) && !term.findComplete()) {
+        term.findTick(8);
+        term.findStep(st.step);
+      }
+      this.findPendingSelect = false;
       this.matchesChanged();
       this.schedule();
     }
   }
 
-  private matchesChanged() {
+  private matchesChanged(schedule = true) {
     const term = this.term;
     if (!term) return;
+    const prevMatches = this.overlay.matches;
     const matches = this.findQuery ? term.findMatches() : [];
     const st = this.findQuery ? term.findState() : { total: 0, selected: undefined };
     const s = useFind.getState();
     if (s.m === this.o.m && s.terminal === this.o.address && (s.total !== st.total || s.selected !== st.selected))
       findResult(st.total, st.selected);
     this.overlay = { ...this.overlay, matches };
-    this.redraw();
+    this.markCellsDirty(prevMatches, matches, schedule);
   }
 
   // ---- teardown ----
@@ -1716,10 +1933,12 @@ export class TermPane {
     this.offFind();
     this.offPrelude();
     this.offProgram();
+    this.offWinResize();
     window.clearTimeout(this.preludeTimer);
     this.ro.disconnect();
     this.dprQuery?.removeEventListener('change', this.onDprChange);
-    if (this.raf !== undefined) cancelAnimationFrame(this.raf);
+    this.cancelScheduledDraw();
+    this.cancelFindRaf();
     this.cancelHoldTimer();
     window.clearInterval(this.blinkTimer);
     window.clearTimeout(this.mathTimer);
@@ -1730,6 +1949,7 @@ export class TermPane {
     this.preedit.remove();
     this.listeners.abort();
     this.renderer?.dispose();
+    this.removeOwnCanvas();
     this.term?.dispose();
     this.term = undefined;
   }
