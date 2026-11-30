@@ -167,7 +167,7 @@ describe('images', () => {
     await act(async () => void input.dispatchEvent(new Event('change', { bubbles: true })));
     await until(() => qa('.conv-attachment').length === 3);
     expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.alt)).toEqual(['shot.png', 'dropped.png', 'picked.png']);
-    expect(q<HTMLImageElement>('.conv-attachment img')!.src).toMatch(/^data:image\/png;base64,/);
+    expect(q<HTMLImageElement>('.conv-attachment img')!.src).toMatch(/^blob:/);
     await click(q(`[aria-label="${t('conversation.attach.remove', { name: 'dropped.png' })}"]`));
     expect(qa('.conv-attachment')).toHaveLength(2);
     await type('what is this?');
@@ -908,16 +908,15 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(s.cancelQueued).toHaveBeenCalledWith('q-img');
     expect(field().value).toBe('check screenshot');
     expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['src/a.ts']);
-    expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.src)).toEqual(['data:image/png;base64,AAAAAAAAAAA=']);
+    expect(qa<HTMLImageElement>('.conv-attachment img')).toHaveLength(1);
+    expect(qa<HTMLImageElement>('.conv-attachment img')[0].src).toMatch(/^blob:/);
 
     // Image-only queued message also restores without inserting empty newlines.
     await click(q('.conv-queued-item[data-message="q-img-only"] button[data-action="edit"]'));
     await settle();
     expect(field().value).toBe('check screenshot');
-    expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.src)).toEqual([
-      'data:image/jpeg;base64,BBBB',
-      'data:image/png;base64,AAAAAAAAAAA=',
-    ]);
+    expect(qa<HTMLImageElement>('.conv-attachment img')).toHaveLength(2);
+    expect(qa<HTMLImageElement>('.conv-attachment img').every((i) => i.src.startsWith('blob:'))).toBe(true);
 
     // Re-sending includes the restored images, file chip, and text.
     await key({ key: 'Enter' });
@@ -1464,6 +1463,63 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.alt)).toEqual(['peer.png']);
       peer.close();
     } finally {
+      clearDrafts();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('revokes attachment object URLs on remove and unmount, and throttles draft broadcast without base64', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+    const posted: unknown[] = [];
+    const channels = new Set<{ name: string; onmessage: ((ev: MessageEvent) => void) | null }>();
+    class FakeBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(readonly name: string) {
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        posted.push(data);
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) ch.onmessage?.({ data } as MessageEvent);
+        }
+      }
+      close() {
+        channels.delete(this);
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    try {
+      clearDrafts();
+      const s = new FakeSource('chat-throttle');
+      s.emit(info({ capabilities: caps({ images: true }) }));
+      await show(s);
+      await paste([png('a.png'), png('b.png')]);
+      await until(() => qa('.conv-attachment').length === 2);
+      const urls = qa<HTMLImageElement>('.conv-attachment img').map((i) => i.src);
+      expect(urls.every((u) => u.startsWith('blob:'))).toBe(true);
+
+      // Removing one attachment revokes its object URL immediately.
+      await click(q(`[aria-label="${t('conversation.attach.remove', { name: 'a.png' })}"]`));
+      expect(revokeSpy).toHaveBeenCalledWith(urls[0]);
+
+      // Rapid typing is throttled into one broadcast and never includes base64 image payloads.
+      posted.length = 0;
+      await type('one');
+      await type('one two');
+      await type('one two three');
+      expect(posted).toHaveLength(0);
+      await settle(300);
+      expect(posted).toHaveLength(1);
+      const msg = posted[0] as { type: string; draft: { text: string; attachments: unknown[] } };
+      expect(msg.type).toBe('draft');
+      expect(msg.draft.text).toBe('one two three');
+      expect(msg.draft.attachments).toEqual([]);
+
+      // Unmounting revokes the remaining attachment's object URL.
+      await act(async () => root.unmount());
+      expect(revokeSpy).toHaveBeenCalledWith(urls[1]);
+    } finally {
+      revokeSpy.mockRestore();
       clearDrafts();
       vi.unstubAllGlobals();
     }

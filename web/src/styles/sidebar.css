@@ -245,6 +245,7 @@ body.resizing .sidebar-resizer::after {
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .ms-connecting,
   .sidebar-switcher {
     animation: none;
   }

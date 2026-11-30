@@ -487,6 +487,11 @@
     transform: rotate(360deg);
   }
 }
+@media (prefers-reduced-motion: reduce) {
+  .chat-models-refresh .spin {
+    animation: none;
+  }
+}
 .chat-models-meta {
   display: flex;
   flex-wrap: wrap;

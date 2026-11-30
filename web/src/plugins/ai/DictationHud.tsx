@@ -6,7 +6,7 @@
 // connecting), where the text goes, the last two texts added (a terminal's
 // text to check and edit before Insert), then Pause (Enter) or Resume, AI
 // Polish of what the session added, Undo of the last sentence, and Done.
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, CircleAlert, FileCode, LoaderCircle, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
 import { t } from '../../i18n';
@@ -67,6 +67,18 @@ function StateLabel({ phase, flushing, autoPaused }: { phase: DictationPhase; fl
   );
 }
 
+/** Isolated audio-level bar so high-frequency rms updates never re-render
+ * DictationHud and animate via compositor-only scaleX transform. */
+const DictationMeter = memo(function DictationMeter() {
+  const rms = useDictation((s) => s.rms);
+  const scale = Math.max(0.06, Math.min(1, rms * 4.2));
+  return (
+    <span className="ai-dictation-meter" aria-hidden="true">
+      <span className="ai-dictation-meter-fill" style={{ transform: `scaleX(${scale.toFixed(3)})` }} />
+    </span>
+  );
+});
+
 export function DictationHud() {
   const phase = useDictation((s) => s.phase);
   const target = useDictation((s) => s.target);
@@ -77,7 +89,6 @@ export function DictationHud() {
   const polishing = useDictation((s) => s.polishing);
   const autoPaused = useDictation((s) => s.autoPaused);
   const canUndo = useDictation((s) => s.canUndo);
-  const rms = useDictation((s) => s.rms);
   const error = useDictation((s) => s.error);
   const { pause, resume, finish, cancel, setBuffer, insertBuffer, undo, polish } = useDictation.getState();
 
@@ -122,7 +133,6 @@ export function DictationHud() {
   if (!visible || typeof document === 'undefined') return null;
 
   const isLive = live(phase);
-  const levelPct = Math.min(100, Math.round(rms * 420));
   const body =
     phase === 'error' ? (
       <div className="ai-dictation-body">
@@ -166,11 +176,7 @@ export function DictationHud() {
       <div className={`ai-dictation-panel${isLive ? ' is-live' : ''}`} role="dialog" aria-label={t('ai.speech.hudTitle')}>
         <div className="ai-dictation-head">
           <StateLabel phase={phase} flushing={flushing} autoPaused={autoPaused} />
-          {phase === 'listening' && (
-            <span className="ai-dictation-meter" aria-hidden="true">
-              <span className="ai-dictation-meter-fill" style={{ width: `${Math.max(6, levelPct)}%` }} />
-            </span>
-          )}
+          {phase === 'listening' && <DictationMeter />}
           {(working > 0 || polishing) && (
             <span className="ai-dictation-state small muted">
               <LoaderCircle className="spin" aria-hidden />

@@ -39,15 +39,14 @@
   padding: 14px 18px 18px;
 }
 
-/* Older items outside the recent tail lay out lazily and keep their height as
-   placeholder; the recent tail lays out eagerly so opening or returning to a
-   chat snaps straight to its position without multi-frame scroll chasing. */
+/* Virtualized timeline: only viewport + overscan items mount; spacers hold the
+   vertical height of offscreen items above and below. */
 .conv-item {
   min-width: 0;
 }
-.conv-item:nth-last-child(n + 21) {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 2.5rem;
+.conv-spacer {
+  flex-shrink: 0;
+  pointer-events: none;
 }
 .conv-item + .conv-item {
   margin-top: 12px;

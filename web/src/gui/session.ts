@@ -67,6 +67,8 @@ export class GuiSession {
   private cleanup: (() => void)[] = [];
   private stats = new FrameStats(performance.now());
   private video?: VideoStream;
+  private lastVideoConfig?: VideoConfig;
+  private paused = false;
   private ctx = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
   private control = true;
 
@@ -83,6 +85,12 @@ export class GuiSession {
     this.stage.appendChild(this.base);
     host.appendChild(this.stage);
     this.listen(window, 'resize', () => this.fit());
+    if (typeof document !== 'undefined') {
+      const onVisibility = () => this.setPaused(document.hidden);
+      document.addEventListener('visibilitychange', onVisibility);
+      this.cleanup.push(() => document.removeEventListener('visibilitychange', onVisibility));
+      if (document.hidden) this.paused = true;
+    }
     // Closing this browser window closes the program window (the hub waits
     // briefly, so a reload keeps it). A keepalive request survives the page
     // going away and, unlike a body-less beacon, carries the page's Origin.
@@ -95,6 +103,24 @@ export class GuiSession {
       this.cleanup.push(() => clearInterval(timer));
     }
     void this.connect();
+  }
+
+  /** Pauses or resumes decoding and notifies the hub so machine-side video
+   * encoding stops while the browser tab or pane is hidden. */
+  setPaused(paused: boolean) {
+    if (this.disposed || this.paused === paused) return;
+    this.paused = paused;
+    if (paused) {
+      const old = this.video;
+      this.video = undefined;
+      this.drawing = this.drawing.then(() => old?.close());
+      this.send({ cmd: 'pause' });
+    } else {
+      if (this.lastVideoConfig && !this.video) {
+        this.video = new VideoStream(this.lastVideoConfig, () => this.send({ cmd: 'keyframe' }));
+      }
+      this.send({ cmd: 'resume' });
+    }
   }
 
   dispose() {
@@ -127,6 +153,7 @@ export class GuiSession {
     ws.onopen = () => {
       openedAt = performance.now();
       this.stats.reconnected();
+      if (this.paused) this.send({ cmd: 'pause' });
     };
     ws.onmessage = (e) => this.message(e);
     ws.onclose = () => {
@@ -228,6 +255,10 @@ export class GuiSession {
     const enc = dv.getUint8(16);
     const seq = dv.getUint32(17);
     this.stats.received(seq, buf.byteLength);
+    if (this.paused) {
+      this.send({ cmd: 'ack', seq });
+      return;
+    }
     if (enc === ENC_VIDEO || enc === ENC_VIDEO_KEY) {
       this.videoFrame(new Uint8Array(buf, FRAME_HEADER), enc === ENC_VIDEO_KEY, seq);
       return;
@@ -258,24 +289,41 @@ export class GuiSession {
     const old = this.video;
     // Frames of the old stream still queued are decoded with it.
     this.drawing = this.drawing.then(() => old?.close());
+    if (!c.codec) {
+      this.lastVideoConfig = undefined;
+      this.video = undefined;
+      return;
+    }
+    this.lastVideoConfig = c;
+    if (this.paused) {
+      this.video = undefined;
+      return;
+    }
     this.video = new VideoStream(c, () => this.send({ cmd: 'keyframe' }));
   }
 
   private videoFrame(data: Uint8Array, key: boolean, seq: number) {
     const v = this.video;
-    // In the order of arrival, like pictures, so a later picture is not
-    // drawn under an earlier video frame.
+    // Pipeline WebCodecs decoding with canvas drawing: start decoding as soon
+    // as the frame arrives (like createImageBitmap for pictures) and serialize
+    // only canvas drawImage + ack in arrival order.
+    const t0 = performance.now();
+    const decoded = v ? v.decode(data, key, seq).then((f) => ({ f, at: performance.now() })) : Promise.resolve({ f: undefined, at: t0 });
+    decoded.catch(() => ({ f: undefined, at: performance.now() }));
     this.drawing = this.drawing.then(async () => {
-      const t0 = performance.now();
-      const f = await v?.decode(data, key, seq);
-      const t1 = performance.now();
+      const { f, at } = await decoded;
       if (f) {
-        const { w, h } = this.size;
-        // The coded size is padded; the window is its top left part.
-        this.context(this.base)?.drawImage(f, 0, 0, w, h, 0, 0, w, h);
-        f.close();
-        this.stats.drawn(t1 - t0, performance.now() - t1);
-      } else if (v?.needKey) {
+        if (this.paused || this.disposed) {
+          f.close();
+        } else {
+          const t1 = performance.now();
+          const { w, h } = this.size;
+          // The coded size is padded; the window is its top left part.
+          this.context(this.base)?.drawImage(f, 0, 0, w, h, 0, 0, w, h);
+          f.close();
+          this.stats.drawn(at - t0, performance.now() - t1);
+        }
+      } else if (!this.paused && v?.needKey) {
         // Joined or fell behind mid-stream: the hub sends a key frame.
         this.send({ cmd: 'keyframe' });
       }

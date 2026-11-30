@@ -60,11 +60,9 @@ const isAttentionStatus = (s: AgentStatus | undefined): boolean => s === 'blocke
  * much they need the user; terminals before panes, panes before unopened
  * chats within the same status. Muted panes' unread/attention statuses
  * (blocked, done) are omitted. */
-export function attentionList(): AttentionItem[] {
-  const s = useStore.getState();
-  const tm = useTerms.getState().machines;
+export function attentionList(tm = useTerms.getState().machines, order = useStore.getState().order): AttentionItem[] {
   const out: AttentionItem[] = [];
-  for (const m of s.order) {
+  for (const m of order) {
     const layout = tm[m]?.layout;
     for (const r of Object.values(tm[m]?.terminals ?? {})) {
       const status = agentStatus(r);
@@ -74,7 +72,7 @@ export function attentionList(): AttentionItem[] {
       out.push({ m, terminal: r.address, record: r, status });
     }
   }
-  for (const m of s.order) {
+  for (const m of order) {
     const layout = tm[m]?.layout;
     for (const { key, view } of layout ? L.layoutViews(layout) : []) {
       const status = viewStatus(m, view);
@@ -83,7 +81,7 @@ export function attentionList(): AttentionItem[] {
       out.push({ m, terminal: key, view, status });
     }
   }
-  for (const m of s.order) {
+  for (const m of order) {
     for (const u of viewUnopened(m)) {
       out.push({ m, terminal: u.id, unopened: u, status: u.status });
     }
@@ -110,19 +108,22 @@ export function attentionTitle(i: AttentionItem): string {
 }
 
 /** The status of a pane: a terminal's agent's, a plugin's pane's. */
-export function paneStatus(m: string, leaf: L.Leaf): AgentStatus | undefined {
-  if (L.isTerminalLeaf(leaf)) return agentStatus(useTerms.getState().machines[m]?.terminals[leaf.terminal]);
+export function paneStatus(m: string, leaf: L.Leaf, records?: Record<string, TerminalRecord>): AgentStatus | undefined {
+  if (L.isTerminalLeaf(leaf)) {
+    const r = records ? records[leaf.terminal] : useTerms.getState().machines[m]?.terminals[leaf.terminal];
+    return agentStatus(r);
+  }
   return L.isPluginLeaf(leaf) ? viewStatus(m, leaf.view) : undefined;
 }
 
 /** The status a tab shows: the highest of its panes' (aggregate), suppressing
  * unread/attention statuses (blocked, done) when the tab or its workspace is
  * muted. */
-export function tabStatus(m: string, tab: L.Tab, muted = false): AgentStatus | undefined {
+export function tabStatus(m: string, tab: L.Tab, muted = false, records?: Record<string, TerminalRecord>): AgentStatus | undefined {
   const hideUnread = muted || !!tab.muted;
   return aggregate(
     L.leavesOf(tab.root).map((leaf) => {
-      const s = paneStatus(m, leaf);
+      const s = paneStatus(m, leaf, records);
       return hideUnread && isAttentionStatus(s) ? undefined : s;
     }),
   );
@@ -130,8 +131,8 @@ export function tabStatus(m: string, tab: L.Tab, muted = false): AgentStatus | u
 
 /** The status a workspace shows: the highest of its tabs', suppressing
  * unread/attention statuses from muted tabs or when the workspace is muted. */
-export function workspaceStatus(m: string, ws: L.Workspace): AgentStatus | undefined {
-  return aggregate(ws.tabs.map((tab) => tabStatus(m, tab, !!ws.muted)));
+export function workspaceStatus(m: string, ws: L.Workspace, records?: Record<string, TerminalRecord>): AgentStatus | undefined {
+  return aggregate(ws.tabs.map((tab) => tabStatus(m, tab, !!ws.muted, records)));
 }
 
 /** Each pane's share of its tab, from the split tree. */
@@ -1365,16 +1366,16 @@ export function workspaceTitle(m: string, ws: L.Workspace): string {
 
 /** A pane's title: a terminal's (terminalTitle), a VS Code pane's folder
  * name, a preview's file name. */
-export function paneTitle(m: string, leaf: L.Leaf | null, key: string): string {
+export function paneTitle(m: string, leaf: L.Leaf | null, key: string, records?: Record<string, TerminalRecord>): string {
   if (leaf && L.isCodeLeaf(leaf)) return L.folderName(leaf.code.folder, useStore.getState().machines[m]?.info?.home);
   if (leaf && L.isPreviewLeaf(leaf)) return leaf.preview.path.split('/').pop() || leaf.preview.path;
   if (leaf && L.isPluginLeaf(leaf)) return describeView(m, leaf.view).title;
-  return terminalTitle(terms.terminal(m, key), key);
+  return terminalTitle(records ? records[key] : terms.terminal(m, key), key);
 }
 
 /** A tab's name: its own, else its focused pane's title. */
-export function tabName(m: string, tab: L.Tab): string {
-  return tab.name || paneTitle(m, L.leafOf(tab.root, tab.focused), tab.focused);
+export function tabName(m: string, tab: L.Tab, records?: Record<string, TerminalRecord>): string {
+  return tab.name || paneTitle(m, L.leafOf(tab.root, tab.focused), tab.focused, records);
 }
 
 /** What a tab is called in its tab bar: its own name, else its position

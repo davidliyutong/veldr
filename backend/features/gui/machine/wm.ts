@@ -212,6 +212,8 @@ export class Client {
    * whose frames were dropped (sent in full again once its queue has
    * room), and per window the first frame that is for it. */
   readonly watched = new Map<number, string[]>();
+  /** Windows temporarily paused while hidden on the client side. */
+  readonly paused = new Set<number>();
   readonly stale = new Set<number>();
   readonly from = new Map<number, number>();
   control = false;
@@ -596,6 +598,7 @@ export class WindowManager {
     let codecs: string[] = [];
     let watched = false;
     for (const c of this.clients) {
+      if (c.paused.has(m.id)) continue;
       const cs = c.watched.get(m.id);
       if (!cs) continue;
       codecs = watched ? codecs.filter((k) => cs.includes(k)) : [...cs];
@@ -611,8 +614,8 @@ export class WindowManager {
    * it watches m, else the client attached longest that does. */
   private pacer(m: Win): Client | null {
     const c = this.controller();
-    if (c?.watched.has(m.id)) return c;
-    return this.clients.find((x) => x.watched.has(m.id)) ?? null;
+    if (c?.watched.has(m.id) && !c.paused.has(m.id)) return c;
+    return this.clients.find((x) => x.watched.has(m.id) && !x.paused.has(m.id)) ?? null;
   }
 
   /** Starts window m's flow anew when its pacer changed: what was on its
@@ -630,7 +633,7 @@ export class WindowManager {
   private resend(m: Win): void {
     let full = false;
     for (const c of this.clients) {
-      if (!c.stale.has(m.id) || c.q.length > QUEUE / 2) continue;
+      if (c.paused.has(m.id) || !c.stale.has(m.id) || c.q.length > QUEUE / 2) continue;
       if (!full) {
         full = true;
         m.keyWanted = true;
@@ -648,7 +651,7 @@ export class WindowManager {
     if (!m) return [];
     const out = [];
     for (const c of this.clients) {
-      if (!c.watched.has(w) || c.stale.has(w) || after(c.from.get(w) ?? 0, seq)) continue;
+      if (c.paused.has(w) || !c.watched.has(w) || c.stale.has(w) || after(c.from.get(w) ?? 0, seq)) continue;
       out.push({ c, pace: c === m.pacer });
     }
     return out;
@@ -703,6 +706,7 @@ export class WindowManager {
           this.stopVideo(m);
         }
         cl.watched.set(m.id, c.codecs ?? []);
+        cl.paused.delete(m.id);
         cl.stale.delete(m.id);
         cl.from.set(m.id, (m.seq + 1) >>> 0);
         this.watchersChanged(m);
@@ -711,8 +715,24 @@ export class WindowManager {
         return;
       case 'unwatch':
         cl.watched.delete(m.id);
+        cl.paused.delete(m.id);
         cl.stale.delete(m.id);
         this.watchersChanged(m);
+        return;
+      case 'pause':
+        if (cl.watched.has(m.id)) {
+          cl.paused.add(m.id);
+          this.watchersChanged(m);
+        }
+        return;
+      case 'resume':
+        if (cl.paused.delete(m.id) && cl.watched.has(m.id)) {
+          cl.stale.delete(m.id);
+          cl.from.set(m.id, (m.seq + 1) >>> 0);
+          this.watchersChanged(m);
+          m.keyWanted = true;
+          this.refresh(m);
+        }
         return;
       case 'codecs':
         if (cl.watched.has(m.id)) {

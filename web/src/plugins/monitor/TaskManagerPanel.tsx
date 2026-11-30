@@ -79,14 +79,14 @@ export function TaskManagerPanel() {
 
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollElRef = useRef<HTMLDivElement | null>(null);
-  const scrollView = useScrollView(420);
+  const scrollView = useScrollView(420, ROW_HEIGHT);
 
   const bindScroll = useCallback(
     (el: HTMLDivElement | null) => {
       scrollElRef.current = el;
       scrollView.ref(el);
     },
-    [scrollView],
+    [scrollView.ref],
   );
 
   // Reset collapse & selection state when switching machines.

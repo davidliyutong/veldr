@@ -3,17 +3,20 @@
 // lazy shells so rail icons, menus, settings navigation and pane titles render
 // synchronously without pulling Monaco, charts, syntax highlighters or feature
 // panels into the initial JS entry bundle.
-import { createElement, lazy } from 'react';
+import { lazy } from 'react';
 import {
   Activity,
+  BotMessageSquare,
   FileDiff,
   FilePen,
   Files,
+  Gauge,
   GitBranch,
   GitGraph,
   Globe,
   History,
   KeyRound,
+  MessagesSquare,
   Sparkles,
   StickyNote,
   TextSearch,
@@ -28,10 +31,7 @@ import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
 import { guiPlugin } from './gui';
 import { vscodePlugin } from './vscode';
-import { usagePlugin } from './usage';
 import { agentsPlugin } from './agents';
-import { makeChatPlugin } from './chat/plugin';
-import { useChats } from './chat/state';
 import { vaultMessage } from './vault/api';
 // The AI providers' registry: its settings page and messages (always on).
 import '../ai';
@@ -190,6 +190,23 @@ const monitorPlugin = lazyPlugin(
   () => import('./monitor').then((m) => m.monitorPlugin),
 );
 
+const usagePlugin = lazyPlugin(
+  {
+    id: 'usage',
+    title: 'usage.title',
+    description: 'usage.description',
+    icon: Gauge,
+    settings: { section: 'usage', hasLayout: true, controlKeys: ['usage.prices'] },
+    panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, command: 'view.panel.usage' }],
+    statusWidgets: [
+      { id: 'usage.session', title: 'usage.session.title' },
+      { id: 'usage', title: 'usage.title' },
+    ],
+    receivesMessages: true,
+  },
+  () => import('./usage').then((m) => m.usagePlugin),
+);
+
 const vaultPlugin = lazyPlugin(
   {
     id: 'vault',
@@ -204,19 +221,30 @@ const vaultPlugin = lazyPlugin(
   () => import('./vault').then((m) => m.vaultPlugin),
 );
 
-const LazyChatUsageItem = lazy(() => import('./chat/UsageItem').then((m) => ({ default: m.ChatUsageItem })));
-function ChatUsageGate() {
-  const hasLive = useChats((s) => Object.keys(s.live).length > 0);
-  return hasLive ? createElement(LazyChatUsageItem) : null;
-}
-
-const chatPlugin = makeChatPlugin({
-  ChatPane: lazy(() => import('./chat/ChatPane').then((m) => ({ default: m.ChatPane }))),
-  ChatsPanel: lazy(() => import('./chat/ChatsPanel').then((m) => ({ default: m.ChatsPanel }))),
-  ChatSettingsLayout: lazy(() => import('./chat/SettingsPage').then((m) => ({ default: m.ChatSettingsPage }))),
-  ChatSettingsExtra: lazy(() => import('./chat/SettingsExtra').then((m) => ({ default: m.ChatSettingsExtra }))),
-  ChatUsageItem: ChatUsageGate,
-});
+const chatPlugin = lazyPlugin(
+  {
+    id: 'chat',
+    title: 'chat.title',
+    description: 'chat.description',
+    icon: BotMessageSquare,
+    settings: { section: 'chat', hasLayout: true, hasExtra: true },
+    panels: [{ id: 'chat', title: 'chat.panel.chats', icon: MessagesSquare }],
+    paneViews: {
+      chat: {
+        icon: BotMessageSquare,
+        title: (_m, v) => (typeof v.title === 'string' && v.title ? v.title.slice(0, 500) : t('chat.pane')),
+      },
+    },
+    commands: {
+      'chat.new': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+    },
+    statusWidgets: [{ id: 'chat.usage', title: 'chat.usage.title' }],
+    hasBackgroundStatus: true,
+    hasWorkspaceCreated: true,
+    receivesMessages: true,
+  },
+  () => import('./chat/entry').then((m) => m.chatPlugin),
+);
 
 const historyPlugin = lazyPlugin(
   {

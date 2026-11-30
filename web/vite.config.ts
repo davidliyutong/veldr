@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
-import react from '@vitejs/plugin-react';
+import react, { reactCompilerPreset } from '@vitejs/plugin-react';
+import babel from '@rolldown/plugin-babel';
 import { APP_NAME } from './src/brand';
 
 const hub = process.env.VELDR_HUB ?? 'http://127.0.0.1:7780';
@@ -140,8 +142,42 @@ function preloadWasm(): Plugin {
   };
 }
 
+// Browser builds load only the active locale chunk dynamically (src/i18n/browser.ts),
+// while desktop/Node and Vitest keep the synchronous src/i18n/index.ts entry.
+function dynamicLocale(): Plugin {
+  const entry = fileURLToPath(new URL('./src/i18n/index.ts', import.meta.url));
+  const browser = fileURLToPath(new URL('./src/i18n/browser.ts', import.meta.url));
+  return {
+    name: 'dynamic-locale',
+    enforce: 'pre',
+    async resolveId(source, importer, options) {
+      if (process.env.VITEST) return null;
+      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+      if (resolved?.id === entry) return browser;
+      return null;
+    },
+  };
+}
+
+// React Compiler pilot scoped to the Search plugin (auto-memoizes components,
+// handlers, and JSX without manual React.memo / useCallback). Runs in both
+// browser builds and Vitest so render-count tests verify compiled output.
+const compilerPreset = reactCompilerPreset();
+const reactCompilerPilot = babel({
+  include: /[\\/]src[\\/]plugins[\\/]search[\\/].*\.(?:ts|tsx)$/,
+  presets: [
+    {
+      ...compilerPreset,
+      rolldown: {
+        ...compilerPreset.rolldown,
+        applyToEnvironmentHook: (env) => env.config.consumer === 'client' || Boolean(process.env.VITEST),
+      },
+    },
+  ],
+});
+
 export default defineConfig({
-  plugins: [react(), brand(), bundledLicenses(), katexWoff2(), monacoWithoutMaps(), preloadWasm()],
+  plugins: [dynamicLocale(), react(), reactCompilerPilot, brand(), bundledLicenses(), katexWoff2(), monacoWithoutMaps(), preloadWasm()],
   worker: { plugins: () => [monacoWithoutMaps()] },
   build: {
     outDir: 'dist',

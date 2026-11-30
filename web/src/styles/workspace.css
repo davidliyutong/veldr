@@ -273,15 +273,21 @@
   flex-direction: column;
   box-sizing: border-box;
   padding: 0 1px 1px 0;
+  contain: layout style paint;
 }
 .tab-panes.alone .pane {
   padding: 0;
 }
-/* A terminal kept while another tab is shown (keptPanes.ts): mounted and
-   attached, not seen and not in the pointer's way. */
+/* A terminal or pane kept while another tab is shown (keptPanes.ts): mounted
+   and attached, skipped by layout/paint via content-visibility and out of the
+   pointer's way. Animations inside hidden/kept panes pause. */
 .pane.kept {
-  visibility: hidden;
+  content-visibility: hidden;
   pointer-events: none;
+}
+.pane.kept *,
+.tab-panes[hidden] * {
+  animation-play-state: paused !important;
 }
 .pane > .pane-header {
   border-top: 2px solid transparent;
@@ -304,11 +310,13 @@
   z-index: 4;
 }
 .split-handle.h {
+  left: var(--split-pos);
   width: 7px;
   margin-left: -4px;
   cursor: col-resize;
 }
 .split-handle.v {
+  top: var(--split-pos);
   height: 7px;
   margin-top: -4px;
   cursor: row-resize;

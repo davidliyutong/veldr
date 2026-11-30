@@ -13,6 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
 
 import { SettingsPage } from '../components/SettingsPage';
+import { ensurePluginLoaded } from '../plugins/registry';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
@@ -69,6 +70,7 @@ describe('the AI usage settings page', () => {
   const says = (p: string) => [...providerRow(p).querySelectorAll('span:not(.ai-logo):not(.provider-row-text)')].map((s) => s.textContent);
 
   const open = async (view: { page?: string; row?: string }, values = state(), viewOnly = false) => {
+    await ensurePluginLoaded('usage');
     useSettings.setState({
       loaded: true,
       viewOnly,

@@ -4,7 +4,7 @@
 import { applyConfigCapabilities, canOperate } from './access';
 import { currentAppearance } from './appearance';
 import { storage } from './brand';
-import { setLocale } from './i18n';
+import { loadLocale } from './i18n';
 import { loadKeybindings } from './keybindings';
 import { getPrefs } from './prefs';
 import { loadSettings } from './settings';
@@ -60,12 +60,17 @@ export function startBootstrap(opts: { preloadFont?: boolean } = {}): BootstrapL
   if (loads) return loads;
   const guessedWeight = cachedFontWeight();
   if (opts.preloadFont) void loadTermFont(guessedWeight);
-  const settings = loadSettings().then((ok) => {
+  // Preload the browser-detected locale in parallel with /api/settings so only
+  // the active language bundle is fetched on startup.
+  const initialLocale = loadLocale('auto');
+  const settings = loadSettings().then(async (ok) => {
     if (ok) {
-      setLocale(getPrefs().locale);
+      await loadLocale(getPrefs().locale);
       const actualWeight = currentAppearance().fontWeight;
       rememberFontWeight(actualWeight);
       if (opts.preloadFont && actualWeight !== guessedWeight) void loadTermFont(actualWeight);
+    } else {
+      await initialLocale;
     }
     return ok;
   });
@@ -82,9 +87,9 @@ export async function retryFailedBootstrap(boot: BootstrapLoads): Promise<void> 
   const retries: Promise<unknown>[] = [];
   if (!settingsOk) {
     retries.push(
-      loadSettings().then((ok) => {
+      loadSettings().then(async (ok) => {
         if (ok) {
-          setLocale(getPrefs().locale);
+          await loadLocale(getPrefs().locale);
           rememberFontWeight(currentAppearance().fontWeight);
         }
       }),

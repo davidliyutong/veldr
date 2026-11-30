@@ -528,7 +528,7 @@ describe('the chat pane', () => {
       })),
     );
     await tick();
-    await act(async () => root.render(createElement(Workspace, { m: 'm' })));
+    await act(async () => root.render(createElement(Workspace)));
     await tick();
     const tabs = qa('.tab[role="tab"]');
     expect(tabs).toHaveLength(2);

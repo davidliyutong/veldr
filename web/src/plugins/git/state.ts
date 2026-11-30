@@ -585,6 +585,23 @@ export function useRepo(m: string | undefined, root: string | undefined): RepoSt
   return useGit((s) => (m && root ? s.repos[repoKey(m, root)] : undefined));
 }
 
+/** Narrow subscription to a repository's displayed branch name (or 7-char HEAD
+ * sha when detached), ignoring working-tree status and `readAt` poll updates. */
+export function useRepoBranch(m: string | undefined, root: string | undefined): string | undefined {
+  useEffect(() => {
+    if (!m || !root) return;
+    return watchRepo(m, root);
+  }, [m, root]);
+  return useGit((s) => {
+    if (!m || !root) return undefined;
+    const r = s.repos[repoKey(m, root)];
+    const b = r?.status?.branch ?? r?.info?.branch;
+    if (b) return b;
+    const head = r?.status?.head ?? r?.info?.head;
+    return head ? head.slice(0, 7) : undefined;
+  });
+}
+
 /**
  * Runs a change and reads the repository again; a failure is a toast
  * (auth_required suggests a terminal). Resolves with whether it worked.

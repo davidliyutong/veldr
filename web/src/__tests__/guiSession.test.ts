@@ -58,4 +58,94 @@ describe('a viewed program window', () => {
     expect(roles).toEqual([false, true]);
     s.dispose();
   });
+
+  it('pauses on visibilitychange hidden and resumes when visible again', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+    await new Promise((r) => setTimeout(r, 0));
+    const ws = FakeWS.last;
+
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ws.sent.at(-1)).toEqual({ cmd: 'pause' });
+
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ws.sent.at(-1)).toEqual({ cmd: 'resume' });
+
+    s.dispose();
+  });
+
+  it('pipelines video frame decode ahead of canvas draw while preserving ack order', async () => {
+    const decodeStarted: number[] = [];
+    const resolvers = new Map<number, (f: { timestamp: number; close(): void }) => void>();
+    const drawn: number[] = [];
+    const realDecoder = globalThis.VideoDecoder;
+    const realChunk = globalThis.EncodedVideoChunk;
+    const realGetContext = HTMLCanvasElement.prototype.getContext;
+    class FakeDecoder {
+      private output: (f: { timestamp: number; close(): void }) => void;
+      constructor(init: { output(f: { timestamp: number; close(): void }): void }) {
+        this.output = init.output;
+      }
+      configure() {}
+      decode(chunk: { timestamp: number }) {
+        decodeStarted.push(chunk.timestamp);
+        resolvers.set(chunk.timestamp, (f) => this.output(f));
+      }
+      close() {}
+    }
+    class FakeChunk {
+      readonly timestamp: number;
+      constructor(init: { timestamp: number }) {
+        this.timestamp = init.timestamp;
+      }
+    }
+    globalThis.VideoDecoder = FakeDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = FakeChunk as unknown as typeof EncodedVideoChunk;
+    HTMLCanvasElement.prototype.getContext = (() => ({
+      drawImage: (f: { timestamp: number }) => drawn.push(f.timestamp),
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    try {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+      await new Promise((r) => setTimeout(r, 0));
+      const ws = FakeWS.last;
+      ws.event({ ev: 'window', window: { id: 7, title: 'app', w: 320, h: 240 } });
+      ws.event({ ev: 'video', video: { window: 7, codec: 'vp8', encoder: 'libvpx', w: 320, h: 240 } });
+
+      const makeFrame = (seq: number, key: boolean) => {
+        const buf = new ArrayBuffer(25);
+        const dv = new DataView(buf);
+        dv.setUint32(0, 7);
+        dv.setUint32(4, 7);
+        dv.setUint8(16, key ? 4 : 3);
+        dv.setUint32(17, seq);
+        return buf;
+      };
+
+      // Deliver frame 1 and frame 2 back-to-back before frame 1 finishes decoding.
+      ws.onmessage?.({ data: makeFrame(1, true) as unknown as string });
+      ws.onmessage?.({ data: makeFrame(2, false) as unknown as string });
+      // Frame 2 must have started decoding immediately (pipelined) before frame 1 drew.
+      expect(decodeStarted).toEqual([1, 2]);
+      expect(drawn).toEqual([]);
+
+      // Even if frame 2 decodes first, draw & ack strictly preserve arrival order [1, 2].
+      resolvers.get(2)!({ timestamp: 2, close() {} });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(drawn).toEqual([]);
+      resolvers.get(1)!({ timestamp: 1, close() {} });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(drawn).toEqual([1, 2]);
+      expect(ws.sent.filter((c) => c.cmd === 'ack').map((c) => c.seq)).toEqual([1, 2]);
+      s.dispose();
+    } finally {
+      globalThis.VideoDecoder = realDecoder;
+      globalThis.EncodedVideoChunk = realChunk;
+      HTMLCanvasElement.prototype.getContext = realGetContext;
+    }
+  });
 });

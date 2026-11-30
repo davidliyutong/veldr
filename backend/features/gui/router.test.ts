@@ -326,4 +326,33 @@ describe('routing', () => {
     t.r.attach(9, late.v);
     expect(late.rec.events).toEqual(['window', 'cursor', 'role']);
   });
+
+  test('pause stops machine capture when last active viewer hides and resumes cleanly', () => {
+    const t = attached();
+    const a = recorder(['avc1', 'vp8']);
+    const b = recorder(['vp8']);
+    t.r.attach(7, a.v);
+    expect(t.next()).toEqual({ cmd: 'watch', id: 7, codecs: ['avc1', 'vp8'] });
+    t.r.attach(7, b.v);
+    expect(t.next()).toEqual({ cmd: 'refresh', id: 7, codecs: ['vp8'] });
+
+    // Pausing b leaves a active and upgrades codecs to a's full list.
+    t.r.command(7, b.v, { cmd: 'pause', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'codecs', id: 7, codecs: ['avc1', 'vp8'] });
+    t.r.frame(frame(1));
+    expect(a.rec.frames).toEqual([1]);
+    expect(b.rec.frames).toEqual([]);
+
+    // Pausing a (the last active viewer) sends unwatch so the machine stops encoding.
+    t.r.command(7, a.v, { cmd: 'pause', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'unwatch', id: 7 });
+
+    // Resuming a re-watches with a's codecs.
+    t.r.command(7, a.v, { cmd: 'resume', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'watch', id: 7, codecs: ['avc1', 'vp8'] });
+
+    // Resuming b while a is active triggers refresh with shared codecs.
+    t.r.command(7, b.v, { cmd: 'resume', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'refresh', id: 7, codecs: ['vp8'] });
+  });
 });

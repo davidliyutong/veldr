@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, memo, Suspense, useEffect, useState } from 'react';
 import { Check, CircleAlert, TriangleAlert } from 'lucide-react';
 import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
@@ -33,7 +33,7 @@ import './components/settings/accessRegister';
 import { followSettingsFile } from './settingsFile';
 import { applyKeybindings, loadKeybindings, useKeys } from './keybindings';
 import { t } from './i18n';
-import { initNotifications, notifyAgent, updateBadge } from './notify';
+import { initNotifications, notifyAgent } from './notify';
 import { shortPath, terminalTitle } from './lib/machine';
 import * as L from './term/layout';
 import { useGui } from './gui/state';
@@ -120,7 +120,6 @@ function followTerms() {
       noteFocusedTerminal(m!, layout);
       noteFocused();
     }
-    updateBadge();
   });
   return () => {
     offStore();
@@ -155,7 +154,6 @@ export function App() {
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => {
         useStore.getState().upsertMachine(st);
-        updateBadge();
       },
       onAgent: (m, data, sound) => notifyAgent(m, data, sound),
       onConnection: (c) => {
@@ -357,7 +355,7 @@ const BUILTIN_STATUS_WIDGETS = [
   { id: 'app.commandPalette', title: 'command.app.commandPalette' },
 ] as const;
 
-export function StatusBar({ connected, chord }: { connected: boolean; chord: boolean }) {
+export const StatusBar = memo(function StatusBar({ connected, chord }: { connected: boolean; chord: boolean }) {
   const viewOnly = useStore((s) => s.viewOnly);
   const hiddenList = useStore((s) => s.hiddenStatusWidgets);
   const hidden = new Set(hiddenList);
@@ -454,7 +452,7 @@ export function StatusBar({ connected, chord }: { connected: boolean; chord: boo
       {!hidden.has('app.commandPalette') && <StatusCommand widgetId="app.commandPalette" command="app.commandPalette" />}
     </footer>
   );
-}
+});
 
 /** A command the status bar offers: its name, and its key when it has one. */
 function StatusCommand({ widgetId, command }: { widgetId: string; command: string }) {

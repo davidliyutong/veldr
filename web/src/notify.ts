@@ -390,7 +390,8 @@ export function updateBadge(force = false) {
     for (const item of viewUnopened(id)) if (item.status === 'blocked') blocked++;
   }
   const n = badgeCount(blocked, getPrefs().notifyBadge);
-  document.title = n ? `(${n}) ${APP_NAME}` : APP_NAME;
+  const title = n ? `(${n}) ${APP_NAME}` : APP_NAME;
+  if (document.title !== title) document.title = title;
   if (!force && n === shown) return;
   shown = n;
   host().notifications.setBadgeCount(n);
@@ -399,23 +400,48 @@ export function updateBadge(force = false) {
   else nav.clearAppBadge?.().catch(() => {});
 }
 
+type TermsMachines = ReturnType<typeof useTerms.getState>['machines'];
+
+/** True only when a layout changed (muting/placing/closing) or a terminal
+ * entered or left the 'blocked' status — skips unrelated terminal churn. */
+function termsAffectBadge(next: TermsMachines, prev: TermsMachines): boolean {
+  if (next === prev) return false;
+  const ids = new Set([...Object.keys(next), ...Object.keys(prev)]);
+  for (const id of ids) {
+    const a = next[id];
+    const b = prev[id];
+    if (a === b) continue;
+    if (!a || !b || a.layout !== b.layout) return true;
+    const ta = a.terminals;
+    const tb = b.terminals;
+    if (ta === tb) continue;
+    const addrs = new Set([...Object.keys(ta), ...Object.keys(tb)]);
+    for (const addr of addrs) {
+      const ra = ta[addr];
+      const rb = tb[addr];
+      if (ra === rb) continue;
+      if ((!!ra && agentStatus(ra) === 'blocked') !== (!!rb && agentStatus(rb) === 'blocked')) return true;
+    }
+  }
+  return false;
+}
+
 if (isMainWindowPage()) {
   // Turning the badge off clears it at once, turning it on shows the count.
   usePrefs.subscribe((st, prev) => {
     if (st.prefs.notifyBadge !== prev.prefs.notifyBadge) updateBadge();
   });
 
-  // Layout changes (including toggling mute on a workspace or tab) and terminal
-  // or machine updates refresh the badge immediately.
+  // Refresh the badge only when a layout or a terminal's blocked state changed.
   useTerms.subscribe((st, prev) => {
-    if (st.machines !== prev.machines && typeof document !== 'undefined') updateBadge();
+    if (typeof document !== 'undefined' && termsAffectBadge(st.machines, prev.machines)) updateBadge();
   });
   useStore.subscribe((st, prev) => {
     if (st.order !== prev.order && typeof document !== 'undefined') updateBadge();
   });
 
-  // The plugins' panes change the count as terminals do (App.tsx updates it
-  // on theirs), and those the user looks at while done are seen (seen.ts).
+  // The plugins' panes change the count as terminals do, and those the user
+  // looks at while done are seen (seen.ts).
   onViewStatus(() => typeof document !== 'undefined' && updateBadge());
   followViewsSeen();
 }

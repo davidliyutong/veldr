@@ -186,7 +186,9 @@ export function FilesPanel() {
   const treeNotes = useTreeNotes((n) => n.notes);
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
-  const view = useScrollView();
+  // Rows are --h-row high, which scales with the UI font size.
+  const ROW_HEIGHT = useSize('row');
+  const view = useScrollView(0, ROW_HEIGHT);
   const typeahead = useMemo(() => new TypeAhead(), []);
 
   // The active editor file in the currently shown workspace/tab, if any.
@@ -245,8 +247,6 @@ export function FilesPanel() {
   // Whether its menus offer Reveal in Finder.
   useEffect(() => loadRevealable(m ?? undefined), [m]);
 
-  // Rows are --h-row high, which scales with the UI font size.
-  const ROW_HEIGHT = useSize('row');
   const rows = useMemo(
     () => treeRows(s),
     [s.m, s.root, s.dirs, s.expanded, s.hidden, s.filter, s.filterRegex, s.filterSearch, s.edit, s.exclude, s.sort],

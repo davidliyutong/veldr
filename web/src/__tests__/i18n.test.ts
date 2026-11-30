@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { detectLocale, t } from '../i18n';
+import * as browserI18n from '../i18n/browser';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
 
@@ -39,5 +40,19 @@ describe('i18n', () => {
         expect(en[k as keyof typeof en], k).toBe(mod.en[k]);
       }
     }
+  });
+  it('loads only the active locale dynamically in the browser runtime', async () => {
+    browserI18n.resetBrowserI18nForTests();
+    expect(browserI18n.loadedLocales()).toEqual([]);
+
+    await browserI18n.loadLocale('zh-CN');
+    expect(browserI18n.loadedLocales()).toEqual(['zh-CN']);
+    expect(browserI18n.t('settings.title')).toBe(zhCN['settings.title']);
+    expect(browserI18n.hasMessage('perf.rendering')).toBe(true);
+
+    browserI18n.resetBrowserI18nForTests();
+    await browserI18n.loadLocale('en');
+    expect(browserI18n.loadedLocales()).toEqual(['en']);
+    expect(browserI18n.t('settings.title')).toBe(en['settings.title']);
   });
 });

@@ -34,6 +34,12 @@ export function setLocale(setting: string) {
   locale = detectLocale(setting === 'auto' ? null : setting, browserLanguages());
   if (typeof document !== 'undefined') document.documentElement.lang = locale;
 }
+
+/** Async counterpart matching `i18n/browser.ts` for startup bootstrap. */
+export async function loadLocale(setting: string): Promise<Locale> {
+  setLocale(setting);
+  return locale;
+}
 setLocale('auto');
 
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {

@@ -51,27 +51,63 @@ export function revealTop(scrollTop: number, clientHeight: number, top: number, 
   return scrollTop;
 }
 
+function sameVisibleWindow(
+  prev: { top: number; height: number },
+  nextTop: number,
+  nextHeight: number,
+  rowHeight?: number,
+  overscan = OVERSCAN,
+): boolean {
+  if (prev.top === nextTop && prev.height === nextHeight) return true;
+  if (!rowHeight || rowHeight <= 0) return false;
+  if ((prev.height === 0) !== (nextHeight === 0)) return false;
+  const prevFirst = Math.max(0, Math.floor(prev.top / rowHeight) - overscan);
+  const nextFirst = Math.max(0, Math.floor(nextTop / rowHeight) - overscan);
+  if (prevFirst !== nextFirst) return false;
+  const prevLast = Math.ceil((prev.top + prev.height) / rowHeight) + overscan;
+  const nextLast = Math.ceil((nextTop + nextHeight) / rowHeight) + overscan;
+  return prevLast === nextLast;
+}
+
 /** An element's scroll position and height, followed (scrolls, resizes);
  * height is initialHeight (0, or what a caller draws for until then) until
- * it is measured (and in tests without layout). Give the element ref (a
- * callback: the element may come later than the component, or again as
- * another one, which starts at its own scroll position) and onScroll. */
-export function useScrollView(initialHeight = 0) {
+ * it is measured (and in tests without layout). When `rowHeight` is provided,
+ * React state updates only when the visible `[first, last)` row window changes.
+ * Give the element ref (a callback: the element may come later than the
+ * component, or again as another one, which starts at its own scroll position)
+ * and onScroll. */
+export function useScrollView(initialHeight = 0, rowHeight?: number, overscan = OVERSCAN) {
   const [view, setView] = useState({ top: 0, height: initialHeight });
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const observer = useRef<ResizeObserver | undefined>(undefined);
-  const ref = useCallback((el: HTMLElement | null) => {
-    observer.current?.disconnect();
-    observer.current = undefined;
-    if (!el) return;
-    setView((v) => (v.top === el.scrollTop ? v : { ...v, top: el.scrollTop }));
-    if (typeof ResizeObserver === 'undefined') return;
-    observer.current = new ResizeObserver(() => setView((v) => (v.height === el.clientHeight ? v : { ...v, height: el.clientHeight })));
-    observer.current.observe(el);
+  const cfgRef = useRef({ rowHeight, overscan });
+  cfgRef.current = { rowHeight, overscan };
+  const update = useCallback((nextTop: number, nextHeight: number) => {
+    const { rowHeight: rh, overscan: ov } = cfgRef.current;
+    if (sameVisibleWindow(viewRef.current, nextTop, nextHeight, rh, ov)) return;
+    const next = { top: nextTop, height: nextHeight };
+    viewRef.current = next;
+    setView(next);
   }, []);
+  const ref = useCallback(
+    (el: HTMLElement | null) => {
+      observer.current?.disconnect();
+      observer.current = undefined;
+      if (!el) return;
+      update(el.scrollTop, viewRef.current.height);
+      if (typeof ResizeObserver === 'undefined') return;
+      observer.current = new ResizeObserver(() => update(viewRef.current.top, el.clientHeight));
+      observer.current.observe(el);
+    },
+    [update],
+  );
   useEffect(() => () => observer.current?.disconnect(), []);
   const onScroll = useCallback(
-    (e: React.UIEvent<HTMLElement>) => setView({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight }),
-    [],
+    (e: React.UIEvent<HTMLElement>) => {
+      update(e.currentTarget.scrollTop, e.currentTarget.clientHeight);
+    },
+    [update],
   );
   return { ...view, ref, onScroll };
 }

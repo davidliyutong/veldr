@@ -329,6 +329,8 @@ describe('lazyPlugin', () => {
     await import('../plugins');
     expect(isPluginPending('files')).toBe(true);
     expect(isPluginPending('git')).toBe(true);
+    expect(isPluginPending('usage')).toBe(true);
+    expect(isPluginPending('chat')).toBe(true);
 
     await ensurePluginLoaded('files');
 
@@ -336,5 +338,9 @@ describe('lazyPlugin', () => {
     expect(isPluginPending('git')).toBe(false);
     expect(quickDiff()).toBeDefined();
     expect(allPlugins().find((p) => p.id === 'git')?.statusItems?.length).toBeGreaterThan(0);
+
+    await Promise.all([ensurePluginLoaded('usage'), ensurePluginLoaded('chat')]);
+    expect(isPluginPending('usage')).toBe(false);
+    expect(isPluginPending('chat')).toBe(false);
   });
 });

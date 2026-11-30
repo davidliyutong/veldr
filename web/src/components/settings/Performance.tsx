@@ -1,12 +1,24 @@
 // The settings' Performance page, below its settings: what the app uses
-// now (perf.ts), read every two seconds while the page is shown.
+// now (perf.ts), read every two seconds while the page is shown, along with
+// main-thread long-task and per-frame timing distributions.
 
-import { useEffect, useState } from 'react';
-import { gpuName, megabytes, percent, sample, type Usage } from '../../perf';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  formatMs,
+  gpuName,
+  megabytes,
+  percent,
+  renderMetrics,
+  resetPerfMetrics,
+  sample,
+  startFrameCollector,
+  type Usage,
+} from '../../perf';
 import { t, type MessageKey } from '../../i18n';
 import type { ProcessUsage } from '../../host';
 
 const EVERY_MS = 2000;
+const FIRST_FRAME_READ_MS = 500;
 
 /** Electron's kinds of process in words; another kind goes by its own name. */
 const kinds: Record<string, MessageKey> = {
@@ -26,24 +38,34 @@ export function Performance() {
   useEffect(() => {
     let live = true;
     let last: Usage | undefined;
+    const stopFrames = startFrameCollector();
     const read = () =>
       void sample(last).then((u) => {
         last = u;
         if (live) setUsage(u);
       });
     read();
+    const firstTick = window.setTimeout(read, FIRST_FRAME_READ_MS);
     const timer = window.setInterval(read, EVERY_MS);
     return () => {
       live = false;
+      stopFrames();
+      window.clearTimeout(firstTick);
       window.clearInterval(timer);
     };
   }, []);
+  const onReset = useCallback(() => {
+    resetPerfMetrics();
+    setUsage((prev) => (prev ? { ...prev, render: renderMetrics() } : prev));
+  }, []);
   if (!usage) return null;
-  const { page, hub, hubCpu, processes } = usage;
+  const { page, hub, hubCpu, processes, render } = usage;
+  const { longTasks, frames } = render;
   const gpu = gpuName();
   const none = '–';
   // Electron counts the processes together; the GPU's is the app's use of it.
   const total = processes?.reduce((a, p) => ({ cpu: a.cpu + p.cpu, memory: a.memory + p.memory }), { cpu: 0, memory: 0 });
+  const droppedPct = frames.count > 0 ? (frames.dropped / frames.count) * 100 : 0;
   return (
     <>
       <h4 className="settings-group">{t('perf.usage')}</h4>
@@ -101,6 +123,54 @@ export function Performance() {
             <dd>{megabytes(page.heap)}</dd>
           </>
         )}
+      </dl>
+      <div className="perf-heading">
+        <h4 className="settings-group">{t('perf.rendering')}</h4>
+        <button type="button" className="ghost sm" onClick={onReset}>
+          {t('perf.reset')}
+        </button>
+      </div>
+      <dl className="perf-facts" data-perf-rendering>
+        <dt>{t('perf.longTasks')}</dt>
+        <dd data-perf-longtasks>
+          {longTasks.count > 0
+            ? t('perf.longTasks.summary', {
+                count: longTasks.count,
+                total: formatMs(longTasks.totalMs),
+                max: formatMs(longTasks.maxMs),
+              })
+            : longTasks.supported
+              ? t('perf.longTasks.none')
+              : none}
+        </dd>
+        <dt>{t('perf.frames.timing')}</dt>
+        <dd data-perf-frames>
+          {frames.count > 0
+            ? t('perf.frames.percentiles', {
+                p50: formatMs(frames.p50Ms),
+                p95: formatMs(frames.p95Ms),
+                p99: formatMs(frames.p99Ms),
+                max: formatMs(frames.maxMs),
+              })
+            : none}
+        </dd>
+        <dt>{t('perf.frames.dropped')}</dt>
+        <dd data-perf-dropped>
+          {frames.count > 0
+            ? t('perf.frames.droppedSummary', { dropped: frames.dropped, total: frames.count, pct: percent(droppedPct) })
+            : none}
+        </dd>
+        <dt>{t('perf.frames.distribution')}</dt>
+        <dd data-perf-buckets>
+          {frames.count > 0
+            ? t('perf.frames.buckets', {
+                fast: frames.buckets.fast,
+                ok: frames.buckets.ok,
+                slow: frames.buckets.slow,
+                jank: frames.buckets.jank,
+              })
+            : none}
+        </dd>
       </dl>
     </>
   );

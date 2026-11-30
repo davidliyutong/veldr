@@ -80,6 +80,8 @@ export interface LazyPluginStub {
   /** Whether the plugin mounts non-widget background status items (e.g. modal
    * portals or approval prompts) that should load after first paint. */
   hasBackgroundStatus?: boolean;
+  /** Whether the plugin hooks workspaceCreated (loaded lazily when triggered). */
+  hasWorkspaceCreated?: boolean;
   /** Whether the plugin receives /ws plugin messages (buffered until loaded). */
   receivesMessages?: boolean;
   /** Optional lightweight synchronous message handler run before the full
@@ -273,6 +275,20 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(settings ? { settings } : {}),
     ...(statusItems.length ? { statusItems } : {}),
     ...(newTabItems ? { newTabItems } : {}),
+    ...(stub.hasWorkspaceCreated
+      ? {
+          workspaceCreated(m: string, ws: string) {
+            if (loaded) {
+              loaded.workspaceCreated?.(m, ws);
+              return;
+            }
+            void ensure().then(
+              (real) => real.workspaceCreated?.(m, ws),
+              (err) => reportLoadFailure(err, false),
+            );
+          },
+        }
+      : {}),
     ...(stub.onMessage
       ? {
           onMessage(m: string, data: unknown) {

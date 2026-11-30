@@ -17,7 +17,7 @@ import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PluginView } from '../../term/layout';
 import type { PaneViewProps } from '../api';
-import { useRepo, useReposOf } from '../git/state';
+import { useRepoBranch, useReposOf } from '../git/state';
 import { pluginOn, usePluginList } from '../registry';
 import { compactOptionsEnabled, failureText, fullAccessAllowed, rememberModel } from './api';
 import { stateLabel, useChatKind } from './ChatHeader';
@@ -63,13 +63,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const gitEnabled = useSettings((s) => !!gitPluginDef && pluginOn(gitPluginDef, s.values, s.client));
   const { roots: gitRoots } = useReposOf(gitEnabled && cwd ? m : undefined, gitEnabled && cwd ? cwd : undefined);
   const gitRoot = gitRoots?.[0];
-  const gitRepo = useRepo(gitEnabled ? m : undefined, gitRoot);
-  const branch = useMemo(() => {
-    const b = gitRepo?.status?.branch ?? gitRepo?.info?.branch;
-    if (b) return b;
-    const head = gitRepo?.status?.head ?? gitRepo?.info?.head;
-    return head ? head.slice(0, 7) : undefined;
-  }, [gitRepo?.status?.branch, gitRepo?.info?.branch, gitRepo?.status?.head, gitRepo?.info?.head]);
+  const branch = useRepoBranch(gitEnabled ? m : undefined, gitRoot);
   const state = live?.state ?? st?.state;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');
   const failed = !gone && live?.link === 'failed' ? live.linkError : undefined;
@@ -107,6 +101,13 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const onOpenChat = useCallback(
     (chatId: string, chatKind?: string) => {
       void openChat(m, chatId, chatKind ?? '', pane);
+    },
+    [m, pane],
+  );
+
+  const onOpenFile = useCallback(
+    (path: string, line?: number) => {
+      void actions.openPath(m, path, { line, from: pane });
     },
     [m, pane],
   );
@@ -160,7 +161,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             modelPicker={modelPicker}
             onFork={viewOnly ? undefined : onFork}
             onOpenChat={onOpenChat}
-            onOpenFile={(path, line) => void actions.openPath(m, path, { line, from: pane })}
+            onOpenFile={onOpenFile}
           />
         </div>
       )}

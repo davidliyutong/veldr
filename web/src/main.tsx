@@ -23,6 +23,9 @@ import { useFrames } from './codeFrames';
 import { actions } from './actions';
 import { guardImeKeys } from './ime';
 import { startBootstrap } from './bootstrap';
+import { initLongTaskObserver, pageUsage, renderMetrics, resetPerfMetrics, startFrameCollector } from './perf';
+
+initLongTaskObserver();
 
 // Debug handle for the browser console (also used by end-to-end tests).
 (window as unknown as Record<string, unknown>)[`__${APP_SLUG}`] = {
@@ -33,6 +36,12 @@ import { startBootstrap } from './bootstrap';
   gui: useGui,
   frames: useFrames,
   actions,
+  perf: {
+    snapshot: renderMetrics,
+    pageUsage,
+    reset: resetPerfMetrics,
+    startFrames: startFrameCollector,
+  },
 };
 
 initAppearance();

@@ -8,7 +8,7 @@
 // clicks, the context menu and drags (draggable, onDragStart, onDragOver,
 // onDrop), the style that places a windowed row.
 
-import type { HTMLAttributes, ReactNode } from 'react';
+import { memo, type HTMLAttributes, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Highlight } from '../Highlight';
 import type { MatchRange } from '../../lib/match';
@@ -52,7 +52,7 @@ export interface TreeRowProps extends Omit<HTMLAttributes<HTMLDivElement>, 'chil
   guides?: boolean;
 }
 
-export function TreeRow({
+export const TreeRow = memo(function TreeRow({
   depth,
   expanded,
   onToggle,
@@ -120,4 +120,4 @@ export function TreeRow({
       )}
     </div>
   );
-}
+});

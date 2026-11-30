@@ -49,6 +49,11 @@
   background: var(--warning);
   animation: pulse 1.2s infinite;
 }
+@media (prefers-reduced-motion: reduce) {
+  .conn.off::before {
+    animation: none;
+  }
+}
 .statusbar .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);

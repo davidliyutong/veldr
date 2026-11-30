@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { BellOff, ChevronDown, ChevronRight, Ellipsis, FolderPlus, KeyRound, ServerPlus, Settings } from 'lucide-react';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
+import type * as L from '../term/layout';
 import { useWorkspacePresets, workspacePresetNames } from '../state/workspacePresets';
 import { conn } from '../lib/conn';
 import {
@@ -154,7 +155,7 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
   }
 }
 
-export function Sidebar() {
+export const Sidebar = memo(function Sidebar() {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
   const viewOnly = useStore((s) => s.viewOnly);
@@ -248,7 +249,7 @@ export function Sidebar() {
       <SidebarResizer />
     </aside>
   );
-}
+});
 
 /** The row a swipe through the left sidebar picked (swipe.ts), marked until
  * it is shown. */
@@ -310,31 +311,51 @@ function keepScroll(top: number) {
   }, 150);
 }
 
-/** The sidebar's right edge: dragging it sets the width (kept per
- * browser), dragging it far left hides the sidebar, a double click gives
- * the default width back. */
-function SidebarResizer() {
-  const onPointerDown = (ev: React.PointerEvent) => {
+/** The sidebar's right edge: dragging it updates --sidebar-w directly with
+ * zero React renders, committing width (or hiding when dragged far left) on
+ * pointerup; a double click gives the default width back. */
+const SidebarResizer = memo(function SidebarResizer() {
+  const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
     const s = useStore.getState();
     const start = ev.clientX;
     const startW = s.sidebarWidth;
+    const appEl = ev.currentTarget.closest<HTMLElement>('.app');
+    let moved = false;
     document.body.classList.add('resizing');
-    const width = (e: PointerEvent) => startW + e.clientX - start;
-    const move = (e: PointerEvent) => useStore.getState().setSidebarWidth(width(e));
-    const up = (e: PointerEvent) => {
+    const rawWidth = (e: PointerEvent) => startW + e.clientX - start;
+    const clamp = (w: number) => Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, w)));
+    const move = (e: PointerEvent) => {
+      moved = true;
+      appEl?.style.setProperty('--sidebar-w', `${clamp(rawWidth(e))}px`);
+    };
+    const finish = (e: PointerEvent, commit: boolean) => {
       document.body.classList.remove('resizing');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      if (!moved) return;
+      if (!commit) {
+        appEl?.style.setProperty('--sidebar-w', `${startW}px`);
+        return;
+      }
       // Dropped well below the narrowest width: hidden, at the width it had.
-      if (width(e) < SIDEBAR_WIDTH.min - 60) {
+      if (rawWidth(e) < SIDEBAR_WIDTH.min - 60) {
+        appEl?.style.setProperty('--sidebar-w', `${startW}px`);
         useStore.getState().setSidebarWidth(startW);
         useStore.getState().toggleSidebar();
+        return;
       }
+      const nextW = clamp(rawWidth(e));
+      appEl?.style.setProperty('--sidebar-w', `${nextW}px`);
+      if (nextW !== startW) useStore.getState().setSidebarWidth(nextW);
     };
+    const up = (e: PointerEvent) => finish(e, true);
+    const cancel = (e: PointerEvent) => finish(e, false);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
   };
   return (
     <div
@@ -346,7 +367,7 @@ function SidebarResizer() {
       onDoubleClick={() => useStore.getState().setSidebarWidth(SIDEBAR_WIDTH.def)}
     />
   );
-}
+});
 
 /** The Agents section's keys: ↑ ↓ Home End move between the agents (one
  * stop of the Tab key), Enter or Space shows the agent's pane. */
@@ -361,16 +382,28 @@ function onInboxKey(e: React.KeyboardEvent<HTMLElement>) {
   rows[Math.max(0, Math.min(rows.length - 1, to))].focus();
 }
 
-function Inbox() {
-  // Recomputed on every change of the terminals and of the plugins' panes'
-  // statuses (a chat's); the lists are small.
-  useTerms((s) => s.machines);
+const Inbox = memo(function Inbox() {
+  const order = useStore((s) => s.order);
+  const machines = useStore((s) => s.machines);
+  // Narrow signature selector so unrelated terminal updates skip re-rendering Inbox.
+  useTerms((s) =>
+    attentionList(s.machines, order)
+      .map((i) => {
+        if (i.status === 'working') return `w:${i.m}:${i.terminal}`;
+        if (i.status !== 'blocked' && i.status !== 'done') return '';
+        const place = i.unopened ? '' : terminalPlace(i.m, i.terminal);
+        const dir = i.unopened
+          ? (i.unopened.directory ?? '')
+          : (paneDirectory(i.m, i.view ? { view: i.view } : { terminal: i.terminal }) ?? '');
+        return `${i.status}:${i.m}:${i.terminal}:${attentionName(i)}:${place}:${i.view ? '' : attentionTitle(i)}:${dir}`;
+      })
+      .join('\n'),
+  );
   useViewStatusOf(() =>
     attentionList()
       .map((i) => `${i.m} ${i.terminal} ${i.status} ${attentionName(i)}`)
       .join('\n'),
   );
-  const machines = useStore((s) => s.machines);
   const all = attentionList();
   const items = all.filter((i) => i.status === 'blocked' || i.status === 'done');
   const working = all.filter((i) => i.status === 'working').length;
@@ -438,14 +471,125 @@ function Inbox() {
       })}
     </div>
   );
-}
+});
 
 /** Why a machine is not connected, as its tooltip says it. */
 function machineProblem(m: MachineState): string {
   return [m.code && codeText(m.code), m.failure && failureText(m.failure), m.error].filter(Boolean).join('\n');
 }
 
-function MachineItem({ m }: { m: MachineState }) {
+const WorkspaceItem = memo(function WorkspaceItem({
+  m,
+  w,
+  index,
+  selected,
+  editing,
+  picked,
+  swipePicked,
+  viewOnly,
+  setRenaming,
+}: {
+  m: MachineState;
+  w: L.Workspace;
+  index: number;
+  selected: boolean;
+  editing: boolean;
+  picked: boolean;
+  swipePicked: boolean;
+  viewOnly: boolean;
+  setRenaming: ReturnType<typeof useStore.getState>['setRenaming'];
+}) {
+  const agg = useTerms((s) => workspaceStatus(m.id, w, s.machines[m.id]?.terminals));
+  useViewStatusOf(() => workspaceStatus(m.id, w) ?? '');
+  const name = useTerms(() => workspaceTitle(m.id, w));
+  const linkedPresetsLabel = useWorkspacePresets((s) => workspacePresetNames(m.id, w.id, s).join(', '));
+  // The row stays quiet: the tab count and linked presets are in the tooltip.
+  const about = [
+    name,
+    w.cwd && shortPath(w.cwd, m.info?.home),
+    w.tabs.length === 1 ? t('sidebar.oneTab') : t('sidebar.tabs', { n: w.tabs.length }),
+    linkedPresetsLabel && t('vault.workspace.presetsIndicator', { names: linkedPresetsLabel }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return (
+    <div
+      className={`ws-item ${selected ? 'selected' : ''} ${picked ? 'multi' : ''} ${swipePicked ? 'swipe-pick' : ''}`}
+      role="treeitem"
+      aria-level={2}
+      aria-selected={picked || selected}
+      aria-current={selected || undefined}
+      tabIndex={-1}
+      onMouseDown={keepFocus}
+      // A click shows it; with ⌘/Ctrl or Shift it selects instead.
+      onClick={(e) => {
+        if (editing || clickRow(e, workspacesOf(m.id), w.id, shownWorkspace(m.id))) return;
+        actions.selectWorkspace(m.id, w.id);
+      }}
+      onDoubleClick={(e) =>
+        !viewOnly &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !(e.target as HTMLElement).closest('button') &&
+        actions.startRename('workspace', m.id, w.id)
+      }
+      onPointerDown={(e) => {
+        if (e.button !== 0 || viewOnly || editing || (e.target as HTMLElement).closest('button, input')) return;
+        if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+        const scope = workspacesOf(m.id);
+        startWorkspaceDrag(e, { m: m.id, ws: w.id, label: name, block: inMulti(scope, w.id) ? selectedIds(scope) : undefined });
+      }}
+      onContextMenu={(e) => !editing && openMenu(e, workspaceMenuFor(m.id, w.id))}
+      title={viewOnly ? about : t('sidebar.workspaceHint', { label: about })}
+      data-ws-id={w.id}
+      data-m={m.id}
+      data-nav={`w:${m.id}:${w.id}`}
+      data-nav-parent={`m:${m.id}`}
+      data-nav-label={name}
+    >
+      <span className="ws-num">{index + 1}</span>
+      {editing ? (
+        <InlineEdit
+          value={name}
+          onDone={(v) => {
+            setRenaming(undefined);
+            // Emptied, it is named after its folder again.
+            if (v !== undefined && v !== name) actions.renameWorkspace(m.id, w.id, v);
+          }}
+        />
+      ) : (
+        <span className="ellipsis ws-name">{name}</span>
+      )}
+      {linkedPresetsLabel && (
+        <KeyRound className="ws-presets" aria-label={t('vault.workspace.presetsIndicator', { names: linkedPresetsLabel })} />
+      )}
+      {w.muted && <BellOff className="ws-muted" aria-label={t('workspace.muted')} />}
+      {agg && (
+        <span className="ws-meta">
+          <StatusDot status={agg} />
+        </span>
+      )}
+      {!viewOnly && !editing && (
+        <button
+          className="icon row-action"
+          title={t('sidebar.workspaceActions')}
+          aria-label={t('sidebar.workspaceActions')}
+          tabIndex={-1}
+          onClick={(e) => {
+            e.stopPropagation();
+            const r = e.currentTarget.getBoundingClientRect();
+            openMenu({ clientX: r.left, clientY: r.bottom, preventDefault() {}, stopPropagation() {} }, workspaceMenuFor(m.id, w.id));
+          }}
+        >
+          <Ellipsis />
+        </button>
+      )}
+    </div>
+  );
+});
+
+const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
   // Disabled machines start folded: their body only holds the Enable button
   // (also in the machine's menu). Disabling folds a machine and enabling
   // unfolds it; clicking the header toggles it in between.
@@ -463,14 +607,9 @@ function MachineItem({ m }: { m: MachineState }) {
   const renamingMachine = useStore((s) => s.renaming?.kind === 'machine' && s.renaming.m === m.id);
   const setRenaming = useStore((s) => s.setRenaming);
   const busy = useStore((s) => s.hcBusy[m.id] === true);
-  const mt = useTerms((s) => s.machines[m.id]);
-  const presetLinks = useWorkspacePresets((s) => s.links);
-  const presets = useWorkspacePresets((s) => s.presets);
-  const layout = mt?.layout;
-  // The workspaces' dots follow the plugins' panes' statuses too.
-  useViewStatusOf(() => layout?.workspaces.map((w) => workspaceStatus(m.id, w) ?? '').join());
-  const backend = mt?.backend;
-  const followed = terms.isSubscribed(m.id);
+  const layout = useTerms((s) => s.machines[m.id]?.layout);
+  const backend = useTerms((s) => s.machines[m.id]?.backend);
+  const followed = useTerms(() => terms.isSubscribed(m.id));
   const sel = useMulti((s) => s.sel);
   const machinePicked = selectedIds(MACHINES, sel).includes(m.id);
   const picked = new Set(selectedIds(workspacesOf(m.id), sel));
@@ -617,104 +756,20 @@ function MachineItem({ m }: { m: MachineState }) {
           {m.status === 'ready' && followed && !layout && backend?.phase !== 'error' && (
             <div className="muted small pad">{t('workspace.hcStarting', { machine: m.label })}</div>
           )}
-          {layout?.workspaces.map((w, i) => {
-            const agg = workspaceStatus(m.id, w);
-            const selected = selM === m.id && layout.selected === i;
-            const editing = renaming === w.id;
-            const name = workspaceTitle(m.id, w);
-            const linkedPresets = workspacePresetNames(m.id, w.id, { links: presetLinks, presets });
-            // The row stays quiet: the tab count and linked presets are in the tooltip.
-            const about = [
-              name,
-              w.cwd && shortPath(w.cwd, m.info?.home),
-              w.tabs.length === 1 ? t('sidebar.oneTab') : t('sidebar.tabs', { n: w.tabs.length }),
-              linkedPresets.length > 0 && t('vault.workspace.presetsIndicator', { names: linkedPresets.join(', ') }),
-            ]
-              .filter(Boolean)
-              .join(' · ');
-            return (
-              <div
-                key={w.id}
-                className={`ws-item ${selected ? 'selected' : ''} ${picked.has(w.id) ? 'multi' : ''} ${swipePick === workspaceKey(m.id, w.id) ? 'swipe-pick' : ''}`}
-                role="treeitem"
-                aria-level={2}
-                aria-selected={picked.has(w.id) || selected}
-                aria-current={selected || undefined}
-                tabIndex={-1}
-                onMouseDown={keepFocus}
-                // A click shows it; with ⌘/Ctrl or Shift it selects instead.
-                onClick={(e) => {
-                  if (editing || clickRow(e, workspacesOf(m.id), w.id, shownWorkspace(m.id))) return;
-                  actions.selectWorkspace(m.id, w.id);
-                }}
-                onDoubleClick={(e) =>
-                  !viewOnly &&
-                  !e.shiftKey &&
-                  !e.metaKey &&
-                  !e.ctrlKey &&
-                  !(e.target as HTMLElement).closest('button') &&
-                  actions.startRename('workspace', m.id, w.id)
-                }
-                onPointerDown={(e) => {
-                  if (e.button !== 0 || viewOnly || editing || (e.target as HTMLElement).closest('button, input')) return;
-                  if (e.shiftKey || e.metaKey || e.ctrlKey) return;
-                  const scope = workspacesOf(m.id);
-                  startWorkspaceDrag(e, { m: m.id, ws: w.id, label: name, block: inMulti(scope, w.id) ? selectedIds(scope) : undefined });
-                }}
-                onContextMenu={(e) => !editing && openMenu(e, workspaceMenuFor(m.id, w.id))}
-                title={viewOnly ? about : t('sidebar.workspaceHint', { label: about })}
-                data-ws-id={w.id}
-                data-m={m.id}
-                data-nav={`w:${m.id}:${w.id}`}
-                data-nav-parent={`m:${m.id}`}
-                data-nav-label={name}
-              >
-                <span className="ws-num">{i + 1}</span>
-                {editing ? (
-                  <InlineEdit
-                    value={name}
-                    onDone={(v) => {
-                      setRenaming(undefined);
-                      // Emptied, it is named after its folder again.
-                      if (v !== undefined && v !== name) actions.renameWorkspace(m.id, w.id, v);
-                    }}
-                  />
-                ) : (
-                  <span className="ellipsis ws-name">{name}</span>
-                )}
-                {linkedPresets.length > 0 && (
-                  <KeyRound
-                    className="ws-presets"
-                    aria-label={t('vault.workspace.presetsIndicator', { names: linkedPresets.join(', ') })}
-                  />
-                )}
-                {w.muted && <BellOff className="ws-muted" aria-label={t('workspace.muted')} />}
-                {agg && (
-                  <span className="ws-meta">
-                    <StatusDot status={agg} />
-                  </span>
-                )}
-                {!viewOnly && !editing && (
-                  <button
-                    className="icon row-action"
-                    title={t('sidebar.workspaceActions')}
-                    aria-label={t('sidebar.workspaceActions')}
-                    tabIndex={-1}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const r = e.currentTarget.getBoundingClientRect();
-                      openMenu(
-                        { clientX: r.left, clientY: r.bottom, preventDefault() {}, stopPropagation() {} },
-                        workspaceMenuFor(m.id, w.id),
-                      );
-                    }}
-                  >
-                    <Ellipsis />
-                  </button>
-                )}
-              </div>
-            );
-          })}
+          {layout?.workspaces.map((w, i) => (
+            <WorkspaceItem
+              key={w.id}
+              m={m}
+              w={w}
+              index={i}
+              selected={selM === m.id && layout.selected === i}
+              editing={renaming === w.id}
+              picked={picked.has(w.id)}
+              swipePicked={swipePick === workspaceKey(m.id, w.id)}
+              viewOnly={viewOnly}
+              setRenaming={setRenaming}
+            />
+          ))}
           {layout && !viewOnly && (
             <div
               className="ws-item add"
@@ -735,4 +790,4 @@ function MachineItem({ m }: { m: MachineState }) {
       )}
     </div>
   );
-}
+});

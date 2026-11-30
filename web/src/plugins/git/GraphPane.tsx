@@ -167,7 +167,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
   const [selected, setSelected] = useState<string>();
   const [compare, setCompare] = useState<string>();
   // Drawn for a view 600 high until the list is measured.
-  const scroll = useScrollView(600);
+  const scroll = useScrollView(600, ROW_H, 10);
   const [loadingMore, setLoadingMore] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   // The log follows the refs (HEAD, branches, tags, stashes), not the

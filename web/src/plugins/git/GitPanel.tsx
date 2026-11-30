@@ -407,7 +407,7 @@ function RepoView({
   const branch = status ? status.branch : info?.branch;
   const head = status ? status.head : info?.head;
   const busy = st?.busy;
-  const view = useScrollView();
+  const view = useScrollView(0, rowH);
   const [anchoredTop, setAnchoredTop] = useState<number>();
   const scrollView = useMemo(
     () => (anchoredTop !== undefined ? { top: anchoredTop, height: view.height } : view),

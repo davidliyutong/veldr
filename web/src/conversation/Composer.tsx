@@ -9,6 +9,7 @@
 //   details + click-to-compact) on the right.
 
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -50,6 +51,7 @@ import { t, type MessageKey } from '../i18n';
 import { Markdown } from '../markdown/Markdown';
 import {
   AttachError,
+  attachmentBlob,
   attachmentFromImage,
   fits,
   formatBytes,
@@ -130,10 +132,23 @@ const namedClearGen = new Map<string, number>();
 const MAX_DRAFTS = 200;
 const MAX_DRAFT_ATTACHMENT_BYTES = 64 << 20;
 
-type DraftListener = (draft: ComposerDraft | null, isReply: boolean) => void;
+const wireDraft = (d: ComposerDraft): ComposerDraft => ({
+  text: d.text,
+  // Omit base64 image payloads from BroadcastChannel draft sync to avoid cloning
+  // multi-megabyte strings on every keystroke.
+  attachments: [],
+  attachedFiles: d.attachedFiles.map((f) => ({ ...f })),
+  mentions: d.mentions.map((m) => ({ ...m })),
+});
+
+const DRAFT_BROADCAST_MS = 250;
+const draftBroadcastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+type DraftListener = (draft: ComposerDraft | null, isReply: boolean, omitAttachments?: boolean) => void;
 const draftListeners = new Map<string, Set<DraftListener>>();
 
-type DraftWireMsg = { type: 'draft'; id: string; draft: ComposerDraft | null; reply?: boolean } | { type: 'need'; id: string };
+type DraftWireMsg =
+  { type: 'draft'; id: string; draft: ComposerDraft | null; reply?: boolean; omitAttachments?: boolean } | { type: 'need'; id: string };
 
 let draftBc: BroadcastChannel | null | undefined;
 let draftBcName = '';
@@ -202,7 +217,13 @@ function getDraftChannel(): BroadcastChannel | null {
         const cur = namedDrafts.get(msg.id);
         if (cur && !isEmptyDraft(cur)) {
           try {
-            ch.postMessage({ type: 'draft', id: msg.id, draft: cloneDraft(cur), reply: true } satisfies DraftWireMsg);
+            ch.postMessage({
+              type: 'draft',
+              id: msg.id,
+              draft: wireDraft(cur),
+              reply: true,
+              omitAttachments: true,
+            } satisfies DraftWireMsg);
           } catch {
             // Ignore postMessage failures in restricted contexts.
           }
@@ -213,18 +234,25 @@ function getDraftChannel(): BroadcastChannel | null {
         const incoming = msg.draft === null ? null : sanitizeDraft(msg.draft);
         if (incoming === undefined) return;
         const isReply = msg.reply === true;
-        if (isReply) {
-          const existing = namedDrafts.get(msg.id);
-          if (existing && !isEmptyDraft(existing)) return;
+        const omitAttachments = msg.omitAttachments === true;
+        const existing = namedDrafts.get(msg.id);
+        if (isReply && existing && !isEmptyDraft(existing)) return;
+        if (incoming === null) {
+          namedDrafts.delete(msg.id);
+          bumpNamedClearGen(msg.id);
+          const subs = draftListeners.get(msg.id);
+          if (subs) for (const fn of subs) fn(null, isReply, false);
+          return;
         }
-        if (incoming === null || isEmptyDraft(incoming)) {
+        const merged: ComposerDraft = omitAttachments && existing ? { ...incoming, attachments: existing.attachments } : incoming;
+        if (isEmptyDraft(merged)) {
           namedDrafts.delete(msg.id);
           bumpNamedClearGen(msg.id);
         } else {
-          storeNamedDraft(msg.id, incoming);
+          storeNamedDraft(msg.id, merged);
         }
         const subs = draftListeners.get(msg.id);
-        if (subs) for (const fn of subs) fn(incoming && !isEmptyDraft(incoming) ? cloneDraft(incoming) : null, isReply);
+        if (subs) for (const fn of subs) fn(isEmptyDraft(merged) ? null : cloneDraft(merged), isReply, omitAttachments);
       }
     };
     draftBc = ch;
@@ -244,6 +272,21 @@ function broadcastDraft(msg: DraftWireMsg) {
   } catch {
     // Ignore postMessage errors (e.g. closed channel).
   }
+}
+
+function scheduleDraftBroadcast(id: string) {
+  const prev = draftBroadcastTimers.get(id);
+  if (prev !== undefined) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    draftBroadcastTimers.delete(id);
+    const cur = namedDrafts.get(id);
+    if (!cur || isEmptyDraft(cur)) {
+      broadcastDraft({ type: 'draft', id, draft: null });
+    } else {
+      broadcastDraft({ type: 'draft', id, draft: wireDraft(cur), omitAttachments: true });
+    }
+  }, DRAFT_BROADCAST_MS);
+  draftBroadcastTimers.set(id, timer);
 }
 
 function subscribeDraft(id: string, fn: DraftListener): () => void {
@@ -305,11 +348,23 @@ function keepDraft(s: ChatSource, draft: ComposerDraft, sync = true) {
   }
   if (empty) namedDrafts.delete(s.id);
   else storeNamedDraft(s.id, draft);
-  if (sync) broadcastDraft({ type: 'draft', id: s.id, draft: empty ? null : cloneDraft(draft) });
+  if (!sync) return;
+  if (empty) {
+    const pendingTimer = draftBroadcastTimers.get(s.id);
+    if (pendingTimer !== undefined) {
+      clearTimeout(pendingTimer);
+      draftBroadcastTimers.delete(s.id);
+    }
+    broadcastDraft({ type: 'draft', id: s.id, draft: null });
+  } else {
+    scheduleDraftBroadcast(s.id);
+  }
 }
 
 /** Clears cached named drafts (for tests). */
 export function clearDrafts() {
+  for (const timer of draftBroadcastTimers.values()) clearTimeout(timer);
+  draftBroadcastTimers.clear();
   namedDrafts.clear();
   namedClearGen.clear();
   if (draftBc) {
@@ -323,22 +378,36 @@ export function clearDrafts() {
   }
 }
 
-/** A field's height to fit its text (up to its CSS max-height). scrollHeight
- * is in whole pixels and is measured with the scrollbar the one-row field
- * shows, so the height it gives can leave the last pixels of the text out of
- * view, behind a scrollbar of its own (a zoomed page, scrollbars that take
- * room): what the field still scrolls by is added, below its max-height. */
+interface TextareaMetrics {
+  borderExtra: number;
+  maxHeight: number;
+}
+const textareaMetrics = new WeakMap<HTMLTextAreaElement, TextareaMetrics>();
+
+function readTextareaMetrics(el: HTMLTextAreaElement): TextareaMetrics {
+  let m = textareaMetrics.get(el);
+  if (!m) {
+    const cs = getComputedStyle(el);
+    const bt = parseFloat(cs.borderTopWidth) || 0;
+    const bb = parseFloat(cs.borderBottomWidth) || 0;
+    const maxH = parseFloat(cs.maxHeight);
+    m = { borderExtra: bt + bb, maxHeight: Number.isFinite(maxH) ? maxH : Infinity };
+    textareaMetrics.set(el, m);
+  }
+  return m;
+}
+
+/** Sizes a textarea to fit its text up to its CSS max-height with cached box
+ * metrics and separated DOM read/write passes (avoiding repeated
+ * getComputedStyle calls and scrollTop layout thrashing on each keystroke). */
 function grow(el: HTMLTextAreaElement | null) {
   if (!el) return;
+  const metrics = readTextareaMetrics(el);
   el.style.height = 'auto';
-  if (el.scrollHeight <= 0) return;
-  const height = el.scrollHeight + el.offsetHeight - el.clientHeight;
+  const scrollH = el.scrollHeight;
+  if (scrollH <= 0) return;
+  const height = Math.min(Math.ceil(scrollH + metrics.borderExtra), metrics.maxHeight);
   el.style.height = `${height}px`;
-  const top = el.scrollTop;
-  el.scrollTop = el.scrollHeight;
-  const rest = el.scrollTop;
-  el.scrollTop = top;
-  if (rest > 0 && height + rest <= parseFloat(getComputedStyle(el).maxHeight)) el.style.height = `${Math.ceil(height + rest)}px`;
 }
 
 /** A new id of a message, the page's (Command.clientId). */
@@ -506,7 +575,47 @@ export interface ComposerProps extends ComposerExtras {
  * (the source's error says unsure). */
 const unsureOf = (e: unknown): boolean => typeof e === 'object' && e !== null && (e as { unsure?: unknown }).unsure === true;
 
-export function Composer({
+/** Renders a single attached image thumbnail via URL.createObjectURL and
+ * revokes the object URL automatically on removal or unmount. */
+const AttachmentThumb = memo(function AttachmentThumb({
+  attachment,
+  viewOnly,
+  onRemove,
+}: {
+  attachment: Attachment;
+  viewOnly: boolean;
+  onRemove: (id: string) => void;
+}) {
+  const url = useMemo(() => {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return `data:${attachment.mimeType};base64,${attachment.data}`;
+    }
+    return URL.createObjectURL(attachmentBlob(attachment));
+  }, [attachment.id, attachment.mimeType, attachment.data, attachment.blob]);
+
+  useEffect(() => {
+    if (!url.startsWith('blob:') || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+    return () => URL.revokeObjectURL(url);
+  }, [url]);
+
+  return (
+    <figure className="conv-attachment" role="listitem" title={`${attachment.name} · ${formatBytes(attachment.size)}`}>
+      <img src={url} alt={attachment.name} />
+      {!viewOnly && (
+        <button
+          type="button"
+          className="conv-attachment-remove"
+          aria-label={t('conversation.attach.remove', { name: attachment.name })}
+          onClick={() => onRemove(attachment.id)}
+        >
+          <X aria-hidden />
+        </button>
+      )}
+    </figure>
+  );
+});
+
+export const Composer = memo(function Composer({
   source,
   agent,
   base,
@@ -577,17 +686,21 @@ export function Composer({
   }, []);
 
   // Sync named drafts with peer windows (e.g. detached tab windows and docking
-  // back) so pasted images and unsent text survive moving a tab across windows.
+  // back) so unsent text survives moving a tab across windows.
   useEffect(() => {
     const id = source.id;
     if (!id) return;
-    const off = subscribeDraft(id, (incoming, isReply) => {
+    const off = subscribeDraft(id, (incoming, isReply, omitAttachments) => {
       if (!live.current) return;
       if (isReply && !isEmptyDraft(draftRef.current)) return;
-      const next = incoming ? cloneDraft(incoming) : emptyDraft();
+      const next = incoming
+        ? omitAttachments
+          ? { ...cloneDraft(incoming), attachments: draftRef.current.attachments }
+          : cloneDraft(incoming)
+        : emptyDraft();
       draftRef.current = next;
       setText(next.text);
-      setAttachments(next.attachments);
+      if (!omitAttachments || !incoming) setAttachments(next.attachments);
       setAttachedFiles(next.attachedFiles);
       setMentions(next.mentions);
       if (!incoming) {
@@ -613,6 +726,7 @@ export function Composer({
     const observer = new ResizeObserver(() => {
       if (el.clientWidth === width) return;
       width = el.clientWidth;
+      textareaMetrics.delete(el);
       grow(el);
     });
     observer.observe(el);
@@ -902,6 +1016,15 @@ export function Composer({
     if (item.isDir) setDismissed(undefined);
     inputRef.current?.focus();
   };
+
+  const removeAttachment = useCallback(
+    (id: string) => {
+      const next = draftRef.current.attachments.filter((x) => x.id !== id);
+      updateDraft({ attachments: next });
+      setAttachments(next);
+    },
+    [updateDraft],
+  );
 
   // ---- attachments ----
   const addFiles = (list: File[]) => {
@@ -1493,23 +1616,7 @@ export function Composer({
         {attachments.length > 0 && (
           <div className="conv-attachments" role="list" aria-label={t('conversation.attach.label')}>
             {attachments.map((a) => (
-              <figure key={a.id} className="conv-attachment" role="listitem" title={`${a.name} · ${formatBytes(a.size)}`}>
-                <img src={`data:${a.mimeType};base64,${a.data}`} alt={a.name} />
-                {!viewOnly && (
-                  <button
-                    type="button"
-                    className="conv-attachment-remove"
-                    aria-label={t('conversation.attach.remove', { name: a.name })}
-                    onClick={() => {
-                      const next = draftRef.current.attachments.filter((x) => x.id !== a.id);
-                      updateDraft({ attachments: next });
-                      setAttachments(next);
-                    }}
-                  >
-                    <X aria-hidden />
-                  </button>
-                )}
-              </figure>
+              <AttachmentThumb key={a.id} attachment={a} viewOnly={viewOnly} onRemove={removeAttachment} />
             ))}
           </div>
         )}
@@ -1724,4 +1831,4 @@ export function Composer({
         )}
     </div>
   );
-}
+});
