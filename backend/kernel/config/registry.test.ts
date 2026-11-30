@@ -15,8 +15,8 @@ const extra = {
   settings: defineModule({
     sections: [{ id: 'extra', order: 80, plugin: 'extra' }],
     settings: {
-      'extra.on': bool({ default: true, section: 'extra', order: 10, flag: 'extra-on', usage: 'turns it on' }),
-      'extra.mode': enumOf(['a', 'b'], { default: 'a', section: 'extra', order: 20 }),
+      'extra.on': bool({ owner: 'backend', default: true, section: 'extra', order: 10, flag: 'extra-on', usage: 'turns it on' }),
+      'extra.mode': enumOf(['a', 'b'], { owner: 'ui', default: 'a', section: 'extra', order: 20 }),
     },
   }),
 };
@@ -29,7 +29,7 @@ describe('hub modules', () => {
   test("the features' modules and switches, in their order", () => {
     const files = defineModule({
       sections: [{ id: 'files', order: 66, plugin: 'files' }],
-      settings: { 'files.showHidden': bool({ default: true, section: 'files', order: 10 }) },
+      settings: { 'files.showHidden': bool({ owner: 'ui', default: true, section: 'files', order: 10 }) },
     });
     const modules = hubModules([
       { id: 'machines', toggle: false },
@@ -83,9 +83,10 @@ describe('registry', () => {
     ].join('\n');
     const out = fillReference(doc, input);
     for (const want of [
-      'intro\n<!-- make tokens: settings -->\n\n| Setting |',
+      'intro\n<!-- make tokens: settings -->\n\n| Setting | Values | Default | Flag | Scope | Owner |',
       '| `terminal.fontSize` |',
-      '| `extra.on` |',
+      '| `extra.on` | `true`, `false` | `true` | `--extra-on` | – | `backend` |',
+      '| `extra.mode` | `a`, `b` | `"a"` | – | – | `ui` |',
       '`--extra-on`',
       '| `tab.new` | `terminal` | `cmd+t` | – | `ctrl+t` | – | `ctrl+t` | – |',
       '<!-- end of make tokens: settings -->\nmiddle\n',
@@ -93,6 +94,11 @@ describe('registry', () => {
     ]) {
       expect(out).toContain(want);
     }
+    const reg = JSON.parse(buildRegistry(input)) as { settingOwners: Record<string, string> };
+    expect(reg.settingOwners['terminal.fontSize']).toBe('ui');
+    expect(reg.settingOwners['extra.on']).toBe('backend');
+    expect(reg.settingOwners['extra.mode']).toBe('ui');
+    expect(reg.settingOwners['plugins.extra.enabled']).toBe('backend');
     expect(out).not.toContain('STALE-TABLE');
     expect(fillReference(out, input)).toBe(out);
     expect(() => fillReference('no markers', input)).toThrow();

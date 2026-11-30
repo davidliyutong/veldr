@@ -44,6 +44,7 @@ export function checkPurpose(d: Pick<PurposeDecl, 'allowDefault' | 'allowLast'>,
 /** The setting of a purpose, in the registry's section. */
 export function purposeSetting(d: PurposeDecl): Setting {
   return text({
+    owner: 'backend',
     default: d.default ?? '',
     section: SECTION,
     group: `${d.plugin}Purposes`,

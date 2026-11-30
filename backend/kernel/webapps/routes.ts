@@ -18,6 +18,8 @@ const MAX_BODY = 256 << 10;
 export interface WebAppsRoutesDeps {
   webApps: WebApps;
   pages: Pages;
+  /** Optional UI-side event channel (/api/ui/ws). */
+  uiPages?: Pages;
 }
 
 const desktopOnly = createMiddleware<Env>(async (c, next) => {
@@ -33,7 +35,7 @@ const json = (c: Ctx, v: object) => {
 /** Registers GET/PUT /api/web-apps on http and broadcasts {t:'webApps', rev}
  * to connected desktop windows when definitions change. Returns a cleanup
  * function that stops the broadcast subscription. */
-export function webAppsRoutes(http: Http, { webApps, pages }: WebAppsRoutesDeps): () => void {
+export function webAppsRoutes(http: Http, { webApps, pages, uiPages }: WebAppsRoutesDeps): () => void {
   const { app } = http;
 
   app.get('/api/web-apps', desktopOnly, (c) => {
@@ -60,7 +62,10 @@ export function webAppsRoutes(http: Http, { webApps, pages }: WebAppsRoutesDeps)
   });
 
   const stop = webApps.onChange((rev) => {
-    pages.broadcast({ t: 'webApps', rev }, (p) => p.client === 'desktop');
+    const msg = { t: 'webApps', rev };
+    const desktopOnlyPage = (p: { client: string }) => p.client === 'desktop';
+    pages.broadcast(msg, desktopOnlyPage);
+    uiPages?.broadcast(msg, desktopOnlyPage);
   });
   return stop;
 }

@@ -10,6 +10,7 @@ export const settings = defineModule({
   sections: [{ id: 'machines', order: 95, advanced: true }],
   settings: {
     [DOWNLOAD]: bool({
+      owner: 'backend',
       default: true,
       scope: 'machine',
       section: 'machines',

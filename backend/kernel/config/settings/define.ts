@@ -16,10 +16,18 @@ export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'lis
  * other than the hub's host. */
 export type Scope = 'app' | 'machine' | 'remote-machine';
 
+/** Which half of the hub owns a setting: the local UI side (stays on the
+ * client's host, must have scope 'app') or the backend (shared by every
+ * client of that backend, may vary per machine). */
+export type SettingOwner = 'ui' | 'backend';
+
 export type SettingValue = boolean | number | string | string[];
 
 /** Where a setting goes and what may set it besides the UIs. */
 export interface Placement {
+  /** Which half of the hub owns the setting: 'ui' (scope must be 'app')
+   * or 'backend'. */
+  owner: SettingOwner;
   /** The section it is shown in; order places it there, group names a
    * heading within the section. */
   section: string;
@@ -39,6 +47,7 @@ export interface Setting<T extends SettingValue = SettingValue> {
   /** Checks a value as decoded from JSON and gives its canonical form (a
    * color in lower case); its first issue's message says why not. */
   readonly schema: z.ZodType<T>;
+  readonly owner: SettingOwner;
   readonly scope: Scope;
   readonly section: string;
   readonly order: number;
@@ -113,6 +122,9 @@ function setting<T extends SettingValue>(
   o: Options<T>,
   extra: Partial<Setting<T>> = {},
 ): Setting<T> {
+  if (o.owner !== 'ui' && o.owner !== 'backend') throw new Error(`settings: invalid owner ${String(o.owner)}`);
+  const scope = o.scope ?? 'app';
+  if (o.owner === 'ui' && scope !== 'app') throw new Error(`settings: UI-owned setting must have scope 'app' (got ${scope})`);
   const check = o.check;
   return {
     type,
@@ -126,7 +138,8 @@ function setting<T extends SettingValue>(
           { when: (p) => p.issues.length === 0 },
         )
       : schema,
-    scope: o.scope ?? 'app',
+    owner: o.owner,
+    scope,
     section: o.section,
     order: o.order ?? 0,
     ...(o.group ? { group: o.group } : {}),

@@ -27,6 +27,7 @@ export interface SettingDef {
   length?: number;
   /** The values offered for a list of strings; others can be added. */
   options?: string[];
+  owner?: 'ui' | 'backend';
   scope: 'app' | 'machine' | 'remote-machine';
   section: string;
   /** A heading within the section. */

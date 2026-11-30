@@ -1,14 +1,23 @@
-// What the shell takes from its hub: the keybindings in effect on its
-// platform (for the menu), the theme, the language, the zoom and the
-// windows' material. It is a
-// client of the event channel like the page: once /ws is open it reads GET
-// /api/keybindings and GET /api/settings, then applies the "keybindings" and
-// "settings" messages the hub sends after every change. The hub is the
-// shell's own utility process, reached directly (hub.ts), not over a
-// network; the channel is opened again if it drops (the hub restarted).
+// What the shell takes from its local built-in hub's UI half: the
+// keybindings in effect on its platform (for the menu), the theme, the
+// language, the zoom and the windows' material. It follows only local
+// UI-side endpoints: once /api/ui/ws is open it reads GET /api/keybindings
+// and GET /api/ui/settings, then applies the "keybindings" and "ui.settings"
+// messages the hub sends after every change. The hub is the shell's own
+// utility process, reached directly (hub.ts), not over a network; the
+// channel is opened again if it drops (the hub restarted).
 
 import type { Binding } from './menu';
 import { DEFAULT_MATERIAL } from './material';
+
+/** The local UI-owned setting keys read by the desktop shell. */
+export const UI_SHELL_SETTINGS = [
+  'appearance.theme',
+  'appearance.language',
+  'window.zoom',
+  'appearance.uiFontSize',
+  'window.material',
+] as const;
 
 export interface ShellSettings {
   /** appearance.theme: Electron's nativeTheme.themeSource. */
@@ -36,16 +45,28 @@ export function bindingsOf(reply: unknown, platform: string): Binding[] | undefi
   );
 }
 
-/** The settings the shell uses from a /api/settings reply or a "settings"
- * message; undefined for one without values. */
+/** The local UI-owned settings the shell uses from a /api/ui/settings reply
+ * or a "ui.settings" message; undefined for one without values. If
+ * definitions are present, any key not owned by 'ui' is ignored. */
 export function settingsOf(reply: unknown): ShellSettings | undefined {
-  const values = (reply as { values?: Record<string, { value?: unknown } | undefined> } | null)?.values;
+  const rec = reply as {
+    values?: Record<string, { value?: unknown } | undefined>;
+    definitions?: Array<{ key?: unknown; owner?: unknown }>;
+  } | null;
+  const values = rec?.values;
   if (!values || typeof values !== 'object') return;
-  const theme = values['appearance.theme']?.value;
-  const language = values['appearance.language']?.value;
-  const zoom = values['window.zoom']?.value;
-  const fontSize = values['appearance.uiFontSize']?.value;
-  const material = values['window.material']?.value;
+  const nonUi = new Set<string>();
+  if (Array.isArray(rec.definitions)) {
+    for (const d of rec.definitions) {
+      if (typeof d?.key === 'string' && d.owner !== undefined && d.owner !== 'ui') nonUi.add(d.key);
+    }
+  }
+  const read = (key: (typeof UI_SHELL_SETTINGS)[number]) => (nonUi.has(key) ? undefined : values[key]?.value);
+  const theme = read('appearance.theme');
+  const language = read('appearance.language');
+  const zoom = read('window.zoom');
+  const fontSize = read('appearance.uiFontSize');
+  const material = read('window.material');
   return {
     theme: theme === 'light' || theme === 'dark' ? theme : 'system',
     language: typeof language === 'string' ? language : 'auto',
@@ -67,7 +88,8 @@ export interface HubLink {
   channel(path: string, on: { open(): void; message(data: string | Uint8Array): void; close(): void }): { close(): void };
 }
 
-/** Follows the hub; returns a function that stops it. */
+/** Follows the local built-in hub's UI-side settings and keybindings; returns
+ * a function that stops it. */
 export function followHub(hub: HubLink, platform: string, on: Follower): () => void {
   let stopped = false;
   let channel: { close(): void } | undefined;
@@ -92,10 +114,10 @@ export function followHub(hub: HubLink, platform: string, on: Follower): () => v
   };
   const connect = () => {
     let openedAt: number | undefined;
-    channel = hub.channel('/ws', {
+    channel = hub.channel('/api/ui/ws', {
       open() {
         openedAt = performance.now();
-        void read('/api/settings', values);
+        void read('/api/ui/settings', values);
         void read('/api/keybindings', keys);
       },
       message(data) {
@@ -107,7 +129,7 @@ export function followHub(hub: HubLink, platform: string, on: Follower): () => v
           return;
         }
         if (m?.t === 'keybindings') keys(m);
-        else if (m?.t === 'settings') values(m);
+        else if (m?.t === 'ui.settings') values(m);
       },
       close() {
         if (stopped) return;

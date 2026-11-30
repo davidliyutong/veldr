@@ -77,12 +77,14 @@ export function translationKeys(i: RegistryInput): string[] {
 export function buildRegistry(i: RegistryInput): string {
   const settings = new Settings('', { modules: i.modules });
   const keys = new Keybindings('', { commands: i.commands });
+  const settingKeys = sorted(settings.defs().map((d) => d.key));
   const doc = {
     agents: i.agents,
     commands: keys.commands(),
     i18n: translationKeys(i),
     keybindings: keys.allDefaults(),
-    settings: Object.fromEntries(sorted(settings.defs().map((d) => d.key)).map((k) => [k, settings.lookup(k)!.default])),
+    settingOwners: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.owner])),
+    settings: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.default])),
   };
   return JSON.stringify(doc, null, 2) + '\n';
 }
@@ -115,6 +117,7 @@ function defaultOf(d: Def): string {
 }
 
 const SCOPES = { app: '–', machine: 'per machine', 'remote-machine': 'per remote machine' } as const;
+const OWNERS = { ui: '`ui`', backend: '`backend`' } as const;
 
 /** Every setting, in the order of the settings dialog. */
 export function settingsTable(modules: readonly Module[]): string {
@@ -122,9 +125,10 @@ export function settingsTable(modules: readonly Module[]): string {
   const order = new Map(settings.sections().map((s) => [s.id, s.order]));
   const defs = [...settings.defs()].sort((a, b) => order.get(a.section)! - order.get(b.section)! || a.order - b.order);
   const rows = defs.map(
-    (d) => `| \`${d.key}\` | ${values(d)} | ${defaultOf(d)} | ${d.flag ? `\`--${d.flag}\`` : '–'} | ${SCOPES[d.scope]} |\n`,
+    (d) =>
+      `| \`${d.key}\` | ${values(d)} | ${defaultOf(d)} | ${d.flag ? `\`--${d.flag}\`` : '–'} | ${SCOPES[d.scope]} | ${OWNERS[d.owner]} |\n`,
   );
-  return '| Setting | Values | Default | Flag | Scope |\n| --- | --- | --- | --- | --- |\n' + rows.join('');
+  return '| Setting | Values | Default | Flag | Scope | Owner |\n| --- | --- | --- | --- | --- | --- |\n' + rows.join('');
 }
 
 /** Every command with its default keys per platform. */
