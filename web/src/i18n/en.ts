@@ -140,6 +140,10 @@ export const en = {
   'gui.status.gone': 'The window was closed',
   'gui.viewOnly': 'View only: another connection controls the program windows',
   'gui.takeControl': 'Take Control',
+  'gui.ime.keysym': 'IME: KeySym',
+  'gui.ime.keysymHint': 'IME text uses X11 Unicode KeySyms. Click to switch to clipboard-paste fallback for incompatible apps.',
+  'gui.ime.paste': 'IME: Paste',
+  'gui.ime.pasteHint': 'IME text uses clipboard-paste fallback. Click to switch back to X11 Unicode KeySyms.',
   'gui.state.viewOnly': 'View only',
   'gui.stats.browser':
     'Browser: {fps} frames/s · {kb} kB/frame · {mbps} Mbit/s · decode {decode} ms · draw {draw} ms · skipped {skipped}/s',
@@ -281,6 +285,7 @@ export const en = {
   'command.workspace.closeOthers': 'Close Other Workspaces',
   'command.tab.closeOthers': 'Close Other Tabs',
   'command.tab.closeRight': 'Close Tabs to the Right',
+  'command.tab.closeSelected': 'Close Selected Tabs',
   'command.tab.pin': 'Pin Tab',
   'command.tab.unpin': 'Unpin Tab',
   'command.tab.mute': 'Mute Tab',

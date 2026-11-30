@@ -107,11 +107,11 @@ const bad = (why: string) => new Fail('bad_request', 400, why);
 
 /** Whether the entry needs a key to be used: the official APIs do; a
  * compatible endpoint (a local server) may not. */
-const needsKey = (e: Entry) => e.type === 'openai' || e.type === 'anthropic';
+const needsKey = (e: Entry) => e.type === 'openai' || e.type === 'anthropic' || e.type === 'gemini';
 
 /** The official default baseUrl allowed for legacy unbound credential records. */
 const legacyBaseUrl = (e: ApiEntry): string | undefined =>
-  e.type === 'openai' || e.type === 'anthropic' ? DEFAULT_BASE_URLS[e.type] : undefined;
+  e.type === 'openai' || e.type === 'anthropic' || e.type === 'gemini' ? DEFAULT_BASE_URLS[e.type] : undefined;
 
 function cleanModels(list: unknown, what: string): string[] {
   if (!Array.isArray(list)) throw bad(`${what} must be a list`);
@@ -437,12 +437,15 @@ export class Registry {
       }
       case 'openai':
       case 'anthropic':
+      case 'gemini':
       case 'openai-compatible': {
         const type: ApiType = n.type;
         const raw = n.baseUrl?.trim() || (type === 'openai-compatible' ? '' : DEFAULT_BASE_URLS[type]);
         const u = checkBaseUrl(raw);
         if (!u.ok) throw bad(`baseUrl: ${u.why}`);
-        const name = cleanName(n.name ?? '') || (type === 'openai' ? 'OpenAI' : type === 'anthropic' ? 'Anthropic' : new URL(u.url).host);
+        const name =
+          cleanName(n.name ?? '') ||
+          (type === 'openai' ? 'OpenAI' : type === 'anthropic' ? 'Anthropic' : type === 'gemini' ? 'Google Gemini' : new URL(u.url).host);
         const id = this.#newId(type, name);
         e = { id, type, name, enabled: true, baseUrl: u.url, visibleModels: [], manualModels: [] };
         if (n.fim) {
@@ -537,6 +540,7 @@ export class Registry {
     return [
       { type: 'openai' },
       { type: 'anthropic' },
+      { type: 'gemini' },
       { type: 'openai-compatible' },
       ...AGENT_KINDS.map((kind) => ({ type: 'agent' as const, kind, ...(this.get(kind) ? { exists: true } : {}) })),
       { type: 'local', ...(this.get(LOCAL_ID) ? { exists: true } : {}) },

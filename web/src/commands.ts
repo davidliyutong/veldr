@@ -16,6 +16,7 @@ import { activePanels } from './plugins/registry';
 import { railPool, sidebarPanel } from './railPool';
 import { paneHandle } from './state/panes';
 import { useStore } from './state/store';
+import { closeSelectedTabs, hasMultiSelectedTabs } from './state/tabSelection';
 import * as L from './term/layout';
 import { findStep, openFind, useFind } from './vt/find';
 import { currentZoom, zoom, zoomAvailable, ZOOM_LEVELS } from './zoom';
@@ -219,6 +220,8 @@ export const commands: Record<string, CommandDef> = {
   'tab.previous': { enabled: () => barTabCount() > 1, run: () => stepTab(-1) },
   'tab.close': {
     // The settings tab shown closes, for viewers too: it is this page's own.
+    // When multiple tabs are selected together in the current workspace, close
+    // the entire selection at once (with one Undo entry).
     enabled: () => settingsShown() || (changes() && hasTab()),
     run() {
       if (isDetachedWindow()) {
@@ -227,7 +230,24 @@ export const commands: Record<string, CommandDef> = {
       }
       if (settingsShown()) return store().openSettings(false);
       const c = actions.currentTab();
-      if (c) void actions.closeTab(c.m, c.ws, c.index);
+      if (!c) return;
+      if (hasMultiSelectedTabs(c.m, c.ws)) {
+        void closeSelectedTabs(c.m, c.ws);
+        return;
+      }
+      void actions.closeTab(c.m, c.ws, c.index);
+    },
+  },
+  'tab.closeSelected': {
+    enabled() {
+      if (isDetachedWindow() || settingsShown() || !changes()) return false;
+      const c = actions.currentTab();
+      return !!c && hasMultiSelectedTabs(c.m, c.ws);
+    },
+    run() {
+      if (isDetachedWindow() || settingsShown()) return;
+      const c = actions.currentTab();
+      if (c && hasMultiSelectedTabs(c.m, c.ws)) void closeSelectedTabs(c.m, c.ws);
     },
   },
   'tab.closeOthers': {

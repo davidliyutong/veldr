@@ -22,6 +22,9 @@ const PROVIDERS = table.providers as unknown as Table;
 const AI_PROVIDER_TO_TABLE: Record<string, string> = {
   openai: 'codex',
   anthropic: 'claude',
+  gemini: 'antigravity',
+  kimi: 'kimi',
+  grok: 'grok',
   sub_claude: 'claude',
   sub_codex: 'codex',
   sub_agy: 'antigravity',

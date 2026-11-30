@@ -3,7 +3,7 @@
 // the stats of a watched window, when a window becomes video and goes back
 // to pictures.
 import { describe, expect, test } from 'bun:test';
-import { Enc, In, MAX_BATCH_PIXELS, MAX_JOBS, Out } from './helper.ts';
+import { decode, Enc, HelperCaps, In, input, MAX_BATCH_PIXELS, MAX_JOBS, Out } from './helper.ts';
 import { MIN_BUDGET, RTT_PROBE, TILE, Flow, tiles } from './flow.ts';
 import {
   Client,
@@ -382,4 +382,176 @@ test('pause stops capture and video encoding on the machine side until resume', 
   expect(m.watched).toBe(true);
   expect(m.keyWanted).toBe(true);
   expect(wm.collect(1016).length).toBeGreaterThan(0);
+});
+
+describe('helper clipboard & Chinese IME protocol', () => {
+  test('encodes and decodes clipboard, keysym map, keymap reset, and legacy vs extended Ready', () => {
+    // Legacy 5-byte Out.Ready (pre-clipboard helper): caps = 0, no free keycodes.
+    const legacy = Buffer.alloc(5);
+    legacy[0] = 1;
+    legacy.writeUInt16LE(1920, 1);
+    legacy.writeUInt16LE(1080, 3);
+    expect(decode(Out.Ready, legacy)).toEqual({ t: Out.Ready, shm: true, width: 1920, height: 1080, caps: 0, freeKeycodes: [] });
+
+    // Extended Out.Ready with Clipboard + UnicodeKeymap caps and free keycodes.
+    const ext = Buffer.alloc(5 + 4 + 1 + 3);
+    ext[0] = 1;
+    ext.writeUInt16LE(1920, 1);
+    ext.writeUInt16LE(1080, 3);
+    ext.writeUInt32LE(HelperCaps.Clipboard | HelperCaps.UnicodeKeymap, 5);
+    ext[9] = 3;
+    ext[10] = 200;
+    ext[11] = 201;
+    ext[12] = 202;
+    expect(decode(Out.Ready, ext)).toEqual({
+      t: Out.Ready,
+      shm: true,
+      width: 1920,
+      height: 1080,
+      caps: HelperCaps.Clipboard | HelperCaps.UnicodeKeymap,
+      freeKeycodes: [200, 201, 202],
+    });
+
+    // Out.Clipboard & Out.KeymapReset.
+    const clipText = Buffer.from('你好 clipboard', 'utf8');
+    const clipHdr = Buffer.alloc(12);
+    clipHdr.writeUInt32LE(7, 0);
+    clipHdr.writeUInt32LE(42, 4);
+    clipHdr.writeUInt32LE(clipText.length, 8);
+    expect(decode(Out.Clipboard, Buffer.concat([clipHdr, clipText]))).toEqual({
+      t: Out.Clipboard,
+      seq: 7,
+      owner: 42,
+      text: '你好 clipboard',
+    });
+    expect(decode(Out.KeymapReset, Buffer.from([2, 210, 211]))).toEqual({ t: Out.KeymapReset, freeKeycodes: [210, 211] });
+    expect(decode(Out.KeymapReset, Buffer.alloc(0))).toEqual({ t: Out.KeymapReset, freeKeycodes: [] });
+
+    // Input frame wire formats.
+    const setFrame = input.clipboardSet(3, 'hello 世界');
+    expect(setFrame[4]).toBe(In.ClipboardSet);
+    expect(setFrame.readUInt32LE(5)).toBe(3);
+    const expectedBytes = Buffer.from('hello 世界', 'utf8');
+    expect(setFrame.readUInt32LE(9)).toBe(expectedBytes.length);
+    expect(setFrame.subarray(13).toString('utf8')).toBe('hello 世界');
+
+    const reqFrame = input.clipboardRequest(9);
+    expect(reqFrame[4]).toBe(In.ClipboardRequest);
+    expect(reqFrame.readUInt32LE(5)).toBe(9);
+
+    const mapFrame = input.keysymMap(200, 0x01004f60);
+    expect(mapFrame[4]).toBe(In.KeySymMap);
+    expect(mapFrame[5]).toBe(200);
+    expect(mapFrame.readUInt32LE(6)).toBe(0x01004f60);
+  });
+
+  test('falls back gracefully when connected to an older helper without clipboard or unicode caps', async () => {
+    const { wm, sent } = wmWith(640, 480);
+    const ctrl = testClient(1, 'ctrl');
+    ctrl.c.control = true;
+    wm.clients.push(ctrl.c);
+    wm.onHelper({ t: Out.Ready, shm: true, width: 1920, height: 1080, caps: 0, freeKeycodes: [] });
+    await Promise.resolve();
+
+    // No caps event emitted for legacy helper (caps === 0).
+    expect(ctrl.events().filter((e) => e.ev === 'caps')).toHaveLength(0);
+
+    // Clipboard commands do not send unknown opcodes 11/12 to an older helper.
+    wm.command(ctrl.c, { cmd: 'clipboard', id: 1, text: 'secret' });
+    wm.command(ctrl.c, { cmd: 'clipboard_request', id: 1 });
+    expect(sent).toHaveLength(0);
+
+    // Text input falls back to physical ASCII keystrokes (never sends opcode 13).
+    wm.command(ctrl.c, { cmd: 'text', id: 1, text: 'a你', mode: 'keysym' });
+    expect(sent.some((b) => b[4] === In.KeySymMap || b[4] === In.ClipboardSet)).toBe(false);
+    // 'a' -> Key down(38) + Key up(38).
+    expect(sent.map((b) => b[4])).toEqual([In.Key, In.Key]);
+    expect(sent[0]![9]).toBe(38);
+    expect(sent[0]![10]).toBe(1);
+    expect(sent[1]![9]).toBe(38);
+    expect(sent[1]![10]).toBe(0);
+  });
+
+  test('routes bidirectional clipboard only to controller and suppresses own-write echo loops', async () => {
+    const { wm, sent } = wmWith(640, 480);
+    const ctrl = testClient(1, 'ctrl');
+    ctrl.c.control = true;
+    const viewer = testClient(2, 'viewer');
+    wm.clients.push(ctrl.c, viewer.c);
+    wm.onHelper({
+      t: Out.Ready,
+      shm: true,
+      width: 1920,
+      height: 1080,
+      caps: HelperCaps.Clipboard | HelperCaps.UnicodeKeymap,
+      freeKeycodes: [200, 201],
+    });
+    await Promise.resolve();
+
+    expect(ctrl.events().at(-1)).toEqual({ ev: 'caps', caps: { clipboard: true, unicode: true } });
+
+    // Non-controller clipboard write is ignored.
+    wm.command(viewer.c, { cmd: 'clipboard', id: 1, text: 'nope' });
+    expect(sent).toHaveLength(0);
+
+    // Controller writes remote clipboard -> In.ClipboardSet sent with monotonic seq.
+    wm.command(ctrl.c, { cmd: 'clipboard', id: 1, text: 'copied from browser' });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]![4]).toBe(In.ClipboardSet);
+    const sentSeq = sent[0]!.readUInt32LE(5);
+    expect(sent[0]!.subarray(13).toString('utf8')).toBe('copied from browser');
+
+    // Echoed XFIXES notification matching our seq (or same text within 2s) is suppressed.
+    wm.onHelper({ t: Out.Clipboard, seq: sentSeq, owner: 1, text: 'copied from browser' });
+    wm.onHelper({ t: Out.Clipboard, seq: 0, owner: 1, text: 'copied from browser' });
+    await Promise.resolve();
+    expect(ctrl.events().filter((e) => e.ev === 'clipboard')).toHaveLength(0);
+
+    // A genuine copy from a remote X11 app goes ONLY to controller, never to viewer.
+    wm.onHelper({ t: Out.Clipboard, seq: 0, owner: 99, text: 'from remote x11' });
+    await Promise.resolve();
+    expect(ctrl.events().filter((e) => e.ev === 'clipboard')).toEqual([{ ev: 'clipboard', clipboard: { text: 'from remote x11' } }]);
+    expect(viewer.events().filter((e) => e.ev === 'clipboard')).toHaveLength(0);
+  });
+
+  test('injects Chinese IME text via Unicode KeySym pool (with KeymapReset remap) and clipboard-paste fallback', () => {
+    const { wm, sent } = wmWith(640, 480);
+    const ctrl = testClient(1, 'ctrl');
+    ctrl.c.control = true;
+    wm.clients.push(ctrl.c);
+    wm.onHelper({
+      t: Out.Ready,
+      shm: true,
+      width: 1920,
+      height: 1080,
+      caps: HelperCaps.Clipboard | HelperCaps.UnicodeKeymap,
+      freeKeycodes: [200, 201],
+    });
+
+    // KeySym mode for "你你": maps 你 once to keycode 200, types it twice.
+    wm.command(ctrl.c, { cmd: 'text', id: 1, text: '你你', mode: 'keysym' });
+    expect(sent.map((b) => b[4])).toEqual([In.KeySymMap, In.Key, In.Key, In.Key, In.Key]);
+    expect(sent[0]![5]).toBe(200);
+    expect(sent[0]!.readUInt32LE(6)).toBe(0x01004f60);
+    expect(sent[1]![9]).toBe(200);
+    expect(sent[3]![9]).toBe(200);
+
+    // X11 MappingNotify resets the pool -> next 你 re-emits In.KeySymMap.
+    sent.length = 0;
+    wm.onHelper({ t: Out.KeymapReset, freeKeycodes: [] });
+    wm.command(ctrl.c, { cmd: 'text', id: 1, text: '你', mode: 'keysym' });
+    expect(sent.map((b) => b[4])).toEqual([In.KeySymMap, In.Key, In.Key]);
+
+    // Paste mode writes clipboard and triggers Ctrl+V (37 down, 55 down, 55 up, 37 up).
+    sent.length = 0;
+    wm.command(ctrl.c, { cmd: 'text', id: 1, text: '中文粘贴', mode: 'paste' });
+    expect(sent.map((b) => b[4])).toEqual([In.ClipboardSet, In.Key, In.Key, In.Key, In.Key]);
+    expect(sent[0]!.subarray(13).toString('utf8')).toBe('中文粘贴');
+    expect(sent.slice(1).map((b) => [b[9], b[10]])).toEqual([
+      [37, 1],
+      [55, 1],
+      [55, 0],
+      [37, 0],
+    ]);
+  });
 });

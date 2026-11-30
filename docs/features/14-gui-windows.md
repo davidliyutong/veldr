@@ -6,9 +6,9 @@ Programs started in panes on remote machines sometimes open windows (a matplotli
 
 ## Goals / non-goals
 
-Goals: windows of programs on remote Linux machines in the browser, one browser window per program window, with keyboard and mouse; no privileged installation; OpenGL and Vulkan on the machine's GPU, the chosen one where there are several; programs surviving network interruptions; nothing to configure for the common case.
+Goals: windows of programs on remote Linux machines in the browser, one browser window per program window, with keyboard, mouse, bidirectional clipboard, and Chinese / Unicode IME input; no privileged installation; OpenGL and Vulkan on the machine's GPU, the chosen one where there are several; programs surviving network interruptions; nothing to configure for the common case.
 
-Non-goals: a full remote desktop; the local machine (its windows open on the user's screen); macOS machines (capturing windows needs a permission granted only in a GUI session); audio, clipboard and input methods.
+Non-goals: a full remote desktop; the local machine (its windows open on the user's screen); macOS machines (capturing windows needs a permission granted only in a GUI session); audio.
 
 ## Design
 
@@ -48,6 +48,28 @@ The node keeps the display (`machine/display.ts`), the GPUs (`gpu.ts`), gpupick 
 - **Pictures.** Composite gives each window its own pixmap; Damage reports changes. Each tick the changed areas of watched windows are sent as JPEG tiles (PNG for small areas), and a window that stays unchanged again as PNG, so still pictures end up exact. Frames in flight are bounded by the bandwidth-delay product of the window's pacing viewer, measured from acknowledgements (`flow.ts`).
 - **Video** (`gui.video`). A window that keeps changing (a simulator) is sent as a video stream while all its viewers decode a kind the machine makes (`?video=`: `avc1`, `vp8`; WebCodecs, secure contexts only); once still it goes as PNG, and any failure sends pictures (`#stats` says why). The encoder is a small program on ffmpeg's libraries (H.264 from NVENC or VA-API, VP8 on the CPU) that writes each frame's packet at once; every hub executable embeds both Linux encoders and pushes the machine's to `~/.veldr/video/<digest prefix>/`, run only when its SHA-256 matches.
 - **Input** is replayed with XTEST; keys are physical (`KeyboardEvent.code` → X keycode) on a US layout, so programs' key bindings work.
+
+### Clipboard and Chinese / Unicode IME
+
+`backend/features/gui/machine/helper.ts`, `keymap.ts`, `wm.ts`; `web/src/gui/clipboard.ts`, `ime.ts`, `session.ts`, `GuiWindowPage.tsx`.
+
+- **Helper wire protocol (`helper.ts` ↔ `src/proto.zig` in `veldr-gui-helper`)**:
+  - `Out.Ready (1)` remains backward compatible with older helpers sending the original 5-byte payload `[u8 shm][u16 width][u16 height]` (`caps = 0`, `freeKeycodes = []`). Newer helpers append `[u32 caps][u8 nFree][u8... freeKeycodes]` where `caps` is a bitmask of `HelperCaps.Clipboard = 1 << 0` (X11 `CLIPBOARD` selection + `XFIXES` `SelectionNotify`) and `HelperCaps.UnicodeKeymap = 1 << 1` (dynamic transient keycode remapping via `XChangeKeyboardMapping`), and `freeKeycodes` lists up to 64 unused X11 keycodes (`8..255`).
+  - **Node → Helper**:
+    - `In.ClipboardSet (11)`: `[u32 seq][u32 len][utf8 text]` (≤ `MAX_CLIPBOARD_BYTES` = 48 KiB) — helper claims X11 `CLIPBOARD` ownership and serves `UTF8_STRING` / `STRING` / `TARGETS` requests; echoes back `seq` when notifying changes so the node suppresses own-write loops.
+    - `In.ClipboardRequest (12)`: `[u32 seq]` — helper queries the current X11 `CLIPBOARD` owner (`XConvertSelection` for `UTF8_STRING`) and answers with `Out.Clipboard`.
+    - `In.KeySymMap (13)`: `[u8 keycode][u32 keysym]` — helper maps one transient X11 keycode to a Unicode KeySym (`0x01000000 | codepoint` for `U+0100..U+10FFFF`) before the node sends `In.Key` press/release.
+  - **Helper → Node**:
+    - `Out.Clipboard (10)`: `[u32 seq][u32 owner][u32 len][utf8 text]` (≤ 48 KiB) — emitted on `XFIXES` `CLIPBOARD` change or in reply to `In.ClipboardRequest`.
+    - `Out.KeymapReset (11)`: optional `[u8 nFree][u8... freeKeycodes]` — emitted on X11 `MappingNotify` so the node invalidates cached keycode allocations.
+  - **Graceful fallback for older helpers**: when `Out.Ready` carries `caps = 0`, the node never emits opcodes `11`, `12`, or `13`, omits `ev: 'caps'`, drops clipboard commands, and falls back to US-layout physical ASCII keystrokes (`asciiKeystrokes`) for text input.
+- **Bidirectional clipboard gating (`web/src/gui/clipboard.ts`)**:
+  - Remote X11 `CLIPBOARD` changes (`ev: 'clipboard'`) reach only the controlling hub (`wm.controller()`), are never cached across late-attaching viewers, and pass through `web/src/vt/clipboard.ts`'s `programCopied` gate (`terminal.programClipboard = auto | ask | off`, with `CLIP_AUTO_MS` user-input gating and in-window toasts rendered by `GuiWindowPage.tsx`).
+  - Local paste events (`Cmd+V` / `paste`) and pre-paste `Ctrl+V` / `Shift+Insert` sync local text (trimmed cleanly on UTF-8 code-point boundaries to ≤ 48 KiB) to the remote X11 `CLIPBOARD` (or fall back to Unicode KeySym injection when `terminal.programClipboard === 'off'` or the helper lacks clipboard support).
+- **Chinese / Unicode IME (`web/src/gui/ime.ts`, `backend/features/gui/machine/keymap.ts`)**:
+  - A hidden focusable `<textarea class="gui-ime-input">` placed at the active pointer coordinates captures OS IME composition (`compositionstart` / `compositionupdate` / `compositionend`), while `imeKey()` (`web/src/ime.ts`) plus a suppressed-code set isolates all composing `keydown` and matching `keyup` events from raw physical X11 keycodes.
+  - By default (`mode: 'keysym'`), the node's `UnicodeKeycodePool` (O(1) LRU cache over `freeKeycodes`, defaulting to keycodes `200..247`) allocates transient keycodes on demand, sending `In.KeySymMap` only on cache misses or after `Out.KeymapReset` and synthesizing `In.Key` down/up per character.
+  - For remote X11 apps incompatible with synthetic Unicode KeySyms, the window's bottom-right toggle pill switches to clipboard-paste mode (`mode: 'paste'`, persisted locally via `gui.imeMode`), which writes the committed string via `In.ClipboardSet` and sends `Ctrl+V` atomically.
 
 ### Routing and browser windows
 
@@ -94,15 +116,15 @@ The node keeps the display (`machine/display.ts`), the GPUs (`gpu.ts`), gpupick 
 
 - The display is reachable only with its cookie (0600, new at each start), never over TCP; programs on it run as the user and X11 does not isolate them from each other.
 - Other users cannot pose as the display while the node uses it (peer credentials, ownership checks in `/tmp`), but a terminal created earlier keeps `DISPLAY` after its display ended.
-- Window contents and input travel the guarded paths of terminals; a client cannot override the display variables.
+- Window contents, input, clipboard and IME text travel the guarded paths of terminals; a client cannot override the display variables. Clipboard and IME commands (`clipboard`, `clipboard_request`, `text`) are accepted only from the controlling hub at `operate` or higher and capped at 48 KiB (`MAX_GUI_CLIPBOARD_BYTES`) / 16 KiB (`MAX_GUI_IME_TEXT_BYTES`). Remote X11 clipboard updates are forwarded only to the controller, never cached for late viewers, and gated by `terminal.programClipboard` (`web/src/vt/clipboard.ts`).
 - What runs on the machine is verified: Xvfb packages by apt, the helper (before each start), gpupick and the encoder by SHA-256. The compositor listens nowhere.
 
 See [SECURITY.md](../../SECURITY.md).
 
 ## Testing
 
-- `backend/features/gui/machine.test.ts`, `machine/*.test.ts`: the machine side with a fake helper (two hubs' control, malformed commands, flow on a simulated slow link, video decisions, display numbers against other users' files, placement by digest).
-- `state.test.ts`, `manager.test.ts`, `router.test.ts`, `routes.test.ts`: terminal environments, enabling open panes, routing, forged acknowledgements, viewers, the close request; `backend/features/terminals/terminals.test.ts` and `integration.test.ts` (`shells`): the variables in `terminal.run`.
+- `backend/features/gui/machine.test.ts`, `machine/*.test.ts`: the machine side with a fake helper (two hubs' control, malformed commands, flow on a simulated slow link, video decisions, display numbers against other users' files, placement by digest, `UnicodeKeycodePool` LRU allocation/reset and `asciiKeystrokes`, clipboard/IME wire codecs, legacy 5-byte `Ready` fallback, controller-only clipboard echo suppression, and KeySym vs paste injection).
+- `state.test.ts`, `manager.test.ts`, `router.test.ts`, `routes.test.ts`: terminal environments, enabling open panes, routing, forged acknowledgements, viewers, controller-only clipboard/IME gating and `caps` replay, the close request; `backend/features/terminals/terminals.test.ts` and `integration.test.ts` (`shells`): the variables in `terminal.run`.
 - `backend/features/gui/integration.test.ts` (`make it` with Xvfb, or `scripts/gui-it.sh` in Docker): the helper against a real X server with `e2e/fakes/xclient.ts`, video through a stand-in encoder.
-- `web/src/__tests__/gui*.test.ts`: keycodes, decoding, the window session and the status bar.
+- `web/src/__tests__/gui*.test.ts`: keycodes, decoding, the window session, the status bar, `imeKey()` composition isolation, keysym/paste toggle persistence, and `vt/clipboard.ts` gating/fallback (`guiClipboardIme.test.ts`).
 - `e2e/machines` (`payloads/gui`): the machine side on old kernels and C libraries (CentOS 7, Ubuntu 18.04, Alpine). The helper, gpupick and the encoder are tested in their own repositories; GPU displays, NVENC, VA-API and gpupick are checked by hand on NVIDIA and AMD machines.

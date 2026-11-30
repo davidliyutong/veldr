@@ -381,10 +381,18 @@ function moveTabsSubmenu(m: string, ws: string, keys: string[]): MenuEntry[] {
  * to another workspace, close them (one undo). */
 export function tabsMenu(m: string, ws: string, keys: string[]): MenuEntry[] {
   if (useStore.getState().viewOnly || !workspaceOf(m, ws)) return [];
+  const c = current();
+  const isCurrentWs = c?.m === m && c.ws?.id === ws;
   return [
     { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: moveTabsSubmenu(m, ws, keys) },
     'sep',
-    { label: t('menu.closeTabs', { n: keys.length }), icon: <X />, danger: true, run: () => void actions.closeTabs(m, keys) },
+    {
+      label: t('menu.closeTabs', { n: keys.length }),
+      hint: hintIf(isCurrentWs, 'tab.close'),
+      icon: <X />,
+      danger: true,
+      run: () => void actions.closeTabs(m, keys),
+    },
   ];
 }
 

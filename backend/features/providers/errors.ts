@@ -41,7 +41,9 @@ export function sanitize(text: string, key?: string): string {
   if (key && key.length >= 4) s = s.split(key).join('[key]');
   s = s
     .replace(/\b(sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, '[key]')
+    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, '[key]')
     .replace(/\bBearer\s+\S+/gi, 'Bearer [key]')
+    .replace(/\bx-(?:api|goog-api)-key:\s*\S+/gi, 'x-api-key: [key]')
     .replace(/\b(key|api_key|apikey|token)=[^\s&]+/gi, '$1=[key]')
     .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -86,7 +88,7 @@ export function parseErrorBody(text: string): { code?: string; message?: string 
     const e = (typeof j.error === 'object' && j.error ? j.error : j) as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
     const message = str(e.message) ?? str(j.message) ?? str(j.detail) ?? (typeof j.error === 'string' ? str(j.error) : undefined);
-    const code = str(e.code) ?? str(e.type) ?? str(j.code);
+    const code = str(e.code) ?? str(e.type) ?? str(e.status) ?? str(j.code);
     return { code, message };
   } catch {
     return { message: text.trim() || undefined };

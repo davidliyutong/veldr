@@ -71,6 +71,10 @@ export const GUIMessage = {
 
 /** Bounds one message (a full-screen PNG fits easily). */
 export const MAX_GUI_MESSAGE = 64 << 20;
+/** Max UTF-8 bytes of one X11 CLIPBOARD payload (fits inside viewerMessageBytes=64 KiB JSON). */
+export const MAX_GUI_CLIPBOARD_BYTES = 48 << 10;
+/** Max UTF-8 bytes of one IME/Unicode text injection command. */
+export const MAX_GUI_IME_TEXT_BYTES = 16 << 10;
 
 /** Writes one message; callers serialize writes. */
 export async function writeGUI(w: Writable, kind: number, ...parts: Uint8Array[]): Promise<void> {
@@ -146,8 +150,22 @@ export interface GUIStats {
   fallback?: string;
 }
 
+/** Clipboard update from the machine's X11 CLIPBOARD selection (XFIXES). */
+export interface GUIClipboard {
+  text: string;
+}
+
+/** Optional input/clipboard capabilities advertised by the machine's GUI helper. */
+export interface GUICaps {
+  clipboard?: boolean;
+  unicode?: boolean;
+}
+
+/** How Unicode/IME text is injected into a remote program window. */
+export type GUITextMode = 'keysym' | 'paste';
+
 /** Sent by the agent. ev: window, gone, layer, layer_gone, cursor, stats,
- * video, role; the hub adds child for browsers. */
+ * video, role, caps, clipboard; the hub adds child for browsers. */
 export interface GUIEvent {
   ev: string;
   window?: GUIWindow;
@@ -157,6 +175,8 @@ export interface GUIEvent {
   stats?: GUIStats;
   video?: GUIVideo;
   control?: boolean;
+  clipboard?: GUIClipboard;
+  caps?: GUICaps;
 }
 
 /** Sent by the hub; coordinates are relative to window id. */
@@ -172,6 +192,8 @@ export interface GUICommand {
   dx?: number;
   dy?: number;
   codecs?: string[];
+  text?: string;
+  mode?: GUITextMode;
 }
 
 /** Frame encodings. */

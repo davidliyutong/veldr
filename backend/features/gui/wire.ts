@@ -4,7 +4,7 @@
 // commands and events the hub writes, as the Go hub wrote them (members
 // in the same order, zero values left out).
 import { z } from 'zod';
-import type { GUICommand, GUIStatus, GUIWindow } from '#shared/proto/agentproto/index.ts';
+import { MAX_GUI_CLIPBOARD_BYTES, type GUICommand, type GUIStatus, type GUIWindow } from '#shared/proto/agentproto/index.ts';
 
 const int = z.number().int();
 const u32 = int.min(0).max(0xffffffff);
@@ -81,6 +81,8 @@ const agentEvent = z.object({
   stats: z.looseObject({ window: u32 }).optional(),
   video: z.looseObject({ window: u32, codec: z.string().default('') }).optional(),
   control: z.boolean().default(false),
+  clipboard: z.object({ text: z.string() }).optional(),
+  caps: z.object({ clipboard: z.boolean().optional(), unicode: z.boolean().optional() }).optional(),
 });
 
 export type AgentEvent = z.output<typeof agentEvent>;
@@ -127,6 +129,8 @@ export function marshalCommand(c: GUICommand): string {
   const o: Record<string, unknown> = { cmd: c.cmd, id: c.id };
   for (const k of ['seq', 'x', 'y', 'button', 'down', 'keycode', 'dx', 'dy'] as const) if (c[k]) o[k] = c[k];
   if (c.codecs?.length) o.codecs = c.codecs;
+  if (c.text !== undefined) o.text = c.text;
+  if (c.mode) o.mode = c.mode;
   return JSON.stringify(o);
 }
 
@@ -145,6 +149,8 @@ const viewerCommand = z.object({
   dx: field(int),
   dy: field(int),
   codecs: field(z.array(z.string())),
+  text: field(z.string().refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_GUI_CLIPBOARD_BYTES)),
+  mode: field(z.enum(['keysym', 'paste'])),
 });
 
 /** Parses a browser window's message; undefined for one that is not a
@@ -163,6 +169,8 @@ export function parseViewerCommand(text: string): GUICommand | undefined {
   for (const k of ['seq', 'x', 'y', 'button', 'keycode', 'dx', 'dy'] as const) if (r.data[k] !== undefined) c[k] = r.data[k];
   if (r.data.down !== undefined) c.down = r.data.down;
   if (r.data.codecs !== undefined) c.codecs = r.data.codecs;
+  if (r.data.text !== undefined) c.text = r.data.text;
+  if (r.data.mode !== undefined) c.mode = r.data.mode;
   return c;
 }
 

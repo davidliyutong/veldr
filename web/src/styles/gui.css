@@ -328,6 +328,44 @@ button.gui-note:hover {
   flex: 1;
   min-width: 0;
 }
+/* Hidden textarea capturing OS IME composition inside a program window. */
+.gui-ime-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  opacity: 0;
+  overflow: hidden;
+  resize: none;
+  pointer-events: none;
+}
+.gui-ime-bar {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.gui-ime-toggle {
+  background: var(--float);
+  border: 1px solid var(--line-2);
+  color: var(--fg-dim);
+  opacity: 0.75;
+}
+.gui-ime-toggle:hover,
+.gui-ime-toggle.active {
+  opacity: 1;
+  color: var(--fg);
+}
+.gui-ime-toggle.active {
+  border-color: var(--accent);
+}
 
 /* Per-machine values in the settings tab. */
 .settings-machines {

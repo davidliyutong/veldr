@@ -23,7 +23,9 @@ export function logoOf(p: Pick<ProviderView, 'type' | 'kind' | 'baseUrl' | 'name
   if (p.type === 'agent' && p.kind) return usageProvider(p.kind) ?? p.kind;
   if (p.type === 'anthropic') return 'claude';
   if (p.type === 'openai') return 'codex';
+  if (p.type === 'gemini') return 'antigravity';
   const where = `${p.baseUrl ?? ''} ${p.name}`.toLowerCase();
+  if (where.includes('generativelanguage.googleapis.com') || where.includes('gemini')) return 'antigravity';
   if (where.includes('deepseek')) return 'deepseek';
   if (where.includes('moonshot') || where.includes('kimi')) return 'kimi';
   if (where.includes('x.ai') || where.includes('grok')) return 'grok';

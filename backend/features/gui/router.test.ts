@@ -355,4 +355,50 @@ describe('routing', () => {
     t.r.command(7, b.v, { cmd: 'resume', id: 7 }, true);
     expect(t.next()).toEqual({ cmd: 'refresh', id: 7, codecs: ['vp8'] });
   });
+
+  test('clipboard and Chinese IME commands respect controller and allow gates; caps replay on attach', () => {
+    const t = attached();
+    const { rec, v } = recorder();
+    t.r.attach(7, v);
+    t.next(); // watch
+
+    // Helper capability advertisement is broadcast and replayed to late viewers.
+    expect(t.ev({ ev: 'caps', caps: { clipboard: true, unicode: true } })).toBe(false);
+    expect(rec.last).toEqual({ ev: 'caps', caps: { clipboard: true, unicode: true } });
+
+    const late = recorder();
+    t.r.attach(7, late.v);
+    expect(late.rec.events).toEqual(['window', 'caps', 'role']);
+    t.next(); // refresh
+
+    // Remote clipboard event goes to viewers while controlling, never cached across attaches.
+    t.ev({ ev: 'clipboard', clipboard: { text: 'remote text' } });
+    expect(rec.last).toEqual({ ev: 'clipboard', clipboard: { text: 'remote text' } });
+
+    // Input commands (clipboard, clipboard_request, text) require allow=true and !viewOnly.
+    t.r.command(7, v, { cmd: 'clipboard', id: 0, text: 'from viewer' }, false);
+    t.r.command(7, v, { cmd: 'text', id: 0, text: '你好', mode: 'keysym' }, false);
+    expect(t.cmds).toEqual([]);
+
+    t.r.command(7, v, { cmd: 'clipboard', id: 0, text: 'from controller' }, true);
+    t.r.command(7, v, { cmd: 'clipboard_request', id: 0 }, true);
+    t.r.command(7, v, { cmd: 'text', id: 0, text: '你好', mode: 'paste' }, true);
+    expect(t.cmds.splice(0)).toEqual([
+      { cmd: 'clipboard', id: 7, text: 'from controller' },
+      { cmd: 'clipboard_request', id: 7 },
+      { cmd: 'text', id: 7, text: '你好', mode: 'paste' },
+    ]);
+
+    // Oversized text is dropped before reaching the node.
+    t.r.command(7, v, { cmd: 'clipboard', id: 0, text: 'x'.repeat(50_000) }, true);
+    expect(t.cmds).toEqual([]);
+
+    // In viewOnly mode (another hub controls), remote clipboard events and local writes are dropped.
+    t.ev({ ev: 'role' });
+    const countBefore = rec.events.length;
+    t.ev({ ev: 'clipboard', clipboard: { text: 'private' } });
+    expect(rec.events.length).toBe(countBefore);
+    t.r.command(7, v, { cmd: 'text', id: 0, text: 'blocked', mode: 'keysym' }, true);
+    expect(t.cmds).toEqual([]);
+  });
 });

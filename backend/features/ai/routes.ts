@@ -57,7 +57,15 @@ import {
   type TaskAvailability,
   type TextRunResponse,
 } from './protocol.ts';
-import { buildCommitPrompt, buildExplainPrompt, buildPolishPrompt, buildTranslatePrompt } from './prompts.ts';
+import {
+  buildCommitPrompt,
+  buildExplainPrompt,
+  buildPolishPrompt,
+  buildTranslatePrompt,
+  generatePromptNonce,
+  sanitizeTranslateOutput,
+  stripThinkingBlocks,
+} from './prompts.ts';
 import { modelById, type CatalogModel } from './models/catalog.ts';
 import type { ModelManager } from './models/manager.ts';
 import type { LlamaWorkerManager } from './native/llama.ts';
@@ -136,8 +144,21 @@ type Resolved = { ok: true; exec: Exec } | { ok: false; fail: Fail; provider: st
  * three newlines, and the line's end unless it may go on. */
 const FIM_STOPS = ['<|endoftext|>', '<|file_sep|>', '<|fim_pad|>', '<|repo_name|>', '\n\n\n'];
 
-const pricingOf = (e: Entry): string =>
-  e.type === 'openai' ? 'openai' : e.type === 'anthropic' ? 'anthropic' : e.type === 'agent' ? `sub_${e.kind}` : '';
+function pricingOf(e: Entry): string {
+  if (e.type === 'openai') return 'openai';
+  if (e.type === 'anthropic') return 'anthropic';
+  if (e.type === 'gemini') return 'gemini';
+  if (e.type === 'agent') return `sub_${e.kind}`;
+  if (e.type === 'openai-compatible') {
+    const where = `${e.baseUrl} ${e.name}`.toLowerCase();
+    if (where.includes('generativelanguage.googleapis.com') || where.includes('gemini')) return 'gemini';
+    if (where.includes('moonshot') || where.includes('kimi')) return 'kimi';
+    if (where.includes('x.ai') || where.includes('grok')) return 'grok';
+    if (where.includes('api.openai.com')) return 'openai';
+    if (where.includes('api.anthropic.com')) return 'anthropic';
+  }
+  return '';
+}
 
 export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void {
   const cloudLane = new ConcurrencyLane(deps.limits.maxCloudConcurrent);
@@ -602,6 +623,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
         let user: string;
         let truncated: boolean | undefined;
         let stagedFiles: number | undefined;
+        let translateNonce: string | undefined;
 
         if (body.task === 'commit') {
           const m = ctx.machines.get(body.machine);
@@ -624,7 +646,8 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           system = prompt.system;
           user = prompt.user;
         } else if (body.task === 'translate') {
-          const prompt = buildTranslatePrompt(body);
+          translateNonce = generatePromptNonce();
+          const prompt = buildTranslatePrompt(body, translateNonce);
           system = prompt.system;
           user = prompt.user;
         } else {
@@ -642,6 +665,13 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           signal: ts.signal,
         });
 
+        const text =
+          body.task === 'translate'
+            ? sanitizeTranslateOutput(gen.text, translateNonce)
+            : body.task === 'polish'
+              ? stripThinkingBlocks(gen.text)
+              : gen.text;
+
         inputTokens = gen.inputTokens ?? 0;
         outputTokens = gen.outputTokens ?? 0;
         auditModel = gen.model || exec.model;
@@ -651,7 +681,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           task: body.task,
           provider,
           model: auditModel,
-          text: gen.text,
+          text,
           ...(truncated ? { truncated } : {}),
           ...(stagedFiles !== undefined ? { stagedFiles } : {}),
           ...(inputTokens > 0 || outputTokens > 0 ? { usage: { inputTokens, outputTokens } } : {}),

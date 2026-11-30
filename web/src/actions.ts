@@ -28,7 +28,7 @@ import { mediaExt } from './terminal/links';
 import { bridge, hasFrame, type BridgeCommand } from './lib/bridge';
 import { reloadFrame, setStopped } from './codeFrames';
 import { closingGroup, rememberClosed, rememberWorkspace, takeClosed, undoMs, type ClosedRecord } from './closedPanes';
-import { nameList } from './state/multiSelect';
+import { clearMulti, nameList } from './state/multiSelect';
 import { confirmUnsaved } from './unsaved';
 import { go, paneOpen, type Spot } from './paneHistory';
 import { hasMessage, t } from './i18n';
@@ -578,6 +578,7 @@ export const actions = {
       // From the last, so the others keep their indexes.
       return [...at.indexes].reverse().reduce((acc, i) => L.closeTab(acc, at.ws.id, i), l);
     });
+    clearMulti();
   },
 
   /** Closes every tab of a workspace but one (others) or those after it
