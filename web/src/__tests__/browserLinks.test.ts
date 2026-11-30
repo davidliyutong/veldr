@@ -142,30 +142,18 @@ describe('a URL below localhost', () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it('opens in a pane of the desktop app as written for the local machine, and outside in a browser', async () => {
+  it('opens in a pane as written for the local machine', async () => {
     useStore.getState().selectMachine('l');
     const local = () => L.pluginViews(hub.model.layout('l')!.workspaces[0], 'browser', 'page').map((v) => v.view);
-    // A browser frames the other loopback name only.
     await click('http://app.localhost:3000/x', 'l');
-    expect(open).toHaveBeenCalledWith('http://app.localhost:3000/x', '_blank', 'noopener,noreferrer');
-    expect(local()).toEqual([]);
-    shell.current = { browser: {} };
-    await click('http://app.localhost:3000/x', 'l');
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
     expect(local()).toMatchObject([{ url: 'http://app.localhost:3000/x' }]);
     expect(local()[0].m).toBeUndefined();
   });
 });
 
 describe('any other URL', () => {
-  it('opens outside in a browser', async () => {
-    await click('https://example.com/a');
-    expect(open).toHaveBeenCalledWith('https://example.com/a', '_blank', 'noopener,noreferrer');
-    expect(tabs().length).toBe(1);
-  });
-
-  it('opens outside in the desktop app too, in the system’s browser', async () => {
-    shell.current = { browser: {} };
+  it('opens outside in the system’s browser by default', async () => {
     for (const url of ['https://example.com/a', 'http://192.168.1.5:3000/', 'http://intranet.corp/x']) await click(url);
     expect(open.mock.calls.map((c: unknown[]) => c[0])).toEqual([
       'https://example.com/a',
@@ -175,15 +163,10 @@ describe('any other URL', () => {
     expect(tabs().length).toBe(1);
   });
 
-  it('opens in a browser pane of the desktop app with the setting at all', async () => {
+  it('opens in a browser pane with the setting at all', async () => {
     set('browser.openLinks', 'all');
-    // A browser cannot frame it: outside still.
     await click('https://example.com/a');
-    expect(open).toHaveBeenCalledTimes(1);
-    expect(tabs().length).toBe(1);
-    shell.current = { browser: {} };
-    await click('https://example.com/a');
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
     expect(views()).toMatchObject([{ url: 'https://example.com/a' }]);
     expect(views()[0].m).toBeUndefined();
     // Loopback addresses as by default.

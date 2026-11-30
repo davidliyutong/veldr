@@ -1,11 +1,8 @@
 // VS Code (code-server, docs/features/05-vscode-panes.md) on the hub's
-// side. code-server is served on the UI's own origin, so its extensions and
-// webviews can do whatever the page can: the feature is off by default and
-// has a switch per kind of client (browserRisk: plugins.vscode.enabled for
-// the desktop app's windows, plugins.vscode.browser for browsers). While
-// it is off for a client, its routes answer plugin_disabled to that client,
-// its work for that client ends (work.ts) and the bridge's messages reach
-// only pages for which it is on.
+// side. The feature is off by default (plugins.vscode.enabled). In the desktop
+// app, each (hub, machine) VS Code pane renders in an isolated-origin
+// WebContentsView (`desktop/src/vscodeHost.ts`). While it is off, its routes
+// answer plugin_disabled, its work ends (work.ts), and bridge messages stop.
 //
 //   GET  /api/m/:id/code/status   preparing code-server: phase, progress, error
 //   POST /api/m/:id/code/start    prepares (installs, starts) code-server again
@@ -94,7 +91,6 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
   const vscode = defineFeature({
     id: ID,
     defaultOff: true,
-    browserRisk: true,
     settings,
     setup(ctx) {
       const artifacts = new Artifacts({
@@ -155,11 +151,11 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         proxies.delete(id);
       });
 
-      // Turning a switch off ends its work (work.ts).
+      // Turning the switch off ends its work (work.ts).
       ctx.service('switches', async (signal) => {
-        const keys = new Set(['desktop', 'browser'].map((c) => enableSetting(vscode, c as 'desktop' | 'browser')));
+        const key = enableSetting(vscode);
         const off = ctx.settings.onChange((changes) => {
-          if (changes.some((ch) => keys.has(ch.key))) work.follow();
+          if (key && changes.some((ch) => ch.key === key)) work.follow();
         });
         await new Promise((r) => (signal.aborted ? r(null) : signal.addEventListener('abort', r, { once: true })));
         off();

@@ -26,12 +26,6 @@ export interface FeatureDef {
   toggle?: string | false;
   /** Off unless the user turns it on. */
   defaultOff?: boolean;
-  /** Its content runs on the UI's own origin (VS Code's windows), where its
-   * scripts reach whatever the page reaches. Browsers then have a switch of
-   * their own, plugins.<id>.browser, off by default, which a browser user
-   * sets only after accepting that risk; the toggle is the desktop app's
-   * switch. */
-  browserRisk?: boolean;
   /** Its settings and sections. */
   settings?: SettingsModule;
   /** The prefix of its audit events (the id by default). */
@@ -41,11 +35,9 @@ export interface FeatureDef {
 
 export const defineFeature = (d: FeatureDef): FeatureDef => d;
 
-/** The setting that turns f on for client c; undefined for a feature that
- * is always on. */
-export function enableSetting(f: FeatureDef, c: Client): string | undefined {
+/** The setting that turns f on; undefined for a feature that is always on. */
+export function enableSetting(f: FeatureDef, _c?: Client): string | undefined {
   if (f.toggle === false) return undefined;
-  if (f.browserRisk && c === 'browser') return `plugins.${f.id}.browser`;
   return f.toggle ?? `plugins.${f.id}.enabled`;
 }
 

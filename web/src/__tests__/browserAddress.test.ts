@@ -7,32 +7,19 @@
 
 import { describe, expect, it } from 'vitest';
 import { isLoopbackName, isOwnAddress, safeWebUrl } from '../lib/webUrl';
-import { canFrame, forwardedSrc, hostPort, loopbackSrc, meantUrl, otherHost, parseAddress } from '../plugins/browser/api';
+import { canFrame, forwardedSrc, hostPort, loopbackSrc, meantUrl, parseAddress } from '../plugins/browser/api';
 
 describe('the address rule', () => {
-  it('frames from the loopback name the UI is not on, and uses localhost in desktop webviews', () => {
-    expect(otherHost('127.0.0.1')).toBe('localhost');
-    expect(otherHost('localhost')).toBe('127.0.0.1');
-    expect(otherHost('LocalHost')).toBe('127.0.0.1');
-    // Any other host in a browser: no forwards.
-    for (const h of ['app.localhost', 'example.com', '192.168.1.5', '[::1]', '0.0.0.0', '']) expect(otherHost(h)).toBeUndefined();
-    // In the desktop app (<webview> in persist:browser), localhost is always used.
-    expect(otherHost('app.localhost', true)).toBe('localhost');
-    expect(otherHost('localhost', true)).toBe('localhost');
-    expect(forwardedSrc('http://localhost:3000/docs', 41000, 'app.localhost', true)).toBe('http://localhost:41000/docs');
-    expect(loopbackSrc('http://127.0.0.1:8080/x', 'app.localhost', true)).toBe('http://localhost:8080/x');
+  it('puts a forwarded page on localhost at the forward’s local port, over http', () => {
+    expect(forwardedSrc('http://localhost:3000/docs?a=1#top', 41000)).toBe('http://localhost:41000/docs?a=1#top');
+    expect(forwardedSrc('http://localhost:3000/', 3000)).toBe('http://localhost:3000/');
+    expect(forwardedSrc('not a url', 3000)).toBeUndefined();
   });
 
-  it('puts a forwarded page on the forward’s local port, over http', () => {
-    expect(forwardedSrc('http://localhost:3000/docs?a=1#top', 41000, '127.0.0.1')).toBe('http://localhost:41000/docs?a=1#top');
-    expect(forwardedSrc('http://localhost:3000/', 3000, 'localhost')).toBe('http://127.0.0.1:3000/');
-    expect(forwardedSrc('http://localhost:3000/', 3000, 'example.com')).toBeUndefined();
-  });
-
-  it('moves a loopback page of this computer to the other name, keeping its port and scheme', () => {
-    expect(loopbackSrc('http://127.0.0.1:8080/x', '127.0.0.1')).toBe('http://localhost:8080/x');
-    expect(loopbackSrc('https://localhost/x', 'localhost')).toBe('https://127.0.0.1/x');
-    expect(loopbackSrc('http://localhost:8080/', 'example.com')).toBeUndefined();
+  it('normalizes a loopback page of this computer to localhost, keeping its port and scheme', () => {
+    expect(loopbackSrc('http://127.0.0.1:8080/x')).toBe('http://localhost:8080/x');
+    expect(loopbackSrc('https://localhost/x')).toBe('https://localhost/x');
+    expect(loopbackSrc('not a url')).toBeUndefined();
   });
 
   it('maps a real address on a forward back to the machine’s port', () => {
@@ -122,9 +109,9 @@ describe('the address field', () => {
     expect(parseAddress('http://192.168.1.5:5173/')).toEqual(page('http://192.168.1.5:5173/', false, 5173));
   });
 
-  it('frames loopback addresses only, in a browser', () => {
+  it('frames any valid http(s) address in native desktop browser views', () => {
     expect(canFrame('http://localhost:3000/')).toBe(true);
-    expect(canFrame('https://example.com/')).toBe(false);
+    expect(canFrame('https://example.com/')).toBe(true);
     expect(canFrame('javascript:1')).toBe(false);
   });
 

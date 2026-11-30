@@ -8,8 +8,8 @@
 //   - Per-candidate exponential backoff cooldown so dead endpoints are skipped
 //     until their cooldown expires, and reset immediately on success.
 
-import type { Transport } from './transport.ts';
-import type { WssClientTlsConfig } from './wss.ts';
+import type { Transport } from './transport';
+import type { WssClientTlsConfig } from './wss';
 
 export type DirectEndpointScope = 'lan' | 'vpn' | 'public';
 

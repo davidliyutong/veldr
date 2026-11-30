@@ -2,7 +2,6 @@
 import { createElement, useSyncExternalStore, type MouseEvent } from 'react';
 import { create } from 'zustand';
 import { PluginBoundary } from '../components/PluginBoundary';
-import { riskDialog } from '../dialog';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
 import { builtinDefaults, setSetting, useSettings, type Client, type Section } from '../settings';
@@ -77,16 +76,9 @@ export const usePluginList = create<{ list: PluginDef[] }>(() => ({ list: [] }))
 /** Every plugin, on or off. */
 export const allPlugins = (): readonly PluginDef[] => plugins;
 
-/** The browsers' switch of a plugin whose content runs on the UI's origin
- * (browserRisk). */
-export const browserSetting = (p: PluginDef): string => `plugins.${p.id}.browser`;
-
-/** The setting that turns p on for this kind of client (the hub's
- * verdict on this page, settings.ts Client): the browsers' own for a
- * plugin with browserRisk in a browser; undefined when it is always on. */
-export function enableSetting(p: PluginDef, client: Client = useSettings.getState().client): string | undefined {
+/** The setting that turns p on; undefined when it is always on. */
+export function enableSetting(p: PluginDef, _client?: Client): string | undefined {
   if (p.enableSetting === null) return undefined;
-  if (p.browserRisk && client === 'browser') return browserSetting(p);
   return p.enableSetting ?? `plugins.${p.id}.enabled`;
 }
 
@@ -107,32 +99,11 @@ export function pluginOn(p: PluginDef, values = useSettings.getState().values, c
   return Object.values(own).some((v) => v !== false);
 }
 
-/** Asks before a setting turns on that is the browsers' switch of a plugin
- * whose content runs on the UI's origin (browserRisk): what that content
- * can reach, and Enable only once the user ticked that they understand.
- * True when accepted, and for every other setting. */
-export function acceptRisk(key: string): Promise<boolean> {
-  const r = plugins.find((p) => p.browserRisk && browserSetting(p) === key)?.browserRisk;
-  if (!r) return Promise.resolve(true);
-  return riskDialog({
-    title: t(r.title),
-    intro: t(r.intro),
-    points: r.points.map((k) => t(k)),
-    outro: r.outro.map((k) => t(k)),
-    check: t(r.check),
-    confirm: t(r.confirm),
-  });
-}
-
-/** Turns the plugin of this id on or off for this kind of client; in a
- * browser, turning on one whose content runs on the UI's origin asks
- * first (acceptRisk), and declining changes nothing. Resolves to an error
- * message, or undefined. */
+/** Turns the plugin of this id on or off. Resolves to an error message, or undefined. */
 export async function setPluginSwitch(id: string, on: boolean): Promise<string | undefined> {
   const p = plugins.find((x) => x.id === id);
   const key = p && enableSetting(p);
   if (!key) return undefined;
-  if (on && !(await acceptRisk(key))) return undefined;
   return setSetting(key, on);
 }
 

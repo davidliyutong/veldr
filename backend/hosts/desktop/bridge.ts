@@ -478,44 +478,48 @@ export async function serveRequest(port: Port, head: RequestHead, handle: (req: 
       gone();
     },
   );
-  let res: Response;
   try {
-    const req = new Request(head.url, {
-      method: head.method,
-      headers: head.headers,
-      body: body?.stream,
-      signal: aborted.signal,
-      // A streamed body (Node's fetch types know the member).
-      ...({ duplex: 'half' } as object),
+    let res: Response;
+    try {
+      const req = new Request(head.url, {
+        method: head.method,
+        headers: head.headers,
+        body: body?.stream,
+        signal: aborted.signal,
+        // A streamed body (Node's fetch types know the member).
+        ...({ duplex: 'half' } as object),
+      });
+      res = await handle(req);
+    } catch (e) {
+      res = Response.json({ error: 'internal', message: message(e) }, { status: 500 });
+    }
+    if (closed || aborted.signal.aborted) {
+      void res.body?.cancel().catch(() => {});
+      return;
+    }
+    // Set-Cookie lines go one by one (Headers.forEach joins them in some
+    // runtimes).
+    const headers: [string, string][] = [];
+    res.headers.forEach((v, k) => {
+      if (k !== 'set-cookie') headers.push([k, v]);
     });
-    res = await handle(req);
-  } catch (e) {
-    res = Response.json({ error: 'internal', message: message(e) }, { status: 500 });
-  }
-  if (closed || aborted.signal.aborted) {
-    void res.body?.cancel().catch(() => {});
-    return;
-  }
-  // Set-Cookie lines go one by one (Headers.forEach joins them in some
-  // runtimes).
-  const headers: [string, string][] = [];
-  res.headers.forEach((v, k) => {
-    if (k !== 'set-cookie') headers.push([k, v]);
-  });
-  for (const c of res.headers.getSetCookie()) headers.push(['set-cookie', c]);
-  port.post({ t: 'head', head: { status: res.status, statusText: res.statusText, headers } } satisfies Frame);
-  if (head.method === 'HEAD' || NULL_BODY.has(res.status)) {
-    void res.body?.cancel().catch(() => {});
-    return;
-  }
-  if (!res.body) {
-    port.post({ t: 'end' } satisfies Frame);
-    return;
-  }
-  try {
-    if (await pump(res.body, credit, (data) => port.post({ t: 'chunk', data } satisfies Frame))) port.post({ t: 'end' } satisfies Frame);
-  } catch (e) {
-    if (!closed) port.post({ t: 'error', message: message(e) } satisfies Frame);
+    for (const c of res.headers.getSetCookie()) headers.push(['set-cookie', c]);
+    port.post({ t: 'head', head: { status: res.status, statusText: res.statusText, headers } } satisfies Frame);
+    if (head.method === 'HEAD' || NULL_BODY.has(res.status)) {
+      void res.body?.cancel().catch(() => {});
+      return;
+    }
+    if (!res.body) {
+      port.post({ t: 'end' } satisfies Frame);
+      return;
+    }
+    try {
+      if (await pump(res.body, credit, (data) => port.post({ t: 'chunk', data } satisfies Frame))) port.post({ t: 'end' } satisfies Frame);
+    } catch (e) {
+      if (!closed) port.post({ t: 'error', message: message(e) } satisfies Frame);
+    }
+  } finally {
+    port.close();
   }
 }
 

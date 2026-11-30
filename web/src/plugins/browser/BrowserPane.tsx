@@ -35,14 +35,12 @@ import {
   attachForward,
   browserApi,
   BrowserError,
-  canFrame,
   errorText,
   forwardedSrc,
   grantForward,
   hostPort,
   isRemote,
   loopbackSrc,
-  otherHost,
   pageView,
   parseAddress,
   type ListeningPort,
@@ -76,8 +74,6 @@ type Status =
   | { s: 'start' }
   | { s: 'loading' }
   | { s: 'ready' }
-  /** A page that cannot be framed here: it opens in the browser. */
-  | { s: 'outside'; url: string }
   /** own: the app's own address, which a pane does not show. */
   | { s: 'refused'; own?: boolean }
   /** A machine's port that is not forwarded and that the user did not ask
@@ -85,8 +81,6 @@ type Status =
   | { s: 'ask' }
   /** A machine's forward was explicitly stopped: show Re-forward button. */
   | { s: 'stopped' }
-  /** App tab opened in a non-desktop browser client. */
-  | { s: 'desktopOnlyApp' }
   /** Unknown Web App ID not defined on this host. */
   | { s: 'unknownApp'; appId: string }
   /** Profile was deleted and its session partition removed. */
@@ -117,6 +111,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
   const nav = useFrames((s) => s.nav[k]);
   const retries = useFrames((s) => s.retries[k] ?? 0);
   const viewError = useFrames((s) => s.viewErrors[k]);
+  const profileViewError = viewError === 'deleted_profile' || viewError === 'unknown_profile' ? viewError : undefined;
   const stoppedForward = useFrames((s) => (vm && port !== undefined ? !!s.stoppedForwards[forwardKey(vm, port)] : false));
 
   const apps = useWebApps((s) => s.apps);
@@ -149,26 +144,23 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
       setStatus(s);
     };
 
-    // 1. Web App tabs in non-desktop browser client show desktop-only placeholder.
-    if (appTab && !caps.webApps) return fail({ s: 'desktopOnlyApp' });
-
-    // 2. Wait for Web Apps catalog before deciding unknown App/profile in desktop mode.
+    // 1. Wait for Web Apps catalog before deciding unknown App/profile.
     if (caps.webApps && (appTab || profileId) && !webAppsLoaded) {
       setStatus({ s: 'loading' });
       return;
     }
 
-    // 3. Deleted or unknown profile IDs (desktop mode only; browser client runs dev pages with a note).
+    // 2. Deleted or unknown profile IDs.
     if (caps.webApps && profileId) {
-      if ((!profileDef && deletedProfiles[profileId]) || viewError === 'deleted_profile') {
+      if ((!profileDef && deletedProfiles[profileId]) || profileViewError === 'deleted_profile') {
         return fail({ s: 'deletedProfile', profileId });
       }
-      if (!profileDef || viewError === 'unknown_profile') {
+      if (!profileDef || profileViewError === 'unknown_profile') {
         return fail({ s: 'unknownProfile', profileId });
       }
     }
 
-    // 4. Unknown App ID.
+    // 3. Unknown App ID.
     if (appTab && !appDef) {
       return fail({ s: 'unknownApp', appId: appId! });
     }
@@ -215,7 +207,6 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
 
     if (vm && port) {
       if (vm !== m) return fail({ s: 'error', code: OTHER_MACHINE, text: t('browser.error.other_machine') });
-      if (!otherHost()) return fail({ s: 'error', code: 'host', text: t('browser.error.host') });
       if (!shown) setStatus({ s: 'loading' });
       attachForward(vm, port).then(
         (f) => {
@@ -230,13 +221,9 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
         },
       );
     } else if (p.loopback) {
-      const src = loopbackSrc(url);
-      if (!src) return fail({ s: 'error', code: 'host', text: t('browser.error.host') });
-      load(src);
-    } else if (canFrame(url)) {
-      load(p.url);
+      load(loopbackSrc(url) ?? p.url);
     } else {
-      fail({ s: 'outside', url: p.url });
+      load(p.url);
     }
     return () => {
       dead = true;
@@ -257,7 +244,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
     profileDef,
     webAppsLoaded,
     deletedProfiles,
-    viewError,
+    profileViewError,
     stoppedForward,
     caps.webApps,
   ]);
@@ -267,7 +254,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
   const latest = useRef({ url, appTab, viewTitle: view.title });
   latest.current = { url, appTab, viewTitle: view.title };
   useEffect(() => {
-    if (!caps.browser || appTab || !nav?.url) return;
+    if (appTab || !nav?.url) return;
     const timer = setTimeout(() => {
       const cur = latest.current;
       if (cur.appTab) return;
@@ -277,7 +264,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
       terms.mutate(m, (l) => L.setViewFields(l, pane, { ...f, ...(title ? { title } : {}) }));
     }, 400);
     return () => clearTimeout(timer);
-  }, [caps.browser, appTab, m, pane, nav?.url, nav?.title, nav?.away]);
+  }, [appTab, m, pane, nav?.url, nav?.title, nav?.away]);
 
   /** Navigates to what was typed (or chosen in Ports). */
   const go = useCallback(
@@ -287,11 +274,6 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
       if (p.kind === 'empty') return;
       if (p.kind === 'refused') return setNote(t(p.own ? 'browser.refusedOwn' : 'browser.refused'));
       const f = pageView(m, input)!;
-      if (!canFrame(f.url, !!(f.m && f.port))) {
-        outside(f.url);
-        if (!appTab) setDevFields({ url: f.url, m: undefined, port: undefined, title: undefined });
-        return;
-      }
       if (f.m && f.port) grantForward(f.m, f.port);
       if (appTab) {
         // Navigate inside the live App tab without writing URL/title to layout.
@@ -328,16 +310,14 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
   }, [m, pane, status.s, selectProfile]);
 
   const back = (step: -1 | 1) => {
-    const to = stepPage(k, step);
-    if (to && !appTab) setDevFields({ url: to.url, m: to.forward?.m, port: to.forward?.port });
+    stepPage(k, step);
   };
 
   const local = page?.forward?.local;
   const forwarded = !!vm && port !== undefined;
   const loadedSrc = page?.src;
-  const realUrl = loadedSrc ?? (status.s === 'outside' ? status.url : undefined);
+  const realUrl = loadedSrc;
   const displayUrl = nav?.url || url;
-  const showProfileDesktopNote = !caps.webApps && !appTab && !!profileId;
 
   return (
     <div className="browser-pane">
@@ -363,13 +343,8 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
         onReload={() => reloadPage(k)}
         onStop={() => stopPage(k)}
         onOpenOutside={realUrl ? () => outside(realUrl) : undefined}
-        onDevTools={caps.nativeBrowser && page ? () => void openDevTools(k) : undefined}
+        onDevTools={page ? () => void openDevTools(k) : undefined}
       />
-      {showProfileDesktopNote && (
-        <div className="browser-note muted" data-testid="browser-profile-desktop-note">
-          {t('browser.profile.desktopOnlyNote')}
-        </div>
-      )}
       {forwarded && local !== undefined && local !== port && (
         <div className="browser-note muted">{t('browser.portNotice', { local, port: port! })}</div>
       )}
@@ -423,18 +398,6 @@ function Body({
       <div className="browser-cover muted">{vm && port ? t('browser.starting', { machine: label, port }) : t('browser.portsLoading')}</div>
     );
   if (status.s === 'refused') return <div className="browser-cover muted">{t(status.own ? 'browser.refusedOwn' : 'browser.refused')}</div>;
-  if (status.s === 'outside')
-    return (
-      <div className="browser-cover">
-        <div className="browser-start">
-          <div className="muted">{t('browser.outside')}</div>
-          <div className="browser-url ellipsis">{status.url}</div>
-          <button className="primary" onClick={() => outside(status.url)}>
-            {t('browser.outsideOpen')}
-          </button>
-        </div>
-      </div>
-    );
   if (status.s === 'ask')
     return (
       <div className="browser-cover" data-testid="browser-ask">
@@ -455,12 +418,6 @@ function Body({
             {t('browser.reforward')}
           </button>
         </div>
-      </div>
-    );
-  if (status.s === 'desktopOnlyApp')
-    return (
-      <div className="browser-cover" data-testid="browser-app-desktop-only">
-        <div className="browser-start muted">{t('browser.webApps.desktopOnly')}</div>
       </div>
     );
   if (status.s === 'unknownApp')
@@ -616,7 +573,7 @@ function Toolbar(props: {
       >
         <ArrowRight />
       </button>
-      {props.loading && caps.nativeBrowser ? (
+      {props.loading ? (
         <button className="icon" title={t('browser.stopLoading')} aria-label={t('browser.stopLoading')} onClick={props.onStop}>
           <X />
         </button>
@@ -698,7 +655,7 @@ function Toolbar(props: {
       </button>
       <button
         ref={moreBtnRef}
-        className={`icon browser-more-btn ${caps.nativeBrowser ? 'always' : ''} ${moreOpen ? 'on' : ''}`}
+        className={`icon browser-more-btn always ${moreOpen ? 'on' : ''}`}
         title={t('browser.more')}
         aria-label={t('browser.more')}
         aria-expanded={moreOpen}
@@ -844,21 +801,19 @@ function MorePopover({
         <ExternalLink />
         <span>{t('browser.openOutside')}</span>
       </button>
-      {hostCaps().nativeBrowser && (
-        <button
-          className="browser-menu-item"
-          role="menuitem"
-          data-testid="browser-devtools"
-          disabled={!onDevTools}
-          onClick={() => {
-            close();
-            onDevTools?.();
-          }}
-        >
-          <Terminal />
-          <span>{t('browser.devtools')}</span>
-        </button>
-      )}
+      <button
+        className="browser-menu-item"
+        role="menuitem"
+        data-testid="browser-devtools"
+        disabled={!onDevTools}
+        onClick={() => {
+          close();
+          onDevTools?.();
+        }}
+      >
+        <Terminal />
+        <span>{t('browser.devtools')}</span>
+      </button>
     </div>
   );
 }

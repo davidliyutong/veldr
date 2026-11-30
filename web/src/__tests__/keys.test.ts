@@ -117,15 +117,16 @@ describe('keybindings', () => {
     expect(platform('linux', false)).toBe('linux-browser');
     expect(platform(true, true)).toBe('mac');
     expect(platform(false, false)).toBe('linux-browser');
-    // jsdom: a browser on Linux by default.
+    // jsdom: desktop on Linux by default.
     expect(keyHint('app.keyboardShortcuts')).toBe('Ctrl+?');
     expect(keyHint('find.open')).toBe('Ctrl+Shift+F');
     expect(keyHint('pane.leave')).toBe('Ctrl+B');
-    // Unbound commands show no key.
-    expect(keyHint('tab.new')).toBe('');
-    expect(keyHint('code.open')).toBe('');
-    expect(keyHint('app.commandPalette')).toBe('');
+    expect(keyHint('tab.new')).toBe('Ctrl+T');
+    expect(keyHint('app.commandPalette')).toBe('Ctrl+Shift+P');
     expect(withKey('Find', 'find.open')).toBe('Find (Ctrl+Shift+F)');
+    // Unbound commands show no key.
+    useKeys.setState({ effective: registry.keybindings['linux-browser'] as Binding[] });
+    expect(keyHint('tab.new')).toBe('');
     expect(withKey('New tab', 'tab.new')).toBe('New tab');
   });
 
@@ -295,7 +296,7 @@ describe('keybindings', () => {
     }
   });
 
-  it('leaves the zoom keys to browsers, where the zoom commands do not run', () => {
+  it('enables zoom commands on desktop and respects browser keybinding profiles', () => {
     for (const p of ['mac-browser', 'windows-browser', 'linux-browser'] as Platform[]) {
       useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
       for (const init of [
@@ -309,8 +310,9 @@ describe('keybindings', () => {
         expect(ev.defaultPrevented).toBe(false);
       }
     }
-    // A page without the desktop app's shell has no zoom to change.
-    for (const id of ['view.zoomIn', 'view.zoomOut', 'view.zoomReset']) expect(commandEnabled(id), id).toBe(false);
+    // Desktop host supports zoom commands (zoomReset is disabled at 100%).
+    for (const id of ['view.zoomIn', 'view.zoomOut']) expect(commandEnabled(id), id).toBe(true);
+    expect(commandEnabled('view.zoomReset')).toBe(false);
   });
 
   it('handles only declared commands, and every one no plugin brings', () => {

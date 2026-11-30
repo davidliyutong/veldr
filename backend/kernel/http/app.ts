@@ -1,9 +1,10 @@
-// The hub's HTTP front: Hono, the same `Request → Response` under Bun.serve
-// and behind the desktop app's protocol handler. Every request passes the
-// guard (guard.ts); errors are Fails (../fail.ts) answered as
-// {error, message}. Each request gets its user's level (../access): one
-// without a level is refused; routes that change state are `mutating`:
-// refused below operate and audited with their outcome.
+// The hub's HTTP front: Hono, serving the desktop app's built-in stdio bridge
+// and authenticated hublink sessions. Every request passes the guard
+// (guard.ts); errors are Fails (../fail.ts) answered as {error, message}. Each
+// request gets its user's level (../access) from the authenticated transport
+// (never from proxy headers); one without a level is refused; routes that
+// change state are `mutating`: refused below operate and audited with their
+// outcome.
 import { Hono, type MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
@@ -22,8 +23,6 @@ export interface HttpOptions {
   audit: Audit;
   /** The grants that give each request its level. */
   access: Access;
-  /** The header naming the authenticated user (--user-header). */
-  userHeader?: string;
   logger: Logger;
   /** The machine of an id in a path. */
   machine: (id: string) => Machine | undefined;
@@ -62,18 +61,14 @@ export class Http {
     app.use(async (c, next) => {
       const facts = factsOf(c);
       const isHublink = !c.env.desktop && !!c.env.deviceId;
-      // On an authenticated hublink session, identity comes exclusively from
-      // the paired device's mapped user (never from proxy headers).
-      const who = isHublink
-        ? { ...(c.env.remote ? { remote: c.env.remote } : {}), ...(c.env.user ? { user: c.env.user } : {}) }
-        : whoOf(facts.headers, facts.remote, o.userHeader);
-      if (!isHublink && !c.env.desktop && c.env.user) who.user = c.env.user;
+      // Identity comes exclusively from the authenticated transport (Peer.user
+      // from a paired hublink session or built-in desktop stdio), never from
+      // HTTP request headers.
+      const who = whoOf(c.env.remote, c.env.desktop ? undefined : c.env.user);
       const refused = o.guard.check(facts, { authenticatedTransport: isHublink });
       if (refused) {
-        if (refused === 'proxy_secret') o.audit.log(who, 'denied.proxy_secret', { path: c.req.path });
         const [code, why] = {
-          proxy_secret: ['proxy_secret', 'missing or wrong proxy secret'],
-          host: ['host_not_allowed', 'host not allowed (add --allowed-origin)'],
+          host: ['host_not_allowed', 'host not allowed'],
           origin: ['origin_not_allowed', 'origin not allowed'],
         }[refused];
         c.header('Cache-Control', 'no-store');

@@ -7,25 +7,22 @@ import type { AuditFields, Who } from '../audit.ts';
 import type { ChannelOpen } from '../channel.ts';
 import type { Machine } from '../machines/machine.ts';
 
-/** The kinds of client the hub tells apart (SECURITY.md): the desktop
- * app's windows and browsers. VS Code's windows run on the UI's origin,
- * where their scripts can do whatever the page can, so each kind has its
- * own switch for them, and the hub applies the requesting client's. */
+/** The kind of client reaching the hub: `'desktop'` is strictly the built-in
+ * desktop app hub's own windows (always `admin`, in-process stdio bridge);
+ * remote clients arriving over authenticated hublink sessions evaluate grants
+ * from `backend/kernel/access`. */
 export type Client = 'desktop' | 'browser';
 
 /** What the host knows of a request's connection. */
 export interface Peer {
   /** The connection's remote address (an IP); undefined for a request that
-   * did not come over a network (the desktop app's windows, in process:
-   * a client on the hub's own host). */
+   * did not come over a network (the desktop app's built-in hub windows). */
   remote?: string;
-  /** The request comes from the desktop app's windows: the host vouches
-   * for it: the app's main process, which hands the hub in process the
-   * requests of its windows (hosts/electron). The command line's clients
-   * are browsers. */
+  /** The request comes from the desktop app's built-in hub windows: the app's
+   * main process vouches for it over the private stdio bridge. Always false on
+   * remote hublink sessions. */
   desktop: boolean;
-  /** Authenticated user id from a paired hublink session (takes precedence
-   * over proxy headers when set by an authenticated transport). */
+  /** Authenticated user id from a paired hublink session (`paired_devices.user`). */
   user?: string;
   /** Caller device class (P6/P7: 'desktop' | 'mobile'; defaults to 'desktop'). */
   deviceClass?: DeviceClass;
@@ -50,11 +47,10 @@ export interface Vars {
   hubLevel: Level | undefined;
   /** Resource tags evaluated for this request. */
   resourceTags: readonly string[];
-  /** A program of the hub's own host talking to its loopback address
-   * directly, not through a proxy (guard.ts sameHost). */
+  /** True for the built-in desktop hub's local windows (and direct local
+   * loopback callers in tests); always false for remote hublink sessions. */
   sameHost: boolean;
-  /** The request's origin when the hub vouches that no other program
-   * serves pages of it; "" otherwise (guard.ts trustedOrigin). */
+  /** The request's origin when explicitly trusted by this hub; "" otherwise. */
   trustedOrigin: string;
   who: Who;
   /** What a mutating route acted on, for its audit record (a path, a

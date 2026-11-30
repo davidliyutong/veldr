@@ -44,7 +44,6 @@ import { useGui } from './gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from './download';
 import { noteFocusedTerminal, sendTarget } from './lib/bridge';
 import { windowFocused } from './codeFrames';
-import { followVSCodeSwitch } from './plugins/vscode/workers';
 import { isStatusWidget, type StatusWidgetDef } from './plugins/api';
 import { describeView, pluginMessage, useActivePlugins, usePanels, usePluginOn } from './plugins/registry';
 import { RightBar } from './components/RightBar';
@@ -242,7 +241,6 @@ export function App() {
     const offUnload = warnOnUnload();
     const offClose = followDesktopClose();
     const offFolders = takeOpenedFolders();
-    const offWorkers = followVSCodeSwitch();
     const offWindows = initMainWindowSync({ onDock: (dm, dpane) => actions.focusPane(dm, dpane) });
     const offSwipe = followSwipe();
     // Scratchpads' texts kept by an earlier page are asked about when their
@@ -285,7 +283,6 @@ export function App() {
       offUnload();
       offClose();
       offFolders();
-      offWorkers();
       offWindows();
       offSwipe();
       gone = true;

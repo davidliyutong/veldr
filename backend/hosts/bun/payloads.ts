@@ -1,9 +1,10 @@
 // The command line's payloads (kernel/payloads.ts): a tar archive embedded
 // in the executable at build time (`bun build --compile … payload.tar`,
 // found among Bun.embeddedFiles), laid out as payloads() reads it; the
-// development flags --agent-dir, --ext-dir and --web-dir come first. A
-// development run from the sources (`make dev-hub`) has no archive and
-// reads what scripts/build.sh staged in the repository's dist/payload.
+// development flags --agent-dir and --ext-dir come first, and `<slug> desktop`
+// may also pass `webDir` via its stdio start message. A development run from
+// the sources has no archive and reads what scripts/build.sh staged in the
+// repository's dist/payload.
 import { openSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirFiles, layered, payloads, type Files, type Payloads } from '#kernel/payloads.ts';

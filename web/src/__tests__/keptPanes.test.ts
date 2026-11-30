@@ -13,7 +13,6 @@ import {
   keptFilePaneLimit,
   MAX_KEPT_CHAT_PANES,
   MAX_KEPT_FILE_PANES,
-  MAX_PROTECTED_CHAT_PANES,
   protectedChatPaneLimit,
   resetKeptPanes,
   type KeptChatPane,
@@ -155,25 +154,11 @@ describe('kept chat panes', () => {
     expect(panes.filter((p) => p.startsWith('view:idle'))).toHaveLength(MAX_KEPT_CHAT_PANES);
   });
 
-  it('uses higher kept-pane limits in the Desktop app than in a browser tab', () => {
-    const g = globalThis as { desktopShell?: unknown };
-    const prev = g.desktopShell;
-    try {
-      delete g.desktopShell;
-      expect([keptFilePaneLimit(), keptChatPaneLimit(), protectedChatPaneLimit()]).toEqual([
-        MAX_KEPT_FILE_PANES,
-        MAX_KEPT_CHAT_PANES,
-        MAX_PROTECTED_CHAT_PANES,
-      ]);
-      g.desktopShell = {};
-      expect([keptFilePaneLimit(), keptChatPaneLimit(), protectedChatPaneLimit()]).toEqual([
-        DESKTOP_MAX_KEPT_FILE_PANES,
-        DESKTOP_MAX_KEPT_CHAT_PANES,
-        DESKTOP_MAX_PROTECTED_CHAT_PANES,
-      ]);
-    } finally {
-      if (prev === undefined) delete g.desktopShell;
-      else g.desktopShell = prev;
-    }
+  it('uses desktop kept-pane limits at runtime', () => {
+    expect([keptFilePaneLimit(), keptChatPaneLimit(), protectedChatPaneLimit()]).toEqual([
+      DESKTOP_MAX_KEPT_FILE_PANES,
+      DESKTOP_MAX_KEPT_CHAT_PANES,
+      DESKTOP_MAX_PROTECTED_CHAT_PANES,
+    ]);
   });
 });

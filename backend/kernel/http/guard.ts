@@ -1,19 +1,14 @@
-// The guards every request passes (SECURITY.md). The hub has no login of
-// its own: it trusts whoever reaches it, so it listens on loopback behind an
-// authenticating reverse proxy, and these limit the damage of a
-// misconfiguration and of hostile web pages:
+// The guards every request passes (SECURITY.md):
 //
-//   - Host/Origin allowlist (DNS rebinding, cross-site WebSocket hijacking);
-//   - the proxy's secret header on requests not from this host's loopback;
+//   - Host/Origin checks for desktop windows and authenticated hublink
+//     sessions (DNS rebinding, cross-site WebSocket hijacking);
 //   - each request's level from the hub's grants (app.ts, ../access);
-//   - CSP and framing headers on our pages;
+//   - CSP and framing headers on desktop UI pages;
 //   - the audit log of security-relevant actions (../audit.ts).
-import { timingSafeEqual } from 'node:crypto';
+//
+// Headless hubs do not listen on TCP for browsers and accept no reverse-proxy
+// authentication or proxy secret headers.
 import { isIP } from 'node:net';
-import { NAME } from '#shared/lib/brand.ts';
-
-/** Carries the shared secret from the reverse proxy. */
-export const PROXY_SECRET_HEADER = `X-${NAME}-Proxy-Secret`;
 
 /** The host part of a Host header or host:port, without brackets. */
 export function hostOnly(hostport: string): string {
@@ -55,22 +50,14 @@ export interface RequestFacts {
   host: string;
   headers: Headers;
   /** The connection's remote address; undefined in process (the desktop
-   * app's windows). */
+   * app's built-in hub windows). */
   remote?: string;
 }
 
-/** The request comes from a program of the hub's own host that talks to
- * the loopback address directly: a loopback peer, a loopback Host, and no
- * proxy in between (a proxy on the same host keeps the public Host or adds
- * X-Forwarded-For). */
+/** The request comes from a program of the hub's own host talking to loopback
+ * directly. */
 export function sameHost(r: RequestFacts): boolean {
   return isLoopbackAddr(r.remote) && isLoopbackHost(hostOnly(r.host)) && !r.headers.get('X-Forwarded-For');
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
 }
 
 const parseOrigin = (o: string): URL | null => {
@@ -82,17 +69,14 @@ const parseOrigin = (o: string): URL | null => {
   }
 };
 
-/** scheme://host[:port] in lower case, as browsers write an origin. */
+/** scheme://host[:port] in lower case, as origins are serialized. */
 const originKey = (u: URL) => `${u.protocol}//${u.host}`.toLowerCase();
 
 export interface GuardOptions {
-  /** Extra browser origins (scheme://host[:port]) allowed to use the API:
-   * the reverse proxy's public origin, the desktop app's. */
+  /** Explicit origins (scheme://host[:port]) allowed to use the hub, e.g. the
+   * desktop app's `https://<slug>.localhost`. */
   allowedOrigins?: readonly string[];
-  /** When set, the reverse proxy sends it in PROXY_SECRET_HEADER on
-   * requests that do not come from this host's loopback. */
-  proxySecret?: string;
-  /** Logs an --allowed-origin that is not an origin. */
+  /** Logs an allowedOrigins entry that is not a valid origin. */
   logger?: (line: string) => void;
 }
 
@@ -100,16 +84,12 @@ export interface GuardOptions {
 export class Guard {
   private readonly origins = new Set<string>();
   private readonly hosts = new Set<string>();
-  private readonly secret: string;
-  /** The port the hub holds on both loopback addresses (ownLocalhost). */
-  private localhostPort = '';
 
   constructor(o: GuardOptions = {}) {
-    this.secret = o.proxySecret ?? '';
     for (const raw of o.allowedOrigins ?? []) {
       const u = parseOrigin(raw.replace(/\/+$/, ''));
       if (!u) {
-        o.logger?.(`ignoring invalid --allowed-origin ${JSON.stringify(raw)}`);
+        o.logger?.(`ignoring invalid allowed origin ${JSON.stringify(raw)}`);
         continue;
       }
       this.origins.add(originKey(u));
@@ -117,37 +97,15 @@ export class Guard {
     }
   }
 
-  /** Tells the guard that the hub listens on port on both loopback
-   * addresses (127.0.0.1 and ::1), so that http://localhost:<port> leads to
-   * it whichever a browser tries (trustedOrigin). */
-  ownLocalhost(port: string): void {
-    this.localhostPort = port;
-  }
-
-  /** The request carries the proxy secret, or needs none: a browser on
-   * this host talking to the loopback address directly. */
-  proxySecretOK(r: RequestFacts): boolean {
-    if (!this.secret || sameHost(r)) return true;
-    return safeEqual(r.headers.get(PROXY_SECRET_HEADER) ?? '', this.secret);
-  }
-
-  /** The Host is a loopback name or an allowed origin's. */
+  /** The Host is a loopback name or an allowed origin's host. */
   hostAllowed(host: string): boolean {
     const h = hostOnly(host).toLowerCase();
     return isLoopbackHost(h) || this.hosts.has(h);
   }
 
   /** Whether a request for host (its Host header) may carry origin: an
-   * allowed origin, or the request's own origin on loopback, which is the
-   * page the hub served. Another page of the same machine (a development
-   * server, a forwarded port, any program on another loopback port) is
-   * another site: its scripts open WebSockets with their own Origin, and
-   * the hub has no login to stop them. The scheme of a loopback origin is
-   * not compared: the hub serves no TLS, so behind a proxy on loopback
-   * that does, the page's is https and the request's is not. Without a
-   * port in the Host the scheme tells http://localhost (port 80) from
-   * https://localhost (443), so there the origin must be the http one; a
-   * TLS proxy on the default port names its origin with --allowed-origin. */
+   * explicitly allowed origin (e.g. the desktop app's `https://<slug>.localhost`),
+   * or a matching loopback origin on the same host and port. */
   originAllowed(origin: string, host: string): boolean {
     if (origin === 'null') return false;
     const u = parseOrigin(origin);
@@ -158,55 +116,33 @@ export class Guard {
     return u.protocol === 'http:' || u.protocol === 'https:';
   }
 
-  /** The request's Origin when no other program can serve a page of that
-   * origin: an allowed origin, which the operator names, or the hub's own
-   * under the name localhost: its port, held on both loopback addresses,
-   * asked for under that very Host from this host. "" otherwise. What a
-   * browser binds to an origin (a WebAuthn credential) is taken only for
-   * such an origin.
-   *
-   * A browser sends no Origin with a page's own GETs: there the page says
-   * that the request is its own (Sec-Fetch-Site: same-origin) and the
-   * origin is the request's Host, under the scheme that makes it one the
-   * hub vouches for. */
+  /** The request's Origin when it is explicitly trusted by this hub
+   * (`allowedOrigins`), or "" otherwise. */
   trustedOrigin(r: RequestFacts): string {
     const origin = r.headers.get('Origin');
     if (!origin) {
       if ((r.method !== 'GET' && r.method !== 'HEAD') || r.headers.get('Sec-Fetch-Site') !== 'same-origin') return '';
       for (const scheme of ['http', 'https']) {
-        const got = this.trustedOriginOf(r, `${scheme}://${r.host}`);
+        const got = this.trustedOriginOf(`${scheme}://${r.host}`);
         if (got) return got;
       }
       return '';
     }
-    return this.trustedOriginOf(r, origin);
+    return this.trustedOriginOf(origin);
   }
 
-  private trustedOriginOf(r: RequestFacts, origin: string): string {
+  private trustedOriginOf(origin: string): string {
     const u = parseOrigin(origin);
     if (!u) return '';
     const norm = originKey(u);
-    if (this.origins.has(norm)) return norm;
-    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
-    if (
-      this.localhostPort &&
-      u.protocol === 'http:' &&
-      u.hostname.toLowerCase() === 'localhost' &&
-      port === this.localhostPort &&
-      u.host.toLowerCase() === r.host.toLowerCase() &&
-      sameHost(r)
-    )
-      return norm;
-    return '';
+    return this.origins.has(norm) ? norm : '';
   }
 
   /** Why the guard refuses a request, or null when it passes.
-   * authenticatedTransport is true only for Noise-IK authenticated hublink
-   * sessions (where proxySecret does not apply and `.localhost` HTTPS remote
-   * window origins match their own host). */
-  check(r: RequestFacts, opts?: { authenticatedTransport?: boolean }): 'proxy_secret' | 'host' | 'origin' | null {
+   * authenticatedTransport is true for Noise-IK authenticated hublink sessions
+   * (where `.localhost` HTTPS remote window origins match their own host). */
+  check(r: RequestFacts, opts?: { authenticatedTransport?: boolean }): 'host' | 'origin' | null {
     const authTransport = opts?.authenticatedTransport === true;
-    if (!authTransport && !this.proxySecretOK(r)) return 'proxy_secret';
     if (!this.hostAllowed(r.host)) return 'host';
     const origin = r.headers.get('Origin');
     // Same-origin GETs of static assets never carry a foreign Origin;
@@ -238,35 +174,15 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Cross-Origin-Opener-Policy': 'same-origin',
 };
 
-/** What a page served under host may frame beside itself: the http pages
- * of the other loopback name than its own, under any port. Cookies ignore
- * ports, so a frame under the UI's own name would share the cookies of the
- * UI's host: the policy names the other name only, as the page does when
- * it loads one (otherHost in web/src/plugins/browser/api.ts). Any other
- * host (a reverse proxy's name, [::1]) frames no loopback page: its
- * localhost is not known to be the hub's. */
-export function frameSources(host: string): string {
-  switch (hostOnly(host).toLowerCase()) {
-    case 'localhost':
-      return ' http://127.0.0.1:*';
-    case '127.0.0.1':
-      return ' http://localhost:*';
-  }
-  return '';
-}
-
-/** The policy of the UI shell. 'unsafe-inline' styles are needed by React
- * inline styles; scripts come only from our origin. 'wasm-unsafe-eval'
+/** The policy of the desktop UI shell. 'unsafe-inline' styles are needed by
+ * React inline styles; scripts come only from our origin. 'wasm-unsafe-eval'
  * lets the page compile WebAssembly (the terminal emulator); it does not
- * allow eval or inline scripts. Frames are the UI's own (VS Code's
- * windows) and, for the browser pane in a browser, frameSources; the
- * desktop app shows its browser panes in webviews, which this policy does
- * not govern. */
-export function appCSP(host: string, desktop: boolean): string {
-  const frames = "'self'" + (desktop ? '' : frameSources(host));
+ * allow eval or inline scripts. Browser panes and VS Code run in isolated
+ * native WebContentsViews, so the UI shell frames only `'self'`. */
+export function appCSP(): string {
   return (
     "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; " +
     "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; " +
-    `frame-src ${frames}; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'`
+    "frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'"
   );
 }

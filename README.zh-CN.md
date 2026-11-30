@@ -2,18 +2,18 @@
 
 [English](README.md) | 简体中文
 
-基于 [herdr-core](https://github.com/herdrdev/herdr-core) 终端核心的 Web IDE，以终端为中心，支持多台机器，围绕 agent 工作流设计：在一个浏览器标签页里使用所有机器上的 workspace 和终端，VS Code（code-server）点一下就能打开。
+基于 [herdr-core](https://github.com/herdrdev/herdr-core) 终端核心的桌面优先、多机器、智能体原生 IDE：在一个桌面应用里使用本机与远端所有机器的工作区和终端，独立隔离的 VS Code（code-server）窗格点一下就能打开，并可通过端到端加密的 hublink 连接远端无头 hub。
 
 > 英文版 README 为主版本，本文与其保持相同的章节结构。
 > 参数、快捷键等参考资料统一维护在英文文档 [docs/reference.md](docs/reference.md) 中。
 
-![一个标签页里的工作站和 GPU 服务器：agent 收件箱里 Claude Code 在等待处理，分屏里是对话和终端，旁边是 GPU 监控](docs/images/overview.zh-CN.png)
+![一个窗口里的工作站和 GPU 服务器：agent 收件箱里 Claude Code 在等待处理，分屏里是对话和终端，旁边是 GPU 监控](docs/images/overview.zh-CN.png)
 
 ## 功能
 
-- **浏览器里的终端**：编译成 WebAssembly 的 Ghostty 终端库模拟每个终端，并用 WebGL 绘制。
+- **硬件加速终端**：编译成 WebAssembly 的 Ghostty 终端库模拟每个终端，并用 WebGL 绘制。
   按键按窗格里程序的模式编码（包括 kitty 键盘协议），支持鼠标、中文输入法、滚动回看和 OSC 52 复制。
-- **工作区、标签页和分屏**：保存在每台机器上的布局文档，所有浏览器和桌面应用看到的都一样。
+- **工作区、标签页和分屏**：保存在每台机器上的布局文档，在桌面窗口与已连接的远端客户端之间保持同步。
   用鼠标即可拖动、重命名、固定、分屏和排序，也可将标签页拖出或移至独立窗口并在不中断会话的情况下移回主窗口；右键任何东西都能打开它的命令菜单。
   固定的标签页排在最前，`cmd+w` 也不会关闭它。
   按住 Cmd（Windows 和 Linux 上为 Alt）左右来回滑动即可选择标签页，指针在左侧栏上时上下滑动则选择工作区，越过第一个工作区继续上滑则选择“智能体”区中的智能体，松开按键即切换（智能体已完成的任务随之标为已读）。
@@ -21,7 +21,7 @@
 - **按键留给程序**：默认快捷键很少，几乎不占用终端里程序要用的按键；`ctrl+b` 把键盘焦点从编辑器移到窗格标题栏，再按一次移回；在终端里它仍归程序（如 tmux）。
   所有快捷键都可以重新绑定或取消，包括组合键。
 - **自带终端核心**：第一次显示某台机器的终端时自动把 herdr-core 装到那台机器上；机器上不需要预先安装任何东西，也不需要外网。
-  关闭浏览器或停止 hub（控制端）后，程序继续运行。
+  退出桌面应用或停止 hub（控制端）后，程序继续运行。
 - **工作区自动恢复**：机器重启后，标签页恢复为各自文件夹里的 shell。
   Claude Code、Codex 和 Antigravity 经机器确认后回到各自原来的会话（`claude --resume <id>`、`codex resume <id>`、`agy --resume <id>`），否则接着该文件夹里最近的一次对话继续（[33](docs/features/33-workspace-restore.md)）。
 - **多机器**：可以添加 `~/.ssh/config` 里的任意主机或任意 ssh 目标。
@@ -38,19 +38,18 @@
 - **终端历史**：为某台机器打开后（终端输出里可能有机密，默认关闭），机器会保存有上限的终端输出快照。
   终端核心重启后，每个终端会在新 shell 上方显示原来的输出（[36](docs/features/36-terminal-history.md)）。
 - **按需打开 VS Code**：每台机器一个 code-server，由 hub 所在主机安装、机器无需外网，作为窗格显示在终端旁边；终端里的 `path:line` 链接默认在文件资源管理器的预览编辑器中打开，将 `files.openLinks` 设为 `vscode` 时在 VS Code 中打开。
-  在桌面应用中每台机器的工作台运行在独立源的原生 `WebContentsView` 中；在浏览器中仍默认关闭，因为其扩展与界面共用同一个源。
-- **程序窗口**：远端 Linux 机器上程序打开的窗口（matplotlib、MuJoCo、Isaac Sim）会在浏览器窗口里显示；有 GPU 时用 GPU 绘制，画面变化时以视频传输。
+  每台机器的工作台都运行在拥有独立源与独立存储分区的原生 `WebContentsView` 中（[05](docs/features/05-vscode-panes.md)）。
+- **程序窗口**：远端 Linux 机器上程序打开的窗口（matplotlib、MuJoCo、Isaac Sim）会在独立的应用窗口里显示；有 GPU 时用 GPU 绘制，画面变化时以视频传输。
 - **快速查看**：在终端里 ⌘/Ctrl+点击或右键路径，即可在旁边分屏预览图片、视频、音频、PDF、代码（约 125 种语言）或 Markdown；文件夹则在文件资源管理器的树中展开。
 - **公式**：鼠标停在 agent 输出的 LaTeX 公式上，即可看到排版后的公式并复制源码。
 - **查找**：按 ⌘F（其他系统为 Ctrl+Shift+F）可在窗格的输出里查找文字，包括滚动回看的内容。
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传并粘贴路径；任何路径都可以下载，文件夹打包成 zip。
   状态栏显示传输进度。
-- **多用户同时使用**：hub 是一台服务器，就像游戏服务器之于玩家：所有浏览器和桌面应用看到同样的终端，都可以输入。
-  每个用户能做什么由 hub 中按标签授予的权限决定（在另有授权之前，所有用户都有完全权限）。
-- **插件与右侧栏**：以插件形式提供的功能会添加面板、窗格、命令和状态栏项目；每个插件都可以在“设置 › 插件”中关闭，右侧栏图标也支持按浏览器拖拽排序或隐藏；按住 Cmd（Windows 和 Linux 上为 Alt）上下来回滑动即可从列表中选择工具，松开按键即切换（macOS 桌面版每走一格触控板会轻震一下）。
+- **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`，默认不监听 TCP 端口），桌面应用与 Mobile PWA 通过 Noise IK hublink（SSH、WebRTC 或显式启用的 WSS）连接。
+  已配对客户端共享终端、布局与对话，每个用户和设备类别的权限由 hub 数据库中按标签授予的权限决定（在另有授权之前，所有用户都有完全权限）。
+- **插件与右侧栏**：以插件形式提供的功能会添加面板、窗格、命令和状态栏项目；每个插件都可以在“设置 › 插件”中关闭，右侧栏图标也支持在本地拖拽排序或隐藏；按住 Cmd（Windows 和 Linux 上为 Alt）上下来回滑动即可从列表中选择工具，松开按键即切换（macOS 上每走一格触控板会轻震一下）。
 - **文件资源管理器**：机器上文件的树，跟随当前终端，支持全项目文件名筛选（含正则表达式）；把条目拖到终端即粘贴其路径，拖到对话中即作为文件附加；编辑器内置 Markdown 预览/分栏/源码模式，保存时绝不会覆盖在机器上发生的修改；新标签页里的“便笺”可随手记录，保存时再选择位置（[28](docs/features/28-file-explorer.md)）。
-- **浏览器**：标签页可以通过按需或手动端口转发显示机器 `localhost` 上的服务，并在右侧「端口转发」面板中管理及按需探测 HTTP/HTTPS 端口；转发只在你自己打开时建立（[32](docs/features/32-browser-and-ports.md)）。
-  在桌面应用中，浏览器标签页运行在原生 `WebContentsView` 中，支持独立开发者工具、侧栏 Web Apps 启动器和相互隔离的多身份会话池（[45](docs/features/45-web-apps.md)）。
+- **浏览器**：原生 `WebContentsView` 标签页通过按需或手动端口转发显示机器 `localhost` 上的服务，在右侧「端口转发」面板中管理（连接多个远端 hub 时按 Hub 分组）并支持按需探测 HTTP/HTTPS 端口、独立开发者工具、侧栏 Web Apps 启动器和相互隔离的多身份会话池；转发只在你自己打开时建立（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
 - **Git**：不用 VS Code 也有 VS Code 的源代码管理和 Git Graph，作用于当前窗格所在的仓库，任何机器都可以：暂存所选范围、提交、分支、拉取和推送（[31](docs/features/31-git.md)）。
 - **系统监控与任务管理器**：每台机器的 CPU、内存、GPU、网络和磁盘，硬件温度与风扇转速，以及带确认的进程树（[34](docs/features/34-system-monitor.md)）。
 - **项目搜索**：搜索面板像 VS Code 的搜索视图一样，在任一机器上某个文件夹的文件中查找文本，支持区分大小写、全字匹配、正则表达式以及包含和排除的文件，点击即在匹配处打开；机器上有 ripgrep 时使用 ripgrep，否则使用自带的有限搜索（[41](docs/features/41-project-search.md)）。
@@ -59,9 +58,9 @@
 - **AI 提供方**：在「设置 › AI」中统一管理应用调用模型的所有方式：OpenAI、Anthropic 以及任意 OpenAI 兼容端点（每种可添加多个，密钥保存在 hub 主机上且不再显示）、各机器上已登录的编程智能体和本地模型；各功能的用途（与各智能体的对话、AI 助手的每项任务）用同一个选择器选定提供方和模型，模型的显示与屏蔽在各处一致（[44](docs/features/44-ai-providers.md)）。
 - **AI 助手**：默认关闭的插件，支持根据暂存区变更生成 Git 提交描述、可查看可清除缓存的逐段与批量差异审查（暂存或移动后仍命中缓存）、代码选区与对话消息的解释和翻译、可选本地或 API 模型且可调参并带统计的行内补全、在终端、对话和编辑器中的语音听写（一直收音直到你结束，每句话追加到光标处；长按 Option/Alt 说话、会参考你输入习惯的润色与撤销，带统计）以及长期用量统计（[43](docs/features/43-ai-assistant.md)）。
 - **Agent 协作**：按工作区启用（默认关闭）的 Agent 互联 MCP，支持 Claude Code、Codex、Antigravity、Kimi Code 与 Grok，提供 25 个按工作区隔离的工具、严格绑定 `(会话, 对象, 动作)` 的审批、有界 SQLite 信箱与唤醒控制，以及基于 Git 的托管配置（`skills`、`agents`、`rules`、`MCP`），在节点上原子激活并仅注入到对话会话、不修改 `$HOME`（[47](docs/features/47-agent-collab.md)）。
-- **设置**：界面语言（中文、英文）、主题、终端字体和配色、通知以及所有快捷键，集中在一个与 VS Code 布局相同、可搜索的标签页里；它在每个浏览器里各自打开、位于终端旁边，不会改变其他客户端看到的布局。
+- **设置**：界面语言（中文、英文）、主题、终端字体和配色、通知以及所有快捷键，集中在一个与 VS Code 布局相同、可搜索的标签页里；它在每个客户端各自打开、位于终端旁边，不会改变其他客户端看到的布局。
   保存在 hub 所在主机上的两个 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
-  macOS 和 Windows 11 上的桌面应用可以把窗口设为玻璃材质，模糊地透出后面的桌面。
+  在 macOS 和 Windows 11 上可以把窗口设为玻璃材质，模糊地透出后面的桌面。
 
 ## 截图
 
@@ -75,7 +74,7 @@
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/windows.zh-CN.png"><img src="docs/images/windows.zh-CN.png" width="100%" alt="GPU 服务器上固定的双源干涉图，合成在启动它的终端画面上"></a>
-      <br><b>程序窗口：</b>远端 Linux 机器上 matplotlib 打开的窗口，会出现在单独的浏览器窗口里，支持鼠标和键盘。
+      <br><b>程序窗口：</b>远端 Linux 机器上 matplotlib 打开的窗口，会出现在独立的应用窗口里，支持鼠标和键盘。
     </td>
   </tr>
   <tr>
@@ -110,8 +109,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/images/security.zh-CN.png"><img src="docs/images/security.zh-CN.png" width="100%" alt="VS Code 浏览器风险确认，已勾选了解风险"></a>
-      <br><b>明确的浏览器安全确认：</b>在浏览器中启用 VS Code 前，需要确认其扩展和 webview 能访问什么。
+      <a href="docs/images/security.zh-CN.png"><img src="docs/images/security.zh-CN.png" width="100%" alt="访问权限、标签授权与已配对设备设置界面"></a>
+      <br><b>访问控制与已配对设备：</b>在设置中直接管理用户、按标签授予的权限、待审批配对请求以及已配对的 hublink 设备。
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/browser.zh-CN.png"><img src="docs/images/browser.zh-CN.png" width="100%" alt="浏览器窗格里的远端训练仪表盘和端口转发列表"></a>
@@ -152,7 +151,9 @@
 
 ## 快速开始
 
-在 Linux 或 macOS 上一键安装 CLI（默认安装到 `~/.local/bin/veldr`，并校验发布包的 `SHA256SUMS`）：
+在 macOS、Windows 或 Linux 上直接从 [GitHub Releases](https://github.com/davidliyutong/veldr/releases) 下载[桌面应用](#桌面应用)即可开始使用。
+
+若要在常开 Linux 或 macOS 主机上运行无头 hub（仅监听 `<run>/client.sock`，权限 `0600`，供已配对的桌面应用与 Mobile PWA 连接），可一键安装 CLI（默认安装到 `~/.local/bin/veldr`，并校验发布包的 `SHA256SUMS`）：
 
 ```bash
 curl -fsSL https://veldr.app/cli/install.sh | sh
@@ -175,7 +176,7 @@ SSH 机器用侧栏的「添加机器…」添加。
 从 GitHub Releases 下载的 hub 会让每台机器自行下载对应平台的程序。
 自己构建的 hub 只能服务与它平台相同的机器；要服务其他平台的机器，请连同本机平台一起构建（`TARGETS="linux/amd64 linux/arm64 …" make build`），再用 `--agent-dir dist/release` 启动。
 
-打开 <http://127.0.0.1:7780>。
+通过 `veldr pair`（或受限 SSH `veldr dial`）配对桌面客户端或 Mobile PWA，详见[远程访问](#远程访问)。
 状态栏可以打开命令面板和快捷键列表。
 全部参数见 [docs/reference.md](docs/reference.md)。
 
@@ -215,9 +216,8 @@ tar -xzf "$name.tar.gz"
 
 ## 桌面应用
 
-同一套界面也提供 Electron 桌面应用，自带一个 hub（在应用内运行，不监听任何端口，instance 为 `desktop`），支持 macOS、Windows 和 Linux。
-它只服务自己的窗口，不对浏览器提供 Web 服务（浏览器请使用 `veldr`）。
-它的设置、快捷键、机器列表和变量库保存在 `~/.veldr/`，与不带 `--instance` 运行的 `veldr` 相同，所以在同一台电脑上，其中一个运行时另一个无法启动；各机器上的终端和对话与默认命名空间的所有 hub 共用。
+桌面应用是主要客户端，基于 Electron，支持 macOS、Windows 和 Linux，内置通过多路复用 stdio 运行、不监听任何端口的 hub（`veldr desktop`，instance 为 `desktop`），并可通过 hublink（SSH、WebRTC 或显式启用的 WSS）连接远端无头 hub。
+内置 hub 的设置、快捷键、机器列表和变量库保存在 `~/.veldr/`，与不带 `--instance` 运行的 `veldr` 相同，所以在同一台电脑上，其中一个运行时另一个无法启动；各机器上的终端和对话与默认命名空间的所有 hub 共用。
 可从 GitHub Releases 下载：
 
 | | macOS | Windows | Linux |
@@ -257,7 +257,12 @@ ARCH=x64 make desktop-dist       # 其他架构；默认使用当前 Node 的架
 
 ## 远程访问
 
-浏览器访问时，veldr 本身不带登录：让它只监听 `127.0.0.1`，前面放一个负责登录和 HTTPS 的反向代理（Tailscale、Caddy、nginx），再用 `--allowed-origin` 告诉它代理的对外地址、用 `--user-header` 指定单一身份头。远程桌面模式则无需暴露 TCP 端口：Linux 与 macOS 上的 `veldr serve` 会在 `0600` Unix socket（`client.sock`）上接受经 SSH 转发的端到端 Noise IK hublink 会话（`veldr pair`、`veldr dial`、`veldr devices`，非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）。多个用户可以同时使用同一个 hub，能做什么（查看、操作、管理）由 hub 数据库中的标签授权决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。另外还有反代密钥头、审计日志等安全围栏。详见 [docs/deployment.md](docs/deployment.md)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。
+无头 `veldr serve` 默认不监听任何 TCP 端口，也不提供浏览器 WebUI。
+Linux 与 macOS 上的 hub 仅在 `0600` Unix socket（`<run>/client.sock`）上接受端到端加密的 Noise IK hublink 会话，可通过 SSH（`veldr pair`、`veldr dial`、`veldr devices`，非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）、WebRTC 或显式启用的 WSS 直连端点访问。
+已配对的桌面应用与 Mobile PWA（`device_class: "mobile"`）可以同时使用同一个 hub。
+每个用户能做什么（查看、操作、管理）由 hub 数据库中的标签授权与设备类别决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。
+可通过 `--audit-log` 记录安全相关事件。
+详见 [docs/deployment.md](docs/deployment.md)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。
 
 ## 离线（air-gap）环境
 
@@ -280,7 +285,7 @@ code-server 和扩展在运行 veldr 的主机上准备好，再推送到各台�
 ## 文档
 
 - [docs/reference.md](docs/reference.md)：参数、快捷键、环境变量、文件位置
-- [docs/deployment.md](docs/deployment.md)：反向代理、离线安装、远程资源、作为服务运行
+- [docs/deployment.md](docs/deployment.md)：无头 hub、远程模式、离线安装、远程资源、作为服务运行
 - [docs/architecture.md](docs/architecture.md)：组件与协议
 - [docs/features/](docs/features/README.md)：每个功能一篇设计文档，包括考虑过的方案与取舍
 - [SECURITY.md](SECURITY.md)：威胁模型与漏洞报告
@@ -288,8 +293,8 @@ code-server 和扩展在运行 veldr 的主机上准备好，再推送到各台�
 ## 开发
 
 ```bash
-make dev-hub       # 在 :7790 以 --instance dev 运行 hub（终端核心 session 为 veldr-dev-<主机 id>）
-make dev-web       # 前端热更新，端口 5173
+make dev-desktop   # 源码模式桌面开发（前端热更新 + 自动重启 dev hub）
+make dev-hub       # 以 --instance dev 运行编译后的无头 hub（仅 client.sock）
 make check test    # 提交 PR 之前运行
 ```
 

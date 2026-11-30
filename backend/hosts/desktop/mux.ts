@@ -160,6 +160,11 @@ class VirtualPort implements Port {
   private remoteClose(): void {
     if (this.remoteClosed) return;
     this.remoteClosed = true;
+    if (!this.localClosed) {
+      this.localClosed = true;
+      this.pending.length = 0;
+      this.stream.end();
+    }
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       this.onClose();
@@ -170,7 +175,7 @@ class VirtualPort implements Port {
     if (this.localClosed) return;
     this.localClosed = true;
     this.pending.length = 0;
-    if (!this.remoteClosed) this.stream.end();
+    this.stream.end();
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       queueMicrotask(this.onClose);
@@ -248,6 +253,9 @@ export function muxParent(readable: NodeJS.ReadableStream, writable: NodeJS.Writ
     onMessage(fn: (m: FromHub) => void): void {
       listeners.push(fn);
     },
+    stats() {
+      return mux.stats();
+    },
     close(): void {
       mux.close('closed');
     },
@@ -310,6 +318,9 @@ export function muxChild(
       } catch {
         // parent pipe gone
       }
+    },
+    stats() {
+      return mux.stats();
     },
   };
 }

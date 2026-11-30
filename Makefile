@@ -1,12 +1,10 @@
 # Common tasks; see CONTRIBUTING.md and AGENTS.md.
-# Development hub address; keeps clear of a daily instance on the default port.
-DEV_LISTEN ?= 127.0.0.1:7790
 SLUG := $(shell sed -n "s/^export const SLUG = '\(.*\)';$$/\1/p" backend/shared/lib/brand.ts)
 # This host as <os>-<arch> (darwin-arm64, linux-amd64…).
 HOST_PLATFORM := $(shell scripts/platform.sh)
 EXT  := extensions/$(SLUG)-bridge
 
-.PHONY: deps build test test-extended test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub dev-web desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build site-dev site-deploy clean
+.PHONY: deps build test test-extended test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build site-dev site-deploy clean
 
 # Electron's binary runs the desktop app in development; checks and the
 # launcher tests need only its types (ELECTRON_SKIP_BINARY_DOWNLOAD=1, as CI
@@ -114,8 +112,9 @@ screenshots:
 
 # Builds all Stage 1 full-featured binaries (web, vsix, herdr-core, encoders,
 # gpupick, gui-helper, host ai-runtime unless SKIP_AI_RUNTIME=1, and all 6
-# platform archives in dist/release) and runs the compiled host executable on
-# the isolated dev instance.
+# platform archives in dist/release) and runs the compiled headless host hub on
+# the isolated dev instance (listening on client.sock only; use make dev-desktop
+# for the full desktop UI with Vite HMR).
 ENV_PREFIX := $(shell echo $(SLUG) | tr 'a-z-' 'A-Z_')
 dev-hub:
 	scripts/build.sh
@@ -124,13 +123,10 @@ dev-hub:
 		if [ -d "$$d" ]; then ai_dir="$$PWD/$$d"; break; fi; \
 	done; \
 	if [ -n "$$ai_dir" ] && [ -z "$${$(ENV_PREFIX)_AI_RUNTIME_DIR:-}" ]; then \
-		env "$(ENV_PREFIX)_AI_RUNTIME_DIR=$$ai_dir" ./dist/$(SLUG)-$(HOST_PLATFORM) serve --instance dev --local-only --listen $(DEV_LISTEN) --agent-dir dist/release; \
+		env "$(ENV_PREFIX)_AI_RUNTIME_DIR=$$ai_dir" ./dist/$(SLUG)-$(HOST_PLATFORM) serve --instance dev --agent-dir dist/release; \
 	else \
-		./dist/$(SLUG)-$(HOST_PLATFORM) serve --instance dev --local-only --listen $(DEV_LISTEN) --agent-dir dist/release; \
+		./dist/$(SLUG)-$(HOST_PLATFORM) serve --instance dev --agent-dir dist/release; \
 	fi
-
-dev-web:
-	$(ENV_PREFIX)_HUB=http://$(DEV_LISTEN) pnpm -C web dev
 
 desktop-app:
 	scripts/desktop.sh app

@@ -1,7 +1,6 @@
 // The browser plugin (docs/features/32-browser-and-ports.md,
-// docs/features/45-web-apps.md): embedded browser panes (native WebContentsView
-// on desktop, iframe fallback in browsers), Port Forwards right panel, and
-// desktop Web Apps & Identity Pools.
+// docs/features/45-web-apps.md): embedded native WebContentsView browser panes,
+// Port Forwards right panel, and desktop Web Apps & Identity Pools.
 import { Globe, Network } from 'lucide-react';
 import { actions, current } from '../../actions';
 import { useStore } from '../../state/store';

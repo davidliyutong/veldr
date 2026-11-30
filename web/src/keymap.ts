@@ -16,7 +16,7 @@ import { platform, useKeys, type Binding, type When } from './keybindings';
 import { fullDiskAccessAvailable } from './fullDiskAccess';
 import type { CommandDef } from './plugins/api';
 import { commandOfOffPlugin, pluginCommand } from './plugins/registry';
-import { useFrames, windowFocused } from './codeFrames';
+import { setNativeFocused, useFrames, windowFocused } from './codeFrames';
 import { terms } from './state/terms';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 
@@ -255,6 +255,7 @@ export function leaveWindowPane(m: string, window: string, folders?: string[]) {
   const k = windowFocused(m, window, folders);
   const fr = k ? useFrames.getState().frames[k] : undefined;
   if (!fr || keyContext() === 'dialog') return;
+  setNativeFocused(undefined);
   const pane = L.codeKey(fr.id);
   const header = document.querySelector<HTMLElement>(`.pane-header[data-m="${CSS.escape(fr.m)}"][data-pane="${CSS.escape(pane)}"]`);
   header?.focus({ preventScroll: true });

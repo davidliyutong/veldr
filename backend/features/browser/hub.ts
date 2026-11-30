@@ -153,7 +153,7 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
       ctx.service('forwards', async (signal) => {
         const reap = () => {
           const idle = ctx.settings.number('browser.forwardIdle');
-          fw.reap((Number.isFinite(idle) ? idle : DEFAULT_IDLE) * 60_000, !(ctx.enabledFor('desktop') || ctx.enabledFor('browser')));
+          fw.reap((Number.isFinite(idle) ? idle : DEFAULT_IDLE) * 60_000, !ctx.enabledFor('desktop'));
         };
         const t = setInterval(reap, o.reapEveryMs ?? 30_000);
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));

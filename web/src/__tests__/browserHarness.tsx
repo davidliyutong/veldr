@@ -19,7 +19,7 @@ import { grantForward, resetGrants, useForwards } from '../plugins/browser/api';
 import { resetWebApps, useWebApps, type WebApp, type WebProfile } from '../plugins/browser/webApps';
 import { resetNativeViews } from '../lib/nativeViews';
 import {
-  createBrowserHost,
+  createDesktopHost,
   setHostForTest,
   type BrowserCreateOptions,
   type BrowserNavState,
@@ -108,6 +108,9 @@ export interface FakeDesktopHost {
   browserCreates: BrowserCreateOptions[];
   browserPlaces: Array<{ viewId: string; rect: ViewRect | null }>;
   browserNavigates: Array<{ viewId: string; url: string }>;
+  browserReloads: string[];
+  browserBacks: string[];
+  browserForwards: string[];
   browserDevtools: string[];
   browserShortcuts: string[][];
   browserDestroys: string[];
@@ -144,11 +147,14 @@ export function createFakeDesktopHost(): FakeDesktopHost {
   const shortcutListeners = new Set<(ev: BrowserShortcutEvent) => void>();
   const vscodeFocusListeners = new Set<(ev: VscodeViewFocus) => void>();
 
-  const base = createBrowserHost();
+  const base = createDesktopHost();
   const fake: FakeDesktopHost = {
     browserCreates: [],
     browserPlaces: [],
     browserNavigates: [],
+    browserReloads: [],
+    browserBacks: [],
+    browserForwards: [],
     browserDevtools: [],
     browserShortcuts: [],
     browserDestroys: [],
@@ -220,9 +226,15 @@ export function createFakeDesktopHost(): FakeDesktopHost {
         fake.browserNavigates.push({ viewId, url });
         return { ok: true };
       },
-      goBack() {},
-      goForward() {},
-      reload() {},
+      goBack(viewId) {
+        fake.browserBacks.push(viewId);
+      },
+      goForward(viewId) {
+        fake.browserForwards.push(viewId);
+      },
+      reload(viewId) {
+        fake.browserReloads.push(viewId);
+      },
       stop() {},
       async devtools(viewId) {
         fake.browserDevtools.push(viewId);

@@ -58,8 +58,7 @@ export function fakeCodeServer(dir: string): FakeCodeServer {
         case '/cookie': {
           const h = new Headers({ 'Service-Worker-Allowed': '/', 'X-Frame-Options': 'DENY' });
           h.append('Set-Cookie', 'vscode-tkn=1; Path=/');
-          h.append('Set-Cookie', 'veldr-desktop=planted; Path=/; HttpOnly');
-          h.append('Set-Cookie', 'veldr-desktop-x=kept');
+          h.append('Set-Cookie', 'other=kept');
           return new Response('cookies', { headers: h });
         }
         case '/big':
@@ -216,9 +215,8 @@ export interface VSCodeHubOptions extends VSCodeOptions {
   /** Every user's level (admin by default). */
   level?: Level;
   specs?: Spec[];
-  /** The switches: plugins.vscode.enabled (desktop) and .browser. */
-  desktopOn?: boolean;
-  browserOn?: boolean;
+  /** The plugins.vscode.enabled switch (true by default). */
+  enabled?: boolean;
   agent?: AgentState;
 }
 
@@ -261,8 +259,7 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
   const noNetwork = (() => Promise.reject(new Error('no network in tests'))) as unknown as typeof fetch;
   const features = vscodeFeatures({ cacheDir: join(dir, 'cache'), extensions: [], fetch: noNetwork, ...o });
   const settings = new Settings('', { modules: hubModules(features) });
-  settings.set('plugins.vscode.enabled', '', o.desktopOn ?? true);
-  settings.set('plugins.vscode.browser', '', o.browserOn ?? true);
+  settings.set('plugins.vscode.enabled', '', o.enabled ?? true);
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard(),

@@ -1,22 +1,22 @@
 # Deployment
 
-veldr runs on one host (your laptop or an always-on machine) and is used from browsers or its desktop app. It reaches its machines over ssh; nothing listens on the machines.
+veldr runs on one host (your laptop inside the desktop app, or an always-on Linux/macOS host as a headless hub) and reaches its machines over ssh; nothing listens on TCP on the machines or on a headless hub by default.
 
-- [Local use](#local-use)
+- [Headless hub (CLI)](#headless-hub-cli)
 - [Desktop app](#desktop-app)
-- [Remote access through a reverse proxy](#remote-access-through-a-reverse-proxy)
+- [Remote mode (hublink)](#remote-mode-hublink)
 - [Air-gapped networks](#air-gapped-networks)
 - [Remote resources](#remote-resources)
 - [Running as a service](#running-as-a-service)
 - [Several hubs and development builds](#several-hubs-and-development-builds)
 
-## Local use
+## Headless hub (CLI)
 
 Install the latest CLI release on Linux or macOS (`~/.local/bin/veldr`; pass `-- --version vX.Y.Z` or `--bin-dir DIR` to customize):
 
 ```bash
 curl -fsSL https://veldr.app/cli/install.sh | sh
-veldr    # http://127.0.0.1:7780
+veldr    # listens on <run>/client.sock (mode 0600); no TCP port
 ```
 
 `https://veldr.app/cli/install.sh` is served by the Cloudflare Worker in `site/` (`make site-deploy`) from the shared `scripts/install.sh`: it detects the OS, CPU architecture and C library (`glibc` or `musl`), fetches the release's `SHA256SUMS`, and verifies both the archive and the extracted Hub executable before installing only the Hub binary atomically (the optional Hub-only local AI runtime is downloaded, verified and removed by the Hub itself in Settings › AI, never by `install.sh`).
@@ -26,24 +26,24 @@ Or build from source:
 ```bash
 scripts/build.sh
 cd dist/packages/veldr-$(scripts/platform.sh)
-./veldr    # http://127.0.0.1:7780
+./veldr    # listens on <run>/client.sock (mode 0600); no TCP port
 ```
 
-The hub listens on `127.0.0.1:7780` and the same port on `::1`. Open it as `http://localhost:7780` if you want biometrics for the variable vault: browsers keep no WebAuthn credential for an IP address ([30](features/30-variable-vault.md)).
+On Linux and macOS `veldr serve` binds no TCP port by default and serves no browser WebUI: it listens only on `<run>/client.sock` (`0600` in the `0700` host-local runtime directory) for Noise IK hublink sessions and local `pair`/`devices` commands ([Remote mode](#remote-mode-hublink)).
 
 Release archives (`dist/release/`) are for Linux (amd64 and arm64, each for glibc and for musl) and macOS (amd64 and arm64) and include the licenses. On Windows the hub runs only inside the [desktop app](#desktop-app), in process, and reaches SSH machines only.
 
 The hub is one executable built with Bun from `backend/` (about 110–135 MiB per platform: the Bun runtime and what it embeds; [42](features/42-typescript-backend.md#the-machine-side) has the sizes). What the hub embeds:
 
-- The web UI, the VS Code bridge and the machine side of its own platform: the executable is that platform's machine build too ([42](features/42-typescript-backend.md)), the hub and the machine side (`veldr node`) with its platform's herdr-core and both Linux video encoders, for Linux (amd64, arm64, each for glibc and for musl) and macOS (amd64, arm64); machines of other platforms get theirs from the release ([air-gapped networks](#air-gapped-networks)) or from the desktop app's bundled `machines/` archives.
-- herdr-core 0.1.22 (about 12 MB), the terminal core installed on machines ([21](features/21-terminal-core.md)): the executable's own platform's, with the digests of the Linux and macOS ones on amd64 and arm64. `scripts/build.sh` runs `backend/scripts/fetch-hc.ts`, which downloads the archives from `releases.herdr.dev` (or reuses `dist/hc/`) and verifies them against the digests pinned in `backend/scripts/hcdist.ts`; the build fails otherwise. `make dev-hub` runs the full Stage 1 build and launches the compiled host executable with `--agent-dir dist/release`.
+- The web UI (used by the built-in desktop stdio hub), the VS Code bridge and the machine side of its own platform: the executable is that platform's machine build too ([42](features/42-typescript-backend.md)), the hub and the machine side (`veldr node`) with its platform's herdr-core and both Linux video encoders, for Linux (amd64, arm64, each for glibc and for musl) and macOS (amd64, arm64); machines of other platforms get theirs from the release ([air-gapped networks](#air-gapped-networks)) or from the desktop app's bundled `machines/` archives.
+- herdr-core 0.1.22 (about 12 MB), the terminal core installed on machines ([21](features/21-terminal-core.md)): the executable's own platform's, with the digests of the Linux and macOS ones on amd64 and arm64. `scripts/build.sh` runs `backend/scripts/fetch-hc.ts`, which downloads the archives from `releases.herdr.dev` (or reuses `dist/hc/`) and verifies them against the digests pinned in `backend/scripts/hcdist.ts`; the build fails otherwise. `make dev-hub` runs the full Stage 1 build and launches the compiled host executable headless on instance `dev` with `--agent-dir dist/release`.
 - The video encoders for program windows on Linux machines (`encoder-linux-amd64`, `encoder-linux-arm64`, [14](features/14-gui-windows.md)), `gpupick`, `gui-helper` and `ghostty-vt.wasm`, fetched and SHA-256-verified from their independent `davidliyutong/veldr-*` releases by `backend/scripts/fetch-deps.ts`. Every hub executable embeds both Linux encoders.
 
 Nothing needs to be installed on machines beforehand. Add SSH machines with **Add Machine…** in the sidebar, or for one run with `--ssh`. The machines file is listed in [reference](reference.md#files-and-directories).
 
 veldr uses OpenSSH with your `~/.ssh/config` in BatchMode. A machine that needs a password, 2FA or a host-key confirmation shows **Sign-in required**; **Sign in…** opens a terminal for it, and later connections reuse that ssh ControlMaster. Windows' OpenSSH has no ControlMaster, so a hub there has no sign-in ([Windows](#windows)).
 
-Several browser tabs and the desktop app can show the same machines at once. They share each machine's layout ([04](features/04-layout-and-keyboard.md)); a terminal takes the size of the client that used it last.
+Several paired desktop apps and Mobile PWA clients can connect to the same hub at once. They share each machine's layout ([04](features/04-layout-and-keyboard.md)); a terminal takes the size of the client that used it last.
 
 ## Desktop app
 
@@ -67,7 +67,7 @@ All are listed in `SHA256SUMS`. Check the digest (`shasum -a 256 -c SHA256SUMS -
 | Closing the main window     | app stays in the Dock                 | quits                                                | quits                                 |
 | Signature                   | ad hoc, or Developer ID and notarized | none                                                 | none                                  |
 
-The app's hub runs inside the app (`veldr desktop`, the Stage 1 compiled Bun executable spawned over stdio) and listens on nothing: it serves the app's windows only, never browsers (for those, run `veldr`). Its windows reach it at `https://veldr.localhost`, which only the app serves, are `admin` whatever the grants ([08](features/08-web-access-and-security.md#users-and-authorization)), and it bundles all 6 Stage 1 machine archives (`machines/*.tar.gz` + `SHA256SUMS`) so both release and development builds connect to remote machines with the exact same binaries as the CLI. Its instance is `desktop` (its ssh control directory and Electron profile) in the default namespace ([39](features/39-nodes.md)): on its own host it keeps the settings, keybindings, machines list, vault and hub database in `~/.veldr/`, the files of `veldr` run without `--instance` (while one of them runs on a computer the other does not start), and on every machine it shares the terminals and chats of that namespace's hubs (development instances, `dev` or the one `VELDR_DESKTOP_DEV` names, keep their own):
+The app's hub runs inside the app (`veldr desktop`, the Stage 1 compiled Bun executable spawned over stdio) and listens on nothing: it serves the app's windows locally, while remote windows connect to headless `veldr serve` hubs over hublink. Its windows reach the built-in hub at `https://veldr.localhost`, which only the app serves, are `admin` whatever the grants ([08](features/08-web-access-and-security.md#users-and-authorization)), and it bundles all 6 Stage 1 machine archives (`machines/*.tar.gz` + `SHA256SUMS`) so both release and development builds connect to remote machines with the exact same binaries as the CLI. Its instance is `desktop` (its ssh control directory and Electron profile) in the default namespace ([39](features/39-nodes.md)): on its own host it keeps the settings, keybindings, machines list, vault and hub database in `~/.veldr/`, the files of `veldr` run without `--instance` (while one of them runs on a computer the other does not start), and on every machine it shares the terminals and chats of that namespace's hubs (development instances, `dev` or the one `VELDR_DESKTOP_DEV` names, keep their own):
 
 - A hub that crashes is started again with the windows kept; one that keeps crashing (four times a minute) is reported and the app quits.
 - What the page stores per browser (UI preferences, transfer history) was kept for `http://127.0.0.1:7781` by versions that ran the hub on that port; the app starts with it empty once.
@@ -183,68 +183,9 @@ On macOS launch the executable, not `open` (which activates a running copy). Dev
 
 Icon sources are `desktop/assets/icon.svg` and `web/public/icon.svg`. The PNG, ICNS and ICO are committed; after editing the sources run `make desktop-icons` on macOS (needs `librsvg`).
 
-## Remote access through a reverse proxy
+## Remote mode (hublink)
 
-The server has no login. Keep it on loopback behind a reverse proxy that authenticates users and terminates TLS. Use HTTPS: VS Code webviews, the clipboard and notifications need a secure context (only `http://localhost` is exempt).
-
-VS Code is off for browsers by default. code-server is served on the UI's own origin, so its extensions can do whatever the user's page can. Turning it on for browsers (`plugins.vscode.browser`, **Settings › Plugins**) applies to every browser of the server; the desktop app's switch (`plugins.vscode.enabled`) does not affect browsers.
-
-Tell veldr the public origin so its Host/Origin checks accept it:
-
-```bash
-veldr --allowed-origin https://ide.example.com
-```
-
-**Tailscale** (tailnet only, automatic certificates):
-
-```bash
-veldr --allowed-origin https://mac.your-tailnet.ts.net --user-header Tailscale-User-Login
-tailscale serve --bg --https=443 http://127.0.0.1:7780
-```
-
-**Caddy** with forward auth (Authelia, oauth2-proxy, …) — strip or overwrite the configured identity header in the proxy and pass the same single header name to `--user-header` (`--user-header` has no default and veldr ignores all other identity headers):
-
-```bash
-veldr --allowed-origin https://ide.example.com --proxy-secret-file /path/to/secret --user-header Remote-User
-```
-
-```caddy
-ide.example.com {
-	request_header -Remote-User
-	forward_auth authelia:9091 {
-		uri /api/verify?rd=https://auth.example.com
-		copy_headers Remote-User
-	}
-	reverse_proxy 127.0.0.1:7780 {
-		header_up X-veldr-Proxy-Secret {env.VELDR_PROXY_SECRET}
-	}
-}
-```
-
-**nginx**: forward WebSockets, keep the Host header, overwrite the single identity header with the authenticated user, and pass the same header name to `--user-header`:
-
-```bash
-veldr --allowed-origin https://ide.example.com --proxy-secret-file /path/to/secret --user-header X-Auth-Request-User
-```
-
-```nginx
-location / {
-    auth_request /oauth2/auth;
-    auth_request_set $user $upstream_http_x_auth_request_user;
-    proxy_pass http://127.0.0.1:7780;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_set_header Host $host;
-    proxy_set_header X-veldr-Proxy-Secret "<secret>";
-    proxy_set_header X-Auth-Request-User $user;
-    proxy_read_timeout 1d;
-}
-```
-
-### Remote mode over SSH (hublink)
-
-On Linux and macOS, a running `veldr serve` hub also listens on `<run>/client.sock` (`0600` in the `0700` host-local runtime directory, [40](features/40-shared-homes.md)), allowing paired desktop clients to connect over SSH without exposing a TCP port ([46](features/46-remote-mode.md)):
+Headless `veldr serve` hubs never bind a TCP port by default and serve no browser WebUI. On Linux and macOS, a running `veldr serve` hub listens exclusively on `<run>/client.sock` (`0600` in the `0700` host-local runtime directory, [40](features/40-shared-homes.md)), accepting end-to-end encrypted Noise IK hublink sessions ([46](features/46-remote-mode.md)):
 
 - **Pairing and owner recovery:** `veldr pair [--instance NAME] --pubkey <hex> --name <label>` (or JSON on stdin) registers a device via `socket-owner` on `client.sock` and returns `{hubId, pubkey, device}`. Pairing for `owner` also re-enables `owner` as an `admin` in `access_users`/`access_grants` if grants were misconfigured.
 - **Listing and revoking devices:** `veldr devices [--instance NAME] [list | revoke <id>] [--json]` (or `GET /api/devices` / `DELETE /api/devices/{did}` for admins). Revoking deletes the device immediately and closes all its active hublink sessions.
@@ -255,12 +196,12 @@ command="veldr dial --instance X",restrict ssh-ed25519 AAAA...
 ```
 
 `veldr dial` always sends `DIAL_RELAY_MAGIC` before piping stdio, so the connection never gets `socket-owner` privileges. An unknown device enters `mode: 'pairing'` and may only submit a pending pair request (max 16 active, 24 h TTL); an admin approves and assigns it to a user via `POST /api/access/pair-requests/{rid}/approve`.
+- **Direct transports (WebRTC & opt-in WSS):** besides SSH (`veldr dial`), hublink supports WebRTC DataChannels and an opt-in WSS direct endpoint (`backend/shared/proto/hublink-transports/wss.ts`, never enabled by default), all carrying the same Noise IK handshake and device-key authentication.
 
 ### Guardrails
 
-- **Proxy secret** – `--proxy-secret-file FILE` requires the `X-veldr-Proxy-Secret` header on every request not from a browser on the same host, so only your proxy can talk to the hub. With a secret, `--listen` may use a non-loopback address; without one that needs `--insecure-listen`.
-- **Users and levels** – Several users can use one hub at once, each identified strictly by the single header `--user-header` configures (no default fallback list; without `--user-header`, all identity headers are ignored and requests match only `*` grants, with a startup warning if named-subject grants exist). What each may do is the hub's grants in its database ([08](features/08-web-access-and-security.md#users-and-authorization)), never a flag: `view` watches (no terminal input, layout changes, uploads, VS Code, chat commands; with `plugins.ai.enabled`, no `commit`, `complete`, `polish`, model/runtime install/cancel/remove, `DELETE /api/p/ai/cache`, `DELETE /api/p/ai/dictation/habits` or `GET /api/p/ai/speech/ws`, while bounded `explain`, `translate` and cache-read `review` queries stay allowed and write no review cache), `operate` also changes, `admin` is the highest (required for AI provider admin routes and local-machine file access in the hub state directory; `ai-credentials.json` is denied via generic file routes at all levels). A new database grants every user `admin`; the desktop app's windows are always `admin`.
-- **Audit log** – `--audit-log FILE` records connections, mutating terminal hub calls, uploads, VS Code and bridge use, the Agent SDK's installs on machines (`chat.sdk_install`) and refused requests as JSON lines, with the user from `--user-header`. The hub appends asynchronously in order. It queues up to 4 MiB while disk writes are pending, reports write errors and dropped events on stderr, and allows up to 5 s to flush at shutdown.
+- **Users, grants and device classes** – Several paired clients can use one hub at once, each authenticated by its Noise IK static key and mapped to `(Peer.user, Peer.deviceClass)` in `paired_devices`. What each may do comes from the hub's tag-based grants in SQLite ([08](features/08-web-access-and-security.md#users-and-authorization)), never a CLI flag: `view` watches (no terminal input, layout changes, uploads, VS Code, chat commands; with `plugins.ai.enabled`, no `commit`, `complete`, `polish`, model/runtime install/cancel/remove, `DELETE /api/p/ai/cache`, `DELETE /api/p/ai/dictation/habits` or `GET /api/p/ai/speech/ws`, while bounded `explain`, `translate` and cache-read `review` queries stay allowed and write no review cache), `operate` also changes, `admin` is the highest (required for access administration, AI provider admin routes and local-machine file access in the hub state directory; `ai-credentials.json`, `databases-credentials.json`, `databases.key` and `hub-identity.json` are denied via generic file routes at all levels). `mobile` clients permit only `attention`, `chat` and `terminal` operations (`403 device_class_denied` otherwise). A new database grants every user `admin`; the desktop app's built-in hub windows are always `admin`.
+- **Audit log** – `--audit-log FILE` records connections, mutating hub calls, uploads, VS Code and bridge use, the Agent SDK's installs on machines (`chat.sdk_install`) and refused requests as JSON lines, naming the authenticated hublink user. The hub appends asynchronously in order. It queues up to 4 MiB while disk writes are pending, reports write errors and dropped events on stderr, and allows up to 5 s to flush at shutdown.
 - The terminal core's API is reachable only through an allowlist: clients reach terminals and layouts, never the hub's machine, file or server commands.
 
 See [SECURITY.md](../SECURITY.md) for the threat model.
@@ -434,7 +375,6 @@ macOS (launchd), `~/Library/LaunchAgents/app.veldr.plist`:
   <key>Label</key><string>app.veldr</string>
   <key>ProgramArguments</key><array>
     <string>/opt/veldr/veldr</string>
-    <string>--allowed-origin</string><string>https://ide.example.com</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -449,7 +389,7 @@ Linux (systemd user unit), `~/.config/systemd/user/veldr.service`:
 Description=veldr
 
 [Service]
-ExecStart=%h/.local/lib/veldr/veldr --allowed-origin https://ide.example.com
+ExecStart=%h/.local/lib/veldr/veldr
 Restart=on-failure
 # ssh ControlMasters outlive restarts, so machines that needed an
 # interactive login reconnect without one.
@@ -468,6 +408,6 @@ The chat host survives restarting or reinstalling the app; a newer build (includ
 Two hubs reaching the same machine share only the agent build directory unless they use the same namespace (`--node-instance`, by default `--instance`). Hubs of one namespace on different hosts share the machines' nodes, terminals and chats, as tmux clients share a server ([39](features/39-nodes.md)); each keeps its own settings, keybindings, machines list, vault, grants and hub database on its own host. A namespace has one hub on a host: the desktop app and `veldr` without `--instance` use the same data directory (`~/.veldr/`), so while one of them runs on a computer the other does not start: the hub holds `hub-<host>[-<id>].lock` while it runs ([architecture](architecture.md#product-model)). Give a hub that must stay apart its own `--instance` (state in `~/.veldr-<instance>`, terminal core session `veldr-<instance>-<host id>`). For development:
 
 ```bash
-make dev-hub      # runs scripts/build.sh, then ./dist/veldr-<platform> serve --instance dev --local-only --listen 127.0.0.1:7790 --agent-dir dist/release (forwarding VELDR_AI_RUNTIME_DIR when a local dist/ AI runtime dir exists)
-make dev-web      # Vite on top of it
+make dev-desktop  # source-mode desktop app on instance dev (auto-restarting hub + Vite HMR)
+make dev-hub      # runs scripts/build.sh, then ./dist/veldr-<platform> serve --instance dev --agent-dir dist/release (client.sock only; forwards VELDR_AI_RUNTIME_DIR when a local dist/ AI runtime dir exists)
 ```

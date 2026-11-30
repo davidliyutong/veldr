@@ -209,6 +209,12 @@ export class HublinkServer {
     return this.sessions.size;
   }
 
+  get openStreamCount(): number {
+    let total = 0;
+    for (const active of this.sessions) total += active.session.mux.stats().openStreams;
+    return total;
+  }
+
   get socketPath(): string | undefined {
     return this.socketServer?.path;
   }

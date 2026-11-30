@@ -13,6 +13,18 @@ export const LANE_ID: Readonly<Record<LaneClass, number>> = {
   bulk: 2,
 };
 
+/** Optional 4th lane ID for unordered, non-retransmitting GUI video frames over WebRTC. */
+export const MEDIA_LANE_ID = 3;
+
+export type AllLaneClass = LaneClass | 'media';
+
+export const ALL_LANE_ID: Readonly<Record<AllLaneClass, number>> = {
+  control: 0,
+  events: 1,
+  bulk: 2,
+  media: 3,
+};
+
 export function laneFromId(id: number): LaneClass | undefined {
   switch (id) {
     case 0:
@@ -24,6 +36,11 @@ export function laneFromId(id: number): LaneClass | undefined {
     default:
       return undefined;
   }
+}
+
+export function allLaneFromId(id: number): AllLaneClass | undefined {
+  if (id === MEDIA_LANE_ID) return 'media';
+  return laneFromId(id);
 }
 
 export interface Lane {
@@ -38,13 +55,16 @@ export interface Lane {
   onMessage(fn: (msg: Uint8Array) => void): void;
 }
 
-export type TransportKind = 'stdio' | 'socket' | 'ssh' | 'memory' | (string & {});
+export type TransportKind = 'stdio' | 'socket' | 'ssh' | 'memory' | 'rtc' | 'wss' | (string & {});
 
 export interface Transport {
-  /** On single-pipe transports (stdio, socket, ssh), all three keys return the
-   * same Lane instance. On multi-lane transports (memory, future WebRTC), each
-   * key is an independent ordered Lane. */
+  /** On single-pipe transports (stdio, socket, ssh, wss), all three keys return
+   * the same Lane instance. On multi-lane transports (memory, rtc), each key is
+   * an independent ordered reliable Lane. */
   readonly lanes: Record<LaneClass, Lane>;
+  /** Optional unordered, non-retransmitting Lane (`ordered: false, maxRetransmits: 0`)
+   * carrying GUI window video frames on WebRTC transports. */
+  readonly media?: Lane;
   /** Maximum size of a single transport message in bytes; at least 65536 (64 KiB). */
   readonly maxMessage: number;
   readonly kind: TransportKind;

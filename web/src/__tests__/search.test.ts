@@ -207,7 +207,7 @@ describe('the panel', () => {
       expect(L.codeViews(ws())).toHaveLength(0);
     } finally {
       useSettings.setState((s) => {
-        const { ['plugins.vscode.browser']: _, ...values } = s.values;
+        const { ['plugins.vscode.enabled']: _, ...values } = s.values;
         return { values };
       });
     }

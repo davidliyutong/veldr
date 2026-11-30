@@ -2,7 +2,7 @@
 
 ## Context
 
-Several clients show one hub's machines: the web UI (in browsers and in the desktop app) and the desktop app's shell (its menu and title bar). Values kept per client (a browser's `localStorage`, keys in a menu) differ per browser and profile, do not reach the other clients, and cannot be read by the shell. So settings and keybindings live in the hub.
+Several windows and clients show a hub's machines: the desktop app's windows (and its shell menu and title bar) plus remote paired clients. Values kept only in renderer `localStorage` cannot be shared with the desktop shell or across connected hubs. So settings and keybindings live in the hub (split cleanly into `ui`-owned local preferences and `backend`-owned hub/machine behavior).
 
 ## Goals / non-goals
 
@@ -11,10 +11,10 @@ Goals:
 - one settings system and one keybinding system, with the hub as the only source;
 - the settings UI rendered from the hub's definitions;
 - hand-editable files like VS Code's `settings.json` and `keybindings.json`;
-- a change from any client or from the file reaches every client at once;
+- a change from any client or from the file reaches connected clients at once;
 - the command line stays the authority.
 
-Non-goals: per-user settings on a shared hub (the hub has no users); settings per browser; theming terminal applications.
+Non-goals: per-user backend settings on a shared hub; theming terminal applications.
 
 ## Design
 
@@ -24,7 +24,7 @@ Non-goals: per-user settings on a shared hub (the hub has no users); settings pe
 - A definition has a dotted key, a type, a default, constraints, a section, an optional command-line flag, a zod schema, an `owner` (`ui` or `backend`) and a `scope` (`app`, `machine` or `remote-machine`). Labels and descriptions are the UI's translations ([12](12-internationalization.md)).
 - **Ownership (`owner`)**: every setting declares which half of the hub owns it (`define.ts` requires `owner` at compile time and enforces the invariant at runtime; `backend/scripts/ownership.ts` checks every composed setting in `make check`):
   - `ui`: local user preferences that stay on the client's host and never vary per machine — `owner: 'ui'` MUST have `scope: 'app'`. Covers appearance, fonts, window zoom/material, layout gestures, terminal rendering/colors/clipboard, notification presentation, performance (`performance.keptTerminals`), `browser.openLinks`, and UI-only plugin preferences (`files.*`, `git.*`, `monitor.*`, `usage.statusBar*`, `usage.costRefresh`, `chat.handoffMaxKB`, `chat.compactOptions`, `ai.translate.defaultLanguage`, `ai.speech.*`, `ai.complete.{debounceMs,prefixLines,suffixLines,multiline}`).
-  - `backend`: hub and machine behavior shared by every client of that backend — every machine-overridable setting (`scope: 'machine'` or `'remote-machine'`) belongs here. Covers machines (`machines.download`, `terminal.sshEnv`), backend plugin switches (`plugins.*.enabled`, `plugins.*.browser`), code-server, program windows (`gui.*`), terminal history (`history.*`), chat host limits/modes and last models (`chat.*`), AI providers and purposes (`purpose.*`), `ai.complete.maxTokens`, usage polling/alerts/prices/providers (`usage.*`), variable vault (`vault.*`), and `browser.forwardIdle`.
+  - `backend`: hub and machine behavior shared by every client of that backend — every machine-overridable setting (`scope: 'machine'` or `'remote-machine'`) belongs here. Covers machines (`machines.download`, `terminal.sshEnv`), backend plugin switches (`plugins.*.enabled`), code-server, program windows (`gui.*`), terminal history (`history.*`), chat host limits/modes and last models (`chat.*`), AI providers and purposes (`purpose.*`), `ai.complete.maxTokens`, usage polling/alerts/prices/providers (`usage.*`), variable vault (`vault.*`), and `browser.forwardIdle`.
 - `backend/scripts/registry.ts` writes `spec/generated/registry.json` (defaults, `settingOwners`, commands, default bindings, the translation keys the UI needs) and the tables of [reference](../reference.md#settings), which lists every setting with its scope and owner; `make tokens` regenerates them, `make check` fails when they are stale.
 
 ### File and precedence
@@ -56,8 +56,8 @@ Endpoints in [reference](../reference.md#http-and-websocket-endpoints), split by
 
 `web/src/settings.ts`, `prefs.ts`, `keybindings.ts`, `keymap.ts`, `components/SettingsPage.tsx`, `components/settings/pages.ts`.
 
-- The page reads `/api/settings` before rendering (the language must be known) and after each reconnect; until the hub answers, `registry.json`'s defaults apply. Per-browser state (sidebar, selected machine, the settings tab) stays in `localStorage`.
-- Settings is a tab of the page's own (`settingsTab` in `web/src/state/store.ts`), after the layout's tabs in the workspace's tab bar: the gear in the sidebar, `cmd+,`, a machine's menu and every link to a setting open it at a page, scope or row, and show it in place of the layout's selected tab, which stays mounted underneath, hidden, its terminals attached. It is not in the machine's layout document, which every client shares and a viewer cannot write ([04](04-layout-and-keyboard.md)): another client does not see it, a viewer can open it, and the layout's selected tab does not change. It is kept per browser across reloads (its page and scope, and whether it is shown) and stays as machines are switched, since settings are the hub's, so it is also in the bar of a machine with no workspace to show. Close Tab and Close Pane (`cmd+w`) close it while it is shown, Next and Previous Tab reach it as the last tab, a layout's tab or pane chosen shows that tab again; it cannot be renamed, pinned, split, dragged or detached, its menu has Close alone, and Escape only clears its search. A tab rather than a dialog gives the growing settings the room of the workspace, beside the terminals it changes.
+- The page reads `/api/settings` before rendering (the language must be known) and after each reconnect; until the hub answers, `registry.json`'s defaults apply. Per-client view state (sidebar, selected machine, the settings tab) stays in `localStorage`.
+- Settings is a tab of the page's own (`settingsTab` in `web/src/state/store.ts`), after the layout's tabs in the workspace's tab bar: the gear in the sidebar, `cmd+,`, a machine's menu and every link to a setting open it at a page, scope or row, and show it in place of the layout's selected tab, which stays mounted underneath, hidden, its terminals attached. It is not in the machine's layout document, which every client shares and a viewer cannot write ([04](04-layout-and-keyboard.md)): another client does not see it, a viewer can open it, and the layout's selected tab does not change. It is kept locally per window across reloads (its page and scope, and whether it is shown) and stays as machines are switched, since settings are the hub's, so it is also in the bar of a machine with no workspace to show. Close Tab and Close Pane (`cmd+w`) close it while it is shown, Next and Previous Tab reach it as the last tab, a layout's tab or pane chosen shows that tab again; it cannot be renamed, pinned, split, dragged or detached, its menu has Close alone, and Escape only clears its search. A tab rather than a dialog gives the growing settings the room of the workspace, beside the terminals it changes.
 - The page, laid out like VS Code's, has a **User** and a **Machine** scope (only the settings a machine can differ in), search and a control per type; the Keyboard Shortcuts page turns rebinding into user rules (`rulesFor`). Its pages are the hub's sections, the app's own pages among them by order (`registerCorePage` in `components/settings/pages.ts`), the plugins' pages, the keyboard shortcuts and the advanced sections.
 - `keymap.ts` matches every keydown of the app, terminals included, against the effective bindings. A key no binding takes goes to the terminal's key encoder, as does the second press of a chord's first stroke (`ctrl+k ctrl+k` types `ctrl+k`); while a dialog is open only `dialog` and `always` bindings run (the settings tab is no dialog).
 - The desktop shell (`desktop/src/follow.ts`) follows only the local built-in hub's UI side (`/api/ui/ws`, `GET /api/ui/settings`, `GET /api/keybindings`): its menu shows the commands' keys, and `appearance.theme`, `appearance.language`, `window.zoom`, `appearance.uiFontSize` and `window.material` drive its native theme, menu language, zoom, traffic-light alignment and the material behind its windows ([16](16-desktop-packaging.md)).
@@ -98,7 +98,7 @@ Endpoints in [reference](../reference.md#http-and-websocket-endpoints), split by
 
 ## Security
 
-- The mutating routes are guarded like every mutation (Host/Origin, proxy secret, the user's level), audited (`settings.set`, `settings.reset`, `settings.remove_unknown`, `keybindings.set`) and bounded in size ([SECURITY.md](../../SECURITY.md)).
+- The mutating routes are guarded like every mutation (Host/Origin, hublink peer authentication, the user's level), audited (`settings.set`, `settings.reset`, `settings.remove_unknown`, `keybindings.set`) and bounded in size ([SECURITY.md](../../SECURITY.md)).
 - Values are typed and validated; strings refuse every control character, so a value carries no line breaks or escape sequences.
 - `GET /api/perf` returns only amounts and counts of the hub's own process: no path, name or process id.
 

@@ -10,7 +10,7 @@ export const en = {
   'browser.webApps.settingsTitle': 'Web Apps & Profiles',
   'settings.browser.openLinks': 'Open web links',
   'settings.browser.openLinks.desc':
-    'Where a web address opens when you Cmd/Ctrl+click it in a terminal or click it in a document: localhost addresses in a browser pane (a remote machine’s through a port forward) and the others in your browser; every address a pane can show in one (the desktop app’s shows any); or every address outside the app.',
+    'Where a web address opens when you Cmd/Ctrl+click it in a terminal or click it in a document: localhost addresses in a browser pane (a remote machine’s through a port forward) and the others in your system browser; every address in a browser pane; or every address outside the app.',
   'settings.browser.openLinks.loopback': 'Localhost in a pane',
   'settings.browser.openLinks.all': 'All in a pane',
   'settings.browser.openLinks.external': 'Outside the app',
@@ -47,7 +47,6 @@ export const en = {
   'browser.error.bad_request': 'Invalid port or value: {error}',
   'browser.error.network': 'The server did not answer: {error}',
   'browser.error.failed': 'The port could not be forwarded: {error}',
-  'browser.error.host': 'Pages of ports are shown on 127.0.0.1 or localhost only: open the app from one of them.',
   'browser.error.other_machine': 'This pane names a port of another machine, which is not opened from here. Enter the address again.',
   'browser.ask': 'Port {port} of {machine} is not forwarded now.',
   'browser.askForward': 'Forward and open',
@@ -55,9 +54,6 @@ export const en = {
   'browser.reforward': 'Re-forward',
   'browser.refused': 'Only http and https addresses can be opened.',
   'browser.refusedOwn': 'This is the app’s own address, which is not shown in a pane.',
-  'browser.outside':
-    'This address cannot be shown in the app’s page: only addresses on this computer’s localhost can. It opens in your browser.',
-  'browser.outsideOpen': 'Open It',
   'browser.loadFailed': 'The page did not load: {error}',
   'browser.notResolved': 'The name {host} could not be resolved.',
   'browser.openSystem': 'Open in System Browser',
@@ -112,7 +108,6 @@ export const en = {
   'browser.profile.default': 'Default',
   'browser.profile.selector': 'Browser profile: {name}',
   'browser.profile.manage': 'Manage profiles…',
-  'browser.profile.desktopOnlyNote': 'Browser profiles apply in the desktop app only.',
   'browser.profile.deleted': 'This profile was deleted.',
   'browser.profile.deletedDesc': 'Its session data has been removed. Reopen this tab with the default profile to continue.',
   'browser.profile.unknown': 'Profile “{id}” was not found on this computer.',
@@ -126,7 +121,6 @@ export const en = {
   'browser.webApps.remove': 'Remove',
   'browser.webApps.removeConfirmTitle': 'Remove Web App',
   'browser.webApps.removeConfirm': 'Remove “{name}” from your Web Apps? Open tabs will remain until closed.',
-  'browser.webApps.desktopOnly': 'Web Apps are available in the desktop app only.',
   'browser.webApps.unknownApp': 'Web App “{id}” was not found on this computer.',
   'browser.webApps.unknownAppTitle': 'Unknown Web App',
 

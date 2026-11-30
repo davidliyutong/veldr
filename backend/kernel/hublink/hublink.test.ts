@@ -65,8 +65,6 @@ const clientHello = (build = 'desktop-test-1'): Hello => ({
 function makeTestRig(
   opts: {
     access?: Access;
-    proxySecret?: string;
-    userHeader?: string;
     dialForward?: ForwardDialer;
     serverOpts?: Partial<HublinkServerOptions>;
     specs?: Array<{ id: string; label: string; kind: 'local' | 'ssh'; target?: string; enabled: boolean }>;
@@ -85,10 +83,9 @@ function makeTestRig(
     { id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu.example', enabled: true },
   ];
   const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], proxySecret: opts.proxySecret ?? '', logger: discard }),
+    guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit,
     access,
-    userHeader: opts.userHeader,
     logger: discard,
     machines: new Machines({
       specs,
@@ -219,7 +216,7 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
       { subject: 'viewer', tag: '*', level: 'view' },
       { subject: 'mobileop', tag: '*', level: 'operate' },
     ]);
-    const rig = makeTestRig({ access, proxySecret: 'super-secret-proxy-token-1234', userHeader: 'Remote-User' });
+    const rig = makeTestRig({ access });
 
     const viewerKp = generateX25519KeyPair();
     const viewerDev = rig.devices.register({ pubkey: viewerKp.publicKey, name: 'Viewer Laptop', user: 'viewer', deviceClass: 'desktop' });
@@ -241,7 +238,7 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
     expect(sess1.verifyKey).toMatch(/^[0-9a-f]{64}$/);
 
     const host = `${rig.identity.hubId}.hub.veldr.localhost`;
-    // Passes even though proxySecret is configured, and Remote-User spoofing as 'admin' is ignored.
+    // Authenticated hublink Peer.user wins; Remote-User header spoofing as 'admin' is ignored.
     const cfgRes = await sendHublinkRequest(sess1, {
       method: 'GET',
       url: `https://${host}/api/backend/config`,
@@ -749,5 +746,40 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
 
     fw2.cancel(CancelCode.CANCELLED, 'done');
     fw4.cancel(CancelCode.CANCELLED, 'done');
+  });
+
+  test('sequential HTTP requests past maxConcurrentStreams (1024) retire hublink streams back to 0', async () => {
+    const rig = makeTestRig();
+    const kp = generateX25519KeyPair();
+    rig.devices.register({ pubkey: kp.publicKey, name: 'Stress Mac', user: 'alice', deviceClass: 'desktop' });
+
+    const [c, s] = memoryTransportPair();
+    const acc = rig.server.acceptTransport(s, { relayed: true });
+    const sess = await openClientSession(c, {
+      hello: clientHello(),
+      staticKeyPair: kp,
+      serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
+    });
+    await acc;
+    cleanups.push(() => sess.close());
+
+    const total = 1100;
+    for (let i = 0; i < total; i++) {
+      const res = await sendHublinkRequest(sess, {
+        method: 'GET',
+        url: 'https://hub.localhost/api/backend/config',
+        headers: [['host', 'hub.localhost']],
+      });
+      expect(res.status).toBe(200);
+      await res.arrayBuffer();
+    }
+
+    // Drain microtasks/event loop so both sides finish FIN retirement.
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if (sess.mux.stats().openStreams === 0 && rig.server.openStreamCount === 0) break;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(sess.mux.stats().openStreams).toBe(0);
+    expect(rig.server.openStreamCount).toBe(0);
   });
 });

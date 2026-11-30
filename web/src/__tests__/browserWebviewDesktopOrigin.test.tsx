@@ -11,7 +11,6 @@ import { act } from 'react';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
-import { t } from '../i18n';
 import type { MachineState } from '../lib/machine';
 import { linkPlace, parseAddress } from '../plugins/browser/api';
 import { useStore } from '../state/store';
@@ -41,7 +40,6 @@ describe('desktop app browser panes on https://<slug>.localhost', () => {
     await flush();
     expect(document.querySelector('webview')).toBeNull();
     expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:41000/docs', isApp: false }]);
-    expect(h.host.textContent).not.toContain(t('browser.error.host'));
   });
 
   it('loads a local machine’s loopback page in a native browser view on localhost without a forward', async () => {

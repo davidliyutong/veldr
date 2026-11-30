@@ -201,7 +201,6 @@ function scanBackendErrorCodes(root: string): string[] {
     'device_revoked',
     'bad_hello',
     'handshake_failed',
-    'proxy_secret',
     'host_not_allowed',
     'origin_not_allowed',
     'device_class_denied',
@@ -235,7 +234,7 @@ export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
   const modules = hubModules(features);
   const settings = new Settings('', { modules });
   const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], proxySecret: '', logger: discard }),
+    guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: noAudit,
     access: new Access(),
     logger: discard,

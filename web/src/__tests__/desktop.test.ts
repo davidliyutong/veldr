@@ -14,7 +14,7 @@ import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
-import { frameLoaded, resetFrames, useFrames } from '../codeFrames';
+import { resetFrames, setNativeFocused, useFrames } from '../codeFrames';
 import { FakeHub, settle } from './fakeTerms';
 import { resetClosed } from '../closedPanes';
 import { definePlugins } from '../plugins/registry';
@@ -281,29 +281,20 @@ describe('runMenuCommand', () => {
 
   it("runs the main UI's commands for the VS Code pane that has the keyboard: cmd+w closes it", async () => {
     hub.model.mutate('m', (l) => L.splitPane(l, 't2', 'vertical', { code: { id: 'c1', folder: '/srv/app' } }));
-    // The layout still has t1 focused: the pane whose iframe has the keyboard counts.
+    // The layout still has t1 focused: the pane whose native VS Code view has the keyboard counts.
     hub.model.mutate('m', (l) => L.focusPane(l, 't1'));
     resetFrames();
     useFrames.setState({ frames: { 'm|c1': { m: 'm', id: 'c1', folder: '/srv/app', load: 0 } } });
-    const frame = document.createElement('iframe');
-    frame.className = 'code-frame';
-    frame.dataset.frame = 'm|c1';
-    document.body.append(frame);
-    frame.focus();
-    expect(document.activeElement).toBe(frame);
-    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    try {
-      runMenuCommand('pane.close');
-      await settle();
-      expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).toBeNull();
-      expect(killed()).toEqual([]);
-      useStore.getState().openSettings(false);
-      runMenuCommand('app.settings');
-      expect(useStore.getState().settingsTab).toEqual({ view: {}, active: true });
-      useStore.getState().openSettings(false);
-    } finally {
-      focus.mockRestore();
-    }
+    setNativeFocused('m|c1');
+    runMenuCommand('pane.close');
+    await settle();
+    expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).toBeNull();
+    expect(killed()).toEqual([]);
+    setNativeFocused(undefined);
+    useStore.getState().openSettings(false);
+    runMenuCommand('app.settings');
+    expect(useStore.getState().settingsTab).toEqual({ view: {}, active: true });
+    useStore.getState().openSettings(false);
   });
 
   it('opens the settings tab, and closes it with Close Pane (cmd+w) while it is shown', async () => {
@@ -324,35 +315,20 @@ describe('runMenuCommand', () => {
     expect(useDialog.getState().current?.kind).toBe('workspace');
   });
 
-  it('leaves VS Code its keys; cmd+w in a window without editors closes the pane that has the keyboard', async () => {
+  it('closes the VS Code pane that has the keyboard on extension cmd+w in a window without editors', async () => {
     hub.model.mutate('m', (l) => L.splitPane(l, 't2', 'vertical', { code: { id: 'c1', folder: '/srv/app' } }));
+    resetFrames();
     useFrames.setState({ frames: { 'm|c1': { m: 'm', id: 'c1', folder: '/srv/app', load: 0 } } });
-    const iframe = document.createElement('iframe');
-    iframe.className = 'code-frame';
-    iframe.dataset.frame = 'm|c1';
-    document.body.append(iframe);
-    const w = iframe.contentWindow!;
-    frameLoaded('m|c1', iframe);
-    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    try {
-      // The app takes no key from VS Code.
-      const ev = new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', metaKey: true, cancelable: true });
-      w.dispatchEvent(ev);
-      expect(ev.defaultPrevented).toBe(false);
-      // The extension's cmd+w, from a window whose pane does not have the keyboard: nothing.
-      closeWindowPane('m', 'w1', ['/srv/app']);
-      await settle();
-      expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).not.toBeNull();
-      // From the window the focused iframe shows: its pane closes.
-      iframe.focus();
-      closeWindowPane('m', 'w1', ['/srv/app']);
-      await settle();
-      expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).toBeNull();
-      expect(killed()).toEqual([]);
-    } finally {
-      hasFocus.mockRestore();
-      iframe.remove();
-    }
+    // The extension's cmd+w, from a window whose pane does not have the keyboard: nothing.
+    closeWindowPane('m', 'w1', ['/srv/app']);
+    await settle();
+    expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).not.toBeNull();
+    // From the window the focused isolated native view shows: its pane closes.
+    setNativeFocused('m|c1');
+    closeWindowPane('m', 'w1', ['/srv/app']);
+    await settle();
+    expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).toBeNull();
+    expect(killed()).toEqual([]);
   });
 
   it("leaves a pinned tab's only VS Code pane to VS Code's cmd+w in a window without editors", async () => {
@@ -363,29 +339,19 @@ describe('runMenuCommand', () => {
     });
     await settle();
     expect(hub.layout('m')!.workspaces[0]).toMatchObject({ selected: 0, tabs: [{ pinned: true, focused: 'code:c1' }, {}] });
+    resetFrames();
     useFrames.setState({ frames: { 'm|c1': { m: 'm', id: 'c1', folder: '/srv/app', load: 0 } } });
-    const iframe = document.createElement('iframe');
-    iframe.className = 'code-frame';
-    iframe.dataset.frame = 'm|c1';
-    document.body.append(iframe);
-    frameLoaded('m|c1', iframe);
-    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    try {
-      iframe.focus();
-      closeWindowPane('m', 'w1', ['/srv/app']);
-      await settle();
-      expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).not.toBeNull();
-      // Unpinned, the tab goes with it.
-      hub.model.mutate('m', (l) => L.pinTab(l, 'wwwwwwww', 0, false));
-      await settle();
-      closeWindowPane('m', 'w1', ['/srv/app']);
-      await settle();
-      expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).toBeNull();
-      expect(hub.layout('m')!.workspaces[0].tabs).toHaveLength(1);
-    } finally {
-      hasFocus.mockRestore();
-      iframe.remove();
-    }
+    setNativeFocused('m|c1');
+    closeWindowPane('m', 'w1', ['/srv/app']);
+    await settle();
+    expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).not.toBeNull();
+    // Unpinned, the tab goes with it.
+    hub.model.mutate('m', (l) => L.pinTab(l, 'wwwwwwww', 0, false));
+    await settle();
+    closeWindowPane('m', 'w1', ['/srv/app']);
+    await settle();
+    expect(L.findLeaf(hub.layout('m') as L.Layout, 'code:c1')).toBeNull();
+    expect(hub.layout('m')!.workspaces[0].tabs).toHaveLength(1);
   });
 
   it('gives the keyboard back from VS Code to its pane header, where code.open hides VS Code again', async () => {
@@ -397,29 +363,26 @@ describe('runMenuCommand', () => {
     const key = L.codeViews(L.parseLayout(hub.layout('m')).workspaces[0])[0].key;
     const id = key.slice('code:'.length);
     noteFocus({ m: 'm', pane: key });
+    resetFrames();
     useFrames.setState({ frames: { [`m|${id}`]: { m: 'm', id, folder: '/srv/app', load: 0 } } });
-    const iframe = document.createElement('iframe');
-    iframe.className = 'code-frame';
-    iframe.dataset.frame = `m|${id}`;
     const header = document.createElement('div');
     header.className = 'pane-header';
     header.tabIndex = 0;
     header.dataset.m = 'm';
     header.dataset.pane = key;
-    document.body.append(iframe, header);
-    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    document.body.append(header);
     try {
       // From a window whose pane does not have the keyboard: nothing.
       leaveWindowPane('m', 'w1', ['/srv/app']);
       expect(document.activeElement).not.toBe(header);
-      iframe.focus();
+      setNativeFocused(`m|${id}`);
       // Nor while a dialog is open.
       const backdrop = document.createElement('div');
       backdrop.className = 'modal-backdrop';
       document.body.append(backdrop);
       leaveWindowPane('m', 'w1', ['/srv/app']);
       backdrop.remove();
-      expect(document.activeElement).toBe(iframe);
+      expect(document.activeElement).not.toBe(header);
       const before = JSON.stringify(hub.layout('m'));
       leaveWindowPane('m', 'w1', ['/srv/app']);
       expect(document.activeElement).toBe(header);
@@ -432,8 +395,6 @@ describe('runMenuCommand', () => {
       expect(hub.layout('m')?.workspaces[0].tabs[0].focused).toBe('t1');
       expect(L.codeViews(L.parseLayout(hub.layout('m')).workspaces[0])).toHaveLength(1);
     } finally {
-      hasFocus.mockRestore();
-      iframe.remove();
       header.remove();
       resetHistory();
     }

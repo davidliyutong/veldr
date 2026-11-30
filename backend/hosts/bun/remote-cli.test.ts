@@ -58,7 +58,7 @@ async function startTestHub(sockPath: string) {
   const features = describedFeatures();
   const settings = new Settings('', { modules: hubModules(features) });
   const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], proxySecret: '', logger: discard }),
+    guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: noAudit,
     access,
     logger: discard,

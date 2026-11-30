@@ -175,22 +175,6 @@ describe('App tabs layout persistence, placeholders & profile switching', () => 
     });
   });
 
-  it('in browser client: App tabs show desktop-only placeholder and dev pages load normally with profile note', async () => {
-    desktop!.uninstall();
-    fakeBrowserApi();
-
-    h = await mountPane({ app: 'console', profile: 'work' });
-    await flush();
-    expect(h.host.querySelector('[data-testid="browser-app-desktop-only"]')?.textContent).toBe(t('browser.webApps.desktopOnly'));
-    expect(document.querySelector('iframe')).toBeNull();
-    h.unmount();
-
-    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000, profile: 'work' }, { asked: true });
-    await flush();
-    expect(h.host.querySelector('[data-testid="browser-profile-desktop-note"]')?.textContent).toBe(t('browser.profile.desktopOnlyNote'));
-    expect(document.querySelector('iframe')?.getAttribute('src')).toBe('http://localhost:3000/');
-  });
-
   it('returns matching profile color indicator for Browser tab headers', async () => {
     seedCatalog();
     let indicator: { color: string; title?: string } | undefined;

@@ -73,7 +73,6 @@ describe('composed hub setting ownership', () => {
       'machines.download',
       'terminal.sshEnv',
       'plugins.vscode.enabled',
-      'plugins.vscode.browser',
       'plugins.chat.enabled',
       'plugins.ai.enabled',
       'browser.forwardIdle',
@@ -169,7 +168,7 @@ describe('route, WebSocket and /ws event ownership', () => {
     const features = describedFeatures();
     const settings = new Settings('', { modules: hubModules(features) });
     const hub = createHub({
-      guard: new Guard({ allowedOrigins: [], proxySecret: '', logger: discard }),
+      guard: new Guard({ allowedOrigins: [], logger: discard }),
       audit: noAudit,
       access: new Access([{ subject: '*', tag: '*', level: 'view' }]),
       logger: discard,

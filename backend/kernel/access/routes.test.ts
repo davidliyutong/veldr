@@ -28,7 +28,6 @@ function setupAccessHub(
   opts: {
     grants?: readonly Grant[];
     dbPath?: string;
-    userHeader?: string;
     now?: () => number;
     onPairApproved?: (d: ApprovedPairDevice) => void | Promise<void>;
   } = {},
@@ -61,7 +60,6 @@ function setupAccessHub(
     guard: new Guard({ allowedOrigins: ['https://ide.example.com'] }),
     audit: audit.audit,
     access,
-    userHeader: opts.userHeader ?? 'Remote-User',
     logger: discard,
     machines,
     settings: new Settings('', { modules: [] }),
@@ -80,14 +78,14 @@ function setupAccessHub(
     r: {
       user?: string;
       peerUser?: string;
+      headers?: Record<string, string>;
       deviceClass?: DeviceClass;
       desktop?: boolean;
       body?: unknown;
       origin?: string;
     } = {},
   ) => {
-    const headers = new Headers({ Host: '127.0.0.1:7780' });
-    if (r.user) headers.set('Remote-User', r.user);
+    const headers = new Headers({ Host: '127.0.0.1:7780', ...r.headers });
     if (r.origin) headers.set('Origin', r.origin);
     if (r.body !== undefined) headers.set('Content-Type', 'application/json');
     const request = new Request(`http://127.0.0.1:7780${path}`, {
@@ -98,7 +96,7 @@ function setupAccessHub(
     return hub.fetch(request, {
       remote: r.desktop ? undefined : '127.0.0.1',
       desktop: r.desktop ?? false,
-      user: r.peerUser,
+      user: r.peerUser ?? r.user,
       deviceClass: r.deviceClass,
     });
   };
@@ -267,10 +265,11 @@ describe('access REST routes & live authorization', () => {
       grants: [{ subject: 'alice', tag: '*', level: 'admin' }],
     });
     try {
-      // Authenticated paired mobile session (Peer.user overrides proxy header).
-      expect((await req('GET', '/api/m/local/p/chat/list', { peerUser: 'alice', user: 'spoofed', deviceClass: 'mobile' })).status).toBe(
-        200,
-      );
+      // Authenticated paired mobile session (Peer.user is authoritative; proxy headers are ignored).
+      expect(
+        (await req('GET', '/api/m/local/p/chat/list', { peerUser: 'alice', headers: { 'Remote-User': 'spoofed' }, deviceClass: 'mobile' }))
+          .status,
+      ).toBe(200);
       expect((await req('POST', '/api/m/local/p/chat/send', { peerUser: 'alice', deviceClass: 'mobile' })).status).toBe(200);
 
       const filesRes = await req('GET', '/api/m/local/p/files/read', { peerUser: 'alice', deviceClass: 'mobile' });

@@ -82,7 +82,7 @@ function makeTestHub(
     dial: () => Promise.reject(new Error('no dial in unit test')),
   });
   const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], proxySecret: '', logger: discard }),
+    guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: noAudit,
     access: opts.access ?? new Access(),
     logger: discard,
