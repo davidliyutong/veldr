@@ -80,8 +80,6 @@ Host *
         expect(v).not.toContain(' ');
       }
     }
-    // The JSON's members in Go's order, whichever the file gave first.
-    expect(JSON.stringify(got[2])).toBe('{"alias":"GPU","hostname":"10.0.0.5","user":"b"}');
   });
 
   test('missing and bounded', async () => {

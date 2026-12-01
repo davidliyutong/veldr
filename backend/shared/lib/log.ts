@@ -1,5 +1,5 @@
-// Logging as the Go program does it (log.LstdFlags: "2006/01/02 15:04:05
-// message"), so the logs of both read the same.
+// Log lines: each stamped with the local date and time to the second
+// ("2026/11/02 15:04:05 message").
 
 /** Writes one line of log. */
 export type Logger = (line: string) => void;

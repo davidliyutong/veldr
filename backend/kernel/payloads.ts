@@ -124,7 +124,7 @@ export function payloads(o: {
   const releaseInfo = () => (info ??= json<ReleaseInfo>(RELEASE_PATH));
   let hcs: Promise<Record<string, string> | null> | undefined;
   let release: Promise<Release> | undefined;
-  const tsRelease = (r: ReleaseInfo) =>
+  const releaseOf = (r: ReleaseInfo) =>
     (release ??= (async () => {
       const key = r.key ?? '';
       let own: OwnExecutable | null = null;
@@ -148,10 +148,9 @@ export function payloads(o: {
       if (!r) throw new Unsupported(DeployCode.BuildUnavailable, `this build records no release (${RELEASE_PATH})`);
       const key = machineKey(t);
       if (!MACHINE_TARGETS[key]) throw new Unsupported(DeployCode.PlatformUnsupported, `no machine build for ${key}`);
-      const rel = await tsRelease(r);
+      const rel = await releaseOf(r);
       const url = rel.url(`${bareName(key)}.tar.gz`);
       const b: MachineBuild = {
-        kind: 'ts',
         key,
         ...(url ? { url } : {}),
         digests: (x) => rel.digests(key, x),

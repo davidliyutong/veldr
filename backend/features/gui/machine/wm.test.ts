@@ -1,7 +1,6 @@
-// The window manager's decisions on the node (the Go agent's guiframes and
-// guiwm_video tests): tiles and budgets, the flow on a simulated slow link,
-// the stats of a watched window, when a window becomes video and goes back
-// to pictures.
+// The window manager's decisions on the node: tiles and budgets, the flow
+// on a simulated slow link, the stats of a watched window, when a window
+// becomes video and goes back to pictures.
 import { describe, expect, test } from 'bun:test';
 import { decode, Enc, HelperCaps, In, input, MAX_BATCH_PIXELS, MAX_JOBS, Out } from './helper.ts';
 import { MIN_BUDGET, RTT_PROBE, TILE, Flow, tiles } from './flow.ts';

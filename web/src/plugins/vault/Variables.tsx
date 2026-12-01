@@ -26,6 +26,7 @@ import {
 import { useStore } from '../../state/store';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
+import { selectScope } from '../../selectionScope';
 import { errorText, loadVault, useVault, vaultApi, VaultError, type VaultGroup, type VaultVariable } from './api';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { FreshPassphrase } from './fields';
@@ -625,7 +626,7 @@ function Row({
       )}
       {value !== undefined && (
         <div className="vault-value">
-          <code>{value}</code>
+          <code {...selectScope}>{value}</code>
           <CopyButton text={value} label={t('vault.copy')} />
         </div>
       )}

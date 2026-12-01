@@ -55,7 +55,8 @@ vi.mock('../vt/pane', () => ({
 import { TerminalView } from '../components/TerminalView';
 import { markComposerDictationActive, registerComposerDictationTarget, useConversationAiHooks } from '../conversation/aiHooks';
 import { markTerminalDictationActive, registerTerminalDictationTarget, useTerminalAiHooks } from '../term/aiHooks';
-import { useSettings, builtinDefaults } from '../settings';
+import { useSettings, builtinDefaults, type SettingDef } from '../settings';
+import { t } from '../i18n';
 import { useStore } from '../state/store';
 import { useGitAiHooks } from '../plugins/git/aiHooks';
 import { gitApi } from '../plugins/git/api';
@@ -175,6 +176,44 @@ afterEach(async () => {
 });
 
 describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
+  it("shows how commit messages are written, first after the models, with a language list like translation's", async () => {
+    seedSettings({ 'plugins.ai.enabled': false });
+    const def = (key: string, group: string, order: number, type: SettingDef['type'] = 'string'): SettingDef => ({
+      key,
+      type,
+      default: '',
+      scope: 'app',
+      section: 'ai',
+      group,
+      order,
+    });
+    const defs = [
+      def('ai.commit.format', 'aiCommit', 20, 'enum'),
+      def('ai.commit.instructions', 'aiCommit', 21),
+      def('ai.commit.language', 'aiCommit', 22),
+      def('ai.commit.historyCommits', 'aiCommit', 23, 'number'),
+      def('ai.commit.maxDiffKiB', 'aiCommit', 24, 'number'),
+      def('ai.translate.defaultLanguage', 'aiTranslate', 30),
+    ];
+    const rows = (ds: SettingDef[]) => createElement('div', { className: 'rows' }, ds.map((d) => d.key).join(' '));
+    await act(async () => {
+      root.render(createElement(AiSettingsPage, { defs, rows, viewOnly: false, visit: 0 }));
+    });
+    const headings = [...host.querySelectorAll('h4.settings-group')].map((h) => h.textContent);
+    expect(headings.slice(0, 3)).toEqual([t('settings.group.aiModels'), t('settings.group.aiCommit'), t('settings.group.aiTranslate')]);
+    expect(host.querySelector('.rows')!.textContent).toBe(
+      'ai.commit.format ai.commit.instructions ai.commit.language ai.commit.historyCommits ai.commit.maxDiffKiB',
+    );
+    // The language is chosen from the list, following the interface by default.
+    const Control = aiPlugin.settings!.controls!['ai.commit.language']!;
+    await act(async () => {
+      root.render(createElement(Control, { d: defs[2]!, value: '', disabled: false, onChange: () => {} }));
+    });
+    const picker = host.querySelector<HTMLButtonElement>('.picker-button')!;
+    expect(picker.getAttribute('aria-label')).toBe(t('settings.ai.commit.language'));
+    expect(picker.textContent).toContain(t('ai.lang.follow'));
+  });
+
   it('lists each task with the shared model picker, completion and dictation statistics, and the cache by machine, repository and file', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1339,8 +1378,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
         getVersionId: () => version,
         getLanguageId: () => 'typescript',
         getLineCount: () => 1,
-        getLineMaxColumn: () => line.length + 1,
-        getValueInRange: (r: { startColumn: number; endColumn: number }) => line.slice(r.startColumn - 1, r.endColumn - 1),
+        getLineContent: () => line,
       };
       const pos = { lineNumber: 1, column: line.length + 1 };
       const editor = {

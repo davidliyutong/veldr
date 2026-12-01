@@ -227,6 +227,7 @@ import {
   versionOf,
 } from '../plugins/files/EditorPane';
 import { dropEdit } from '../unsaved';
+import { useDownloads } from '../download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
 import { useGoneFiles } from '../plugins/files/gone';
 import { useSettings } from '../settings';
@@ -474,7 +475,11 @@ describe('EditorPane', () => {
 
   it('reads the version from the ETag', () => {
     expect(versionOf('W/"1a-ff"')).toEqual({ size: 26, mtime: 255 });
+    // A file changed before 1970, as the hub writes its time.
+    const before1970 = Date.UTC(1969, 6, 20, 20, 17, 40, 250);
+    expect(versionOf(`W/"${(5).toString(16)}-${before1970.toString(16)}"`)).toEqual({ size: 5, mtime: before1970 });
     expect(versionOf('"x"')).toBeUndefined();
+    expect(versionOf('W/"-1-ff"')).toBeUndefined();
   });
 
   it('saves with the version it loaded, and keeps a file changed meanwhile unless told', async () => {
@@ -571,7 +576,22 @@ describe('EditorPane', () => {
     file = { text: new Uint8Array([0, 0]), size: 2, mtime: 1 };
     await render('/home/u/a.bin');
     expect(host.textContent).toContain(t('files.binary', { name: 'a.bin' }));
-    expect(host.querySelector('a.btn')?.getAttribute('href')).toContain('download=1');
+    // Through the downloads panel (download.ts), not a link of its own.
+    expect(host.querySelector('a[href*="download=1"]')).toBeNull();
+    const links: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      links.push(this.getAttribute('href') ?? '');
+    });
+    try {
+      useDownloads.setState({ active: [], history: [] });
+      await act(async () => host.querySelector<HTMLButtonElement>('.files-editor-note button.btn')!.click());
+      expect(links).toHaveLength(1);
+      expect(links[0]).toMatch(/^\/api\/m\/m\/download\?path=%2Fhome%2Fu%2Fa\.bin&dl=/);
+      expect(useDownloads.getState().active.map((x) => x.paths)).toEqual([['/home/u/a.bin']]);
+    } finally {
+      click.mockRestore();
+      useDownloads.setState({ active: [], history: [] });
+    }
   });
 
   it("marks the lines that differ from the quick diff provider's text", async () => {

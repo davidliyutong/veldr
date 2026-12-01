@@ -53,12 +53,12 @@ export interface SwitchboardOptions {
   limits: Limits;
 }
 
-/** The literal Go writes for the largest sequence number (an attach after
- * every stored event): a JavaScript number cannot hold it. */
-const AFTER_ALL = '18446744073709551615';
-
 /** The id of the one command of a handoff's connection. */
 const HANDOFF_ID = 'handoff';
+
+/** The request of a handoff's connection: an attach to chat id after every
+ * stored event (chat.AFTER_ALL), whose one command is the handoff. */
+export const handoffAttach = (id: string): chat.Request => ({ op: chat.Op.Attach, chat: id, from: chat.AFTER_ALL });
 
 export class ChatSwitchboard {
   readonly o: SwitchboardOptions;
@@ -220,7 +220,7 @@ export class ChatSwitchboard {
   async handoff(m: string, id: string, signal: AbortSignal): Promise<void> {
     const c = await this.connect(m, { start: true, agent: true, signal });
     try {
-      await c.sendLine(`{"op":${JSON.stringify(chat.Op.Attach)},"chat":${JSON.stringify(id)},"from":${AFTER_ALL}}\n`);
+      await c.send(handoffAttach(id));
       try {
         await c.write(chat.line({ op: chat.CommandOp.Handoff, id: HANDOFF_ID }));
       } catch (e) {

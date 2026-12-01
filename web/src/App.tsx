@@ -19,9 +19,7 @@ import {
   closeWindowPane,
   leaveWindowPane,
   commandLabel,
-  handleKey,
-  handleDialogKey,
-  handleEditorKey,
+  installPageKeys,
   keyHint,
   onChordChange,
   pendingChord,
@@ -98,6 +96,8 @@ function pasteToAgent(m: string, text: string, window?: string, folders?: string
  * it (Send to Agent's choice when the workspace has no agent). */
 function followTerms() {
   terms.start();
+  // `<slug> open` in a terminal this window typed into last shows here.
+  const offOpen = terms.onOpen((m, terminal, files) => void actions.openFromTerminal(m, terminal, files));
   const show = (m?: string) => m && terms.subscribe(m);
   show(useStore.getState().machineId);
   // The machines followed before are followed again once connected.
@@ -126,6 +126,7 @@ function followTerms() {
     }
   });
   return () => {
+    offOpen();
     offStore();
     offTerms();
     offFollowed();
@@ -253,27 +254,10 @@ export function App() {
         if (!gone) offScratch = sc.followScratches();
       });
     const off = onChordChange(setChord);
-    // Ctrl+B (leave), Go Back/Forward and Go to Tab 1…9 reach the app from
-    // editors and pane inputs before they consume the keys (keymap.ts
-    // EDITOR_COMMANDS); terminals route their own keys through TermPane ->
-    // appKey -> handleKey.
-    const onCaptureKey = (ev: KeyboardEvent) => {
-      // Close Pane's and Close Tab's keys close a dialog, from its fields too.
-      if (handleDialogKey(ev)) return;
-      const el = ev.target as HTMLElement | null;
-      if (!el || el.closest('.term-host') || el.closest('.pane-header') || el.closest('.inline-edit')) return;
-      if (el.closest('.pane, .monaco-editor') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
-        handleEditorKey(ev);
-      }
-    };
-    // Bindings also work when the focus is outside a terminal or Monaco editor.
-    const onKey = (ev: KeyboardEvent) => {
-      const el = ev.target as HTMLElement | null;
-      if (el?.closest('.term-host') || el?.closest('.monaco-editor') || el?.closest('input, textarea, iframe, [contenteditable]')) return;
-      handleKey(ev);
-    };
-    window.addEventListener('keydown', onCaptureKey, true);
-    window.addEventListener('keydown', onKey);
+    // The page's keys (keymap.ts installPageKeys): outside terminals, which
+    // route their own through TermPane -> appKey -> handleKey, and from
+    // editors and fields what reaches the app before they consume it.
+    const offKeys = installPageKeys();
     return () => {
       off();
       offTerms();
@@ -290,8 +274,7 @@ export function App() {
       if (uiReconnect) clearTimeout(uiReconnect);
       uiWs?.close();
       offScratch?.();
-      window.removeEventListener('keydown', onCaptureKey, true);
-      window.removeEventListener('keydown', onKey);
+      offKeys();
     };
   }, []);
 

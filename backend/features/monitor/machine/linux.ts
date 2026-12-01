@@ -337,9 +337,9 @@ async function linuxCPU(s: Sampling, m: Metrics): Promise<void> {
 
 /** The file systems of /proc/mounts with their usage (statfs); one whose
  * statfs does not answer in time (a dead network mount) is left out. */
-async function linuxDisks(s: Sampling): Promise<Disk[] | null> {
+async function linuxDisks(s: Sampling): Promise<Disk[]> {
   const raw = await s.io.text(join(s.o.procRoot, 'mounts'), s.o.readMs);
-  if (raw === null) return null;
+  if (raw === null) return [];
   const mounts = parseMounts(raw);
   const stats = await Promise.all(mounts.map((mt) => s.io.statfs(mt.mount, s.o.statfsMs)));
   const out: Disk[] = [];
@@ -360,7 +360,7 @@ async function linuxDisks(s: Sampling): Promise<Disk[] | null> {
     });
   });
   out.sort((a, b) => (a.mount === '/' ? -1 : b.mount === '/' ? 1 : a.mount < b.mount ? -1 : a.mount > b.mount ? 1 : 0));
-  return out.length ? out : null;
+  return out;
 }
 
 /** NVIDIA's GPUs (nvidia-smi on PATH) and the DRM class's after them. */

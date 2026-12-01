@@ -2,7 +2,8 @@
 //
 // PreviewPane binary reload behavior: if a previously cached text file turns
 // binary on disk, stale text is cleared and evicted rather than remaining
-// visible below the binary notice.
+// visible below the binary notice. MediaView's video keeps one box while it
+// loads.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -10,7 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
-import { PreviewPane } from '../components/PreviewPane';
+import { MediaView, PreviewPane } from '../components/PreviewPane';
 import { useStore } from '../state/store';
 import type { MachineState, MachineStatus } from '../lib/machine';
 import { t } from '../i18n';
@@ -85,5 +86,60 @@ describe('PreviewPane binary transition', () => {
     await flush();
     expect(host.querySelector('.error')?.textContent).toBe(t('preview.binary'));
     expect(host.textContent).not.toContain('plain cached text');
+  });
+});
+
+// A video of a machine arrives slowly; the element reports 300×150 until
+// its metadata, then the picture's size. Sized by those (max-width and
+// max-height, centered), its box jumped while it loaded: it takes the
+// body's box from the first frame instead, and the element stays.
+describe('MediaView video', () => {
+  // Node's file system, without its types in the browser project; the
+  // tests run in the web UI's directory.
+  const fsModule = 'node:fs';
+  const rules = async (file: string) => {
+    const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string, enc: 'utf8'): string };
+    const text = fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const out: Array<{ selectors: string[]; body: Record<string, string> }> = [];
+    for (const m of text.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const body = Object.fromEntries(
+        m[2]
+          .split(';')
+          .map((d) => d.split(':').map((s) => s.trim()))
+          .filter((d) => d.length === 2 && d[0]),
+      );
+      out.push({ selectors: m[1].split(',').map((s) => s.trim().replace(/\s+/g, ' ')), body });
+    }
+    return out;
+  };
+
+  it('takes the body’s box from its first frame, whatever size it reports', async () => {
+    const css = await rules('src/styles/panes.css');
+    const video = css.filter((r) => r.selectors.some((s) => /\bvideo\b|\.preview-video\b/.test(s)));
+    expect(video.map((r) => r.selectors)).toEqual([['.preview-body > .preview-video']]);
+    expect(video[0].body).toMatchObject({ position: 'absolute', inset: '0', width: '100%', height: '100%' });
+    expect(video[0].body).not.toHaveProperty('max-width');
+    expect(video[0].body).not.toHaveProperty('margin');
+  });
+
+  it('keeps its element while the video loads and the page draws again', async () => {
+    useStore.setState({ machines: { m: machine('m', 'ready') }, order: ['m'], viewOnly: false });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(createElement(MediaView, { m: 'm', path: '/srv/clip.mp4' })));
+      const video = host.querySelector('video')!;
+      expect(video.className).toBe('preview-video');
+      for (const ev of ['loadstart', 'progress', 'loadedmetadata', 'resize', 'waiting', 'progress', 'canplay']) {
+        await act(async () => void video.dispatchEvent(new Event(ev)));
+      }
+      await act(async () => useStore.getState().upsertMachine({ ...machine('m', 'ready'), label: 'renamed' }));
+      await act(async () => root.render(createElement(MediaView, { m: 'm', path: '/srv/clip.mp4', shown: true })));
+      expect(host.querySelector('video')).toBe(video);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 });

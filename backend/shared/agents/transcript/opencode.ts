@@ -1,8 +1,7 @@
 // OpenCode transcript mapper: converts read-only SQLite rows from opencode.db
 // (message + part tables, read via ReadOnlySQLiteWorker) into bounded
 // agentproto TranscriptEvent[] with deterministic monotonic seq numbers.
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
-import { trimSpace } from '#shared/lib/gostrings.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Notice, Turn, transcriptSeq, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
 import { plain } from './claude.ts';
 import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
@@ -51,7 +50,7 @@ function msToRFC3339(ms: number): string {
 
 function toolTitle(name: string, input: Obj): string {
   for (const k of ['command', 'filePath', 'file_path', 'path', 'pattern', 'query', 'url', 'description']) {
-    const s = trimSpace(sval(input[k]));
+    const s = sval(input[k]).trim();
     if (s !== '') return cutText(s, MAX_TITLE)[0];
   }
   return cutText(name, MAX_TITLE)[0];
@@ -131,7 +130,7 @@ export function mapOpenCodeMessage(msg: OpenCodeMessageInput, msgIndex: number, 
     }
     if (blocks.length === 0) {
       const fallback = sval(data.text) || sval(data.content);
-      if (trimSpace(fallback) !== '') blocks.push(o.textBlock(fallback));
+      if (fallback.trim() !== '') blocks.push(o.textBlock(fallback));
     }
     if (blocks.length > 0) {
       o.turn(Turn.Start);
@@ -220,7 +219,7 @@ export function mapOpenCodeMessage(msg: OpenCodeMessageInput, msgIndex: number, 
     if (err) {
       const errData = asObj(err.data);
       const text = sval(errData?.message) || sval(err.message) || sval(err.name);
-      if (trimSpace(text) !== '') o.notice(Notice.Error, { text: o.text(text)[0] });
+      if (text.trim() !== '') o.notice(Notice.Error, { text: o.text(text)[0] });
     }
 
     const finish = sval(data.finish);

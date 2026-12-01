@@ -11,6 +11,7 @@ import { FilesPanel } from './FilesPanel';
 import { EditorPane } from './EditorPane';
 import { useFileGone } from './gone';
 import { openFolder, revealEntries } from './ops';
+import { FileProperties } from './PropertiesDialog';
 import { ScratchPane } from './ScratchPane';
 import { followScratches, openScratchpad, SCRATCH_KIND } from './scratch';
 import { baseName, parentOf } from './tree';
@@ -42,7 +43,8 @@ export const filesPlugin: PluginDef = {
   panels: [{ id: 'files', title: 'files.title', icon: Files, component: FilesPanel, command: 'view.panel.files' }],
   // A scratchpad: notes saved as a file when they are worth it (scratch.ts).
   newTabItems: () => [{ id: 'scratch', title: 'files.scratch.title', icon: StickyNote, run: (m) => void openScratchpad(m) }],
-  statusItems: [ScratchKeeper],
+  // The Properties dialog (PropertiesDialog.tsx), drawn while it is asked for.
+  statusItems: [ScratchKeeper, FileProperties],
   paneViews: {
     editor: {
       icon: FilePen,

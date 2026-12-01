@@ -87,7 +87,7 @@ export const COMMAND_OPS: ReadonlySet<string> = new Set([
   chat.CommandOp.Rewind,
 ]);
 
-// Members a Go decoder takes: absent or null is the zero value.
+// A member a message leaves out or sends as null is its empty value.
 const str = z
   .string()
   .nullish()
@@ -245,9 +245,6 @@ export interface StatesSnapshot {
   machines: Record<string, StatesData>;
 }
 
-/** The time Go writes for none. */
-export const ZERO_TIME = '0001-01-01T00:00:00Z';
-
 /** What the hub reads of a chat's state from the host (Op.Watch). */
 export const chatState = z.object({
   id: str,
@@ -256,10 +253,7 @@ export const chatState = z.object({
   cwd: str,
   state: str,
   status: str,
-  updated: z
-    .string()
-    .nullish()
-    .transform((v) => v || ZERO_TIME),
+  updated: str,
   seq: uint,
   seen: uint,
   unread: flag,
@@ -268,8 +262,8 @@ export const chatState = z.object({
   archived: flag,
 });
 
-/** A chat's state with chatproto's members in their order, those Go leaves
- * out when empty left out. */
+/** A chat's state with chatproto's members in their order, those that are
+ * empty left out (chatproto's stateOf). */
 export function stateOf(s: z.output<typeof chatState> | chat.ChatState): chat.ChatState {
   return {
     id: s.id,

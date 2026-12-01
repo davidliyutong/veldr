@@ -51,6 +51,7 @@ import { actions } from '../actions';
 import { definePlugins } from '../plugins/registry';
 import { filesPlugin } from '../plugins/files';
 import { MAX_BACKOFF_MS, startPolling } from '../plugins/files/poller';
+import { closeProperties, selectionText } from '../plugins/files/properties';
 import { decorationsOf, registerFileDecorations } from '../plugins/files/decorations';
 import { FakeHub, settle } from './fakeTerms';
 import type { RemoteStat } from '../lib/files';
@@ -102,8 +103,7 @@ function stubFetch() {
       if (gate) await gate;
       if (failList.has(p)) return json({ error: 'input/output error' }, 404);
       if (!tree[p]) return json({ error: 'no such directory' }, 404);
-      // An empty directory's entries came as null.
-      return json({ dir: { name: p, path: p, is_dir: true }, entries: tree[p].length ? tree[p] : null });
+      return json({ dir: { name: p, path: p, is_dir: true }, entries: tree[p] });
     }
     if (url.pathname === '/api/m/m/p/files/stat') {
       return json({
@@ -697,7 +697,7 @@ describe('FilesPanel', () => {
     await act(async () => poll());
     await flush();
     expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/lib/a.go', '/home/u/src/lib/b.go', '/home/u/src/main.go']);
-    // Emptied (its entries come as null), then filled again: still polled.
+    // Emptied, then filled again: still polled.
     tree['/home/u/src/lib'] = [];
     mtimes['/home/u/src/lib'] = 2;
     await act(async () => poll());
@@ -786,6 +786,42 @@ describe('FilesPanel', () => {
       for (const l of ['files.quickLook', 'files.openInTerminal', 'files.rename'] as const) expect(labels).not.toContain(t(l));
     } finally {
       open.mockRestore();
+    }
+  });
+
+  it('counts the rows selected under the tree once there are several, and shows their Properties', async () => {
+    const status = () => host.querySelector<HTMLElement>('.files-status');
+    expect(status()).toBeNull();
+    await act(async () => useTree.setState({ selection: ['/home/u/src/main.go'] }));
+    expect(status()).toBeNull();
+    // lib/a.go is in a collapsed folder: not shown, not counted.
+    await act(async () => useTree.setState({ selection: ['/home/u/src/main.go', '/home/u/src/lib', '/home/u/src/lib/a.go'] }));
+    expect(status()?.getAttribute('role')).toBe('status');
+    expect(status()?.textContent).toBe(selectionText({ files: 1, folders: 1 }));
+    answers.usage = (b) => ({
+      status: 200,
+      json: {
+        items: (b as { paths: string[] }).paths.map((path) => ({ path, exists: true, size: 1, mtime: 1 })),
+        files: 3,
+        dirs: 1,
+        links: 0,
+        others: 0,
+        size: 3,
+        disk: 0,
+        skipped: 0,
+        unreadable: 0,
+      },
+    });
+    try {
+      await act(async () =>
+        status()!
+          .querySelector<HTMLButtonElement>(`button[aria-label="${t('files.properties')}"]`)!
+          .click(),
+      );
+      await flush();
+      expect(changes().at(-1)).toEqual(['usage', { paths: ['/home/u/src/main.go', '/home/u/src/lib'] }]);
+    } finally {
+      closeProperties();
     }
   });
 

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { all } from '#shared/agents/kinds.ts';
 import { identify } from './identify.ts';
 import { ManifestError, State, evaluate, parseManifest, re2Spelling, region, validRegion, type GateSpec } from './manifest.ts';
-import { MANIFEST_FILES, manifestFor, manifests } from './manifests.ts';
+import { AMENDMENT_FILES, MANIFEST_FILES, amend, manifestFor, manifests } from './manifests.ts';
 import { TRACKER_TIMING, Tracker } from './tracker.ts';
 
 const DIR = import.meta.dir;
@@ -35,6 +35,30 @@ describe('manifests', () => {
     expect(Object.keys(MANIFEST_FILES).sort()).toEqual(files.sort());
     for (const f of files) expect(MANIFEST_FILES[f]).toBe(readFileSync(join(DIR, 'manifests', f), 'utf8'));
     expect(manifests().size).toBe(files.length);
+  });
+
+  // This project's amendments add rules to herdr's manifest of their id,
+  // after herdr's own, which stay as herdr wrote them.
+  test('every amendment is embedded and adds its rules to its manifest', () => {
+    const files = readdirSync(join(DIR, 'amendments')).filter((f) => f.endsWith('.toml'));
+    expect(Object.keys(AMENDMENT_FILES).sort()).toEqual(files.sort());
+    for (const f of files) {
+      expect(AMENDMENT_FILES[f]).toBe(readFileSync(join(DIR, 'amendments', f), 'utf8'));
+      const a = parseManifest(AMENDMENT_FILES[f]!);
+      const herdr = Object.values(MANIFEST_FILES)
+        .map((t) => parseManifest(t))
+        .find((m) => m.id === a.id)!;
+      const merged = manifestFor(a.id)!;
+      expect(merged.rules.map((r) => r.id)).toEqual([...herdr.rules, ...a.rules].map((r) => r.id));
+      expect(merged.version).toBe(herdr.version);
+    }
+    const base = parseManifest('id = "x"\n[[rules]]\nid = "a"\nstate = "idle"\ncontains = ["a"]\n');
+    const same = parseManifest('id = "x"\n[[rules]]\nid = "a"\nstate = "blocked"\ncontains = ["b"]\n');
+    expect(() => amend(base, same)).toThrow(ManifestError);
+    const many = parseManifest(
+      'id = "x"\n' + Array.from({ length: 128 }, (_, i) => `[[rules]]\nid = "r${i}"\ncontains = ["z"]\n`).join(''),
+    );
+    expect(() => amend(base, many)).toThrow(ManifestError);
   });
 
   test('parse to testdata/manifests.json', () => {
@@ -149,7 +173,7 @@ describe('rules', () => {
     expect(one('\\bé', 'xé')).toBe(State.Working);
   });
 
-  test('a contains is lower-cased one character at a time, as Go does', () => {
+  test('a contains is lower-cased one character at a time, whatever stands around it', () => {
     const m = parseManifest(`id = "x"\n[[rules]]\nid = "r"\nstate = "working"\ncontains = ["ΑΣ"]\n`);
     expect(evaluate(m, { screen: 'ΑΣ' }).state).toBe(State.Working);
     expect(evaluate(m, { screen: 'ασ' }).state).toBe(State.Working);

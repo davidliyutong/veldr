@@ -919,7 +919,7 @@ export class AcpSession implements Session {
         ...(m.description ? { description: m.description } : {}),
       }));
       if (opt.currentValue && !values.some((v) => v.value === opt.currentValue)) {
-        const cur = (opt.options ?? []).find((v) => v.value === opt.currentValue);
+        const cur = opt.options.find((v) => v.value === opt.currentValue);
         values.unshift(cur ?? { value: opt.currentValue, name: opt.currentValue });
       }
       opt.options = values;

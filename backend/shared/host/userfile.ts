@@ -93,7 +93,7 @@ export function write(path: string, data: string | Uint8Array): Sig {
 }
 
 /** A new file of this user only (0600) in dir, named prefix and a random
- * suffix, as Go's os.CreateTemp. */
+ * suffix, created exclusively (another name when it exists). */
 function createTemp(dir: string, prefix: string): { fd: number; tmp: string } {
   for (let i = 0; ; i++) {
     const tmp = join(dir, prefix + randomBytes(6).toString('hex'));

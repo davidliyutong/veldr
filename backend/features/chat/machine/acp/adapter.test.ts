@@ -117,10 +117,10 @@ async function rejects(p: Promise<unknown>): Promise<chat.ChatError> {
 function checkOptions(h: Host): number {
   let n = 0;
   for (const r of h.recs) {
-    const p = r.permission as { Options: chat.PermissionOption[] } | undefined;
+    const p = r.permission as { options: chat.PermissionOption[] } | undefined;
     if (!p) continue;
     n++;
-    for (const o of p.Options) expect([chat.OptionKind.AllowOnce, chat.OptionKind.RejectOnce] as string[]).toContain(o.kind);
+    for (const o of p.options) expect([chat.OptionKind.AllowOnce, chat.OptionKind.RejectOnce] as string[]).toContain(o.kind);
   }
   return n;
 }

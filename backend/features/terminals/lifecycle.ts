@@ -10,7 +10,8 @@ import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError, closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { Code } from './messages.ts';
 
-/** herdr-core for a platform (Go's os/arch names): gzip-compressed, and
+/** herdr-core for a platform (os linux or darwin, arch amd64 or arm64, as
+ * the release archives name them): gzip-compressed, and
  * the SHA-256 of the executable (kernel/payloads.ts). */
 export type HCSource = (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
 

@@ -113,8 +113,8 @@ describe('routing', () => {
     const { rec, v } = recorder();
     t.r.attach(7, v);
     t.next(); // watch
-    expect(t.ev({ ev: 'role' })).toBe(true);
-    expect([rec.events.at(-1), rec.last, t.r.viewOnly]).toEqual(['role', { ev: 'role' }, true]);
+    expect(t.ev({ ev: 'role', control: false })).toBe(true);
+    expect([rec.events.at(-1), rec.last, t.r.viewOnly]).toEqual(['role', { ev: 'role', control: false }, true]);
     t.r.command(7, v, { cmd: 'key', id: 0, keycode: 38, down: true }, true);
     t.r.command(7, v, { cmd: 'control', id: 0 }, false); // a viewer
     t.r.command(7, v, { cmd: 'control', id: 7 }, true);
@@ -122,11 +122,13 @@ describe('routing', () => {
     t.ev({ ev: 'role', control: true });
     t.r.command(7, v, { cmd: 'key', id: 0, keycode: 39, down: true }, true);
     expect(t.next()).toMatchObject({ cmd: 'key', keycode: 39 });
-    // A viewer joining is told the role.
+    // A viewer joining is told the role (a node of v0.7 and earlier leaves
+    // control out when false).
     const late = recorder();
     t.ev({ ev: 'role' });
+    expect(rec.last).toEqual({ ev: 'role', control: false });
     t.r.attach(7, late.v);
-    expect(late.rec.last).toEqual({ ev: 'role' });
+    expect(late.rec.last).toEqual({ ev: 'role', control: false });
   });
 
   // A window's stats go to the browser windows showing it, not to others.

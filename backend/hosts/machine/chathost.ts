@@ -1,6 +1,4 @@
-// The chat-host command of the command line (hosts/bun/main.ts), as the Go
-// machine build has it (cmd/<slug> chat-host), with the same flags and exit
-// statuses:
+// The chat-host command of the command line (hosts/bun/main.ts):
 //
 //	<slug> chat-host --base DIR --run DIR
 //

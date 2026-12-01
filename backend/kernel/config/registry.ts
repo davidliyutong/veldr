@@ -106,6 +106,8 @@ function values(d: Def): string {
     }
     case 'bool':
       return '`true`, `false`';
+    case 'string':
+      return d.multiline ? 'string, several lines' : 'string';
   }
   return d.type;
 }

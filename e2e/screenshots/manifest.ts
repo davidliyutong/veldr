@@ -12,7 +12,7 @@ export const scenes = {
     features: ['02', '04', '07', '10', '11', '12', '21', '22', '25', '26', '39', '40', '42'],
   },
   chat: { title: 'Headless agent chats, collaboration and persisted transcripts', features: ['35', '37', '38', '47'] },
-  files: { title: 'File explorer and conflict-safe editor', features: ['28'] },
+  files: { title: 'File explorer and conflict-safe editor', features: ['28', '49'] },
   quicklook: { title: 'Media preview and downloads', features: ['06'] },
   search: { title: 'Project search', features: ['41'] },
   git: { title: 'Source Control, Git Graph and diffs', features: ['31'] },

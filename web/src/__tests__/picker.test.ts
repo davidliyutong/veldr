@@ -441,6 +441,38 @@ describe('IME composition and scroll self-filter', () => {
     rectSpy.mockRestore();
   });
 
+  it('lists the bundled family as a choice of the UI font, and once in the terminal font', async () => {
+    const prevScroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    const rowTexts = () => [...host.querySelectorAll<HTMLElement>('.font-row')].map((r) => r.textContent);
+    try {
+      const onChange = vi.fn();
+      await act(async () => root.render(createElement(FontPicker, { value: '', disabled: false, kind: 'ui', onChange })));
+      await act(async () => host.querySelector<HTMLButtonElement>('.font-picker-button')!.click());
+      await act(async () => {});
+      const bundled = t('settings.font.bundled', { font: 'JetBrains Mono' });
+      expect(rowTexts().slice(0, 2)).toEqual([t('settings.font.systemDefault'), bundled]);
+      // Found by search as well, with no "Use …" row for the same family.
+      const input = host.querySelector<HTMLInputElement>('.font-list input')!;
+      await act(async () => {
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        set.call(input, 'jetbrains mono');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(rowTexts()).toEqual([bundled]);
+      await act(async () => [...host.querySelectorAll<HTMLElement>('.font-row')][0].click());
+      expect(onChange).toHaveBeenCalledWith('JetBrains Mono');
+
+      // The terminal's default row is the bundled family; it is not listed twice.
+      await act(async () => root.render(createElement(FontPicker, { value: '', disabled: false, kind: 'terminal', onChange })));
+      await act(async () => host.querySelector<HTMLButtonElement>('.font-picker-button')!.click());
+      await act(async () => {});
+      expect(rowTexts().filter((r) => r?.includes('JetBrains Mono'))).toEqual([bundled]);
+    } finally {
+      Element.prototype.scrollIntoView = prevScroll;
+    }
+  });
+
   it('ignores Enter, Escape and arrows during IME composition in FontPicker', async () => {
     const prevScroll = Element.prototype.scrollIntoView;
     Element.prototype.scrollIntoView = vi.fn();

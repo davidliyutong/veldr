@@ -1,19 +1,22 @@
 // The floating card of Quick Explain and Translate results, drawn over the
 // page (a portal to the body, opaque under window materials) beside what
 // it is about: below the selection's end in an editor or a chat message's
-// action, else at the bottom right of the workspace. Explanations and
-// chat translations read as Markdown, translated code comments as the
-// text they are; the target language is chosen from a searchable list,
-// which translates again. Copy, Cancel while it runs, Close (Escape).
+// action, else at the bottom right of the workspace. Explanations, chat
+// translations and Markdown files read as Markdown, other translations
+// from a file as the text they are; the target language is chosen from a
+// searchable list, which translates again. Its body is a selection scope
+// (selectionScope.ts): select-all and drags select only the result. Copy,
+// Cancel while it runs, Close (Escape).
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, Languages, LoaderCircle, Sparkles, X } from 'lucide-react';
 import { t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
 import { useAnchoredFloat, workspaceRect, type FloatSpot } from '../../components/anchoredFloat';
+import { selectScope } from '../../selectionScope';
 import { useEscapeLayer } from './escape';
 import { LanguagePicker } from './LanguagePicker';
-import { useAi } from './state';
+import { resultIsMarkdown, useAi } from './state';
 import { fixedInSettings, openTaskSettings } from './api';
 
 export function ResultOverlay() {
@@ -52,7 +55,7 @@ export function ResultOverlay() {
   };
 
   const title = t(overlay.task === 'explain' ? 'ai.explain.title' : 'ai.translate.title');
-  const plain = overlay.task === 'translate' && overlay.sourceHint === 'code_comment';
+  const plain = !resultIsMarkdown(overlay);
 
   return createPortal(
     <div ref={float.ref} className="ai-result" data-float="" style={float.style} role="dialog" aria-modal="false" aria-label={title}>
@@ -80,7 +83,7 @@ export function ResultOverlay() {
             <X />
           </button>
         </div>
-        <div className="ai-overlay-body">
+        <div className="ai-overlay-body" {...selectScope}>
           {overlay.loading && (
             <div className="ai-overlay-status muted">
               <LoaderCircle className="spin" aria-hidden /> {t('ai.running')}

@@ -378,6 +378,21 @@ describe('a chat continued in a terminal', () => {
     expect(runs(hub)).toEqual([]);
   });
 
+  // The host let the session go, but the terminal protocol started no
+  // terminal: the toast says so, why, and the command that resumes it.
+  it('says the terminal could not be opened, why, and the command that resumes the session', async () => {
+    const { hub } = await setup();
+    const handle = hub.handle.bind(hub);
+    hub.handle = (msg: Record<string, unknown>) =>
+      msg.t === 'call' && msg.method === 'terminal.run' ? hub.push({ t: 'res', rid: msg.rid, error: { kind: 'forbidden' } }) : handle(msg);
+    await continueInTerminal('m', VIEW);
+    await settle();
+    expect(chats.requests.at(-1)).toBe(`POST /api/m/m/p/chat/handoff?chat=${CHAT}`);
+    expect(toasts()).toEqual([
+      `The chat let its session go, but no terminal could be opened: your access does not allow this. Run “claude --resume ${S}” in a terminal of this machine to continue it.`,
+    ]);
+  });
+
   it('starts no terminal when the host says one the page does not know runs the session', async () => {
     const { hub } = await setup();
     chats.handoff = () => new Response('{"error":"in_terminal","message":"held"}', { status: 409 });

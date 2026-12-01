@@ -5,7 +5,7 @@
 // review, a spawned agent), which name their session as their parent.
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
-import { parseRFC3339 } from '#shared/lib/gotime.ts';
+import { parseRFC3339 } from '#shared/lib/times.ts';
 import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
 import { readMetadata, type FileId } from './files.ts';
@@ -301,8 +301,8 @@ export function decodeSessionMeta(head: Buffer | string): RolloutMeta | null {
   }
 }
 
-/** Reads JSON a member at a time, as Go's json.Decoder tokens do: what is
- * cut off fails. */
+/** Reads JSON a member at a time, token by token: what is cut off
+ * fails. */
 class Scanner {
   private i = 0;
   /** The last key() ended at the object's close. */

@@ -14,7 +14,7 @@
 // maxForwards forwards, maxConns connections each.
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { inUse, other } from '#shared/host/loopback.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -32,7 +32,7 @@ export interface Forward {
   local: number;
   mode: ForwardMode;
   label?: string;
-  /** RFC 3339, as Go's time.Time. */
+  /** RFC 3339, in UTC. */
   created: string;
   connections: number;
 }

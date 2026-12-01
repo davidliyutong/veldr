@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { GUIDisplay, type GUIStatus } from '#shared/proto/agentproto/index.ts';
+import { GUIDisplay, type GUICommand, type GUIStatus } from '#shared/proto/agentproto/index.ts';
 import { discard } from '#shared/lib/log.ts';
 import { noAudit } from '#kernel/audit.ts';
 import { sshSpec, localSpec, testMachines } from '#kernel/testing.ts';
@@ -262,22 +262,24 @@ describe('wire', () => {
     expect(sharedCodecs([])).toEqual([]);
   });
 
-  // Commands as the Go hub wrote them: cmd and id always, zero values
-  // left out.
+  // A command is one JSON object of its set members.
   test('commands', () => {
-    expect(marshalCommand({ cmd: 'control', id: 0 })).toBe('{"cmd":"control","id":0}');
-    expect(marshalCommand({ cmd: 'watch', id: 7, codecs: [] })).toBe('{"cmd":"watch","id":7}');
-    expect(marshalCommand({ cmd: 'key', id: 7, keycode: 38, down: true, x: 0 })).toBe('{"cmd":"key","id":7,"down":true,"keycode":38}');
-    expect(marshalCommand({ cmd: 'refresh', id: 7, codecs: ['avc1'] })).toBe('{"cmd":"refresh","id":7,"codecs":["avc1"]}');
+    const cases: GUICommand[] = [
+      { cmd: 'control', id: 0 },
+      { cmd: 'watch', id: 7, codecs: [] },
+      { cmd: 'key', id: 7, keycode: 38, down: false, x: 0 },
+      { cmd: 'text', id: 7, text: 'é', mode: 'paste' },
+    ];
+    for (const c of cases) expect(JSON.parse(marshalCommand(c))).toEqual(c);
+    expect(marshalCommand({ cmd: 'clipboard', id: 7, text: undefined })).toBe('{"cmd":"clipboard","id":7}');
   });
 
   // A browser window's message keeps the fields of a command; anything
   // that is not one is ignored.
   test('viewer commands', () => {
     expect(parseViewerCommand('{"cmd":"pointer","x":3,"y":4,"extra":1}')).toEqual({ cmd: 'pointer', id: 0, x: 3, y: 4 });
-    expect(parseViewerCommand('{"cmd":"ack","seq":4294967295,"codecs":null}')).toEqual({ cmd: 'ack', id: 0, seq: 4294967295 });
-    for (const bad of ['[]', '"x"', '{"cmd":3}', '{"seq":-1}', '{"x":1.5}', '{"down":"yes"}', 'not json'])
+    expect(parseViewerCommand('{"cmd":"ack","seq":4294967295}')).toEqual({ cmd: 'ack', id: 0, seq: 4294967295 });
+    for (const bad of ['[]', '"x"', 'null', '{"cmd":3}', '{"seq":-1}', '{"x":1.5}', '{"down":"yes"}', '{"codecs":null}', 'not json'])
       expect([bad, parseViewerCommand(bad)]).toEqual([bad, undefined]);
-    expect(parseViewerCommand('null')).toEqual({ cmd: '', id: 0 });
   });
 });

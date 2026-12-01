@@ -272,6 +272,67 @@ describe('VS Code explorer', () => {
   });
 });
 
+// The Download buttons of the editor pane (a media file's bar, the note of a
+// file it does not open) and of the preview pane went to /file?download=1,
+// which the downloads panel never heard of: they start the same followed
+// download as the explorer's menu.
+describe('editor and preview panes', () => {
+  let EditorPane: typeof import('../plugins/files/EditorPane').EditorPane;
+  let PreviewPane: typeof import('../components/PreviewPane').PreviewPane;
+  beforeAll(async () => {
+    EditorPane = (await import('../plugins/files/EditorPane')).EditorPane;
+    PreviewPane = (await import('../components/PreviewPane')).PreviewPane;
+  });
+  beforeEach(() => {
+    download.useDownloads.setState({ active: [], history: [], panel: false });
+    localStorage.clear();
+  });
+
+  const mount = async (el: ReturnType<typeof createElement>) => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root!.render(el));
+    await flush();
+    return host;
+  };
+  const editor = (m: string, path: string) =>
+    createElement(EditorPane, { m, pane: 'view:v1', view: { id: 'v1', plugin: 'files', kind: 'editor', path }, focused: true });
+  const downloadButton = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.getAttribute('aria-label') === 'Download' || b.textContent?.trim() === 'Download',
+    );
+  const expectFollowed = (path: string) => {
+    expect(clicked).toHaveLength(1);
+    expect(query(clicked[0])).toEqual([path]);
+    expect(clicked[0]).toMatch(/^\/api\/m\/gpu\/download\?path=[^&]+&dl=[A-Za-z0-9_-]{22}$/);
+    const dl = new URL(clicked[0], 'http://hub').searchParams.get('dl');
+    expect(sent).toContainEqual({ t: 'download.watch', ids: [dl] });
+    expect(download.useDownloads.getState().active.map((x) => [x.id, x.paths])).toEqual([[dl, [path]]]);
+  };
+
+  it('the editor’s bar of a media file starts a download the panel follows', async () => {
+    const host = await mount(editor('gpu', '/srv/clip.mp4'));
+    expect(host.querySelector('a[href*="download=1"]')).toBeNull();
+    await act(async () => downloadButton(host)!.click());
+    expectFollowed('/srv/clip.mp4');
+  });
+
+  it('the preview pane’s toolbar starts a download the panel follows', async () => {
+    const host = await mount(createElement(PreviewPane, { m: 'gpu', pane: 'preview:p1', path: '/srv/clip.mp4' }));
+    expect(host.querySelector('a[href*="download=1"]')).toBeNull();
+    await act(async () => downloadButton(host)!.click());
+    expectFollowed('/srv/clip.mp4');
+  });
+
+  it('are not offered for the desktop app’s own local machine', async () => {
+    shell = { mode: 'local' };
+    const host = await mount(editor('local', '/Users/u/clip.mp4'));
+    expect(host.querySelector('video')).not.toBeNull();
+    expect(downloadButton(host)).toBeUndefined();
+  });
+});
+
 describe('downloads panel', () => {
   let Downloads: typeof import('../components/Downloads');
   const id = (href: string) => new URL(href, 'http://hub').searchParams.get('dl')!;

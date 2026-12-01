@@ -377,10 +377,9 @@ export class Manager {
 
   /** Puts the video encoder this build brings on the machine, so that its
    * windows can be sent as video. A build without one for the machine asks
-   * for the machine build's own (the TypeScript machine build carries its
-   * platform's): a video request without a digest, which the Go machine
-   * build answers without video. Without either, or when it fails,
-   * windows are sent as pictures. */
+   * for the machine build's own (a Linux machine build carries
+   * its platform's): a video request without a digest. Without either, or when
+   * it fails, windows are sent as pictures. */
   private async prepareVideo(d: Display): Promise<void> {
     const m = d.machine;
     const info = m.state().info;

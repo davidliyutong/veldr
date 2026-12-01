@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer as createTLSServer } from 'node:tls';
 import type { Fail } from '#shared/lib/fail.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
@@ -8,7 +11,7 @@ import { call, open } from '#kernel/agent.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { rig, machineOf, until, type Rig } from '#machine/testing.ts';
 import { browserMachine } from './machine.ts';
-import { MAX_PORTS, listeners, parseLsof, reachable, tidy } from './machine/listening.ts';
+import { MAX_PORTS, MAX_PROCS, listeners, parseLsof, processes, reachable, tidy } from './machine/listening.ts';
 import { browserProtocol, MAX_PROBE_PORTS } from './protocol.ts';
 
 let r: Rig | undefined;
@@ -168,6 +171,40 @@ describe('listening', () => {
     listeners('', '1000', none);
     listeners(PROC_TCP.split('\n')[0] + '\n', '1000', none);
     expect(none.size).toBe(0);
+  });
+
+  test("the programs holding the sockets, from the user's processes' descriptors, read no further than their bound", async () => {
+    // A /proc of a process of the user's holding socket 111 (as its fd 3).
+    const root = mkdtempSync(join(tmpdir(), 'veldr-proc-'));
+    try {
+      mkdirSync(join(root, '100', 'fd'), { recursive: true });
+      symlinkSync('/dev/null', join(root, '100', 'fd', '0'));
+      symlinkSync('socket:[111]', join(root, '100', 'fd', '3'));
+      writeFileSync(join(root, '100', 'comm'), 'srv\n');
+      mkdirSync(join(root, 'self'));
+      const none = new AbortController().signal;
+      const uid = process.getuid!();
+      expect(Object.fromEntries(await processes(new Map([['111', 8080]]), none, uid, { root }))).toEqual({ '111': 'srv' });
+      // Not the user's: not looked at.
+      expect((await processes(new Map([['111', 8080]]), none, uid + 1, { root })).size).toBe(0);
+
+      // Descriptors made up as they are read: no more than are left to
+      // look at, and none of another process once none are.
+      mkdirSync(join(root, '101', 'fd'), { recursive: true });
+      const asked: Array<[string, number]> = [];
+      const list = async (dir: string, max: number) => {
+        asked.push([dir, max]);
+        if (dir === root) return ['100', '101'].map((name) => ({ name, kind: 'dir' as const }));
+        return Array.from({ length: max }, (_, i) => ({ name: String(i + 10), kind: 'link' as const }));
+      };
+      await processes(new Map([['999', 1]]), none, uid, { root, list, maxFds: 50 });
+      expect(asked).toEqual([
+        [root, MAX_PROCS],
+        [`${root}/100/fd`, 50],
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('the addresses a dial to loopback reaches', () => {

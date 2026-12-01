@@ -1,6 +1,7 @@
 // Security tests for the hub-side file API guard (guard.ts): enforces the
 // provider/hub admin permission boundary on the hub's own local machine across
-// generic file read, download, list, find, upload, write and mutation routes.
+// generic file read, download, list, find, usage, upload, write and mutation
+// routes.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -254,6 +255,11 @@ describe('hub state file API permission boundary', () => {
         expect((await h.req('GET', `/api/m/local/list?path=${enc(fx.dataDir)}`)).status).toBe(403);
         expect((await h.req('GET', `/api/m/local/list?path=${enc(dirLink)}`)).status).toBe(403);
         expect((await h.req('GET', `/api/m/local/p/files/find?dir=${enc(fx.dataDir)}`)).status).toBe(403);
+        // Measuring (Properties) inside it, or a secret file, is 403 as its listing is.
+        for (const p of [fx.dataDir, dirLink, fx.credsPath, credHard]) {
+          const res = await h.req('POST', '/api/m/local/p/files/usage', JSON.stringify({ paths: [fx.userFile, p] }));
+          expect([level, 'usage', p, res.status]).toEqual([level, 'usage', p, 403]);
+        }
 
         // Normal files outside the hub state dir remain readable and downloadable.
         const okFile = await h.req('GET', `/api/m/local/file?path=${enc(fx.userFile)}`);
@@ -383,6 +389,8 @@ describe('hub state file API permission boundary', () => {
       }
       expect((await h.req('GET', `/api/m/local/download?path=${enc(fx.dataDir)}`)).status).toBe(403);
       expect(h.audit.text()).not.toContain('hub-priv-secret');
+      for (const secretFile of [fx.credsPath, fx.identityPath, fx.wssPath])
+        expect((await h.req('POST', '/api/m/local/p/files/usage', JSON.stringify({ paths: [secretFile] }))).status).toBe(403);
       // Generic upload (fs.write) into hub state dir is blocked for all levels.
       expect((await h.req('POST', `/api/m/local/upload?dir=${enc(fx.dataDir)}&name=x.json`, '{}')).status).toBe(403);
 

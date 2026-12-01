@@ -24,6 +24,7 @@ import {
 import { useStore } from '../../state/store';
 import { useSettings } from '../../settings';
 import { t, type MessageKey } from '../../i18n';
+import { selectScope } from '../../selectionScope';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { Highlight } from '../../components/Highlight';
 import { useScrollView, visibleRange, revealTop } from '../../lib/windowed';
@@ -647,7 +648,9 @@ export function TaskManagerPanel() {
                   <span>{t('monitor.tm.detailGpuMem', { size: formatBytes(selectedProc.gpuMemBytes) })}</span>
                 ) : null}
               </div>
-              <code className="monitor-tm-detail-cmd">{selectedProc.command || selectedProc.name}</code>
+              <code className="monitor-tm-detail-cmd" {...selectScope}>
+                {selectedProc.command || selectedProc.name}
+              </code>
             </div>
           )}
         </>

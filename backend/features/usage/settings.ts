@@ -21,9 +21,9 @@ export const STATUS_BAR_PROVIDERS = ['auto', 'claude', 'codex', 'grok', 'antigra
 
 const section = 'usage';
 
-/** A price of the user's, in USD per million tokens (Go's usage.Tier as
- * the machines read it): for prompts of any length, cache writes at the
- * input price unless given. */
+/** A price of the user's, in USD per million tokens (a tier of the price
+ * table, spec/pricing, as the machines read it): for prompts of any length
+ * (inputMax null), cache writes at the input price unless given. */
 export interface Tier {
   inputMax: null;
   input: number;

@@ -77,6 +77,9 @@ export class TermConnection {
   private readonly machines = new Set<string>();
   private attachInFlight = 0;
   private readonly attachQueue: AttachWaiter[] = [];
+  /** The page shows the files its terminals ask to open: the hub is told
+   * so on each connection (`opens`), and sends `open` then. */
+  private opens = false;
 
   constructor(private readonly open: () => Socket) {}
 
@@ -100,6 +103,7 @@ export class TermConnection {
       if (socket !== this.socket) return;
       this.up = true;
       openedAt = performance.now();
+      if (this.opens) this.send({ t: 'opens' });
       for (const m of this.machines) this.send({ t: 'sub', m });
       this.onConnection(true);
     };
@@ -197,6 +201,14 @@ export class TermConnection {
       default:
         this.onMessage(msg);
     }
+  }
+
+  /** Tells the hub, now and on each connection, that the page shows the
+   * files its terminals ask to open (`<slug> open`, the `open` messages). */
+  acceptOpens(): void {
+    if (this.opens) return;
+    this.opens = true;
+    if (this.up) this.send({ t: 'opens' });
   }
 
   subscribe(machine: string): void {

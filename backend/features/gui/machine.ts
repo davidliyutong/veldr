@@ -1,5 +1,5 @@
 // Program windows' machine side (docs/features/14-gui-windows.md): the
-// agent protocol's op gui, as the Go machine build serves it. The display
+// agent protocol's op gui, which the hub's agent.ts drives. The display
 // (machine/display.ts), its GPU (gpu.ts), the GPU selection library
 // (pick.ts), the video encoder (video.ts) and the routing of windows,
 // frames and input between the hubs and the display (wm.ts) are here; the
@@ -74,8 +74,8 @@ interface Running {
   ready: Promise<void>;
 }
 
-/** Turns a command of a hub into GUICommand, as Go's decoder takes it: a
- * member of the wrong type fails the command, unknown members are ignored. */
+/** Turns a command of a hub into GUICommand: a member of the wrong type
+ * fails the command, unknown members are ignored. */
 export function parseCommand(b: Buffer): GUICommand | null {
   let v: unknown;
   try {
@@ -87,33 +87,33 @@ export function parseCommand(b: Buffer): GUICommand | null {
   const o = v as Record<string, unknown>;
   const c: GUICommand = { cmd: '', id: 0 };
   const int = (x: unknown, min: number, max: number) => typeof x === 'number' && Number.isInteger(x) && x >= min && x <= max;
-  if (o.cmd !== undefined && o.cmd !== null) {
+  if (o.cmd !== undefined) {
     if (typeof o.cmd !== 'string') return null;
     c.cmd = o.cmd;
   }
   for (const k of ['id', 'seq'] as const) {
-    if (o[k] === undefined || o[k] === null) continue;
+    if (o[k] === undefined) continue;
     if (!int(o[k], 0, 0xffffffff)) return null;
     c[k] = o[k] as number;
   }
   for (const k of ['x', 'y', 'button', 'keycode', 'dx', 'dy'] as const) {
-    if (o[k] === undefined || o[k] === null) continue;
+    if (o[k] === undefined) continue;
     if (!int(o[k], -(2 ** 53), 2 ** 53)) return null;
     c[k] = o[k] as number;
   }
-  if (o.down !== undefined && o.down !== null) {
+  if (o.down !== undefined) {
     if (typeof o.down !== 'boolean') return null;
     c.down = o.down;
   }
-  if (o.codecs !== undefined && o.codecs !== null) {
+  if (o.codecs !== undefined) {
     if (!Array.isArray(o.codecs) || !o.codecs.every((x) => typeof x === 'string')) return null;
     c.codecs = o.codecs as string[];
   }
-  if (o.text !== undefined && o.text !== null) {
+  if (o.text !== undefined) {
     if (typeof o.text !== 'string' || Buffer.byteLength(o.text, 'utf8') > MAX_GUI_CLIPBOARD_BYTES) return null;
     c.text = o.text;
   }
-  if (o.mode !== undefined && o.mode !== null) {
+  if (o.mode !== undefined) {
     if (o.mode !== 'keysym' && o.mode !== 'paste') return null;
     c.mode = o.mode;
   }
@@ -281,7 +281,7 @@ export class GUI {
     const bin = await this.helper.path();
     const log = openSync(posix.join(this.env.host, 'gui-keep.log'), constants.O_CREAT | constants.O_WRONLY | constants.O_TRUNC, 0o600);
     try {
-      const args = ['gui-keep', '--socket', d.xSocket(st.display), '--pid', String(st.pid), '--xauth', await d.serverAuth()];
+      const args = ['gui-keep', '--socket', d.xSocket(st.display), '--pid', String(st.pid), '--xauth', d.serverAuthPath()];
       if (this.closing) return true;
       args.push('--hc-socket', this.env.hcSocket, '--lock', lock, '--display', `:${st.display}`);
       // Its own session: it outlives the agent and the ssh connection.
@@ -305,7 +305,7 @@ export class GUI {
       if (!r.wm.ended) return r.wm;
     }
     const st = await this.display.readState();
-    const args = ['gui-wm', '--socket', this.display.xSocket(n), '--pid', String(st.pid ?? 0), '--xauth', await this.display.serverAuth()];
+    const args = ['gui-wm', '--socket', this.display.xSocket(n), '--pid', String(st.pid ?? 0), '--xauth', this.display.serverAuthPath()];
     args.push('--hc-socket', this.env.hcSocket, '--name', NAME);
     const bin = this.o.startWM ? '' : await this.helper.path();
     if (this.closing) throw new Error('gui: the node is closing');
@@ -366,7 +366,8 @@ export class GUI {
     return wm;
   }
 
-  /** The Go agent's words for why the window manager did not start. */
+  /** Why the window manager did not start: the helper's last line, naming
+   * the display. */
   private helperError(stderr: string, n: number): string {
     const l = lastLine(stderr);
     if (!l) return 'the window manager ended';
@@ -423,7 +424,7 @@ export class GUI {
   /** The retention of what the feature put on the machine: the helpers of
    * other builds, and the downloads and installs that did not finish
    * (other Xvfb packages, encoders and libraries go when one is
-   * installed, as with the Go agent). */
+   * installed). */
   async housekeep(now: Date): Promise<void> {
     const c = await this.o.helper?.().catch(() => null);
     await pruneHelpers(this.env.base, c ? c.digest.slice(0, 16) : '', now.getTime());

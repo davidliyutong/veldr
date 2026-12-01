@@ -1,8 +1,8 @@
 // Background host bridge mounted while plugins.ai.enabled is on:
 // attaches cycle-free hooks into Monaco editors (Explain, Translate and
 // Dictate menu actions, editors as dictation targets, FIM inline
-// completion), GitPanel/DiffPane/GraphDetail, Conversation, global
-// push-to-talk, tab-switch/unmount speech teardown, and renders the shared
+// completion), GitPanel/DiffPane/GraphDetail, Conversation, push-to-talk
+// (the keys of ai.pushToTalk), tab-switch/unmount speech teardown, and renders the shared
 // Explain/Translate and Dictation HUD floats (portals to the body: this is
 // a status bar item, whose styles must not reach them).
 import { useEffect, useRef } from 'react';
@@ -19,6 +19,7 @@ import { useProviders } from '../../ai/providers';
 import { registerGitAiHooks } from '../git/aiHooks';
 import { registerMonacoEditorHook } from '../monacoHooks';
 import { sliceUtf8Head, sliceUtf8Tail } from './api';
+import { dictationAvailable } from './available';
 import { BatchReviewButton } from './BatchReview';
 import { CommitButton } from './CommitButton';
 import { DictationHud } from './DictationHud';
@@ -30,15 +31,13 @@ import { toggleDictation } from './MicButton';
 import { installPushToTalk } from './pushToTalk';
 import { ResultOverlay } from './ResultOverlay';
 import { SpeechButton } from './SpeechButton';
-import { useAi, type OverlayAnchor } from './state';
+import { editorSourceHint, useAi, type OverlayAnchor } from './state';
 import './ai.css';
 
 const MAX_SURROUNDING_BYTES = 4 << 10;
 
 /** The editors' context key the Dictate action shows by. */
 const DICTATION_KEY = 'aiDictationAvailable';
-
-const dictationAvailable = () => !useStore.getState().viewOnly && Boolean(useSettings.getState().values['purpose.ai.speech']?.value);
 
 /** The overlay of an editor's selection: below its end. */
 function selectionAnchor(editor: MonacoNs.editor.ICodeEditor, sel: MonacoNs.Selection): OverlayAnchor {
@@ -132,9 +131,11 @@ export function AiHostBridge() {
           if (!model || !sel || sel.isEmpty()) return;
           const text = model.getValueInRange(sel);
           if (!text.trim()) return;
+          const lang = model.getLanguageId();
           useAi.getState().openTranslate({
             text,
-            sourceHint: 'code_comment',
+            sourceHint: editorSourceHint(lang),
+            codeLanguage: lang,
             anchor: selectionAnchor(ed, sel),
           });
         },
@@ -225,13 +226,10 @@ export function AiHostBridge() {
     });
 
     const offPtt = installPushToTalk({
-      isEnabled: () => {
-        if (useStore.getState().viewOnly) return false;
-        const vals = useSettings.getState().values;
-        return Boolean(vals['purpose.ai.speech']?.value) && (vals['ai.speech.pushToTalk']?.value ?? 'option') === 'option';
-      },
-      // Holding the key listens (a dictation already open goes on);
-      // releasing it pauses; Esc ends it.
+      isEnabled: dictationAvailable,
+      isListening: () => ['connecting', 'listening'].includes(useDictation.getState().phase),
+      // Listening goes on in a dictation already open; letting a held key
+      // go pauses; Esc ends it.
       onStart: () => void useDictation.getState().start(),
       onStop: () => void useDictation.getState().pause(),
       onCancel: () => useDictation.getState().cancel(),

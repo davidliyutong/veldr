@@ -27,8 +27,8 @@ export interface Audit {
 
 export const noAudit: Audit = { log() {} };
 
-/** An audit log that writes lines with write (an append-only file's). The
- * members are sorted, as the Go hub wrote them. */
+/** An audit log that writes lines with write (an append-only file's):
+ * time, event, remote and user first, then the event's fields. */
 export function auditLog(write: (line: string) => void, now: () => Date = () => new Date()): Audit {
   return {
     log(who, event, fields = {}) {
@@ -36,8 +36,7 @@ export function auditLog(write: (line: string) => void, now: () => Date = () => 
       if (who?.remote) rec.remote = who.remote;
       if (who?.user) rec.user = who.user;
       Object.assign(rec, fields);
-      const sorted = Object.fromEntries(Object.entries(rec).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
-      write(JSON.stringify(sorted) + '\n');
+      write(JSON.stringify(rec) + '\n');
     },
   };
 }

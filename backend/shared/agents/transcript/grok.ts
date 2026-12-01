@@ -5,8 +5,7 @@
 //     params: { sessionId, update: { sessionUpdate: ... }, _meta?: { agentTimestampMs? } } }
 // Also handles plain update objects { sessionUpdate: ... } or { type, ... } defensively.
 // Images are replaced with imageBlock() placeholders; raw base64 is never forwarded.
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
-import { trimSpace } from '#shared/lib/gostrings.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
 import { plain } from './claude.ts';
 import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
@@ -243,7 +242,7 @@ export function parseGrokLine(line: string, off: number, o: LineOut): void {
 
     case 'error': {
       const text = sval(upd.message) || sval(upd.text) || sval(upd.error);
-      if (trimSpace(text) !== '') o.notice(Notice.Error, { text: o.text(text)[0] });
+      if (text.trim() !== '') o.notice(Notice.Error, { text: o.text(text)[0] });
       break;
     }
 

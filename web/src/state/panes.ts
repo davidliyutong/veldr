@@ -64,6 +64,16 @@ export function withView(m: string, pane: string, fn: (h: ViewHandle) => void, m
   }, ms);
 }
 
+/** Whether the keyboard was left where the user no longer sees it: with the
+ * page itself, in an element gone from the page, or in a pane not on screen
+ * (kept hidden while another tab, workspace or machine is shown, or under
+ * the settings tab). A pane shown then takes it; a field, dialog or editor
+ * on screen keeps it. */
+export function keyboardLeftBehind(a: Element | null): boolean {
+  if (!a || a === a.ownerDocument.body || a === a.ownerDocument.documentElement || !a.isConnected) return true;
+  return !!a.closest('.pane.kept, .tab-panes[hidden]');
+}
+
 /** A pane with changes that are not saved (an editor): its file's name, and
  * how to save them (true once saved). */
 export interface UnsavedGuard {

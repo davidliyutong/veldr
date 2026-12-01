@@ -19,11 +19,11 @@ Non-goals: browsing, changing and editing files ([28](28-file-explorer.md), VS C
 
 ### Preview
 
-`web/src/components/PreviewPane.tsx`: a pane of the layout document (`{"preview": {"id", "path"}}`, [22](22-terminal-protocol.md)) that splits, moves and survives reloads like any pane; stepping to a sibling or into a directory changes the document, so every client follows. `GET /api/m/{id}/file` streams through the agent with HTTP ranges and ETags, so a video seeks without downloading everything. Text is highlighted, Markdown rendered (`web/src/markdown`). A file deleted or moved away is struck through and its last content stays.
+`web/src/components/PreviewPane.tsx`: a pane of the layout document (`{"preview": {"id", "path"}}`, [22](22-terminal-protocol.md)) that splits, moves and survives reloads like any pane; stepping to a sibling or into a directory changes the document, so every client follows. `GET /api/m/{id}/file` streams through the agent with HTTP ranges and ETags, so a video seeks without downloading everything. A video takes the pane's body from its first frame, its picture inside scaled down as an image's (`MediaView`, `.preview-video`): the element reports 300×150 until the metadata arrive, then the picture's size, and a box that followed those jumped while a slow machine sent the video. Text is highlighted, Markdown rendered (`web/src/markdown`). A file deleted or moved away is struck through and its last content stays.
 
 ### Downloads
 
-`GET /api/m/{id}/download` (`backend/features/files/hub.ts`): one file as itself, a directory or several paths as one zip the agent writes while it is downloaded (`fs.archive`, `backend/machine/fsops.ts`). A same-origin link starts it, so the browser saves it like any download and the page holds nothing. The agent marks the archive's end; yamux ends a dropped connection's streams as if complete, so the hub aborts a response without the mark and the browser reports a failure instead of saving a broken zip.
+`GET /api/m/{id}/download` (`backend/features/files/hub.ts`): one file as itself, a directory or several paths as one zip the agent writes while it is downloaded (`fs.archive`, `backend/machine/fsops.ts`). A same-origin link starts it, so the browser saves it like any download and the page holds nothing. Every Download the page offers starts it this way (`web/src/download.ts` `startDownload`), the preview pane's and the editor pane's buttons included, so each shows in the downloads panel and its history; none links `/file` itself. The agent marks the archive's end; yamux ends a dropped connection's streams as if complete, so the hub aborts a response without the mark and the browser reports a failure instead of saving a broken zip.
 
 ### Pasted and dropped files
 

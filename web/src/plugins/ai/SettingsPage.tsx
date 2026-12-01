@@ -1,6 +1,8 @@
 // The AI assistant's page in Settings (PluginSettingsDef.layout): the model
 // each task uses (the same picker as Settings › AI › Purposes, writing the
-// same purpose), translation's default language, dictation and its
+// same purpose), how commit messages are written (format, the user's
+// instructions, language, recent commits, the diff sent), translation's
+// default language, dictation (its push-to-talk keys among them) and its
 // statistics, inline completion's tuning and statistics, the cached review
 // explanations by machine, repository and file, and the requests' usage.
 // The providers themselves and the local models' downloads are on
@@ -33,6 +35,7 @@ import {
   type UsageRange,
 } from './api';
 import { AiRuntimeCard } from './LocalModels';
+import { PushToTalkSetting } from './PushToTalkSetting';
 import { useAi } from './state';
 
 const TASKS: readonly AiTaskKind[] = ['commit', 'review', 'explain', 'translate', 'polish', 'complete', 'speech'];
@@ -82,11 +85,16 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
         </section>
       )}
       <section className="ai-settings-block">
+        <h4 className="settings-group">{t('settings.group.aiCommit')}</h4>
+        {rows(group('aiCommit'))}
+      </section>
+      <section className="ai-settings-block">
         <h4 className="settings-group">{t('settings.group.aiTranslate')}</h4>
         {rows(group('aiTranslate'))}
       </section>
       <section className="ai-settings-block">
         <h4 className="settings-group">{t('settings.group.aiSpeech')}</h4>
+        <PushToTalkSetting viewOnly={viewOnly} />
         {rows(group('aiSpeech'))}
         {aiOn && <SpeechStats range={range} />}
         {aiOn && <DictationHabits viewOnly={viewOnly} />}

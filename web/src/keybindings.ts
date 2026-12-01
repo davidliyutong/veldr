@@ -23,6 +23,9 @@ export interface Command {
   id: string;
   section: string;
   when: When;
+  /** A command held down (push-to-talk): its keys may also be a modifier
+   * held alone ("alt") or tapped twice ("alt alt"), keys.ts gestureOf. */
+  gestures?: boolean;
 }
 
 export interface Conflict {

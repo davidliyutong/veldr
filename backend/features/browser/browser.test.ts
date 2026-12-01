@@ -1,6 +1,6 @@
 // The browser pane's port forwards: listeners on the hub host's loopback
 // that carry connections to a machine's port through its agent (a fake of
-// the Go agent's dial action, which connects to this host's loopback, so
+// the node's dial action, which connects to this host's loopback, so
 // the test's services are the machine's), their bounds and their ends;
 // the machine's listening ports; the settings.
 import { afterEach, expect, test } from 'bun:test';
@@ -545,7 +545,7 @@ test('listening', async () => {
   let r = await t.request('GET', '/api/m/x/p/browser/listening');
   expect([r.status, r.body]).toEqual([200, { ports: [{ port: 3000, process: 'node' }, { port: 5432 }] }]);
   // Within TTL: served from hub cache without calling the machine again.
-  reply = { ok: true, plugin: { ports: null } };
+  reply = { ok: true, plugin: { ports: [] } };
   r = await t.request('GET', '/api/m/x/p/browser/listening');
   expect([calls, r.body]).toEqual([1, { ports: [{ port: 3000, process: 'node' }, { port: 5432 }] }]);
   // Past TTL: refreshes from the machine.

@@ -93,20 +93,9 @@ const pad = (n: number) => String(n).padStart(2, '0');
 const localTime = (d: Date) =>
   `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
-/** A path's name escaped as Go's url.PathEscape escapes a path segment:
- * what is not a letter, a digit, - _ . ~ $ & + : = @ as %XX of its UTF-8
- * bytes. */
-function escapeSegment(s: string): string {
-  let out = '';
-  for (const b of Buffer.from(s, 'utf8')) {
-    const c = String.fromCharCode(b);
-    out += /[A-Za-z0-9\-_.~$&+:=@]/.test(c) ? c : '%' + b.toString(16).toUpperCase().padStart(2, '0');
-  }
-  return out;
-}
-
-/** A path for a trash info file: as a URL path, keeping the slashes. */
-export const escapePath = (p: string): string => p.split('/').map(escapeSegment).join('/');
+/** A path for a trash info file: as a URL path, each name
+ * percent-encoded, keeping the slashes. */
+export const escapePath = (p: string): string => p.split('/').map(encodeURIComponent).join('/');
 
 /** Moves p into the trash dir as the freedesktop.org trash specification
  * describes: a unique name claimed by its info file (info/<name>.trashinfo,

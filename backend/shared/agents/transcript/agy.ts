@@ -12,7 +12,6 @@
 // PLANNER_RESPONSE's tool_calls without repeating tool_call_id, prefixed with
 // "Created At: ...\nCompleted At: ...\n" headers; AgyRun tracks pending tool
 // calls in FIFO order so each GENERIC result pairs cleanly with its tool_call.
-import { trimSpace } from '#shared/lib/gostrings.ts';
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
 import { exitCode, plain } from './claude.ts';
 import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
@@ -64,7 +63,7 @@ function stripAgyStamp(s: string): { body: string; at: string } {
   while (i < lines.length) {
     const l = lines[i]!;
     if (l.startsWith('Created At:') || l.startsWith('Completed At:')) {
-      if (!at) at = trimSpace(l.slice(l.indexOf(':') + 1));
+      if (!at) at = l.slice(l.indexOf(':') + 1).trim();
       i++;
     } else if (l.trim() === '' && i > 0 && i < 4) {
       i++;
@@ -90,7 +89,7 @@ function agyToolTitle(name: string, args: Obj): string {
     'url',
     'Description',
   ]) {
-    const v = trimSpace(sval(args[k]));
+    const v = sval(args[k]).trim();
     if (v !== '') return cutText(v, MAX_TITLE)[0];
   }
   return cutText(name, MAX_TITLE)[0];
@@ -98,7 +97,7 @@ function agyToolTitle(name: string, args: Obj): string {
 
 function agyToolPath(args: Obj): string {
   for (const k of ['Path', 'TargetFile', 'AbsolutePath', 'FilePath', 'path']) {
-    const v = trimSpace(sval(args[k]));
+    const v = sval(args[k]).trim();
     if (v !== '') return v;
   }
   return '';
@@ -139,13 +138,13 @@ export class AgyRun {
         this.pendingCalls.length = 0;
         const blocks: Obj[] = [];
         const rawText = sval(obj.content) || sval(obj.text) || sval(obj.user_response);
-        if (trimSpace(rawText) !== '') blocks.push(o.textBlock(rawText));
+        if (rawText.trim() !== '') blocks.push(o.textBlock(rawText));
         if (Array.isArray(obj.items)) {
           for (const item of obj.items.slice(0, MAX_ITEMS)) {
             const m = asObj(item);
             if (!m) continue;
             const t = sval(m.text);
-            if (trimSpace(t) !== '') blocks.push(o.textBlock(t));
+            if (t.trim() !== '') blocks.push(o.textBlock(t));
             if (m.image || m.media || sval(m.type) === 'image') blocks.push(imageBlock());
           }
         }
@@ -220,7 +219,7 @@ export class AgyRun {
         }
 
         // A response with text and no pending tool calls ends the turn.
-        if (calls.length === 0 && trimSpace(text) !== '') {
+        if (calls.length === 0 && text.trim() !== '') {
           o.turn(Turn.End, 'end_turn');
         }
         break;
@@ -234,14 +233,13 @@ export class AgyRun {
         const explicitId = sval(obj.tool_call_id) || sval(obj.toolCallId);
         const callId = explicitId || this.pendingCalls.shift() || '';
         if (!callId) {
-          if (trimSpace(body) === '') return;
+          if (body.trim() === '') return;
           // Unpaired generic step (e.g., checkpoint or system note) -> ignore noise.
           return;
         }
         const cleaned = plain(body);
         const code = agyExitCode(cleaned);
-        const failed =
-          obj.is_error === true || obj.isError === true || (code !== null && code !== 0) || /^Error:/i.test(trimSpace(cleaned));
+        const failed = obj.is_error === true || obj.isError === true || (code !== null && code !== 0) || /^Error:/i.test(cleaned.trim());
         const u: Obj = {
           sessionUpdate: 'tool_call_update',
           toolCallId: callId,
@@ -263,7 +261,7 @@ export class AgyRun {
 
       case 'ERROR': {
         const msg = sval(obj.content) || sval(obj.message) || sval(obj.error);
-        if (trimSpace(msg) !== '') o.notice(Notice.Error, { text: o.text(msg)[0] });
+        if (msg.trim() !== '') o.notice(Notice.Error, { text: o.text(msg)[0] });
         break;
       }
 

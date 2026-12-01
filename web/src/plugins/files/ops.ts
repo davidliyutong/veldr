@@ -4,7 +4,7 @@
 // uploads, and the context menu that offers them. Nothing that changes
 // files is offered when view only.
 
-import { Download, FilePlus, FolderOpen, FolderPlus, FolderUp, Pencil, Trash2, Upload } from 'lucide-react';
+import { Download, FilePlus, FolderOpen, FolderPlus, FolderUp, Info, Pencil, Trash2, Upload } from 'lucide-react';
 import { showPanel } from '../../panelPanes';
 import { createElement } from 'react';
 import { create as createStore } from 'zustand';
@@ -24,6 +24,7 @@ import type { MenuEntry } from '../../contextMenu';
 import { errorText, filesApi, type Result } from './api';
 import { decorationsOf } from './decorations';
 import { recheckGone } from './gone';
+import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
 import { isPluginOn } from '../registry';
 import { settingValue } from '../../settings';
@@ -521,7 +522,8 @@ function changed(m: string, path: string): boolean {
  * first) or, with none, for the tree's root. Folders, files and several of
  * both take what applies to them: several files open at once, are cut,
  * copied, downloaded, trashed or deleted together; a paste or a new
- * entry goes into the folder of the row pointed at. */
+ * entry goes into the folder of the row pointed at. Properties, last, says
+ * what they hold (properties.ts). */
 export function menuFor(m: string, paths: string[], isDir: (p: string) => boolean, el?: HTMLElement | null): MenuEntry[] {
   const s = useTree.getState();
   const root = s.root!;
@@ -568,6 +570,12 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
     out.push({ label: t('files.collapseAll'), run: collapseAll });
     out.push('sep', ...transferEntries());
   }
+  // What the paths (or the root) hold: read-only, so a view-only page has it.
+  out.push('sep', {
+    label: t('files.properties'),
+    icon: createElement(Info),
+    run: () => void (target ? showProperties(m, paths, isDir) : showProperties(m, [root], () => true)),
+  });
   return out;
 }
 

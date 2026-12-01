@@ -1,8 +1,9 @@
 // The file explorer's actions on a machine
 // (docs/features/28-file-explorer.md), as the machine side serves them
 // (features/files/machine): the changes the explorer makes, the stat of the
-// directories it shows, saving an editor's text, uploads into its folders
-// and showing a path in the system's file manager. The agent expands every
+// directories it shows, what a selection holds (Properties), saving an
+// editor's text, uploads into its folders and showing a path in the
+// system's file manager. The agent expands every
 // path (~, relative to home) and refuses the root, the home directory and
 // what holds it, and its own data directory; it answers failures with codes
 // the UI translates (not_found, exists, denied, refused, conflict,
@@ -67,6 +68,47 @@ export const findResult = z.object({
 });
 export type FindResult = z.infer<typeof findResult>;
 
+/** Bounds the paths of one usage (the explorer's Properties). */
+export const MAX_USAGE_PATHS = 1000;
+
+/** A path of a usage as it is itself (a link's own state, not its
+ * target's); exists is false with error when its state is not known. */
+export const usageItem = z.object({
+  path: z.string(),
+  exists: z.boolean(),
+  is_dir: z.boolean().optional(),
+  is_link: z.boolean().optional(),
+  size: z.number(),
+  /** Unix milliseconds. */
+  mtime: z.number(),
+  /** The permission bits (and setuid, setgid, sticky). */
+  mode: z.number().optional(),
+  error: z.string().optional(),
+});
+export type UsageItem = z.infer<typeof usageItem>;
+
+/** What the paths of a usage hold, themselves included: each path's state
+ * in their order, how many files, folders, links and other entries (FIFOs,
+ * sockets, devices) there are, the bytes of the files and links (a file
+ * with several hard links once) and those allocated on disk. skipped
+ * counts the folders not entered (on another file system), unreadable the
+ * entries and folders that could not be read. partial says why the walk
+ * stopped before the end (entries, time): the totals are then at least
+ * these. */
+export const usage = z.object({
+  items: z.array(usageItem),
+  files: z.number(),
+  dirs: z.number(),
+  links: z.number(),
+  others: z.number(),
+  size: z.number(),
+  disk: z.number(),
+  skipped: z.number(),
+  unreadable: z.number(),
+  partial: z.string().optional(),
+});
+export type Usage = z.infer<typeof usage>;
+
 export const filesProtocol = defineProtocol('files', {
   /** The state of paths, in their order. The agent waits at most 10 s for
    * them (a dead mount) and runs at most 8 stats at once. */
@@ -88,6 +130,15 @@ export const filesProtocol = defineProtocol('files', {
     }),
     result: findResult,
     timeoutMs: 10_000,
+  },
+  /** The explorer's Properties: what paths hold (usage), walked below the
+   * folders among them only when asked. Read-only; never follows a link,
+   * stays on each path's file system, at most 2 walks at once (3 s for a
+   * place, else busy), capped at 200000 entries / 10 s, then partial. */
+  usage: {
+    params: z.object({ paths: z.array(z.string().min(1)).min(1).max(MAX_USAGE_PATHS) }),
+    result: usage,
+    timeoutMs: 30_000,
   },
   /** A folder; a taken name fails (exists), or with unique the folder takes
    * the first free name-1, name-2… */

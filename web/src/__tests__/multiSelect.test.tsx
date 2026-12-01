@@ -159,6 +159,34 @@ describe('tabs selected together', () => {
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
   });
 
+  it("closes them with the × of one of them, and a tab outside the selection's × closes that tab alone", async () => {
+    await render(() => <Workspace />);
+    const closeOf = (i: number) => tabs()[i].querySelector<HTMLButtonElement>('.tab-close')!;
+    await press(tabs()[1], { ctrlKey: true });
+    await press(tabs()[3], { shiftKey: true });
+    expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p2', 'p3', 'p4']);
+    // A selected tab's × names what it closes; another's names its tab.
+    expect(closeOf(2).getAttribute('aria-label')).toBe('Close 3 Tabs');
+    expect(closeOf(0).getAttribute('aria-label')).toBe('Close Tab');
+    // The × of a tab outside the selection closes it alone.
+    await act(async () => closeOf(0).click());
+    await settle();
+    expect(tabNames()).toEqual(['b', 'c', 'd']);
+    expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p2', 'p3', 'p4']);
+    actions.undoClose();
+    await settle();
+    expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
+    // The × of one of them closes them all, with one Undo, and clears the selection.
+    await act(async () => closeOf(2).click());
+    await settle();
+    expect(tabNames()).toEqual(['a']);
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe('3 tabs closed.');
+    expect(useMulti.getState().sel).toBeUndefined();
+    actions.undoClose();
+    await settle();
+    expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
+  });
+
   it('is kept by the keyboard: arrows, Shift, Ctrl+A, Delete, Escape, F2 and the menu key', async () => {
     await render(() => <Workspace />);
     // The tab shown is the bar's tab stop, until the keyboard chooses one.

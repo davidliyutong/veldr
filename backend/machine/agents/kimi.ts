@@ -5,7 +5,7 @@
 import type { FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
-import { parseRFC3339 } from '#shared/lib/gotime.ts';
+import { parseRFC3339 } from '#shared/lib/times.ts';
 import { SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
 import {

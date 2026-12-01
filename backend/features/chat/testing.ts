@@ -22,6 +22,7 @@ import type { Machines } from '#kernel/machines/manager.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, memoryAudit, running, sshSpec, testMachines, waitFor } from '#kernel/testing.ts';
 import { chatFeature, type ChatFeature } from './hub.ts';
+import { parseRequest } from './machine/host/requests.ts';
 import type { ChatSwitchboard } from './switchboard.ts';
 import { NOT_RUNNING } from './protocol.ts';
 import type { SdkProvisionOptions } from './sdkprovision.ts';
@@ -69,12 +70,11 @@ export class FakeChatHost {
   dropAfterMs = 0;
   /** Fails every open with that code. */
   openErr = '';
-  /** What the machine answers of Anthropic's Agent SDK (action sdk): the
-   * TypeScript build with it installed, one that downloads it when asked
-   * (installed then), without it (and without a way to download it, saying
-   * sdkError), or the Go build (no such action); the urls asked to download
-   * from. */
-  sdk: 'installed' | 'downloads' | 'missing' | 'go' = 'installed';
+  /** What the machine answers of Anthropic's Agent SDK (action sdk): it is
+   * installed, the machine downloads it when asked (installed then), or it
+   * is missing (and there is no way to download it, saying sdkError); the
+   * urls asked to download from. */
+  sdk: 'installed' | 'downloads' | 'missing' = 'installed';
   sdkError = 'no route';
   readonly sdkAsks: Array<string | undefined> = [];
   /** The start flags of the opens; every request; every command. */
@@ -112,7 +112,6 @@ export class FakeChatHost {
     if (h.op === Op.Plugin && h.plugin === 'chat' && h.action === 'sdk') {
       const url = (h.params as { url?: string } | undefined)?.url;
       this.sdkAsks.push(url);
-      if (this.sdk === 'go') return reply({ ok: false, code: 'bad_params', error: 'chat: unknown action "sdk"' });
       if (this.sdk === 'downloads' && url) {
         this.sdk = 'installed';
         return reply({ ok: true, plugin: { installed: true, fetched: true } });
@@ -145,8 +144,13 @@ export class FakeChatHost {
 
   private async session(c: HostSide): Promise<void> {
     if (!(await c.write({ host: { proto: this.proto, version: 'test', pid: this.pid } }))) return;
-    const req = JSON.parse((await chat.readLine(c.reader)).toString('utf8')) as chat.Request;
+    const raw = await chat.readLine(c.reader);
+    const req = JSON.parse(raw.toString('utf8')) as chat.Request;
     this.requests.push(req);
+    // What the chat host refuses (a member of another type, a sequence
+    // number beyond a safe integer), refused here too.
+    if (!parseRequest(raw))
+      return void (await c.write({ error: { code: chat.Code.BadRequest, message: 'the request is not a JSON object of the protocol' } }));
     const refused = this.reqErr.get(req.op);
     if (refused) return void (await c.write({ error: refused }));
     switch (req.op) {

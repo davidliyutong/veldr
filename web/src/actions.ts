@@ -17,7 +17,7 @@ import {
   shownTabs,
   useDetachedTabs,
 } from './detachedWindow';
-import { isLive, type TerminalRecord } from './term/protocol';
+import { isLive, type OpenFile, type TerminalRecord } from './term/protocol';
 import { terms, useTerms } from './state/terms';
 import { useStore } from './state/store';
 import { saveWorkspacePresets } from './state/workspacePresets';
@@ -1218,6 +1218,29 @@ export const actions = {
     // Without the files plugin (or VS Code), Quick Look shows text as well.
     if (mediaExt.test(path) || !isPluginOn('vscode')) return actions.openPreview(m, path, from);
     return actions.openInCode(m, path, line, col, from);
+  },
+
+  /** Shows what `<slug> open` in machine m's terminal asked for (the hub's
+   * `open`, sent to the window that typed into the terminal last): each
+   * folder revealed in the File Explorer, each file in an editor to keep in
+   * the terminal's workspace (at its line and column), as the explorer
+   * opens one; without the File Explorer plugin as a path in a terminal
+   * opens (openPath). The editor reads the file with this window's access. */
+  async openFromTerminal(m: string, terminal: string, files: readonly OpenFile[]) {
+    if (!useStore.getState().machines[m]) return;
+    await whenLoaded(m);
+    const layout = terms.layout(m);
+    const from = layout && L.locate(layout, terminal) ? terminal : undefined;
+    if (typeof document !== 'undefined' && !document.hasFocus()) window.focus();
+    for (const f of files) {
+      try {
+        if (!isPluginOn('files')) await actions.openPath(m, f.path, { line: f.line, col: f.col, from });
+        else if (f.dir) await (await ensurePluginLoaded('files'))?.openFolder?.(m, f.path);
+        else await actions.openEditor(m, f.path, { line: f.line, col: f.col, from });
+      } catch {
+        // the pane, or its absence, says what went wrong
+      }
+    }
   },
 
   /** Opens a file in VS Code at the line, as openPath does for files that

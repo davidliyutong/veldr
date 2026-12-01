@@ -22,7 +22,7 @@ import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PluginView } from '../../term/layout';
-import { isLive } from '../../term/protocol';
+import { isLive, TermError } from '../../term/protocol';
 import { ChatFailure, chatApi, reasonText } from './api';
 import type { ChatState } from './protocol';
 import { chatState } from './state';
@@ -48,6 +48,16 @@ function workspaceOf(m: string, pane: string): string | undefined {
   const layout = terms.layout(m);
   const at = layout ? L.locate(layout, pane) : null;
   return at ? layout?.workspaces[at.workspace]?.id : undefined;
+}
+
+/** Why the terminal protocol did not start a terminal, as the user reads it
+ * within a sentence: the phrase of its code where there is one, else its
+ * message. */
+function terminalReason(e: unknown): string {
+  const kind = e instanceof TermError ? e.kind : '';
+  if (kind === 'forbidden') return t('chat.reason.forbidden');
+  if (kind === 'unavailable') return t('chat.handoff.termUnavailable');
+  return e instanceof Error && e.message ? e.message : String(e);
 }
 
 /** Codes of a handoff's refusal that leave the session free all the
@@ -126,10 +136,17 @@ export async function continueInTerminal(m: string, view: PluginView): Promise<v
     if (running) return actions.focusPane(m, running);
     // A terminal the page does not know of runs it: not another.
     if (held) return void failed(held);
-    const address = await resumeInTerminal(m, info.kind, info.sessionId, {
-      workspace: workspaceOf(m, L.viewKey(view.id)),
-      cwd: info.cwd.startsWith('/') ? info.cwd : undefined,
-    });
+    let address: string | undefined;
+    try {
+      address = await resumeInTerminal(m, info.kind, info.sessionId, {
+        workspace: workspaceOf(m, L.viewKey(view.id)),
+        cwd: info.cwd.startsWith('/') ? info.cwd : undefined,
+      });
+    } catch (e) {
+      // The chat let the session go: the user can resume it by hand.
+      const command = resumeArgv(info.kind, info.sessionId)?.join(' ') ?? '';
+      return void s.toast(t('chat.handoff.terminalFailed', { error: terminalReason(e), command }), undefined, undefined, 'error');
+    }
     if (address) {
       settling = true;
       settleHandoff(m, address, key);

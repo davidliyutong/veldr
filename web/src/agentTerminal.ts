@@ -48,8 +48,9 @@ export interface AgentTerminalOptions {
  * to resume session, which its pane types once attached (restore.ts
  * takeResume). Nothing on a read-only page, or for a kind that does not
  * resume a session by its id or a session that is not a session id.
- * Resolves to the terminal's address, undefined when none started (a
- * failure is said in a toast). */
+ * Resolves to the terminal's address, undefined when none started; rejects
+ * with the terminal protocol's failure (term/protocol.ts TermError), which
+ * the caller says. */
 export async function resumeInTerminal(
   m: string,
   kind: string,
@@ -58,23 +59,17 @@ export async function resumeInTerminal(
 ): Promise<string | undefined> {
   if (!resumeArgv(kind, session) || useStore.getState().viewOnly) return undefined;
   const ws = o.workspace;
-  try {
-    const address = await terms.run(m, { workspace: ws, cwd: o.cwd }, (l, a) =>
-      L.mapTerminals(
-        L.setTerminalFields(L.openTerminal(l, a, ws && l.workspaces.some((w) => w.id === ws) ? ws : undefined), a, { session }),
-        (leaf) => (leaf.terminal === a ? { ...leaf, resume: kind } : leaf),
-      ),
-    );
-    if (address) {
-      useStore.getState().selectMachine(m);
-      withView(m, address, (h) => h.focus());
-    }
-    return address;
-  } catch (e) {
-    console.warn(e);
-    useStore.getState().toast(e instanceof Error ? e.message : String(e), undefined, undefined, 'error');
-    return undefined;
+  const address = await terms.run(m, { workspace: ws, cwd: o.cwd }, (l, a) =>
+    L.mapTerminals(
+      L.setTerminalFields(L.openTerminal(l, a, ws && l.workspaces.some((w) => w.id === ws) ? ws : undefined), a, { session }),
+      (leaf) => (leaf.terminal === a ? { ...leaf, resume: kind } : leaf),
+    ),
+  );
+  if (address) {
+    useStore.getState().selectMachine(m);
+    withView(m, address, (h) => h.focus());
   }
+  return address;
 }
 
 /** The live terminal of machine m that runs session, or is on its way

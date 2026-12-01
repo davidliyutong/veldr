@@ -3,9 +3,10 @@
 // Linux: the kernel's tables (/proc/net/tcp, tcp6), the programs named by
 // finding the sockets among the descriptors of the user's processes;
 // macOS: lsof.
-import { opendir, readFile, readlink, stat } from 'node:fs/promises';
+import { readFile, readlink, stat } from 'node:fs/promises';
 import { isIPv4, isIPv6 } from 'node:net';
 import { execa } from 'execa';
+import { folders, type DirEntry } from '#machine/sys/dirnames.ts';
 
 /** A TCP port something of the user listens on; process names the
  * listening program when it is known. */
@@ -17,7 +18,9 @@ export interface Port {
 /** Bounds the list of ports. */
 export const MAX_PORTS = 200;
 /** Bounds the descriptors looked at to name the listening programs. */
-const MAX_FDS = 20_000;
+export const MAX_FDS = 20_000;
+/** Bounds the processes looked at (the names of /proc read). */
+export const MAX_PROCS = 1 << 16;
 
 /** The ports sorted, one entry per port (the one that names its program),
  * no number that is no port, at most MAX_PORTS. */
@@ -67,33 +70,48 @@ export function listeners(table: string, uid: string, inodes: Map<string, number
   }
 }
 
+export interface ProcessesOptions {
+  /** Where /proc is (tests give a tree of their own). */
+  root?: string;
+  /** At most max entries of a directory (default: the node's readers). */
+  list?: (dir: string, max: number) => Promise<DirEntry[]>;
+  maxFds?: number;
+}
+
 /** The programs holding the sockets of these inodes, by inode: the user's
- * processes' descriptors, at most MAX_FDS of them, until signal ends. */
-async function processes(inodes: Map<string, number>, signal: AbortSignal, uid: number): Promise<Map<string, string>> {
+ * processes' descriptors, at most MAX_FDS of them, until signal ends. /proc
+ * and each process's fd directory are read no further than MAX_PROCS and
+ * the descriptors left (#machine/sys/dirnames.ts; Bun's opendir reads a
+ * whole directory at its first read). */
+export async function processes(
+  inodes: Map<string, number>,
+  signal: AbortSignal,
+  uid: number,
+  o: ProcessesOptions = {},
+): Promise<Map<string, string>> {
   const names = new Map<string, string>();
   if (inodes.size === 0) return names;
-  const pids = await opendir('/proc').catch(() => null);
+  const root = o.root ?? '/proc';
+  const list = o.list ?? ((dir: string, max: number) => folders.list(dir, max));
+  const maxFds = o.maxFds ?? MAX_FDS;
+  const pids = await list(root, MAX_PROCS).catch(() => null);
   if (!pids) return names;
   let seen = 0;
-  for await (const pid of pids) {
-    if (signal.aborted || names.size === inodes.size || seen >= MAX_FDS) break;
+  for (const pid of pids) {
+    if (signal.aborted || names.size === inodes.size || seen >= maxFds) break;
     if (!/^\d+$/.test(pid.name)) continue;
-    const dir = `/proc/${pid.name}`;
+    const dir = `${root}/${pid.name}`;
     if ((await stat(dir).catch(() => null))?.uid !== uid || signal.aborted) continue;
-    const fds = await opendir(`${dir}/fd`).catch(() => null);
-    if (!fds) continue;
-    try {
-      for await (const fd of fds) {
-        if (signal.aborted || names.size === inodes.size || seen >= MAX_FDS) break;
-        seen++;
-        const link = await readlink(`${dir}/fd/${fd.name}`).catch(() => '');
-        const m = /^socket:\[(\d+)\]$/.exec(link);
-        if (!m || !inodes.has(m[1]) || names.has(m[1]) || signal.aborted) continue;
-        const name = await readFile(`${dir}/comm`, { encoding: 'utf8', signal }).catch(() => '');
-        if (name) names.set(m[1], name.trim());
-      }
-    } catch {
-      // gone, or not ours to read
+    // gone, or not ours to read: none
+    const fds = await list(`${dir}/fd`, maxFds - seen).catch((): DirEntry[] => []);
+    for (const fd of fds) {
+      if (signal.aborted || names.size === inodes.size) break;
+      seen++;
+      const link = await readlink(`${dir}/fd/${fd.name}`).catch(() => '');
+      const m = /^socket:\[(\d+)\]$/.exec(link);
+      if (!m || !inodes.has(m[1]) || names.has(m[1]) || signal.aborted) continue;
+      const name = await readFile(`${dir}/comm`, { encoding: 'utf8', signal }).catch(() => '');
+      if (name) names.set(m[1], name.trim());
     }
   }
   return names;

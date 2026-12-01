@@ -118,8 +118,6 @@ function match(theirs: Map<string, Entry>, litellm: string, model: string): [str
 /** USD per token as USD per million tokens. */
 const perM = (p: number) => Math.round(p * 1e6 * 1e6) / 1e6;
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
-/** A number as Go's %g writes these. */
-const g = (v: number) => String(v);
 
 /** The longest prefix of model the table prices for provider. */
 function priced(ours: PriceTable, provider: string, model: string): boolean {
@@ -143,7 +141,7 @@ export function compare(ours: PriceTable, theirs: Map<string, Entry>): { differ:
       const t = mp.tiers[0]!;
       const d: string[] = [];
       const check = (what: string, mine: number, p: number | undefined) => {
-        if (p !== undefined && !near(mine, perM(p))) d.push(`${what} ${g(mine)}, LiteLLM ${g(perM(p))}`);
+        if (p !== undefined && !near(mine, perM(p))) d.push(`${what} ${mine}, LiteLLM ${perM(p)}`);
       };
       check('input', t.input, e.input);
       check('output', t.output, e.output);
@@ -156,7 +154,7 @@ export function compare(ours: PriceTable, theirs: Map<string, Entry>): { differ:
           const [, kind, k] = LONG_KEY.exec(field)!;
           const mine = kind === 'output' ? long.output : long.input;
           const theirsM = Math.round(v * 1e12) / 1e6;
-          if (!near(mine, theirsM)) d.push(`long ${kind} ${g(mine)}, LiteLLM ${g(theirsM)} above ${k}k`);
+          if (!near(mine, theirsM)) d.push(`long ${kind} ${mine}, LiteLLM ${theirsM} above ${k}k`);
         }
       }
       if (d.length > 0) differ.push(`${prov}/${model} (LiteLLM ${key}): ${d.sort().join('; ')}`);

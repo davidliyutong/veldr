@@ -18,6 +18,7 @@ import { inPopoverCorridor } from '../conversation/ComposerControls';
 import { HOVER_CLOSE_MS } from '../components/useHoverOpen';
 import { errorText } from '../conversation/parts';
 import { Conversation } from '../conversation/Conversation';
+import { clearInputHistory } from '../conversation/inputHistory';
 import { MAX_IMAGE, type ChatEvent, type ContentBlock, type SourceEvent } from '../conversation/model';
 import type { ChatSource, Delivery, FileSuggestion } from '../conversation/source';
 import { setLocale, t } from '../i18n';
@@ -690,6 +691,72 @@ describe('a message whose outcome is not known', () => {
     await key({ key: 'Enter' });
     expect(q('.conv-banner.error')?.textContent).toContain(t('conversation.error.busy', { agent: 'Claude Code' }));
     expect(field().value).toBe('three');
+  });
+});
+
+// ArrowUp recalls the user's earlier prompts of the chat (conversation/
+// inputHistory.ts) where it would not move the caret, ArrowDown goes back
+// to the draft; the keys stay the field's with a modifier, in an IME
+// composition and while the `/` list is open.
+describe('the user’s earlier prompts', () => {
+  beforeEach(() => clearInputHistory());
+
+  it('come back with ArrowUp, and ArrowDown brings the draft back', async () => {
+    const s = new FakeSource('c00000000000000e1');
+    s.emit(
+      info({ capabilities: caps({}), commands: [{ name: 'review', description: 'Review a PR' }] }),
+      { seq: next(), t: 'user', content: [{ type: 'text', text: 'first prompt' }] },
+      { seq: next(), t: 'user', content: [{ type: 'text', text: 'second\nprompt' }] },
+    );
+    await show(s);
+    const caretAt = (n: number) => act(async () => field().setSelectionRange(n, n));
+    // From an empty field: the latest, the caret at its start.
+    expect((await key({ key: 'ArrowUp' })).defaultPrevented).toBe(true);
+    expect(field().value).toBe('second\nprompt');
+    expect(field().selectionStart).toBe(0);
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('first prompt');
+    // Nothing earlier: the field's.
+    expect((await key({ key: 'ArrowUp' })).defaultPrevented).toBe(false);
+    expect((await key({ key: 'ArrowDown' })).defaultPrevented).toBe(true);
+    expect(field().value).toBe('second\nprompt');
+    // ArrowDown on a recalled entry's first line moves the caret; from its
+    // last line it goes on, to the draft.
+    await caretAt(0);
+    expect((await key({ key: 'ArrowDown' })).defaultPrevented).toBe(false);
+    await caretAt(field().value.length);
+    await key({ key: 'ArrowDown' });
+    expect(field().value).toBe('');
+
+    // A draft: ArrowUp after its start is the caret's; from its start it
+    // recalls, and ArrowDown brings the draft back.
+    await type('my draft');
+    await caretAt(5);
+    expect((await key({ key: 'ArrowUp' })).defaultPrevented).toBe(false);
+    expect(field().value).toBe('my draft');
+    await caretAt(0);
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('second\nprompt');
+    await caretAt(field().value.length);
+    await key({ key: 'ArrowDown' });
+    expect(field().value).toBe('my draft');
+
+    await type('');
+    expect((await key({ key: 'ArrowUp', shiftKey: true })).defaultPrevented).toBe(false);
+    expect((await key({ key: 'ArrowUp', isComposing: true })).defaultPrevented).toBe(false);
+    expect(field().value).toBe('');
+    await type('/');
+    expect(options()).toEqual(['/review']);
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('/');
+
+    // What is sent is recalled at once, before the conversation shows it.
+    await type('third');
+    await key({ key: 'Enter' });
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(field().value).toBe('');
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('third');
   });
 });
 

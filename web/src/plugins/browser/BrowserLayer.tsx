@@ -11,6 +11,7 @@ import { actions, focusPaneInLayout } from '../../actions';
 import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
 import { useKeys, type Binding } from '../../keybindings';
 import { applies, handleForwardedShortcut } from '../../keymap';
+import { gestureOf } from '../../keys';
 import { nativeViewsFor, nudgeNativeViews } from '../../lib/nativeViews';
 import {
   forgetFrames,
@@ -105,7 +106,8 @@ export function collectBrowserShortcuts(bindings: readonly Binding[]): string[] 
   const out: string[] = [];
   const add = (stroke: string) => {
     if (out.length >= CONTRACT_LIMITS.maxBrowserShortcuts) return;
-    if (!stroke || stroke.includes(' ') || !SHORTCUT_STROKE_RE.test(stroke) || seen.has(stroke)) return;
+    // A modifier gesture (push-to-talk's "alt") is no stroke a view sees.
+    if (!stroke || stroke.includes(' ') || gestureOf(stroke) || !SHORTCUT_STROKE_RE.test(stroke) || seen.has(stroke)) return;
     seen.add(stroke);
     out.push(stroke);
   };

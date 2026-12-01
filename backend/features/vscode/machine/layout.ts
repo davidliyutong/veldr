@@ -1,9 +1,8 @@
-// Where code-server's files are on a machine, as the Go machine build has
-// them (a node of either build takes over from the other, code-server and
-// its pid file included). Releases are shared by every instance of the home
-// (~/.<slug>/code-server/<version>-<os>-<arch>: a home several hosts share
-// may be reached from other systems); the process, its socket, its settings
-// and extensions are the instance's.
+// Where code-server's files are on a machine (a node that takes over from
+// another finds code-server and its pid file there). Releases are shared
+// by every instance of the home (~/.<slug>/code-server/<version>-<os>-<arch>:
+// a home several hosts share may be reached from other systems); the
+// process, its socket, its settings and extensions are the instance's.
 import { posix } from 'node:path';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { BRIDGE_SOCKET, CODE_SOCKET } from '../protocol.ts';
@@ -12,7 +11,8 @@ export interface Layout {
   /** The releases' directory, shared by the instances of the home. */
   readonly root: string;
   /** The suffix of a release's directory: this system and architecture,
-   * named as Go names them (linux, darwin; amd64, arm64). */
+   * named as the product's release archives name them (linux, darwin;
+   * amd64, arm64). */
   readonly platform: string;
   /** code-server's socket, 0600 in the instance's 0700 run directory. */
   readonly socket: string;
@@ -29,12 +29,13 @@ export interface Layout {
   readonly log: string;
 }
 
-/** The platform as Go names it. */
-export function goPlatform(platform = process.platform, arch = process.arch): string {
+/** This system and architecture as the product's release archives name
+ * them ("linux-amd64", "darwin-arm64"). */
+export function platformName(platform = process.platform, arch = process.arch): string {
   return `${platform}-${arch === 'x64' ? 'amd64' : arch}`;
 }
 
-export function layoutOf(env: { home: string; run: string; host: string }, platform = goPlatform()): Layout {
+export function layoutOf(env: { home: string; run: string; host: string }, platform = platformName()): Layout {
   return {
     root: posix.join(env.home, DATA_DIR_NAME, 'code-server'),
     platform,

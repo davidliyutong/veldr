@@ -4,7 +4,7 @@ Single source for commands, flags, settings, keyboard shortcuts, endpoints, envi
 
 ## Commands
 
-On Linux and macOS the hub's executable is the machine build of its own platform too ([42](features/42-typescript-backend.md)): besides `serve`, `fetch-assets` and `version` it runs the machine's commands (`node`, `mcp`, `chat-host`, `term-env`), and each machine runs its platform's from `~/.veldr/agent/<build>/veldr`, downloaded from the release or uploaded by the hub. On Linux machines the GUI helper it carries (`veldr-gui`, [14](features/14-gui-windows.md)) has the display's commands.
+On Linux and macOS the hub's executable is the machine build of its own platform too ([42](features/42-typescript-backend.md)): besides `serve`, `fetch-assets` and `version` it runs the machine's commands (`node`, `mcp`, `chat-host`, `term-env`, `open`), and each machine runs its platform's from `~/.veldr/agent/<build>/veldr`, downloaded from the release or uploaded by the hub. On Linux machines the GUI helper it carries (`veldr-gui`, [14](features/14-gui-windows.md)) has the display's commands.
 
 | Command | Description |
 | --- | --- |
@@ -12,12 +12,15 @@ On Linux and macOS the hub's executable is the machine build of its own platform
 | `veldr dial [--instance NAME]` | Pipe stdin/stdout to this account's running hub over `<run>/client.sock`, sending `DIAL_RELAY_MAGIC` first so the connection can only establish a Noise IK hublink session and never gains `socket-owner` privileges; safe for OpenSSH `authorized_keys` `command="veldr dial --instance NAME",restrict`. Exit 0: clean close; 1: error; 2: bad arguments; 3: hub not running (`hub_not_running`); 4: unsupported platform (Windows). Linux and macOS. |
 | `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--user USER] [--device-class desktop\|mobile]]` | Register a paired device's X25519 public key via `<run>/client.sock` (`socket-owner`, flags or JSON on stdin), printing `{hubId, pubkey, device}` as JSON; defaults to user `owner` (also restoring `owner` as an enabled admin for owner recovery) and `device_class: "desktop"`. Same exit codes as `dial` (`0/1/2/3/4`). Linux and macOS. |
 | `veldr devices [--instance NAME] [list \| revoke ID] [--json]` | List paired devices or revoke and immediately disconnect a paired device via `<run>/client.sock` (`socket-owner`). Same exit codes as `dial` (`0/1/2/3/4`). Linux and macOS. |
+| `veldr open [-g \| --goto] [--] PATH[:LINE[:COL]]...` | In a terminal the product started: shows each file in an editor to keep, and each folder in the file explorer, of the window whose user typed into that terminal last ([49](features/49-terminal-command.md)). Paths are relative to the shell's directory and must exist, at most 16; `-g` takes `:LINE[:COL]` at the end of a path. Asks the node over `open.sock` beside the core's socket (`HC_TERMINAL_SOCKET`), naming the terminal (`HC_TERMINAL_ID`); returns at once. Exit 0: shown; 1: not a terminal of the product, a path not there or not a file or folder, or refused (`no_hub`, `no_window`, `busy`, `unsupported`); 2: bad command line. Linux and macOS. |
+| `veldr PATH...` | `veldr open PATH...`, for a first word that names no command, in a terminal the product started; elsewhere the usage error. A path named like a command is given as `./PATH` or after `open`. In such a terminal, `veldr` alone prints its usage instead of starting a hub. |
 | `veldr fetch-assets [flags] DIR` | Download and verify code-server releases and extensions into `DIR` for air-gapped installs. |
 | `veldr mcp [--instance NAME] [--socket PATH]` | The variable vault's MCP server on stdio for coding agents' CLIs; asks the instance's agent through `vault.sock`, exits when stdin closes or on SIGTERM/SIGINT/SIGHUP, killing the commands it runs first ([30](features/30-variable-vault.md)). Exit 2: bad command line; 1: no home directory, or a line over 4 MiB. Served by every executable. |
 | `veldr version` | Print the version. |
 | `veldr node [--instance NAME] [--takeover]` | The machine's node: serves the hub's protocol on `<run>/node.sock` (the namespace's runtime directory on this host, see [files](#files-and-directories)) to any number of hubs; started by them, ends 15 s after its last client; `--takeover` takes the socket from the running node, which drains ([39](features/39-nodes.md)). Linux and macOS. |
 | `veldr node dial [--instance NAME] [--client ID]` | Pipes stdio to the node, starting one (or one that takes over from an older build's) when none answers; what a hub runs over ssh, `--client` naming the hub. |
 | `veldr node stop [--instance NAME] [--terminal-core]` | Asks the instance's nodes to stop; `--terminal-core` also stops the instance's terminal core on this host when one answers on its socket, ending its terminals. |
+| `~/.veldr[-<instance>]/bin/veldr` | The command in the terminals the product starts, which find it first in `PATH` ([49](features/49-terminal-command.md)): a shell script running `veldr-$(uname -s)-$(uname -m)` beside it, a link to the node's executable of that platform; linked by each node of a compiled build when it starts. Add the directory to `PATH` yourself to have it in other shells. |
 | `~/.veldr[-<instance>]/bin/veldr-mcp` | The MCP server on a machine: a shell script running `veldr-mcp-$(uname -s)-$(uname -m)` beside it, a link to the installed machine build of that platform (the hub's executable, started by that name as `mcp`); takes no arguments and asks the agent of its data directory on this host. |
 | `veldr-gui gui-wm --socket S --pid P --xauth F --hc-socket H --name N` | The GUI helper's X11 window manager and window capture (`proto.zig` on stdin and stdout); started by the agent when a hub attaches. |
 | `veldr-gui gui-probe --socket S --pid P --xauth F` | Probes the instance's X server for DRI3 and client PIDs as one JSON line; started by the agent. |
@@ -97,7 +100,7 @@ Boolean flags of settings also accept `on` and `off`. GUI settings apply to pane
 
 ## Settings
 
-Every setting is defined in the hub (`backend/kernel/config` and the features' `settings`) and shown in the settings tab ([13](features/13-settings-and-appearance.md)). Values live in `settings.json` in the data directory of the hub's namespace on the hub host ([files](#files-and-directories)); it can be edited by hand, and the hub rereads it within two seconds. A setting with a scope can have a value per machine under `"[machine:<id>]"`. The table is generated by `backend/scripts/registry.ts` (`make tokens`; `make check` fails when it is stale).
+Every setting is defined in the hub (`backend/kernel/config` and the features' `settings`) and shown in the settings tab ([13](features/13-settings-and-appearance.md)). Values live in `settings.json` in the data directory of the hub's namespace on the hub host ([files](#files-and-directories)); it can be edited by hand, and the hub rereads it within two seconds. A setting with a scope can have a value per machine under `"[machine:<id>]"`. A string has no control characters; one of several lines (`string, several lines`) keeps line breaks and tabs. The table is generated by `backend/scripts/registry.ts` (`make tokens`; `make check` fails when it is stale).
 
 <!-- make tokens: settings -->
 
@@ -254,12 +257,15 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `purpose.ai.polish` | string | `""` | – | – | `backend` |
 | `purpose.ai.complete` | string | `""` | – | – | `backend` |
 | `purpose.ai.speech` | string | `""` | – | – | `backend` |
+| `ai.commit.format` | `standard`, `conventional`, `oneLine`, `custom` | `"standard"` | – | – | `backend` |
+| `ai.commit.instructions` | string, several lines | `""` | – | – | `backend` |
+| `ai.commit.language` | string | `""` | – | – | `backend` |
+| `ai.commit.historyCommits` | integer, 0–50 | `0` | – | – | `backend` |
+| `ai.commit.maxDiffKiB` | integer, 4–256 | `64` | – | – | `backend` |
 | `ai.translate.defaultLanguage` | string | `""` | – | – | `ui` |
-| `ai.speech.pushToTalk` | `option`, `off` | `"option"` | – | – | `ui` |
 | `ai.speech.autoPolish` | `true`, `false` | `false` | – | – | `ui` |
 | `ai.complete.debounceMs` | integer, 100–1500 | `300` | – | – | `ui` |
-| `ai.complete.prefixLines` | integer, 10–200 | `40` | – | – | `ui` |
-| `ai.complete.suffixLines` | integer, 0–100 | `15` | – | – | `ui` |
+| `ai.complete.contextTokens` | integer, 256–3072 | `1024` | – | – | `ui` |
 | `ai.complete.maxTokens` | integer, 16–256 | `64` | – | – | `backend` |
 | `ai.complete.multiline` | `auto`, `never`, `always` | `"auto"` | – | – | `ui` |
 | `databases.sessionIdle` | integer, 1–1440 | `10` | – | – | `backend` |
@@ -290,6 +296,7 @@ Keys come from `backend/kernel/config/keybindings` and can be changed in **Setti
 
 - A rule is `{"key", "command", "when"}`; `"command": "-<id>"` removes a key; `when` is `terminal` (the main window, terminals and VS Code panes included), `editor` (the main window except while a terminal has the keyboard), `vscode`, `dialog` or `always`.
 - A key is modifiers (`cmd`, `ctrl`, `alt`, `shift`) and a key joined by `+`; a chord is strokes separated by spaces (`ctrl+k c`, the second within 3 s). The first stroke needs `cmd`, `ctrl` or `alt`, or is a function key. A stroke that starts a bound chord waits for the next one; pressed twice it reaches the terminal. Keys follow the keyboard layout's characters.
+- A modifier alone is a gesture, only for `ai.pushToTalk`: `alt` is `Option` / `Alt` held alone (220 ms), `alt alt` it tapped twice (the second press within 400 ms); likewise `cmd`, `ctrl`, `shift`. Bound to another command it is reported and ignored.
 - Platforms: `mac`, `windows`, `linux` (the desktop app) and `mac-browser`, `windows-browser`, `linux-browser`. Browsers keep `cmd+t`, `cmd+w` and the like for themselves; in browsers on Windows and Linux the status bar's **Command Palette…** opens the palette.
 - `ctrl+b` (`pane.leave`, `editor`) moves focus between the active editor and its pane header; in a terminal it is the program's (tmux), unless a rule binds it there (`"when": "terminal"`). No other default is a chord, `ctrl`/`alt` with a letter alone or a function key, so every key not in the table reaches the terminal.
 - A command without a key (–) runs from menus, buttons and the command palette. The desktop app's menu shows the keys; on Windows and Linux it takes none, so Ctrl keys reach terminals.
@@ -308,6 +315,7 @@ The table is generated by `backend/scripts/registry.ts`.
 | `app.agentAttention` | `terminal` | `cmd+shift+a` | – | `ctrl+shift+a` | – | `ctrl+shift+a` | – |
 | `app.addMachine` | `terminal` | – | – | – | – | – | – |
 | `app.fullDiskAccess` | `terminal` | – | – | – | – | – | – |
+| `ai.pushToTalk` | `always` | `alt` | `alt` | `alt` | `alt` | `alt` | `alt` |
 | `workspace.switch` | `terminal` | `cmd+p` | – | `ctrl+shift+k` | – | `ctrl+shift+k` | – |
 | `workspace.next` | `terminal` | `cmd+ctrl+down` | – | `ctrl+shift+pagedown` | – | `ctrl+alt+down` | – |
 | `workspace.previous` | `terminal` | `cmd+ctrl+up` | – | `ctrl+shift+pageup` | – | `ctrl+alt+up` | – |
@@ -424,7 +432,7 @@ Headless hubs accept these endpoints over authenticated hublink sessions on `cli
 | `PUT /api/keybindings` | writes | Replaces the user's rules. |
 | `GET /api/web-apps` | – | UI-side Web Apps and Profile definitions (`{version: 1, apps, profiles, rev}`); desktop client only. |
 | `PUT /api/web-apps` | writes | Replaces UI-side Web Apps and Profile definitions (`max 64 apps`, `max 64 profiles`, `safeWebUrl`, stored in `web-apps.json` mode `0600`); desktop client only, audited as `webapps.set` without logging URLs, broadcasts `{t: "webApps", rev}` to desktop windows. |
-| `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "goroutines" (the event loop's active resources), "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
+| `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
 | `/` | – | The built-in desktop hub's embedded UI assets (`/licenses.md`: its bundle's notices); not registered on headless `serve` hubs, and unknown `/api/…` paths return `404`. |
 
 ### Access
@@ -499,9 +507,10 @@ Plugin routes answer `404 plugin_disabled` while their plugin is off; changes ar
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
 | `POST /api/m/{id}/p/files/stat` | – | State of 1–200 paths (`{"paths"}`) for the explorer's poll; a POST only for size ([28](features/28-file-explorer.md)). |
+| `POST /api/m/{id}/p/files/usage` | – | Properties: what 1–1000 paths (`{"paths"}`) hold, themselves included (`items` (each path's own state), `files`, `dirs`, `links`, `others`, `size`, `disk`, `skipped` (folders on another file system, not entered), `unreadable`, `partial` (`entries`, `time`): totals are then at least these); never follows symlinks, at most 2 walks per machine (`429 busy` after 3 s), capped at 200000 entries / 10 s; `outdated` from a node of an earlier release ([28](features/28-file-explorer.md)). |
 | `GET /api/m/{id}/p/files/find` | – | Bounded recursive file and directory search below `?dir=` (`&query=`, `&limit=` 1–500, default 50, `&match=fuzzy\|name`, `&regex=1`, `&hidden=1`, `&exclude=`); `match=fuzzy` (default, for `@` path completion) respects `.gitignore` and caps at 2000 entries / 2 s, `match=name` (for the explorer's whole-project filename filter) honors `hidden` and `exclude` and caps at 50000 entries / 5 s; never follows symlinks; invalid regex answers `400 bad_regex`. |
 | `POST /api/m/{id}/p/files/{action}` | writes | `mkdir` (`"unique"`), `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `remove`; never replaces existing names. |
-| `POST /api/m/{id}/p/files/write` | writes | Saves the body (≤ 8 MiB) to `?path=` if it still has `&mtime=&size=` (`&new=1`, `&force=1`); else `409 conflict`. |
+| `POST /api/m/{id}/p/files/write` | writes | Saves the body (≤ 8 MiB) to `?path=` if it still has `&mtime=&size=` (milliseconds since 1970, below 0 before it; bytes) (`&new=1`, `&force=1`); else `409 conflict`. |
 | `POST /api/m/{id}/p/files/upload` | writes | Writes the body (≤ 4 GiB) to `?path=` under a free name, or over it with `&replace=1`. |
 | `GET /api/m/{id}/p/files/reveal` | – | `{"available"}`: whether Reveal in Finder is offered (the hub's own machine, a client on the hub host). |
 | `POST /api/m/{id}/p/files/reveal` | writes | Shows `{"path"}` in the hub host's file manager. |
@@ -612,7 +621,7 @@ Semantics (sessions, proofs, unlock entries, approvals, exemptions) are in [30](
 | `POST /api/p/ai/dictation/habits` | writes | Keeps one dictation the user kept (`{surface, raw, final}`, each at most 8 KiB, cut to 1000 characters); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`). |
 | `DELETE /api/p/ai/dictation/habits` | writes | Forgets the user's dictations (`removed`); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`) instead of returning `removed: 0`. |
 | `GET /api/p/ai/stats` | – | Inline completion and dictation statistics over `?range=` (requests, latency buckets with median and 90th percentile, accept and cancel rates; sessions, audio, characters, inserts, undos). |
-| `POST /api/p/ai/run` | conditional writes | Runs an AI assistant task (`commit`, `review`, `explain`, `translate`, `polish`, `complete`) on the model its purpose names, with per-task validation, concurrency/time bounds and disconnect cancellation; a provider's failure carries `detail` (entry, model, the endpoint's status and message). `complete` takes `multiline` and optional `sessionId` (1–128 chars; combined with the caller's principal so newer keystrokes supersede only that session while distinct sessions share a bounded queue returning `429 busy` when full) and answers a `completionId`, or `503 warming` while the local model loads; `polish` takes `context` (the text dictated before, at most 2000 characters) and carries the user's dictation habits. Viewers are refused `commit`, `complete` and `polish`. |
+| `POST /api/p/ai/run` | conditional writes | Runs an AI assistant task (`commit`, `review`, `explain`, `translate`, `polish`, `complete`) on the model its purpose names, with per-task validation, concurrency/time bounds and disconnect cancellation; a provider's failure carries `detail` (entry, model, the endpoint's status and message). `complete` takes `multiline` and optional `sessionId` (1–128 chars; combined with the caller's principal so newer keystrokes supersede only that session while distinct sessions share a bounded queue returning `429 busy` when full) and answers a `completionId`, or `503 warming` while the local model loads; `translate` takes `targetLanguage`, `sourceHint` and, for a selection from a file, `codeLanguage` (the editor's language); `polish` takes `context` (the text dictated before, at most 2000 characters) and carries the user's dictation habits; `commit` follows `ai.commit.*` (format, the user's instructions, a language that wins over the request's, the subjects of HEAD's recent commits, the most of the staged diff sent). Viewers are refused `commit`, `complete` and `polish`. |
 | `GET /api/p/ai/usage` | – | Long-term AI assistant usage aggregates from `hub-<host>.db` (`?range=7d\|30d\|90d\|365d\|all`). |
 | `GET /api/p/ai/cache` | – | Review explanation cache totals and per-machine/repository breakdown; with `?machine=&repo=` also that repository's files (`files`: `path`, `entries`, `bytes`, `lastAccessedAt`, at most 500, `filesTruncated`), only the given ones with `&path=` (repeated, at most 64). |
 | `DELETE /api/p/ai/cache` | writes | Clears review cache entries by scope (`all`, `machine`, `repo`, `file`, `hunk`); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`) instead of returning `removed: 0`. |
@@ -694,6 +703,7 @@ The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `ba
 | `VELDR_AGENT_DIR` | Electron, development instances; `veldr node` | Machine builds searched first, as `--agent-dir`. |
 | `VELDR_SEED_DIR` | Electron, development instances | A directory of code-server releases and extensions, as `--seed-dir`. |
 | `--user-data-dir=<dir>` | Electron command line | Replaces the Electron profile and single-instance lock, for smoke tests beside another copy. |
+| `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID` | set by herdr-core in its terminals; read by `veldr open` | The terminal core's socket, beside which the node's `open.sock` is, and the terminal the command runs in ([49](features/49-terminal-command.md)). |
 | `XDG_CONFIG_HOME` | agent | Configuration directory (default `~/.config`) where herdr-core's `config.toml` is read for `restore_screen` and `shell`. |
 | `XDG_CACHE_HOME` | hub on Linux | Cache directory (default `~/.cache`) of code-server downloads, local AI model weights (`veldr/models/`), and Hub-downloaded AI runtime binaries (`veldr/ai-runtime/`). |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIMI_CODE_HOME` | agent | AI CLIs' credential, log and session directories when not the defaults; on Linux read from a running agent's environment to find its session ([35](features/35-agent-native-view.md)). |
@@ -753,13 +763,14 @@ On every machine (the agent's `$HOME`); `<data>` is `~/.veldr[-<instance>]`, `<h
 | `<data>/hosts/<host>/` (0700) | This host's own files of the namespace (below) | Touched at each agent start and every 24 h; another host's unused 30 days loses all but `hc/`, and goes whole after 180 days. |
 | `<data>/hosts/<host>/hc/herdr-core` (0700 directory) | Terminal core executable, accepted only with its SHA-256 | Replaced by the next build. |
 | `~/.local/state/herdr-core/veldr[-<instance>]-<host id>/` (`$XDG_STATE_HOME`) | herdr-core's own state (records, saved screens, logs) | Until the user removes it. |
-| `<run>/` (0700, the user's, never a link) | Sockets (0600): `client.sock` (hublink and local `pair`/`devices`, Linux and macOS), `node.sock` (with its lock `node.lock`), `hc.sock` and its holders', `cs.sock`, `bridge.sock`, `vault.sock`, `env.sock`, `chat.sock`; `cs.pid`; display files `gui.json`, `xauth`, `xauth.server` (0600), `gui.lock`, `gui-keep.lock` | Sockets while their owner runs; display files kept so terminals keep a valid environment; in `/run/user/<uid>` until the user's last session ends (kept while lingering). |
+| `<run>/` (0700, the user's, never a link) | Sockets (0600): `client.sock` (hublink and local `pair`/`devices`, Linux and macOS), `node.sock` (with its lock `node.lock`), `hc.sock` and its holders', `cs.sock`, `bridge.sock`, `vault.sock`, `env.sock`, `open.sock`, `chat.sock`; `cs.pid`; display files `gui.json`, `xauth`, `xauth.server` (0600), `gui.lock`, `gui-keep.lock` | Sockets while their owner runs; display files kept so terminals keep a valid environment; in `/run/user/<uid>` until the user's last session ends (kept while lingering). |
 | `<data>/hosts/<host>/xvfb.log`, `xwayland.log`, `gui-keep.log` | Output of the last display, compositor and keeper | Replaced at each start. |
 | `<data>/hosts/<host>/node.log`, `node.old.log` (0600) | The nodes' log | Moved to `node.old.log` past 1 MiB when a node starts. |
 | `<data>/hosts/<host>/code-server.log` | Output of the last code-server | Replaced at each start. |
 | `<data>/hosts/<host>/cs-data/`, `cs-ext/` | VS Code settings and extensions | Kept; logs pruned after 7 days. |
 | `<data>/uploads/` | Pasted files, and dropped files without a terminal directory | 7 days. |
 | `<data>/staging/` (0700) | File explorer uploads in progress (0600) | Removed when the upload ends; leftovers after 7 days. |
+| `<data>/bin/veldr`, `veldr-<uname -s>-<uname -m>` (0700 directory) | Shell script of the command in terminals, first in their `PATH`, through the link of the host's platform, which points at that platform's machine build ([49](features/49-terminal-command.md)) | Each agent of a compiled build rewrites the script if it differs and repoints its platform's link at start. |
 | `<data>/bin/veldr-mcp`, `veldr-mcp-<uname -s>-<uname -m>` (0700 directory) | Shell script serving the vault's MCP server through the link of the host's platform, which points at that platform's machine build | Each agent rewrites the script if it differs and repoints its platform's link at start. |
 | `<data>/usage/deepseek.key` (0600) | DeepSeek API key | Until removed. |
 | `<data>/machine-<host>.db` (0600, with `-wal`, `-shm`) | The agent's SQLite database ([38](features/38-sqlite-state.md)): terminal output snapshots while `history.capture` is on ([36](features/36-terminal-history.md)) and the AI usage records per log file | Snapshots within the `history.*` limits and days, removed when their terminal is gone or capture is turned off; usage records after 90 days. Another host's file unopened for 30 days is removed. |
@@ -789,7 +800,7 @@ Also on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>
 
 A release directory holds the hub, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses.md` and `licenses/` (`herdr-core/`, `herdr-detect/`, `encoder/`). These are not copied to SSH machines.
 
-In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), and the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents). Settings and layouts are the hub's.
+In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), whether Git diffs fold unchanged regions and show inline (`git.diff.fold`, `git.diff.inline`), and the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents). Settings and layouts are the hub's.
 
 Desktop artifacts in `dist/desktop/` (`make desktop-app` unpacked, `make desktop-dist` installers):
 

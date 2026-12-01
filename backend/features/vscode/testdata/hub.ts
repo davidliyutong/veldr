@@ -1,7 +1,7 @@
 // VS Code's feature in a hub whose machines' agents serve code-server's
-// actions as the Go agent does (op code-server: status, install,
-// install-ext, marker, download, start, stop, release) and dial-unix to a
-// fake code-server: Bun.serve on a unix socket, with HTTP routes and a
+// actions as a node does (op code-server: status, install, install-ext,
+// marker, download, start, stop, release) and dial-unix to a fake
+// code-server: Bun.serve on a unix socket, with HTTP routes and a
 // WebSocket that echoes. Settings are real, so that the switches can be
 // turned and followed.
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -131,7 +131,7 @@ async function readChunks(conn: AgentStream): Promise<Buffer> {
   return Buffer.concat(parts);
 }
 
-/** Serves the agent's op code-server and dial-unix as the Go agent does. */
+/** Serves the agent's op code-server and dial-unix as a node does. */
 export function codeServerAgent(st: AgentState) {
   return async (h: Header, conn: AgentStream): Promise<void> => {
     const reply = (r: Reply) => writeLine(conn.stream, r);

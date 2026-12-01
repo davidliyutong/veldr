@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the program windows' integration test (backend/features/gui/
-# integration.test.ts: the TypeScript machine side and the GUI helper
+# integration.test.ts: the machine side and the GUI helper
 # against a real Xvfb) in a Linux container, from any host with Docker:
 # Bun's image with Xvfb, the repository mounted, the X program
 # (e2e/fakes/xclient.ts) compiled by Bun for the container's architecture,

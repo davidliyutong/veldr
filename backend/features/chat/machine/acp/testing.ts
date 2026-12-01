@@ -95,8 +95,9 @@ export function answers(steps: Step[]): string[] {
   return out;
 }
 
-/** Go's zero chat, which the Go tests' host updates. */
-const zeroChat = (): chat.Chat => ({
+/** The empty chat a test's host starts with, which the adapter's updates
+ * fill. */
+const emptyChat = (): chat.Chat => ({
   id: '',
   kind: '',
   title: '',
@@ -104,8 +105,8 @@ const zeroChat = (): chat.Chat => ({
   sessionId: '',
   state: '',
   status: '',
-  created: '0001-01-01T00:00:00Z',
-  updated: '0001-01-01T00:00:00Z',
+  created: '',
+  updated: '',
   seq: 0,
   seen: 0,
   capabilities: {
@@ -125,7 +126,7 @@ const zeroChat = (): chat.Chat => ({
  * updates left it ({chat}, last). */
 export class Host implements Sink {
   readonly dir: string;
-  chat = zeroChat();
+  chat = emptyChat();
   readonly recs: Msg[] = [];
   /** The permissions' answers in order: an option, or "" to wait for the
    * cancel. */
@@ -155,7 +156,7 @@ export class Host implements Sink {
   }
 
   async permission(r: PermissionRequest, signal: AbortSignal): Promise<PermissionAnswer> {
-    this.record('permission', { Kind: r.kind, ToolCall: r.toolCall, Options: r.options, Parent: r.parent });
+    this.record('permission', { kind: r.kind, toolCall: r.toolCall, options: r.options, parent: r.parent });
     const answer = this.answers.shift() ?? '';
     this.perms.push(r);
     this.wake?.();
@@ -201,28 +202,19 @@ export class Host implements Sink {
     return this.perms[n]!;
   }
 
-  /** What the host got, as JSON values, the chat last: as the Go tests'
-   * golden lines. */
+  /** What the host got, as JSON values, the chat last: as the golden
+   * files' lines. */
   lines(): Msg[] {
-    return [...this.recs, JSON.parse(JSON.stringify({ chat: this.chat }).replaceAll(this.dir, '/work')) as Msg].map(normalize);
+    return [...this.recs, JSON.parse(JSON.stringify({ chat: this.chat }).replaceAll(this.dir, '/work')) as Msg];
   }
 }
 
-/** A record as the comparison with the Go goldens takes it: an info
- * event's chat by its title alone (Go writes the whole of a chat that has
- * only a title). */
-function normalize(r: Msg): Msg {
-  const ev = r.event as Msg | undefined;
-  if (ev?.t === 'info' && ev.chat) return { event: { ...ev, chat: { title: (ev.chat as Msg).title } } };
-  return r;
-}
-
-/** The golden lines of a scenario, normalized as Host.lines. */
+/** The golden lines of a scenario. */
 export function golden(name: string): Msg[] {
   return readFileSync(join(GOLDEN, name + '.jsonl'), 'utf8')
     .split('\n')
     .filter((l) => l !== '')
-    .map((l) => normalize(JSON.parse(l) as Msg));
+    .map((l) => JSON.parse(l) as Msg);
 }
 
 /** Writes steps where the fake reads them. */

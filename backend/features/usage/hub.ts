@@ -75,7 +75,7 @@ export interface UsageOptions {
   status?: UsageDeps['status'];
 }
 
-const keyBody = z.object({ key: z.string().nullish() }).nullable();
+const keyBody = z.object({ key: z.string() });
 
 export const usageFeature = (o: UsageOptions = {}) =>
   defineFeature({
@@ -154,7 +154,7 @@ export const usageFeature = (o: UsageOptions = {}) =>
 
       ctx.machineApi.put('/deepseek-key', ctx.mutating('deepseek_key'), async (c) => {
         const body = await readJSON(c, 4096, keyBody);
-        await ctx.call(c.var.machine, usageProtocol, 'setDeepseekKey', { key: body?.key ?? '' }, { signal: c.req.raw.signal });
+        await ctx.call(c.var.machine, usageProtocol, 'setDeepseekKey', { key: body.key }, { signal: c.req.raw.signal });
         usage.refresh();
         return c.json({ ok: true });
       });
@@ -218,8 +218,7 @@ export const usageFeature = (o: UsageOptions = {}) =>
   });
 
 /** A request's JSON body of at most limit bytes read with schema; a body
- * too large, not JSON or not of the schema fails with bad_request, as the
- * Go hub's did. */
+ * too large, not JSON or not of the schema fails with bad_request. */
 async function readJSON<S extends z.ZodType>(c: Ctx, limit: number, schema: S): Promise<z.output<S>> {
   let raw: unknown;
   try {

@@ -4,7 +4,9 @@
 // underlying terminal ALWAYS keeps its original width, height, and PTY cols/rows.
 // - 3 states: `cli` (collapsed pull-down pill), `split` (top overlay, terminal
 //   keeps keyboard focus), `fullscreen` (full overlay + bottom "Send to terminal"
-//   input bar using bracketed paste + 250ms Enter + state recheck).
+//   input bar using bracketed paste + 250ms Enter + state recheck, refusing a
+//   screen that ends in a selection list or dialog, with the transcript's and
+//   the sent prompts on ArrowUp: conversation/inputHistory.ts).
 // - Smooth pointer drag + magnetic edge snap + spring release (respects
 //   `prefers-reduced-motion`).
 // - Auto-slides up to `cli` (and focuses terminal) whenever the agent enters
@@ -12,8 +14,9 @@
 // - Strict ambiguity rule: NEVER guesses or fetches a transcript when the
 //   terminal's session is ambiguous; renders an explicit localized hint instead.
 import { AlertTriangle, ChevronDown, MessagesSquare, SendHorizontal } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Conversation } from '../../conversation/Conversation';
+import { useInputHistory } from '../../conversation/inputHistory';
 import { agentKind } from '../../conversation/kinds';
 import { t } from '../../i18n';
 import { agentOf, agentStatus, confirmedAgentSession, isAmbiguousSession } from '../../lib/machine';
@@ -47,10 +50,12 @@ function fractionForMode(mode: CurtainMode, splitRatio: number): number {
   return splitRatio;
 }
 
-function sendErrorText(reason: SendRejectReason): string {
+function sendErrorText(reason: SendRejectReason, agent: string): string {
   switch (reason) {
     case 'blocked':
       return t('agents.preview.sendBlocked');
+    case 'menu':
+      return t('agents.preview.sendMenu', { agent });
     case 'view_only':
       return t('agents.preview.sendViewOnly');
     case 'not_live':
@@ -122,9 +127,25 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   // Fullscreen "Send to terminal" composer state.
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | undefined>(undefined);
+  const [sendError, setSendError] = useState<{ text: string; inTerminal: boolean } | undefined>(undefined);
   const [switchingChat, setSwitchingChat] = useState(false);
   const sendAbortRef = useRef<AbortController | null>(null);
+  const sendInputRef = useRef<HTMLTextAreaElement>(null);
+  const caretRef = useRef<number | undefined>(undefined);
+  // ArrowUp / ArrowDown recall the user's prompts of the transcript and
+  // those sent from here (conversation/inputHistory.ts), by terminal.
+  const inputs = useInputHistory(`terminal:${m}\n${terminal}`);
+  const promptsRef = useRef<readonly string[]>([]);
+  const onUserPrompts = useCallback((prompts: readonly string[]) => {
+    promptsRef.current = prompts;
+  }, []);
+  useLayoutEffect(() => {
+    const el = sendInputRef.current;
+    const at = caretRef.current;
+    if (!el || at === undefined) return;
+    caretRef.current = undefined;
+    el.setSelectionRange(at, at);
+  }, [draft]);
 
   const visualRef = useRef(visualFraction);
   visualRef.current = visualFraction;
@@ -324,15 +345,19 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     try {
       const res = await sendToTerminal(m, terminal, draft, { signal: ac.signal, enterDelayMs });
       if (res.ok) {
+        inputs.record(draft, promptsRef.current);
         setDraft('');
       } else if (res.reason && res.reason !== 'empty' && res.reason !== 'aborted') {
-        setSendError(sendErrorText(res.reason));
+        setSendError({
+          text: sendErrorText(res.reason, agentKind(agent)?.title ?? agent),
+          inTerminal: res.reason === 'blocked' || res.reason === 'menu',
+        });
       }
     } finally {
       if (sendAbortRef.current === ac) sendAbortRef.current = null;
       setSending(false);
     }
-  }, [sending, draft, m, terminal, enterDelayMs]);
+  }, [sending, draft, m, terminal, enterDelayMs, inputs, agent]);
 
   const handleSwitchToChat = useCallback(() => {
     if (!switchTarget || switchingChat || viewOnly) return;
@@ -462,6 +487,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                 viewOnly
                 hideComposer
                 imagePlaceholderOnly
+                onUserPrompts={onUserPrompts}
               />
             )}
           </div>
@@ -470,6 +496,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
             <div className="tp-send-bar" data-send-bar="true">
               <div className="tp-send-row">
                 <textarea
+                  ref={sendInputRef}
                   className="tp-send-input"
                   rows={1}
                   value={draft}
@@ -481,6 +508,27 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                     if (sendError) setSendError(undefined);
                   }}
                   onKeyDown={(e) => {
+                    const el = e.currentTarget;
+                    const recalled = inputs.step(
+                      {
+                        key: e.key,
+                        shiftKey: e.shiftKey,
+                        altKey: e.altKey,
+                        ctrlKey: e.ctrlKey,
+                        metaKey: e.metaKey,
+                        isComposing: e.nativeEvent.isComposing,
+                        keyCode: e.keyCode,
+                      },
+                      { value: el.value, start: el.selectionStart, end: el.selectionEnd },
+                      promptsRef.current,
+                    );
+                    if (recalled) {
+                      e.preventDefault();
+                      caretRef.current = recalled.caret;
+                      setDraft(recalled.text);
+                      if (sendError) setSendError(undefined);
+                      return;
+                    }
                     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       void handleSend();
@@ -499,7 +547,12 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
               </div>
               {sendError && (
                 <div className="tp-send-error" role="alert">
-                  {sendError}
+                  <span>{sendError.text}</span>
+                  {sendError.inTerminal && (
+                    <button type="button" className="tp-send-error-action" tabIndex={-1} onClick={() => selectMode('cli')}>
+                      {t('agents.preview.showTerminal')}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

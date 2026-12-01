@@ -40,7 +40,8 @@ import {
   type Found,
   type Proc,
 } from './sessions.ts';
-import { Files } from './files.ts';
+import { DirPool } from '#machine/sys/dirnames.ts';
+import { Files, type DirEnt } from './files.ts';
 import { parseStat, procfs } from './procs.ts';
 import { Resolver } from './sessions.ts';
 import { FakeProcfs, TestEnv, local, mkfifo, sid, tempDir, within } from './testing.ts';
@@ -1114,6 +1115,60 @@ describe('locate', () => {
       await code(e.r.locate('claude', sid(LIMITS.misses + 50)));
       expect(e.r.misses.size).toBe(1);
     });
+  });
+});
+
+describe('reading a directory', () => {
+  test('at most max entries with what they are, through a link at its name; none when it cannot be read', async () => {
+    const dir = tempDir();
+    try {
+      const files = new Files();
+      const d = posix.join(dir, 'd');
+      mkdirSync(posix.join(d, 'sub'), { recursive: true });
+      writeFileSync(posix.join(d, 'f'), 'x');
+      symlinkSync(posix.join(d, 'f'), posix.join(d, 'l'));
+      symlinkSync(d, posix.join(dir, 'via'));
+      mkfifo(posix.join(dir, 'fifo'));
+      const kinds = (es: DirEnt[]) => Object.fromEntries(es.map((e) => [e.name, [e.isFile(), e.isDirectory(), e.isSymbolicLink()]]));
+      const want = { f: [true, false, false], sub: [false, true, false], l: [false, false, true] };
+      expect(kinds(await files.readDir(d, 10))).toEqual(want);
+      expect(kinds(await files.readDir(posix.join(dir, 'via'), 10))).toEqual(want);
+      expect(await files.readDir(d, 2)).toHaveLength(2);
+      expect(await files.readDir(posix.join(dir, 'fifo'), 10)).toEqual([]);
+      expect(await files.readDir(posix.join(dir, 'nope'), 10)).toEqual([]);
+
+      // A folder of a million names, made up as they are read: no more
+      // than max of them; where the file system does not say what an
+      // entry is, lstat tells (one gone meanwhile is left out).
+      let handed = 0;
+      const madeUp = new Files({
+        folders: new DirPool({
+          reader: () => ({
+            open: async (p) => ({
+              entries: async (n) => {
+                if (p === d)
+                  return handed++
+                    ? null
+                    : [
+                        { name: 'f', kind: 'unknown' as const },
+                        { name: 'gone', kind: 'unknown' as const },
+                      ];
+                handed += n;
+                return Array.from({ length: n }, (_, i) => ({ name: `n${handed - n + i}`, kind: 'file' as const }));
+              },
+              close: () => {},
+            }),
+            end: async () => {},
+          }),
+        }),
+      });
+      expect(await madeUp.readDir('/huge', 300)).toHaveLength(300);
+      expect(handed).toBe(300);
+      handed = 0;
+      expect(kinds(await madeUp.readDir(d, 10))).toEqual({ f: [true, false, false] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

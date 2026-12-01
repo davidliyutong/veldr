@@ -1,9 +1,9 @@
-// GPUs and the display (docs/features/14-gui-windows.md, "GPUs"; the Go
-// agent's guigpu.go). The GPU display is Xwayland drawing with one GPU: the
-// driver's first NVIDIA GPU where there are any, because NVIDIA's driver
-// shows windows of Vulkan programs only from that one whatever the display
-// draws with, and shares buffers with the display only on the same GPU;
-// else the first GPU whose render node the user may open.
+// GPUs and the display (docs/features/14-gui-windows.md, "GPUs"). The GPU
+// display is Xwayland drawing with one GPU: the driver's first NVIDIA GPU
+// where there are any, because NVIDIA's driver shows windows of Vulkan
+// programs only from that one whatever the display draws with, and shares
+// buffers with the display only on the same GPU; else the first GPU whose
+// render node the user may open.
 import { constants } from 'node:fs';
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { posix } from 'node:path';
@@ -132,8 +132,7 @@ export async function gpuNode(
   return { node: '', nvidia: false };
 }
 
-/** Whether path is a regular file with an execute bit (Go agent's
- * isExecutable). */
+/** Whether path is a regular file with an execute bit. */
 export async function isExecutable(path: string): Promise<boolean> {
   try {
     const st = await stat(path);

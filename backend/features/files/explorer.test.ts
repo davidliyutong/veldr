@@ -1,5 +1,5 @@
 // The file explorer's routes: their guards, their parameters, and what
-// reaches the machine's side of the plugin (a fake of the Go agent's) and
+// reaches the machine's side of the plugin (a fake of the node's) and
 // comes back.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { connect } from 'node:net';
@@ -7,7 +7,7 @@ import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/ind
 import type { Level } from '#kernel/access/index.ts';
 import { checkGuarded, localSpec, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { auditTargets, conflictOf, fileTransfersFeature, filesFeature, uploadParams, writeParams } from './hub.ts';
-import { MAX_STAT, MAX_UPLOAD, MAX_WRITE } from './protocol.ts';
+import { MAX_STAT, MAX_UPLOAD, MAX_USAGE_PATHS, MAX_WRITE } from './protocol.ts';
 import type { PluginHandler } from './testdata/agent.ts';
 import { filesHub, type FilesHub } from './testdata/hub.ts';
 
@@ -20,15 +20,16 @@ const hub = (o: { level?: Level; platform?: string } = {}) =>
     settings: { ...ON },
   });
 
-// Everything but the stat (a POST for the length of its paths) changes
-// files or runs a program: refused to other sites and to viewers.
+// Everything but the stat and the usage (POSTs for the length of their
+// paths) changes files or runs a program: refused to other sites and to
+// viewers.
 test('the routes that change things are guarded', async () => {
   const { problems, checked } = await checkGuarded(hub(), hub({ level: 'view' }), {
     machine: 'local',
-    viewAllowed: ['POST /api/m/:id/p/files/stat'],
+    viewAllowed: ['POST /api/m/:id/p/files/stat', 'POST /api/m/:id/p/files/usage'],
   });
   expect(problems).toEqual([]);
-  const want = ['stat', 'mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'remove', 'write', 'upload', 'reveal'];
+  const want = ['stat', 'usage', 'mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'remove', 'write', 'upload', 'reveal'];
   expect(checked.sort()).toEqual(['POST /api/m/:id/upload', ...want.map((a) => `POST /api/m/:id/p/files/${a}`)].sort());
 });
 
@@ -39,7 +40,7 @@ test('switched off, the explorer answers plugin_disabled; the transfers stay', a
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([404, 'plugin_disabled']);
   // Here the machine is not connected: the listing's own failure.
   res = await tc.request('GET', '/api/m/local/list?path=/');
-  expect(await res.json()).toEqual({ error: 'machine not connected', message: 'machine not connected' });
+  expect(await res.json()).toEqual({ error: 'offline', message: 'machine not connected' });
 });
 
 // Reveal in Finder only for the hub's own machine and a client on the
@@ -81,12 +82,47 @@ test('stat params', async () => {
   }
 });
 
+// The usage's paths are a JSON body too: 1 to MAX_USAGE_PATHS of them, none
+// empty.
+test('usage params', async () => {
+  const tc = hub();
+  for (const body of [
+    '{}',
+    '{"paths": []}',
+    '{"paths": [""]}',
+    '{"paths": ["/a\\u0000b"]}',
+    JSON.stringify({ paths: Array<string>(MAX_USAGE_PATHS + 1).fill('/') }),
+  ]) {
+    const res = await tc.request('POST', '/api/m/local/p/files/usage', { body });
+    expect([body.slice(0, 20), res.status, ((await res.json()) as { error: string }).error]).toEqual([
+      body.slice(0, 20),
+      400,
+      'bad_request',
+    ]);
+  }
+});
+
 test('write params', () => {
   const q = (s: string) => new URLSearchParams(s);
   expect(writeParams(q('path=/a&mtime=12&size=3'))).toEqual({ path: '/a', expect: { path: '/a', exists: true, size: 3, mtime: 12 } });
+  // A file changed before 1970: the time its stat said, below 0.
+  expect(writeParams(q('path=/a&mtime=-14182940000&size=3'))).toEqual({
+    path: '/a',
+    expect: { path: '/a', exists: true, size: 3, mtime: -14182940000 },
+  });
   expect(writeParams(q('path=/a&new=1'))).toEqual({ path: '/a' });
   expect(writeParams(q('path=/a&force=1'))).toEqual({ path: '/a', force: true });
-  for (const bad of ['mtime=1&size=1', 'path=/a', 'path=/a&mtime=x&size=1', 'path=/a&mtime=1'])
+  for (const bad of [
+    'mtime=1&size=1',
+    'path=/a',
+    'path=/a&mtime=x&size=1',
+    'path=/a&mtime=1',
+    'path=/a&mtime=1&size=-1',
+    'path=/a&mtime=1.5&size=1',
+    'path=/a&mtime=--1&size=1',
+    'path=/a&mtime=-&size=1',
+    'path=/a&mtime=99999999999999999999&size=1',
+  ])
     expect(() => writeParams(q(bad))).toThrow(expect.objectContaining({ code: 'bad_request', status: 400 }));
 });
 
@@ -113,6 +149,9 @@ test('conflictOf', () => {
   expect(conflictOf('conflict: {"path":"/a","exists":true,"size":3,"mtime":7}')).toEqual({ path: '/a', exists: true, size: 3, mtime: 7 });
   expect(conflictOf('conflict: nonsense')).toEqual({ path: '', exists: false, size: 0, mtime: 0 });
 });
+
+/** A usage's totals (protocol.ts usage). */
+const USAGE = { files: 3, dirs: 2, links: 1, others: 0, size: 300, disk: 4096, skipped: 0, unreadable: 0, partial: 'entries' };
 
 describe('through the machine', () => {
   interface Call {
@@ -145,6 +184,12 @@ describe('through the machine', () => {
     }
     if (action === 'stat')
       return reply({ ok: true, plugin: (params.paths as string[]).map((p) => ({ path: p, exists: p !== '/gone', size: 0, mtime: 0 })) });
+    if (action === 'usage') {
+      const ps = params.paths as string[];
+      // A node of an earlier release knows no such action.
+      if (ps[0] === '/old') return reply({ ok: false, code: 'bad_params', error: 'bad_params: unknown action "usage"' });
+      return reply({ ok: true, plugin: { ...USAGE, items: ps.map((p) => ({ path: p, exists: true, is_dir: true, size: 64, mtime: 1 })) } });
+    }
     if (action === 'find') {
       if (params.regex && params.query === '[bad') return reply({ ok: false, code: 'bad_regex', error: 'Invalid regular expression' });
       return reply({
@@ -204,6 +249,22 @@ describe('through the machine', () => {
     });
   });
 
+  test('usage: relayed and not audited; a node of an earlier release is outdated', async () => {
+    const audits = fc.tc.audit.records().length;
+    let res = await post('usage', JSON.stringify({ paths: ['/p', '/q'] }));
+    expect([res.status, await res.json(), calls.at(-1)]).toEqual([
+      200,
+      {
+        ...USAGE,
+        items: ['/p', '/q'].map((path) => ({ path, exists: true, is_dir: true, size: 64, mtime: 1 })),
+      },
+      { action: 'usage', params: { paths: ['/p', '/q'] } },
+    ]);
+    expect(fc.tc.audit.records()).toHaveLength(audits);
+    res = await post('usage', JSON.stringify({ paths: ['/old'] }));
+    expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'outdated']);
+  });
+
   test('write', async () => {
     let res = await post('write', 'héllo', '?path=/f.txt&mtime=12&size=3');
     expect([res.status, await res.json()]).toEqual([
@@ -215,6 +276,9 @@ describe('through the machine', () => {
       params: { path: '/f.txt', expect: { path: '/f.txt', exists: true, size: 3, mtime: 12 } },
       body: 'héllo',
     });
+    res = await post('write', 'x', '?path=/f.txt&mtime=-14182940000&size=3');
+    expect(res.status).toBe(200);
+    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', expect: { path: '/f.txt', exists: true, size: 3, mtime: -14182940000 } });
     res = await post('write', 'x', '?path=/f.txt&force=1');
     expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', force: true });
     expect(lastAudit()).toMatchObject({ event: 'files.write', path: '/f.txt', force: true, status: 200 });
@@ -278,6 +342,8 @@ describe('through the machine', () => {
       let res = await fetch(`${ro.url}/api/m/local/p/files/write?path=/f&new=1`, { method: 'POST', body: 'x' });
       expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
       res = await fetch(`${ro.url}/api/m/local/p/files/stat`, { method: 'POST', body: '{"paths":["/x"]}' });
+      expect(res.status).toBe(200);
+      res = await fetch(`${ro.url}/api/m/local/p/files/usage`, { method: 'POST', body: '{"paths":["/x"]}' });
       expect(res.status).toBe(200);
       res = await fetch(`${ro.url}/api/m/local/p/files/find?dir=/repo&query=Btn&limit=10`);
       expect(res.status).toBe(200);

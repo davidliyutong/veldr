@@ -26,6 +26,19 @@ export interface OverlayAnchor {
   align?: FloatAlign;
 }
 
+/** Editor languages whose text is prose: translated whole, not only its
+ * comments. */
+const PROSE_LANGUAGES = new Set(['markdown', 'mdx', 'plaintext', 'restructuredtext']);
+
+/** What a selection in an editor of languageId is to a translation. */
+export const editorSourceHint = (languageId: string): 'code_comment' | 'text' =>
+  PROSE_LANGUAGES.has(languageId) ? 'text' : 'code_comment';
+
+/** Whether a result reads as Markdown: explanations, chat messages and
+ * Markdown files; anything else from a file as the text it is. */
+export const resultIsMarkdown = (o: Pick<OverlayState, 'task' | 'sourceHint' | 'codeLanguage'>): boolean =>
+  o.task === 'explain' || o.sourceHint === 'chat_message' || o.codeLanguage === 'markdown' || o.codeLanguage === 'mdx';
+
 export interface OverlayState {
   open: boolean;
   task: 'explain' | 'translate';
@@ -63,6 +76,8 @@ interface AiStore {
   openTranslate(req: {
     text: string;
     sourceHint?: 'code_comment' | 'chat_message' | 'text';
+    /** The editor's language of a selection from a file. */
+    codeLanguage?: string;
     targetLanguage?: string;
     anchor?: OverlayAnchor;
   }): void;
@@ -104,6 +119,7 @@ function runOverlay(next: OverlayState): void {
             text: next.text,
             targetLanguage: next.targetLanguage,
             sourceHint: next.sourceHint,
+            codeLanguage: next.codeLanguage,
           },
           ac.signal,
         );
@@ -207,6 +223,7 @@ export const useAi = create<AiStore>((set, get) => ({
       task: 'translate',
       text: req.text,
       sourceHint: req.sourceHint,
+      codeLanguage: req.codeLanguage,
       targetLanguage: defLang,
       loading: true,
       anchor: req.anchor,

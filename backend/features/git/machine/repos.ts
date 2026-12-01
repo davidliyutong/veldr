@@ -5,10 +5,12 @@
 // Both are bounded: the search by its depth, the directories it looks at
 // and the repositories it returns (truncated says it stopped early), the
 // counting by the repositories of a read, the runs of git at once and the
-// time the whole read may take.
-import { lstat, readdir, stat } from 'node:fs/promises';
+// time the whole read may take. A search reads a folder's names no further
+// than the directories it may still look at (folderEntries).
+import { lstat, stat } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
+import { DirNames, kindOf, nextChunk, type DirEntry, type Reader } from '#machine/sys/dirnames.ts';
 import { badParams } from './check.ts';
 import { openRepo, text, type GitContext } from './repo.ts';
 
@@ -45,7 +47,46 @@ export const MAX_SUMMARY_OUTPUT = 4 << 20;
 
 type Obj = Record<string, unknown>;
 
-const byName = (a: { name: string }, b: { name: string }) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+/** Hands each entry of dir to each in name order until it returns false,
+ * then false. The names are read a chunk at a time with reader, at most
+ * need() of them (one more than the directories the search may still look
+ * at: #machine/sys/dirnames.ts, as Bun's readdir holds a whole folder); a
+ * folder within that is taken whole. A link at dir's last name is
+ * followed only with follow (the search's own directory); a folder that
+ * cannot be read, or fails midway, ends with what was read of it. */
+export async function folderEntries(
+  reader: Pick<Reader, 'open'>,
+  dir: string,
+  follow: boolean,
+  need: () => number,
+  each: (e: DirEntry) => Promise<boolean>,
+): Promise<boolean> {
+  let f;
+  try {
+    f = await reader.open(dir, follow);
+  } catch {
+    return true;
+  }
+  try {
+    for (;;) {
+      let chunk;
+      try {
+        chunk = await nextChunk((n) => f.entries(n), need());
+      } catch {
+        return true;
+      }
+      if (!chunk) return true;
+      for (const e of chunk) {
+        let kind = e.kind;
+        // A file system that does not say what it is (DT_UNKNOWN).
+        if (kind === 'unknown') kind = await lstat(posix.join(dir, e.name)).then(kindOf, () => 'other' as const);
+        if (!(await each({ name: e.name, kind }))) return false;
+      }
+    }
+  } finally {
+    f.close();
+  }
+}
 
 /** Whether dir has a .git directory or file (a repository, a linked
  * worktree, a submodule), not a link. */
@@ -95,31 +136,32 @@ export async function reposBelow(ctx: GitContext, p: { dir?: string; depth?: num
   let truncated = false;
   let scanned = 0;
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
-  search: while (queue.length > 0) {
-    const cur = queue.shift()!;
-    let entries;
-    try {
-      entries = (await readdir(cur.dir, { withFileTypes: true })).sort(byName);
-    } catch {
-      continue;
+  const reader = new DirNames();
+  try {
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const more = await folderEntries(
+        reader,
+        cur.dir,
+        cur.depth === 0,
+        () => MAX_SCAN_DIRS - scanned + 1,
+        async (e) => {
+          // A link to a directory is a link (it is not followed).
+          if (e.kind !== 'dir' || SKIPPED_DIRS.has(e.name) || (!p.hidden && e.name.startsWith('.'))) return true;
+          if (scanned >= MAX_SCAN_DIRS) return !(truncated = true);
+          scanned++;
+          const sub = posix.join(cur.dir, e.name);
+          if (await hasDotGit(sub)) {
+            if (found.length >= limit) return !(truncated = true);
+            found.push(sub);
+          } else if (cur.depth + 1 < depth) queue.push({ dir: sub, depth: cur.depth + 1 });
+          return true;
+        },
+      );
+      if (!more) break;
     }
-    for (const e of entries) {
-      // A link to a directory is a link (readdir does not follow it).
-      if (!e.isDirectory() || SKIPPED_DIRS.has(e.name) || (!p.hidden && e.name.startsWith('.'))) continue;
-      if (scanned >= MAX_SCAN_DIRS) {
-        truncated = true;
-        break search;
-      }
-      scanned++;
-      const sub = posix.join(cur.dir, e.name);
-      if (await hasDotGit(sub)) {
-        if (found.length >= limit) {
-          truncated = true;
-          break search;
-        }
-        found.push(sub);
-      } else if (cur.depth + 1 < depth) queue.push({ dir: sub, depth: cur.depth + 1 });
-    }
+  } finally {
+    void reader.end();
   }
   const out: Obj = { repos: found.sort() };
   if (truncated) out.truncated = true;

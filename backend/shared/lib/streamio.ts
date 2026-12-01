@@ -1,8 +1,7 @@
 // Pull-style reading of a Node stream, for protocols that read a header
 // (a JSON line, a length, a body) and then hand the rest of the stream on
-// untouched, as Go's protocols read headers byte by byte to leave the
-// following bytes in the stream. What was read past the header stays in the
-// Reader and comes first from the stream release() returns.
+// untouched. What was read past the header stays in the Reader and comes
+// first from the stream release() returns.
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 
 export class EOFError extends Error {

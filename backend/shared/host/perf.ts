@@ -12,9 +12,6 @@ export interface Usage {
   /** What the process holds of the system's memory (its resident set),
    * in bytes. */
   memory: number;
-  /** How many things the process waits on (sockets, timers, requests):
-   * the field Go filled with its goroutines. */
-  goroutines: number;
   /** How long the process has run, in milliseconds. */
   uptime_ms: number;
   /** How many processors the process may use at once. */
@@ -27,17 +24,7 @@ export function sample(): Usage {
   return {
     cpu_ms: Math.floor((cpu.user + cpu.system) / 1000),
     memory: process.memoryUsage().rss,
-    goroutines: activeResources(),
     uptime_ms: Math.floor(process.uptime() * 1000),
     cpus: typeof availableParallelism === 'function' ? availableParallelism() : Math.max(1, cpus().length),
   };
-}
-
-function activeResources(): number {
-  const info = (process as { getActiveResourcesInfo?: () => string[] }).getActiveResourcesInfo;
-  try {
-    return info ? info.call(process).length : 0;
-  } catch {
-    return 0;
-  }
 }

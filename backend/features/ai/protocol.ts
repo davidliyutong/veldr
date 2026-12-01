@@ -55,6 +55,8 @@ export const translateRunSchema = z.object({
   text: z.string().refine((s) => s.trim().length > 0, 'text is empty'),
   targetLanguage: requiredLang,
   sourceHint: z.enum(['code_comment', 'chat_message', 'text']).optional(),
+  /** The editor's language of a selection from a file (Monaco's id). */
+  codeLanguage: z.string().max(64).optional(),
 });
 
 /** What a dictation that continues says it follows (the text dictated

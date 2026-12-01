@@ -2,7 +2,8 @@
 // - Rounded input box with a left `+` menu (workspace files, images, Markdown
 //   preview toggle), an auto-growing Markdown textarea with valid leading
 //   slash-command highlighting, floating `/` command and `@` file menus above
-//   the box, and right-aligned Stop / Steer / Send controls.
+//   the box, and right-aligned Stop / Steer / Send controls; ArrowUp and
+//   ArrowDown recall the user's earlier prompts (inputHistory.ts).
 // - Bottom meta bar below the input box: project directory & Git branch on
 //   the left; combined Model + Effort selector (without "More models"),
 //   permission mode selector, and circular SVG context-usage ring (hover
@@ -74,6 +75,7 @@ import {
   type FullBlocked,
   type UsageLineProps,
 } from './ComposerControls';
+import { useInputHistory } from './inputHistory';
 import { handleMarkdownKey } from './markdownEdit';
 import {
   blocksText,
@@ -568,6 +570,9 @@ export interface ComposerProps extends ComposerExtras {
   delivered?(clientId: string): boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   composerRef?: RefObject<ComposerHandle | null>;
+  /** The user's prompts in the conversation as loaded, oldest first: what
+   * ArrowUp recalls (inputHistory.ts), with what this page sent. */
+  history?: readonly string[];
 }
 
 /** Whether a command's refusal leaves its outcome unknown: it was sent,
@@ -636,6 +641,7 @@ export const Composer = memo(function Composer({
   delivered,
   inputRef,
   composerRef,
+  history,
 }: ComposerProps) {
   const caps = chat?.capabilities ?? NO_CAPABILITIES;
   const initialDraft = useRef<ComposerDraft | null>(null);
@@ -677,6 +683,7 @@ export const Composer = memo(function Composer({
   const backdropRef = useRef<HTMLDivElement>(null);
   const menuListRef = useRef<HTMLDivElement>(null);
   const listId = useId();
+  const inputs = useInputHistory(source.id ? `chat:${source.id}` : `composer:${listId}`);
 
   useEffect(() => {
     live.current = true;
@@ -1177,6 +1184,7 @@ export const Composer = memo(function Composer({
     const allowed = delivery === 'steer' || delivery === 'interrupt' ? canSteerNow : canSend;
     if (!allowed) return;
     setFailed(undefined);
+    inputs.record(body, history);
     if (compact) {
       setPending(true);
       void runCompact(parsedCompact.instructions).then((ok) => {
@@ -1338,8 +1346,25 @@ export const Composer = memo(function Composer({
       return;
     }
 
-    // Markdown editing helpers (shortcuts, list/quote/fence continuation, Tab indent, paired wrap)
     const el = e.currentTarget;
+    // ArrowUp / ArrowDown recall the user's earlier prompts where they would
+    // not move the caret within the text (inputHistory.ts); an open list
+    // took them above.
+    if (!viewOnly) {
+      const recalled = inputs.step(
+        { key: e.key, shiftKey: e.shiftKey, altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey },
+        { value: el.value, start: el.selectionStart, end: el.selectionEnd },
+        history,
+      );
+      if (recalled) {
+        e.preventDefault();
+        nextSelection.current = { start: recalled.caret, end: recalled.caret };
+        change(recalled.text, recalled.caret);
+        return;
+      }
+    }
+
+    // Markdown editing helpers (shortcuts, list/quote/fence continuation, Tab indent, paired wrap)
     const md = handleMarkdownKey(el.value, el.selectionStart, el.selectionEnd, {
       key: e.key,
       shiftKey: e.shiftKey,

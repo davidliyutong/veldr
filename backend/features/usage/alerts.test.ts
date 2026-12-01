@@ -1,10 +1,9 @@
 // The alerts the hub fires: at most once per period of a window and
-// threshold, whatever the numbers do between polls (the Go hub's
-// alerts_test.go). The first tests are the ways alerts fired again and
-// again when pages decided them: use jittering around a threshold, a reset
-// time that moves, a pace alert whose reset is a second off, a "started
-// over" from a second of drift, windows coming and going, machines
-// answering in turn.
+// threshold, whatever the numbers do between polls. The first tests are
+// the ways alerts fired again and again when pages decided them: use
+// jittering around a threshold, a reset time that moves, a pace alert
+// whose reset is a second off, a "started over" from a second of drift,
+// windows coming and going, machines answering in turn.
 import { afterAll, expect, test } from 'bun:test';
 import type { Window } from './protocol.ts';
 import { acc, removeTempDirs, T0, tempDir, testUsage, win } from './testing.ts';

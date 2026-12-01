@@ -1,10 +1,10 @@
 // File helpers: URLs for previews and uploads into a machine.
 import { viaDesktop } from './transport';
 
-export function fileUrl(m: string, path: string, download = false): string {
-  const q = new URLSearchParams({ path });
-  if (download) q.set('download', '1');
-  return `/api/m/${encodeURIComponent(m)}/file?${q}`;
+/** URL showing a file of machine m (ranges, for media). Saving one goes
+ * through download.ts startDownload, which the downloads panel follows. */
+export function fileUrl(m: string, path: string): string {
+  return `/api/m/${encodeURIComponent(m)}/file?${new URLSearchParams({ path })}`;
 }
 
 /** URL saving paths of machine m: one file as itself, a directory or
@@ -27,7 +27,8 @@ export interface RemoteStat {
 export async function listDir(m: string, path: string, signal?: AbortSignal): Promise<{ dir: RemoteStat; entries: RemoteStat[] }> {
   const r = await fetch(`/api/m/${encodeURIComponent(m)}/list?${new URLSearchParams({ path })}`, signal ? { signal } : undefined);
   const j = await r.json();
-  if (!r.ok) throw new Error(j.error ?? r.statusText);
+  // A failure's message is the machine's text, which folderProblem matches.
+  if (!r.ok) throw new Error(j.message || j.error || r.statusText);
   return j;
 }
 
@@ -70,12 +71,12 @@ type SendOptions = UploadOptions & { failure?(status: number, answer: { error?: 
 /** The error of a failed answer. */
 function failed(status: number, statusText: string, j: { error?: string; message?: string }, opts: SendOptions): Error {
   if (opts.failure) return opts.failure(status, j);
-  return new Error(j.error ?? (statusText || `HTTP ${status}`));
+  return new Error(j.message || j.error || statusText || `HTTP ${status}`);
 }
 
 /** POSTs body to url with the progress and cancelling of uploadFile, and
  * resolves with the JSON answer. A failure rejects with failure(status,
- * answer), by default an Error with the answer's error. In a browser it is
+ * answer), by default an Error with the answer's message. In a browser it is
  * an XMLHttpRequest: only it reports how much of a request body is sent.
  * The desktop app's shell gets an XMLHttpRequest's body whole, without
  * progress, so there it is a fetch with the body streamed: what the shell

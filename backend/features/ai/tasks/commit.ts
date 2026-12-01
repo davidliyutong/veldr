@@ -1,14 +1,18 @@
 // Git Commit Description builder: reads ONLY HEAD and staged index contents
 // from the target machine via existing gitProtocol actions (status, diffStat,
 // blob), computes bounded unified diffs on the Hub host, and never inspects
-// unstaged working-tree edits.
+// unstaged working-tree edits. With ai.commit.historyCommits, the subjects
+// of HEAD's latest commits (log) show the repository's style.
 import { Fail } from '#kernel/fail.ts';
 import type { FeatureContext } from '#kernel/feature.ts';
 import { gitProtocol } from '#features/git/protocol.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
+import { COMMIT_DIFF_KIB, MAX_COMMIT_HISTORY } from '../settings.ts';
 
 export const MAX_COMMIT_FILES = 24;
-export const MAX_COMMIT_DIFF_BYTES = 64 << 10;
+export const MAX_COMMIT_DIFF_BYTES = COMMIT_DIFF_KIB.default << 10;
+/** A recent commit's subject is cut to this many characters. */
+const MAX_SUBJECT_CHARS = 200;
 export const MAX_BLOB_FOR_DIFF = 256 << 10;
 const MAX_MYERS_EDITS = 1500;
 const CONTEXT_LINES = 3;
@@ -299,4 +303,36 @@ export async function collectStagedDiff(
     diff: diffChunks.join('\n\n') || statLines.join('\n'),
     truncated,
   };
+}
+
+/** The subjects of HEAD's latest count commits (merges left out), newest
+ * first: examples of the repository's style. A repository without commits,
+ * or a log that fails, gives none; only an abort is thrown. */
+export async function collectRecentSubjects(
+  ctx: Pick<FeatureContext, 'call'>,
+  m: Machine,
+  repo: string,
+  count: number,
+  signal: AbortSignal,
+): Promise<string[]> {
+  const n = Math.min(Math.max(0, Math.floor(count)), MAX_COMMIT_HISTORY);
+  if (n === 0) return [];
+  let commits: ReadonlyArray<{ subject: string; parents?: string[] | null }>;
+  try {
+    // Twice as many, for the merges left out.
+    const log = await ctx.call(m, gitProtocol, 'log', { repo, branches: ['HEAD'], limit: n * 2 }, { signal });
+    commits = log.commits ?? [];
+  } catch (e) {
+    if (signal.aborted) throw e;
+    return [];
+  }
+  const out: string[] = [];
+  for (const c of commits) {
+    if ((c.parents?.length ?? 0) > 1) continue;
+    const subject = c.subject.trim();
+    if (!subject) continue;
+    out.push(subject.length > MAX_SUBJECT_CHARS ? `${subject.slice(0, MAX_SUBJECT_CHARS)}…` : subject);
+    if (out.length === n) break;
+  }
+  return out;
 }

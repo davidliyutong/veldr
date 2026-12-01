@@ -5,8 +5,10 @@
 // is live, and when it changes (onProgram), so that a pane whose program
 // ended attaches again when the terminal core starts another at its
 // address (vt/pane.ts setProgram, tested with the real pane in
-// termPane.test.ts); the notice of the end goes when it does. The pane is
-// a stand-in that records what it is told.
+// termPane.test.ts); the notice of the end goes when it does. The focused
+// terminal shown takes the keyboard, also from a pane no longer on screen,
+// since its focus marks the agent's finished turn seen. The pane is a
+// stand-in that records what it is told.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -15,21 +17,27 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } }));
 
 const { made } = vi.hoisted(() => ({
-  made: [] as Array<{ programs: Array<number | undefined>; o: Record<string, (...a: unknown[]) => void> }>,
+  made: [] as Array<{ programs: Array<number | undefined>; focuses: number; o: Record<string, (...a: unknown[]) => void> }>,
 }));
 vi.mock('../vt/pane', () => ({
   TermPane: class {
     attached = false;
     programs: Array<number | undefined> = [];
+    focuses = 0;
     o: Record<string, (...a: unknown[]) => void>;
     off: () => void;
-    constructor(_h: HTMLElement, _c: HTMLCanvasElement, _t: HTMLTextAreaElement, o: Record<string, (...a: unknown[]) => void>) {
+    t: HTMLTextAreaElement;
+    constructor(_h: HTMLElement, _c: HTMLCanvasElement, t: HTMLTextAreaElement, o: Record<string, (...a: unknown[]) => void>) {
+      this.t = t;
       this.o = o;
       made.push(this);
       const onProgram = o.onProgram as unknown as (fn: (pid: number | undefined) => void) => () => void;
       this.off = onProgram((pid) => void this.programs.push(pid));
     }
-    focus() {}
+    focus() {
+      this.focuses++;
+      this.t.focus();
+    }
     setShown() {}
     setAppearance() {}
     type() {}
@@ -137,5 +145,40 @@ describe('a terminal’s view', () => {
     await flush();
     await flush();
     expect(typed).toEqual(['claude --continue\r']);
+  });
+});
+
+describe('the keyboard', () => {
+  const show = (focused: boolean) =>
+    act(async () => root.render(createElement(TerminalView, { m: 'a', terminal: 't1', focused, onActivate: () => {} })));
+  const input = () => host.querySelector<HTMLTextAreaElement>('.term-input')!;
+
+  it('goes to the focused terminal shown from a field of a pane no longer on screen, and stays in a field on screen', async () => {
+    const pane = made[0];
+    // A field of another tab's pane, kept hidden while this tab is shown.
+    const kept = document.createElement('div');
+    kept.className = 'pane kept';
+    const hiddenField = document.createElement('textarea');
+    kept.append(hiddenField);
+    // A field on screen outside the panes (a sidebar's search).
+    const field = document.createElement('input');
+    document.body.append(kept, field);
+    try {
+      await show(false);
+      hiddenField.focus();
+      const before = pane.focuses;
+      await show(true);
+      expect(pane.focuses).toBe(before + 1);
+      expect(document.activeElement).toBe(input());
+
+      await show(false);
+      field.focus();
+      await show(true);
+      expect(pane.focuses).toBe(before + 1);
+      expect(document.activeElement).toBe(field);
+    } finally {
+      kept.remove();
+      field.remove();
+    }
   });
 });

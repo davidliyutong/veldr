@@ -12,7 +12,12 @@ export const zhCN: Record<keyof typeof en, string> = {
   'agents.switchToChat.confirmTitle': '将 {agent} 切换到对话面板？',
   'agents.switchToChat.confirmMessage': '{agent} 当前正在此终端中运行。切换将先优雅退出 CLI 进程，然后在对话面板中继续此会话。',
   'agents.switchToChat.confirmButton': '切换到对话',
-  'agents.switchToChat.exitTimeout': '{agent} 未能在超时内退出，请先手动退出 CLI 再点击「在对话中继续」。',
+  'agents.switchToChat.exitTimeout':
+    '已向 {agent} 发送 {command}，但 {seconds} 秒后它仍未退出。它可能正在终端中询问什么：请在终端中回答或退出 {agent}，再点击「在对话中继续」。',
+  'agents.switchToChat.noTerminal': '无法让 {agent} 退出：它的终端没有显示在此页面上。请先显示该终端，再重试。',
+  'agents.switchToChat.stillWorking': '发送 Ctrl+C 后 {agent} 仍在工作或等待回答。请在终端中完成或停止它的这一轮，再重试。',
+  'agents.switchToChat.menu': '{agent} 在终端中显示了一个列表或对话框，按回车会选中当前选项。请先在终端中回答或关闭它，再重试。',
+  'agents.switchToChat.showTerminal': '显示终端',
   'agents.preview.open': '展开 {agent} 对话预览',
   'agents.preview.close': '收起 {agent} 对话预览',
   'agents.preview.pullHint': '点击或下拉展开 {agent} 富文本预览',
@@ -36,6 +41,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'agents.preview.sendPlaceholder': '向终端中的 {agent} 发送消息…',
   'agents.preview.sendButton': '发送',
   'agents.preview.sendBlocked': '智能体正在终端中等待确认，请切回终端视图处理。',
+  'agents.preview.sendMenu':
+    '{agent} 在终端中显示了一个列表或对话框（例如是否切换模型）：此时按回车会选中当前选项，因此没有发送。请先在终端中处理它。',
+  'agents.preview.showTerminal': '显示终端',
   'agents.preview.sendViewOnly': '只读模式下无法向终端发送输入。',
   'agents.preview.sendNotLive': '终端已结束运行。',
   'agents.preview.sendFailed': '无法向终端发送输入。',

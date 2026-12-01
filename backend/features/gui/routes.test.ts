@@ -219,7 +219,7 @@ describe('browser windows', () => {
     w.send(JSON.stringify({ cmd: 'key', keycode: 38, down: true }));
     w.send(JSON.stringify({ cmd: 'control' }));
     w.send(JSON.stringify({ cmd: 'refresh' }));
-    expect(await agent.command(1)).toEqual({ cmd: 'refresh', id: 7 });
+    expect(await agent.command(1)).toEqual({ cmd: 'refresh', id: 7, codecs: [] });
     await sleep(20);
     expect(agent.commands.length).toBe(2);
   });
@@ -255,11 +255,13 @@ describe('enable', () => {
     expect(await post('{}')).toEqual([409, 'no_terminals']);
     shells = idle(11);
     expect(await post('{"terminals": "x"}')).toEqual([400, 'invalid']);
+    expect(await post('{"terminals": null}')).toEqual([400, 'invalid']);
+    expect(await post('null')).toEqual([400, 'invalid']);
     expect(await post('{')).toEqual([400, 'invalid']);
     expect(await post('x'.repeat((64 << 10) + 1))).toEqual([400, 'invalid']);
     expect(await post()).toEqual([409, 'not_ready']);
     t.prefs.set('gui.enabled', 'm1', false);
-    expect(await post('{"terminals": null}')).toEqual([409, 'off']);
+    expect(await post('{"terminals": []}')).toEqual([409, 'off']);
     expect(t.audit.records()).toEqual([]);
   });
 

@@ -1,9 +1,8 @@
 // The host's journal: chat-<host>.db in the instance's data directory
 // (hostFile: the data directory may be on a home several hosts share, and a
-// database in write-ahead logging is one host's), its own SQLite database
-// with the Go host's tables, so either build's host reads what the other
-// wrote. It holds the chats, their stored events, the trusted folders and
-// the hub's last settings.
+// database in write-ahead logging is one host's), its own SQLite database.
+// It holds the chats, their stored events, the trusted folders and the
+// hub's last settings.
 //
 // SQLite runs in a worker thread: node:sqlite's calls are synchronous, and
 // a write that waits (a data directory on a network mount that stopped
@@ -15,7 +14,7 @@
 // a chat's events once the journal stores them.
 import type { Worker } from 'node:worker_threads';
 import { machineWorker } from '#machine/state-worker.ts';
-import { formatRFC3339, parseRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339, parseRFC3339 } from '#shared/lib/times.ts';
 import { NewerError, hostFile } from '#shared/store/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Param, Reply, Request, SQLRow, Step } from './journal-worker.ts';
@@ -33,7 +32,8 @@ export const MAX_TRUSTED = 1000;
  * the chats that write meanwhile wait for one step at most. */
 const DELETE_BATCH = 2000;
 
-/** The schema of the database: the Go host's migrations, as they are.
+/** The schema of the database: its migrations, in order (a released one
+ * never changes).
  *
  * chats holds every member of a Chat but its status (computed), with the
  * JSON of its configuration options, slash commands, usage and
@@ -159,11 +159,10 @@ export class JournalError extends Error {
   }
 }
 
-/** A time as the wire has it (RFC 3339, as Go writes it); Go's zero time for
- * 0. */
-export const timeOf = (t: number): string => (t ? formatRFC3339(new Date(t)) : '0001-01-01T00:00:00Z');
-/** The ms since the epoch of a time of the wire; 0 for none or Go's zero
- * time. */
+/** A time as the wire has it (RFC 3339); "" for 0, none. */
+export const timeOf = (t: number): string => (t ? formatRFC3339(new Date(t)) : '');
+/** The ms since the epoch of a time of the wire; 0 for none, a time that
+ * does not parse or one before the epoch. */
 export function msOf(s: string | undefined): number {
   if (!s) return 0;
   const t = parseRFC3339(s)?.getTime() ?? 0;
@@ -379,8 +378,8 @@ export class Journal {
         sessionId: text(r.session_id!),
         state: text(r.state!),
         status: chat.Status.Idle,
-        created: rfc(r.created!) ?? timeOf(0),
-        updated: rfc(r.updated!) ?? timeOf(0),
+        created: rfc(r.created!) ?? '',
+        updated: rfc(r.updated!) ?? '',
         seq: num(r.seq!),
         seen: num(r.seen!),
         capabilities: parse(text(r.capabilities!), emptyCapabilities()),

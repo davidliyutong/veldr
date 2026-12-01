@@ -3,13 +3,19 @@
 // (features/monitor/machine): live metrics, a snapshot of the processes,
 // and a signal from an allowlist to one of the user's processes. The hub
 // passes results on to the page as the agent wrote them, so they are loose
-// objects: typed, and a member a later agent adds still reaches the page. A
-// Go slice without omitempty may be null.
+// objects: typed, and a member a later agent adds still reaches the page.
 import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
 const num = z.number();
 const opt = z.number().optional();
+/** A list; nodes of v0.7 and earlier send null for an empty one, which the
+ * page gets as []. */
+const list = <T extends z.ZodType>(t: T) =>
+  z
+    .array(t)
+    .nullable()
+    .transform((v) => v ?? []);
 
 const cpu = z.looseObject({ usagePct: num, cores: num, load1: num, load5: num, load15: num, perCore: z.array(num).optional() });
 
@@ -67,10 +73,10 @@ export const metrics = z.looseObject({
   timestampMs: num,
   cpu,
   memory,
-  gpus: z.array(gpu).nullable(),
+  gpus: z.array(gpu),
   network,
   diskIO,
-  disks: z.array(disk).nullable(),
+  disks: list(disk),
   sensors: sensors.optional(),
 });
 
@@ -89,7 +95,7 @@ const processInfo = z.looseObject({
 });
 
 export const processes = z.looseObject({
-  processes: z.array(processInfo).nullable(),
+  processes: list(processInfo),
   total: num,
   cores: num,
   memTotalBytes: num,

@@ -17,7 +17,7 @@ import { Fail } from '#kernel/fail.ts';
 import type { FeatureContext } from '#kernel/feature.ts';
 import type { Client, Ctx } from '#kernel/http/env.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import {
   MAX_VAULT_PROCESSES,
   readLine,

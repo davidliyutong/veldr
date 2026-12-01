@@ -8,7 +8,7 @@ export interface Match {
   line: number;
   col: number;
   preview: string;
-  ranges: Span[] | null;
+  ranges: Span[];
 }
 
 /** A file with matches, its path relative to the directory searched. */

@@ -240,8 +240,7 @@ describe.skipIf(!!why)('a real display', () => {
     spawnSync('sh', ['-c', 'for n in /dev/dri/renderD*; do [ -r "$n" ] && [ -w "$n" ] && exit 0; done; exit 1']).status === 0;
   test.skipIf(!gpu)('windows on the GPU display', async () => windowsOn(GUIDisplay.Xwayland), 90_000);
 
-  // The Go agent's TestGPUDisplayFallsBack: an Xwayland that does not come
-  // up (here one that exits at once), on a machine whose GPU's render node
+  // An Xwayland that does not come up (here one that exits at once), on a machine whose GPU's render node
   // opens, leaves the plain display, and the next start keeps it.
   test('the GPU display falls back to Xvfb', async () => {
     const dir = mkdtempSync('/tmp/gx-');

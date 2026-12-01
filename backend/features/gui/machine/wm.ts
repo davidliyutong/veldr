@@ -1,8 +1,6 @@
-// The window manager's side on the node (the Go agent's guiwm.go,
-// guiframes.go, guiclients.go and guiwm_video.go): the GUI helper is the X
-// client (it manages the windows, reports their damage, captures and
-// encodes what this asks for and replays input); this decides what is
-// sent, when and to whom.
+// The window manager's side on the node: the GUI helper is the X client (it
+// manages the windows, reports their damage, captures and encodes what this
+// asks for and replays input); this decides what is sent, when and to whom.
 //
 // Several hubs attach, one stream each: one controls the windows, the
 // others view them. Every client gets every window's events and the frames
@@ -345,7 +343,7 @@ export interface WMOptions {
   now?: () => number;
 }
 
-/** GUIWindow as the Go agent wrote it. */
+/** A window event: pid, terminal and transient only when known. */
 function windowEvent(m: Win): object {
   const w: Record<string, unknown> = { id: m.id, title: m.title, w: m.w, h: m.h };
   if (m.pid) w.pid = m.pid;
@@ -588,7 +586,7 @@ export class WindowManager {
   /** Tells a new client its role, the windows, their layers and the
    * pointer. */
   private announce(c: Client): void {
-    c.event(c.control ? { ev: 'role', control: true } : { ev: 'role' });
+    c.event({ ev: 'role', control: c.control });
     for (const m of this.wins.values()) c.event(windowEvent(m));
     for (const l of this.layers.values()) {
       const ev = this.layerEvent(l);
@@ -612,7 +610,7 @@ export class WindowManager {
     for (const o of this.clients) {
       const was = o.control;
       o.control = o === c;
-      if (was !== o.control) o.event(o.control ? { ev: 'role', control: true } : { ev: 'role' });
+      if (was !== o.control) o.event({ ev: 'role', control: o.control });
     }
   }
 

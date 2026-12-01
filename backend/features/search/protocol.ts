@@ -37,12 +37,16 @@ export const searchParams = z.object({
 export type SearchParams = z.infer<typeof searchParams>;
 
 /** A line with matches: line and col 1-based (col in UTF-16 code units);
- * ranges are the matches in preview, [start, end). */
+ * ranges are the matches in preview, [start, end); a node of v0.7 or
+ * earlier sends null for none, which the page gets as []. */
 const match = z.looseObject({
   line: z.number(),
   col: z.number(),
   preview: z.string(),
-  ranges: z.array(z.tuple([z.number(), z.number()])).nullable(),
+  ranges: z
+    .array(z.tuple([z.number(), z.number()]))
+    .nullable()
+    .transform((r) => r ?? []),
 });
 
 export const searchResult = z.looseObject({
@@ -50,7 +54,7 @@ export const searchResult = z.looseObject({
   engine: z.string(),
   /** The directory searched, absolute. */
   dir: z.string(),
-  files: z.array(z.looseObject({ path: z.string(), matches: z.array(match).nullable() })).nullable(),
+  files: z.array(z.looseObject({ path: z.string(), matches: z.array(match) })),
   matchCount: z.number(),
   truncated: z.boolean().optional(),
   /** Why the search stopped early: max_results, timeout or max_files. */

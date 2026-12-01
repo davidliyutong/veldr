@@ -1,15 +1,17 @@
 // Hub AI Assistant built-in plugin definition (default off).
 import { Sparkles } from 'lucide-react';
 import { t } from '../../i18n';
-import { useSettings } from '../../settings';
-import { useStore } from '../../state/store';
+import { keyHint } from '../../keymap';
 import type { PaletteItem, PluginDef } from '../api';
+import { dictationAvailable } from './available';
 import { useDictation } from './dictation';
 import { AiHostBridge } from './HostBridge';
 import { DefaultLanguageControl } from './LanguagePicker';
+import { PUSH_TO_TALK } from './pushToTalk';
 import { AiSettingsPage } from './SettingsPage';
 import { TerminalSpeechButton } from './SpeechButton';
 import { useAi } from './state';
+import { TranslateLanguageItem } from './TranslateLanguageItem';
 
 export const aiPlugin: PluginDef = {
   id: 'ai',
@@ -19,19 +21,33 @@ export const aiPlugin: PluginDef = {
   settings: {
     section: 'ai',
     layout: AiSettingsPage,
-    controls: { 'ai.translate.defaultLanguage': DefaultLanguageControl },
+    controls: { 'ai.translate.defaultLanguage': DefaultLanguageControl, 'ai.commit.language': DefaultLanguageControl },
   },
-  statusItems: [AiHostBridge],
+  statusItems: [AiHostBridge, { id: 'ai.translate', title: 'ai.translate.statusWidget', component: TranslateLanguageItem }],
   headerActions: [TerminalSpeechButton],
+  commands: {
+    // Its keys are held or tapped (pushToTalk.ts); a chord of several
+    // strokes (from terminals, editors and fields alike) and a key a browser
+    // pane forwards, whose release the page does not see, run it here: it
+    // starts, pauses or resumes listening. It can whenever dictation can.
+    // Held down (gestures), it is no item of the palette, whose own items
+    // below do that by name.
+    [PUSH_TO_TALK]: {
+      enabled: dictationAvailable,
+      run() {
+        if (dictationAvailable()) void useDictation.getState().toggle();
+      },
+    },
+  },
   paletteItems(): PaletteItem[] {
-    if (useStore.getState().viewOnly) return [];
-    if (!useSettings.getState().values['purpose.ai.speech']?.value) return [];
+    if (!dictationAvailable()) return [];
     const phase = useDictation.getState().phase;
     const listening = phase === 'connecting' || phase === 'listening';
     const items: PaletteItem[] = [
       {
         id: 'ai:dictation',
         label: t(listening ? 'ai.speech.commandPause' : phase === 'paused' ? 'ai.speech.commandResume' : 'ai.speech.commandStart'),
+        hint: keyHint(PUSH_TO_TALK) || undefined,
         run: () => void useDictation.getState().toggle(),
       },
     ];

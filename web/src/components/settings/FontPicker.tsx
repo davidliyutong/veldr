@@ -1,16 +1,16 @@
 // Font pickers for terminal and UI fonts (English/Latin and Chinese/CJK kept
 // separate): lists installed matching fonts drawn in themselves, with the
-// default first and any custom family typeable. A preview line shows the
-// combined English + CJK stack at the current font size.
+// default first and any custom family typeable. The bundled family is the
+// terminals' default and listed for the UI font too, as no computer's list
+// has it. A preview line shows the combined English + CJK stack at the
+// current font size.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { usePrefs } from '../../prefs';
-import { quoteFontFamily, termFontFamily, uiCssFontFamily } from '../../terminal/fonts';
+import { addBundledFaces, BUNDLED_FAMILY as BUNDLED, quoteFontFamily, termFontFamily, uiCssFontFamily } from '../../terminal/fonts';
 import { cjkFonts, monospaceFonts, uiFonts, type FontList } from '../../terminal/localFonts';
-
-const BUNDLED = 'JetBrains Mono';
 
 export type FontPickerKind = 'terminal' | 'terminal-cjk' | 'ui' | 'ui-cjk';
 
@@ -26,6 +26,15 @@ const LABELS: Record<FontPickerKind, MessageKey> = {
   'terminal-cjk': 'settings.terminal.cjkFontFamily',
   ui: 'settings.appearance.uiFontFamily',
   'ui-cjk': 'settings.appearance.uiCjkFontFamily',
+};
+
+/** Bundled families listed as choices of their own after the default (the
+ * terminal's default row is the bundled family already; it has no CJK). */
+const BUNDLED_ROWS: Record<FontPickerKind, readonly string[]> = {
+  terminal: [],
+  'terminal-cjk': [],
+  ui: [BUNDLED],
+  'ui-cjk': [],
 };
 
 const PARTIAL_NOTES: Record<FontPickerKind, MessageKey> = {
@@ -148,6 +157,8 @@ function FontList({
   useEffect(() => {
     let live = true;
     void LOADERS[kind]().then((l) => live && setList(l));
+    // Bundled rows are drawn in their own faces.
+    if (BUNDLED_ROWS[kind].length) addBundledFaces();
     input.current?.focus();
     const outside = (e: PointerEvent) => !box.current?.parentElement?.contains(e.target as Node) && onClose();
     window.addEventListener('pointerdown', outside, true);
@@ -157,15 +168,19 @@ function FontList({
     };
   }, [kind]);
 
-  // Rows: the default option, the installed ones matching the query, and the
-  // typed family when it is none of them.
+  // Rows: the default option, the bundled families, the installed ones
+  // matching the query, and the typed family when it is none of them.
   const rows = useMemo(() => {
     const words = q.trim().toLowerCase();
-    const skipDefault = kind === 'terminal' ? BUNDLED : '';
-    const fonts = (list?.families ?? []).filter((f) => f !== skipDefault && (!words || f.toLowerCase().includes(words)));
+    const bundled = BUNDLED_ROWS[kind];
+    // An installed copy of a bundled family is the same choice.
+    const skip = new Set([...(kind === 'terminal' ? [BUNDLED] : []), ...bundled].map((f) => f.toLowerCase()));
+    const matches = (f: string) => !words || f.toLowerCase().includes(words);
+    const fonts = (list?.families ?? []).filter((f) => !skip.has(f.toLowerCase()) && matches(f));
     const out: { value: string; label: string; custom?: boolean }[] = [];
     const defaultMatch = kind === 'terminal' ? BUNDLED.toLowerCase().includes(words) : defaultLabel.toLowerCase().includes(words);
     if (!words || defaultMatch) out.push({ value: '', label: defaultLabel });
+    for (const f of bundled.filter(matches)) out.push({ value: f, label: t('settings.font.bundled', { font: f }) });
     for (const f of fonts) out.push({ value: f, label: f });
     const typed = q.trim();
     if (typed && !out.some((r) => r.value.toLowerCase() === typed.toLowerCase()))

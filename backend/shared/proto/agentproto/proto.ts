@@ -6,6 +6,7 @@
 // stream carries op-specific raw bytes (a socket pipe, file contents…).
 import type { Readable, Writable } from 'node:stream';
 import { EOFError, Reader, write, writeLine } from '#shared/lib/streamio.ts';
+import type { OpenProbe } from './open.ts';
 import type { VaultProcess } from './vault.ts';
 
 /** Defined by the build (backend/scripts/build.ts: bun build --define). */
@@ -105,6 +106,9 @@ export const Op = {
    * collaboration session it relays: the hub takes the node's identity from
    * the connection (backend/features/collab/hub.ts). */
   CollabMcp: 'collab.mcp',
+  /** Opened by the agent towards a hub for `<slug> open` in a terminal:
+   * probe, then open in the window that typed into it last (open.ts). */
+  TermOpen: 'term.open',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -212,6 +216,8 @@ export interface Reply {
   hc_action?: 'start' | 'restart';
   privacy?: PrivacyStatus;
   termenv?: TermEnvStaged;
+  /** term.open probe: when a client of the hub typed into the terminal. */
+  open?: OpenProbe;
   plugin?: unknown;
   plugin_length?: number;
   entries_length?: number;
@@ -251,6 +257,11 @@ export interface Info {
    * shell on macOS); the hub starts it itself (isolatedRun of the hc
    * protocol). Nodes of earlier releases leave it out. */
   shell?: string[];
+  /** The directory of the product's command (`<slug>`, which opens files
+   * in the window that shows its terminal): the hub puts it first in PATH
+   * for the terminals it starts. Nodes of earlier releases, and nodes run
+   * from the sources, which link no command, leave it out. */
+  cli_dir?: string;
 }
 
 export interface Stat {
@@ -286,8 +297,8 @@ export interface HCStatus {
   atomic_ensure?: boolean;
   digest?: string;
   /** The SHA-256 of the herdr-core the machine build carries, which action
-   * install-embedded installs (the TypeScript machine build); absent when
-   * it carries none and the hub uploads one (install). */
+   * install-embedded installs; absent when it carries none and the hub
+   * uploads one (install). */
   embedded?: string;
   running: boolean;
   version?: string;

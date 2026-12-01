@@ -69,6 +69,7 @@ export interface DefJSON {
   length?: number;
   options?: string[];
   owner: SettingOwner;
+  multiline?: boolean;
   scope: Scope;
   section: string;
   group?: string;
@@ -308,6 +309,7 @@ export class Settings<S extends Defs = Defs> {
       ...(d.length ? { length: d.length } : {}),
       ...(d.options?.length ? { options: [...d.options] } : {}),
       owner: d.owner,
+      ...(d.multiline ? { multiline: true } : {}),
       scope: d.scope,
       section: d.section,
       ...(d.group ? { group: d.group } : {}),
@@ -654,8 +656,8 @@ function diff(a: Map<string, { change: Change; value: SettingValue }>, b: Map<st
   return out.sort((x, y) => byName(x.key, y.key) || byName(x.machine, y.machine));
 }
 
-// Where a new member goes, so that a file the UIs write reads as the Go
-// hub wrote it: global values sorted, then each machine's entry, sorted.
+// Where a new member goes, so that a file the UIs write stays in order:
+// global values sorted, then each machine's entry, sorted.
 const sortedSlot = (key: string) => (names: string[]) => slot(names, (n) => n > key);
 const globalSlot = (key: string) => (names: string[]) => slot(names, (n) => machineOf(n) !== undefined || n > key);
 const machineSlot = (mk: string) => (names: string[]) => slot(names, (n) => machineOf(n) !== undefined && n > mk);

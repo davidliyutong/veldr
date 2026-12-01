@@ -292,6 +292,14 @@
   width: 22rem;
   max-width: 100%;
 }
+/* A setting of several lines (SettingDef.multiline). */
+.settings-textarea {
+  display: block;
+  width: 32rem;
+  padding: 4px 6px;
+  line-height: 1.45;
+  resize: vertical;
+}
 .settings-ssh-hosts {
   margin-top: 6px;
   width: 22rem;

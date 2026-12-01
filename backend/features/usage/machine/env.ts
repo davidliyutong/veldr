@@ -1,7 +1,7 @@
 // What the AI usage feature's machine side reads a machine with: its home
 // and data directory, the agent's environment, the providers' endpoints,
 // the time limits, and what the agent remembers between requests (Memo).
-// Also the accounts' types as the Go agent writes them, and the lenient
+// Also the accounts' types as the node answers them, and the lenient
 // readers of the providers' JSON (numbers that may be strings, times that
 // may be RFC 3339 or Unix seconds or milliseconds).
 import { createHash } from 'node:crypto';
@@ -214,8 +214,7 @@ export const WEEKLY = 'weekly';
 export const MONTHLY = 'monthly';
 export const MODEL = 'model';
 
-/** A window as the Go agent writes it: no empty label, unknown reset or
- * length. */
+/** A window, without an empty label or an unknown reset or length. */
 export function win(kind: string, usedPct: number, resetsAt = 0, windowSec = 0, label = ''): Window {
   const w: Window = { kind, usedPct };
   if (label) w.label = label;
@@ -224,8 +223,9 @@ export function win(kind: string, usedPct: number, resetsAt = 0, windowSec = 0, 
   return w;
 }
 
-/** a as the Go agent writes it: members it leaves out when empty are left
- * out (a window's are, win). */
+/** a as the node answers it: only the members the protocol names (so
+ * nothing else a reader set leaves the machine), empty ones left out (a
+ * window's too, win). */
 export function wire(a: Account): Account {
   const out: Account = { provider: a.provider, status: a.status };
   if (a.id) out.id = a.id;

@@ -104,8 +104,9 @@ export const tempDir = (prefix = 'codex-'): string => realpathSync(mkdtempSync(j
 
 export type Msg = Record<string, unknown>;
 
-/** Go's zero chat, which the Go tests' host updates. */
-const zeroChat = (): chat.Chat => ({
+/** The empty chat a test's host starts with, which the adapter's updates
+ * fill. */
+const emptyChat = (): chat.Chat => ({
   id: '',
   kind: '',
   title: '',
@@ -113,8 +114,8 @@ const zeroChat = (): chat.Chat => ({
   sessionId: '',
   state: '',
   status: '',
-  created: '0001-01-01T00:00:00Z',
-  updated: '0001-01-01T00:00:00Z',
+  created: '',
+  updated: '',
   seq: 0,
   seen: 0,
   capabilities: {
@@ -140,7 +141,7 @@ const abortOf = (signal: AbortSignal) =>
  * signal). */
 export class TestSink implements Sink {
   readonly events: Event[] = [];
-  chat = zeroChat();
+  chat = emptyChat();
   readonly perms: PermissionRequest[] = [];
   readonly questions: QuestionRequest[] = [];
   permAns: PermissionAnswer[] = [];
@@ -224,7 +225,7 @@ export function canonical(v: unknown): string {
 }
 
 /** The events (their times left out) and the chat as the updates left it,
- * as the Go tests' golden lines. */
+ * as the golden files' lines. */
 export function records(k: TestSink): string[] {
   const lines = k.events.map((ev) => {
     const e = JSON.parse(JSON.stringify(ev)) as Msg;

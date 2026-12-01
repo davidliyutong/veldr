@@ -112,6 +112,7 @@
 }
 .tab:hover .tab-close,
 .tab.active .tab-close,
+.tab.multi .tab-close,
 .tab:focus-visible .tab-close {
   visibility: visible;
 }

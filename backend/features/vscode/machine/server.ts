@@ -9,7 +9,7 @@
 // origin), telemetry and update checks off.
 //
 // Ownership: <run>/cs.pid names the process and the agent (its process,
-// the node) that started it, as the Go machine build writes it. The node
+// the node) that started it; a node that takes over reads it. The node
 // that owns it ends it when the node ends (close), when a hub asks (stop)
 // or lets it go (release, its idle end) while no other hub of the node has
 // a connection to it; a node that gives way hands it to the next (handOver);
@@ -47,7 +47,8 @@ export interface ServerTiming {
 
 export const SERVER_TIMING: ServerTiming = { startMs: 90_000, pollMs: 250, probeMs: 10_000, termMs: 5000 };
 
-/** The pid file, as both machine builds write it. */
+/** The pid file (JSON), which every node serving the instance reads and
+ * writes, a node of another release included. */
 export interface PidRecord {
   pid: number;
   /** The agent's process that started it, or took it over. */

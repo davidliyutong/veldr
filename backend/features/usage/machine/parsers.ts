@@ -6,8 +6,7 @@
 // no prompt, reply or tool output.
 //
 // A record's and an entry's JSON are the cost cache's (machine database,
-// cache.ts), as the Go agent wrote them: a node of either build reads the
-// other's cache.
+// cache.ts), which the nodes of other releases on the machine read too.
 import { posix } from 'node:path';
 import { firstNonEmpty, isObj, obj, parseTime, str, timeOf } from './env.ts';
 
@@ -120,8 +119,9 @@ export function providerOf(kind: string): string {
 const int = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : 0);
 
 /** An FNV-1a hash (64 bits) of parts, each ended by a NUL, in base 36:
- * the key a record's duplicates share, as the Go agent makes it. The hash
- * is kept as two 32-bit halves (h × prime = h·2^40 + h·0x1b3). */
+ * the key a record's duplicates share, kept in the cost cache's records
+ * (so it does not change). The hash is kept as two 32-bit halves
+ * (h × prime = h·2^40 + h·0x1b3). */
 export function hashKey(...parts: string[]): string {
   let hi = 0xcbf29ce4;
   let lo = 0x84222325;

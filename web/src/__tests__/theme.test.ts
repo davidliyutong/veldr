@@ -94,6 +94,39 @@ describe('useThemeKind', () => {
     expect(rootStyle.fontFamily).toBe('');
     expect(rootStyle.getPropertyValue('--mono')).toBe('');
   });
+
+  it('registers the bundled faces when the UI font names the bundled family, as no computer has it installed', async () => {
+    const added: Array<{ family: string; weight?: string; style?: string }> = [];
+    class FakeFace {
+      constructor(
+        readonly family: string,
+        readonly source: string,
+        readonly desc: { weight?: string; style?: string } = {},
+      ) {}
+      load() {
+        return Promise.resolve(this);
+      }
+    }
+    vi.stubGlobal('FontFace', FakeFace);
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { add: (f: FakeFace) => added.push({ family: f.family, ...f.desc }) },
+    });
+    try {
+      initAppearance();
+      await act(async () => usePrefs.getState().setPref('uiFontFamily', 'Inter'));
+      expect(added).toEqual([]);
+      await act(async () => usePrefs.getState().setPref('uiFontFamily', 'JetBrains Mono'));
+      expect(document.documentElement.style.fontFamily).toContain('JetBrains Mono');
+      expect(added.map((f) => `${f.family} ${f.weight} ${f.style}`).sort()).toEqual(
+        ['400 italic', '400 normal', '500 italic', '500 normal', '700 italic', '700 normal'].map((w) => `JetBrains Mono ${w}`),
+      );
+    } finally {
+      await act(async () => usePrefs.getState().setPref('uiFontFamily', ''));
+      delete (document as { fonts?: unknown }).fonts;
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 // Node's file system, without its types in the browser project; the tests

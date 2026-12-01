@@ -5,16 +5,21 @@
 // stays until Esc or Done: the state (listening with its level, paused,
 // connecting), where the text goes, the last two texts added (a terminal's
 // text to check and edit before Insert), then Pause (Enter) or Resume, AI
-// Polish of what the session added, Undo of the last sentence, and Done.
+// Polish of what the session added, Undo of the last sentence, and Done,
+// with how push-to-talk's key pauses while it listens.
 import { memo, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, CircleAlert, FileCode, LoaderCircle, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
 import { t } from '../../i18n';
-import { useSettings } from '../../settings';
+import { useKeys } from '../../keybindings';
+import { keyHint } from '../../keymap';
+import { gestureOf, keyLabel } from '../../keys';
+import { selectScope } from '../../selectionScope';
 import { useTerminalAiHooks } from '../../term/aiHooks';
 import { useAnchoredFloat } from '../../components/anchoredFloat';
 import { useDictation, type DictationPhase } from './dictation';
 import { useEscapeLayer } from './escape';
+import { PUSH_TO_TALK, usePushToTalk } from './pushToTalk';
 import { useAi } from './state';
 import { dictationTargetSpot, dictationTargetWatch, type DictationTargetKind } from './targets';
 
@@ -22,6 +27,15 @@ const KIND_ICON = { chat: MessageSquare, terminal: SquareTerminal, editor: FileC
 const KIND_LABEL = { chat: 'ai.speech.target.chat', terminal: 'ai.speech.target.terminal', editor: 'ai.speech.target.editor' } as const;
 
 const live = (p: DictationPhase) => p === 'connecting' || p === 'listening';
+
+/** How push-to-talk's key pauses: let go of the key held, tap the modifier
+ * tapped twice once more, or press the key again. */
+export function pushToTalkHint(mode: 'held' | 'latched' | undefined, key: string | undefined): string | undefined {
+  if (!mode || !key) return undefined;
+  if (mode === 'held') return t('ai.speech.releaseHint', { key: keyLabel(key) });
+  const g = gestureOf(key);
+  return g ? t('ai.speech.tapHint', { key: keyLabel(g.modifier) }) : t('ai.speech.pressHint', { key: keyLabel(key) });
+}
 
 /** "→ Chat · Claude": where the text goes. */
 function TargetLabel({ kind, label }: { kind?: DictationTargetKind; label?: string }) {
@@ -93,7 +107,8 @@ export function DictationHud() {
   const { pause, resume, finish, cancel, setBuffer, insertBuffer, undo, polish } = useDictation.getState();
 
   const polishReady = useAi((s) => Boolean(s.status?.tasks?.polish?.ready));
-  const pushToTalk = useSettings((s) => (s.values['ai.speech.pushToTalk']?.value ?? 'option') === 'option');
+  const ptt = usePushToTalk();
+  const pttKey = useKeys(() => keyHint(PUSH_TO_TALK));
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const visible = phase !== 'idle';
@@ -161,11 +176,13 @@ export function DictationHud() {
         {error && <div className="ai-overlay-error small">{error}</div>}
       </div>
     ) : (
-      <div className="ai-dictation-live" aria-live="polite">
+      <div className="ai-dictation-live" aria-live="polite" {...selectScope}>
         {recent.length > 0 ? (
           recent.map((line, i) => <span key={i}>{line}</span>)
         ) : (
-          <span className="muted">{t(isLive ? 'ai.speech.appendHint' : 'ai.speech.pausedHint')}</span>
+          <span className="muted">
+            {isLive ? t('ai.speech.appendHint') : pttKey ? t('ai.speech.pausedHintKey', { key: pttKey }) : t('ai.speech.pausedHint')}
+          </span>
         )}
         {error && <span className="ai-overlay-error small">{error}</span>}
       </div>
@@ -221,7 +238,7 @@ export function DictationHud() {
                 <Undo2 /> {t('ai.speech.undo')}
               </button>
               <span className="spacer" />
-              {isLive && pushToTalk && <span className="small muted ellipsis">{t('ai.speech.releaseHint')}</span>}
+              {isLive && ptt.mode && <span className="small muted ellipsis">{pushToTalkHint(ptt.mode, ptt.key)}</span>}
               {showBuffer && (
                 <button type="button" className="sm" disabled={!hasBuffer} onClick={() => insertBuffer()}>
                   {t('ai.speech.insert')}

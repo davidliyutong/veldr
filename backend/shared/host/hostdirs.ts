@@ -43,8 +43,9 @@ export function dirsFor(instance: string): Dirs {
   return dirsOf(join(userHomeDir(), brand.dataDir(instance)));
 }
 
-/** The user's home directory as Go's os.UserHomeDir has it: $HOME
- * (%USERPROFILE% on Windows), an error when it is not set. */
+/** The user's home directory: $HOME (%USERPROFILE% on Windows), never
+ * the password database's, so that a process given another HOME (the
+ * tests) stays in it; an error when it is not set. */
 export function userHomeDir(): string {
   const [name, home] = process.platform === 'win32' ? ['%USERPROFILE%', process.env.USERPROFILE] : ['$HOME', process.env.HOME];
   if (!home) throw new Error(`${name} is not defined`);
@@ -66,7 +67,7 @@ export function makeDirs(d: Dirs): void {
     try {
       chmodSync(p, 0o700);
     } catch {
-      // as Go's: the directory is there
+      // another user's directory, used as it is
     }
   }
   makeRun(d.run);

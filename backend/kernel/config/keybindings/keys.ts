@@ -3,8 +3,10 @@
 // "+" ("cmd+shift+t"). The canonical form, which every client compares,
 // writes modifiers in the order cmd, ctrl, alt, shift and names keys in
 // lower case after the US layout's unshifted keys ("?" is "shift+slash").
-// web/src/keys.ts implements the same rules; spec/vectors/keys holds the
-// vectors both are tested with.
+// A modifier alone is a gesture, for commands held down (push-to-talk,
+// commands.ts gestures): "alt" is Option/Alt held alone, "alt alt" it
+// tapped twice. web/src/keys.ts implements the same rules; spec/vectors/keys
+// holds the vectors both are tested with.
 
 /** One key press with its modifiers. */
 export interface Stroke {
@@ -37,7 +39,7 @@ export function sequenceString(q: Sequence): string {
 export const MAX_STROKES = 4;
 
 /** Why a key sequence was refused; code is one of empty, modifier, key,
- * repeat, typing, length. */
+ * repeat, typing, length, gesture. */
 export class ParseError extends Error {
   readonly code: string;
   readonly detail: string;
@@ -49,7 +51,7 @@ export class ParseError extends Error {
   }
 }
 
-type Modifier = 'cmd' | 'ctrl' | 'alt' | 'shift';
+export type Modifier = 'cmd' | 'ctrl' | 'alt' | 'shift';
 
 const modifierNames = new Map<string, Modifier>([
   ['cmd', 'cmd'],
@@ -149,9 +151,28 @@ const plainKey = /^([a-z0-9]|f([1-9]|1[0-9]|2[0-4]))$/;
 /** F1 to F24. */
 export const functionKey = /^f([1-9]|1[0-9]|2[0-4])$/;
 
+/** A modifier gesture: the modifier held alone, or tapped twice. */
+export interface Gesture {
+  modifier: Modifier;
+  double: boolean;
+}
+
+const MODIFIERS: ReadonlySet<string> = new Set<Modifier>(['cmd', 'ctrl', 'alt', 'shift']);
+
+/** The gesture a canonical key sequence is ("alt", "alt alt"), or undefined
+ * for keys. */
+export function gestureOf(key: string): Gesture | undefined {
+  const [first, second] = key.split(' ');
+  if (!MODIFIERS.has(first!)) return undefined;
+  return { modifier: first as Modifier, double: second !== undefined };
+}
+
 /** Reads one stroke. */
 function parseStroke(text: string): Stroke {
   const lower = text.toLowerCase();
+  // A modifier alone (a gesture's stroke).
+  const alone = modifierNames.get(lower);
+  if (alone) return { cmd: false, ctrl: false, alt: false, shift: false, key: alone };
   let parts: string[];
   if (lower === '+') parts = ['+'];
   else if (lower.endsWith('++')) parts = [...lower.slice(0, -2).split('+'), '+'];
@@ -182,12 +203,18 @@ const fieldSep = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\
 
 /** Reads a key sequence; throws a ParseError. The first stroke must hold
  * cmd, ctrl or alt (or be a function key), so a binding never takes a key
- * that types text. */
+ * that types text. A modifier alone is a gesture: once ("alt", held) or
+ * twice ("alt alt", tapped twice), with no other stroke. */
 export function parse(text: string): Sequence {
   const fields = text.split(fieldSep).filter((f) => f !== '');
   if (fields.length === 0) throw new ParseError('empty');
   if (fields.length > MAX_STROKES) throw new ParseError('length', `at most ${MAX_STROKES} strokes`);
   const seq = fields.map(parseStroke);
+  const alone = seq.filter((s) => MODIFIERS.has(s.key)).length;
+  if (alone > 0) {
+    if (seq.length === 1 || (seq.length === 2 && alone === 2 && seq[0]!.key === seq[1]!.key)) return seq;
+    throw new ParseError('gesture', sequenceString(seq));
+  }
   const first = seq[0];
   if (!first.cmd && !first.ctrl && !first.alt && !functionKey.test(first.key)) throw new ParseError('typing', strokeString(first));
   return seq;

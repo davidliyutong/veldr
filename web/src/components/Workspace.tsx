@@ -278,6 +278,7 @@ const TabItem = memo(function TabItem({
   index,
   active,
   picked,
+  closes,
   swipePicked,
   editing,
   viewOnly,
@@ -291,6 +292,9 @@ const TabItem = memo(function TabItem({
   index: number;
   active: boolean;
   picked: boolean;
+  /** How many tabs its × closes: the selection when it is one of several
+   * selected, else 1. */
+  closes: number;
   swipePicked: boolean;
   editing: boolean;
   viewOnly: boolean;
@@ -307,6 +311,7 @@ const TabItem = memo(function TabItem({
   const leafView = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
   const view = !tb.name ? leafView : undefined;
   const tabTip = (label: string) => (viewOnly ? label : t('workspace.tabHint', { label }));
+  const closeLabel = closes > 1 ? t('menu.closeTabs', { n: closes }) : t('command.tab.close');
   const about = [tb.name && tb.name !== title ? `${tb.name} · ${title}` : title, count > 1 && t('workspace.paneCount', { n: count })]
     .filter(Boolean)
     .join(' · ');
@@ -421,11 +426,15 @@ const TabItem = memo(function TabItem({
           <button
             tabIndex={-1}
             className="tab-close"
-            title={withKey(t('command.tab.close'), 'tab.close')}
-            aria-label={t('command.tab.close')}
+            title={withKey(closeLabel, 'tab.close')}
+            aria-label={closeLabel}
             onClick={(e) => {
               e.stopPropagation();
-              void actions.closeTab(m, wsId, index);
+              // One of several selected: × closes them all, as their menu's
+              // Close N Tabs and Delete do (one Undo).
+              const scope = tabsOf(m, wsId);
+              if (inMulti(scope, key)) void actions.closeTabs(m, selectedIds(scope));
+              else void actions.closeTab(m, wsId, index);
             }}
           >
             <X />
@@ -554,6 +563,7 @@ export const Workspace = memo(function Workspace() {
               index={i}
               active={i === activeTabIndex}
               picked={picked.has(key)}
+              closes={picked.has(key) && picked.size > 1 ? picked.size : 1}
               swipePicked={key === swipeTab}
               editing={renaming?.m === m && renaming.id === id}
               viewOnly={viewOnly}

@@ -268,8 +268,28 @@
 }
 
 .tp-send-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
   font-size: var(--fs-xs, 11px);
   color: var(--danger, #e5534b);
+}
+
+.tp-send-error-action {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 6px);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-xs, 11px);
+  cursor: pointer;
+}
+
+.tp-send-error-action:hover {
+  border-color: var(--accent);
 }
 
 .tp-handle {

@@ -1,7 +1,6 @@
 // run_with_env's commands (the vault's MCP server, mcp.ts): `sh -c` with the
 // values in the command's environment, its output captured within a
-// bound and every value in it replaced with ***, as the Go build's vault MCP server ran
-// them.
+// bound and every value in it replaced with ***.
 //
 // A command runs in a process group (a session) of its own, which is killed
 // whenever the command returns, times out or is cancelled, so programs it
@@ -10,13 +9,11 @@
 // see: the shell first starts a watcher in the group that waits on fd 3,
 // the server's end of a pipe only the server holds, and kills the group
 // (kill -9 0) once it reads the pipe's end, which comes when the server is
-// gone or done with the command. (The Go build also has Linux kill the
-// shell when the server dies, Pdeathsig, which Node's spawn cannot ask for:
-// the watcher alone ends the group here.) A program that leaves the group
-// (setsid, a daemon) escapes it.
+// gone or done with the command (Node's spawn cannot ask Linux to kill the
+// shell when the server dies, Pdeathsig: the watcher alone ends the
+// group). A program that leaves the group (setsid, a daemon) escapes it.
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
-import { formatDuration } from '#shared/lib/gotime.ts';
 import type { VaultRun } from '#shared/proto/agentproto/index.ts';
 
 /** run_with_env's default and longest timeout and the output it returns,
@@ -70,7 +67,7 @@ export function mask(s: string, values: Record<string, string>): string {
  * rest would bring within the returned part (*** is shorter than most
  * values). The bytes that could be one (fewer than the longest value's
  * length from the end) are dropped, but for an occurrence that began before
- * them, which is masked whole. Bytes, as the Go build counts them. */
+ * them, which is masked whole. Lengths are in bytes. */
 export function maskOutput(s: Buffer, values: Record<string, string>, cut: boolean): Buffer {
   const vs = Object.values(values)
     .filter((v) => v !== '')
@@ -212,7 +209,7 @@ export async function runWithEnv(
       const text = output.toString('utf8');
       let out = `exit status: ${status ?? -1}\n${note}`;
       // Programs left in the background held the output after a shell
-      // that succeeded (Go's exec.ErrWaitDelay).
+      // that succeeded.
       if (held && note === '' && status === 0) out += '[programs left in the background were killed]\n';
       out += text;
       if (truncated) out += `${text.endsWith('\n') ? '' : '\n'}[output truncated: ${limit} of ${total} bytes]\n`;
@@ -251,7 +248,7 @@ export async function runWithEnv(
       note = why;
       killGroup();
     };
-    const timer = setTimeout(() => end(`[timed out after ${formatDuration(timeout * 1e6)}; the command was killed]\n`), timeout);
+    const timer = setTimeout(() => end(`[timed out after ${timeout}ms; the command was killed]\n`), timeout);
     const cancel = () => end('[cancelled; the command was killed]\n');
     if (o.signal?.aborted) cancel();
     else o.signal?.addEventListener('abort', cancel, { once: true });

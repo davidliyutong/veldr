@@ -32,7 +32,7 @@ import { Agent } from '#machine/agent.ts';
 import { E, SysError } from '#machine/sys/libc.ts';
 import { linkGuard } from '#machine/sys/fs.ts';
 import { machineOf, rig, tempHome, until, type Rig } from '#machine/testing.ts';
-import { MAX_STAT, MAX_WRITE, filesProtocol, type Entry, type Result } from './protocol.ts';
+import { MAX_STAT, MAX_WRITE, filesProtocol, type Entry, type Result, type Usage } from './protocol.ts';
 import { filesMachine, type FilesOptions } from './machine.ts';
 import { STAGING_DIR, STAGING_RETENTION_MS, pruneStaged } from './machine/save.ts';
 
@@ -435,9 +435,112 @@ describe('find concurrency gate', () => {
     await p4;
     expect(active).toBe(0);
   });
+
+  test("a find that answered keeps its place while a call it started has not returned (a dead mount's)", async () => {
+    let answer!: () => void;
+    let finds = 0;
+    const f = await files({
+      maxFinding: 1,
+      findSlotWaitMs: 60,
+      find: async (o) => {
+        // The first walk stops waiting for a call that returns later.
+        if (finds++ === 0) void o.pending?.track(new Promise<void>((r) => (answer = r)));
+        return { matches: [] };
+      },
+    });
+    await f.act('find', { dir: '~', query: 'a' });
+    expect(await f.code('find', { dir: '~', query: 'b' })).toBe('busy');
+    answer();
+    await until(async () => (await f.code('find', { dir: '~', query: 'c' })) === 'ok', 'the place free once the call returned');
+    expect(finds).toBe(2);
+  });
+});
+
+describe('usage', () => {
+  test("what paths hold, through the wire: the home directory and the data directory are measured, as they are stat'ed", async () => {
+    const f = await files();
+    mkdirSync(`${f.home}/proj/src`, { recursive: true });
+    write(`${f.home}/proj/a`, 'abc');
+    write(`${f.home}/proj/src/b`, 'de');
+    const u = (await f.act('usage', { paths: ['~/proj', '~/nope'] })) as unknown as Usage;
+    expect(u).toMatchObject({ files: 2, dirs: 2, links: 0, others: 0, size: 5, skipped: 0, unreadable: 0 });
+    expect(u.partial).toBeUndefined();
+    expect(u.items.map((i) => [i.path, i.exists, i.is_dir ?? false])).toEqual([
+      [join(f.home, 'proj'), true, true],
+      [join(f.home, 'nope'), false, false],
+    ]);
+    // Read-only: what changes refuse is measured.
+    expect((await f.act('usage', { paths: ['~', f.base] })) as unknown as Usage).toMatchObject({ files: expect.any(Number) });
+  });
+
+  test('at most maxMeasuring walks at once; another waits for a place, then is busy', async () => {
+    const releases: Array<() => void> = [];
+    const f = await files({
+      maxMeasuring: 1,
+      findSlotWaitMs: 60,
+      measure: async (o) => {
+        await new Promise<void>((r) => releases.push(r));
+        return {
+          items: o.paths.map((path) => ({ path, exists: false, size: 0, mtime: 0 })),
+          files: 0,
+          dirs: 0,
+          links: 0,
+          others: 0,
+          size: 0,
+          disk: 0,
+          skipped: 0,
+          unreadable: 0,
+        };
+      },
+    });
+    const first = f.act('usage', { paths: ['~'] });
+    await until(() => releases.length === 1, 'a walk running');
+    expect(await f.code('usage', { paths: ['~'] })).toBe('busy');
+    releases.shift()!();
+    await first;
+    const next = f.act('usage', { paths: ['~'] });
+    await until(() => releases.length === 1, 'the next walk running');
+    releases.shift()!();
+    expect(((await next) as unknown as Usage).items).toHaveLength(1);
+  });
+
+  test("a walk that answered keeps its place while a call it started has not returned (a dead mount's)", async () => {
+    let answer!: () => void;
+    let walks = 0;
+    const f = await files({
+      maxMeasuring: 1,
+      findSlotWaitMs: 60,
+      measure: async (o) => {
+        // The first walk stops waiting for a call that returns later.
+        if (walks++ === 0) void o.pending?.track(new Promise<void>((r) => (answer = r)));
+        return { items: [], files: 0, dirs: 0, links: 0, others: 0, size: 0, disk: 0, skipped: 0, unreadable: 0 };
+      },
+    });
+    await f.act('usage', { paths: ['~'] });
+    expect(await f.code('usage', { paths: ['~'] })).toBe('busy');
+    answer();
+    await until(async () => (await f.code('usage', { paths: ['~'] })) === 'ok', 'the place free once the call returned');
+    expect(walks).toBe(2);
+  });
 });
 
 describe('saving', () => {
+  test('a file changed before 1970 saves with the time its stat said', async () => {
+    const f = await files();
+    const p = join(f.home, 'old.txt');
+    write(p, 'one');
+    const before1970 = new Date(Date.UTC(1969, 6, 20, 20, 17, 40, 250));
+    utimesSync(p, before1970, before1970);
+    const [st] = await f.act('stat', { paths: [p] });
+    expect(st).toEqual({ path: p, exists: true, size: 3, mtime: before1970.getTime() });
+    expect(st.mtime).toBeLessThan(0);
+    ok(await f.send('write', { path: p, expect: st }, 'two'));
+    expect(read(p)).toBe('two');
+    // Changed since (its time now): a conflict as for any file.
+    const r = await f.send('write', { path: p, expect: st }, 'three');
+    expect([r.ok, r.code]).toEqual([false, 'conflict']);
+  });
+
   test('the precondition: a conflict says how the file is now; new files must not exist; force writes; links lead to their target', async () => {
     const f = await files();
     const p = join(f.home, 'f.txt');

@@ -1,6 +1,6 @@
-// The history in the hub's database (the Go hub's history_test.go): the
-// rows Go writes, a save before the history was read back, the merge of
-// what memory recorded meanwhile, rows gone, tables of a newer version.
+// The history in the hub's database: the rows written, a save before the
+// history was read back, the merge of what memory recorded meanwhile, rows
+// gone, tables of a newer version.
 import { afterAll, expect, test } from 'bun:test';
 import { mkdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -78,12 +78,16 @@ function rowsIn(dir: string): [number, number, number] {
   }
 }
 
-// An account is kept as the Go hub keeps it, so either reads the other's.
-test('the rows are Go’s', () => {
+// An account's row: its own members, then where and when it was seen;
+// read back as it was.
+test('the rows', () => {
   expect(JSON.stringify(keptJSON(seedAccount()))).toBe(
-    '{"provider":"claude","id":"acc-1","status":"ok","windows":[{"kind":"weekly","usedPct":15,"resetsAt":1800259200,"windowSec":604800,"id":""}],' +
+    '{"provider":"claude","id":"acc-1","status":"ok","windows":[{"kind":"weekly","usedPct":15,"resetsAt":1800259200,"windowSec":604800}],' +
       '"key":"claude:acc-1","machines":["local"],"fetchedAt":1800000000,"seenAt":1800000000}',
   );
+  const dir = tempDir();
+  seed(dir);
+  expect(new Store(dbOf(dir), discard).readHistory()?.stored.accounts).toEqual([seedAccount()]);
   expect(hubDBFile('')).toBe('');
   expect(hubDBFile('/x/settings-dev.json').replaceAll('\\', '/')).toMatch(/^\/x\/hub-dev-.+\.db$/);
 });

@@ -55,59 +55,18 @@ const transcriptKind = (kind: string): boolean => !!byId(kind)?.transcript;
  * directory a transcript records. */
 export const validCwd = (s: string): boolean => s.startsWith('/') && Buffer.byteLength(s) <= MAX_CWD && !s.includes('\0');
 
-const utf8 = new TextDecoder('utf-8', { fatal: true });
-
-/** Parses all values per key of a URL query string as Go's url.Query reads it. */
-function goQueryAll(search: string): Map<string, Array<string | null>> {
-  const out = new Map<string, Array<string | null>>();
-  const unescape = (s: string): Uint8Array | undefined => {
-    const bytes: number[] = [];
-    for (let i = 0; i < s.length;) {
-      const cp = s.codePointAt(i)!;
-      const ch = String.fromCodePoint(cp);
-      i += ch.length;
-      if (ch === '+') bytes.push(0x20);
-      else if (ch === '%') {
-        const hex = s.slice(i, i + 2);
-        if (!/^[0-9a-fA-F]{2}$/.test(hex)) return undefined;
-        bytes.push(parseInt(hex, 16));
-        i += 2;
-      } else bytes.push(...Buffer.from(ch, 'utf8'));
-    }
-    return Uint8Array.from(bytes);
-  };
-  for (const part of search.replace(/^\?/, '').split('&')) {
-    if (!part || part.includes(';')) continue;
-    const eq = part.indexOf('=');
-    const k = unescape(eq < 0 ? part : part.slice(0, eq));
-    const v = unescape(eq < 0 ? '' : part.slice(eq + 1));
-    if (!k || !v) continue;
-    let key: string;
-    try {
-      key = utf8.decode(k);
-    } catch {
-      continue;
-    }
-    let value: string | null;
-    try {
-      value = utf8.decode(v);
-    } catch {
-      value = null;
-    }
-    const list = out.get(key);
-    if (list) list.push(value);
-    else out.set(key, [value]);
+/** The parameters of a request's query; null when an escape in it is bad
+ * or makes bytes that are not UTF-8 (which URLSearchParams would read as
+ * U+FFFD: a directory compared with a transcript's must be the bytes the
+ * page sent). */
+export function queryOf(url: string): URLSearchParams | null {
+  const u = new URL(url);
+  try {
+    decodeURIComponent(u.search);
+  } catch {
+    return null;
   }
-  return out;
-}
-
-/** The first value of each name of a query as Go's url.Query reads it:
- * "+" is a space, a pair with a bad escape or a ";" is left out, and a
- * value that is not UTF-8 is null (a string could not hold its bytes). */
-export function goQuery(search: string): Map<string, string | null> {
-  const out = new Map<string, string | null>();
-  for (const [k, vals] of goQueryAll(search)) out.set(k, vals[0]!);
-  return out;
+  return u.searchParams;
 }
 
 /** Parses one `s=<kind>~<session>~<from>[~b]` ref for GET /tail; null if invalid. */
@@ -143,17 +102,9 @@ export const agentsFeature = (o: AgentsOptions = {}) =>
       ctx.onForget((m) => resolveCache.invalidatePrefix(`${m}\0`, { abort: true }));
 
       ctx.machineApi.get('/resolve', async (c) => {
-        const q = goQuery(new URL(c.req.url).search);
-        const value = (name: string): string | null => (q.has(name) ? (q.get(name) as string | null) : '');
-        const [kind, session, cwd] = [value('kind'), value('session'), value('cwd')];
-        if (
-          kind === null ||
-          session === null ||
-          cwd === null ||
-          !transcriptKind(kind) ||
-          !validSessionIdFor(kind, session) ||
-          !validCwd(cwd)
-        )
+        const q = queryOf(c.req.url);
+        const [kind, session, cwd] = ['kind', 'session', 'cwd'].map((name) => q?.get(name) ?? '') as [string, string, string];
+        if (!q || !transcriptKind(kind) || !validSessionIdFor(kind, session) || !validCwd(cwd))
           throw new Fail('bad_request', 400, 'kind: an agent with transcripts; session: its session id; cwd: an absolute directory');
         const m = c.var.machine;
         const key = `${m.id}\0${kind}\0${session}\0${cwd}`;
@@ -182,23 +133,22 @@ export const agentsFeature = (o: AgentsOptions = {}) =>
       });
 
       ctx.machineApi.get('/tail', async (c) => {
-        const all = goQueryAll(new URL(c.req.url).search);
-        const rawRefs = all.get('s') ?? [];
+        const q = queryOf(c.req.url);
+        if (!q) throw new Fail('bad_request', 400, 'the query: a bad escape, or one that is not UTF-8');
+        const rawRefs = q.getAll('s');
         if (rawRefs.length === 0 || rawRefs.length > TranscriptLimits.maxTailRefs) {
           throw new Fail('bad_request', 400, 's: 1..8 transcript refs as <kind>~<session>~<from>[~b]');
         }
         const refs: TranscriptRef[] = [];
         for (const r of rawRefs) {
-          if (r === null) throw new Fail('bad_request', 400, 's: invalid utf-8');
           const parsed = parseTailRef(r);
           if (!parsed) throw new Fail('bad_request', 400, 's: invalid transcript ref');
           refs.push(parsed);
         }
         let waitMs = 0;
-        const waitVals = all.get('wait');
-        if (waitVals && waitVals.length > 0) {
-          const w = waitVals[0];
-          if (w === null || !/^\d+$/.test(w)) throw new Fail('bad_request', 400, 'wait: non-negative integer ms');
+        const w = q.get('wait');
+        if (w !== null) {
+          if (!/^\d+$/.test(w)) throw new Fail('bad_request', 400, 'wait: non-negative integer ms');
           waitMs = Math.min(Number(w), TranscriptLimits.maxTailWaitMs);
         }
 

@@ -96,10 +96,9 @@ test('the machine side: the release recorded, the own executable carried, every 
   expect(await p.embeddedHC('linux', 'amd64')).toBe('c'.repeat(64));
   expect(await p.embeddedHC('linux', 'arm64')).toBeNull();
   const b = await p.machine({ os: 'linux', arch: 'amd64', libc: 'glibc' });
-  if (b.kind !== 'ts') throw new Error('not the TypeScript build');
   expect(b.url).toBe(`https://releases.example/download/v1.2.3/${HUB_BIN}-linux-amd64.tar.gz`);
   const m = await p.machine({ os: 'linux', arch: 'amd64', libc: 'musl' });
-  expect(m.kind === 'ts' && m.url).toBe(`https://releases.example/download/v1.2.3/${HUB_BIN}-linux-amd64-musl.tar.gz`);
+  expect(m.url).toBe(`https://releases.example/download/v1.2.3/${HUB_BIN}-linux-amd64-musl.tar.gz`);
   await expect(p.machine({ os: 'linux', arch: 'riscv64' })).rejects.toThrow(/^platform_unsupported/);
   // A build that records no release has no machine build to give.
   await expect(payloads({ files: mapFiles(new Map()) }).machine({ os: 'linux', arch: 'amd64' })).rejects.toThrow(/^build_unavailable/);

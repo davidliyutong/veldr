@@ -240,6 +240,12 @@
       "when": "terminal"
     },
     {
+      "id": "ai.pushToTalk",
+      "section": "app",
+      "when": "always",
+      "gestures": true
+    },
+    {
       "id": "workspace.switch",
       "section": "workspace",
       "when": "terminal"
@@ -611,6 +617,7 @@
     }
   ],
   "i18n": [
+    "command.ai.pushToTalk",
     "command.app.addMachine",
     "command.app.agentAttention",
     "command.app.commandPalette",
@@ -698,18 +705,23 @@
     "command.workspace.previous",
     "command.workspace.switch",
     "command.workspace.unmute",
+    "settings.ai.commit.format",
+    "settings.ai.commit.format.conventional",
+    "settings.ai.commit.format.custom",
+    "settings.ai.commit.format.oneLine",
+    "settings.ai.commit.format.standard",
+    "settings.ai.commit.historyCommits",
+    "settings.ai.commit.instructions",
+    "settings.ai.commit.language",
+    "settings.ai.commit.maxDiffKiB",
+    "settings.ai.complete.contextTokens",
     "settings.ai.complete.debounceMs",
     "settings.ai.complete.maxTokens",
     "settings.ai.complete.multiline",
     "settings.ai.complete.multiline.always",
     "settings.ai.complete.multiline.auto",
     "settings.ai.complete.multiline.never",
-    "settings.ai.complete.prefixLines",
-    "settings.ai.complete.suffixLines",
     "settings.ai.speech.autoPolish",
-    "settings.ai.speech.pushToTalk",
-    "settings.ai.speech.pushToTalk.off",
-    "settings.ai.speech.pushToTalk.option",
     "settings.ai.translate.defaultLanguage",
     "settings.appearance.colorTheme",
     "settings.appearance.colorTheme.amber",
@@ -820,6 +832,7 @@
     "settings.git.untrackedChanges",
     "settings.git.untrackedChanges.mixed",
     "settings.git.untrackedChanges.separate",
+    "settings.group.aiCommit",
     "settings.group.aiComplete",
     "settings.group.aiPurposes",
     "settings.group.aiSpeech",
@@ -1061,6 +1074,11 @@
         "when": "terminal"
       },
       {
+        "key": "alt",
+        "command": "ai.pushToTalk",
+        "when": "always"
+      },
+      {
         "key": "ctrl+shift+k",
         "command": "workspace.switch",
         "when": "terminal"
@@ -1273,6 +1291,11 @@
         "when": "terminal"
       },
       {
+        "key": "alt",
+        "command": "ai.pushToTalk",
+        "when": "always"
+      },
+      {
         "key": "ctrl+b",
         "command": "pane.leave",
         "when": "editor"
@@ -1303,6 +1326,11 @@
         "key": "cmd+shift+a",
         "command": "app.agentAttention",
         "when": "terminal"
+      },
+      {
+        "key": "alt",
+        "command": "ai.pushToTalk",
+        "when": "always"
       },
       {
         "key": "cmd+p",
@@ -1542,6 +1570,11 @@
         "when": "terminal"
       },
       {
+        "key": "alt",
+        "command": "ai.pushToTalk",
+        "when": "always"
+      },
+      {
         "key": "ctrl+b",
         "command": "pane.leave",
         "when": "editor"
@@ -1572,6 +1605,11 @@
         "key": "ctrl+shift+a",
         "command": "app.agentAttention",
         "when": "terminal"
+      },
+      {
+        "key": "alt",
+        "command": "ai.pushToTalk",
+        "when": "always"
       },
       {
         "key": "ctrl+shift+k",
@@ -1776,6 +1814,11 @@
         "when": "terminal"
       },
       {
+        "key": "alt",
+        "command": "ai.pushToTalk",
+        "when": "always"
+      },
+      {
         "key": "ctrl+b",
         "command": "pane.leave",
         "when": "editor"
@@ -1788,13 +1831,16 @@
     ]
   },
   "settingOwners": {
+    "ai.commit.format": "backend",
+    "ai.commit.historyCommits": "backend",
+    "ai.commit.instructions": "backend",
+    "ai.commit.language": "backend",
+    "ai.commit.maxDiffKiB": "backend",
+    "ai.complete.contextTokens": "ui",
     "ai.complete.debounceMs": "ui",
     "ai.complete.maxTokens": "backend",
     "ai.complete.multiline": "ui",
-    "ai.complete.prefixLines": "ui",
-    "ai.complete.suffixLines": "ui",
     "ai.speech.autoPolish": "ui",
-    "ai.speech.pushToTalk": "ui",
     "ai.translate.defaultLanguage": "ui",
     "appearance.colorTheme": "ui",
     "appearance.language": "ui",
@@ -1957,13 +2003,16 @@
     "window.zoom": "ui"
   },
   "settings": {
+    "ai.commit.format": "standard",
+    "ai.commit.historyCommits": 0,
+    "ai.commit.instructions": "",
+    "ai.commit.language": "",
+    "ai.commit.maxDiffKiB": 64,
+    "ai.complete.contextTokens": 1024,
     "ai.complete.debounceMs": 300,
     "ai.complete.maxTokens": 64,
     "ai.complete.multiline": "auto",
-    "ai.complete.prefixLines": 40,
-    "ai.complete.suffixLines": 15,
     "ai.speech.autoPolish": false,
-    "ai.speech.pushToTalk": "option",
     "ai.translate.defaultLanguage": "",
     "appearance.colorTheme": "blue",
     "appearance.language": "auto",

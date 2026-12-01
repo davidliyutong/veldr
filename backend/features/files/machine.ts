@@ -2,19 +2,21 @@
 // protocol.ts): the changes the explorer makes (new files and folders,
 // rename and move without replacing anything, copies, the trash, permanent
 // removal, saving an editor's text with a check that nobody changed the
-// file since it was loaded, uploads), the stat of the directories it shows
-// and showing a path in the system's file manager. Every path goes through
+// file since it was loaded, uploads), the stat of the directories it shows,
+// what a selection holds (Properties, machine/usage.ts) and showing a path
+// in the system's file manager. Every path goes through
 // the agent's expansion, and nothing touches the root, the home directory
 // or what holds it, or the agent's data directory (machine/guard.ts).
 import { closeSync, lstatSync, mkdirSync, openSync, statSync, type Stats } from 'node:fs';
 import { rm, stat as statAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
+import { Pending } from '#shared/lib/wait.ts';
 import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { refusal } from '#machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream } from '#machine/feature.ts';
 import { renameNoReplace } from '#machine/sys/fs.ts';
-import { MAX_UPLOAD, MAX_WRITE, filesProtocol, type Entry, type FindResult, type Result } from './protocol.ts';
+import { MAX_UPLOAD, MAX_WRITE, filesProtocol, type Entry, type FindResult, type Result, type Usage } from './protocol.ts';
 import { Guard, codeOf, errCode, holds, within } from './machine/guard.ts';
 import { Revealer, revealCommand } from './machine/reveal.ts';
 import {
@@ -35,6 +37,7 @@ import { Stater } from './machine/stat.ts';
 import { findFiles, type FindOptions } from './machine/find.ts';
 import { trash } from './machine/trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './machine/tree.ts';
+import { measure, type UsageOptions } from './machine/usage.ts';
 
 const { basename, dirname, extname, join } = posix;
 
@@ -62,25 +65,35 @@ export interface FilesOptions {
   dataHome?: string;
   /** How long a broken-off upload's staged file is kept. */
   stagingRetentionMs?: number;
-  /** How many files.find walks run at once, and how long extras wait for a slot. */
+  /** How many files.find walks run at once, each until the calls it
+   * started returned, and how long extras wait for a slot. */
   maxFinding?: number;
   findSlotWaitMs?: number;
   /** Override files.find implementation (tests). */
   find?: (o: FindOptions) => Promise<FindResult>;
+  /** How many files.usage walks run at once (Properties), each until the
+   * calls it started returned. */
+  maxMeasuring?: number;
+  /** Override files.usage implementation (tests). */
+  measure?: (o: UsageOptions) => Promise<Usage>;
 }
 
-/** Bounds concurrent files.find walks on one machine node. */
+/** Bounds concurrent walks (files.find, files.usage) on one machine node. */
 class FindGate {
   private active = 0;
   private readonly waiting: Array<() => void> = [];
   private readonly max: number;
+  private readonly what: string;
+  private readonly many: string;
 
-  constructor(max: number) {
+  constructor(max: number, what = 'file search', many = 'file searches') {
     this.max = Math.max(1, max);
+    this.what = what;
+    this.many = many;
   }
 
   async take(waitMs: number, signal: AbortSignal): Promise<() => void> {
-    if (signal.aborted) throw new Fail('cancelled', 400, 'file search cancelled');
+    if (signal.aborted) throw new Fail('cancelled', 400, `${this.what} cancelled`);
     const release = () => {
       const next = this.waiting.shift();
       if (next) next();
@@ -103,12 +116,12 @@ class FindGate {
       const t = setTimeout(() => {
         leave();
         signal.removeEventListener('abort', cancel);
-        reject(new Fail('busy', 429, `${this.max} file searches are in progress`));
+        reject(new Fail('busy', 429, `${this.max} ${this.many} are in progress`));
       }, waitMs);
       const cancel = () => {
         clearTimeout(t);
         leave();
-        reject(new Fail('cancelled', 400, 'file search cancelled'));
+        reject(new Fail('cancelled', 400, `${this.what} cancelled`));
       };
       this.waiting.push(grant);
       signal.addEventListener('abort', cancel, { once: true });
@@ -137,6 +150,8 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const findGate = new FindGate(o.maxFinding ?? 4);
     const findWaitMs = o.findSlotWaitMs ?? 3_000;
     const runFind = o.find ?? findFiles;
+    const usageGate = new FindGate(o.maxMeasuring ?? 2, 'folder measurement', 'folder measurements');
+    const runMeasure = o.measure ?? measure;
     const guardOf = (ctx: ActionContext) => new Guard({ home: ctx.home, base: ctx.base, expand: ctx.expand });
 
     /** Runs f on every path: the paths it made, and the codes of those it
@@ -197,6 +212,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
 
         find: async (p, ctx) => {
           const release = await findGate.take(findWaitMs, ctx.signal);
+          const pending = new Pending();
           try {
             return await runFind({
               dir: ctx.expand(p.dir),
@@ -207,9 +223,34 @@ export const filesMachine = (o: FilesOptions = {}) =>
               hidden: p.hidden,
               exclude: p.exclude,
               signal: ctx.signal,
+              pending,
             });
           } finally {
-            release();
+            // As a Properties walk's: its place is free once its calls
+            // returned (machine/find.ts).
+            void pending.idle().then(release);
+          }
+        },
+
+        usage: async (p, ctx) => {
+          // Read-only, as the stat and find are: every path goes through the
+          // guard's expansion (no refusal of the home directory or the root,
+          // which a stat answers too); what is below is walked on the
+          // machine, bounded (machine/usage.ts).
+          const g = guardOf(ctx);
+          const paths = p.paths.map((x) => g.expand(x));
+          const release = await usageGate.take(findWaitMs, ctx.signal);
+          const pending = new Pending();
+          try {
+            const r = await runMeasure({ paths, signal: ctx.signal, pending });
+            // Nobody waits for it anymore: no answer to write.
+            if (ctx.signal.aborted) throw new Fail('cancelled', 400, 'folder measurement cancelled');
+            return r;
+          } finally {
+            // A call a dead mount does not answer holds its thread after the
+            // walk answered: its place is free once its calls returned, so
+            // the threads walks hold stay bounded.
+            void pending.idle().then(release);
           }
         },
 

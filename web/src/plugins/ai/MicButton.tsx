@@ -4,7 +4,10 @@
 // the same for the editors' "Dictate" action.
 import { Mic, Pause } from 'lucide-react';
 import { t } from '../../i18n';
+import { useKeys } from '../../keybindings';
+import { withKey } from '../../keymap';
 import { useDictation, type DictationTargetInfo } from './dictation';
+import { PUSH_TO_TALK } from './pushToTalk';
 
 const isLive = (phase: string) => phase === 'connecting' || phase === 'listening';
 
@@ -29,6 +32,7 @@ export interface MicButtonProps {
 export function MicButton({ target, kind, id, className = 'ghost sm icon', disabled, tabIndex }: MicButtonProps) {
   const flushing = useDictation((s) => s.flushing);
   const recording = useDictation((s) => isLive(s.phase) && s.target?.kind === kind && s.target.id === id);
+  const startHint = useKeys(() => withKey(t('ai.speech.startHint'), PUSH_TO_TALK));
   return (
     <button
       type="button"
@@ -37,7 +41,7 @@ export function MicButton({ target, kind, id, className = 'ghost sm icon', disab
       tabIndex={tabIndex}
       aria-pressed={recording}
       aria-label={recording ? t('ai.speech.pause') : t('ai.speech.start')}
-      title={recording ? t('ai.speech.pause') : t('ai.speech.startHint')}
+      title={recording ? t('ai.speech.pause') : startHint}
       onClick={() => toggleDictation(target())}
     >
       {recording ? <Pause aria-hidden /> : <Mic aria-hidden />}

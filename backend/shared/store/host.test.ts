@@ -282,10 +282,9 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     }
   });
 
-  // removeUnheld takes SQLite's own exclusive lock of the database (Go
-  // takes it with fcntl): a database another process holds stays, whether
-  // its connection is idle or writing; one nobody holds goes with its
-  // journal files.
+  // removeUnheld takes SQLite's own exclusive lock of the database: a
+  // database another process holds stays, whether its connection is idle
+  // or writing; one nobody holds goes with its journal files.
   describe('removeUnheld', () => {
     const yes = () => true;
 
@@ -334,8 +333,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     });
 
     // SQLite counts its own connections' locks: a database this process
-    // has open, also with open rather than openShared, stays (Go's fcntl
-    // lock does not conflict with its own process's).
+    // has open, also with open rather than openShared, stays.
     test('held in this process', () => {
       const p = join(temp(), 'machine-x.db');
       const db: DB = open(p, { migrations: ['CREATE TABLE t (n INTEGER)'] });

@@ -2,7 +2,6 @@
 // (src/detect): by the process's name or argv[0], looked up in a table of
 // names and aliases; a shell or a script runtime counts as the agent of
 // the script it runs, unless it runs code given inline.
-import { toLower, trimSpace } from '#shared/lib/gostrings.ts';
 
 /** Executable names (lower case, without .exe, .cmd, .js and the like) and
  * the agent they run. */
@@ -77,7 +76,10 @@ const PACKAGES: ReadonlyArray<{ suffix: string[]; agent: string }> = [
 /** A name as herdr looks it up: its last path component, lower case,
  * without a Windows or script extension. */
 function normalize(name: string): string {
-  name = toLower(trimSpace(name)).replace(/[/\\]+$/, '');
+  name = name
+    .trim()
+    .toLowerCase()
+    .replace(/[/\\]+$/, '');
   name = name.slice(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
   for (const ext of ['.exe', '.cmd', '.bat', '.ps1', '.js']) if (name.endsWith(ext)) return name.slice(0, -ext.length);
   return name;
@@ -162,7 +164,7 @@ function pathAgent(p: string): string {
   const parts = p
     .split(/[/\\]/)
     .filter((x) => x !== '')
-    .map(toLower);
+    .map((x) => x.toLowerCase());
   for (const k of PACKAGES) {
     if (parts.length < k.suffix.length) continue;
     const tail = parts.slice(parts.length - k.suffix.length);

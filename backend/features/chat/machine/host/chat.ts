@@ -161,7 +161,7 @@ export function fullMode(config: readonly chat.ConfigOption[] | undefined, mode:
   if (mode === chat.Mode.Full) return true;
   for (const o of config ?? []) {
     if (o.category !== chat.Category.Mode) continue;
-    if ((o.options ?? []).some((v) => v.value === mode && v.full)) return true;
+    if (o.options.some((v) => v.value === mode && v.full)) return true;
   }
   return false;
 }
@@ -171,9 +171,9 @@ export function fullMode(config: readonly chat.ConfigOption[] | undefined, mode:
  * the default mode, or the first of its values that gives no full access;
  * "" when it has none. */
 export function safeMode(o: chat.ConfigOption, prev: string, want: string): string {
-  const ok = (v: string) => v !== '' && v !== chat.Mode.Full && (o.options ?? []).some((x) => x.value === v && !x.full);
+  const ok = (v: string) => v !== '' && v !== chat.Mode.Full && o.options.some((x) => x.value === v && !x.full);
   for (const v of [prev, want, chat.Mode.Default, 'ask']) if (ok(v)) return v;
-  for (const x of o.options ?? []) if (ok(x.value)) return x.value;
+  for (const x of o.options) if (ok(x.value)) return x.value;
   return '';
 }
 
@@ -507,7 +507,7 @@ export class Chat {
         ...(m.description ? { description: m.description } : {}),
       }));
       if (opt.currentValue && !values.some((v) => v.value === opt.currentValue)) {
-        const cur = (opt.options ?? []).find((v) => v.value === opt.currentValue);
+        const cur = opt.options.find((v) => v.value === opt.currentValue);
         values.unshift(cur ?? { value: opt.currentValue, name: opt.currentValue });
       }
       return { ...opt, options: values };
@@ -1676,7 +1676,7 @@ export class Chat {
   async setConfig(id: string, value: string): Promise<chat.ChatError | undefined> {
     if (this.deleted) return perr(chat.Code.UnknownChat, 'no such chat');
     const cached = (this.r.chat.config ?? []).find((x) => x.id === id);
-    const cachedVal = (cached?.options ?? []).find((x) => x.value === value);
+    const cachedVal = cached?.options.find((x) => x.value === value);
     if (
       cached &&
       cachedVal &&
@@ -1696,7 +1696,7 @@ export class Chat {
     }
     const o = (this.r.chat.config ?? []).find((x) => x.id === id);
     if (!o) return perr(chat.Code.BadRequest, 'no such configuration option');
-    const v = (o.options ?? []).find((x) => x.value === value);
+    const v = o.options.find((x) => x.value === value);
     if (!v) return perr(chat.Code.BadRequest, 'not a value of the option');
     if ((v.full || (o.category === chat.Category.Mode && value === chat.Mode.Full)) && !this.h.settings().allowFull)
       return perr(chat.Code.NotAllowed, 'full access is not allowed on this machine');

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { Machine } from '#kernel/machines/machine.ts';
-import { buildUnifiedDiff, collectStagedDiff, truncateUtf8 } from './commit.ts';
+import { buildUnifiedDiff, collectRecentSubjects, collectStagedDiff, truncateUtf8 } from './commit.ts';
 
 describe('buildUnifiedDiff & truncateUtf8', () => {
   test('emits unified hunks with context lines', () => {
@@ -198,5 +198,68 @@ describe('collectStagedDiff', () => {
       code: 'nothing_staged',
       status: 400,
     });
+  });
+});
+
+describe('collectRecentSubjects', () => {
+  const commit = (subject: string, parents = ['p']) => ({ hash: 'h', parents, author: 'a', email: 'e', date: 1, subject });
+
+  test("reads HEAD's log and keeps the newest subjects, merges left out and long ones cut", async () => {
+    const called: Array<{ action: string; params: Record<string, unknown> }> = [];
+    const ctx = {
+      call: async (_m: Machine, _proto: unknown, action: string, params: Record<string, unknown>) => {
+        called.push({ action, params });
+        return {
+          more: false,
+          commits: [
+            commit('feat(git): remember the fold'),
+            commit("Merge branch 'dev'", ['p1', 'p2']),
+            commit('   '),
+            commit('fix: ' + 'x'.repeat(300)),
+            commit('docs: one more'),
+          ],
+        };
+      },
+    } as never;
+    const got = await collectRecentSubjects(ctx, {} as Machine, '/repo', 2, new AbortController().signal);
+    expect(called).toEqual([{ action: 'log', params: { repo: '/repo', branches: ['HEAD'], limit: 4 } }]);
+    expect(got).toHaveLength(2);
+    expect(got[0]).toBe('feat(git): remember the fold');
+    expect(got[1]).toBe('fix: ' + 'x'.repeat(195) + '…');
+  });
+
+  test('asks nothing when off, and gives none when the log fails (no commit yet); an abort is thrown', async () => {
+    let calls = 0;
+    const failing = {
+      call: async () => {
+        calls++;
+        throw Object.assign(new Error('"HEAD" is not a commit'), { code: 'bad_ref' });
+      },
+    } as never;
+    expect(await collectRecentSubjects(failing, {} as Machine, '/repo', 0, new AbortController().signal)).toEqual([]);
+    expect(calls).toBe(0);
+    expect(await collectRecentSubjects(failing, {} as Machine, '/repo', 5, new AbortController().signal)).toEqual([]);
+    expect(calls).toBe(1);
+    const ac = new AbortController();
+    ac.abort();
+    await expect(collectRecentSubjects(failing, {} as Machine, '/repo', 5, ac.signal)).rejects.toThrow();
+  });
+
+  test('the staged diff sent follows the limit it is given', async () => {
+    const big = Array.from({ length: 400 }, (_, i) => `line ${i} ${'y'.repeat(40)}`).join('\n');
+    const ctx = {
+      call: async (_m: Machine, _proto: unknown, action: string, params: Record<string, unknown>) => {
+        if (action === 'status') return { branch: 'main', ahead: 0, behind: 0, files: [{ path: 'a.ts', x: 'M', y: '.', kind: 'changed' }] };
+        if (action === 'diffStat') return { worktree: null, staged: { 'a.ts': [400, 400] } };
+        const text = params.source === 'head' ? big : big.replaceAll('line', 'LINE');
+        return { exists: true, text, size: text.length };
+      },
+    } as never;
+    const small = await collectStagedDiff(ctx, {} as Machine, '/repo', new AbortController().signal, { maxDiffBytes: 4 << 10 });
+    expect(Buffer.byteLength(small.diff)).toBeLessThanOrEqual(4 << 10);
+    expect(small.truncated).toBe(true);
+    const whole = await collectStagedDiff(ctx, {} as Machine, '/repo', new AbortController().signal, { maxDiffBytes: 256 << 10 });
+    expect(whole.truncated).toBe(false);
+    expect(whole.diff).toContain('+LINE 399');
   });
 });

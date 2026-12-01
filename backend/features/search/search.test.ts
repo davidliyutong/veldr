@@ -1,13 +1,13 @@
 // Project Search's route: a read, also a viewer's; its parameters,
 // checked before the machine is asked; what reaches a machine (a fake of
-// the Go agent's plugin op) and passes back; its time limit.
+// the node's plugin op) and passes back; its time limit.
 import { afterEach, expect, test } from 'bun:test';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Level } from '#kernel/access/index.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { MAX_BODY, problem, searchFeature, type SearchOptions } from './hub.ts';
-import { MAX_GLOBS, MAX_QUERY } from './protocol.ts';
+import { MAX_GLOBS, MAX_QUERY, searchProtocol } from './protocol.ts';
 
 const ON = { 'plugins.search.enabled': true };
 const offlineHub = (level: Level = 'admin') =>
@@ -113,6 +113,14 @@ test('through the machine', async () => {
     { dir: '~/p', query: 'ab', caseSensitive: true },
     { dir: '~', query: 'bad(', regex: true, maxResults: 10 },
   ]);
+});
+
+// A node of v0.7 or earlier sends null for a line without ranges in its
+// preview: the page gets an empty list.
+test('ranges are a list', () => {
+  const match = { line: 1, col: 1, preview: 'x', ranges: null };
+  const r = searchProtocol.actions.search.result.parse({ engine: 'rg', dir: '/', files: [{ path: 'a', matches: [match] }], matchCount: 1 });
+  expect(r.files[0].matches[0].ranges).toEqual([]);
 });
 
 // A search the machine does not answer in time is a 504; the machine's

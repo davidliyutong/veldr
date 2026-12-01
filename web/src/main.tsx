@@ -22,6 +22,7 @@ import { refuseStrayFileDrops } from './drop';
 import { useFrames } from './codeFrames';
 import { actions } from './actions';
 import { guardImeKeys } from './ime';
+import { containSelections } from './selectionScope';
 import { startBootstrap } from './bootstrap';
 import { initLongTaskObserver, pageUsage, renderMetrics, resetPerfMetrics, startFrameCollector } from './perf';
 
@@ -47,6 +48,7 @@ initLongTaskObserver();
 initAppearance();
 refuseStrayFileDrops();
 guardImeKeys();
+containSelections();
 // A browser window showing one program window (see gui/), or a detached tab
 // window showing only the tab's core panes (see detachedWindow.ts).
 const guiPage = parseGuiPath(location.pathname);

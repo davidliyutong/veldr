@@ -6,7 +6,7 @@
 // other hosts left go with pruneHostFiles.
 import * as fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import * as hostid from '#shared/host/hostid.ts';
 import { owned, sameFile } from './owner.ts';
 import { pools } from './shared.ts';
@@ -27,16 +27,9 @@ export const thisHost = (): string => hostid.key();
 /** The key of host name h with machine id id ("" for none). */
 export const hostKey = (h: string, id: hostid.MachineID): string => hostid.keyOf(h, id);
 
-/** The extension of name as Go's filepath.Ext has it: from its last dot
- * (".db" of "machine.db", "" of "chat"). */
-function ext(name: string): string {
-  const i = name.lastIndexOf('.');
-  return i >= 0 ? name.slice(i) : '';
-}
-
 /** name with host before its extension. */
 export function hostFileName(name: string, host: string): string {
-  const e = ext(name);
+  const e = extname(name);
   return name.slice(0, name.length - e.length) + '-' + host + e;
 }
 
@@ -91,7 +84,7 @@ export function pruneHostFiles(dir: string, name: string, retention = HOST_FILE_
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw e;
   }
-  const e = ext(name);
+  const e = extname(name);
   const stem = name.slice(0, name.length - e.length) + '-';
   const mine = hostFileName(name, thisHost());
   const otherInstances = instancesBeside(names, name);
@@ -205,14 +198,12 @@ export function removeFiles(p: string): void {
  * suffixes) that were not there before the lock was taken: SQLite's
  * connection that holds it creates the write-ahead log, just modified.
  *
- * Go takes that lock itself: a POSIX write lock (fcntl F_SETLK) on SQLite's
- * lock bytes (512 bytes from 1 GiB), which conflicts with the shared lock
- * every connection holds. Node cannot call fcntl, so SQLite takes it here:
- * a connection of its own that does not wait (timeout 0), in exclusive
- * locking mode, begins an exclusive transaction. Exclusive locking mode
- * matters: for a database in write-ahead logging BEGIN EXCLUSIVE alone
- * takes the log's write lock only, which an idle connection elsewhere does
- * not hold; in exclusive locking mode the first read takes the exclusive
+ * SQLite takes that lock: a connection of its own that does not wait
+ * (timeout 0), in exclusive locking mode, begins an exclusive transaction.
+ * Exclusive locking mode matters: for a database in write-ahead logging
+ * BEGIN EXCLUSIVE alone takes the log's write lock only, which an idle
+ * connection elsewhere does not hold; in exclusive locking mode the first
+ * read takes the exclusive
  * lock of the database file itself (instead of using the -shm file), which
  * fails while any connection anywhere holds its shared lock, also an idle
  * one, and in this process too (SQLite counts its own connections' locks).

@@ -13,6 +13,7 @@ import * as L from '../../term/layout';
 import { createEditor, type CodeEditor, type Monaco } from '../monaco';
 import { saveHandlers } from '../saveKey';
 import { keepScratch, saveScratch, SCRATCH_KIND, scratchText } from './scratch';
+import { CursorStatus } from './CursorStatus';
 
 /** How long typing pauses before the text is kept. */
 const KEEP_MS = 300;
@@ -31,6 +32,8 @@ export function ScratchPane({ m, pane, view, focused, shown = true }: PaneViewPr
   const root = useRef<HTMLDivElement>(null);
   const ed = useRef<{ editor: CodeEditor; monaco: Monaco }>(undefined);
   const [wrap, setWrap] = useState(true);
+  /** Bumped when Monaco attaches (the cursor status follows it). */
+  const [editorTick, setEditorTick] = useState(0);
   const [empty, setEmpty] = useState(() => !scratchText(m, id));
   const viewOnly = useStore((s) => s.viewOnly);
   const focusedRef = useRef(focused && shown);
@@ -64,6 +67,7 @@ export function ScratchPane({ m, pane, view, focused, shown = true }: PaneViewPr
       const model = monaco.editor.createModel(scratchText(m, id), 'markdown');
       editor.setModel(model);
       ed.current = created;
+      setEditorTick((n) => n + 1);
       const keep = () => {
         clearTimeout(timer);
         timer = undefined;
@@ -155,6 +159,7 @@ export function ScratchPane({ m, pane, view, focused, shown = true }: PaneViewPr
       <div className="files-editor-body">
         <div ref={host} className="files-editor-host" />
       </div>
+      <CursorStatus ed={ed} active tick={editorTick} />
     </div>
   );
 }

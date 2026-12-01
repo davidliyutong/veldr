@@ -168,7 +168,7 @@ function replace(r: Terminal, t: Terminal): void {
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-/** A foreground of an event's data, as Go decoded it: null when it is none. */
+/** A foreground of an event's data: null when it is none (or has no pid). */
 function foregroundOf(v: unknown): Foreground | null {
   if (!isObj(v) || typeof v.pid !== 'number') return null;
   return {

@@ -37,6 +37,7 @@ import { transfersPlugin } from './transfers';
 import { guiPlugin } from './gui';
 import { vscodePlugin } from './vscode';
 import { agentsPlugin } from './agents';
+import { dictationAvailable } from './ai/available';
 import { browserMessage } from './browser/api';
 import { resolveApp, useBrowserTabIndicator, WEBAPPS_PAGE } from './browser/webApps';
 import { vaultMessage } from './vault/api';
@@ -300,7 +301,11 @@ const aiPlugin = lazyPlugin(
     title: 'ai.title',
     description: 'ai.description',
     icon: Sparkles,
-    settings: { section: 'ai', hasLayout: true, controlKeys: ['ai.translate.defaultLanguage'] },
+    settings: { section: 'ai', hasLayout: true, controlKeys: ['ai.translate.defaultLanguage', 'ai.commit.language'] },
+    statusWidgets: [{ id: 'ai.translate', title: 'ai.translate.statusWidget' }],
+    // Push-to-talk's command (plugins/ai/index.ts): a chord or a key a
+    // browser pane forwards runs it, before the plugin loads too.
+    commands: { 'ai.pushToTalk': { enabled: dictationAvailable } },
     hasBackgroundStatus: true,
     receivesMessages: true,
   },

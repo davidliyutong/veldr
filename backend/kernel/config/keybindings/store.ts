@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { ConfigFail, detailed, saveFailed } from '../fail.ts';
 import { insertValue, parseText, removeValue, UserFile } from '../jsonc.ts';
 import { COMMANDS, PLATFORMS, WHENS, type Command, type Platform, type When } from './commands.ts';
-import { normalize } from './keys.ts';
+import { gestureOf, normalize } from './keys.ts';
 
 /** A binding: a user's rule, or one in effect. */
 export interface Rule {
@@ -20,8 +20,9 @@ export interface Rule {
 }
 
 /** Something wrong in the user's file: an entry that is not a valid rule
- * ("invalid"), a command no version of the hub has ("unknown"), or a file
- * that is not a JSON array ("parse", index -1). */
+ * ("invalid"), a command no version of the hub has ("unknown"), a modifier
+ * gesture for a command not held down ("gesture"), or a file that is not a
+ * JSON array ("parse", index -1). */
 export interface Problem {
   index: number;
   code: string;
@@ -41,6 +42,8 @@ export interface CommandJSON {
   id: string;
   section: string;
   when: When;
+  /** Its keys may be modifier gestures (Command.gestures). */
+  gestures?: true;
 }
 
 /** The user's rules and what follows from them on every platform: what the
@@ -124,7 +127,8 @@ export function conflicts(effective: readonly Rule[]): Conflict[] {
       false,
       rules.flatMap((a, i) => rules.slice(i + 1).flatMap((b) => (a.command !== b.command && overlaps(a.when, b.when) ? [a, b] : []))),
     );
-    if (k.includes(' ')) continue;
+    // A modifier held starts no tap of it twice: gestures are no chords.
+    if (k.includes(' ') || gestureOf(k)) continue;
     // A single stroke that starts chords shadows them where both apply.
     const chords = keys.filter((other) => other.startsWith(k + ' ')).flatMap((other) => byKey.get(other)!);
     add(
@@ -176,6 +180,7 @@ export class Keybindings {
           throw new Error(`keybindings: ${c.id}: default ${JSON.stringify(d.key)}: ${(e as Error).message}`);
         }
         if (canonical !== d.key) throw new Error(`keybindings: ${c.id}: default ${JSON.stringify(d.key)} is not canonical (${canonical})`);
+        if (gestureOf(d.key) && !c.gestures) throw new Error(`keybindings: ${c.id}: default ${JSON.stringify(d.key)} is a gesture`);
       }
       byId.set(c.id, c);
     }
@@ -229,11 +234,13 @@ export class Keybindings {
   setUser(user: readonly unknown[]): void {
     if (user.length > MAX_RULES) throw detailed('invalid', 400, `invalid keybindings: more than ${MAX_RULES} rules`);
     user.forEach((raw, i) => {
+      let r: Rule;
       try {
-        parseRule(raw);
+        r = parseRule(raw);
       } catch (e) {
         throw detailed('invalid', 400, `invalid keybindings: rule ${i + 1}: ${(e as Error).message}`);
       }
+      if (this.#gestureRefused(r)) throw detailed('invalid', 400, `invalid keybindings: rule ${i + 1}: ${r.command} takes no gesture`);
     });
     // A copy as JSON has it (the file's entries are JSON values).
     const next = JSON.parse(JSON.stringify(user)) as unknown[];
@@ -269,7 +276,14 @@ export class Keybindings {
 
   /** The commands for the API. */
   commands(): CommandJSON[] {
-    return this.#commands.map((c) => ({ id: c.id, section: c.section, when: c.when }));
+    return this.#commands.map((c) => ({ id: c.id, section: c.section, when: c.when, ...(c.gestures && { gestures: true as const }) }));
+  }
+
+  /** Whether a rule binds a modifier gesture to a command this version has
+   * that is not held down (removing one is always allowed). */
+  #gestureRefused(r: Rule): boolean {
+    const c = this.#byId.get(r.command);
+    return !!c && !c.gestures && !!gestureOf(r.key);
   }
 
   /** The default bindings on a platform, in command order. */
@@ -347,6 +361,7 @@ export class Keybindings {
         return;
       }
       if (!this.#byId.has(r.command.replace(/^-/, ''))) problems.push({ index, code: 'unknown', detail: r.command });
+      else if (this.#gestureRefused(r)) problems.push({ index, code: 'gesture', detail: `${r.command}: ${r.key}` });
       else rules.push(r);
     });
     this.#text = text;

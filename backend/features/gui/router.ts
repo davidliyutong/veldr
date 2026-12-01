@@ -157,6 +157,7 @@ export class Router {
         // This hub controls the windows, or views them while another
         // does: every viewer is told.
         this.viewOnly = !ev.control;
+        text = roleEvent(ev.control);
         changed = true;
         targets = this.allViewers();
         break;

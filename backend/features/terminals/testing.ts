@@ -16,6 +16,7 @@ import {
   writeLine,
   type Header,
   type HCStatus,
+  type Info,
   type PrivacyStatus,
   type Reply,
   type TermEnvStageParams,
@@ -26,7 +27,7 @@ import { channelPair, type Channel } from '#kernel/channel.ts';
 import type { Dialer } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, running, sshSpec, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import { agentDialer, running, sshSpec, testHub, testMachines, waitFor, TEST_INFO, type FakeAgent, type TestHub } from '#kernel/testing.ts';
 import type { Grant, Level } from '#kernel/access/index.ts';
 import type { Backend } from './backend.ts';
 import { terminalsFeature, type TerminalsFeature, type TerminalsOptions } from './hub.ts';
@@ -515,6 +516,8 @@ export interface RigOptions {
   options?: TerminalsOptions;
   /** Prepares the agent before the machine connects. */
   sim?: (s: AgentSim) => void;
+  /** What the agents' hello says besides TEST_INFO. */
+  info?: Partial<Info>;
 }
 
 export interface Rig {
@@ -529,6 +532,9 @@ export interface Rig {
   ws: object[];
   /** A client, of user when given. */
   client(user?: string): Promise<TestClient>;
+  /** The agent of machine id the hub is connected to now, which opens
+   * streams towards the hub. */
+  agent(id?: string): FakeAgent;
   backend(): Backend;
   stop(): Promise<void>;
 }
@@ -540,7 +546,9 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const sims = new Map(ids.map((id) => [id, new AgentSim()]));
   const sim = sims.get(ids[0])!;
   o.sim?.(sim);
-  const dialers = new Map(ids.map((id) => [id, agentDialer({ ssh: o.ssh, serve: (h, conn) => sims.get(id)!.serve(h, conn) })]));
+  const dialers = new Map(
+    ids.map((id) => [id, agentDialer({ ssh: o.ssh, info: { ...TEST_INFO, ...o.info }, serve: (h, conn) => sims.get(id)!.serve(h, conn) })]),
+  );
   const dial: Dialer = (spec, signal, progress) => dialers.get(spec.id)!(spec, signal, progress);
   const machines = testMachines(
     ids.map((id) => sshSpec(id)),
@@ -571,6 +579,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       clients.push(c);
       return c;
     },
+    agent: (id = ids[0]) => dialers.get(id)!.agents.at(-1)!,
     backend: () => feature.existing('x')!,
     async stop() {
       for (const c of clients) if (!c.ended) c.close();

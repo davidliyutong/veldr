@@ -45,9 +45,12 @@ export function parseInt10(s: string): number | null {
 /** The fields of s split on white space. */
 export const fields = (s: string): string[] => s.split(/\s+/).filter(Boolean);
 
-/** s cut to at most max bytes of UTF-8 (a character cut in two becomes
- * U+FFFD, as Go's encoding of the cut bytes did). */
+/** s cut to at most max bytes of UTF-8, before a character that would be
+ * cut in two. */
 export function truncateBytes(s: string, max: number): string {
   const b = Buffer.from(s, 'utf8');
-  return b.length <= max ? s : b.subarray(0, max).toString('utf8');
+  if (b.length <= max) return s;
+  let n = max;
+  while (n > 0 && (b[n] & 0xc0) === 0x80) n--; // a continuation byte
+  return b.subarray(0, n).toString('utf8');
 }

@@ -11,6 +11,7 @@ import { createPortal } from 'react-dom';
 import { Database, Sparkles, Square, X } from 'lucide-react';
 import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
+import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
 import { gitApi, type Blob } from '../git/api';
 import { openDiff } from '../git/ops';
@@ -367,7 +368,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
             <X size={15} />
           </button>
         </div>
-        <div className="ai-overlay-body">
+        <div className="ai-overlay-body" {...selectScope}>
           {batch.running && (
             <div className="muted small">{t('ai.review.batchProgress', { done: batch.doneFiles, total: batch.totalFiles })}</div>
           )}

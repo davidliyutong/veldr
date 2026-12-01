@@ -291,7 +291,7 @@ export const aiApi = {
     answer<TextRunResponse>(await fetch('/api/p/ai/run', postInit({ task: 'explain', ...params }, signal)), fail),
 
   runTranslate: async (
-    params: { text: string; targetLanguage: string; sourceHint?: 'code_comment' | 'chat_message' | 'text' },
+    params: { text: string; targetLanguage: string; sourceHint?: 'code_comment' | 'chat_message' | 'text'; codeLanguage?: string },
     signal?: AbortSignal,
   ): Promise<TextRunResponse> =>
     answer<TextRunResponse>(await fetch('/api/p/ai/run', postInit({ task: 'translate', ...params }, signal)), fail),

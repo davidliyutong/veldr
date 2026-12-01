@@ -1,16 +1,15 @@
-// What a window may have on its way to its viewers (the Go agent's
-// guiframes.go flow): frames until their bytes reach the window's budget,
-// at most MAX_INFLIGHT. The budget is what the connection delivers (the
-// highest rate acknowledgements showed lately) in the shortest round trip
-// seen (frame captured to drawn in the fastest viewer, which acknowledges
-// it) plus a queue of the shorter of that round trip and QUEUE_DELAY or a
-// quarter of it, whichever is longer: up to twice the round trip's worth on
-// fast links, whose round trips vary a lot relative to the shortest, and
-// about a quarter more on slow ones, where the queue would add most of the
-// delay. The budget keeps a queue, so round trips measured while sending
-// are longer than the shortest: when none came within RTT_PROBE, one frame
-// at a time is sent until one is drawn, which measures it again (as BBR's
-// ProbeRTT does). Times are milliseconds.
+// What a window may have on its way to its viewers: frames until their
+// bytes reach the window's budget, at most MAX_INFLIGHT. The budget is what
+// the connection delivers (the highest rate acknowledgements showed lately)
+// in the shortest round trip seen (frame captured to drawn in the fastest
+// viewer, which acknowledges it) plus a queue of the shorter of that round
+// trip and QUEUE_DELAY or a quarter of it, whichever is longer: up to twice
+// the round trip's worth on fast links, whose round trips vary a lot
+// relative to the shortest, and about a quarter more on slow ones, where
+// the queue would add most of the delay. The budget keeps a queue, so round
+// trips measured while sending are longer than the shortest: when none came
+// within RTT_PROBE, one frame at a time is sent until one is drawn, which
+// measures it again (as BBR's ProbeRTT does). Times are milliseconds.
 
 /** Frames sent but not acknowledged per window, at most. */
 export const MAX_INFLIGHT = 32;

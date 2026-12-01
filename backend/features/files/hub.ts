@@ -9,14 +9,16 @@
 //     directory or a directory chosen there);
 //   - the file explorer (filesFeature, docs/features/28-file-explorer.md),
 //     a feature the user can switch off: below /api/m/:id/p/files the
-//     changes it makes, the stat it polls, saving an editor's text,
-//     uploads into its folders and Reveal in Finder, each an action of its
-//     machine side (protocol.ts), and its settings.
+//     changes it makes, the stat it polls, what a selection holds
+//     (Properties), saving an editor's text, uploads into its folders and
+//     Reveal in Finder, each an action of its machine side (protocol.ts),
+//     and its settings.
 //
-// What a file is answered with is the Go hub's: the editor and the
-// previews read these answers as they were, with their errors (a listing's
-// and an upload's error is the agent's text, which the UI shows and
-// matches; a file's is plain text).
+// A file and a download fail with plain text, which the editor shows and
+// a browser tab opened on the URL displays; a listing and an upload fail
+// as every route does, with the agent's code and its text, which the UI
+// shows and matches (web/src/lib/paths.ts folderProblem).
+import { posix } from 'node:path';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
 import { Op, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
@@ -33,12 +35,13 @@ import { AgentError } from '#kernel/machines/transport/session.ts';
 import { agentBody, sendChunks, type Transfer } from './body.ts';
 import { Downloads, DownloadCode, type Download } from './downloads.ts';
 import { assertLocalHubPathAllowed, isLocalHubPathDenied } from './guard.ts';
-import { archiveName, baseName, downloadPaths, uploadTarget } from './names.ts';
+import { archiveName, downloadPaths, uploadTarget } from './names.ts';
 import {
   CHANGES,
   MAX_FIND_LIMIT,
   MAX_STAT,
   MAX_UPLOAD,
+  MAX_USAGE_PATHS,
   MAX_WRITE,
   entry,
   filesProtocol,
@@ -67,15 +70,18 @@ function contentLength(req: Request): number {
   return req.body ? -1 : 0;
 }
 
-/** A failure whose error is the agent's text (a listing's, an upload's):
- * the UI shows it and matches it (dialog.ts folderProblem). */
-const prose = (status: number, e: unknown) => {
-  const text = e instanceof Error ? e.message : String(e);
-  return new Fail(text, status, text);
-};
+/** A listing's failure: the agent's code (not_found, denied…) and text
+ * with the status of a stat's failure, the machine's own failure (offline)
+ * as it is, transport for a machine that did not answer. */
+function listFailure(e: unknown): Fail {
+  if (e instanceof Fail) return e;
+  const text = (e as Error).message;
+  if (e instanceof AgentError && e.reply) return new Fail(e.reply.code || 'failed', statStatus(e), text);
+  return new Fail('transport', 502, text);
+}
 
-/** Answers the failures of a route as plain text, as the Go hub's
- * http.Error did: the editor shows that text (EditorPane readFailure). */
+/** Answers the failures of a route as plain text: the editor shows that
+ * text (EditorPane readFailure), as does a browser tab opened on it. */
 const plainErrors = createMiddleware<Env>(async (c, next) => {
   await next();
   if (!c.error) return;
@@ -98,13 +104,7 @@ async function statOf(m: Machine, path: string, signal: AbortSignal): Promise<St
  * permission, 502 when the machine did not answer or failed otherwise. */
 export function statStatus(e: unknown): number {
   if (!(e instanceof AgentError) || !e.reply || e.reply.ok) return 502;
-  let code = e.reply.code ?? '';
-  if (!code) {
-    // An agent from before the codes.
-    const text = e.reply.error ?? '';
-    if (text.includes('no such file or directory') || text.includes('not a directory')) code = 'not_found';
-    else if (text.includes('permission denied')) code = 'denied';
-  }
+  const code = e.reply.code;
   return code === 'not_found' ? 404 : code === 'denied' ? 403 : 502;
 }
 
@@ -199,7 +199,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           rep = await c.var.machine.request({ op: Op.FsList, ...(path ? { path } : {}) }, { signal: c.req.raw.signal, timeoutMs: STAT_MS });
           if (!rep.stat) throw new Error('missing stat');
         } catch (e) {
-          throw prose(e instanceof Fail ? e.status : statStatus(e), e);
+          throw listFailure(e);
         }
         noStore(c);
         return c.json({ dir: rep.stat, entries: rep.entries ?? [] });
@@ -212,13 +212,13 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
       one.post('/upload', ctx.writable, async (c) => {
         const m = c.var.machine;
         const uploadDir = m.state().info?.upload_dir;
-        if (!uploadDir) throw prose(503, 'machine not connected');
+        if (!uploadDir) throw new Fail('offline', 503, 'machine not connected');
         const q = queryOf(c);
         let target;
         try {
           target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '' }, uploadDir, now());
         } catch (e) {
-          throw prose(400, e);
+          throw new Fail('bad_request', 400, (e as Error).message);
         }
         if (
           isLocalHubPathDenied({
@@ -238,9 +238,9 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           const { conn } = await m.open({ op: Op.FsWrite, ...target }, { signal: c.req.raw.signal });
           rep = await sendChunks(conn, c.req.raw, MAX_UPLOAD);
         } catch (e) {
-          throw prose(502, e);
+          throw new Fail('transport', 502, (e as Error).message);
         }
-        if (!rep.ok) throw prose(502, rep.error ?? '');
+        if (!rep.ok) throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
         noStore(c);
         return c.json(rep.stat ?? null);
       });
@@ -299,7 +299,7 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
       throw new TransferFail(404, (e as Error).message, failCode(e));
     }
     if (!st.is_dir) {
-      t.describe?.(baseName(st.path ?? paths[0]), st.size);
+      t.describe?.(posix.basename(st.path ?? paths[0]), st.size);
       return serveFile(m, c.req.raw, st, true, t);
     }
   }
@@ -342,18 +342,20 @@ export function auditTargets(fields: AuditFields, p: { path?: string; paths?: st
   if (p.dir) fields.dir = p.dir;
 }
 
-/** A whole number as Go's strconv.ParseInt reads it; undefined otherwise. */
-const goInt = (s: string | null) => (s !== null && /^[+-]?\d+$/.test(s) ? Number(s) : undefined);
+/** A whole number, signed when signed; undefined otherwise. */
+const wholeNumber = (s: string | null, signed = false) =>
+  s !== null && (signed ? /^-?\d+$/ : /^\d+$/).test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : undefined;
 
 /** A save's query: path, and the state the editor loaded the file in
- * (mtime and size), or new=1 for a file that must not exist, or force=1. */
+ * (mtime, in milliseconds since 1970, before it for an older file; size),
+ * or new=1 for a file that must not exist, or force=1. */
 export function writeParams(q: URLSearchParams): { path: string; expect?: Entry; force?: true } {
   const path = q.get('path') ?? '';
   if (!path) throw new Fail('bad_request', 400, 'path required');
   if (q.get('force') === '1') return { path, force: true };
   if (q.get('new') === '1') return { path };
-  const mtime = goInt(q.get('mtime'));
-  const size = goInt(q.get('size'));
+  const mtime = wholeNumber(q.get('mtime'), true);
+  const size = wholeNumber(q.get('size'));
   if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size, new=1 or force=1 required');
   return { path, expect: { path, exists: true, size, mtime } };
 }
@@ -513,6 +515,34 @@ export const filesFeature = (o: FilesOptions = {}) =>
         );
         noStore(c);
         return c.json(res);
+      });
+
+      // Properties: what paths hold (how many files and folders, their
+      // bytes), walked on the machine when asked and bounded there (partial
+      // beyond). It changes nothing, as the stat: a POST for the length of
+      // its paths, which a viewer may send; the request's end stops the walk.
+      api.post('/usage', jsonBody(z.object({ paths: z.array(z.string()).optional() }), { limit: MAX_BODY }), async (c) => {
+        const { paths = [] } = c.req.valid('json');
+        if (paths.length === 0 || paths.length > MAX_USAGE_PATHS || paths.some((p) => !p || p.includes('\0')))
+          throw new Fail('bad_request', 400, `between 1 and ${MAX_USAGE_PATHS} paths`);
+        assertLocalHubPathAllowed({
+          machine: c.var.machine,
+          level: c.var.level,
+          action: 'read',
+          paths,
+          settingsPath: ctx.settings.path,
+        });
+        let r;
+        try {
+          r = await ctx.call(c.var.machine, filesProtocol, 'usage', { paths }, { signal: c.req.raw.signal });
+        } catch (e) {
+          // A node of an earlier release, until one of this build takes over.
+          if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+            throw new Fail('outdated', 400, "the machine's node does not measure folders");
+          throw e;
+        }
+        noStore(c);
+        return c.json(r);
       });
 
       // The changes: their JSON is the action's parameters.

@@ -199,11 +199,9 @@ describe('file', () => {
       [new Error('timeout'), 502],
       [refused('not_found', ''), 404],
       [refused('denied', ''), 403],
-      [refused(undefined, 'lstat /x: input/output error'), 502],
-      // Agents from before the codes.
-      [refused(undefined, 'lstat /x: no such file or directory'), 404],
-      [refused(undefined, 'lstat /x/y: not a directory'), 404],
-      [refused(undefined, 'lstat /x: permission denied'), 403],
+      [refused(undefined, 'EIO: i/o error, lstat /x'), 502],
+      // The code decides, never the text.
+      [refused(undefined, 'ENOENT: no such file or directory, lstat /x'), 502],
     ];
     for (const [e, want] of cases) expect([String(e), statStatus(e)]).toEqual([String(e), want]);
   });
@@ -221,16 +219,19 @@ test('list', async () => {
   for (let i = 0; i < 300; i++) writeFileSync(join(diskBig, `${prefix}${String(i).padStart(6, '0')}.txt`), '');
   const list = async (p: string) => {
     const res = await fetch(`${fc.url}/api/m/local/list?${query({ path: p })}`);
-    return { status: res.status, body: (await res.json()) as { entries: Array<{ name: string }>; dir: { path: string }; error?: string } };
+    return {
+      status: res.status,
+      body: (await res.json()) as { entries: Array<{ name: string }>; dir: { path: string }; error?: string; message?: string },
+    };
   };
   let r = await list(big);
   expect([r.status, r.body.entries.length, r.body.entries[0].name, r.body.dir.path]).toEqual([200, 300, `${prefix}000000.txt`, big]);
   r = await list(at('empty'));
   expect([r.status, r.body.entries]).toEqual([200, []]);
   r = await list(at('missing'));
-  // The UI matches the agent's text (dialog.ts folderProblem).
-  expect(r.status).toBe(404);
-  expect(r.body.error).toContain('no such file or directory');
+  // The agent's code, and its text, which the UI matches (lib/paths.ts folderProblem).
+  expect([r.status, r.body.error]).toEqual([404, 'not_found']);
+  expect(r.body.message).toContain('no such file or directory');
 
   // An offline/disabled machine returns 409 for /list and 502 for direct /file
   // (never masquerading as 404).
@@ -265,7 +266,7 @@ describe('upload', () => {
     );
 
     res = await upload({ name: 'a', dir: 'proj' }, 'x');
-    expect([res.status, await res.json()]).toEqual([400, { error: 'dir must be absolute', message: 'dir must be absolute' }]);
+    expect([res.status, await res.json()]).toEqual([400, { error: 'bad_request', message: 'dir must be absolute' }]);
   });
 
   test('a cancelled upload leaves no file', async () => {

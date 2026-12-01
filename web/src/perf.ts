@@ -23,7 +23,6 @@ export interface PageUsage {
 export interface HubUsage {
   cpu_ms: number;
   memory: number;
-  goroutines: number;
   uptime_ms: number;
   cpus: number;
 }
@@ -325,9 +324,7 @@ async function hubUsage(): Promise<HubUsage | undefined> {
     const r = await fetch('/api/perf');
     if (!r.ok) return undefined;
     const u = (await r.json()) as Partial<HubUsage>;
-    return amount(u.cpu_ms) && amount(u.memory) && amount(u.goroutines) && amount(u.uptime_ms) && amount(u.cpus)
-      ? (u as HubUsage)
-      : undefined;
+    return amount(u.cpu_ms) && amount(u.memory) && amount(u.uptime_ms) && amount(u.cpus) ? (u as HubUsage) : undefined;
   } catch {
     return undefined;
   }

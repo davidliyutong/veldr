@@ -9,7 +9,7 @@ import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
 import { markTerminalDictationActive, notifyTerminalUserInput, registerTerminalDictationTarget } from '../term/aiHooks';
 import { isLive } from '../term/protocol';
-import { registerPane } from '../state/panes';
+import { keyboardLeftBehind, registerPane } from '../state/panes';
 import { usePrefs, getPrefs } from '../prefs';
 import { appearanceOf, terminalAppearanceKey, useThemeKind } from '../appearance';
 import { handleKey, shellKeyContext } from '../keymap';
@@ -294,13 +294,17 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   }, [m, terminal, shown, closedLive]);
 
   // The focused terminal takes the keyboard unless something else on the
-  // page has it (a field, a dialog, VS Code).
+  // page has it (a field, a dialog, VS Code): not what was left in a pane
+  // no longer on screen (another tab's editor or chat, kept hidden). Its
+  // focus marks the agent's finished turn seen (feature 25), so a tab,
+  // workspace or machine switched to shows it read without a click; the
+  // focus event, and so the seen, waits for the window to have the focus.
   useEffect(() => {
     if (!focused || !shown || closedLive) return;
     focusedAtRef.current = Date.now();
     markTerminalDictationActive(`${m}\0${terminal}`);
     const a = document.activeElement;
-    if (!a || a === document.body || a.closest('.term-host')) paneRef.current?.focus();
+    if (keyboardLeftBehind(a) || a?.closest('.term-host')) paneRef.current?.focus();
   }, [focused, shown, closedLive, m, terminal]);
 
   return (

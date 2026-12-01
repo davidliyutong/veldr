@@ -8,14 +8,21 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentIcon } from '../components/AgentIcon';
 import { TerminalTabAgentIcon } from '../components/terminalPreview/TerminalTabAgentIcon';
-import { activeChatTarget, switchActiveCliToChat } from '../plugins/agents/switchToChat';
+import { previewKey, useTerminalPreviewState } from '../components/terminalPreview/state';
+import { confirmDialog } from '../dialog';
+import { activeChatTarget, EXIT_COMMAND, switchActiveCliToChat } from '../plugins/agents/switchToChat';
 import { ChatHeader } from '../plugins/chat/ChatHeader';
 import { kindIcon, brandKindIcon } from '../plugins/chat/ops';
-import { applyStates } from '../plugins/chat/state';
+import { applyStates, useChats } from '../plugins/chat/state';
 import { registerPane } from '../state/panes';
 import { useStore } from '../state/store';
 import type * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
+
+vi.mock('../dialog', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../dialog')>()),
+  confirmDialog: vi.fn(async () => false),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -108,6 +115,7 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     document.body.append(host);
     root = createRoot(host);
     useStore.setState({ viewOnly: false, toasts: [] });
+    useChats.setState({ states: {}, full: {}, deleted: {} });
 
     hub = new FakeHub();
     hub.machine(
@@ -139,24 +147,43 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     vi.restoreAllMocks();
   });
 
-  it('active CLI -> Chat gracefully exits active CLI and imports the session into Chat', async () => {
-    const sent: string[] = [];
+  /** The agent's prompt in terminal t1 as Codex and Claude Code take keys:
+   * an Enter in the same write as text is a new line of the prompt (Codex's
+   * paste-burst detection, Claude Code's pasted chunk), not a submit;
+   * Ctrl+C ends a running turn, else clears the prompt; /exit then an Enter
+   * of its own makes it exit, which the machine reports a little later.
+   * screen is what the pane draws. */
+  function fakeCli(o: { interrupt?: () => void; exits?: boolean; screen?: () => string } = {}) {
+    const chunks: string[] = [];
+    let prompt = '';
     const dec = new TextDecoder();
     unreg = registerPane('m', 't1', {
       focus: vi.fn(),
-      type: (t) => sent.push(t),
-      paste: (t) => sent.push(t),
+      type: (t) => chunks.push(t),
+      paste: (t) => chunks.push(t),
       send: (b) => {
-        sent.push(dec.decode(b));
-        // Simulate CLI exiting right after receiving exit sequence.
-        setTimeout(() => {
-          hub.event('m', 'agent', 't1', { agent: null, agent_status: null, agent_session: null, agent_session_source: null });
-        }, 15);
+        const s = dec.decode(b);
+        chunks.push(s);
+        if (s === '\x03') {
+          prompt = '';
+          o.interrupt?.();
+        } else if (s === '\r') {
+          if (prompt === '/exit' && o.exits !== false)
+            setTimeout(
+              () => hub.event('m', 'agent', 't1', { agent: null, agent_status: null, agent_session: null, agent_session_source: null }),
+              15,
+            );
+          prompt = '';
+        } else prompt += s.replace(/\r/g, '\n');
       },
       openFind: vi.fn(),
-      screenText: () => '',
+      screenText: () => o.screen?.() ?? '› ',
     });
+    return chunks;
+  }
 
+  /** The hub's chat routes: POST new answers the chat that imports S1. */
+  function chatRoutes() {
     const posts: Array<{ path: string; body: unknown }> = [];
     vi.stubGlobal(
       'fetch',
@@ -179,7 +206,17 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
         );
       }),
     );
+    return posts;
+  }
+  const IMPORTED = [
+    { path: '/api/m/m/p/chat/new', body: { kind: 'claude', cwd: '/work/proj', resume: S1, import: true, workspace: 'w1' } },
+  ];
+  const FAST = { exitTimeoutMs: 1000, interruptMs: 500, gapMs: 5 };
+  const toasts = () => useStore.getState().toasts;
 
+  it('active CLI -> Chat exits the CLI with /exit and an Enter of its own, then imports the session into Chat', async () => {
+    const chunks = fakeCli();
+    const posts = chatRoutes();
     const rec = FakeHub.term('t1', {
       agent: 'claude',
       agent_status: 'idle',
@@ -190,11 +227,94 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     // Ambiguous session cannot switch.
     expect(activeChatTarget({ ...rec, agent_session_status: 'ambiguous' })).toBeUndefined();
 
-    const opened = await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, { exitTimeoutMs: 1000 });
+    const opened = await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
     expect(opened).toBe('c0000000000000099');
-    expect(sent.length).toBeGreaterThan(0);
-    expect(posts).toEqual([
-      { path: '/api/m/m/p/chat/new', body: { kind: 'claude', cwd: '/work/proj', resume: S1, import: true, workspace: 'w1' } },
+    // Ctrl+C clears the prompt; the command and its Enter go apart (one
+    // write of both left "/exit" and a new line in Codex's prompt).
+    expect(chunks).toEqual(['\x03', EXIT_COMMAND, '\r']);
+    expect(posts).toEqual(IMPORTED);
+    expect(toasts()).toEqual([]);
+  });
+
+  it('interrupts a running turn first, and goes on once the machine reports it stopped', async () => {
+    vi.mocked(confirmDialog).mockClear();
+    vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+    hub.event('m', 'agent', 't1', { agent: 'claude', agent_status: 'working', agent_session: S1, agent_session_source: 'pid' });
+    await settle();
+    let stopped = false;
+    const chunks = fakeCli({
+      interrupt: () => {
+        if (stopped) return;
+        stopped = true;
+        setTimeout(() => hub.event('m', 'agent', 't1', { agent_status: 'idle' }), 10);
+      },
+    });
+    const posts = chatRoutes();
+    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBe('c0000000000000099');
+    expect(confirmDialog).toHaveBeenCalledTimes(1);
+    expect(chunks).toEqual(['\x03', '\x03', EXIT_COMMAND, '\r']);
+    expect(posts).toEqual(IMPORTED);
+  });
+
+  it('types nothing into a list or dialog on screen, says why and shows the terminal', async () => {
+    // Codex's question near a rate limit, which Ctrl+C does not close here.
+    const list = [
+      '  Approaching rate limits',
+      '› 1. Switch to gpt-5.1-codex-mini',
+      '  2. Keep current model',
+      '',
+      '  Press enter to confirm or esc to go back',
+    ];
+    const chunks = fakeCli({ screen: () => list.join('\n') });
+    const posts = chatRoutes();
+    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBeUndefined();
+    expect(chunks).toEqual(['\x03']);
+    expect(posts).toEqual([]);
+    const [toast] = toasts();
+    expect(toast.msg).toBe(
+      'Claude Code shows a list or dialog in the terminal, and Enter would pick its selected option. Answer or close it there, then try again.',
+    );
+    expect(toast.action?.label).toBe('Show Terminal');
+    useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+    toast.action!.run();
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+  });
+
+  it('types nothing more once the agent left the foreground, and imports once the machine reports it gone', async () => {
+    hub.event('m', 'foreground', 't1', { pid: 200, name: 'claude', argv: ['claude'], cwd: '/work/proj' });
+    await settle();
+    const chunks = fakeCli({
+      // Ctrl+C on an empty prompt quit it: the shell has the terminal, and
+      // the machine reports the agent gone later.
+      interrupt: () => {
+        hub.event('m', 'foreground', 't1', { pid: 100, name: 'zsh', argv: ['-zsh'], cwd: '/work/proj' });
+        setTimeout(
+          () => hub.event('m', 'agent', 't1', { agent: null, agent_status: null, agent_session: null, agent_session_source: null }),
+          40,
+        );
+      },
+    });
+    const posts = chatRoutes();
+    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBe('c0000000000000099');
+    expect(chunks).toEqual(['\x03']);
+    expect(posts).toEqual(IMPORTED);
+  });
+
+  it('says which step failed: an agent that does not exit, or no terminal on the page', async () => {
+    const chunks = fakeCli({ exits: false });
+    const posts = chatRoutes();
+    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, { ...FAST, exitTimeoutMs: 600 })).toBeUndefined();
+    expect(chunks).toEqual(['\x03', EXIT_COMMAND, '\r']);
+    expect(posts).toEqual([]);
+    expect(toasts().map((x) => x.msg)).toEqual([
+      'Claude Code was sent /exit but had not exited after 1 s. It may be asking something in the terminal: answer it or quit Claude Code there, then click Continue in Chat.',
+    ]);
+    unreg?.();
+    unreg = undefined;
+    useStore.setState({ toasts: [] });
+    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBeUndefined();
+    expect(toasts().map((x) => x.msg)).toEqual([
+      'Claude Code could not be asked to exit: its terminal is not shown on this page. Show the terminal, then try again.',
     ]);
   });
 

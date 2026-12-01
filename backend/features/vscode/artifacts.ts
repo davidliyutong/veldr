@@ -67,7 +67,8 @@ export const ALL_ASSETS: readonly string[] = ['linux-amd64', 'linux-arm64', 'mac
 /** The release tarball of an asset ("linux-amd64", "macos-arm64", ...). */
 export const tarballFile = (version: string, asset: string): string => `code-server-${version}-${asset}.tar.gz`;
 
-/** The asset of a machine's platform (Go's os and arch names). */
+/** The asset of a machine's platform, from the os and arch its info
+ * reports (linux, darwin; amd64, arm64). */
 export function platformAsset(os: string, arch: string): string {
   const sys = os === 'linux' ? 'linux' : os === 'darwin' ? 'macos' : '';
   if (!sys) throw new Error(`code-server has no build for ${os}`);
@@ -80,17 +81,14 @@ export class MissingArtifact extends Error {}
 
 class RetryDownload extends Error {}
 
-/** The user's cache directory as Go's os.UserCacheDir has it. */
-export function userCacheDir(): string {
-  if (process.platform === 'win32') {
-    if (!process.env.LocalAppData) throw new Error('%LocalAppData% is not defined');
-    return process.env.LocalAppData;
-  }
-  const home = process.env.HOME || homedir();
+/** The user's cache directory: %LOCALAPPDATA% on Windows, ~/Library/Caches
+ * on macOS, else $XDG_CACHE_HOME when absolute or ~/.cache. */
+function userCacheDir(): string {
+  const home = homedir();
+  if (process.platform === 'win32') return process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
   if (process.platform === 'darwin') return join(home, 'Library', 'Caches');
   const xdg = process.env.XDG_CACHE_HOME;
-  if (xdg && xdg.startsWith('/')) return xdg;
-  return join(home, '.cache');
+  return xdg && xdg.startsWith('/') ? xdg : join(home, '.cache');
 }
 
 /** Where downloads are kept: <cache>/<slug>/code-server, shared by

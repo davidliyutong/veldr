@@ -1,5 +1,5 @@
 {
-  "about": "Made by the store of the Go program (removed since) at now: vaults it wrote open in the TypeScript store. Its passphrase, values, the WebAuthn credential's private key (PKCS#8) and PRF output, the enclave entry's Secure Enclave key (spec/vectors/vault-unlock), the export file's passphrase.",
+  "about": "A vault file of format 3 (vault-v3.json) and an export file of version 1 (export-v1.json) as an earlier release wrote them at now: users' files of these formats open. The vault's passphrase, values, the WebAuthn credential's private key (PKCS#8) and PRF output, the enclave entry's Secure Enclave key (spec/vectors/vault-unlock), the export file's passphrase.",
   "enclave": {
     "sePriv": "FRwjKjE4P0ZNVFtiaXB3foWMk5qhqK-2vcTL0tng5-4",
     "shellSecret": "KC82PURLUllgZ251fIOKkZifpq20u8LJ0Nfe5ezz-gE"

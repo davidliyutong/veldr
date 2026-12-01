@@ -199,14 +199,14 @@ export class Models {
       options: [],
     };
     for (const m of this.list) {
-      model.options!.push({
+      model.options.push({
         value: Models.slug(m),
         name: m.displayName || Models.slug(m),
         ...(m.description ? { description: m.description } : {}),
       });
     }
-    if (st.model !== '' && !this.find(st.model)) model.options!.push({ value: st.model, name: st.model });
-    if (model.options!.length > 0) out.push(model);
+    if (st.model !== '' && !this.find(st.model)) model.options.push({ value: st.model, name: st.model });
+    if (model.options.length > 0) out.push(model);
     const efforts = this.efforts(st.model) ?? [];
     if (efforts.length > 0) {
       out.push({

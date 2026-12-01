@@ -3,11 +3,12 @@
 // directory chosen in the breadcrumb), as VS Code's explorer is: expand and
 // collapse, a filter, hidden files on or off, the keyboard (arrows, Enter,
 // Space, F2, Delete), a context menu, drags that move files and drops from
-// the computer that upload them. A click shows a file in Quick Look, a
-// double click (or Enter) opens it in the editor pane.
+// the computer that upload them, and under it how many rows are selected.
+// A click shows a file in Quick Look, a double click (or Enter) opens it in
+// the editor pane.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronsDownUp, Ellipsis, Eye, EyeOff, FilePlus, FolderPlus, LocateFixed, RefreshCw, Regex } from 'lucide-react';
+import { ChevronsDownUp, Ellipsis, Eye, EyeOff, FilePlus, FolderPlus, Info, LocateFixed, RefreshCw, Regex } from 'lucide-react';
 import { current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import { useStore } from '../../state/store';
@@ -85,6 +86,7 @@ import { hasClipboardFiles } from './upload';
 import { canDownload } from '../../download';
 import { downloadUrl } from '../../lib/files';
 import { startPolling } from './poller';
+import { selectionCounts, selectionText, showProperties } from './properties';
 import './files.css';
 
 /** How often the shown directories are checked for changes. */
@@ -532,6 +534,8 @@ export function FilesPanel() {
   // The filter's text or regular expression in each name, marked.
   const matched = (name: string): Array<[number, number]> | undefined => filterHighlight(name, s.filter, s.filterRegex);
   const cut = new Set(s.clipboard?.cut && s.clipboard.m === m ? s.clipboard.paths : []);
+  // The rows selected, counted under the tree once there are several.
+  const shownSelection = s.selection.filter((p) => kinds.has(p));
 
   const drawRow = (row: Row, index: number) => {
     const style = { top: index * ROW_HEIGHT, height: ROW_HEIGHT };
@@ -772,6 +776,19 @@ export function FilesPanel() {
           </div>
         ))}
       </div>
+      {shownSelection.length > 1 && (
+        <div className="files-status small muted" role="status">
+          <span className="files-status-text ellipsis">{selectionText(selectionCounts(shownSelection, kinds))}</span>
+          <button
+            className="icon"
+            title={t('files.properties')}
+            aria-label={t('files.properties')}
+            onClick={() => void showProperties(m, shownSelection, isDir)}
+          >
+            <Info />
+          </button>
+        </div>
+      )}
     </div>
   );
 

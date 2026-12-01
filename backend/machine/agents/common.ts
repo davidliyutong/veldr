@@ -168,8 +168,8 @@ export class Search {
 /** When a file was last written, in ms (with its fraction). */
 export const mtimeOf = (st: BigIntStats): number => Number(st.mtimeNs / 1000n) / 1000;
 
-/** The pid of a record's name, <pid>.json with the pid as Go writes a
- * number; null for any other name. */
+/** The pid of a record's name, <pid>.json with the pid in decimal without
+ * leading zeros; null for any other name. */
 export function recordPid(name: string): number | null {
   const m = /^([1-9]\d{0,9})\.json$/.exec(name);
   if (!m) return null;
@@ -177,7 +177,7 @@ export function recordPid(name: string): number | null {
   return pid <= 0x7fffffff ? pid : null;
 }
 
-/** p cleaned as Go's path.Clean does. */
+/** p normalized, without a trailing slash (but the root's). */
 export function clean(p: string): string {
   const n = posix.normalize(p);
   return n.length > 1 ? n.replace(/\/+$/, '') : n;

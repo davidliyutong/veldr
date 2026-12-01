@@ -202,8 +202,31 @@ describe('settings', () => {
     expect(() => new Settings('').get('nope')).toThrow();
   });
 
-  // The answers carry the reason as detail where the web UI shows it, as
-  // the Go hub answered.
+  test('a string of several lines keeps its line breaks and tabs, and refuses other control characters', () => {
+    const m = defineModule({
+      sections: [{ id: 's', order: 1 }],
+      settings: {
+        's.text': text({ owner: 'backend', default: '', multiline: true, section: 's' }),
+        's.line': text({ owner: 'backend', default: '', section: 's' }),
+      },
+    });
+    const s = new Settings('', { modules: [m] }).of(m);
+    s.set('s.text', '', 'one\n\ttwo\r\nthree\rfour');
+    expect(s.string('s.text')).toBe('one\n\ttwo\nthree\nfour');
+    for (const bad of ['a\x1b[31mb', 'a\x00b', 'a\x7fb', 'a\u0085b', 'é'.repeat(2049)])
+      expect(
+        codeOf(() => s.set('s.text', '', bad)),
+        JSON.stringify(bad),
+      ).toBe('invalid');
+    // A string of one line still refuses a line break.
+    expect(codeOf(() => s.set('s.line', '', 'a\nb'))).toBe('invalid');
+    const defs = Object.fromEntries(s.definitions().map((d) => [d.key, d]));
+    expect(defs['s.text']?.multiline).toBe(true);
+    expect(defs['s.line']).not.toHaveProperty('multiline');
+  });
+
+  // The answers carry the reason as detail, which the web UI shows after
+  // the code's text.
   test('failures', () => {
     const { s } = newStore('', { on: '1' });
     expect(failOf(() => s.set('a.size', '', 7)).body).toEqual({
@@ -383,7 +406,7 @@ describe('settings', () => {
 
   // A change from the UI edits the file's text: comments, trailing commas
   // and the layout of what it does not touch stay; what it adds goes
-  // where the Go hub put it (global values sorted, then each machine's).
+  // where the file keeps it sorted (global values, then each machine's).
   test('file edits keep the user text', () => {
     const { s, path } = newStore(`// my settings
 {

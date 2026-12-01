@@ -60,6 +60,7 @@ elif [[ "${LINUX_TEST_ALL:-}" == 1 ]]; then
 else
   tests=(
     machine/sys/sys.test.ts
+    machine/sys/dirnames.test.ts
     machine/agents/sessions.test.ts
     features/gui/machine/pick.test.ts
     features/gui/machine/display.test.ts

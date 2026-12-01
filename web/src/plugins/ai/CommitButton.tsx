@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Sparkles, Square, X } from 'lucide-react';
 import { locale, t } from '../../i18n';
+import { selectScope } from '../../selectionScope';
 import type { GitCommitActionProps } from '../git/aiHooks';
 import { aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings } from './api';
 import { useAi } from './state';
@@ -165,7 +166,9 @@ export function CommitButton(props: GitCommitActionProps) {
               <X size={12} />
             </button>
           </div>
-          <pre className="ai-commit-stale-text">{staleResult}</pre>
+          <pre className="ai-commit-stale-text" {...selectScope}>
+            {staleResult}
+          </pre>
         </div>
       )}
     </>

@@ -1,5 +1,5 @@
 {"event":{"t":"notice","method":"_veldr/imported","params":{"lossy":true}}}
-{"event":{"t":"info","chat":{"id":"","kind":"","title":"Create hello.txt containing hi","cwd":"","sessionId":"","state":"","status":"","created":"0001-01-01T00:00:00Z","updated":"0001-01-01T00:00:00Z","seq":0,"seen":0,"capabilities":{"images":false,"compact":false,"queue":false,"plan":false,"questions":false,"effort":false,"model":false,"cancelQueued":false}}}}
+{"event":{"t":"info","chat":{"title":"Create hello.txt containing hi"}}}
 {"event":{"t":"user","content":[{"type":"text","text":"Reply with the word hi"}]}}
 {"event":{"t":"turn","state":"start"}}
 {"event":{"t":"update","item":"h-m-2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}
@@ -27,4 +27,4 @@
 {"event":{"t":"update","item":"h-t-14","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The image is too small to see. It is only 64 pixels.\n\nI see a prior request to count from 1 to 50. I will not respond to that now."}}}}
 {"event":{"t":"update","item":"h-m-15","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I can't tell. The image was too small to load, so there is no color to name."}}}}
 {"event":{"t":"turn","state":"end","stopReason":"end_turn"}}
-{"chat":{"id":"","kind":"","title":"","cwd":"","sessionId":"","state":"","status":"","created":"0001-01-01T00:00:00Z","updated":"0001-01-01T00:00:00Z","seq":0,"seen":0,"capabilities":{"images":false,"compact":false,"queue":false,"plan":false,"questions":false,"effort":false,"model":false,"cancelQueued":false}}}
+{"chat":{"id":"","kind":"","title":"","cwd":"","sessionId":"","state":"","status":"","created":"","updated":"","seq":0,"seen":0,"capabilities":{"images":false,"compact":false,"queue":false,"plan":false,"questions":false,"effort":false,"model":false,"cancelQueued":false}}}

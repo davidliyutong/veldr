@@ -107,7 +107,6 @@ const runCall = (id: number | string, command: string, dir: string) => ({
 });
 
 describe('the MCP server', () => {
-  // TestProtocol
   test('speaks MCP: the handshake, the tools and their calls', async () => {
     const fc = await hub((req): VaultResponse => {
       switch (req.tool) {
@@ -125,7 +124,7 @@ describe('the MCP server', () => {
     expect(r.result.capabilities.tools).toBeDefined();
     expect(r.result.serverInfo.name).toEndWith('-vault');
     expect(r.result.instructions).toContain('run_with_env');
-    // The Go server's revisions all negotiate; one it does not know gets
+    // The revisions the SDK knows negotiate; one it does not know gets
     // the newest.
     for (const v of ['2025-06-18', '2024-11-05']) {
       r = await c.call('initialize', { protocolVersion: v, capabilities: {}, clientInfo: { name: 'test', version: '1' } });
@@ -178,7 +177,6 @@ describe('the MCP server', () => {
     expect(await c.done).toBeNull();
   });
 
-  // TestErrorsReachTheModel
   test("the hub's refusals and an absent agent reach the model as the tool's errors", async () => {
     const fc = await hub(() => ({ ok: false, code: 'denied', error: 'the user denied the request' }));
     let c = client({ dial: dialSocket(fc.path) });
@@ -193,7 +191,6 @@ describe('the MCP server', () => {
     expect(t.text.startsWith('unavailable')).toBe(true);
   });
 
-  // TestRunLimitsFromTheHub
   extended("the hub's limits bound run_with_env's command", async () => {
     const fc = await hub(() => ({ ok: true, values: { K: 'v' }, run: { timeout: 1, max_timeout: 2, max_output: 50 } }));
     const c = client({ dial: dialSocket(fc.path) });
@@ -206,10 +203,10 @@ describe('the MCP server', () => {
     expect(t.text).toContain('timed out after 200ms');
     // The hub's longest bounds the call's.
     t = await c.tool('run_with_env', { command: 'sleep 30', names: ['K'], timeout: 3600 });
-    expect(t.text).toContain('timed out after 2s');
+    expect(t.text).toContain('timed out after 2000ms');
   });
 
-  // TestCancelledRequestLeavesTheHub: a call the client cancels while it
+  // A call the client cancels while it
   // waits for the user's approval ends: its request to the hub goes away
   // (the hub takes it as a denial) and it gets no response.
   test('a cancelled call leaves the hub and gets no response', async () => {
@@ -226,8 +223,8 @@ describe('the MCP server', () => {
     expect((await c.call('ping')).result).toEqual({});
   });
 
-  // TestCancelledCommandIsKilled: its command is killed, with what it left
-  // in the background, and it gets no response.
+  // A cancelled command is killed, with what it left in the background,
+  // and the call gets no response.
   test('a cancelled command is killed with what it left in the background', async () => {
     const fc = await hub(() => ({ ok: true, values: { V: 'secret' } }));
     const c = client({ dial: dialSocket(fc.path) });

@@ -113,7 +113,7 @@ export interface GUILayer {
   h: number;
 }
 
-/** The pointer image (PNG, base64 in JSON as Go's []byte). */
+/** The pointer image (PNG, base64 in JSON). */
 export interface GUICursor {
   png: string;
   xhot: number;

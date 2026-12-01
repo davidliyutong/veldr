@@ -35,6 +35,7 @@ import {
   WrapText,
 } from 'lucide-react';
 import { fileUrl } from '../../lib/files';
+import { canDownload, startDownload } from '../../download';
 import { APP_SLUG } from '../../brand';
 import { loadPref, savePref, useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
@@ -48,6 +49,7 @@ import { keepEdit, keptEdit, takeEdit, useUnsaved, type KeptEdit } from '../../u
 import type { PaneViewProps } from '../api';
 import { createEditor, setLanguage, type CodeEditor, type EditorViewState, type Monaco, type TextModel } from '../monaco';
 import { ConflictError, errorText, FilesError, filesApi, type Entry } from './api';
+import { CursorStatus } from './CursorStatus';
 import { copyText, keepEditor, loadRevealable, openEditor, reveal, revealEntries } from './ops';
 import { lineChanges, quickDiff, type LineChange } from './quickDiff';
 import { useDecorationVersion } from './decorations';
@@ -194,9 +196,10 @@ export function applyText(monaco: Monaco, model: TextModel, text: string, edit: 
 }
 
 /** The version in a file response's ETag (W/"<size hex>-<mtime hex>",
- * backend/features/files). */
+ * backend/features/files serve.ts; the mtime of a file changed before 1970
+ * is below 0, "-" before its digits). */
 export function versionOf(etag: string | null): Version | undefined {
-  const m = /^W\/"([0-9a-f]+)-([0-9a-f]+)"$/i.exec(etag ?? '');
+  const m = /^W\/"([0-9a-f]+)-(-?[0-9a-f]+)"$/i.exec(etag ?? '');
   return m ? { size: parseInt(m[1], 16), mtime: parseInt(m[2], 16) } : undefined;
 }
 
@@ -324,9 +327,16 @@ function MediaFile({ m, pane, view, focused, shown = true }: PaneViewProps) {
     <div className="files-editor" data-autofocus tabIndex={-1} onMouseDown={() => !focused && terms.mutate(m, (l) => L.focusPane(l, pane))}>
       <EditorBar m={m} pane={pane} view={view}>
         <span className="spacer" />
-        <a className="icon" href={fileUrl(m, path, true)} title={t('preview.download')} aria-label={t('preview.download')}>
-          <Download />
-        </a>
+        {canDownload(m) && (
+          <button
+            className="icon"
+            title={t('preview.download')}
+            aria-label={t('preview.download')}
+            onClick={() => startDownload(m, [path])}
+          >
+            <Download />
+          </button>
+        )}
       </EditorBar>
       <div className="preview-body">
         <MediaView m={m} path={path} shown={shown} />
@@ -1207,9 +1217,11 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const note = (key: Parameters<typeof t>[0]) => (
     <div className="files-editor-note muted">
       <p>{t(key, { name })}</p>
-      <a className="btn" href={fileUrl(m, path, true)}>
-        <Download /> {t('preview.download')}
-      </a>
+      {canDownload(m) && (
+        <button className="btn" onClick={() => startDownload(m, [path])}>
+          <Download /> {t('preview.download')}
+        </button>
+      )}
     </div>
   );
 
@@ -1398,6 +1410,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
           </div>
         )}
       </div>
+      <CursorStatus ed={ed} active={isTextReady && showEditor} tick={editorTick} />
     </div>
   );
 }

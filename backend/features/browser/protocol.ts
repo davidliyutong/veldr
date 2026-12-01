@@ -31,16 +31,10 @@ export const browserProtocol = defineProtocol('browser', {
    * either side ends. */
   dial: { params: z.object({ port: z.int().min(1).max(65535) }), result: z.object({}), stream: true },
   /** The listening ports, sorted, one entry per port, at most 200; the
-   * agent looks for at most 10 s. Only these members reach the page, as
-   * the Go hub decoded the answer into its struct. */
+   * agent looks for at most 10 s. Only these members reach the page. */
   listening: {
     params: z.object({}),
-    result: z.object({
-      ports: z
-        .array(listeningPort)
-        .nullish()
-        .transform((p) => p ?? []),
-    }),
+    result: z.object({ ports: z.array(listeningPort) }),
     timeoutMs: 15_000,
   },
   /** Probes listening loopback ports of the machine (only ports in the
@@ -50,12 +44,7 @@ export const browserProtocol = defineProtocol('browser', {
     params: z.object({
       ports: z.array(z.int().min(1).max(65535)).max(MAX_PROBE_PORTS).optional(),
     }),
-    result: z.object({
-      results: z
-        .array(probeResult)
-        .nullish()
-        .transform((r) => r ?? []),
-    }),
+    result: z.object({ results: z.array(probeResult) }),
     timeoutMs: 10_000,
   },
 });

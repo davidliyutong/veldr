@@ -8,8 +8,18 @@ import eventVectors from '../../../spec/vectors/keys/events.json';
 import sequenceVectors from '../../../spec/vectors/keys/sequences.json';
 import defaultVectors from '../../../spec/vectors/keys/defaults.json';
 import registry from '../../../spec/generated/registry.json';
-import { altOnly, KeyError, keyLabel, normalizeKeys, strokeOf } from '../keys';
-import { commandEnabled, feedStroke, handleKey, handleEditorKey, keyHint, REPEATING_COMMANDS, withKey, type KeyContext } from '../keymap';
+import { altOnly, gestureOf, KeyError, keyLabel, normalizeKeys, strokeOf } from '../keys';
+import {
+  bindingLabel,
+  commandEnabled,
+  feedStroke,
+  handleKey,
+  handleEditorKey,
+  keyHint,
+  REPEATING_COMMANDS,
+  withKey,
+  type KeyContext,
+} from '../keymap';
 import { commands } from '../commands';
 import { actions } from '../actions';
 import { useStore } from '../state/store';
@@ -102,6 +112,30 @@ describe('key sequences', () => {
     expect(keyLabel('ctrl+k ctrl+s', true)).toBe('⌃K ⌃S');
     expect(altOnly('alt+t')).toBe(true);
     expect(altOnly('cmd+alt+t')).toBe(false);
+    // A modifier alone (a gesture) is its symbol or name, said held or
+    // tapped twice where bindings are shown.
+    expect(keyLabel('alt', true)).toBe('⌥');
+    expect(keyLabel('alt alt', true)).toBe('⌥ ⌥');
+    expect(keyLabel('ctrl', false)).toBe('Ctrl');
+    expect(altOnly('alt')).toBe(false);
+    expect(bindingLabel('alt')).toBe(`Hold ${keyLabel('alt')}`);
+    expect(bindingLabel('shift shift')).toBe(`Double-tap ${keyLabel('shift')}`);
+    expect(bindingLabel('ctrl+k c')).toBe(keyLabel('ctrl+k c'));
+    expect(gestureOf('cmd cmd')).toEqual({ modifier: 'cmd', double: true });
+    expect(gestureOf('cmd+k')).toBeUndefined();
+  });
+
+  it('never runs a gesture from a stroke: push-to-talk listens for those itself', () => {
+    const bindings: Binding[] = [
+      { key: 'alt', command: 'ai.pushToTalk', when: 'always' },
+      { key: 'alt alt', command: 'ai.pushToTalk', when: 'always' },
+    ];
+    for (const stroke of ['alt+a', 'alt+left', 'ctrl+alt+t']) {
+      expect(feedStroke(bindings, '', stroke, 'shell'), stroke).toEqual({ result: { kind: 'none' }, pending: '' });
+    }
+    // Its default is Option/Alt held alone, shown as such.
+    expect(keysOf(registry.keybindings['linux-browser'] as Binding[], 'ai.pushToTalk')).toEqual(['alt']);
+    expect(keyHint('ai.pushToTalk')).toBe(`Hold ${keyLabel('alt')}`);
   });
 });
 
@@ -318,7 +352,7 @@ describe('keybindings', () => {
   it('handles only declared commands, and every one no plugin brings', () => {
     const declared = registry.commands.map((c) => c.id);
     for (const id of Object.keys(commands)) expect(declared, id).toContain(id);
-    const plugins = /^(agents|browser|chat|code|databases|git|whiteboard|view\.panel)\./;
+    const plugins = /^(agents|ai|browser|chat|code|databases|git|whiteboard|view\.panel)\./;
     for (const id of declared) if (!plugins.test(id)) expect(commands[id], id).toBeDefined();
   });
 

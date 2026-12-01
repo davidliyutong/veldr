@@ -123,10 +123,5 @@ export async function read(home: string): Promise<Host[]> {
   };
 
   await readFile(join(home, '.ssh', 'config'), null, 0);
-  // Members in a fixed order, whichever the file gave first.
-  return [...hosts.values()].map(({ alias, hostname, user }) => ({
-    alias,
-    ...(hostname !== undefined ? { hostname } : {}),
-    ...(user !== undefined ? { user } : {}),
-  }));
+  return [...hosts.values()];
 }

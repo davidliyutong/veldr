@@ -331,6 +331,28 @@ describe('settings page', () => {
     expect(requests.at(-1)?.body).toMatchObject({ value: ['droid', 'my-agent'] });
   });
 
+  it('edits a string of several lines in a text area, saved with Cmd/Ctrl+Enter or when left', async () => {
+    useSettings.setState({
+      defs: [
+        ...defs,
+        { key: 'notifications.template', type: 'string', multiline: true, default: '', scope: 'app', section: 'notifications', order: 30 },
+      ],
+    });
+    await act(async () => useStore.getState().openSettings({ page: 'notifications' }));
+    const area = q<HTMLTextAreaElement>('.setting[data-key="notifications.template"] textarea')!;
+    expect(area).not.toBeNull();
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    await act(async () => {
+      set.call(area, 'one\ntwo\n');
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+      // Enter alone starts a line.
+      area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(requests.filter((r) => r.method === 'PUT')).toEqual([]);
+    await act(async () => area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true })));
+    expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: 'notifications.template', value: 'one\ntwo' } });
+  });
+
   it("shows a machine's own settings, which follow the user's until set", async () => {
     await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
     expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');

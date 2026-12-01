@@ -7,7 +7,7 @@
 import { create } from 'zustand';
 import { getPrefs, usePrefs, type Prefs, type TermColors } from './prefs';
 import { conn } from './lib/conn';
-import { monoCssFontFamily, uiCssFontFamily, type TermFontWeight } from './terminal/fonts';
+import { addBundledFaces, monoCssFontFamily, namesBundledFont, uiCssFontFamily, type TermFontWeight } from './terminal/fonts';
 import type { Display } from './term/connection';
 import { accentAttribute } from './themes';
 import { backgroundAlpha, materialAttribute } from './materials';
@@ -183,6 +183,8 @@ function apply(p: Prefs) {
   }
   root.style.fontSize = `${p.uiFontSize}px`;
   const uiFont = uiCssFontFamily(p.uiFontFamily, p.uiCjkFontFamily);
+  // The bundled family is the page's own: its faces must be there to use it.
+  if (namesBundledFont(p.uiFontFamily) || namesBundledFont(p.uiCjkFontFamily)) addBundledFaces();
   if (uiFont) root.style.fontFamily = uiFont;
   else root.style.removeProperty('font-family');
   const monoFont = monoCssFontFamily(p.termFontFamily, p.termCjkFontFamily);

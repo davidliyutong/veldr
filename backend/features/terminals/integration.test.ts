@@ -79,7 +79,6 @@ describe.skipIf(!HC)('a real herdr-core', () => {
     const bin = readFileSync(agentBin);
     const digest = createHash('sha256').update(bin).digest('hex');
     const builds = async (): Promise<MachineBuild> => ({
-      kind: 'ts',
       key,
       digests: async () => ({ exe: digest, source: 'test' }),
       load: async () => ({ kind: 'gz', bytes: gzipSync(bin) }),

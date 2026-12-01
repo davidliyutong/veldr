@@ -29,7 +29,7 @@ import { realpath } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { NAME } from '#shared/lib/brand.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
-import { formatRFC3339, parseRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339, parseRFC3339 } from '#shared/lib/times.ts';
 import { Notice, VERSION, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code, EventType, TurnState, type Event } from '#shared/proto/chatproto/index.ts';
@@ -172,7 +172,7 @@ export function acpAdapter(o: AcpAdapterOptions = {}): Adapter {
       if (!hasConfig && !acpExtension(ctx.kind)?.needsClientMode) return undefined;
       const cfg: chat.ConfigOption[] = (ctx.config ?? []).map((opt) => ({
         ...opt,
-        options: (opt.options ?? []).map((v) => ({ ...v })),
+        options: opt.options.map((v) => ({ ...v })),
       }));
       const id = cfg.some((opt) => opt.id === LEGACY_MODE_ID) ? LEGACY_MODE_ID_ALT : LEGACY_MODE_ID;
       const fallback = ctx.fromJournal ? chat.Mode.Default : (ctx.settings.defaultModes?.[ctx.kind] ?? ctx.settings.defaultMode);

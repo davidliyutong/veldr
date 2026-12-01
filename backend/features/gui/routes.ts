@@ -34,7 +34,7 @@ function windowId(s: string): number {
 }
 
 /** {"terminals": [...]}; none or empty: all of them. */
-const enableBody = z.object({ terminals: z.array(z.string()).nullish() });
+const enableBody = z.object({ terminals: z.array(z.string()).optional() });
 
 export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): void {
   const { timing, limits } = mgr;
@@ -109,11 +109,11 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
     let raw: unknown;
     try {
       const text = Buffer.from(await readBody(c.req.raw, limits.enableBodyBytes)).toString('utf8');
-      raw = text.trim() ? JSON.parse(text) : null;
+      raw = text.trim() ? JSON.parse(text) : {};
     } catch {
       throw new Fail('invalid', 400, 'invalid body');
     }
-    const body = enableBody.safeParse(raw ?? {});
+    const body = enableBody.safeParse(raw);
     if (!body.success) throw new Fail('invalid', 400, 'invalid body');
     const shells = o.shells?.(m.id);
     if (!shells) throw new Fail('no_terminals', 409, 'the terminal core is not connected');

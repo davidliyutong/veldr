@@ -490,7 +490,7 @@ export class CostScanner {
     if (this.dirty && this.base && (await this.persistDue(e, read))) await this.save();
     const fails = [...failed].sort();
     const etag = this.etag(o, fails);
-    if (this.base && o.ifNoneMatch && o.ifNoneMatch === etag) return { since: o.since, rows: null, files: 0, etag, notModified: true };
+    if (this.base && o.ifNoneMatch && o.ifNoneMatch === etag) return { since: o.since, rows: [], files: 0, etag, notModified: true };
     const rep = await aggregate(files, seen, o, e.signal);
     if (fails.length) rep.failed = fails;
     rep.etag = etag;

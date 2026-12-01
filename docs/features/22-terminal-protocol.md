@@ -29,6 +29,8 @@ Anything else, and any call with herdr-core's machine-routing parameter `on`, is
 
 **Streams.** The client sends `ack {s, n}` for bytes it has drawn; the hub forwards it as herdr-core credit, capped at what it sent, so a client that stops drawing stops the program. Observers (requested, or every attach of a viewer) send nothing. Pending attaches and calls per client are bounded (`busy`).
 
+**Files a terminal opens** (`open.ts`, [49](49-terminal-command.md)). A client that shows files sends `opens` once per connection; the hub notes, per stream that may type, when its last input frame came, and sends `open {m, terminal, files}` for `veldr open` in a terminal to the client that typed into it last (or another window of that user), never to a client that did not send `opens`, nor another user's.
+
 **The last viewer's stream** (`backend.ts`). herdr-core sets a terminal's size only through streams; without a viewer it jumps to the headless size, and full-screen programs lay out twice. So the hub keeps the last size-setting stream of a live terminal attached but unread (*parked*, returning no credit, owned by no client) until another size-setting viewer attaches, the terminal ends or the backend disconnects. Why not another way: [26](26-web-terminals.md#alternatives-considered).
 
 **Layout document.** Clients arrange a machine's terminals in herdr-core's document `layout` (`web/src/term/layout.ts`). Written with `doc.set` and the version last read, it is the same in every client of the machine; unknown fields and node kinds are kept and written back, so a newer client's additions survive an older client's edit, and a version 1 document reads as one workspace. Version 2:
@@ -62,3 +64,4 @@ Clients get only the allowlisted methods, never herdr-core's exec, file or serve
 
 - `backend/features/terminals/*.test.ts`: a scripted core behind a simulated agent (`testing.ts`): calls and audit, credit, viewers, hidden terminals, `the last viewer`, levels per machine and changes of the grants on a live channel (`access.test.ts`); `integration.test.ts` (`make it`) against a real herdr-core.
 - `web/src/__tests__/term.test.ts` (the client and every layout vector), `terms.test.ts`.
+- `backend/features/terminals/open.test.ts`: which client a terminal's `veldr open` reaches.

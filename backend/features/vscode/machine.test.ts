@@ -41,7 +41,7 @@ import { inode } from '#machine/sockets.ts';
 import { rig, until, type Rig } from '#machine/testing.ts';
 import { vscodeMachine, type VscodeMachineOptions } from './machine.ts';
 import { bridgeSession } from './machine/bridge.ts';
-import { goPlatform, layoutOf, releaseDir, type Layout } from './machine/layout.ts';
+import { layoutOf, platformName, releaseDir, type Layout } from './machine/layout.ts';
 import { alive } from './machine/process.ts';
 import { entryMode, pruneReleases, refusal, RELEASE_RETENTION_MS, STAGING_RETENTION_MS, unpack } from './machine/release.ts';
 import { CodeServer, serveArgs } from './machine/server.ts';
@@ -250,9 +250,9 @@ extendedDescribe('code-server listens on its socket only', () => {
     expect(args.slice(-4)).toEqual(['--user-data-dir', '/h/.veldr/hosts/a/cs-data', '--extensions-dir', '/h/.veldr/hosts/a/cs-ext']);
   });
 
-  test('the layout is the Go build’s', () => {
-    expect(goPlatform('linux', 'x64')).toBe('linux-amd64');
-    expect(goPlatform('darwin', 'arm64')).toBe('darwin-arm64');
+  test('the layout names releases by version and platform', () => {
+    expect(platformName('linux', 'x64')).toBe('linux-amd64');
+    expect(platformName('darwin', 'arm64')).toBe('darwin-arm64');
     const l = layoutOf({ home: '/h', run: '/r', host: '/h/.veldr-dev/hosts/a' }, 'linux-amd64');
     expect(l).toEqual({
       root: `/h/${DATA_DIR_NAME}/code-server`,

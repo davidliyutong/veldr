@@ -118,6 +118,9 @@ import { refresh, repoKey, useGit } from '../plugins/git/state';
 import type { StatusFile } from '../plugins/git/api';
 import { useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';
+import { createDiffEditor } from '../plugins/monaco';
+import { reloadDiffPrefs, useDiffPrefs } from '../plugins/git/diffPrefs';
+import { storage } from '../brand';
 import { settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -171,6 +174,8 @@ describe('DiffPane', () => {
     editor.modifiedSide = side();
     editor.originalSide = side();
     useGit.setState({ repos: {} });
+    localStorage.clear();
+    reloadDiffPrefs();
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       const action = url.pathname.split('/').pop()!;
@@ -347,6 +352,35 @@ describe('DiffPane', () => {
     expect(w.q!.get('mtime')).toBe('5000');
     expect(w.q!.get('size')).toBe(String('a\nB\nc\nD\n'.length));
     expect(w.body).toBe('a\n');
+  });
+
+  it('remembers folding unchanged regions and inline in this browser: for other diffs and after a restart', async () => {
+    const created = () => vi.mocked(createDiffEditor).mock.calls.at(-1)![1] as Record<string, unknown>;
+    await render({ mode: 'worktree' });
+    expect(created()).toMatchObject({ renderSideBySide: true, hideUnchangedRegions: { enabled: true } });
+    expect(button(t('git.diff.fold'))!.getAttribute('aria-pressed')).toBe('true');
+    await act(async () => button(t('git.diff.fold'))!.click());
+    await act(async () => button(t('git.diff.inline'))!.click());
+    expect(editor.opts).toMatchObject({ renderSideBySide: false, hideUnchangedRegions: { enabled: false } });
+    expect(storage.get('git.diff.fold')).toBe('false');
+    expect(storage.get('git.diff.inline')).toBe('true');
+
+    // Another diff, opened after this one closed, is made as chosen.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await render({ mode: 'staged' });
+    expect(created()).toMatchObject({ renderSideBySide: false, hideUnchangedRegions: { enabled: false } });
+    expect(button(t('git.diff.fold'))!.getAttribute('aria-pressed')).toBe('false');
+    expect(button(t('git.diff.sideBySide'))).toBeDefined();
+
+    // A new start reads what this browser kept; what it does not hold is the default.
+    useDiffPrefs.setState({ fold: true, inline: false });
+    reloadDiffPrefs();
+    expect(useDiffPrefs.getState()).toMatchObject({ fold: false, inline: true });
+    storage.set('git.diff.fold', '"yes"');
+    storage.remove('git.diff.inline');
+    reloadDiffPrefs();
+    expect(useDiffPrefs.getState()).toMatchObject({ fold: true, inline: false });
   });
 
   // A file whose lines end in more than one way: Monaco shows them alike;

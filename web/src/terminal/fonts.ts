@@ -12,7 +12,10 @@ import mediumItalic from './fonts/JetBrainsMono-MediumItalic.woff2';
 import bold from './fonts/JetBrainsMono-Bold.woff2';
 import boldItalic from './fonts/JetBrainsMono-BoldItalic.woff2';
 
-const family = 'JetBrains Mono';
+/** The family the app ships (registered with the page, installed nowhere):
+ *  the terminals' default, and a choice of the UI font pickers too. */
+export const BUNDLED_FAMILY = 'JetBrains Mono';
+const family = BUNDLED_FAMILY;
 
 /** Monospace fallbacks for Latin glyphs before the bundled font is loaded. */
 const latinFallback = '"SF Mono", Menlo, Monaco, "Cascadia Code", "Fira Code"';
@@ -74,6 +77,21 @@ function face(key: string): FontFace | undefined {
     faces.set(key, f);
   }
   return f;
+}
+
+/** Whether a font setting (a family, or a CSS list of them) names the
+ *  bundled family. */
+export function namesBundledFont(setting: string): boolean {
+  const want = family.toLowerCase();
+  return setting.split(',').some((f) => f.replace(/["']/g, '').trim().toLowerCase() === want);
+}
+
+/** Registers every bundled face with the page without loading it: the
+ *  browser loads a face when text uses it, as with an `@font-face` rule. The
+ *  UI font may name the bundled family in a window whose terminals never
+ *  asked for it (a program window), or before they did. */
+export function addBundledFaces(): void {
+  for (const key of Object.keys(files)) face(key);
 }
 
 /** The font stack for terminals of this weight: the English/Latin font family

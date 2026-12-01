@@ -3,10 +3,13 @@
 // diffs (git-r:), from the model of the purpose ai.complete (a local model
 // or an API's completion endpoint). How it behaves follows Settings › AI
 // Assistant › Inline completion:
-// - it asks after ai.complete.debounceMs without typing, with
-//   ai.complete.prefixLines before the cursor (at most 3 KiB) and
-//   ai.complete.suffixLines after it (at most 1 KiB): the local engine
-//   reads the whole context for every request, so less is faster;
+// - it asks after ai.complete.debounceMs without typing, with about
+//   ai.complete.contextTokens of the file around the cursor (4 bytes a
+//   token): whole lines, three quarters before the cursor and one after,
+//   the share one side does not need going to the other, within what the
+//   hub takes (8 KiB before, 4 KiB after); only a cursor's line longer
+//   than its side is cut. The local engine reads the whole context for
+//   every request, so less is faster;
 // - a suggestion ends at the line's end unless it may go on
 //   (ai.complete.multiline: auto goes on only from an empty line);
 // - typing what the suggestion shown begins with keeps the rest of it
@@ -27,10 +30,18 @@ import { aiApi, sliceUtf8Head, sliceUtf8Tail } from './api';
 import { recordAiEvent } from './events';
 import { useAi } from './state';
 
-export const MAX_PREFIX_BYTES = 3 << 10;
-export const MAX_SUFFIX_BYTES = 1 << 10;
+/** What the hub takes before and after the cursor
+ * (backend/features/ai/protocol.ts MAX_COMPLETE_PREFIX_BYTES, _SUFFIX_). */
+export const MAX_PREFIX_BYTES = 8 << 10;
+export const MAX_SUFFIX_BYTES = 4 << 10;
+/** A token of context counts as this many bytes of UTF-8 (code and CJK
+ * text both come close to it). */
+export const BYTES_PER_TOKEN = 4;
+/** The share of the context after the cursor (unless the code before it
+ * needs less than the rest). */
+const SUFFIX_SHARE = 1 / 4;
 /** The settings' defaults (backend/features/ai/settings.ts). */
-export const COMPLETE_DEFAULTS = { debounceMs: 300, prefixLines: 40, suffixLines: 15, maxTokens: 64, multiline: 'auto' } as const;
+export const COMPLETE_DEFAULTS = { debounceMs: 300, contextTokens: 1024, maxTokens: 64, multiline: 'auto' } as const;
 /** How often a focused editor asks the hub to load the local model. */
 const WARM_EVERY_MS = 30_000;
 
@@ -38,8 +49,8 @@ const ALLOWED_SCHEMES = new Set(['file', 'git-r']);
 
 export interface CompleteTuning {
   debounceMs: number;
-  prefixLines: number;
-  suffixLines: number;
+  /** About how many tokens of the file around the cursor the model reads. */
+  contextTokens: number;
   maxTokens: number;
   multiline: 'auto' | 'never' | 'always';
 }
@@ -54,8 +65,7 @@ export function completeTuning(): CompleteTuning {
   const m = v['ai.complete.multiline']?.value;
   return {
     debounceMs: num('debounceMs', COMPLETE_DEFAULTS.debounceMs),
-    prefixLines: num('prefixLines', COMPLETE_DEFAULTS.prefixLines),
-    suffixLines: num('suffixLines', COMPLETE_DEFAULTS.suffixLines),
+    contextTokens: num('contextTokens', COMPLETE_DEFAULTS.contextTokens),
     maxTokens: num('maxTokens', COMPLETE_DEFAULTS.maxTokens),
     multiline: m === 'never' || m === 'always' ? m : 'auto',
   };
@@ -88,33 +98,103 @@ function newCompleteSessionId(): string {
 }
 
 type ModelLike = {
-  getValueInRange(r: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }): string;
   getLineCount(): number;
-  getLineMaxColumn(line: number): number;
+  getLineContent(line: number): string;
 };
 
-/** The code before the cursor (prefixLines, at most MAX_PREFIX_BYTES) and
- * after it (suffixLines, at most MAX_SUFFIX_BYTES). */
+/** The length of s in UTF-8 (a lone surrogate as U+FFFD), in bytes. */
+export function utf8Length(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
+
+/** One side of the context: its text, its size and whether the file goes
+ * on beyond it. */
+interface Side {
+  text: string;
+  bytes: number;
+  more: boolean;
+}
+
+/** A line longer than a side, cut to max bytes at its far end (its last
+ * max code units hold at least max bytes). */
+function cutLine(line: string, max: number, keep: 'start' | 'end'): Side {
+  let s = line;
+  if (keep === 'end') {
+    if (s.length > max) s = s.slice(s.length - max);
+    if ((s.charCodeAt(0) & 0xfc00) === 0xdc00) s = s.slice(1);
+    s = sliceUtf8Tail(s, max);
+  } else {
+    if (s.length > max) s = s.slice(0, max);
+    if ((s.charCodeAt(s.length - 1) & 0xfc00) === 0xd800) s = s.slice(0, -1);
+    s = sliceUtf8Head(s, max);
+  }
+  return { text: s, bytes: utf8Length(s), more: true };
+}
+
+/** The code before the cursor in whole lines, at most max bytes: the
+ * cursor's line up to it, then the lines above while they fit. */
+function codeBefore(model: ModelLike, pos: { lineNumber: number; column: number }, max: number): Side {
+  const cur = model.getLineContent(pos.lineNumber).slice(0, Math.max(0, pos.column - 1));
+  let used = utf8Length(cur);
+  if (used > max) return cutLine(cur, max, 'end');
+  const lines = [cur];
+  let line = pos.lineNumber - 1;
+  for (; line >= 1; line--) {
+    const text = model.getLineContent(line);
+    const n = utf8Length(text) + 1;
+    if (used + n > max) break;
+    lines.push(text);
+    used += n;
+  }
+  return { text: lines.reverse().join('\n'), bytes: used, more: line >= 1 };
+}
+
+/** The code after the cursor in whole lines, at most max bytes: the rest
+ * of the cursor's line, then the lines below while they fit. */
+function codeAfter(model: ModelLike, pos: { lineNumber: number; column: number }, max: number): Side {
+  const cur = model.getLineContent(pos.lineNumber).slice(Math.max(0, pos.column - 1));
+  let used = utf8Length(cur);
+  if (used > max) return cutLine(cur, max, 'start');
+  const lines = [cur];
+  const last = model.getLineCount();
+  let line = pos.lineNumber + 1;
+  for (; line <= last; line++) {
+    const text = model.getLineContent(line);
+    const n = utf8Length(text) + 1;
+    if (used + n > max) break;
+    lines.push(text);
+    used += n;
+  }
+  return { text: lines.join('\n'), bytes: used, more: line <= last };
+}
+
+/** The code around the cursor a completion reads: about contextTokens of
+ * it in whole lines (a cursor's line longer than its side alone is cut),
+ * a quarter after the cursor and the rest before, the share one side
+ * does not need going to the other, within what the hub takes. Lines are
+ * joined with \n whatever the file's line ends. */
 export function extractPrefixSuffix(
   model: ModelLike,
   pos: { lineNumber: number; column: number },
-  lines: { prefixLines: number; suffixLines: number } = COMPLETE_DEFAULTS,
+  contextTokens: number = COMPLETE_DEFAULTS.contextTokens,
 ): { prefix: string; suffix: string } {
-  const startLine = Math.max(1, pos.lineNumber - lines.prefixLines);
-  const endLine = Math.min(model.getLineCount(), pos.lineNumber + lines.suffixLines);
-  const rawPrefix = model.getValueInRange({
-    startLineNumber: startLine,
-    startColumn: 1,
-    endLineNumber: pos.lineNumber,
-    endColumn: pos.column,
-  });
-  const rawSuffix = model.getValueInRange({
-    startLineNumber: pos.lineNumber,
-    startColumn: pos.column,
-    endLineNumber: endLine,
-    endColumn: model.getLineMaxColumn(endLine),
-  });
-  return { prefix: sliceUtf8Tail(rawPrefix, MAX_PREFIX_BYTES), suffix: sliceUtf8Head(rawSuffix, MAX_SUFFIX_BYTES) };
+  const budget = Math.max(0, Math.floor(contextTokens)) * BYTES_PER_TOKEN;
+  let after = codeAfter(model, pos, Math.min(MAX_SUFFIX_BYTES, Math.floor(budget * SUFFIX_SHARE)));
+  const before = codeBefore(model, pos, Math.min(MAX_PREFIX_BYTES, budget - after.bytes));
+  // Less code before the cursor than its share: more after it.
+  const room = Math.min(MAX_SUFFIX_BYTES, budget - before.bytes);
+  if (after.more && room > after.bytes) after = codeAfter(model, pos, room);
+  return { prefix: before.text, suffix: after.text };
 }
 
 /** Whether the suggestion may go past the cursor's line: never while code
@@ -223,12 +303,7 @@ export function createInlineCompletionsProvider(
       if (roOption !== undefined && entry.editor.getOption(roOption)) return { items: [] };
 
       const tune = tuning();
-      const lineBefore = model.getValueInRange({
-        startLineNumber: position.lineNumber,
-        startColumn: 1,
-        endLineNumber: position.lineNumber,
-        endColumn: position.column,
-      });
+      const lineBefore = model.getLineContent(position.lineNumber).slice(0, position.column - 1);
       // Typed what the suggestion shown begins with: the rest of it, at once.
       if (shown && shown.model === model && shown.line === position.lineNumber && lineBefore.startsWith(shown.before)) {
         const typed = lineBefore.slice(shown.before.length);
@@ -238,7 +313,7 @@ export function createInlineCompletionsProvider(
       }
 
       const reqVersion = model.getVersionId();
-      const { prefix, suffix } = extractPrefixSuffix(model, position, tune);
+      const { prefix, suffix } = extractPrefixSuffix(model, position, tune.contextTokens);
       if (!prefix.trim()) return { items: [] };
       const multiline = allowMultiline(prefix, suffix, tune.multiline);
 

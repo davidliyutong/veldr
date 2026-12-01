@@ -1,10 +1,10 @@
 // What a parser makes of one line of a transcript (claude.ts): events
 // shaped as the Agent Client Protocol's (ACP v1) session updates, prompts,
-// turns and notices, every text cut to its limit (in UTF-8 bytes, as the
-// Go agent cut it, at a character's start) and marked when it was, no
+// turns and notices, every text cut to its limit (in UTF-8 bytes, at a
+// character's start) and marked when it was, no
 // image's data, and at most maxLineEvents events.
 import { SLUG } from '#shared/lib/brand.ts';
-import { formatRFC3339, parseRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339, parseRFC3339 } from '#shared/lib/times.ts';
 import { Transcript, TranscriptLimits, noticeMethod, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
 import { Decoder, MAX_LINE_NODES, wellFormed } from './json.ts';
 

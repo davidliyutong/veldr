@@ -81,7 +81,7 @@ describe('the trash', () => {
     write(`${top}/d/f`, 'f');
     trashFreedesktop(`${top}/.Trash-1000`, top, `${top}/d/f`, now);
     expect(read(`${top}/.Trash-1000/info/f.trashinfo`)).toContain('\nPath=d/f\n');
-    expect(escapePath('/a b/ü;,?!$&+:=@~')).toBe('/a%20b/%C3%BC%3B%2C%3F%21$&+:=@~');
+    expect(escapePath('/a b/ü;,?!$&+:=@~')).toBe('/a%20b/%C3%BC%3B%2C%3F!%24%26%2B%3A%3D%40~');
   });
 
   test('macOS: its own name, then "stem 2.ext"', () => {

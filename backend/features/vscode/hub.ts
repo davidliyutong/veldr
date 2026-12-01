@@ -49,7 +49,8 @@ export interface VSCodeOptions {
   /** The extensions every machine gets (Git Graph). */
   extensions?: readonly Extension[];
   /** --code-server-idle: a code-server without VS Code connections for
-   * this long is released; a Go duration ("20m") or milliseconds; 0: never. */
+   * this long is released; a duration ("20m", "1h30m") or milliseconds;
+   * 0: never. */
   idle?: string | number;
   /** The bridge extension (VSIX) the build carries. */
   bridgeVSIX?: () => Promise<Uint8Array | null>;
@@ -261,8 +262,9 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         } catch {
           throw new Fail('bad_request', 400, 'malformed path');
         }
-        // Before the machine is looked up: code-server started without
-        // --disable-proxy (by an earlier build) may still be running.
+        // Refused before the machine is looked up, whatever code-server
+        // runs there: it is started with --disable-proxy, and this keeps the
+        // port proxy off for one that runs without.
         if (portProxyPath(path)) {
           ctx.audit.log(c.var.who, 'denied.port_proxy', { machine: c.req.param('id'), path: `/m/${c.req.param('id')}/code${path}` });
           throw new Fail('port_proxy_disabled', 403, 'code-server port proxy disabled');

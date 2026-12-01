@@ -585,9 +585,9 @@ export class Session {
   }
 }
 
-/** Closes a stream as Go's Close does: a FIN, and what still arrives is
- * read and dropped until the other end closes too (a reset, destroy(),
- * would fail the other end while it still writes). */
+/** Closes a stream as hashicorp/yamux's Close does: a FIN, and what still
+ * arrives is read and dropped until the other end closes too (a reset,
+ * destroy(), would fail the other end while it still writes). */
 export function closeStream(st: Duplex): void {
   if (st.destroyed) return;
   st.end();

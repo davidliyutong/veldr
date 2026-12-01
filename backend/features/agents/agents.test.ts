@@ -1,6 +1,6 @@
 // The agents feature's route: its checks before the machine is asked, the
-// bound on resolves at once, and what passes from a machine (a fake of the
-// Go agent's plugin op) to the page.
+// bound on resolves at once, and what passes from a machine (a fake agent
+// answering the feature's actions) to the page.
 import { afterEach, expect, test } from 'bun:test';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Level } from '#kernel/access/index.ts';
@@ -9,7 +9,7 @@ import { Settings } from '#kernel/config/settings/index.ts';
 import { enableSetting } from '#kernel/feature.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
-import { agentsFeature, goQuery, MAX_CWD, MAX_RESOLVING } from './hub.ts';
+import { agentsFeature, MAX_CWD, MAX_RESOLVING, queryOf } from './hub.ts';
 import { agentsProtocol, RESOLVE_MS } from './protocol.ts';
 
 const sid1 = 'e6cdc860-1055-488f-9ed2-8b8019061bb9';
@@ -224,15 +224,18 @@ test('resolve does not cache transient not_found misses, while caching ok and co
   expect(a.calls).toHaveLength(3);
 });
 
-test('goQuery', () => {
-  const q = goQuery('?a=1&a=2&b=x+y&c=%2F%E2%9C%93&d=%FF&e=%zz&f;g=1&h');
+test('queryOf', () => {
+  const q = queryOf('http://h/p?a=1&a=2&b=x+y&c=%2F%E2%9C%93&f;g=1&h')!;
   expect([...q]).toEqual([
     ['a', '1'],
+    ['a', '2'],
     ['b', 'x y'],
     ['c', '/✓'],
-    ['d', null],
+    ['f;g', '1'],
     ['h', ''],
   ]);
+  // A bad escape, or bytes that are not UTF-8: no query.
+  for (const bad of ['?d=%FF', '?e=%zz', '?f=%E2%9C']) expect([bad, queryOf('http://h/p' + bad)]).toEqual([bad, null]);
 });
 
 const tail = async (tc: TestHub, m: string, q: string, signal?: AbortSignal) => {

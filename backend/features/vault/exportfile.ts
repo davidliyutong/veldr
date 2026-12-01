@@ -3,12 +3,11 @@
 // says in the clear only its format, version, the key's derivation and the
 // cipher, all bound to the ciphertext as its additional data, and the
 // content sealed with AES-256-GCM. The hub seals and opens them; values
-// never reach a browser. The Go hub's format, which files it exported
-// have.
+// never reach a browser.
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
-import { b64, derive, goJSON, open, seal, unb64, VaultError } from './crypto.ts';
+import { b64, derive, open, seal, unb64, VaultError } from './crypto.ts';
 import { kdfProblem, MAX_ENTRIES, type ExportVariable } from './store.ts';
 
 export const EXPORT_VERSION = 1;
@@ -67,9 +66,10 @@ const content = z.object({
     .nullish(),
 });
 
-/** The envelope's additional data: everything in the clear but the nonce. */
+/** The envelope's additional data: everything in the clear but the nonce,
+ * as JSON in this order. */
 const adOf = (kdf: { salt: string; time: number; memory: number; threads: number }) =>
-  goJSON({
+  JSON.stringify({
     format: exportFormat(),
     version: EXPORT_VERSION,
     kdf: { alg: 'argon2id', salt: kdf.salt, time: kdf.time, memory: kdf.memory, threads: kdf.threads },
@@ -122,7 +122,8 @@ export async function openExport(b: Uint8Array, passphrase: string): Promise<Exp
   if (f.version !== EXPORT_VERSION)
     throw new VaultError('file_version', `an export file of another version ${f.version}, not ${EXPORT_VERSION}`);
   if (f.cipher !== 'aes-256-gcm' || f.kdf?.alg !== 'argon2id') throw badFile(`cipher ${JSON.stringify(f.cipher)}`);
-  // The salt as Go re-encodes it: its additional data is of the bytes.
+  // The salt's canonical base64: the additional data was made of its
+  // bytes, however the file spells them.
   const kdf = { salt: b64(unb64(f.kdf.salt ?? '')), time: f.kdf.time, memory: f.kdf.memory, threads: f.kdf.threads };
   const why = kdfProblem(kdf);
   if (why) throw badFile(why);

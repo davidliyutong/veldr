@@ -68,12 +68,23 @@
   position: relative;
   background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 50% / 20px 20px;
 }
-.preview-body img,
-.preview-body video {
+.preview-body img {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
   margin: auto;
+}
+/* A video fills the body from its first frame, its picture inside as an
+   image's (scaled down to fit, never up): its box never follows the size
+   the element reports while the video arrives (300×150 until its
+   metadata, then the picture's), so a video a slow machine sends moves
+   nothing (MediaView). */
+.preview-body > .preview-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: scale-down;
 }
 .preview-body audio {
   margin: auto;

@@ -47,7 +47,7 @@ A feature is exported as a factory (`machinesFeature(opts)`) whose options are w
 - Everything started has an owner and an end: services take an `AbortSignal`, and what they start ends with it (rule 6 of AGENTS.md).
 - Code under `shared/`, `kernel/` and the `hub.ts` of features uses Node's modules only (`node:fs`, `node:net`, `node:child_process`, `node:sqlite`, `node:crypto`); `Bun.*` and `bun:*` only in `machine/`, `hosts/bun/`, `hosts/machine/`, the features' `machine.ts` and `machine/`, and tests (`scripts/check.sh` fails otherwise).
 - System calls Node lacks go through `machine/sys` (`bun:ffi`), never a variadic C function (on macOS/arm64 their arguments go on the stack); on Linux, `syscall(2)` with integer arguments only.
-- JSON on the wire keeps its member names. Optional fields are left out when empty; times are written with `formatRFC3339` (`#shared/lib/gotime.ts`); bytes are base64.
+- JSON on the wire keeps its member names. Optional fields are left out when empty; times are written with `formatRFC3339` (`#shared/lib/times.ts`); bytes are base64.
 - Streams: read headers with `Reader` (`#shared/lib/streamio.ts`) and hand the rest on with `release()`. Do not leave a `for await` loop over a stream early, or let one run to the end of a stream you still write to: it destroys the stream (for a yamux stream, a reset).
 - Product names come from `#shared/lib/brand.ts`; comments, logs and identifiers are English; the server returns codes, not prose.
 - Tests are `<name>.test.ts` beside the code (`bun:test`); vectors in `spec/vectors/` are read by the web UI's tests too.

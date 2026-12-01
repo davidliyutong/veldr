@@ -670,6 +670,100 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
+  test('the commit prompt follows the ai.commit settings: format, instructions, language, recent commits and the diff sent', async () => {
+    const gitCalls: Array<{ action: string; params: Record<string, unknown> }> = [];
+    const head = Array.from({ length: 300 }, (_, i) => `const v${i} = ${i};`).join('\n') + '\n';
+    const dial = agentDialer({
+      serve: async (header, conn) => {
+        const p = (header.params ?? {}) as Record<string, unknown>;
+        gitCalls.push({ action: String(header.action), params: p });
+        let result: unknown = {};
+        if (header.action === 'status') {
+          result = { branch: 'feat/ABC-12', ahead: 0, behind: 0, files: [{ path: 'a.ts', x: 'M', y: '.', kind: 'changed' }] };
+        } else if (header.action === 'diffStat') {
+          result = { worktree: null, staged: { 'a.ts': [300, 300] } };
+        } else if (header.action === 'blob') {
+          const text = p.source === 'head' ? head : head.replaceAll('const', 'let');
+          result = { exists: true, text, size: text.length };
+        } else if (header.action === 'log') {
+          result = {
+            more: false,
+            commits: [
+              { hash: 'c2', parents: ['c1'], author: 'a', email: 'e', date: 2, subject: 'feat(ui): ABC-11 add the picker' },
+              { hash: 'c1', parents: ['c0', 'x'], author: 'a', email: 'e', date: 1, subject: "Merge branch 'dev'" },
+            ],
+          };
+        }
+        await writeLine(conn.stream, { ok: true, plugin: result } satisfies Reply);
+        conn.reader.release();
+        closeStream(conn.stream);
+      },
+    });
+    const sent: Array<{ instructions: string; input: Array<{ content: Array<{ text: string }> }> }> = [];
+    const h = makeAiHub({
+      dial,
+      keys: { openai: 'sk-test' },
+      ai: {
+        fetch: async (_url, init) => {
+          sent.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ output_text: 'feat(core): ABC-12 use let', usage: { input_tokens: 1, output_tokens: 1 } }));
+        },
+      },
+      settings: { 'ai.commit.provider': 'openai' },
+    });
+    const run = async () => {
+      const res = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'commit', machine: 'local', repo: '/repo', language: 'en' }),
+      });
+      expect(res.status).toBe(200);
+      return {
+        res: (await res.json()) as { truncated?: boolean },
+        system: sent.at(-1)!.instructions,
+        user: sent.at(-1)!.input[0]!.content[0]!.text,
+      };
+    };
+    try {
+      await waitFor('local machine ready', () => h.hub.machines.get('local')?.state().status === 'ready');
+      // The defaults: the standard format, the interface's language, no history, the whole diff.
+      const plain = await run();
+      expect(plain.system).toContain('Use a single concise imperative subject line');
+      expect(plain.system).toContain('BCP-47 tag "en"');
+      expect(plain.system).not.toContain('user_instructions');
+      expect(plain.user).not.toContain('recent_commits');
+      expect(plain.res.truncated).toBeUndefined();
+      expect(gitCalls.some((c) => c.action === 'log')).toBe(false);
+
+      const st = h.settingsStore;
+      st.set('ai.commit.format', '', 'custom');
+      st.set('ai.commit.instructions', '', 'Start the subject with the ticket of the branch.\nNo body.');
+      st.set('ai.commit.language', '', 'fr');
+      st.set('ai.commit.historyCommits', '', 5);
+      st.set('ai.commit.maxDiffKiB', '', 4);
+      const custom = await run();
+      expect(custom.system).not.toContain('Use a single concise imperative subject line');
+      expect(custom.system).toMatch(
+        /<user_instructions_[a-f0-9]+>\nStart the subject with the ticket of the branch\.\nNo body\.\n<\/user_instructions_/,
+      );
+      // The language setting wins over the interface's.
+      expect(custom.system).toContain('BCP-47 tag "fr"');
+      expect(custom.system).toContain('The recent_commits data lists');
+      expect(custom.user).toMatch(/kind="recent_commits">\nfeat\(ui\): ABC-11 add the picker\n<\/untrusted_data_/);
+      expect(custom.user).not.toContain('Merge branch');
+      expect(gitCalls.find((c) => c.action === 'log')?.params).toMatchObject({ repo: '/repo', branches: ['HEAD'], limit: 10 });
+      // 4 KiB of the diff, not the whole of it.
+      expect(custom.res.truncated).toBe(true);
+      const diff = /kind="staged_diff">\n([\s\S]*?)\n<\/untrusted_data_/.exec(custom.user)![1]!;
+      expect(Buffer.byteLength(diff)).toBeLessThanOrEqual(4 << 10);
+
+      // Out of bounds is refused by the settings.
+      expect(() => st.set('ai.commit.maxDiffKiB', '', 1024)).toThrow();
+      expect(() => st.set('ai.commit.historyCommits', '', 51)).toThrow();
+      expect(() => st.set('ai.commit.language', '', 'not a tag')).toThrow();
+    } finally {
+      await h.close();
+    }
+  });
+
   test("an agent's models are read by its CLI on the hub's host when chats are off, and kept", async () => {
     let asked = 0;
     const subs: SubscriptionRunner = {
@@ -763,6 +857,33 @@ describe('AI feature routes & security guardrails', () => {
       });
       expect(gitTimedOut.status).toBe(504);
       expect(await gitTimedOut.json()).toMatchObject({ error: 'timeout' });
+    } finally {
+      await h.close();
+    }
+  });
+
+  test('a translation asks the provider for the target language by name, with the task beside the text and its syntax', async () => {
+    const bodies: { instructions?: string; input?: unknown }[] = [];
+    const h = makeAiHub({
+      keys: { openai: 'sk-test' },
+      ai: {
+        fetch: async (_url, init) => {
+          bodies.push(JSON.parse(String(init?.body)));
+          return new Response(JSON.stringify({ output_text: '// 初始化', usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200 });
+        },
+      },
+      settings: { 'ai.translate.provider': 'openai' },
+    });
+    try {
+      const res = await h.request('POST', '/api/p/ai/run', {
+        body: JSON.stringify({ task: 'translate', text: '// init', targetLanguage: 'ja', sourceHint: 'code_comment', codeLanguage: 'go' }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ task: 'translate', text: '// 初始化' });
+      const sent = JSON.stringify(bodies[0]);
+      expect(bodies[0]?.instructions).toContain('into Japanese (ja).');
+      expect(sent).toContain('Translate the literal text inside the fenced source_text block below into Japanese (ja).');
+      expect(sent).toContain('Syntax: go');
     } finally {
       await h.close();
     }

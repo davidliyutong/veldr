@@ -348,13 +348,11 @@ describe('machines API', () => {
     const res = await viewer.request('GET', '/api/perf', { host: 'localhost:7780' });
     const u = (await res.json()) as Record<string, number>;
     expect(res.status).toBe(200);
-    expect(Object.keys(u).sort()).toEqual(['cpu_ms', 'cpus', 'goroutines', 'memory', 'uptime_ms']);
+    expect(Object.keys(u).sort()).toEqual(['cpu_ms', 'cpus', 'memory', 'uptime_ms']);
     expect(u.cpu_ms).toBeGreaterThanOrEqual(0);
     expect(u.uptime_ms).toBeGreaterThanOrEqual(0);
     expect(u.memory).toBeGreaterThan(0);
     expect(u.cpus).toBeGreaterThanOrEqual(1);
-    // Bun reports no active resources (Go's goroutines were at least 1).
-    expect(u.goroutines).toBeGreaterThanOrEqual(0);
   });
 });
 

@@ -8,23 +8,22 @@
 // and the machines allowed to read a variable are in the clear; each
 // value's encryption covers its name, its machines and its inject-only
 // flag (adOf), so a file edited to let a machine read a variable no longer
-// opens it. The file is the Go hub's, which this hub replaced: it opens
-// the files that one wrote (docs/features/30-variable-vault.md).
+// opens it (docs/features/30-variable-vault.md).
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import * as userfile from '#shared/host/userfile.ts';
-import { formatRFC3339, parseRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339, parseRFC3339 } from '#shared/lib/times.ts';
 import {
   b64,
   derive,
   ecdhEphemeral,
-  goJSON,
-  goSort,
+  htmlSafeJSON,
   isCode,
   kekKey,
   Mutex,
   open,
   seal,
+  sortByUTF8,
   unb64,
   unwrap,
   validPoint,
@@ -320,9 +319,9 @@ export function checkImport(im: Import): VaultError | undefined {
 }
 
 /** The additional data of a value: the file's version, the variable's
- * name, machines (sorted) and flag as JSON. */
+ * name, machines (sorted by their bytes) and flag as HTML-safe JSON. */
 const adOf = (e: Pick<Entry, 'name' | 'machines' | 'injectOnly'>) =>
-  goJSON({ v: FILE_VERSION, name: e.name, machines: goSort(e.machines), injectOnly: !!e.injectOnly });
+  htmlSafeJSON({ v: FILE_VERSION, name: e.name, machines: sortByUTF8(e.machines), injectOnly: !!e.injectOnly });
 
 const info = (e: Entry, forgotten: readonly string[]): Info => ({
   name: e.name,

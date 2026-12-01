@@ -37,7 +37,7 @@ describe('answer', () => {
   it('gives the JSON of an answer that is ok, {} when it has none', async () => {
     expect(await answer(json(200, { a: 1 }), fail)).toEqual({ a: 1 });
     expect(await answer(new Response('', { status: 200 }), fail)).toEqual({});
-    // A list, or the null of an empty one, stays what it is.
+    // A list, or null, stays what it is.
     expect(await answer(json(200, [1]), fail)).toEqual([1]);
     expect(await answer(json(200, null), fail)).toBeNull();
     expect(await jsonBody(new Response('not json', { status: 200 }))).toEqual({});

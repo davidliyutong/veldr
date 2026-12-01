@@ -1,4 +1,4 @@
-// The TypeScript build deployed as an ssh connection deploys it, through an
+// The machine build deployed as an ssh connection deploys it, through an
 // ssh that runs the remote commands here (homes of the test's own): the
 // probe; the release's manifest (SHA256SUMS), which the hub fetches, by
 // its own HTTPS through the machine when the release is unreachable from
@@ -40,7 +40,7 @@ import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, Op, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { extendedDescribe } from '#shared/testdata/extended.ts';
-import { archiveMember, archiveName, bareName, tsVersion, type TSBuild } from './builds.ts';
+import { archiveMember, archiveName, bareName, buildVersion, type MachineBuild } from './builds.ts';
 import { deployCode } from './errors.ts';
 import { dialNode } from './local.ts';
 import { ownFile, Release, SUMS, type ReleaseOptions } from './release.ts';
@@ -289,7 +289,7 @@ async function nodeEnvironment(session: Session): Promise<string> {
 
 /** The build of this host's platform from a release of the test's own
  * (a new hub: nothing remembered); loads counts the hub's uploads. */
-function build(o: Partial<ReleaseOptions> = {}): TSBuild & { loads: number; logs: string[] } {
+function build(o: Partial<ReleaseOptions> = {}): MachineBuild & { loads: number; logs: string[] } {
   const logs: string[] = [];
   const rel = new Release({
     version: 'test-deploy',
@@ -300,18 +300,17 @@ function build(o: Partial<ReleaseOptions> = {}): TSBuild & { loads: number; logs
   });
   const url = rel.url(archiveName(key));
   const b = {
-    kind: 'ts' as const,
     key,
     ...(url ? { url } : {}),
     loads: 0,
     logs,
-    digests: (x: Parameters<TSBuild['digests']>[0]) => rel.digests(key, x),
-    load: (d: Parameters<TSBuild['load']>[0]) => (b.loads++, rel.load(key, d)),
+    digests: (x: Parameters<MachineBuild['digests']>[0]) => rel.digests(key, x),
+    load: (d: Parameters<MachineBuild['load']>[0]) => (b.loads++, rel.load(key, d)),
   };
   return b;
 }
 
-const options = (b: TSBuild & { logs: string[] }, o: Partial<SSHOptions> = {}): SSHOptions => ({
+const options = (b: MachineBuild & { logs: string[] }, o: Partial<SSHOptions> = {}): SSHOptions => ({
   target: 'box',
   controlDir: '',
   builds: async () => b,
@@ -320,7 +319,7 @@ const options = (b: TSBuild & { logs: string[] }, o: Partial<SSHOptions> = {}): 
   ...o,
 });
 
-const installed = (home: string) => join(home, AGENT_DIR, tsVersion(sha256(exe)));
+const installed = (home: string) => join(home, AGENT_DIR, buildVersion(sha256(exe)));
 const saw = (b: { logs: string[] }, s: string) => b.logs.some((l) => l.includes(s));
 
 test('the probe reports the C library, its C++ runtime and SSE4.2; a machine Bun cannot run on is refused', () => {
@@ -370,7 +369,7 @@ test.skipIf(!supported)("a machine's builds, newest first, by their directories;
   expect(spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: join(home, 'none'), PATH: '/usr/bin:/bin' } }).status).toBe(0);
 });
 
-extendedDescribe.skipIf(!supported)('the TypeScript build over ssh', () => {
+extendedDescribe.skipIf(!supported)('the machine build over ssh', () => {
   test('a machine with an older build is reached through it at once; this build is installed behind it, and the next dial reaches it', async () => {
     reset();
     const home = machine();

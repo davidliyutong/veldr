@@ -7,7 +7,6 @@
 // (codexEvidence): within the page read, else within a bounded look back
 // from the page's start, else the first such line after it in the page.
 import { posix } from 'node:path';
-import { trimSpace } from '#shared/lib/gostrings.ts';
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
 import { exitCode } from './claude.ts';
 import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
@@ -279,7 +278,7 @@ function countStrings(raw: string | null): [number, boolean] {
 }
 
 function injected(s: string): boolean {
-  const t = trimSpace(s);
+  const t = s.trim();
   return t.startsWith('<environment_context>') || t.startsWith('<user_instructions>');
 }
 
@@ -722,10 +721,10 @@ function codexCallOutput(it: Obj, o: LineOut): void {
     if (raw.success === false) status = 'failed';
   }
   let out = text.join('');
-  if (trimSpace(out) === PLAN_UPDATED) return;
+  if (out.trim() === PLAN_UPDATED) return;
   let code = 0;
   let hasCode = false;
-  if (trimSpace(out).startsWith('{')) {
+  if (out.trim().startsWith('{')) {
     try {
       const j = JSON.parse(out) as { output?: unknown; metadata?: { exit_code?: unknown } };
       if (typeof j?.output === 'string') {

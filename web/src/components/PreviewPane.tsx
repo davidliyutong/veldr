@@ -12,7 +12,9 @@ import * as L from '../term/layout';
 import { fileUrl, formatSize, listDir, type RemoteStat } from '../lib/files';
 import { mediaExt } from '../terminal/links';
 import { actions } from '../actions';
+import { canDownload, startDownload } from '../download';
 import { t } from '../i18n';
+import { selectScope } from '../selectionScope';
 import { usePluginOn } from '../plugins/registry';
 import { Code } from '../highlight/Code';
 import { languageOf } from '../highlight/languages';
@@ -35,7 +37,10 @@ export function dirname(p: string) {
 /** Whether a path is shown by MediaView (an image, video, audio or PDF). */
 export const isMediaPath = (path: string) => mediaExt.test(path);
 
-/** An image, video, audio file or PDF of a machine, as large as fits. */
+/** An image, video, audio file or PDF of a machine, as large as fits. A
+ * video's box is the body's from its first frame (.preview-video), its
+ * picture inside: the sizes the element reports while a slow machine sends
+ * it (300×150, then the picture's) move nothing. */
 export function MediaView({ m, path, shown = true }: { m: string; path: string; shown?: boolean }) {
   const [videoError, setVideoError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -69,6 +74,7 @@ export function MediaView({ m, path, shown = true }: { m: string; path: string; 
           <video
             key={reloadKey}
             ref={videoRef}
+            className="preview-video"
             src={url}
             controls
             autoPlay={shown}
@@ -262,14 +268,12 @@ export function PreviewPane({
             {rendered ? <CodeIcon /> : <Eye />}
           </button>
         )}
-        <a className="btn" href={fileUrl(m, path, true)}>
-          {t('preview.download')}
-        </a>
+        {canDownload(m) && <button onClick={() => startDownload(m, [path])}>{t('preview.download')}</button>}
         {!viewOnly && code && (
           <button onClick={() => void actions.openInCode(m, path, 1, undefined, pane)}>{t('preview.openInCode')}</button>
         )}
       </div>
-      <div className="preview-body">
+      <div className="preview-body" {...selectScope}>
         {error && <div className="error pad">{error}</div>}
         {isMedia && <MediaView m={m} path={path} shown={shown} />}
         {text !== undefined &&

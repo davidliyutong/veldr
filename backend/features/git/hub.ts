@@ -74,7 +74,7 @@ export function queryParams(q: URLSearchParams): Params {
     const v = q.get(k);
     if (!v) continue;
     const n = Number(v);
-    if (!/^[+-]?\d+$/.test(v) || !Number.isSafeInteger(n)) throw new Fail('bad_request', 400, `${k} is not a number`);
+    if (!/^\d+$/.test(v) || !Number.isSafeInteger(n)) throw new Fail('bad_request', 400, `${k} is not a number`);
     p[k] = n;
   }
   for (const k of queryFlags) {
@@ -111,8 +111,7 @@ export function auditFields(p: Record<string, unknown>): Record<string, unknown>
 }
 
 /** A change's (or a body read's) JSON body: an object (null is none), at
- * most MAX_BODY bytes; anything else fails with bad_request, as the Go
- * hub's did. */
+ * most MAX_BODY bytes; anything else fails with bad_request. */
 async function changeBody(c: Ctx): Promise<Record<string, unknown>> {
   let bytes: Uint8Array;
   try {
@@ -133,8 +132,8 @@ async function changeBody(c: Ctx): Promise<Record<string, unknown>> {
 }
 
 /** A change's (or a body read's) parameters as the agent reads them: a
- * member that is null is none (Go leaves the field as it is); one of
- * another type fails with bad_params, the agent's code. */
+ * member that is null is none; one of another type fails with bad_params,
+ * the agent's code. */
 function changeParams(body: Record<string, unknown>): Params {
   const r = params.safeParse(Object.fromEntries(Object.entries(body).filter(([, v]) => v !== null)));
   if (!r.success) throw new Fail('bad_params', 400, r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '));

@@ -4,8 +4,7 @@
 // per line). It asks the hub for variables through the agent's
 // <run>/vault.sock, which relays each connection to the hub (op vault,
 // #machine/vault.ts); the hub decides what the machine may read
-// (docs/features/30-variable-vault.md). The Go build of earlier releases
-// answered the same.
+// (docs/features/30-variable-vault.md).
 //
 // The protocol is the official MCP TypeScript SDK's
 // (@modelcontextprotocol/server): its stdio transport, the handshake and
@@ -13,8 +12,8 @@
 // and the client's notifications/cancelled, which aborts the call (its
 // request to the hub is closed, which the hub takes as a denial; its
 // command is killed) and leaves it unanswered. The tools are the low-level
-// Server's handlers, so that their definitions and refusals are the Go
-// server's to the byte: a call with arguments a tool does not take is
+// Server's handlers, so that their definitions and refusals are exactly
+// TOOLS and the server's own: a call with arguments a tool does not take is
 // refused with "invalid params" (-32602), never run.
 import { connect, type Socket } from 'node:net';
 import { once } from 'node:events';
@@ -41,7 +40,7 @@ const INSTRUCTIONS =
 
 const STR = { type: 'string' };
 
-/** The tools, as the Go server lists them. */
+/** The tools, as the server lists them. */
 export const TOOLS: Tool[] = [
   {
     name: 'list_variables',

@@ -15,7 +15,15 @@ export const en = {
   'agents.switchToChat.confirmMessage':
     '{agent} is currently active in this terminal. Switching will gracefully stop the CLI process and continue the session in a Chat pane.',
   'agents.switchToChat.confirmButton': 'Switch to Chat',
-  'agents.switchToChat.exitTimeout': '{agent} did not exit in time. Exit the CLI manually, then click Continue in Chat.',
+  'agents.switchToChat.exitTimeout':
+    '{agent} was sent {command} but had not exited after {seconds} s. It may be asking something in the terminal: answer it or quit {agent} there, then click Continue in Chat.',
+  'agents.switchToChat.noTerminal':
+    '{agent} could not be asked to exit: its terminal is not shown on this page. Show the terminal, then try again.',
+  'agents.switchToChat.stillWorking':
+    '{agent} is still working or waiting for an answer after Ctrl+C. Finish or stop its turn in the terminal, then try again.',
+  'agents.switchToChat.menu':
+    '{agent} shows a list or dialog in the terminal, and Enter would pick its selected option. Answer or close it there, then try again.',
+  'agents.switchToChat.showTerminal': 'Show Terminal',
   'agents.preview.open': 'Open {agent} transcript preview',
   'agents.preview.close': 'Close {agent} transcript preview',
   'agents.preview.pullHint': 'Click or pull down to preview {agent} transcript',
@@ -39,6 +47,9 @@ export const en = {
   'agents.preview.sendPlaceholder': 'Send message to {agent} in terminal…',
   'agents.preview.sendButton': 'Send',
   'agents.preview.sendBlocked': 'Agent is waiting for confirmation in the terminal — switch to CLI to respond.',
+  'agents.preview.sendMenu':
+    '{agent} shows a list or dialog in the terminal (such as whether to switch models): Enter would pick its selected option, so nothing was sent. Answer it in the terminal first.',
+  'agents.preview.showTerminal': 'Show Terminal',
   'agents.preview.sendViewOnly': 'Cannot send input in read-only mode.',
   'agents.preview.sendNotLive': 'Terminal is no longer running.',
   'agents.preview.sendFailed': 'Could not send input to the terminal.',

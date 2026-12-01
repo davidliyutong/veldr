@@ -99,6 +99,17 @@ body.resizing-row * {
   cursor: row-resize !important;
   user-select: none;
 }
+/* A drag that began in a selection scope (selectionScope.ts) selects
+   nothing outside it: while it lasts, only the scope's text can be
+   selected. */
+html.select-scoped *:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+html.select-scoped [data-select-active] {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+}
 body.resizing iframe,
 body.resizing-row iframe,
 body.dragging iframe {

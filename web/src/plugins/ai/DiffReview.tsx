@@ -15,6 +15,7 @@ import { Check, Copy, Database, RefreshCw, Sparkles, Square, X } from 'lucide-re
 import type * as MonacoNs from 'monaco-editor';
 import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
+import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
 import { consumeDiffJump, useGitAiHooks, type GitDiffReviewContext } from '../git/aiHooks';
 import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, type ReviewItemResult } from './api';
@@ -169,7 +170,12 @@ interface ReviewCardProps {
 function ReviewCard({ hunk, item, viewOnly, copied, inline, cardRef, onJump, onCopy, onRegenerate, onClose }: ReviewCardProps) {
   const badge = cachedBadge(item);
   return (
-    <div ref={cardRef} className={inline ? 'ai-viewzone-card' : 'ai-review-card'} data-hunk-key={hunkKey(hunk.hunkId, hunk.contentHash)}>
+    <div
+      ref={cardRef}
+      className={inline ? 'ai-viewzone-card' : 'ai-review-card'}
+      data-hunk-key={hunkKey(hunk.hunkId, hunk.contentHash)}
+      {...selectScope}
+    >
       <div className="ai-review-card-head small">
         <button type="button" className="link" onClick={onJump}>
           @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@

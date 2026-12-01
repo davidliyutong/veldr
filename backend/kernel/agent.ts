@@ -92,7 +92,8 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
   } catch (e) {
     throw failOf(e);
   }
-  // An action without a result; null is a result (a Go nil slice).
+  // An action without a result (none in the reply) parses as {}; null is
+  // a result of its own.
   const parsed = def.result.safeParse(raw === undefined ? {} : raw);
   if (!parsed.success) {
     conn.reader.release();

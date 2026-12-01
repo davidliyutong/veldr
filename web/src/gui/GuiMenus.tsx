@@ -3,6 +3,7 @@ import { AppWindow, MonitorUp, MonitorX } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
+import { selectScope } from '../selectionScope';
 import { guiKey, openGuiWindow, terminalWindows, useGui, type GuiErrorDetail, type GuiWindow } from './state';
 import { enableGui } from './enable';
 import { useDismiss } from '../components/useDismiss';
@@ -133,7 +134,11 @@ export function GuiErrorNote({ m, label, error, detail }: { m: string; label: st
         <div className="gui-menu gui-error" data-float="" role="dialog" aria-label={title}>
           <div className="gui-error-title">{title}</div>
           {view.hint && <div className="gui-error-hint">{view.hint}</div>}
-          {preText && <pre className="gui-error-text">{preText}</pre>}
+          {preText && (
+            <pre className="gui-error-text" {...selectScope}>
+              {preText}
+            </pre>
+          )}
           <div className="muted small">{t('gui.errorRetry')}</div>
           <div className="gui-error-actions">
             {copyText && (

@@ -47,6 +47,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 46 | [Remote mode and hublink](46-remote-mode.md) | Hub UI/backend halves, Noise IK multiplexed sessions over `client.sock` and `veldr dial`, paired devices, restricted SSH pairing, remote port forwarding, remote vault proofs, and the versioned backend API contract. |
 | 47 | [Agent collaboration](47-agent-collab.md) | Workspace-scoped agent interconnect MCP (27 tools), default-off per-workspace switches, strict approval binding, SQLite mailbox and wake controller, and Git-backed managed config distribution activated atomically into chat sessions only. |
 | 48 | [Agent browser extraction and CDP automation](48-agent-browser-cdp.md) | Isolated-world read-only `read_browser` extractor and on-demand CDP 1.3 browser automation (`browser_act`) on desktop `WebContentsView`s with strict per-action approvals and immediate user takeover. |
+| 49 | [The command in terminals](49-terminal-command.md) | `veldr` first in `PATH` in the terminals the product starts, linked from each machine's data directory; `veldr open PATH` shows files in the editor of the window whose user typed into that terminal last. |
 
 ## Writing a feature document
 

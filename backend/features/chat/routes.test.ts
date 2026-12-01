@@ -260,10 +260,6 @@ describe('routes', () => {
     // Asked once per agent session.
     expect((await r.call('POST', m('new'), '{"kind":"claude","cwd":"/w"}'))[0]).toBe(200);
     expect(r.host.sdkAsks).toHaveLength(1);
-    // A machine of the Go build needs none.
-    r.board.o.sdk.forget('gpu');
-    r.host.sdk = 'go';
-    expect((await r.call('POST', m('new'), '{"kind":"claude","cwd":"/w"}'))[0]).toBe(200);
     // Without it, and with the hub offline and no operator's copy, the
     // chat is refused and the host never asked.
     r.board.o.sdk.forget('gpu');
@@ -352,8 +348,10 @@ describe('routes', () => {
     expect(r.lastAudit()).toMatchObject({ event: 'chat.handoff', chat: id, status: 200 });
     const req = f.requests.at(-1)!;
     expect([req.op, req.chat]).toEqual(['attach', id]);
-    // The last sequence number Go takes, as Go writes it.
-    expect(req.from).toBe(2 ** 64);
+    // After every stored event, as the largest sequence number the chat
+    // host takes (a larger one is refused as bad_request).
+    expect(req.from).toBe(chat.AFTER_ALL);
+    expect(chat.AFTER_ALL).toBe(Number.MAX_SAFE_INTEGER);
     expect(f.commands.map((c) => c.op)).toEqual(['handoff']);
     f.ackErr.set(chat.CommandOp.Handoff, { code: chat.Code.Busy, message: 'a turn runs' });
     expect(await r.call('POST', m(`handoff?chat=${id}`))).toMatchObject([409, { error: 'busy' }]);
@@ -388,7 +386,7 @@ describe('routes', () => {
       version: 'v1.2.3',
       pid: 4242,
       terminalId: 't3',
-      startedAt: '0001-01-01T00:00:00Z',
+      startedAt: '2026-01-01T00:00:00Z',
       conns: 0,
       watchers: 0,
       liveAgents: 1,
@@ -423,6 +421,7 @@ describe('routes', () => {
       version: 'v1.2.3',
       proto: chat.PROTO,
       terminalId: 't3',
+      startedAt: '2026-01-01T00:00:00Z',
       liveAgents: 1,
       totalChats: 2,
       settings: chat.defaultHostSettings(),
@@ -430,38 +429,21 @@ describe('routes', () => {
     });
     expect(box).toMatchObject({ running: false, status: 'offline' });
 
-    // An older host without host_status: its chats and its hello.
-    f.reqErr.set(chat.Op.HostStatus, { code: chat.Code.BadRequest, message: 'unknown op' });
-    const id = chat.newChatID();
-    f.chats.set(id, testChat({ id, state: chat.State.Working, status: chat.Status.Working, agentVersion: '1.0' }));
-    f.chats.set(chat.newChatID(), testChat({ id: chat.newChatID(), state: chat.State.Closed }));
+    // A host that cannot tell its status is an error of its own.
+    f.reqErr.set(chat.Op.HostStatus, { code: chat.Code.Failed, message: 'no status' });
     [code, out] = await r.call('GET', '/api/p/chat/hosts?refresh=1');
     expect((out.hosts as unknown[])[0]).toEqual({
       machine: 'gpu',
       label: 'gpu',
       machineStatus: 'ready',
-      running: true,
-      status: 'running',
-      pid: 1,
-      version: 'test',
-      proto: chat.PROTO,
-      liveAgents: 1,
-      totalChats: 2,
-      sessions: [
-        {
-          chat: id,
-          kind: 'codex',
-          title: '',
-          cwd: '/w',
-          sessionId: '',
-          state: 'working',
-          status: 'working',
-          updated: '2026-01-01T00:00:00Z',
-          bytes: 0,
-          agentVersion: '1.0',
-        },
-      ],
+      running: false,
+      status: 'error',
+      totalChats: 0,
+      sessions: [],
+      error: 'failed',
+      message: 'no status',
     });
+    f.reqErr.delete(chat.Op.HostStatus);
 
     // host/stop ends a host that runs nothing, refused while one works.
     f.reqErr.set(chat.Op.Shutdown, { code: chat.Code.Busy, message: 'working' });

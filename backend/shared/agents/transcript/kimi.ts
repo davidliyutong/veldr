@@ -4,8 +4,7 @@
 //   { timestamp, message: { type: 'TurnBegin' | 'TurnEnd' | 'StepInterrupted' | 'ContentPart' | 'ToolCall' | 'ToolResult' | 'StatusUpdate' | 'CompactionEnd' | ..., payload } }
 // and flat JSONL records:
 //   { timestamp, type: 'turn.start' | 'turn.end' | 'user.message' | 'assistant.message' | 'assistant.delta' | 'tool.call' | 'tool.result' | 'usage.record' | 'compaction' | 'error', ... }
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
-import { trimSpace } from '#shared/lib/gostrings.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Notice, Turn } from '#shared/proto/agentproto/index.ts';
 import { exitCode, plain } from './claude.ts';
 import { LineOut, MAX_ITEMS, MAX_TITLE, bounds, cutMiddle, cutText, imageBlock, setMeta, type Limits, type Obj } from './events.ts';
@@ -47,7 +46,7 @@ function setTimestamp(raw: unknown, o: LineOut): void {
 
 function kimiToolTitle(name: string, input: Obj): string {
   for (const k of ['command', 'cmd', 'path', 'file_path', 'url', 'query', 'pattern', 'description']) {
-    const s = trimSpace(sval(input[k]));
+    const s = sval(input[k]).trim();
     if (s !== '') return cutText(s, MAX_TITLE)[0];
   }
   return cutText(name, MAX_TITLE)[0];
@@ -56,13 +55,13 @@ function kimiToolTitle(name: string, input: Obj): string {
 function extractUserBlocks(raw: unknown, o: LineOut): Obj[] {
   const blocks: Obj[] = [];
   if (typeof raw === 'string') {
-    if (trimSpace(raw) !== '') blocks.push(o.textBlock(raw));
+    if (raw.trim() !== '') blocks.push(o.textBlock(raw));
     return blocks;
   }
   if (Array.isArray(raw)) {
     for (const item of raw.slice(0, MAX_ITEMS)) {
       if (typeof item === 'string') {
-        if (trimSpace(item) !== '') blocks.push(o.textBlock(item));
+        if (item.trim() !== '') blocks.push(o.textBlock(item));
         continue;
       }
       const m = asObj(item);
@@ -309,7 +308,7 @@ export function parseKimiLine(line: string, off: number, o: LineOut): void {
     case 'Error':
     case 'error': {
       const text = sval(payload.message) || sval(payload.error) || sval(payload.text);
-      if (trimSpace(text) !== '') o.notice(Notice.Error, { text: o.text(text)[0] });
+      if (text.trim() !== '') o.notice(Notice.Error, { text: o.text(text)[0] });
       break;
     }
 

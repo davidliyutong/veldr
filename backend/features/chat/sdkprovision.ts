@@ -10,9 +10,7 @@
 // each checked against the pinned integrity before it is used, cached or
 // sent. Nothing of it is part of the hub.
 //
-// A machine of the Go build answers that it has no such action: its chat
-// host speaks Claude Code's protocol itself, and nothing is installed. A
-// machine whose chat host could not get the SDK is refused with
+// A machine whose chat host could not get the SDK is refused with
 // sdk_unavailable, saying what each source said (a URL by its origin and
 // path only); that failure holds for a while on the same agent session for
 // the asks of a page's subscriptions, while a new chat asks again. Each
@@ -151,8 +149,7 @@ class NoTarball extends Error {
 
 /** What a machine's chat host needs of the SDK, as this hub got it there. */
 interface MachineState {
-  /** The agent session the SDK was found installed on (or found needless
-   * on: a Go build's); null until then. */
+  /** The agent session the SDK was found installed on; null until then. */
   session: object | null;
   /** When it was. */
   at: number;
@@ -245,9 +242,6 @@ export class SdkProvision {
     try {
       res = await call(m, chatProtocol, 'sdk', this.o.offline ? {} : { url: this.url }, { signal, timeoutMs: this.o.machineMs });
     } catch (e) {
-      // A machine build without the action (the Go build's chat host needs
-      // no SDK).
-      if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) return;
       // The machine's own download, when it was asked for one, ended so.
       if (!this.o.offline) audit(false, messageOf(e));
       signal.throwIfAborted();

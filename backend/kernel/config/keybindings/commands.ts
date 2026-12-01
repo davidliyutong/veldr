@@ -35,6 +35,9 @@ export interface Command {
   section: string;
   when: When;
   defaults: readonly Default[];
+  /** A command held down (push-to-talk): its keys may also be a modifier
+   * gesture (keys.ts), "alt" held alone or "alt alt" tapped twice. */
+  gestures?: boolean;
 }
 
 /** The keyboard page's sections, in order. */
@@ -78,7 +81,8 @@ const always = (id: string, section: string, ...defaults: Default[]): Command =>
  * focus from the active editor or VS Code pane to its pane header on every
  * platform (and returns focus when already there), but is left to the
  * program of a terminal that has the keyboard; no other default is a
- * chord, Ctrl or Alt with a letter alone, or a function key. Browsers get
+ * chord, Ctrl or Alt with a letter alone, or a function key (Option/Alt held
+ * alone, push-to-talk's gesture, leaves every key to the terminal). Browsers get
  * only keys they leave to pages: find, the command palette on macOS (Cmd+K;
  * Cmd+Shift+P opens a private window in Firefox, as Ctrl+Shift+P does
  * elsewhere, where no key is left for it and the status bar opens it), the
@@ -93,6 +97,10 @@ export const COMMANDS: readonly Command[] = [
   cmd('app.addMachine', 'app'),
   // The desktop app on macOS: System Settings at Full Disk Access.
   cmd('app.fullDiskAccess', 'app'),
+  // The AI plugin's dictation (web/src/plugins/ai/pushToTalk.ts), wherever
+  // the keyboard is: Option/Alt held alone listens until it is let go. Its
+  // keys may be a modifier held or tapped twice ("alt alt") or any key.
+  { ...always('ai.pushToTalk', 'app', { key: 'alt', platforms: [] }), gestures: true },
 
   cmd('workspace.switch', 'workspace', on(macApp, 'cmd+p'), on(winLinuxApp, 'ctrl+shift+k')),
   cmd('workspace.next', 'workspace', on(macApp, 'cmd+ctrl+down'), on(winApp, 'ctrl+shift+pagedown'), on(linuxApp, 'ctrl+alt+down')),

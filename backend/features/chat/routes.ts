@@ -75,8 +75,8 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 /** The ids of the agent kinds with a chat. */
 const chatKinds = (): string[] => agentkinds.chatKinds().map((k) => k.id);
 
-/** Whether s is a clean absolute path of a machine (POSIX): what Go's
- * path.Clean leaves as it is. */
+/** Whether s is a clean absolute path of a machine (POSIX): "/", or "/"
+ * and names, none of them empty, "." or "..". */
 export function validCwd(s: string): boolean {
   if (!s.startsWith('/') || Buffer.byteLength(s) > MAX_PATH || s.includes('\0')) return false;
   if (s === '/') return true;

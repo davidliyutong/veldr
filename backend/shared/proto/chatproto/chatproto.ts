@@ -43,6 +43,11 @@ export const TOOL_OUTPUT_END = 16 << 10;
 export const MAX_EVENTS_LIMIT = 1000;
 /** Default UTF-8 byte budget of one Op.Events page or Op.Attach window. */
 export const MAX_EVENTS_PAGE_BYTES = 2 << 20;
+/** The Request.from of an Op.Attach that wants no stored event, only the
+ * commands of its connection (the hub's handoff): after every sequence
+ * number a chat reaches. Sequence numbers are safe integers: this is the
+ * largest the host takes, and it refuses a larger one (Code.BadRequest). */
+export const AFTER_ALL = Number.MAX_SAFE_INTEGER;
 /** The socket's file name in the instance's run directory. */
 export const SOCKET_NAME = 'chat.sock';
 /** The longest a host takes to end once it stops (Op.Shutdown, a signal,
@@ -507,8 +512,7 @@ export interface HostStatus {
   totalBytes: number;
   ending: number;
   settings: HostSettings;
-  /** null from a Go host that has none. */
-  sessions: HostSessionInfo[] | null;
+  sessions: HostSessionInfo[];
 }
 
 /** The reasons of an AgentStatus that is not available. */
@@ -641,8 +645,8 @@ export interface Chat {
   capabilities: Capabilities;
 }
 
-/** What Op.Watch tells of the chat. Members Go leaves out when empty are
- * left out, so the line is the one the Go host writes. */
+/** What Op.Watch tells of the chat: its members that are empty (seen 0,
+ * not unread, not archived) left out. */
 export function stateOf(c: Chat): ChatState {
   return {
     id: c.id,
@@ -731,8 +735,7 @@ export interface ConfigOption {
   category?: string;
   type: string;
   currentValue: string;
-  /** null from a Go writer that has none. */
-  options: ConfigValue[] | null;
+  options: ConfigValue[];
 }
 
 /** A value of a ConfigOption. */
@@ -1207,13 +1210,12 @@ export const Code = {
   /** Op.Trust of a directory that may not be trusted (see Op.Trust). */
   UnsafeFolder: 'unsafe_folder',
   /** The agent's adapter runs on a library the machine does not have and
-   * could not get (the TypeScript build's Claude Code adapter: Anthropic's
+   * could not get (Claude Code's adapter: Anthropic's
    * Agent SDK, fetched on use). */
   SdkUnavailable: 'sdk_unavailable',
 } as const;
 
-/** Why a request, a command, a turn or a chat failed (the Go package's
- * Error). message is for logs and for a reader who wants the detail;
+/** Why a request, a command, a turn or a chat failed. message is for logs and for a reader who wants the detail;
  * programs go by code. */
 export interface ChatError {
   code: string;

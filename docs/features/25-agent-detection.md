@@ -12,7 +12,7 @@ Non-goals: herdr's hooks and plugin integrations; manifests from the network or 
 
 ## Design
 
-**The rules** (`backend/features/agents/machine/detect`): herdr's manifests (`manifests/*.toml`), unchanged and embedded ([licenses/herdr-detect](../../licenses/herdr-detect/README.md)), parsed strictly within herdr's limits, their expressions run as RE2 (re2js, linear time) with Rust-only spellings rewritten; what they parse to is held to `testdata/manifests.json` ([AGENTS.md](../../AGENTS.md), gotchas). `identify.ts` names the agent of a process; `tracker.ts` is one agent's state machine, in which the program's own report applies at once (`error` reads as blocked) and suspends screen reads.
+**The rules** (`backend/features/agents/machine/detect`): herdr's manifests (`manifests/*.toml`), unchanged and embedded ([licenses/herdr-detect](../../licenses/herdr-detect/README.md)), and this project's amendments (`amendments/*.toml`, the same format), whose rules are added after those of herdr's manifest of the same id for screens herdr's rules do not know, so that a newer herdr's files replace its own as they are; all parsed strictly within herdr's limits, their expressions run as RE2 (re2js, linear time) with Rust-only spellings rewritten; what they parse to is held to `testdata/manifests.json` ([AGENTS.md](../../AGENTS.md), gotchas). `identify.ts` names the agent of a process; `tracker.ts` is one agent's state machine, in which the program's own report applies at once (`error` reads as blocked) and suspends screen reads.
 
 **In the agent** (op `detect`, `backend/features/agents/machine/detector.ts`), open while some client follows the machine ([22](22-terminal-protocol.md)): the agent attaches to an agent terminal as an observer whose output only schedules a `terminal.read`, and sends the hub one line per change, `{terminal, agent, status}`. Hidden terminals are skipped; a chat's agents report through the chat host ([37](37-agent-chats.md)). While the agents plugin is on, each line also carries the agent's session ([35](35-agent-native-view.md)).
 
@@ -30,6 +30,7 @@ Non-goals: herdr's hooks and plugin integrations; manifests from the network or 
 ## Failure modes
 
 - **An agent's interface changes** → its rules stop matching until herdr's manifests follow.
+- **A question herdr's rules do not know** → the terminal reads idle; an amendment reports it: Codex's question near a rate limit whether to switch to a smaller model ("Approaching rate limits", "Keep current model" on the last lines, as codex-cli 0.172.0 shows it; `amendments/codex.toml`) is `blocked`, so the terminal preview folds and sends nothing into it ([35](35-agent-native-view.md)). A list the user opened (`/model`) stays idle.
 - **Unknown agent or launcher** → no agent; OSC 7501 still shows. **No manifest** → named, status `unknown`.
 - **Detect stream ends** → the hub clears the machine's agents and reopens it with backoff.
 - **Observer cannot attach** → the screen is read on every poll.
@@ -40,6 +41,6 @@ The agent reads the user's own terminals' screens, as the user, and sends only a
 
 ## Testing
 
-- `backend/features/agents/machine/detect/detect.test.ts` (manifests, the screens of `testdata/`, the tracker), `backend/features/agents/machine/detector.test.ts` and `machine.test.ts` (the op on a fake clock and terminal core).
+- `backend/features/agents/machine/detect/detect.test.ts` (manifests and amendments, the screens of `testdata/`, the tracker), `backend/features/agents/machine/detector.test.ts` and `machine.test.ts` (the op on a fake clock and terminal core).
 - `backend/features/terminals/terminals.test.ts` (`agents`), `sessions.test.ts`: records, `/ws`, seen turns.
 - A fake `claude` in a real herdr-core: `make it` (`backend/features/terminals/integration.test.ts`, `backend/features/agents/integration.test.ts`), `e2e/tests/attention.spec.ts`.

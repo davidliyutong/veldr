@@ -10,11 +10,13 @@ import { DiffToolbarReview } from '../plugins/ai/DiffReview';
 import { computeRawLineChanges, extractReviewHunks } from '../plugins/ai/hunks';
 import {
   allowMultiline,
+  BYTES_PER_TOKEN,
   COMPLETE_DEFAULTS,
   createInlineCompleteManager,
   createInlineCompletionsProvider,
   extractPrefixSuffix,
   trimOverlap,
+  utf8Length,
   MAX_PREFIX_BYTES,
   MAX_SUFFIX_BYTES,
   type EditorCompleteEntry,
@@ -525,8 +527,7 @@ describe('Inline FIM completion, Push-to-Talk & Multi-Surface Dictation (Batch 3
       getLanguageId: () => 'typescript',
       getVersionId: () => version,
       getLineCount: () => 1,
-      getLineMaxColumn: () => 20,
-      getValueInRange: (r: { startColumn: number; endColumn: number }) => (r.startColumn === 1 ? 'const x = ' : ';'),
+      getLineContent: () => 'const x = ;',
     };
     const fakeEditor = {
       getModel: () => fakeModel,
@@ -571,16 +572,15 @@ describe('Inline FIM completion, Push-to-Talk & Multi-Surface Dictation (Batch 3
     readOnlyOpt = false;
     scheme = 'file';
 
-    // UTF-8 byte caps hold for CJK prefix & suffix.
-    const cjkModel = {
-      getLineCount: () => 1,
-      getLineMaxColumn: () => 5000,
-      getValueInRange: () => '中文代码'.repeat(1000),
-    };
-    const { prefix, suffix } = extractPrefixSuffix(cjkModel, { lineNumber: 1, column: 2500 });
+    // UTF-8 byte caps hold for CJK prefix & suffix, at the largest context too.
+    const cjkModel = { getLineCount: () => 1, getLineContent: () => '中文代码'.repeat(4000) };
     const enc = new TextEncoder();
-    expect(enc.encode(prefix).byteLength).toBeLessThanOrEqual(MAX_PREFIX_BYTES);
-    expect(enc.encode(suffix).byteLength).toBeLessThanOrEqual(MAX_SUFFIX_BYTES);
+    for (const tokens of [COMPLETE_DEFAULTS.contextTokens, 3072]) {
+      const { prefix, suffix } = extractPrefixSuffix(cjkModel, { lineNumber: 1, column: 8000 }, tokens);
+      expect(enc.encode(prefix).byteLength).toBeLessThanOrEqual(Math.min(MAX_PREFIX_BYTES, tokens * BYTES_PER_TOKEN));
+      expect(enc.encode(suffix).byteLength).toBeLessThanOrEqual(MAX_SUFFIX_BYTES);
+      expect(enc.encode(prefix + suffix).byteLength).toBeLessThanOrEqual(tokens * BYTES_PER_TOKEN);
+    }
 
     // Suppressed during IME composition.
     entry.composing = true;
@@ -635,8 +635,7 @@ describe('Inline FIM completion, Push-to-Talk & Multi-Surface Dictation (Batch 3
       getLanguageId: () => 'typescript',
       getVersionId: () => 1,
       getLineCount: () => 1,
-      getLineMaxColumn: () => 20,
-      getValueInRange: (r: { startColumn: number }) => (r.startColumn === 1 ? 'const a = ' : ''),
+      getLineContent: () => 'const a = ',
     };
     const fakeEditor = {
       getModel: () => fakeModel,
@@ -772,6 +771,69 @@ describe('inline completion tuning', () => {
     expect(allowMultiline('  ', '\n', 'never')).toBe(false);
   });
 
+  const fileModel = (lines: readonly string[]) => ({ getLineCount: () => lines.length, getLineContent: (n: number) => lines[n - 1] ?? '' });
+  const bytes = (s: string) => new TextEncoder().encode(s).byteLength;
+
+  it('reads about contextTokens of the file in whole lines, whatever their length', () => {
+    const budget = COMPLETE_DEFAULTS.contextTokens * BYTES_PER_TOKEN;
+    for (const width of [2, 30, 120]) {
+      const lines = Array.from({ length: 2000 }, (_, i) => `${i}`.padEnd(width, 'x'));
+      const line = Math.max(...lines.map((l) => l.length)) + 1;
+      const at = { lineNumber: 1000, column: 3 };
+      const { prefix, suffix } = extractPrefixSuffix(fileModel(lines), at);
+      // Never more than the budget, and no less than it less a line on each side.
+      expect(bytes(prefix) + bytes(suffix)).toBeLessThanOrEqual(budget);
+      expect(bytes(prefix) + bytes(suffix)).toBeGreaterThan(budget - 2 * line);
+      // A quarter after the cursor.
+      expect(bytes(suffix)).toBeLessThanOrEqual(budget / 4);
+      expect(bytes(suffix)).toBeGreaterThan(budget / 4 - line);
+      // Whole lines: the first line before is one of the file's, the last after too.
+      const pre = prefix.split('\n');
+      const post = suffix.split('\n');
+      expect(lines).toContain(pre[0]);
+      expect(lines).toContain(post[post.length - 1]);
+      expect(pre[pre.length - 1]).toBe(lines[999]!.slice(0, 2));
+      expect(post[0]).toBe(lines[999]!.slice(2));
+    }
+  });
+
+  it('gives the share one side does not need to the other, within what the hub takes', () => {
+    const lines = Array.from({ length: 2000 }, (_, i) => `line ${i}`.padEnd(39, '.'));
+    // Near the top: the code after the cursor takes what the code before leaves.
+    const budget = COMPLETE_DEFAULTS.contextTokens * BYTES_PER_TOKEN;
+    const top = extractPrefixSuffix(fileModel(lines), { lineNumber: 3, column: 1 });
+    expect(bytes(top.prefix)).toBe(80);
+    expect(bytes(top.suffix)).toBeGreaterThan(budget - 80 - 41);
+    expect(bytes(top.suffix)).toBeLessThanOrEqual(budget - 80);
+    // Near the end: the code before the cursor takes what the code after leaves.
+    const end = extractPrefixSuffix(fileModel(lines), { lineNumber: 2000, column: 40 });
+    expect(end.suffix).toBe('');
+    expect(bytes(end.prefix)).toBeGreaterThan(budget - 41);
+    // The setting is honored up to what the hub takes.
+    const big = extractPrefixSuffix(fileModel(lines), { lineNumber: 1000, column: 1 }, 3072);
+    expect(bytes(big.prefix)).toBeGreaterThan(MAX_PREFIX_BYTES - 41);
+    expect(bytes(big.prefix)).toBeLessThanOrEqual(MAX_PREFIX_BYTES);
+    expect(bytes(big.suffix)).toBeGreaterThan(MAX_SUFFIX_BYTES - 41);
+    const small = extractPrefixSuffix(fileModel(lines), { lineNumber: 1000, column: 1 }, 256);
+    expect(bytes(small.prefix) + bytes(small.suffix)).toBeLessThanOrEqual(1024);
+  });
+
+  it("cuts only a cursor's line longer than its side, at its far end", () => {
+    const long = 'a'.repeat(5000) + 'b'.repeat(5000);
+    const { prefix, suffix } = extractPrefixSuffix(fileModel(['before', long, 'after']), { lineNumber: 2, column: 5001 });
+    expect(prefix).toBe('a'.repeat(bytes(prefix)));
+    expect(prefix.length).toBeGreaterThan(2000);
+    expect(suffix).toBe('b'.repeat(bytes(suffix)));
+    // An emoji is never split at the cut.
+    const emoji = extractPrefixSuffix(fileModel(['😀'.repeat(3000)]), { lineNumber: 1, column: 3001 });
+    expect(emoji.prefix).toBe('😀'.repeat(emoji.prefix.length / 2));
+    expect(emoji.suffix).toBe('😀'.repeat(emoji.suffix.length / 2));
+  });
+
+  it('measures UTF-8 as the hub does', () => {
+    for (const s of ['', 'abc', 'é', '中文', '😀x', 'a\ud800b', '\udc00']) expect(utf8Length(s)).toBe(bytes(s));
+  });
+
   it('cuts what the suggestion repeats of the text after the cursor', () => {
     expect(trimOverlap('foo(a, b))', ');')).toBe('foo(a, b)');
     expect(trimOverlap('value', '\nnext')).toBe('value');
@@ -785,8 +847,7 @@ describe('inline completion tuning', () => {
       getVersionId: () => 1,
       getLanguageId: () => 'typescript',
       getLineCount: () => 1,
-      getLineMaxColumn: () => line.length + 1,
-      getValueInRange: (r: { startColumn: number; endColumn: number }) => line.slice(r.startColumn - 1, r.endColumn - 1),
+      getLineContent: () => line,
     };
     let pos = { lineNumber: 1, column: line.length + 1 };
     const editor = { getModel: () => model, getPosition: () => pos, getOption: () => false };

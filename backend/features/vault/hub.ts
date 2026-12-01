@@ -9,7 +9,7 @@ import { Fail } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Client, Ctx, Env } from '#kernel/http/env.ts';
 import { SLUG } from '#shared/lib/brand.ts';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { Result } from './accesslog.ts';
 import { b64url, isCode, unb64, unb64url } from './crypto.ts';

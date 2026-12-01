@@ -73,10 +73,10 @@ import type { RuntimeInstallStatus } from './native/runtime-manager.ts';
 import type { SpeechModels, SpeechWorkerManager } from './native/speech.ts';
 import { SUBSCRIPTION_KINDS, type SubscriptionRunner, type SubscriptionStatus } from './providers/subscription.ts';
 import type { GenerateRequest, GenerateResult } from './providers/types.ts';
-import { AI_TEXT_TASKS, taskPurpose, type AiTextTask } from './settings.ts';
+import { AI_TEXT_TASKS, commitSettings, taskPurpose, type AiTextTask } from './settings.ts';
 import { completeStats, CompletionLog, latencyBucket, speechStats } from './stats.ts';
 import { HABITS_PER_USER, HABITS_TTL_DAYS, utcDay, type AiPersistence } from './store.ts';
-import { collectStagedDiff } from './tasks/commit.ts';
+import { collectRecentSubjects, collectStagedDiff } from './tasks/commit.ts';
 
 /** Whose dictation habits a request reads and adds to: the user an
  * authenticating proxy names, "" for requests that name none (the desktop
@@ -629,13 +629,23 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           const m = ctx.machines.get(body.machine);
           if (!m) throw unknownMachine();
           if (m.state().status !== 'ready') throw offline();
-          const staged = await collectStagedDiff(ctx, m, body.repo, ts.signal);
+          // The settings (ai.commit.*): the format, the user's
+          // instructions, the language (else the interface's), the recent
+          // commits shown and how much of the staged diff is sent.
+          const cs = commitSettings(ctx.settings);
+          const [staged, history] = await Promise.all([
+            collectStagedDiff(ctx, m, body.repo, ts.signal, { maxDiffBytes: cs.maxDiffBytes }),
+            collectRecentSubjects(ctx, m, body.repo, cs.historyCommits, ts.signal),
+          ]);
           const prompt = buildCommitPrompt({
             branch: staged.branch,
             diff: staged.diff,
             statSummary: staged.statSummary,
             truncated: staged.truncated,
-            language: body.language,
+            language: cs.language || body.language,
+            format: cs.format,
+            instructions: cs.instructions,
+            history,
           });
           system = prompt.system;
           user = prompt.user;

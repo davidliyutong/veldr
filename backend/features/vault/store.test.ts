@@ -21,15 +21,15 @@ afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
 
 const u = (s: string) => Buffer.from(s, 'base64url');
 const testdata = join(import.meta.dir, 'testdata');
-const about = JSON.parse(readFileSync(join(testdata, 'go-vault.about.json'), 'utf8'));
+const about = JSON.parse(readFileSync(join(testdata, 'vault-v3.about.json'), 'utf8'));
 const FAST = { time: 1, memory: 8 << 10, threads: 1 };
 const WINDOW: Window = { days: 14, autoLockMs: 3600_000 };
 
-/** The Go store's vault (testdata), in a temporary directory, at the time
- * it was made plus ms. */
-function goVault(ms = 0): Store {
+/** The vault of format 3 (testdata), in a temporary directory, at the
+ * time it was made plus ms. */
+function savedVault(ms = 0): Store {
   const path = join(temp(), 'vault.json');
-  copyFileSync(join(testdata, 'go-vault.json'), path);
+  copyFileSync(join(testdata, 'vault-v3.json'), path);
   const now = Date.parse(about.now) + ms;
   return Store.open(path, { kdf: FAST, now: () => new Date(now) });
 }
@@ -81,9 +81,9 @@ describe('vectors', () => {
   });
 });
 
-describe("the Go store's files", () => {
+describe('files an earlier release wrote', () => {
   test('the passphrase opens them: Argon2id, values, guard, exemptions', async () => {
-    const s = goVault();
+    const s = savedVault();
     expect(s.status()).toEqual({ mode: 'passphrase', locked: true, passphraseSet: '2026-11-20T10:00:00.123456789Z' });
     await expect(s.value('GITHUB_TOKEN')).rejects.toMatchObject({ code: 'vault_locked' });
     await expect(s.unlock('wrong passphrase', WINDOW)).rejects.toMatchObject({ code: 'wrong_passphrase', status: 403 });
@@ -96,7 +96,7 @@ describe("the Go store's files", () => {
     expect(s.unlockEntries().map((e) => e.kind)).toEqual(['prf', 'enclave']);
   });
 
-  test('their unlock entries unlock: prf and enclave', async () => {
+  test('its unlock entries unlock: prf and enclave', async () => {
     const w = about.webauthn;
     const prf = s0();
     const e = prf.unlockEntries().find((x) => x.kind === 'prf')!;
@@ -115,27 +115,27 @@ describe("the Go store's files", () => {
     expect(await enc.value('OPENAI_KEY')).toBe(about.values.OPENAI_KEY);
 
     function s0() {
-      return goVault(3600_000);
+      return savedVault(3600_000);
     }
   });
 
   test("an unlock entry opens only within the passphrase's window", async () => {
     const w = about.webauthn;
-    const late = goVault(15 * 86400_000);
+    const late = savedVault(15 * 86400_000);
     const e = late.unlockEntries().find((x) => x.kind === 'prf')!;
     await expect(late.unlockWith(e.id, prfKEK(u(w.prfOutput), u(w.prfSalt)), 14)).rejects.toMatchObject({ code: 'passphrase_due' });
     expect(late.status().locked).toBe(true);
     // The setting shortens the window, never lengthens it.
-    const short = goVault(3 * 86400_000);
+    const short = savedVault(3 * 86400_000);
     await expect(short.unlockWith(e.id, prfKEK(u(w.prfOutput), u(w.prfSalt)), 2)).rejects.toMatchObject({ code: 'passphrase_due' });
-    const before = goVault(-1000);
+    const before = savedVault(-1000);
     await expect(before.unlockWith(e.id, prfKEK(u(w.prfOutput), u(w.prfSalt)), 14)).rejects.toMatchObject({ code: 'passphrase_due' });
     await before.forgetPassphrase();
     expect(before.passphraseDue()).toBeNull();
   });
 
-  test('their export files open, and ours open again', async () => {
-    const b = readFileSync(join(testdata, 'go-export.json'));
+  test('the export file opens, and one sealed now opens again', async () => {
+    const b = readFileSync(join(testdata, 'export-v1.json'));
     await expect(openExport(b, 'wrong passphrase!!')).rejects.toMatchObject({ code: 'file_passphrase' });
     const e = await openExport(b, about.export.passphrase);
     expect(e.variables.map((v) => [v.name, v.value, v.machines, !!v.injectOnly])).toEqual([

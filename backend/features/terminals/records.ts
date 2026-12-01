@@ -3,7 +3,7 @@
 // the clients' — the product's own helpers (hidden terminals, the chat
 // host) and the terminals of other machines the terminal core has.
 import { HIDDEN_LABEL, hidden } from '#shared/proto/agentproto/index.ts';
-import type { CoreInfo } from '#shared/proto/hc/index.ts';
+import { stripPath, type CoreInfo } from '#shared/proto/hc/index.ts';
 
 /** A terminal's record, with every field the core sent. */
 export type Rec = Record<string, unknown>;
@@ -38,12 +38,23 @@ export function stripTermEnvArgv(argv: unknown): string[] | undefined {
   return undefined;
 }
 
+/** argv without the internal `term-env <token>` trampoline
+ * (stripTermEnvArgv) and the shell that puts the product's command first
+ * in PATH (stripPath of the hc protocol); undefined when it has neither. */
+export function cleanArgv(argv: unknown): string[] | undefined {
+  if (!Array.isArray(argv)) return undefined;
+  const trampoline = stripTermEnvArgv(argv);
+  const path = stripPath(trampoline ?? argv);
+  if (path === undefined) return trampoline;
+  return path.filter((x): x is string => typeof x === 'string');
+}
+
 /** Sanitizes a foreground process snapshot if sampled before `term-env`
- * execve'd its target: null drops a default-shell trampoline snapshot;
- * undefined means unchanged. */
+ * or the PATH shell exec'd its target: null drops a default-shell
+ * trampoline snapshot; undefined means unchanged. */
 export function cleanForeground(fg: unknown): Record<string, unknown> | null | undefined {
   if (!isObject(fg)) return undefined;
-  const stripped = stripTermEnvArgv(fg.argv);
+  const stripped = cleanArgv(fg.argv);
   if (stripped === undefined) return undefined;
   if (stripped.length === 0) return null;
   const prog = stripped[0];
@@ -52,7 +63,7 @@ export function cleanForeground(fg: unknown): Record<string, unknown> | null | u
 
 /** Removes internal `term-env` trampoline details from a terminal record. */
 export function cleanRecord(rec: Rec): Rec {
-  const argv = stripTermEnvArgv(rec.argv);
+  const argv = cleanArgv(rec.argv);
   const fg = cleanForeground(rec.foreground);
   if (argv === undefined && fg === undefined) return rec;
   const out: Rec = { ...rec };

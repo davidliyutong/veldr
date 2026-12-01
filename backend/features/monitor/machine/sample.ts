@@ -55,15 +55,16 @@ export interface Sampling {
   signal: AbortSignal;
 }
 
-/** Go's names of this system's architecture. */
-export const goArch = (): string => (process.arch === 'x64' ? 'amd64' : process.arch);
+/** This system's architecture as the release archives name it (amd64,
+ * arm64), as in the machine's info. */
+const releaseArch = (): string => (process.arch === 'x64' ? 'amd64' : process.arch);
 
 /** What every system's metrics start from. */
 export function baseMetrics(now: number, os: string): Metrics {
   return {
     hostname: hostname(),
     os,
-    arch: goArch(),
+    arch: releaseArch(),
     uptimeSec: 0,
     timestampMs: now,
     cpu: { usagePct: 0, cores: availableParallelism(), load1: 0, load5: 0, load15: 0 },

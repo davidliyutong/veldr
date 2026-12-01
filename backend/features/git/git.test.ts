@@ -34,7 +34,7 @@ async function withMachine(reply: (action: string, params: Record<string, unknow
       if (h.op !== Op.Plugin || h.plugin !== 'git') return void (await writeLine(conn.stream, { ok: false, error: 'unsupported' }));
       const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
       calls.push({ action: h.action ?? '', params });
-      // A large result follows its line as a body, as the Go agent sends it.
+      // A large result follows its line as a body, as the node sends it.
       const rep = reply(h.action ?? '', params);
       const body = rep.ok && rep.plugin !== undefined ? Buffer.from(JSON.stringify(rep.plugin)) : undefined;
       if (body && body.length > MAX_INLINE) {
@@ -100,8 +100,7 @@ test('change audit', async () => {
     event: 'git.commit.done',
     repo: '/home/u/r',
     name: 'topic',
-    // The change's remote, over the request's address, as the Go hub
-    // recorded it.
+    // The change's remote, over the request's address.
     remote: 'origin',
     force: true,
     forceWithLease: true,
@@ -182,7 +181,7 @@ test('through the machine', async () => {
       case 'log':
         return { ok: true, plugin: log };
       case 'branches':
-        return { ok: true, plugin: null };
+        return { ok: true, plugin: [] };
       case 'blob':
         return { ok: true, plugin: { exists: true, text: 'x'.repeat(3 << 20), size: 3 << 20 } };
       case 'push':
@@ -201,9 +200,9 @@ test('through the machine', async () => {
   });
   let res = await tc.request('GET', '/api/m/x/p/git/log?repo=/r&skip=300&branch=main');
   expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([200, 'no-store', log]);
-  // An empty list (Go's nil slice) is null.
+  // An empty list is a list.
   res = await tc.request('GET', '/api/m/x/p/git/branches?repo=/r');
-  expect([res.status, await res.text()]).toEqual([200, 'null']);
+  expect([res.status, await res.text()]).toEqual([200, '[]']);
   // A result larger than a line comes as a body.
   res = await tc.request('GET', '/api/m/x/p/git/blob?repo=/r&path=a&source=head');
   expect(((await res.json()) as { text: string }).text.length).toBe(3 << 20);
@@ -247,23 +246,24 @@ test('through the machine', async () => {
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([404, 'plugin_disabled']);
 });
 
-// The results are typed as the agent writes them (a Go slice may be
+// The results are typed as the agent writes them (lists are lists, never
 // null), and keep what a later agent adds, also in nested objects.
 test('results', () => {
-  const detail = { hash: 'a', parents: null, author: 'u', email: 'e', date: 1, subject: 's' };
+  const detail = { hash: 'a', parents: [], author: 'u', email: 'e', date: 1, subject: 's' };
   const commit = { ...detail, committer: 'c', committerEmail: 'ce', commitDate: 2, message: 'm', x: 1 };
-  const show = { commit, base: 'b', target: 't', files: null, y: 2 };
+  const show = { commit, base: 'b', target: 't', files: [], y: 2 };
   expect(gitProtocol.actions.show.result.parse(show)).toEqual(show);
-  const repo = { root: '/r', gitDir: '/r/.git', commonDir: '/r/.git', ahead: 0, behind: 0, remotes: null };
+  expect(gitProtocol.actions.show.result.safeParse({ ...show, files: null }).success).toBe(false);
+  const repo = { root: '/r', gitDir: '/r/.git', commonDir: '/r/.git', ahead: 0, behind: 0, remotes: [] };
   expect(gitProtocol.actions.repo.result.parse(repo)).toEqual(repo);
   expect(gitProtocol.actions.status.result.safeParse({ ahead: 0, behind: 0, files: [{ path: 'a', x: '.', y: 'M' }] }).success).toBe(false);
-  expect(gitProtocol.actions.diffStat.result.parse({ worktree: { a: [1, 2] }, staged: null })).toEqual({
+  expect(gitProtocol.actions.diffStat.result.parse({ worktree: { a: [1, 2] }, staged: {} })).toEqual({
     worktree: { a: [1, 2] },
-    staged: null,
+    staged: {},
   });
-  expect(gitProtocol.actions.tags.result.parse(null)).toBeNull();
+  expect(gitProtocol.actions.tags.result.parse([])).toEqual([]);
   expect(gitProtocol.actions.stage.result.parse({})).toEqual({});
-  expect(gitProtocol.actions.repos.result.parse({ repos: null })).toEqual({ repos: null });
+  expect(gitProtocol.actions.repos.result.parse({ repos: [] })).toEqual({ repos: [] });
   expect(gitProtocol.actions.summaries.result.safeParse([{ repo: '/r', error: 'busy' }]).success).toBe(false);
 });
 

@@ -97,6 +97,32 @@ export class Switchboard {
     };
   }
 
+  /** Where `<slug> open` in machine's terminal shows files (Op.TermOpen):
+   * the client that typed into the terminal last, when its window may show
+   * them (TermClient.opensFiles); else a window of that client's user that
+   * may (its other window showing the terminal, the one that typed last
+   * there first, else one following the machine: the user's desktop for a
+   * phone). Never another user's: a terminal several users see opens files
+   * for the one who typed. With when the typist typed (performance.now());
+   * undefined when no client typed into the terminal or none of its user's
+   * windows may show the files. */
+  opener(machine: string, terminal: string): { client: TermClient; typed: number } | undefined {
+    let typist: TermClient | undefined;
+    let typed = 0;
+    for (const c of this.clients) {
+      const at = c.typedAt(machine, terminal);
+      if (at > typed) [typist, typed] = [c, at];
+    }
+    if (!typist) return undefined;
+    if (typist.opensFiles(machine)) return { client: typist, typed };
+    const same = [...this.clients].filter((c) => c !== typist && c.user === typist.user && c.opensFiles(machine));
+    const showing = same
+      .filter((c) => c.shows(machine, terminal))
+      .sort((a, b) => b.typedAt(machine, terminal) - a.typedAt(machine, terminal));
+    const client = showing[0] ?? same.find((c) => c.follows(machine));
+    return client ? { client, typed } : undefined;
+  }
+
   /** The hub stops: the backends close their connections, the clients
    * their channels. */
   close(): void {

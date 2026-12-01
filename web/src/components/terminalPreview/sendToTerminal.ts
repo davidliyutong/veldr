@@ -2,7 +2,10 @@
 //
 // Protocol (PLAN.md §11.1):
 // 1. Recheck terminal state immediately before sending (live, not viewOnly,
-//    agent NOT in `blocked` confirmation state, pane handle registered).
+//    agent NOT in `blocked` confirmation state, pane handle registered, and
+//    the screen not ending in a selection list or dialog, screenMenu.ts:
+//    Enter there picks its selected option, as with Codex's question near a
+//    rate limit, which switched the model).
 // 2. Sanitize embedded bracketed-paste escape sequences (`\x1b[200~` / `\x1b[201~`)
 //    and send payload wrapped in bracketed paste: `\x1b[200~<text>\x1b[201~`.
 // 3. Wait 250ms (ENTER_DELAY_MS) so TUI agents finish ingesting the paste buffer.
@@ -13,6 +16,7 @@ import { paneHandle, type PaneHandle } from '../../state/panes';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { isLive } from '../../term/protocol';
+import { screenShowsMenu } from './screenMenu';
 
 export const BRACKETED_PASTE_START = '\x1b[200~';
 export const BRACKETED_PASTE_END = '\x1b[201~';
@@ -20,7 +24,7 @@ export const ENTER_DELAY_MS = 250;
 
 const encoder = new TextEncoder();
 
-export type SendRejectReason = 'empty' | 'view_only' | 'not_live' | 'blocked' | 'no_handle' | 'aborted';
+export type SendRejectReason = 'empty' | 'view_only' | 'not_live' | 'blocked' | 'menu' | 'no_handle' | 'aborted';
 
 export interface SendToTerminalResult {
   ok: boolean;
@@ -45,6 +49,7 @@ export function checkTerminalSendState(
   if (agentStatus(record) === 'blocked') return { ok: false, reason: 'blocked' };
   const handle = paneHandle(m, terminal);
   if (!handle) return { ok: false, reason: 'no_handle' };
+  if (screenShowsMenu(handle.screenText())) return { ok: false, reason: 'menu' };
   return { ok: true, handle };
 }
 

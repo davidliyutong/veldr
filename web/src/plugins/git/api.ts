@@ -29,7 +29,7 @@ export interface RepoInfo {
 /** The repositories below a directory that is in none (repos);
  * truncated: the search stopped at its bounds. */
 export interface ReposBelow {
-  repos: string[] | null;
+  repos: string[];
   truncated?: boolean;
 }
 
@@ -192,13 +192,13 @@ export function noRepo(e: unknown): boolean {
 }
 
 /** Whether a failure says the machine's agent does not have the action:
- * one of an earlier release answers bad_params "unknown action" (the Go
- * agent's and the TypeScript node's), a hub without the route not_found. */
+ * one of an earlier release answers bad_params "unknown action", a hub
+ * without the route not_found. */
 export function unknownAction(e: unknown): boolean {
   if (!(e instanceof GitError)) return false;
   if (e.code === 'bad_params') return /unknown action/i.test(e.message);
   if (e.code === 'not_found') return /no route/i.test(e.message);
-  return e.code === 'bad_action' || e.code === 'unknown_action' || e.code === 'http_404' || e.code === 'http_405';
+  return e.code === 'unknown_action' || e.code === 'http_404' || e.code === 'http_405';
 }
 
 /** A failure as the user reads it: the code's text, with what git said. */
@@ -304,7 +304,7 @@ export const gitApi = {
   repos: (m: string, dir: string, o: { hidden?: boolean; signal?: AbortSignal } = {}) =>
     get<ReposBelow>(m, 'repos', { dir, hidden: o.hidden }, o.signal),
   /** The changes of repositories counted (at most 64; a read with a body). */
-  summaries: (m: string, repos: string[], signal?: AbortSignal) => post<Summary[] | null>(m, 'summaries', { repos }, signal),
+  summaries: (m: string, repos: string[], signal?: AbortSignal) => post<Summary[]>(m, 'summaries', { repos }, signal),
   /** A change (Params of backend/features/git/protocol.ts). */
   run: (m: string, repo: string, action: string, params: Record<string, unknown> = {}) => post(m, action, { ...params, repo }),
 };

@@ -24,7 +24,7 @@ test('exclude patterns', () => {
   expect(validate(exclude, ['node_modules'])).toEqual({ ok: true, value: ['node_modules'] });
 });
 
-test('patterns as Go path.Match parses them', () => {
+test('well-formed patterns', () => {
   const cases: Record<string, boolean> = {
     '*': true,
     'a?c': true,

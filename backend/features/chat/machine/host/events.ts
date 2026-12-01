@@ -143,8 +143,7 @@ export function masked(qs: readonly chat.Question[], answers: Record<string, str
 /** A UTF-16 surrogate without its pair: no UTF-8 can hold it. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
-/** s with each lone surrogate U+FFFD, as Go's ToValidUTF8 makes of bytes
- * that are no UTF-8. */
+/** s with each lone surrogate U+FFFD, as UTF-8 can hold it. */
 export const wellFormed = (s: string): string => s.replace(LONE_SURROGATE, '\uFFFD');
 
 /** Whether s holds no lone surrogate (UTF-8 can hold it). */

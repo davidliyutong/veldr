@@ -415,6 +415,42 @@ describe('the chat host', () => {
     a.close();
   });
 
+  // The hub hands a chat off on a connection attached after every stored
+  // event (chat.AFTER_ALL, features/chat/switchboard.ts handoffAttach): the
+  // host takes that attach, replays nothing and answers the handoff.
+  test('handoff as the hub asks for it: an attach after every stored event', async () => {
+    const h = await host();
+    const { chat: c, s } = await h.newChat();
+    const a = await h.attach(c.id);
+    await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
+    await a.command({ op: 'prompt', content: text('go') });
+    s.say('m-1', 'done here');
+    s.endTurn('end_turn');
+    await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
+    // The reply is in the log before the hub attaches: an event after the
+    // attach goes to it live, as it should.
+    await a.until((e) => e.t === chat.EventType.Update && e.item === 'm-1', 'the reply');
+    expect(h.chat(c.id).r.chat.seq).toBeGreaterThan(0);
+    // A sequence number beyond a safe integer is refused.
+    const refused = await h.request({ op: chat.Op.Attach, chat: c.id, from: 2 ** 64 });
+    expect(refused.error?.code).toBe(chat.Code.BadRequest);
+    const hub = await h.attach(c.id, chat.AFTER_ALL);
+    expect(hub.head.ok).toBe(true);
+    expect(await hub.command({ op: 'handoff', id: 'handoff' })).toBeUndefined();
+    await s.expect('prompt:go');
+    await s.expect('close');
+    // It gets what comes after the handoff, nothing of the log before.
+    const seen: chat.Event[] = [];
+    await hub.until((e) => {
+      seen.push(e);
+      return e.t === chat.EventType.Notice && e.method === noticeMethod(Notice.HandedOff);
+    }, 'the handoff notice');
+    expect(seen.filter((e) => e.t === chat.EventType.User || e.t === chat.EventType.Update)).toEqual([]);
+    expect(h.chat(c.id).r.chat.handedOff).toBe(true);
+    hub.close();
+    a.close();
+  });
+
   test('import: the earlier conversation first, the title the agent gave', async () => {
     const h = await host();
     h.fake.past = [

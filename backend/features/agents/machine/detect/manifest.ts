@@ -4,14 +4,13 @@
 // manifests are herdr's TOML files, unchanged (manifests.ts); this module
 // reads one strictly, within herdr's limits, and evaluates it.
 //
-// The rules' regular expressions are RE2 (Rust's regex crate in herdr, Go's
-// regexp in the Go agent): re2js runs them here, a port of RE2 with Go's
-// syntax and semantics, in linear time whatever a screen holds. JavaScript's
-// RegExp would read the same text differently (\s, \b, case folding) and
-// backtrack. Rust's spellings that RE2 lacks are rewritten (re2Spelling).
+// The rules' regular expressions are RE2's dialect (Rust's regex crate in
+// herdr): re2js runs them here, a port of RE2, in linear time whatever a
+// screen holds. JavaScript's RegExp would read the same text differently
+// (\s, \b, case folding) and backtrack. Rust's spellings that RE2 lacks are
+// rewritten (re2Spelling).
 import { RE2JS } from 're2js';
 import { z } from 'zod';
-import { toLower, trimSpace } from '#shared/lib/gostrings.ts';
 
 /** The states of an agent, as rules and the terminal core report them. */
 export const State = {
@@ -23,6 +22,11 @@ export const State = {
    * ended); no rule's state. */
   Done: 'done',
 } as const;
+
+/** s with each character lowered by itself, never by the ones around it
+ * (toLowerCase makes a final Σ ς), so that a lowered contains is found in
+ * a lowered screen wherever it stands. */
+const lowerEach = (s: string): string => Array.from(s, (c) => c.toLowerCase()).join('');
 
 /** herdr's limits of a manifest. */
 export const LIMITS = {
@@ -74,7 +78,7 @@ const ruleSchema = z.strictObject({
   ...gateFields(gateSchema),
 });
 
-/** Unknown members fail, as herdr's parser and the Go agent's do. */
+/** Unknown members fail, as herdr's parser does. */
 const manifestSchema = z.strictObject({
   id: z.string().optional(),
   version: z.string().optional(),
@@ -145,7 +149,7 @@ export function parseManifest(text: string): Manifest {
     if (state === '') state = State.Unknown;
     else if (![State.Idle, State.Working, State.Blocked, State.Unknown].includes(state as 'idle'))
       throw new ManifestError(`rule ${rid}: state ${JSON.stringify(state)}`);
-    if (trimSpace(rid) === '') throw new ManifestError(`manifest ${id}: a rule without an id`);
+    if (rid.trim() === '') throw new ManifestError(`manifest ${id}: a rule without an id`);
     const visible = { idle: !!s.visible_idle, blocker: !!s.visible_blocker, working: !!s.visible_working };
     if (s.skip_state_update && (state !== State.Unknown || visible.idle || visible.blocker || visible.working))
       throw new ManifestError(`rule ${rid}: skip_state_update with a state`);
@@ -201,7 +205,7 @@ function compile(g: GateSpec, depth: number, negated: boolean, budget: { gates: 
     }
   };
   return {
-    contains: contains.map(toLower),
+    contains: contains.map(lowerEach),
     regex: regex.map(re),
     lineRegex: lineRegex.map(re),
     all: (g.all ?? []).map((x) => compile(x, depth + 1, negated, budget)),
@@ -251,7 +255,7 @@ export function evaluate(m: Manifest, input: Input): Result {
     let t = texts.get(r.region);
     if (!t) {
       const text = region(input, r.region);
-      t = { text, lower: toLower(text), lines: splitLines(text) };
+      t = { text, lower: lowerEach(text), lines: splitLines(text) };
       texts.set(r.region, t);
     }
     if (!match(r.gate, t.text, t.lower, t.lines)) continue;
@@ -293,18 +297,18 @@ const REGIONS = new Set([
   'osc_progress',
 ]);
 
-export const validRegion = (spec: string): boolean => REGIONS.has(trimSpace(spec)) || regionCount(spec) !== null;
+export const validRegion = (spec: string): boolean => REGIONS.has(spec.trim()) || regionCount(spec) !== null;
 
 const COUNTED = ['bottom_lines(', 'bottom_non_empty_lines(', 'top_non_empty_lines('];
 
 /** The count of "bottom_lines(N)", "bottom_non_empty_lines(N)" and
  * "top_non_empty_lines(N)"; null for anything else. */
 function regionCount(spec: string): number | null {
-  spec = trimSpace(spec);
+  spec = spec.trim();
   for (const name of COUNTED) {
     if (!spec.startsWith(name) || !spec.endsWith(')')) continue;
     const digits = spec.slice(name.length, -1);
-    // Go's strconv.Atoi: an optional sign and decimal digits.
+    // An optional sign and decimal digits.
     if (!/^[+-]?\d+$/.test(digits)) return null;
     const n = Number(digits);
     if (n < 0) return null;
@@ -316,9 +320,9 @@ function regionCount(spec: string): number | null {
 
 /** The part of in a rule looks at, as herdr cuts it. Offsets are of
  * UTF-16 units: the cuts fall on line ends, where they are the same text
- * as Go's byte offsets. */
+ * as herdr's byte offsets. */
 export function region(input: Input, spec: string): string {
-  spec = trimSpace(spec);
+  spec = spec.trim();
   if (spec === 'osc_title') return input.title ?? '';
   if (spec === 'osc_progress') return input.progress ?? '';
   const content = input.screen;
@@ -358,7 +362,7 @@ export function region(input: Input, spec: string): string {
       return abovePromptBox(content, lines);
     case 'last_non_empty_above_prompt_box': {
       const above = splitLines(abovePromptBox(content, lines));
-      for (let i = above.length - 1; i >= 0; i--) if (trimSpace(above[i]) !== '') return above[i];
+      for (let i = above.length - 1; i >= 0; i--) if (above[i].trim() !== '') return above[i];
       return '';
     }
     case 'after_last_horizontal_rule': {
@@ -377,7 +381,7 @@ export function region(input: Input, spec: string): string {
   if (spec.startsWith('bottom_non_empty_lines(')) {
     let start = -1;
     for (let i = lines.length - 1, seen = 0; i >= 0 && seen < n; i--)
-      if (trimSpace(lines[i]) !== '') {
+      if (lines[i].trim() !== '') {
         start = i;
         seen++;
       }
@@ -386,7 +390,7 @@ export function region(input: Input, spec: string): string {
   if (spec.startsWith('top_non_empty_lines(')) {
     let end = -1;
     for (let i = 0, seen = 0; i < lines.length && seen < n; i++)
-      if (trimSpace(lines[i]) !== '') {
+      if (lines[i].trim() !== '') {
         end = i;
         seen++;
       }
@@ -433,11 +437,11 @@ function abovePromptBox(content: string, lines: string[]): string {
 /** A line of "─" alone, or of at least three followed by anything (a
  * titled rule). */
 function horizontalRule(l: string): boolean {
-  const t = trimSpace(l);
+  const t = l.trim();
   let n = 0;
   while (t.startsWith('─', n)) n++;
   if (n === 0) return false;
-  return trimSpace(t.slice(n)) === '' || n >= 3;
+  return t.slice(n).trim() === '' || n >= 3;
 }
 
 const HEX4 = /^[0-9a-fA-F]{4}$/;

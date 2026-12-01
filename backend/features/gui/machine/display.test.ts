@@ -1,10 +1,10 @@
-// The display's files, numbers and GPUs (the Go agent's gui_test.go and
-// guigpu_test.go): the cookie rotated at each start and private, the
-// display number kept only while nothing of another user is on it, the
-// socket directory's check, unpacked Xvfb packages and their retention,
-// shells recognized from their environment, the GPUs from the driver's
-// description, the kind of display wanted, the GUI helper placed only as
-// its digest says, the messages to the helper laid out as it reads them.
+// The display's files, numbers and GPUs: the cookie rotated at each start
+// and private, the display number kept only while nothing of another user
+// is on it, the socket directory's check, unpacked Xvfb packages and their
+// retention, shells recognized from their environment, the GPUs from the
+// driver's description, the kind of display wanted, the GUI helper placed
+// only as its digest says, the messages to the helper laid out as it reads
+// them.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -23,7 +23,7 @@ import {
 import { createServer, type Server } from 'node:net';
 import { posix } from 'node:path';
 import { HUB_BIN } from '#shared/lib/brand.ts';
-import { Display, FIRST_DISPLAY, VERSION_RETENTION_MS, parseXauth, rootOnly } from './display.ts';
+import { Display, FIRST_DISPLAY, VERSION_RETENTION_MS, rootOnly } from './display.ts';
 import { gpuNode, nvidiaGPUs, type GPUPaths } from './gpu.ts';
 import { HelperFile, JOB_LEN, STAGING_RETENTION_MS, decode, encodeJobs, helperRoot, Out, pruneHelpers } from './helper.ts';
 
@@ -65,6 +65,22 @@ function display(o: Partial<ConstructorParameters<typeof Display>[0]> = {}) {
   return { d, home, run, xTmp };
 }
 
+/** The cookie of an Xauthority file of one MIT-MAGIC-COOKIE-1. */
+function parseXauth(b: Buffer): Buffer | null {
+  let o = 2;
+  const fields: Buffer[] = [];
+  for (let i = 0; i < 4; i++) {
+    if (o + 2 > b.length) return null;
+    const n = b.readUInt16BE(o);
+    o += 2;
+    if (o + n > b.length) return null;
+    fields.push(b.subarray(o, o + n));
+    o += n;
+  }
+  if (fields[2].toString() !== 'MIT-MAGIC-COOKIE-1' || fields[3].length !== 16) return null;
+  return fields[3];
+}
+
 test('each start writes a new private cookie for both files', async () => {
   const { d } = display();
   await (d as unknown as { newCookie(n: number): Promise<void> }).newCookie(21);
@@ -77,7 +93,6 @@ test('each start writes a new private cookie for both files', async () => {
   expect([...server.subarray(0, 10)]).toEqual([0xff, 0xff, 0, 0, 0, 2, 0x32, 0x31, 0, 18]);
   await (d as unknown as { newCookie(n: number): Promise<void> }).newCookie(21);
   expect(parseXauth(readFileSync(d.serverAuthPath()))).not.toEqual(c1);
-  expect(await d.serverAuth()).toBe(d.serverAuthPath());
 });
 
 // A reservation is kept only while nothing of another user's, and no other

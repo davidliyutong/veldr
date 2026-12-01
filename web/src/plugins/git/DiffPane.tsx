@@ -1,8 +1,9 @@
 // The Git plugin's diff pane ({view: {plugin: 'git', kind: 'diff', repo,
 // path, mode, …}}): a file's two versions in Monaco's diff editor, side by
-// side or inline, unchanged regions folded, with the previous and next
-// change. Modes: worktree (the index left, the working tree right,
-// editable: Cmd/Ctrl+S saves through the file explorer's save), staged
+// side or inline, unchanged regions folded (as last chosen in this
+// browser, diffPrefs.ts), with the previous and next change. Modes:
+// worktree (the index left, the working tree right, editable: Cmd/Ctrl+S
+// saves through the file explorer's save), staged
 // (HEAD left, the index right), commit (the parent left, the commit right)
 // and compare (one commit left, another right). Whole files and the
 // selected ranges (patch.ts) are staged, unstaged or discarded from its
@@ -24,6 +25,7 @@ import { baseName, dirtyDiffs, join, openFile, short, type DiffMode, type DiffVi
 import { rangePatch, type Direction, type LineRange, type Side } from './patch';
 import { refresh, runGit, useRepo } from './state';
 import { useGitAiHooks, type GitDiffReviewContext } from './aiHooks';
+import { setDiffPref, useDiffPrefs } from './diffPrefs';
 import './git.css';
 
 export function diffOf(view: Record<string, unknown>): DiffView {
@@ -152,8 +154,12 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const lastSide = useRef<Side>('modified');
   const savedAt = useRef(0);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
-  const [inline, setInline] = useState(false);
-  const [fold, setFold] = useState(true);
+  // How the diff is shown, as last chosen in any diff pane (diffPrefs.ts);
+  // the editor, made asynchronously, takes what holds once it is made.
+  const inline = useDiffPrefs((s) => s.inline);
+  const fold = useDiffPrefs((s) => s.fold);
+  const shown = useRef({ inline, fold });
+  shown.current = { inline, fold };
   const [dirty, setDirty] = useState(false);
   const [changes, setChanges] = useState(0);
   const [diffVersion, setDiffVersion] = useState(0);
@@ -286,7 +292,12 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     (async () => {
       const el = host.current;
       if (!el) return;
-      created = await createDiffEditor(el, { readOnly: !editable, originalEditable: false, renderSideBySide: !inline });
+      created = await createDiffEditor(el, {
+        readOnly: !editable,
+        originalEditable: false,
+        renderSideBySide: !shown.current.inline,
+        hideUnchangedRegions: { enabled: shown.current.fold },
+      });
       if (disposed) return created.editor.dispose();
       const { monaco, editor } = created;
       const uri = (side: string) => monaco.Uri.from({ scheme: `git-${side}`, path: '/' + d.path, query: `m=${m}&pane=${pane}` });
@@ -296,6 +307,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const modified = kept?.modified ?? monaco.editor.getModel(uri('r')) ?? monaco.editor.createModel('', undefined, uri('r'));
       editor.setModel({ original, modified });
       ed.current = created;
+      // A choice made while the editor was being made.
+      editor.updateOptions({ renderSideBySide: !shown.current.inline, hideUnchangedRegions: { enabled: shown.current.fold } });
       const chord = monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS;
       // The read-only left side saves the right side too.
       keys = [editor.getModifiedEditor(), editor.getOriginalEditor()].map((side) => side.onKeyDown((e) => saveKeys.editor(e, chord)));
@@ -528,7 +541,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           className={`icon${inline ? ' on' : ''}`}
           title={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
           aria-label={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
-          onClick={() => setInline(!inline)}
+          onClick={() => setDiffPref('inline', !inline)}
         >
           {inline ? <Columns2 /> : <Rows2 />}
         </button>
@@ -537,7 +550,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           title={t('git.diff.fold')}
           aria-label={t('git.diff.fold')}
           aria-pressed={fold}
-          onClick={() => setFold(!fold)}
+          onClick={() => setDiffPref('fold', !fold)}
         >
           <FoldVertical />
         </button>

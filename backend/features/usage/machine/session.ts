@@ -10,12 +10,13 @@
 // read again, nor one read here lately; one that grew is read on. At most
 // 2 sessions are read at once; a transcript over MAX_SESSION_BYTES, or a
 // session of more records than are held, is too large.
-import { lstat, readdir, realpath, type FileHandle } from 'node:fs/promises';
+import { lstat, realpath, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import type { z } from 'zod';
 import { Fail } from '#shared/lib/fail.ts';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { TranscriptCode } from '#shared/proto/agentproto/transcript.ts';
+import { Files } from '#machine/agents/files.ts';
 import {
   LIMITS,
   SessionError,
@@ -818,6 +819,10 @@ async function ownRegularIn(root: string, p: string, uid: number): Promise<{ pat
 
 const notFound = () => new Fail(TranscriptCode.NotFound, 404, 'usage: no transcript of the session');
 
+/** Reads the agents' session folders no further than LIMITS.entries names
+ * (Bun's readdir holds a whole folder: #machine/sys/dirnames.ts). */
+const files = new Files();
+
 /** Locates a Grok session's updates.jsonl by UUID or cwd (preferring
  * sessions modified since sinceMs, falling back to the newest matching cwd
  * session for resumed sessions prior to their first new write). */
@@ -836,12 +841,8 @@ export async function locateGrokSession(e: UsageEnv, session: string, cwd: strin
   };
   if (session) {
     if (!validSessionId(session)) throw new Fail('bad_params', 400, 'usage: not a session id');
-    let dirs;
-    try {
-      dirs = await readdir(root, { withFileTypes: true });
-    } catch {
-      throw notFound();
-    }
+    // None when it cannot be read: not found below.
+    const dirs = await files.readDir(root, LIMITS.entries);
     let n = 0;
     for (const d of dirs) {
       e.signal.throwIfAborted();
@@ -854,12 +855,7 @@ export async function locateGrokSession(e: UsageEnv, session: string, cwd: strin
       const encoded = encodeURIComponent(c);
       if (!encoded || encoded === '.' || encoded === '..' || encoded.includes('/')) continue;
       const projDir = posix.join(root, encoded);
-      let subs;
-      try {
-        subs = await readdir(projDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
+      const subs = await files.readDir(projDir, LIMITS.entries);
       let n = 0;
       for (const s of subs) {
         e.signal.throwIfAborted();
@@ -879,14 +875,11 @@ export async function locateGrokSession(e: UsageEnv, session: string, cwd: strin
 async function kimiWireLogs(root: string, sessionDir: string, uid: number): Promise<{ paths: string[]; mtimeMs: number } | null> {
   const candidates: { name: string; path: string; mtimeMs: number }[] = [];
   const agentsDir = posix.join(sessionDir, 'agents');
-  try {
-    for (const a of await readdir(agentsDir, { withFileTypes: true })) {
-      if (!a.isDirectory()) continue;
-      const hit = await ownRegularIn(root, posix.join(agentsDir, a.name, 'wire.jsonl'), uid);
-      if (hit) candidates.push({ name: a.name, path: hit.path, mtimeMs: hit.mtimeMs });
-    }
-  } catch {
-    // no agents/ dir
+  // None without an agents/ dir.
+  for (const a of await files.readDir(agentsDir, LIMITS.entries)) {
+    if (!a.isDirectory()) continue;
+    const hit = await ownRegularIn(root, posix.join(agentsDir, a.name, 'wire.jsonl'), uid);
+    if (hit) candidates.push({ name: a.name, path: hit.path, mtimeMs: hit.mtimeMs });
   }
   const top = await ownRegularIn(root, posix.join(sessionDir, 'wire.jsonl'), uid);
   if (top) candidates.push({ name: '', path: top.path, mtimeMs: top.mtimeMs });
@@ -930,12 +923,8 @@ export async function locateKimiSession(
 ): Promise<Transcript[]> {
   const root = await resolvedDir(posix.join(kimiHome(e), 'sessions'));
   if (!root) throw notFound();
-  let workspaces;
-  try {
-    workspaces = await readdir(root, { withFileTypes: true });
-  } catch {
-    throw notFound();
-  }
+  // None when it cannot be read: not found below.
+  const workspaces = await files.readDir(root, LIMITS.entries);
   const wants = new Set(await cwdVariants(cwd));
   const matcher = makeCwdMatcher(wants);
   let bestFresh: { paths: string[]; mtimeMs: number } | null = null;
@@ -955,12 +944,7 @@ export async function locateKimiSession(
       continue;
     }
     if (totalSessions >= maxTotalSessions) break;
-    let subs;
-    try {
-      subs = await readdir(wsDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+    const subs = await files.readDir(wsDir, LIMITS.entries);
     let nSess = 0;
     for (const s of subs) {
       e.signal.throwIfAborted();

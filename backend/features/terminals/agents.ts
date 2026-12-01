@@ -54,8 +54,8 @@ export function checkSession(ev: DetectEvent): DetectEvent {
   return out;
 }
 
-/** A line of a detect stream as Go read it: members of the wrong type make
- * the line, and the stream, invalid (undefined). */
+/** A line of a detect stream: absent and null members are empty, members
+ * of the wrong type make the line, and the stream, invalid (undefined). */
 export function detectEvent(v: unknown): DetectEvent | undefined {
   if (!isObject(v)) return v === null ? { terminal: '', agent: '', status: '' } : undefined;
   const s = (k: string): string | undefined =>

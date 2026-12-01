@@ -1,7 +1,7 @@
-// Op code-server, as the hub's provision.ts drives it (and the Go machine
-// build answers it): every request names the release (version) and, for a
-// code-server installed on the machine, its executable (bin); a reply
-// carries the status (cs) of that code-server, a refusal its error.
+// Op code-server, as the hub's provision.ts drives it: every request names
+// the release (version) and, for a code-server installed on the machine,
+// its executable (bin); a reply carries the status (cs) of that
+// code-server, a refusal its error.
 //
 //   status                 the status.
 //   download {url, digest} the machine fetches the release and installs it;

@@ -9,7 +9,8 @@
 //
 // The hub passes results on to the page as the agent wrote them, so the
 // results are loose objects: they are typed, and a member a later agent
-// adds still reaches the page. A Go slice without omitempty may be null.
+// adds still reaches the page. A member the agent leaves out when empty is
+// optional.
 import { z } from 'zod';
 import { defineProtocol, type Action } from '#shared/proto/protocol.ts';
 
@@ -92,7 +93,7 @@ export const params = z.object({
 });
 export type Params = z.input<typeof params>;
 
-const list = <T extends z.ZodType>(t: T) => z.array(t).nullable();
+const list = <T extends z.ZodType>(t: T) => z.array(t);
 
 /** The repository a directory is in. */
 export const repoResult = z.looseObject({
@@ -213,7 +214,7 @@ const branch = z.looseObject({
 
 const tag = z.looseObject({ name: z.string(), hash: z.string(), annotated: flag, date: z.number(), subject: str });
 
-const counts = z.record(z.string(), z.tuple([z.number(), z.number()])).nullable();
+const counts = z.record(z.string(), z.tuple([z.number(), z.number()]));
 
 /** What a change printed. */
 export const done = z.looseObject({ output: str });

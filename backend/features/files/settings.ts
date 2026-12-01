@@ -49,8 +49,8 @@ export const settings = defineModule({
 
 /** Why patterns are not names to exclude, or undefined: at most 100, each
  * of 1 to 200 bytes, without "/" but after a leading "**" (VS Code's form,
- * which matches a name in any folder too), in the syntax of Go's
- * path.Match (wellFormed). */
+ * which matches a name in any folder too), well-formed globs
+ * (wellFormed). */
 export function excludeProblem(patterns: string[]): string | undefined {
   if (patterns.length > MAX_PATTERNS) return `at most ${MAX_PATTERNS} patterns`;
   for (const p of patterns) {
@@ -62,7 +62,7 @@ export function excludeProblem(patterns: string[]): string | undefined {
   return undefined;
 }
 
-/** Whether p is a pattern of Go's path.Match: terms *, ?, \c and character
+/** Whether p is a well-formed glob: terms *, ?, \c and character
  * classes [^…] of characters c, \c and ranges lo-hi, at least one, closed
  * by ]. */
 export function wellFormed(p: string): boolean {

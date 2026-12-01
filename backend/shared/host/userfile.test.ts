@@ -18,7 +18,7 @@ afterEach(() => Object.assign(hooks, original));
 
 // A written file is replaced whole and read back; no temporary file is
 // left beside it. The permissions are checked on Linux and macOS.
-test('TestWriteReplaces', () => {
+test('a write replaces the file', () => {
   const dir = join(temp(), 'conf', 'app');
   const path = join(dir, 'settings.json');
   for (const body of ['{"a":1}', '{"a":22}']) {
@@ -39,7 +39,7 @@ test('TestWriteReplaces', () => {
 // The new content is flushed to disk before it replaces the file, and the
 // directory after the rename; a content that cannot be flushed replaces
 // nothing and leaves no temporary file.
-test('TestWriteIsDurable', () => {
+test('a write is durable', () => {
   const dir = join(temp(), 'conf');
   const path = join(dir, 'vault.json');
   const order: string[] = [];
@@ -106,7 +106,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
   // A written file is private (0600) and replaced whole: no temporary file
   // is left beside it, and a reader holding the old file keeps the old
   // content.
-  test('TestWriteIsPrivateAndAtomic', () => {
+  test('a write is private and atomic', () => {
     const dir = join(temp(), 'conf', 'app');
     const path = join(dir, 'settings.json');
     const sig = write(path, '{"a":1}');
@@ -132,7 +132,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
 
   // A directory of the user's that others may read is made 0700 by the
   // next write; a link to a directory is left as it is.
-  test('TestWriteTightensItsDirectory', () => {
+  test('a write tightens its directory', () => {
     const base = temp();
     const dir = join(base, 'app');
     fs.mkdirSync(dir);

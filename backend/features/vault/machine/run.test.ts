@@ -6,7 +6,6 @@ import { mask, maskOutput, runWithEnv, withHub } from './run.ts';
 import { survivors } from './testdata/procs.ts';
 
 describe('run_with_env', () => {
-  // TestRunLimits
   test('output, timeouts, exit statuses and directories', async () => {
     const r = { maxOutput: 100 };
     let ran = await runWithEnv('yes abcdefghij | head -c 5000', {}, '', 0, { limits: r });
@@ -43,7 +42,7 @@ describe('run_with_env', () => {
     expect(ran.out).toBe('exit status: 0\none\ntwo\nthree\n');
   });
 
-  // TestRunLimitsFromTheHub (the runner's side): the hub's timeouts, in
+  // The hub's timeouts, in
   // seconds, become the runner's; without them the runner's own hold.
   test("the hub's limits replace the runner's", () => {
     expect(withHub({}, { timeout: 1, max_timeout: 2, max_output: 50 })).toEqual({
@@ -55,7 +54,7 @@ describe('run_with_env', () => {
     expect(withHub({ maxOutput: 7 }, { timeout: 0, max_timeout: 0, max_output: 0 })).toEqual({ maxOutput: 7 });
   });
 
-  // TestMaskAtTheCut: masking shrinks the text, so the beginning of a
+  // Masking shrinks the text, so the beginning of a
   // value at the cut, which no occurrence matches, would come within the
   // returned part; it is dropped, and an occurrence that began before it is
   // masked whole.
@@ -86,7 +85,7 @@ describe('run_with_env', () => {
     expect(ran.out).not.toContain(secret.slice(0, 4));
   });
 
-  // TestRunKillsBackgroundPrograms: programs a command leaves in the
+  // Programs a command leaves in the
   // background, with the values in their environment, do not outlive the
   // call: the process group is killed when the command returns, also while
   // they hold the output's pipe.

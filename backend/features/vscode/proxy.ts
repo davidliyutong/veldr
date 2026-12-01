@@ -138,8 +138,8 @@ function asSocket(st: Duplex): Duplex {
 }
 
 /** Streams of the agent to code-server's socket, kept open between
- * requests for a while (Go's transport kept them 90 s; code-server closes
- * one unused for 5 s). */
+ * requests for freeSocketMs, before code-server closes one unused for
+ * 5 s. */
 class Pool extends http.Agent {
   private readonly dial: () => Promise<Duplex>;
   private readonly freeMs: number;

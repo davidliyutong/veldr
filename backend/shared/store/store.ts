@@ -26,9 +26,8 @@
 // features share (openShared) versions each feature's tables apart
 // instead (DB.migrate).
 //
-// Where Go's database/sql keeps a pool of connections, a DB here has one
-// connection: node:sqlite's calls are synchronous, so no two statements of
-// a process ever run on it at once.
+// A DB has one connection, no pool: node:sqlite's calls are synchronous,
+// so no two statements of a process ever run on it at once.
 import * as fs from 'node:fs';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementResultingChanges, type StatementSync } from 'node:sqlite';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
@@ -50,7 +49,7 @@ export interface Options {
 /** Options.busyTimeout's default, in milliseconds. */
 export const DEFAULT_BUSY_TIMEOUT = 5000;
 
-/** A database of a schema version above the code's (Go's ErrNewer): open
+/** A database of a schema version above the code's: open
  * and openShared return such a database read-only with this in its
  * newer; DB.migrate throws it for a feature whose tables are newer, or of
  * a read-only database. version is the database's (or the feature's). */
@@ -65,7 +64,7 @@ export class NewerError extends Error {
 }
 
 /** A database whose directory or file is not this user's own: a link,
- * another user's, or not a directory or a regular file (Go's ErrUnsafe). */
+ * another user's, or not a directory or a regular file. */
 export class UnsafeError extends Error {
   readonly path: string;
 
@@ -76,8 +75,7 @@ export class UnsafeError extends Error {
   }
 }
 
-/** DB.migrate on a database that was not opened with openShared (Go's
- * ErrNotShared). */
+/** DB.migrate on a database that was not opened with openShared. */
 export class NotSharedError extends Error {
   constructor() {
     super('store: not a shared database');
@@ -313,9 +311,9 @@ export function closeConn(c: Conn): void {
  * and, for writing, puts the database in write-ahead logging (which lasts
  * in the file). Switching the journal mode can fail busy without waiting
  * while another program opens the same database: connect tries again
- * until timeout. A read-only connection is query_only, as Go's: it takes
- * SQLite's locks as a writer's does, which a connection opened read-only
- * of a database in write-ahead logging could not. */
+ * until timeout. A read-only connection is query_only: it takes SQLite's
+ * locks as a writer's does, which a connection opened read-only of a
+ * database in write-ahead logging could not. */
 function connect(path: string, timeout: number, readOnly: boolean): DatabaseSync {
   const deadline = Date.now() + timeout;
   for (;;) {

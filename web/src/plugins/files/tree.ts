@@ -732,8 +732,7 @@ export async function loadDir(path: string, mtime?: number) {
   set((s) => ({ dirs: { ...s.dirs, [path]: { ...s.dirs[path], loading: true } } }));
   const wanted = (s: TreeState) => gen === generation && !!s.root && within(path, s.root);
   try {
-    // An empty directory's entries may come as null.
-    const entries = (await listDir(m, path)).entries ?? [];
+    const { entries } = await listDir(m, path);
     set((s) => {
       if (!wanted(s)) return {};
       const dirs = { ...s.dirs, [path]: { entries } };

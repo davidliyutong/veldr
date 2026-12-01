@@ -29,6 +29,8 @@ export interface SettingDef {
   /** The values offered for a list of strings; others can be added. */
   options?: string[];
   owner?: 'ui' | 'backend';
+  /** A string of several lines, edited in a text area. */
+  multiline?: boolean;
   scope: 'app' | 'machine' | 'remote-machine';
   section: string;
   /** A heading within the section. */

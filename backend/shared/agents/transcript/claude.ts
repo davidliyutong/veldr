@@ -15,16 +15,15 @@
 // (unknown) without forwarding it. A line is read as hostile (it holds what
 // the agent read): checked whole, decoded only in the members needed.
 import { RE2JS } from 're2js';
-import { trimSpace } from '#shared/lib/gostrings.ts';
 import { Notice, Transcript, Turn } from '#shared/proto/agentproto/index.ts';
 import { MAX_BLOCKS, MAX_ITEMS, MAX_TITLE, cutMiddle, cutText, imageBlock, setMeta, type LineOut, type Obj } from './events.ts';
 import { elements, member, memberString, pick, unquote, valid, wellFormed } from './json.ts';
 
-// ---- the members of a line, typed as Go's decoder reads them ----
+// ---- the members of a line, each of its type ----
 
-/** A member's raw value read as Go reads it into a field: undefined or null
- * is the field's zero value; a value of another type fails the decode
- * (WRONG). */
+/** A member's raw value read as a field of its type: undefined or null is
+ * the type's empty value ("", false, null); a value of another type fails
+ * the decode (WRONG). */
 const WRONG = Symbol('wrong');
 type Field<T> = T | typeof WRONG;
 type Value = string | { decoded: unknown };
@@ -52,7 +51,7 @@ function bool(v: Value | undefined): Field<boolean> {
   return v === 'true' ? true : WRONG;
 }
 
-/** An integer as Go reads one into an int64: integer syntax only. */
+/** An integer: integer syntax only. */
 function int(v: Value | undefined): Field<number | null> {
   if (!present(v)) return null;
   if (typeof v === 'string') return /^-?\d+$/.test(v) ? Number(v) : WRONG;
@@ -77,7 +76,7 @@ function array(v: Value, limit: number, fn: (v: Value) => boolean): { more: bool
 }
 
 /** Reads fields from a decoded object strictly: any of the wrong type
- * makes the whole decode fail, as Go's json.Unmarshal into a struct. */
+ * makes the whole decode fail. */
 class Strict {
   failed = false;
   private readonly m: Members;
@@ -111,8 +110,8 @@ class Strict {
   }
 }
 
-/** Reads fields leniently: one of the wrong type is its zero value, as
- * Go's json.Unmarshal fills the others when the error is ignored. */
+/** Reads fields leniently: one of the wrong type is its empty value, the
+ * others are read. */
 class Lenient {
   private readonly m: Members | null;
   constructor(m: Members | null) {
@@ -155,7 +154,7 @@ interface Block {
   isError: boolean;
 }
 
-/** A block as Go decodes one; null when raw is no block (not valid JSON, a
+/** A block, read strictly; null when raw is no block (not valid JSON, a
  * member of the wrong type). */
 function blockOf(raw: Value): Block | null {
   const m = obj(raw, 'type', 'text', 'thinking', 'id', 'name', 'input', 'tool_use_id', 'content', 'is_error');
@@ -175,7 +174,7 @@ function blockOf(raw: Value): Block | null {
   return s.failed ? null : b;
 }
 
-/** A string value as Go decodes one into a string; null when it is none. */
+/** A string value; null when it is none or of another type. */
 function jsonString(v: Value | undefined): string | null {
   if (!present(v)) return null;
   const t = str(v);
@@ -201,7 +200,7 @@ export function parseClaude(line: string, o: LineOut): void {
       const s = new Strict(m);
       const t = s.str('aiTitle') + s.str('summary') + s.str('customTitle');
       if (s.failed) return;
-      o.title = trimSpace(t);
+      o.title = t.trim();
       o.custom = typ === 'custom-title';
       return;
     }
@@ -293,7 +292,7 @@ const LINE_FIELDS = [
   'compactMetadata',
 ];
 
-/** A conversation line as Go decodes it; null when it is not one. */
+/** A conversation line, read strictly; null when it is not one. */
 function lineOf(m: Members): Line | null {
   const s = new Strict(m);
   const msg = s.obj('message', 'id', 'model', 'content', 'stop_reason', 'usage');
@@ -436,7 +435,7 @@ function claudePromptText(s: string, begins: boolean, o: LineOut): void {
     o.turn(Turn.End, 'cancelled');
     return;
   }
-  if (trimSpace(s) === '') return;
+  if (s.trim() === '') return;
   if (begins) o.turn(Turn.Start);
   o.user([o.textBlock(s)]);
 }
@@ -517,14 +516,14 @@ function tagged(s: string, tag: string): string | null {
  * output, from the text Claude Code records for it; false when the text is
  * no such record. */
 function commandNotice(s: string, o: LineOut): boolean {
-  const t = trimSpace(s);
+  const t = s.trim();
   if (!t.startsWith('<command-') && !t.startsWith('<local-command-') && !t.startsWith('<bash-')) return false;
   const params: Obj = {};
   const name = tagged(t, 'command-name');
   if (name !== null) {
-    params.name = trimSpace(name);
+    params.name = name.trim();
     const args = tagged(t, 'command-args') ?? '';
-    if (trimSpace(args) !== '') params.args = o.text(trimSpace(args))[0];
+    if (args.trim() !== '') params.args = o.text(args.trim())[0];
   }
   const cmd = tagged(t, 'bash-input');
   if (cmd !== null) {
@@ -535,7 +534,7 @@ function commandNotice(s: string, o: LineOut): boolean {
   let clipped = false;
   for (const tag of ['local-command-stdout', 'local-command-stderr', 'bash-stdout', 'bash-stderr']) {
     const x = tagged(t, tag);
-    if (x !== null && trimSpace(x) !== '') {
+    if (x !== null && x.trim() !== '') {
       const [head, cut] = cutText(x, o.lim.text * 4);
       clipped ||= cut;
       out.push(plain(head));
@@ -738,7 +737,7 @@ function claudeTitle(name: string, input: Obj): string {
     Agent: ['description'],
   };
   for (const k of Object.hasOwn(keys, name) ? keys[name] : []) {
-    const s = trimSpace(sval(input[k]));
+    const s = sval(input[k]).trim();
     if (s !== '') return cutText(s, MAX_TITLE)[0];
   }
   return name;
@@ -802,7 +801,7 @@ function claudeInputContent(name: string, input: Obj, u: Obj, o: LineOut): Obj[]
       if (typeof input.content === 'string' && path !== '') return [o.diff(u, path, '', input.content, false)];
       break;
     case 'ExitPlanMode':
-      if (typeof input.plan === 'string' && trimSpace(input.plan) !== '') return [{ type: 'content', content: o.textBlock(input.plan) }];
+      if (typeof input.plan === 'string' && input.plan.trim() !== '') return [{ type: 'content', content: o.textBlock(input.plan) }];
       break;
   }
   return undefined;
@@ -964,8 +963,8 @@ export function plain(s: string): string {
 }
 
 /** The exit code an error result states: Claude Code's "Exit code N", and
- * "Exit code: N" and "Process exited with code N" (RE2, as the Go agent
- * reads it: \s is ASCII space, $ ends a line only at "\n"). */
+ * "Exit code: N" and "Process exited with code N" (RE2: \s is ASCII space,
+ * $ ends a line only at "\n"). */
 const EXIT_CODE = RE2JS.compile('(?m)^(?:Error: )?(?:Exit code:? |Process exited with code )(-?\\d+)\\s*$');
 
 /** The exit code the first lines of a command's output state; null for

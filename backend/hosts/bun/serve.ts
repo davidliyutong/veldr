@@ -16,7 +16,7 @@ import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { HUB_BIN, NAME, validInstance } from '#shared/lib/brand.ts';
 import { stderrLogger, type Logger } from '#shared/lib/log.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { parseDuration } from '#shared/lib/gotime.ts';
+import { parseDuration } from '#shared/lib/times.ts';
 import { downloadURLRefusal } from '#shared/lib/urls.ts';
 import { noAudit } from '#kernel/audit.ts';
 import { besideSettings, settingsPath } from '#kernel/config/paths.ts';

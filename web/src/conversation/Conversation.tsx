@@ -13,6 +13,7 @@
 import { startTransition, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { ArrowDown, MessagesSquare } from 'lucide-react';
 import { t } from '../i18n';
+import { selectScope } from '../selectionScope';
 import type { MarkdownBase } from '../markdown/links';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
 import { Composer, type ComposerHandle } from './Composer';
@@ -30,6 +31,7 @@ import {
   take,
   waitingItems,
   type Conversation as State,
+  type Item,
   type QueuedMessage,
   type SourceEvent,
 } from './model';
@@ -81,7 +83,24 @@ export interface ConversationProps extends ConversationExtras {
   allowFull?: boolean;
   /** A path the agent named was activated. */
   onOpenFile?(path: string, line?: number): void;
+  /** Told the user's prompts in the conversation as loaded, oldest first,
+   * whenever they change: the input history of a field outside it (the
+   * terminal preview's Send to Terminal bar; the composer gets them
+   * itself). */
+  onUserPrompts?(prompts: readonly string[]): void;
   ref?: Ref<ConversationHandle>;
+}
+
+/** The text of the user's prompts among items, oldest first (what a
+ * composer's ArrowUp recalls, inputHistory.ts). */
+export function userPrompts(items: readonly Item[]): string[] {
+  const out: string[] = [];
+  for (const it of items) {
+    if (it.kind !== 'message' || it.role !== 'user') continue;
+    const text = blocksText(it.content);
+    if (text.trim()) out.push(text);
+  }
+  return out;
 }
 
 /** How long a restored scroll position stays anchored against async lazy-render
@@ -322,6 +341,7 @@ export function Conversation({
   modelPicker,
   compactOptions,
   onFork,
+  onUserPrompts,
   ref,
 }: ConversationProps) {
   const agent = agentKind(kind)?.title ?? t('conversation.agent');
@@ -592,6 +612,20 @@ export function Conversation({
   // fall back to a lossy Markdown summary on ACP agents.
   const nativePartialFork = !!caps.fork && chatAdapter(kind) !== 'acp';
   const canStopTask = !viewOnly && !!caps.stopTask && !!source.stopTask;
+
+  // The user's prompts, the same array while they are the same (an agent's
+  // streamed text changes the items, not them).
+  const promptsRef = useRef<string[]>([]);
+  const prompts = useMemo(() => {
+    const next = userPrompts(conv.items);
+    const prev = promptsRef.current;
+    if (next.length === prev.length && next.every((p, i) => p === prev[i])) return prev;
+    promptsRef.current = next;
+    return next;
+  }, [conv.items]);
+  useEffect(() => {
+    onUserPrompts?.(prompts);
+  }, [prompts, onUserPrompts]);
 
   const lastUserSeq = useMemo(() => {
     for (let i = conv.items.length - 1; i >= 0; i--) {
@@ -1100,7 +1134,7 @@ export function Conversation({
           onTouchMove={onTouchMove}
           onKeyDown={clearRestore}
         >
-          <div ref={listRef} className="conv-list">
+          <div ref={listRef} className="conv-list" {...selectScope}>
             {conv.items.length > 0 && range.start === 0 && source.loadEarlier && win.hasEarlier && earlier !== 'none' && (
               <div className="conv-earlier">
                 <button type="button" className="ghost sm" disabled={earlier === 'loading'} onClick={loadEarlier}>
@@ -1192,6 +1226,7 @@ export function Conversation({
           delivered={delivered}
           inputRef={inputRef}
           composerRef={composerRef}
+          history={prompts}
         />
       )}
     </div>

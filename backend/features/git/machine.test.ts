@@ -7,7 +7,7 @@ import { Op } from '#shared/proto/agentproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS } from './machine/read.ts';
-import { MAX_SCAN_DIRS, MAX_SUMMARIES } from './machine/repos.ts';
+import { MAX_SCAN_DIRS, MAX_SUMMARIES, folderEntries } from './machine/repos.ts';
 import { openRepo } from './machine/repo.ts';
 import { MAX_STATUS } from './machine/check.ts';
 import { runsOf } from './machine/write.ts';
@@ -1028,6 +1028,37 @@ describe('folders of repositories', () => {
     },
     SLOW,
   );
+
+  test('a folder is read no further than the directories the search may still look at, a chunk at a time in name order', async () => {
+    // A folder of a million directories, made up as they are read, in
+    // reverse name order.
+    const asked: number[] = [];
+    let i = 0;
+    const reader = {
+      open: async () => ({
+        entries: async (n: number) => {
+          asked.push(n);
+          const out = Array.from({ length: n }, (_, k) => ({ name: `d${999_999 - i - k}`, kind: 'dir' as const }));
+          i += n;
+          return out;
+        },
+        close: () => {},
+      }),
+    };
+    const seen: string[] = [];
+    let left = 300;
+    const more = await folderEntries(
+      reader,
+      '/made-up',
+      true,
+      () => left + 1,
+      async (e) => {
+        seen.push(e.name);
+        return --left > 0;
+      },
+    );
+    expect([more, asked, seen.length, seen[0], seen[299]]).toEqual([false, [256, 45], 300, 'd999699', 'd999998']);
+  });
 
   it(
     'repos looks at so many directories at most, then says it stopped early',

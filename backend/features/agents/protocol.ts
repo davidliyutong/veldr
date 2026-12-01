@@ -16,8 +16,8 @@ export const TAIL_MS = 45_000;
 
 /** The machine's answer (agentproto.ResolveReply): ok, or a code
  * (not_found, bad_request, other_cwd when the session ran elsewhere). Only
- * these members reach the page, as the Go hub decoded the answer into its
- * struct; an empty code is left out. */
+ * these members reach the page (not the directory of other_cwd); an empty
+ * code is left out. */
 export const resolveReply = z
   .object({ ok: z.boolean().optional(), code: z.string().optional() })
   .transform((r) => ({ ok: r.ok ?? false, ...(r.code ? { code: r.code } : {}) }));

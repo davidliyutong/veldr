@@ -26,16 +26,14 @@ export interface MonitorOptions {
   now?: () => number;
 }
 
-/** A signal's body as the Go hub decoded it into its struct: members it
- * does not know are ignored, null is none. */
+/** A signal's body: members it does not know are ignored, TERM when it
+ * names no signal. */
 const signalBody = z
-  .object({ pid: z.int().nullish(), signal: z.string().nullish() })
-  .nullable()
-  .transform((b) => ({ pid: b?.pid ?? 0, signal: (b?.signal ?? '').trim().toUpperCase() || 'TERM' }));
+  .object({ pid: z.int(), signal: z.string().optional() })
+  .transform((b) => ({ pid: b.pid, signal: b.signal?.trim().toUpperCase() || 'TERM' }));
 
 /** A request's JSON body of at most limit bytes read with schema; a body
- * that is too large, not JSON or not of the schema fails with bad_request,
- * as the Go hub's did. */
+ * that is too large, not JSON or not of the schema fails with bad_request. */
 async function readJSON<S extends z.ZodType>(c: Ctx, limit: number, schema: S): Promise<z.output<S>> {
   let bytes: Uint8Array;
   try {

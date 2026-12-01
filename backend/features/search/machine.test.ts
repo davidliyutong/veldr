@@ -164,7 +164,7 @@ describe('search', () => {
       expect([query, await codeOf(search({ dir, query, regex: true }))]).toEqual([query, 'bad_regex']);
   });
 
-  test('the walker reads a line that is not UTF-8 as the Go agent did', async () => {
+  test('the walker reads a byte that is not UTF-8 as one replacement character', async () => {
     const rr = await start({ findRg: () => '' });
     tree(rr.home, { 'bad.txt': Buffer.from([0x61, 0xff, ...Buffer.from('needle 😀needle\n')]) });
     const res = await search({ query: 'needle' });
@@ -355,7 +355,7 @@ describe('previews', () => {
     expect(preview.startsWith('…')).toBe(true);
     expect(preview.endsWith('…')).toBe(true);
     expect([...preview].length).toBe(MAX_PREVIEW + 2);
-    expect(preview.slice(ranges![0][0], ranges![0][1])).toBe('needle');
+    expect(preview.slice(ranges[0][0], ranges[0][1])).toBe('needle');
     // A match past the preview's end is not marked.
     expect(
       excerpt(line, [

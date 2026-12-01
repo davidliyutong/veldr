@@ -46,7 +46,8 @@ describe('numbers', () => {
       1000,
       null,
     ]);
-    expect(truncateBytes('aé', 2)).toBe('a�');
+    expect(truncateBytes('aé', 2)).toBe('a');
+    expect(truncateBytes('aéb', 3)).toBe('aé');
     expect(truncateBytes('abc', 5)).toBe('abc');
   });
 });
@@ -264,7 +265,7 @@ map auto_home 0 0 0 100% /System/Volumes/Data/home
       ['/', 60],
       ['/Volumes/My Disk', 50],
     ]);
-    expect(parseDF('Filesystem 1024-blocks Used Available Capacity Mounted on\n')).toBeNull();
+    expect(parseDF('Filesystem 1024-blocks Used Available Capacity Mounted on\n')).toEqual([]);
   });
 
   test("ps's processes with their whole command lines", () => {

@@ -9,7 +9,7 @@
 import { create } from 'zustand';
 import { TermConnection } from '../term/connection';
 import { TerminalStore } from '../term/store';
-import { isLive, type BackendState, type TerminalRecord } from '../term/protocol';
+import { isLive, parseOpen, type BackendState, type OpenFile, type TerminalRecord } from '../term/protocol';
 import * as L from '../term/layout';
 import { recentPanes } from '../paneHistory';
 import { nextPlace, settled, SETTLE_MS, type Place } from '../term/place';
@@ -141,6 +141,8 @@ export class TermModel {
   /** Called once a machine's layout as it is now was written (true) or was not, by machine. */
   private readonly written = new Map<string, Array<(ok: boolean) => void>>();
   private started = false;
+  /** What shows the files a terminal asks to open (onOpen). */
+  private opener: ((m: string, terminal: string, files: OpenFile[]) => void) | undefined;
 
   constructor(connection: TermConnection) {
     this.connection = connection;
@@ -169,6 +171,16 @@ export class TermModel {
     if (this.started) return;
     this.started = true;
     this.connection.start();
+  }
+
+  /** Shows the files a terminal's `<slug> open` asks for with fn (the
+   * page's one), and tells the hub the page shows them. */
+  onOpen(fn: (m: string, terminal: string, files: OpenFile[]) => void): () => void {
+    this.opener = fn;
+    this.connection.acceptOpens();
+    return () => {
+      if (this.opener === fn) this.opener = undefined;
+    };
   }
 
   /** Calls fn when the connection comes (true) or goes. */
@@ -304,6 +316,11 @@ export class TermModel {
   private message(msg: Record<string, unknown>) {
     const m = msg.m;
     if (typeof m !== 'string') return;
+    if (msg.t === 'open') {
+      const o = parseOpen(msg);
+      if (o) this.opener?.(o.m, o.terminal, o.files);
+      return;
+    }
     this.store.apply(msg);
     if (msg.t === 'backend' && msg.state !== 'ready') this.resetMachineSession(m);
     this.trackPlaces(m, msg.t === 'event' && typeof msg.terminal === 'string' ? msg.terminal : undefined);

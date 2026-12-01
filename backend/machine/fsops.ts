@@ -10,7 +10,7 @@
 // not the node), and a file is opened to be read without blocking on a
 // FIFO (O_NONBLOCK) and read only when it is a regular file.
 import { randomBytes } from 'node:crypto';
-import { constants, type Dirent, type Stats } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
@@ -19,6 +19,7 @@ import { SLUG } from '#shared/lib/brand.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { ChunkReader, ChunkWriter, MAX_INLINE, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
 import type { Conn } from './stream.ts';
+import { folders, type DirEntry } from './sys/dirnames.ts';
 
 const { basename, dirname, extname, join } = posix;
 
@@ -106,16 +107,21 @@ export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls =
       return writeLine(st, { ok: true, stat: statOf(path, fi, lfi.isSymbolicLink()) });
     }
     case 'fs.list': {
-      let ents: Dirent[];
+      // The first MAX_LIST names, read no further (Bun's readdir holds a
+      // whole folder: #machine/sys/dirnames.ts).
+      let ents: DirEntry[];
       try {
-        ents = await fsp.readdir(path, { withFileTypes: true });
+        ents = await folders.list(path, MAX_LIST);
       } catch (e) {
         return writeLine(st, failFS(e));
       }
-      const readEntry = async (e: Dirent) => {
+      const readEntry = async (e: DirEntry) => {
         const full = join(path, e.name);
+        let link = e.kind === 'link';
         let fi: Stats;
         try {
+          // A file system that does not say what it is (DT_UNKNOWN).
+          if (e.kind === 'unknown') link = (await fs.lstat(full)).isSymbolicLink();
           fi = await fs.stat(full);
         } catch {
           try {
@@ -124,12 +130,12 @@ export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls =
             return null;
           }
         }
-        const s = statOf('', fi, e.isSymbolicLink());
+        const s = statOf('', fi, link);
         s.name = e.name;
         return { stat: s, name: Buffer.from(e.name) };
       };
       const entries = [];
-      const count = Math.min(ents.length, MAX_LIST);
+      const count = ents.length;
       for (let i = 0; i < count; i += 16) {
         if (st.destroyed) return;
         const batch = await Promise.all(ents.slice(i, Math.min(i + 16, count)).map(readEntry));

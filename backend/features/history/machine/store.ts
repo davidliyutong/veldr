@@ -2,17 +2,16 @@
 // data directory, named after the host: hostFile), table
 // history_snapshots: a row per generation of a terminal (prev 0 for the
 // current one, 1 for the previous one) with what describes it and its
-// bytes, as the Go agent keeps them: a Go
-// node and a TypeScript node of the same instance read and write the same
-// rows. Every change is a transaction of its own, so readers (list, read)
-// take no lock and see each generation whole; a written generation is on
-// disk before the write returns (DB.durable).
+// bytes: nodes of different releases of the same instance read and write
+// the same rows. Every change is a transaction of its own, so readers
+// (list, read) take no lock and see each generation whole; a written
+// generation is on disk before the write returns (DB.durable).
 //
 // Writers (capture, clear, adopt, the agent's housekeeping) hold the
 // snapshots' lease, history_lease, which two agents of the same instance
-// share (a Go one and a TypeScript one too): its row names the writer (its
-// process's random id and its own), its process and host and until when it
-// holds it, taken in a transaction and renewed by each of the writer's
+// share (one of an earlier release and its successor too): its row names
+// the writer (its process's random id and its own), its process and host
+// and until when it holds it, taken in a transaction and renewed by each of the writer's
 // changes, which fail once another writer took it. It ends when the writer
 // closes the store, when its process is gone (same host: no process of its
 // pid, or this process while the writer's process id is another's, an
@@ -35,7 +34,7 @@ export const LEASE_TTL_MS = 60_000;
 /** How often a writer that waits for the lease asks again. */
 export const LEASE_RETRY_MS = 50;
 
-/** The Go agent's migrations of the snapshots' tables, as they are. */
+/** The migrations of the snapshots' tables, as released (never edited). */
 export const MIGRATIONS: readonly string[] = [
   `CREATE TABLE history_snapshots (
 		terminal TEXT NOT NULL,

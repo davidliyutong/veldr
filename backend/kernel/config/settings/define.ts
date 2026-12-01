@@ -67,6 +67,8 @@ export interface Setting<T extends SettingValue = SettingValue> {
   readonly item?: 'string' | 'color';
   readonly length?: number;
   readonly options?: readonly string[];
+  /** A string of several lines (the UIs edit it in a text area). */
+  readonly multiline?: boolean;
 }
 
 /** A setting's value type. */
@@ -113,6 +115,15 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const plainText = z
   .string({ error: 'must be a string' })
   .refine((s) => !CONTROL.test(s) && Buffer.byteLength(s) <= MAX_STRING, 'contains control characters or is too long');
+
+// A string of several lines keeps its line breaks (CRLF and CR become LF)
+// and tabs; every other control character is refused.
+const CONTROL_BUT_LINES = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
+
+const multilineText = z
+  .string({ error: 'must be a string' })
+  .overwrite((s) => s.replace(/\r\n?/g, '\n'))
+  .refine((s) => !CONTROL_BUT_LINES.test(s) && Buffer.byteLength(s) <= MAX_STRING, 'contains control characters or is too long');
 
 const colorText = plainText.regex(/^#[0-9a-fA-F]{6}$/, 'must be a color #rrggbb').overwrite((s) => s.toLowerCase());
 
@@ -176,9 +187,10 @@ export function number(o: NumberOptions & { integer?: boolean }): Setting<number
 /** A whole number. */
 export const int = (o: NumberOptions): Setting<number> => number({ ...o, integer: true });
 
-/** A string without control characters, of at most MAX_STRING bytes. */
-export function text(o: Options<string>): Setting<string> {
-  return setting('string', plainText, o);
+/** A string without control characters, of at most MAX_STRING bytes;
+ * multiline keeps line breaks and tabs. */
+export function text(o: Options<string> & { multiline?: boolean }): Setting<string> {
+  return o.multiline ? setting('string', multilineText, o, { multiline: true }) : setting('string', plainText, o);
 }
 
 /** One of values. */

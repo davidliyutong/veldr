@@ -252,7 +252,6 @@ exit 0
         const dlErr = await dialSSH({
           ...baseOpts,
           builds: async () => ({
-            kind: 'ts',
             key: 'linux-amd64',
             url: 'https://example.invalid/build.tar.gz',
             digests: async () => ({ exe: 'a'.repeat(64), archive: 'b'.repeat(64), source: 'test' }),
@@ -287,7 +286,6 @@ exit 0
         const { session } = await dialSSH({
           ...baseOpts,
           builds: async () => ({
-            kind: 'ts',
             key: 'linux-amd64',
             digests: async () => ({ exe: 'a'.repeat(64), source: 'test' }),
             load: async () => ({ kind: 'gz', bytes: Buffer.alloc(0) }),

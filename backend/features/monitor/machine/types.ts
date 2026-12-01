@@ -1,6 +1,6 @@
 // What the monitor's actions answer: the protocol's results as they go on
-// the wire (#features/monitor/protocol.ts). Members left out (undefined)
-// are those the Go agent wrote with omitempty when empty or nil.
+// the wire (#features/monitor/protocol.ts). Optional members are left out
+// when the machine does not report them.
 import type { z } from 'zod';
 import type { metrics, processes } from '../protocol.ts';
 

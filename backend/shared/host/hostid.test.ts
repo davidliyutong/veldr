@@ -6,7 +6,7 @@ import * as hostid from './hostid.ts';
 
 // The id stays when the name changes, differs between machine ids, and
 // without an id is the name, or a hash of a long one.
-test('TestID', () => {
+test('the id', () => {
   const a = hostid.idOf('mac', 'id-1');
   const b = hostid.idOf('MacBook-Pro.local', 'id-1');
   expect(a).toBe(b);
@@ -22,9 +22,8 @@ test('TestID', () => {
   expect(hostid.validKey(hostid.key())).toBe(true);
 });
 
-// The keys and ids are Go's (vectors printed by the Go program's KeyOf and
-// IDOf, which earlier releases ran): files the Go program named are found again.
-test('the hashes are Go’s', () => {
+// Keys and ids name files that already exist: these vectors never change.
+test('the hashes are fixed', () => {
   expect(hostid.keyOf('node01', 'id-1')).toBe('node01-2024ba5b');
   expect(hostid.idOf('node01', ' id-1\n')).toBe('565c11db');
   expect(hostid.idOf('x'.repeat(30), '')).toBe('e9359ab8');
@@ -34,7 +33,7 @@ test('the hashes are Go’s', () => {
 
 // The machine id is the system's own: macOS's platform UUID as ioreg
 // shows it, elsewhere the first machine-id file that has one.
-test('TestMachineID', () => {
+test('the machine id', () => {
   const out = `+-o J316sAP  <class IOPlatformExpertDevice, id 0x100000256, registered>
     {
       "IOPolledInterface" = "AppleARMWatchdogTimerHibernateHandler is not serializable"
@@ -49,7 +48,7 @@ test('TestMachineID', () => {
     expect(id).not.toBe('');
     return;
   }
-  if (process.platform === 'win32') return; // reg.exe: TestRegQuery
+  if (process.platform === 'win32') return; // reg.exe: 'reg query'
   let want = '';
   for (const p of hostid.MACHINE_ID_FILES) {
     try {
@@ -87,14 +86,14 @@ test('machine id files', () => {
 });
 
 // Windows' MachineGuid as reg query prints it.
-test('TestRegQuery', () => {
+test('reg query', () => {
   const out =
     '\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    0b6e2f4a-1c3d-4e5f-8a9b-0c1d2e3f4a5b\r\n\r\n';
   expect(hostid.regQueryValue(out, 'MachineGuid')).toBe('0b6e2f4a-1c3d-4e5f-8a9b-0c1d2e3f4a5b');
   expect(hostid.regQueryValue('ERROR: The system was unable to find the specified registry key or value.\r\n', 'MachineGuid')).toBe('');
 });
 
-// A host's name as keys have it (store's TestHostFile has the rest).
+// A host's name as keys have it (shared/store's host.test.ts has the rest).
 test('names', () => {
   const cases: Array<[string, string]> = [
     ['node01.cluster.example.org', 'node01.cluster.example.org'],
@@ -107,7 +106,8 @@ test('names', () => {
     ['büro', 'b_ro'],
     ['x.', 'x'],
     ['x'.repeat(200), 'x'.repeat(hostid.MAX_NAME)],
-    // Go's simple case mapping: these lower to ASCII letters.
+    // Simple case mapping: these lower to ASCII letters; U+FEFF is not
+    // white space.
     ['İSTANBUL', 'istanbul'],
     ['KELVIN', 'kelvin'],
     ['﻿a ', '_a'],

@@ -11,10 +11,10 @@
 //   - session: what one session of a coding agent used, from its
 //     transcripts.
 //
-// The results are read as the Go hub decoded them into its structs: a
-// member that is absent or null is its zero value, members it does not
-// know are dropped, and those Go writes with omitempty are left out when
-// empty (undefined here), so that the hub writes them on as Go did.
+// The results are read leniently: a member that is absent or null takes
+// its zero value, members not named here are dropped, and the optional
+// ones are left out (undefined) when empty, so that what the hub passes on
+// carries no empty members.
 import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
@@ -27,7 +27,7 @@ const zero = <T extends z.ZodType>(t: T, v: z.output<T>) => t.nullish().transfor
 const num = zero(z.number(), 0);
 const text = zero(z.string(), '');
 const flag = zero(z.boolean(), false);
-/** omitempty: left out when absent or empty. */
+/** Optional: left out when absent or empty. */
 const optNum = z
   .number()
   .nullish()
@@ -96,8 +96,8 @@ const tier = z.object({
 const prices = z.record(z.string(), tier).optional();
 const list = z.array(z.string()).optional();
 
-/** What limits reads (members in Go's order: the agent shares an answer
- * between the hubs of a node whose params are the same bytes). */
+/** What limits reads (the node shares an answer between its hubs whose
+ * params, in this order, are the same JSON). */
 export const limitsParams = z.object({
   providers: list,
   codexHomes: list,

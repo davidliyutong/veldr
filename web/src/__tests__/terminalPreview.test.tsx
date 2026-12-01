@@ -29,6 +29,7 @@ import {
   useTerminalPreviewState,
 } from '../components/terminalPreview/state';
 import { createTranscriptSource } from '../components/terminalPreview/transcript';
+import { clearInputHistory } from '../conversation/inputHistory';
 import { useSettings } from '../settings';
 import { registerPane, type PaneHandle } from '../state/panes';
 import { useStore } from '../state/store';
@@ -57,11 +58,29 @@ function mockReducedMotion(reduced: boolean) {
   });
 }
 
+/** Codex 0.172's question near a rate limit, in place of its composer:
+ * Enter picks "Switch to …", selected. */
+const CODEX_RATE_LIMIT = [
+  '› Fix the failing test',
+  '',
+  '• Done: the tests pass.',
+  '',
+  '  Approaching rate limits',
+  '  Switch to gpt-5.1-codex-mini for lower credit usage?',
+  '',
+  '› 1. Switch to gpt-5.1-codex-mini  Uses fewer credits for upcoming turns',
+  '  2. Keep current model',
+  '  3. Keep current model (never show again)  Hide future rate limit reminders about switching models',
+  '',
+  '  Press enter to confirm or esc to go back',
+].join('\n');
+
 describe('Terminal Preview Curtain — state, spring, and sendToTerminal primitives', () => {
   let hub: FakeHub;
   let unreg: (() => void) | undefined;
   let sentChunks: string[];
   let focusMock: ReturnType<typeof vi.fn<() => void>>;
+  let screen: string;
 
   beforeEach(async () => {
     useTerminalPreviewState.getState().resetAll();
@@ -69,6 +88,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     useSettings.setState({ values: {} });
     mockReducedMotion(true);
     sentChunks = [];
+    screen = '';
     focusMock = vi.fn<() => void>();
 
     hub = new FakeHub();
@@ -99,7 +119,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
       paste: (text) => sentChunks.push(text),
       send: (bytes) => sentChunks.push(dec.decode(bytes)),
       openFind: () => {},
-      screenText: () => '',
+      screenText: () => screen,
     };
     unreg = registerPane('m', 't1', handle);
   });
@@ -199,6 +219,24 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     expect(await p).toEqual({ ok: false, reason: 'blocked' });
     expect(sentChunks).toHaveLength(1); // NO '\r' sent!
   });
+
+  // A list in place of the agent's prompt (Codex's question near a rate
+  // limit, which the machine may not report blocked yet): the paste would
+  // be lost and Enter would pick its selected option, the model switch.
+  it('sendToTerminal sends nothing into a selection list on screen, before the paste or before Enter', async () => {
+    vi.useFakeTimers();
+    screen = CODEX_RATE_LIMIT;
+    expect(await sendToTerminal('m', 't1', 'next step')).toEqual({ ok: false, reason: 'menu' });
+    expect(sentChunks).toEqual([]);
+
+    screen = '› ';
+    const p = sendToTerminal('m', 't1', 'next step');
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}next step${BRACKETED_PASTE_END}`]);
+    screen = CODEX_RATE_LIMIT;
+    await vi.advanceTimersByTimeAsync(ENTER_DELAY_MS + 10);
+    expect(await p).toEqual({ ok: false, reason: 'menu' });
+    expect(sentChunks).toHaveLength(1);
+  });
 });
 
 describe('TerminalPreviewCurtain component behavior', () => {
@@ -208,14 +246,17 @@ describe('TerminalPreviewCurtain component behavior', () => {
   let unreg: (() => void) | undefined;
   let focusMock: ReturnType<typeof vi.fn<() => void>>;
   let sentChunks: string[];
+  let screen: string;
 
   beforeEach(async () => {
     useTerminalPreviewState.getState().resetAll();
     useStore.setState({ viewOnly: false });
     useSettings.setState({ values: {} });
     mockReducedMotion(true);
+    clearInputHistory();
     focusMock = vi.fn<() => void>();
     sentChunks = [];
+    screen = '';
 
     host = document.createElement('div');
     document.body.append(host);
@@ -249,7 +290,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       paste: (t) => sentChunks.push(t),
       send: (b) => sentChunks.push(dec.decode(b)),
       openFind: () => {},
-      screenText: () => '',
+      screenText: () => screen,
     });
   });
 
@@ -351,6 +392,87 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await new Promise((r) => setTimeout(r, 30));
     });
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+  });
+
+  // The Send to Terminal bar: a list on the terminal's screen refuses the
+  // message, says why and offers to show the terminal; ArrowUp recalls the
+  // transcript's prompts and what was sent from here, ArrowDown the draft.
+  it('refuses a message into a list on screen and recalls earlier prompts with ArrowUp', async () => {
+    const fetchTail = vi.fn(async (url: string) => {
+      if (url.includes('~0~b'))
+        return {
+          tails: [
+            {
+              kind: 'opencode',
+              session: 'ses_live1234',
+              file: 'f1',
+              first: 0,
+              next: 1,
+              events: [{ seq: 0, t: 'user', content: [{ type: 'text', text: 'Inspect screenshot' }] }],
+            },
+          ],
+        };
+      return new Promise<never>(() => {});
+    });
+    useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail, waitMs: 5000 },
+          enterDelayMs: 10,
+        }),
+      );
+    });
+    for (let i = 0; i < 4; i++) await act(settle);
+    expect(host.textContent).toContain('Inspect screenshot');
+
+    const input = () => host.querySelector<HTMLTextAreaElement>('.tp-send-input')!;
+    const setValue = (v: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), v);
+        input().dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    const send = () =>
+      act(async () => {
+        host.querySelector<HTMLButtonElement>('.tp-send-btn')!.click();
+        await new Promise((r) => setTimeout(r, 30));
+      });
+    const press = async (key: string) => {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      await act(async () => void input().dispatchEvent(ev));
+      return ev.defaultPrevented;
+    };
+
+    screen = CODEX_RATE_LIMIT;
+    await setValue('ship it');
+    await send();
+    expect(sentChunks).toEqual([]);
+    expect(host.querySelector('.tp-send-error')?.textContent).toContain('OpenCode shows a list or dialog in the terminal');
+    expect(input().value).toBe('ship it');
+    await act(async () => host.querySelector<HTMLButtonElement>('.tp-send-error-action')!.click());
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+
+    screen = '';
+    await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen'));
+    for (let i = 0; i < 2; i++) await act(settle);
+    await send();
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+    expect(input().value).toBe('');
+
+    // What was sent comes first (the transcript does not have it yet), then the transcript's.
+    expect(await press('ArrowUp')).toBe(true);
+    expect(input().value).toBe('ship it');
+    expect(await press('ArrowUp')).toBe(true);
+    expect(input().value).toBe('Inspect screenshot');
+    expect(await press('ArrowUp')).toBe(false);
+    expect(await press('ArrowDown')).toBe(true);
+    expect(input().value).toBe('ship it');
+    expect(await press('ArrowDown')).toBe(true);
+    expect(input().value).toBe('');
   });
 
   // The pill gives way to the curtain as soon as it is pressed: the rest of

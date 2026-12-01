@@ -324,7 +324,7 @@ test('the encoder is installed only as its digest says', async () => {
   expect((await machineAgent.video(m, 'f'.repeat(64), { signal }))?.video).toBeUndefined();
 });
 
-test('commands are read as Go reads them', () => {
+test('a command of a hub: unknown members are ignored, a member of the wrong type fails it', () => {
   const p = (o: unknown) => parseCommand(Buffer.from(JSON.stringify(o)));
   expect(p({ cmd: 'ack', id: 5, seq: 7, extra: 1 })).toEqual({ cmd: 'ack', id: 5, seq: 7 });
   expect(p({ cmd: 'watch', id: 5, codecs: ['avc1'] })).toEqual({ cmd: 'watch', id: 5, codecs: ['avc1'] });
@@ -333,6 +333,7 @@ test('commands are read as Go reads them', () => {
   expect(p({ cmd: 5 })).toBeNull();
   expect(p({ cmd: 'button', id: 1, down: 'yes' })).toBeNull();
   expect(p({ cmd: 'watch', id: 1, codecs: [1] })).toBeNull();
+  expect(p({ cmd: 'ack', id: 1, seq: null })).toBeNull();
   expect(p([1])).toBeNull();
   expect(parseCommand(Buffer.from('{'))).toBeNull();
 });

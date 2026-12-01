@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { addEnv, readScreenOnly } from './allowlist.ts';
 import { detectEvent } from './agents.ts';
-import { goQuote, parseInbound } from './messages.ts';
+import { parseInbound } from './messages.ts';
 import { localName, visibleList } from './records.ts';
 import { sshEnv } from './sshenv.ts';
 import { rig, type Rig, type TestClient } from './testing.ts';
@@ -29,7 +29,7 @@ test('sshEnv', () => {
     'fe80::1% 1 fe80::2 22',
     '1.2.3.4%en0 1 fe80::2 22',
     'fe80::1%' + 'a'.repeat(40) + ' 1 fe80::2 22',
-    '10.0.0.2﻿ 1 10.0.0.9 22',
+    '10.0.0.2 +1 10.0.0.9 22',
   ])
     expect([conn, sshEnv(conn)]).toEqual([conn, null]);
 });
@@ -57,7 +57,7 @@ test('the local machine gets no ssh session', async () => {
   }
 });
 
-test('parseInbound reads members as the Go hub did', () => {
+test('parseInbound: absent and null members are empty, a wrong type invalidates the message', () => {
   expect(
     parseInbound('{"t":"attach","rid":3,"m":"x","terminal":"t1","cols":80,"rows":24,"display":{"bg":"#000","cell":[],"x":1}}'),
   ).toEqual({
@@ -91,11 +91,6 @@ test('parseInbound reads members as the Go hub did', () => {
     '{"display":{"cell":["a"]}}',
   ])
     expect([bad, parseInbound(bad)]).toEqual([bad, null]);
-});
-
-test('goQuote', () => {
-  expect(goQuote('t7')).toBe('"t7"');
-  expect(goQuote('a"b\\c\n\x1b é')).toBe('"a\\"b\\\\c\\n\\x1b\\u00a0é"');
 });
 
 test('detect lines', () => {
@@ -146,7 +141,7 @@ test('addEnv and readScreenOnly', () => {
   const q: Record<string, unknown> = { env: null };
   expect(addEnv(q, { B: 'y' }, true)).toEqual(['B']);
   expect(q.env).toEqual({ B: 'y' });
-  const r: Record<string, unknown> = { lines: 1, LINES: 2, Lines: 3, lineſ: 4, linesx: 5, terminal: 't1' };
+  const r: Record<string, unknown> = { lines: 1, LINES: 2, Lines: 3, linesx: 5, terminal: 't1' };
   readScreenOnly(r);
   expect(r).toEqual({ linesx: 5, terminal: 't1' });
 });

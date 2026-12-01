@@ -2,12 +2,12 @@
 // the agent's data directory, MACHINE_DB, named after the host): a row per
 // log with its entry as JSON and that JSON's SHA-256 (usage_cost_files),
 // and the cache's version, when it was last saved and a generation every
-// save bumps (usage_cost_state). These are the Go agent's tables and
-// entries (version 2), so a node of either build reads the cache the
-// other saved. A save writes the entries that changed since the last and
-// removes those gone, in one transaction, so another agent of the
-// instance sees either save whole; tables of a newer version are read and
-// not written (the cache then stays in memory).
+// save bumps (usage_cost_state): the entries of version 2, which the
+// nodes of other releases on the machine read and save too. A save writes
+// the entries that changed since the last and removes those gone, in one
+// transaction, so another agent of the instance sees either save whole;
+// tables of a newer version are read and not written (the cache then stays
+// in memory).
 //
 // These operations run on the machine's state worker. The scanner sends
 // only changed entries, unless the worker needs to replace the cache.
@@ -22,7 +22,7 @@ export const CACHE_VERSION = 2;
 const MAX_CACHE_BYTES = 256 << 20;
 const FEATURE = 'usage';
 
-/** The Go agent's migration, as it is. */
+/** The tables' migration (released: never changed, only added to). */
 const MIGRATIONS = [
   `CREATE TABLE usage_cost_files (
 		path TEXT PRIMARY KEY,
@@ -100,7 +100,8 @@ function entryOf(v: unknown): Entry | undefined {
 
 const REC_KEYS = ['k', 't', 'm', 's', 'j', 'i', 'c', 'w', 'h', 'o', 'r', 'n', 'x', 'e', 'v', 'p'] as const;
 
-/** An entry's JSON as the Go agent writes it: empty members left out. */
+/** An entry's JSON as the cache keeps it: empty members left out (its
+ * SHA-256 tells a save whether the entry changed). */
 export function entryJSON(e: Entry): string {
   const records = e.records.map((r) => {
     const o: Record<string, unknown> = {};

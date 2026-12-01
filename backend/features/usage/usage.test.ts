@@ -1,6 +1,5 @@
 // The AI usage scheduler, its snapshot and the spend, with machines whose
-// agents answer what each test gives them and a clock of the test's
-// (ported from the Go hub's tests).
+// agents answer what each test gives them and a clock of the test's.
 import { afterAll, expect, test } from 'bun:test';
 import { statSync } from 'node:fs';
 import { Fail, offline } from '#kernel/fail.ts';

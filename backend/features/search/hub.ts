@@ -23,12 +23,11 @@ export interface SearchOptions {
   timeoutMs?: number;
 }
 
-const str = z.string().nullish();
-const flag = z.boolean().nullish();
+const str = z.string().optional();
+const flag = z.boolean().optional();
 
-/** A search's body as the Go hub decoded it into its struct: members it
- * does not know are ignored, null is none; what is empty or false is left
- * out of the parameters (omitempty). */
+/** A search's body: members it does not know are ignored; what is empty or
+ * false is left out of the parameters. */
 const body = z
   .object({
     dir: str,
@@ -38,17 +37,16 @@ const body = z
     wholeWord: flag,
     include: str,
     exclude: str,
-    maxResults: z.int().nullish(),
+    maxResults: z.int().optional(),
   })
-  .nullable()
   .transform((b): SearchParams => {
-    const p: SearchParams = { dir: b?.dir ?? '', query: b?.query ?? '' };
-    if (b?.regex) p.regex = true;
-    if (b?.caseSensitive) p.caseSensitive = true;
-    if (b?.wholeWord) p.wholeWord = true;
-    if (b?.include) p.include = b.include;
-    if (b?.exclude) p.exclude = b.exclude;
-    if (b?.maxResults) p.maxResults = b.maxResults;
+    const p: SearchParams = { dir: b.dir ?? '', query: b.query ?? '' };
+    if (b.regex) p.regex = true;
+    if (b.caseSensitive) p.caseSensitive = true;
+    if (b.wholeWord) p.wholeWord = true;
+    if (b.include) p.include = b.include;
+    if (b.exclude) p.exclude = b.exclude;
+    if (b.maxResults) p.maxResults = b.maxResults;
     return p;
   });
 

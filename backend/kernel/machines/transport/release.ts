@@ -1,4 +1,4 @@
-// What a hub that deploys the TypeScript machine side knows of its
+// What a hub that deploys the machine side knows of its
 // release: the manifest (SHA256SUMS), which names the SHA-256 of each
 // platform's archive (<bin>-<platform>.tar.gz) and of the executable in it
 // (<bin>-<platform>/<bin>), and where the archives come from when a
@@ -37,7 +37,7 @@ import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { createGunzip, gzip } from 'node:zlib';
 import { waitForResult } from '#shared/lib/wait.ts';
-import { archiveMember, archiveName, bareName, type TSDigests, type TSPayload } from './builds.ts';
+import { archiveMember, archiveName, bareName, type BuildDigests, type BuildPayload } from './builds.ts';
 import { DeployCode, Unsupported } from './errors.ts';
 import { tunnelGet, type OpenStream } from './tunnel.ts';
 
@@ -285,7 +285,7 @@ export class Release {
   private direct?: Promise<Discovery & { viaTunnel: boolean }>;
   private forwarded?: { tunnel: OpenStream; result: Promise<Discovery> };
   private unreachableAt = -Infinity;
-  private readonly loads = new Map<string, Promise<TSPayload>>();
+  private readonly loads = new Map<string, Promise<BuildPayload>>();
   private ownChecked = false;
   private readonly o: ReleaseOptions;
   constructor(o: ReleaseOptions) {
@@ -462,7 +462,7 @@ export class Release {
   }
 
   /** The digests of key's build. */
-  async digests(key: string, o: { signal?: AbortSignal; tunnel?: OpenStream } = {}): Promise<TSDigests> {
+  async digests(key: string, o: { signal?: AbortSignal; tunnel?: OpenStream } = {}): Promise<BuildDigests> {
     const { m, reasons } = await this.manifest(o.signal, o.tunnel);
     if (m) {
       const exe = m.sums.get(archiveMember(key));
@@ -479,7 +479,7 @@ export class Release {
 
   /** What the hub uploads for key's build of digests d (one load per
    * build at a time, shared by the machines that wait for it). */
-  load(key: string, d: TSDigests): Promise<TSPayload> {
+  load(key: string, d: BuildDigests): Promise<BuildPayload> {
     const id = `${key}:${d.exe}:${d.archive ?? ''}`;
     let p = this.loads.get(id);
     if (!p) {
@@ -490,7 +490,7 @@ export class Release {
     return p;
   }
 
-  private async resolve(key: string, d: TSDigests, signal?: AbortSignal): Promise<TSPayload> {
+  private async resolve(key: string, d: BuildDigests, signal?: AbortSignal): Promise<BuildPayload> {
     const reasons: string[] = [];
     const refused = (label: string, path: string, e: unknown) => {
       const message = (e as Error).message;

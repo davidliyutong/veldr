@@ -31,6 +31,7 @@ import { TerminalCore } from './hc.ts';
 import { serveHC, pipeUnix } from './hcop.ts';
 import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
+import { linkCLI, serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
 import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
 import { defaultShell } from './shell.ts';
@@ -140,7 +141,8 @@ export interface AgentOptions {
   peerCred?: (c: Socket) => { pid: number; uid: number };
   /** The herdr-core this build carries (tests give one). */
   carryHC?: () => { gz: Buffer; digest: string } | null;
-  /** The executable <data dir>/bin's MCP command runs (linkMCP): this
+  /** The executable the commands of <data dir>/bin run (the vault's MCP
+   * server, linkMCP; the product's command in terminals, linkCLI): this
    * build's, when it is a compiled executable; none for a run from the
    * sources, whose entry module is no program. */
   mcpExe?: string;
@@ -161,6 +163,8 @@ export class Agent {
   private privacyOp: Promise<unknown> = Promise.resolve();
   private readonly fs: FsCalls;
   private readonly termEnvs = new TermEnvStore();
+  /** <data dir>/bin when the agent links its commands there (Info.cli_dir). */
+  private readonly binDir: string | undefined;
 
   constructor(o: AgentOptions) {
     this.instance = o.instance;
@@ -187,16 +191,26 @@ export class Agent {
     );
     this.spawn(serveVault(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
-    if (o.mcpExe) this.spawn(this.linkMCP(o.mcpExe));
+    this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
+    this.binDir = o.mcpExe ? posix.join(o.dirs.base, 'bin') : undefined;
+    if (o.mcpExe) this.spawn(this.linkCommands(o.mcpExe));
   }
 
-  /** Points <data dir>/bin's MCP command at exe (its links resolved), so
-   * that the coding agents' configurations run this build's. */
-  private async linkMCP(exe: string): Promise<void> {
+  /** Points <data dir>/bin's commands at exe (its links resolved): the
+   * MCP command, so that the coding agents' configurations run this
+   * build's, and the product's command, which the terminals find in PATH. */
+  private async linkCommands(exe: string): Promise<void> {
+    const dir = posix.join(this.dirs.base, 'bin');
+    const real = await realpath(exe).catch(() => exe);
     try {
-      await linkMCP(posix.join(this.dirs.base, 'bin'), await realpath(exe).catch(() => exe));
+      await linkMCP(dir, real);
     } catch (e) {
       this.logger(`vault: ${(e as Error).message}`);
+    }
+    try {
+      await linkCLI(dir, real);
+    } catch (e) {
+      this.logger(`open: ${(e as Error).message}`);
     }
   }
 
@@ -278,6 +292,7 @@ export class Agent {
       run_dir: this.dirs.run,
       upload_dir: posix.join(this.dirs.base, 'uploads'),
       shell: defaultShell(),
+      ...(this.binDir ? { cli_dir: this.binDir } : {}),
     };
   }
 

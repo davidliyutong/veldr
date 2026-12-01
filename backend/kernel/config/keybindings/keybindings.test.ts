@@ -7,6 +7,7 @@ import { REPO_ROOT } from '#shared/lib/repo.ts';
 import {
   conflicts,
   functionKey,
+  gestureOf,
   Keybindings,
   normalize,
   parse,
@@ -124,6 +125,14 @@ describe('keys', () => {
     expect(() => parse('ctrl+ctrl+x')).toThrow('key: repeat: ctrl');
     expect(normalize('f5')).toBe('f5');
     expect(normalize('Ctrl+B\u00a0C')).toBe('ctrl+b c');
+    expect(() => parse('alt shift')).toThrow('key: gesture: alt shift');
+  });
+
+  // A modifier alone is a gesture: held, or tapped twice.
+  test('gestures', () => {
+    expect(gestureOf('alt')).toEqual({ modifier: 'alt', double: false });
+    expect(gestureOf('cmd cmd')).toEqual({ modifier: 'cmd', double: true });
+    for (const key of ['alt+a', 'ctrl+k c', 'f5', 'ctrl+alt+left']) expect(gestureOf(key), key).toBeUndefined();
   });
 
   // The strokes the other vectors name are canonical by the hub's rules.
@@ -226,6 +235,8 @@ describe('keybindings', () => {
       ['linux', 'view.zoomReset', ['ctrl+0']],
       ['mac-browser', 'view.zoomIn', []],
       ['linux-browser', 'view.zoomReset', []],
+      // Option/Alt held alone dictates everywhere.
+      ...PLATFORMS.map((p): [Platform, string, string[]] => [p, 'ai.pushToTalk', ['alt']]),
     ];
     for (const [platform, command, keys] of cases) expect(find(platform, command), `${platform} ${command}`).toEqual(keys);
     for (const p of PLATFORMS) {
@@ -492,8 +503,50 @@ describe('keybindings', () => {
     await done;
   });
 
+  // Only a command held down takes a modifier gesture; one in the file for
+  // another command is reported and does nothing. Holding a modifier and
+  // tapping it twice are different keys, not a chord and its prefix.
+  test('gestures only for commands held down', () => {
+    const path = join(tempDir(), 'keybindings.json');
+    const s = new Keybindings(path);
+    s.load();
+    expect(
+      s
+        .commands()
+        .filter((c) => c.gestures)
+        .map((c) => c.id),
+    ).toEqual(['ai.pushToTalk']);
+    expect(s.commands().find((c) => c.id === 'tab.new')).toEqual({ id: 'tab.new', section: 'tab', when: 'terminal' });
+    s.setUser([
+      { key: 'alt', command: '-ai.pushToTalk' },
+      { key: 'Option Option', command: 'ai.pushToTalk' },
+      { key: 'cmd+shift+space', command: 'ai.pushToTalk' },
+    ]);
+    for (const p of PLATFORMS) {
+      expect(effective(s.state(), p, 'ai.pushToTalk'), p).toEqual(['alt alt@always', 'cmd+shift+space@always']);
+      expect(s.state().conflicts[p], p).toEqual([]);
+    }
+    expect(errorOf(() => s.setUser([{ key: 'alt alt', command: 'tab.new' }]))).toBe('invalid');
+    expect(errorOf(() => s.setUser([{ key: 'shift', command: '-tab.new' }]))).toBe('');
+    writeFileSync(path, `[{"key": "alt alt", "command": "tab.new"}, {"key": "ctrl", "command": "ai.pushToTalk"}]`);
+    const future = new Date(Date.now() + 60_000);
+    utimesSync(path, future, future);
+    s.reload();
+    expect(s.state().problems).toEqual([{ index: 0, code: 'gesture', detail: 'tab.new: alt alt' }]);
+    expect(effective(s.state(), 'mac', 'tab.new')).toEqual(['cmd+t@terminal']);
+    expect(effective(s.state(), 'mac', 'ai.pushToTalk')).toEqual(['alt@always', 'ctrl@always']);
+    expect(
+      conflicts([
+        { key: 'alt', command: 'a', when: 'always' },
+        { key: 'alt alt', command: 'b', when: 'always' },
+        { key: 'alt alt', command: 'c', when: 'terminal' },
+      ]),
+    ).toEqual([{ key: 'alt alt', commands: ['b', 'c'] }]);
+  });
+
   test('invalid commands refused', () => {
     const bad: Command[][] = [
+      [{ id: 'a', section: 'app', when: 'terminal', defaults: [{ key: 'alt', platforms: [] }] }],
       [{ id: 'a b', section: 'app', when: 'terminal', defaults: [] }],
       [{ id: '-a', section: 'app', when: 'terminal', defaults: [] }],
       [{ id: 'a', section: 'app', when: 'sometimes' as When, defaults: [] }],

@@ -15,13 +15,12 @@ import { pairDuplex } from '#shared/proto/yamux.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import {
   archiveMember,
-  tsVersion,
+  buildVersion,
+  type BuildDigests,
+  type BuildPayload,
   type BuildSource,
   type MachineBuild,
   type MachineTarget,
-  type TSBuild,
-  type TSDigests,
-  type TSPayload,
 } from './builds.ts';
 import { MAX_ARCHIVE, MAX_EXECUTABLE } from './release.ts';
 import type { OpenStream } from './tunnel.ts';
@@ -165,7 +164,7 @@ export class Unsupported extends Error {
   }
 }
 
-/** Refuses a machine the TypeScript build's runtime does not run on. */
+/** Refuses a machine the build's runtime (Bun) does not run on. */
 export function checkRuntimeRuns(p: Probe): void {
   if (p.os !== 'linux') return;
   if (p.arch === 'amd64' && p.sse42 === false)
@@ -406,7 +405,7 @@ const prelude = (dir: string) =>
 /** How long unpacking may take. */
 const UNPACK_LIMIT_S = 120;
 
-/** The script that installs a TypeScript build as dir/name from the
+/** The script that installs a machine build as dir/name from the
  * release's archive (archive: its SHA-256 and the executable's path in it)
  * or the executable gzip-compressed, read from standard input (the hub's
  * upload) or downloaded from url by the machine itself (fetchInto). An
@@ -494,11 +493,11 @@ export function parseBuilds(out: string): string[] {
     .filter((v): v is string => !!v && v !== '.' && v !== '..');
 }
 
-/** Where a TypeScript build stands on a machine: its digests (which the
+/** Where a machine build stands on a machine: its digests (which the
  * hub verified), its directory, whether it is there, and the newest other
  * build there, which the machine can be reached through meanwhile. */
 interface Placement {
-  d: TSDigests;
+  d: BuildDigests;
   version: string;
   there: boolean;
   older?: string;
@@ -507,16 +506,16 @@ interface Placement {
 /** The path of a build's executable on a machine. */
 const buildExe = (version: string) => `$HOME/${AGENT_DIR}/${version}/${HUB_BIN}`;
 
-async function placeTS(o: SSHOptions, b: TSBuild, signal?: AbortSignal): Promise<Placement> {
+async function placeBuild(o: SSHOptions, b: MachineBuild, signal?: AbortSignal): Promise<Placement> {
   const allowed = o.machineDownload !== false;
   const d = await b.digests({ ...(signal ? { signal } : {}), ...(allowed ? { tunnel: sshTunnel(o) } : {}) });
-  const version = tsVersion(d.exe);
+  const version = buildVersion(d.exe);
   const builds = parseBuilds(await run(o, BUILDS_SCRIPT, { timeoutMs: 30_000, signal }));
   const older = builds.find((v) => v !== version);
   return { d, version, there: builds.includes(version), ...(older ? { older } : {}) };
 }
 
-/** What a TypeScript build's install does when the machine lacks it: the
+/** What a machine build's install does when the machine lacks it: the
  * digests from the release's manifest, which the hub verified itself
  * (release.ts; through the machine with its own TLS when the release is
  * unreachable from the hub); the machine downloads the release's archive
@@ -526,7 +525,7 @@ async function placeTS(o: SSHOptions, b: TSBuild, signal?: AbortSignal): Promise
  * the upload first, and is asked to download again only when the hub has
  * nothing to upload. Each is checked on the machine before it is put in
  * place (installScript). */
-async function installTS(o: SSHOptions, b: TSBuild, platform: Platform, placed: Placement, signal?: AbortSignal): Promise<string> {
+async function installRemote(o: SSHOptions, b: MachineBuild, platform: Platform, placed: Placement, signal?: AbortSignal): Promise<string> {
   const { d, version } = placed;
   const allowed = o.machineDownload !== false;
   const dir = `$HOME/${AGENT_DIR}/${version}`;
@@ -563,7 +562,7 @@ async function installTS(o: SSHOptions, b: TSBuild, platform: Platform, placed: 
   const remembered = canDownload && !!o.downloadFailures?.recent(o.target);
   if (canDownload && !remembered && (await download())) return `${dir}/${HUB_BIN}`;
   if (remembered) o.logger(`ssh ${o.target}: the machine's own download failed within the last day; the hub uploads its build`);
-  let p: TSPayload;
+  let p: BuildPayload;
   try {
     p = await b.load(d, signal);
   } catch (e) {
@@ -670,7 +669,7 @@ export async function dialSSH(
       ...(code ? { code } : {}),
     });
   }
-  const placed = await placeTS(o, build, signal);
+  const placed = await placeBuild(o, build, signal);
   const key = `${o.target}\n${placed.version}`;
   if (!placed.there && placed.older) {
     o.progress?.({ step: 'start' });
@@ -686,7 +685,7 @@ export async function dialSSH(
   }
   const remotePath = placed.there
     ? buildExe(placed.version)
-    : await (o.installs?.get(key) ?? installTS(o, build, platform, placed, signal));
+    : await (o.installs?.get(key) ?? installRemote(o, build, platform, placed, signal));
   o.progress?.({ step: 'start' });
   return { session: nodeDial(o, remotePath), platform };
 }
@@ -695,11 +694,11 @@ export async function dialSSH(
  * per target and version at a time (installs), without progress: the
  * machine is ready meanwhile. Resolves once it is in place, never when the
  * install fails. */
-function upgrade(o: SSHOptions, b: TSBuild, platform: Platform, placed: Placement, key: string, signal?: AbortSignal): Promise<void> {
+function upgrade(o: SSHOptions, b: MachineBuild, platform: Platform, placed: Placement, key: string, signal?: AbortSignal): Promise<void> {
   let running = o.installs?.get(key);
   if (!running) {
     o.logger(`ssh ${o.target}: reached through its build ${placed.older}; installing ${placed.version} behind it`);
-    running = installTS({ ...o, progress: undefined }, b, platform, placed, signal);
+    running = installRemote({ ...o, progress: undefined }, b, platform, placed, signal);
     const installs = o.installs;
     if (installs) {
       installs.set(key, running);

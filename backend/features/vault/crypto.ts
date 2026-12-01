@@ -1,6 +1,6 @@
 // The vault's cryptography: Argon2id (node:crypto), AES-256-GCM and HKDF
-// (WebCrypto), and the encodings the Go store wrote, which files of either
-// hub keep.
+// (WebCrypto), and the encodings of the vault's file, whose sealed values
+// are bound to them.
 //
 // The master key is a WebCrypto CryptoKey that cannot be exported: its
 // bytes live in the runtime's native memory, never in JavaScript's. They
@@ -13,7 +13,7 @@ import { Fail } from '#kernel/fail.ts';
 export type Key = webcrypto.CryptoKey;
 const subtle = webcrypto.subtle;
 
-/** Bytes AES-256-GCM sealed (base64, as Go's []byte in JSON). */
+/** Bytes AES-256-GCM sealed (standard base64, padded). */
 export interface Sealed {
   nonce: string;
   ciphertext: string;
@@ -27,8 +27,7 @@ export interface KDF {
   threads: number;
 }
 
-// The store's errors: Fails with the status the routes answer them with,
-// as the Go plugin's fail() mapped the store's codes.
+// The store's errors: Fails with the status the routes answer them with.
 const STATUS: Record<string, number> = {
   not_found: 404,
   exists: 409,
@@ -75,15 +74,17 @@ export function unb64url(s: unknown): Buffer {
   return Buffer.from(s.replace(/=+$/, ''), 'base64url');
 }
 
-/** v as Go's json.Marshal writes it: JSON.stringify's text with <, >, &,
- * U+2028 and U+2029 escaped. Additional data is compared byte for byte, so
- * it must be what the Go store sealed with. */
-export function goJSON(v: unknown): string {
+/** v as HTML-safe JSON: JSON.stringify's text with <, >, &, U+2028 and
+ * U+2029 escaped as \uXXXX. The additional data of a value and of an
+ * unlock entry is this text, compared byte for byte by AES-GCM: files
+ * sealed with it open only while it stays the same. */
+export function htmlSafeJSON(v: unknown): string {
   return JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-/** Strings in Go's order (by their UTF-8 bytes). */
-export const goSort = (list: readonly string[]): string[] => [...list].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+/** Strings sorted by their UTF-8 bytes (a value's additional data lists
+ * its machines in this order). */
+export const sortByUTF8 = (list: readonly string[]): string[] => [...list].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
 
 const enc = new TextEncoder();
 /** b as WebCrypto's parameters are typed (Node's buffers are of an
@@ -206,7 +207,7 @@ export function validPoint(b: Uint8Array): boolean {
 }
 
 /** A serial section for async work: run's functions run one at a time, in
- * the order they asked (Go's sync.Mutex around work that awaits). */
+ * the order they asked. */
 export class Mutex {
   #tail: Promise<void> = Promise.resolve();
 

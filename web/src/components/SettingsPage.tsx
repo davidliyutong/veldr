@@ -856,6 +856,28 @@ function TextInput({
   useEffect(() => setDraft(value), [value]);
   const save = () => draft.trim() !== value && onChange(draft.trim());
   const ph = `settings.${d.key}.placeholder`;
+  // Several lines: Enter starts a line, Cmd/Ctrl+Enter or leaving saves.
+  if (d.multiline)
+    return (
+      <textarea
+        className="settings-input settings-textarea"
+        value={draft}
+        disabled={disabled}
+        spellCheck={false}
+        rows={5}
+        aria-label={settingLabel(d.key)}
+        placeholder={placeholder ?? (hasMessage(ph) ? t(ph) : String(d.default))}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save();
+          if (e.key === 'Escape') {
+            stopEscape(e);
+            setDraft(value);
+          }
+        }}
+        onBlur={save}
+      />
+    );
   return (
     <input
       className="settings-input"

@@ -1,6 +1,5 @@
 // The machine side's commands of the command line (hosts/bun/main.ts): the
-// node of a machine and its clients, as the Go machine build has them
-// (cmd/<slug>), with the same flags:
+// node of a machine and its clients:
 //
 //	<slug> node [dial | stop] [--instance NAME] [--client ID] [--takeover] [--terminal-core]
 //

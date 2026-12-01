@@ -63,7 +63,7 @@ async function asking<T>(c: Ctx, ms: number, fn: (signal: AbortSignal, timeoutMs
   }
 }
 
-/** An entry as the Go hub wrote it: its snapshot's fields, restored only
+/** An entry as the page gets it: its snapshot's fields, restored only
  * when set, previous only when there is one. */
 const entryOut = (e: Entry) => ({
   terminal: e.terminal,

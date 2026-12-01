@@ -1,6 +1,6 @@
-// A line's preview around its matches, as the Go agent made it: byte
-// offsets in, the first match's column and the matches' ranges out in
-// UTF-16 code units (editors count so).
+// A line's preview around its matches: byte offsets in, the first match's
+// column and the matches' ranges out in UTF-16 code units (editors count
+// so).
 import { decode, decodeRune, runeStart, u16 } from './utf8.ts';
 
 /** The length of a line's preview, in characters. */
@@ -18,8 +18,8 @@ export type Span = [number, number];
  * MAX_PREVIEW characters, leading blanks dropped, an ellipsis where it was
  * cut; the first match's column (1-based, UTF-16 code units of the whole
  * line); and the matches in the preview ([start, end) in UTF-16 code units
- * of it; null for none, as Go's nil slice). */
-export function excerpt(line: Uint8Array, spans: Span[]): { preview: string; col: number; ranges: Span[] | null } {
+ * of it). */
+export function excerpt(line: Uint8Array, spans: Span[]): { preview: string; col: number; ranges: Span[] } {
   const len = line.length;
   const first = spans.length ? Math.min(Math.max(spans[0][0], 0), len) : 0;
   const col = u16(line, 0, first) + 1;
@@ -35,14 +35,14 @@ export function excerpt(line: Uint8Array, spans: Span[]): { preview: string; col
   for (let n = 0; hi < len && n < MAX_PREVIEW; n++) hi += decodeRune(line, hi)[1];
   const preview = prefix + decode(line, lo, hi) + (hi < len ? '…' : '');
   const off = prefix.length;
-  let ranges: Span[] | null = null;
+  const ranges: Span[] = [];
   for (const sp of spans) {
     let s = Math.max(sp[0], lo);
     let e = Math.min(sp[1], hi);
     if (sp[0] >= hi || e < s) continue;
     s = runeStart(line, s);
     e = runeStart(line, e);
-    (ranges ??= []).push([off + u16(line, lo, s), off + u16(line, lo, e)]);
+    ranges.push([off + u16(line, lo, s), off + u16(line, lo, e)]);
   }
   return { preview, col, ranges };
 }

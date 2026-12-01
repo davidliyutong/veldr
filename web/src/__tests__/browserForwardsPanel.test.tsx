@@ -253,6 +253,45 @@ describe('Port Forwards right panel', () => {
     expect(el.querySelector('[data-testid="forward-row-a-8080"]')?.textContent).toContain('localhost:18080');
   });
 
+  it('keeps the machine the user chose in the add form while the main view shows another remote machine', async () => {
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards: [], available: true, rev: 1 }),
+      setForward: (port) => json({ m: 'b', port, local: port, mode: 'manual', created: '', connections: 0 }),
+    });
+    const el = await mountPanel();
+    const select = () => el.querySelector<HTMLSelectElement>('[data-testid="forwards-add-form"] select')!;
+
+    // Until the user chooses, the form follows the main view's machine.
+    expect(select().value).toBe('a');
+    act(() => useStore.getState().selectMachine('b'));
+    await flush();
+    expect(select().value).toBe('b');
+    act(() => useStore.getState().selectMachine('a'));
+    await flush();
+    expect(select().value).toBe('a');
+
+    // The user's choice stays, also when the main view's state changes.
+    act(() => {
+      select().value = 'b';
+      select().dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    expect(select().value).toBe('b');
+    act(() => useStore.getState().selectMachine('a'));
+    await flush();
+    expect(select().value).toBe('b');
+
+    const form = el.querySelector<HTMLFormElement>('[data-testid="forwards-add-form"]')!;
+    setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.remotePort')}"]`)!, '9000');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(calls.some((c) => c.method === 'PUT' && c.url === '/api/m/b/p/browser/forwards/9000')).toBe(true);
+    expect(forwardGranted('b', 9000)).toBe(true);
+    expect(select().value).toBe('b');
+  });
+
   it('shows a read-only view and hides mutating actions when forwards are unavailable (non-same-host client)', async () => {
     fakeBrowserApi({
       forwards: () =>

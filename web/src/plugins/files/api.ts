@@ -1,5 +1,6 @@
 // The file explorer's requests to the hub (backend/features/files): the
-// changes, the stat it polls and saving an editor's text. Listings and
+// changes, the stat it polls, what a selection holds (Properties) and
+// saving an editor's text. Listings and
 // file contents come from the hub's own routes (lib/files.ts).
 import { t } from '../../i18n';
 import { sendBody, type UploadOptions } from '../../lib/files';
@@ -47,6 +48,40 @@ export interface FindParams {
   hidden?: boolean;
   exclude?: readonly string[];
   limit?: number;
+}
+
+/** A path of a usage as it is itself (a link's own state). */
+export interface UsageItem {
+  path: string;
+  exists: boolean;
+  is_dir?: boolean;
+  is_link?: boolean;
+  size: number;
+  /** Unix milliseconds. */
+  mtime: number;
+  /** The permission bits. */
+  mode?: number;
+  error?: string;
+}
+
+/** What paths hold, themselves included (backend/features/files/protocol.ts
+ * usage): partial (entries, time) when the machine stopped counting at its
+ * bounds, the totals then at least these. */
+export interface Usage {
+  items: UsageItem[];
+  files: number;
+  dirs: number;
+  links: number;
+  others: number;
+  /** Bytes of the files and links, a file with several hard links once. */
+  size: number;
+  /** Bytes allocated on disk. */
+  disk: number;
+  /** Folders on another file system, counted but not entered. */
+  skipped: number;
+  /** Entries and folders that could not be read. */
+  unreadable: number;
+  partial?: string;
 }
 
 /** A failure with the code the hub or the machine gave. */
@@ -118,6 +153,13 @@ export const filesApi = {
    * long for proxies, that changes nothing). */
   async stat(m: string, paths: string[]): Promise<Entry[]> {
     return (await post<{ entries?: Entry[] }>(m, 'stat', { paths })).entries ?? [];
+  },
+
+  /** What paths hold (Properties): walked on the machine, bounded there;
+   * aborting signal stops the walk. */
+  async usage(m: string, paths: string[], signal?: AbortSignal): Promise<Usage> {
+    const r = await fetch(`${base(m)}/usage`, { ...jsonInit('POST', { paths }), cache: 'no-store', signal });
+    return answer<Usage>(r, failure);
   },
 
   /** Bounded recursive file/directory search below dir. */

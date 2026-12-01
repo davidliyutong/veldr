@@ -82,6 +82,50 @@
 .files-note {
   padding: 8px 12px;
 }
+/* How many rows are selected, under the tree once there are several. */
+.files-status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 12px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.files-status-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* Properties (PropertiesDialog.tsx). */
+.files-props-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-weight: 500;
+  min-width: 0;
+}
+.files-props-name {
+  min-width: 0;
+}
+.files-props-list {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  margin: 0 0 8px;
+}
+.files-props-row {
+  display: contents;
+}
+.files-props-row dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.files-props-note {
+  margin: 0 0 6px;
+}
 
 .files-editor {
   flex: 1;
@@ -149,6 +193,35 @@
 .files-editor-host {
   flex: 1;
   min-height: 0;
+}
+/* The cursor's line and column and what is selected, at the editor's
+   bottom right (CursorStatus.tsx), drawn as the status bar's items. */
+.files-editor-status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: var(--ctl-sm);
+  padding: 0 4px;
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-sm);
+  overflow: hidden;
+}
+.files-editor-status .files-cursor {
+  min-height: 0;
+  height: 100%;
+  padding: 0 6px;
+  line-height: 1;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.files-editor-status .files-cursor:hover {
+  color: var(--fg);
+  background: var(--bg-3);
 }
 .files-editor-host[hidden] {
   display: none;

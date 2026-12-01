@@ -15,6 +15,7 @@ import { Backend } from './backend.ts';
 import { Switchboard } from './switchboard.ts';
 import { hcStatus, online, type HCSource } from './lifecycle.ts';
 import { Code } from './messages.ts';
+import { Opens } from './open.ts';
 import { shells, type Shells } from './shells.ts';
 import { sshEnv } from './sshenv.ts';
 import { DEFAULT_TIMING, type Timing } from './timing.ts';
@@ -176,8 +177,17 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         return c.json(privacy);
       });
 
+      // `<slug> open` in a machine's terminal: its node asks where to show
+      // the files, and the window that typed into the terminal last shows
+      // them (open.ts).
+      const opens = new Opens(h);
+      ctx.agentStream(Op.TermOpen, (m, conn, hdr) => void opens.serve(m.id, conn, hdr));
+
       // A removed machine's backend goes; one added again starts afresh.
-      ctx.onForget((id) => h.forget(id));
+      ctx.onForget((id) => {
+        h.forget(id);
+        opens.forget(id);
+      });
 
       ctx.service('backends', async (signal) => {
         // A machine that connects (again) ends the wait of its backend; a

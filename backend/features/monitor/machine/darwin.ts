@@ -206,7 +206,7 @@ export function parseBlockStorage(raw: string): { read: number; write: number } 
 /** `df -kP`: the devices' file systems, APFS's /System/Volumes/Data shown
  * as / (its container's use), the system's internal volumes left out,
  * each device once. */
-export function parseDF(raw: string): Disk[] | null {
+export function parseDF(raw: string): Disk[] {
   let root: Disk | null = null;
   let data: Disk | null = null;
   const others: Disk[] = [];
@@ -246,8 +246,7 @@ export function parseDF(raw: string): Disk[] | null {
     seen.add(dev);
     others.push(disk(mount));
   }
-  const out = [...(data ? [data] : root ? [root] : []), ...others];
-  return out.length ? out : null;
+  return [...(data ? [data] : root ? [root] : []), ...others];
 }
 
 /** s split on runs of blanks into at most n parts, the rest whole in the
@@ -367,7 +366,7 @@ export async function darwinProcesses(s: Sampling): Promise<Processes> {
   if (meta === null) throw new Error('ps did not answer');
   const procs = parsePS(meta, args ?? '');
   return {
-    processes: procs.length ? procs : null,
+    processes: procs,
     total: procs.length,
     cores: availableParallelism(),
     memTotalBytes: parseUint((mem ?? '').trim()) ?? 0,

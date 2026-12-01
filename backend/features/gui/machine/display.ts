@@ -1,10 +1,9 @@
 // The virtual display that programs in terminals draw their windows on
-// (docs/features/14-gui-windows.md; the Go agent's gui.go and guigpu.go).
-// It is an X server of one of two kinds: Xwayland drawing with a GPU, with
-// the GUI helper as its compositor, where the machine has an Xwayland and
-// a GPU; else Xvfb, found on the machine or unpacked from the
-// distribution's package in user space. Neither needs a privileged
-// installation.
+// (docs/features/14-gui-windows.md). It is an X server of one of two kinds:
+// Xwayland drawing with a GPU, with the GUI helper as its compositor, where
+// the machine has an Xwayland and a GPU; else Xvfb, found on the machine or
+// unpacked from the distribution's package in user space. Neither needs a
+// privileged installation.
 //
 // Ownership and reclamation: the display number is reserved in
 // run/gui.json, so panes keep a valid environment across restarts; each
@@ -56,14 +55,12 @@ export interface State {
   display: number;
   pid?: number;
   bin?: string;
-  /** The kind of the server pid (servers of earlier builds were Xvfb);
-   * the GPU a GPU display draws with: its render node and NVIDIA minor. */
+  /** The kind of the server pid; the GPU a GPU display draws with: its
+   * render node and NVIDIA minor. */
   kind?: string;
   node?: string;
   minor?: number;
 }
-
-export const kindOf = (st: State) => st.kind || GUIDisplay.Xvfb;
 
 export interface DisplayOptions {
   home: string;
@@ -161,22 +158,6 @@ export function xauthEntry(cookie: Uint8Array, n: number): Buffer {
     field(Buffer.from(XAUTH_NAME)),
     field(cookie),
   ]);
-}
-
-/** The cookie of an Xauthority file of one MIT-MAGIC-COOKIE-1. */
-export function parseXauth(b: Buffer): Buffer | null {
-  let o = 2;
-  const fields: Buffer[] = [];
-  for (let i = 0; i < 4; i++) {
-    if (o + 2 > b.length) return null;
-    const n = b.readUInt16BE(o);
-    o += 2;
-    if (o + n > b.length) return null;
-    fields.push(b.subarray(o, o + n));
-    o += n;
-  }
-  if (fields[2].toString() !== XAUTH_NAME || fields[3].length !== 16) return null;
-  return fields[3];
 }
 
 /** Whether pid is a process, also another user's. */
@@ -325,14 +306,7 @@ export class Display {
   }
 
   async writeState(st: State): Promise<void> {
-    // Members as the Go agent writes them, empty ones left out.
-    const out: Record<string, unknown> = { display: st.display };
-    if (st.pid) out.pid = st.pid;
-    if (st.bin) out.bin = st.bin;
-    if (st.kind) out.kind = st.kind;
-    if (st.node) out.node = st.node;
-    if (st.minor !== undefined) out.minor = st.minor;
-    await writeFile(this.statePath(), JSON.stringify(out), { mode: 0o600 });
+    await writeFile(this.statePath(), JSON.stringify(st), { mode: 0o600 });
   }
 
   private async ownerOf(path: string): Promise<number | null> {
@@ -450,17 +424,6 @@ export class Display {
       if (!p || p.uid !== this.me || p.pid !== st.pid) return false;
     }
     return true;
-  }
-
-  /** The server's Xauthority file: its own, or the panes' for a display
-   * started by an earlier build. */
-  async serverAuth(): Promise<string> {
-    try {
-      if (parseXauth(await readFile(this.serverAuthPath()))) return this.serverAuthPath();
-    } catch {
-      // none
-    }
-    return this.xauthPath();
   }
 
   /** Writes a fresh cookie for display n to the server's and the panes'
@@ -598,7 +561,7 @@ export class Display {
     const st = await this.readState();
     return runHelper(
       await this.o.helper(),
-      ['gui-probe', '--socket', this.xSocket(n), '--pid', String(st.pid ?? 0), '--xauth', await this.serverAuth()],
+      ['gui-probe', '--socket', this.xSocket(n), '--pid', String(st.pid ?? 0), '--xauth', this.serverAuthPath()],
       {
         env: this.o.environ(),
         cwd: this.o.home,
@@ -676,14 +639,14 @@ export class Display {
       const kind = await this.wanted(asked);
       if (await this.running(n)) {
         const st = await this.readState();
-        if (kindOf(st) === kind) return;
+        if (st.kind === kind) return;
         const pid = await this.user(n);
         if (pid !== 0) {
           const comm = pid > 0 ? (await readFile(`/proc/${pid}/comm`, 'utf8').catch(() => '')).trim() : '';
-          this.o.logger(`gui: display :${n} stays ${kindOf(st)} while process ${pid} (${comm}) uses it`);
+          this.o.logger(`gui: display :${n} stays ${st.kind} while process ${pid} (${comm}) uses it`);
           return;
         }
-        this.o.logger(`gui: replacing the ${kindOf(st)} display :${n} by ${kind}`);
+        this.o.logger(`gui: replacing the ${st.kind} display :${n} by ${kind}`);
         await this.stop(n, st);
       }
       if (kind === GUIDisplay.Xwayland) {
@@ -890,13 +853,13 @@ export class Display {
     out.running = await this.running(n);
     if (out.running) {
       const cur = await this.readState();
-      out.kind = kindOf(cur);
+      out.kind = cur.kind;
     }
     await this.gpuFields(out, n);
     return out;
   }
 
-  /** The GPU members of a status, in the Go agent's order. */
+  /** The GPU members of a status. */
   private async gpuFields(out: GUIStatus, n?: number): Promise<void> {
     const gpuDisplay = (await this.gpuDisplay()) !== null;
     if (gpuDisplay) out.gpu_display = true;

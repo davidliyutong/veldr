@@ -1,7 +1,9 @@
 // The command line: one executable, the hub (`serve`, the default) and
 // the machine side's commands (`node`, `node dial`, `node stop`, `mcp`, the
 // vault's MCP server, which every build serves, also when started by the
-// name of its link in a data directory's bin, #machine/vault.ts). The
+// name of its link in a data directory's bin, #machine/vault.ts; `open`,
+// and any other word as a path to open, in the terminals the product
+// starts, #hosts/machine/open.ts). The
 // executable is the machine build itself, on every platform: its `node`
 // runs here. Each subcommand is imported dynamically so starting one
 // command (e.g. `desktop` or `node`) does not evaluate the modules of the
@@ -17,7 +19,7 @@ import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 
-const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | fetch-assets [flags] DIR | node serve|dial|stop [flags] | mcp [flags] | version`;
+const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node serve|dial|stop [flags] | mcp [flags] | version`;
 const MCP_LINK_NAME = `${SLUG}-mcp`;
 
 function isMcpLink(argv0: string): boolean {
@@ -38,6 +40,15 @@ async function main(argv: string[]): Promise<void> {
   if (isMcpLink(process.argv0)) {
     const { mcpCommand } = await import('#hosts/machine/mcp.ts');
     process.exit(await mcpCommand(process.argv0, argv));
+  }
+  // In a terminal the product started, the command on its own starts no
+  // hub there: it says how to open files (#hosts/machine/open.ts).
+  if (argv.length === 0 && process.env.HC_TERMINAL_SOCKET) {
+    const { inProductTerminal, OPEN_USAGE } = await import('#hosts/machine/open.ts');
+    if (inProductTerminal()) {
+      process.stderr.write(`${USAGE}\n${OPEN_USAGE}`);
+      process.exit(2);
+    }
   }
   let cmd = 'serve';
   if (argv.length > 0 && !argv[0].startsWith('-')) [cmd, ...argv] = argv;
@@ -87,9 +98,16 @@ async function main(argv: string[]): Promise<void> {
       const { nodeCommand } = await import('#hosts/machine/cli.ts');
       process.exit(await nodeCommand(argv));
     }
+    case 'open': {
+      const { openCommand } = await import('#hosts/machine/open.ts');
+      process.exit(await openCommand(argv));
+    }
   }
-  stderrLogger()(USAGE);
-  process.exit(2);
+  // Any other word is a path to open (`<slug> PATH...`) in a terminal the
+  // product started; elsewhere it is a usage error, as it always was. A
+  // path named as a command is given as ./PATH or after open.
+  const { openCommand } = await import('#hosts/machine/open.ts');
+  process.exit(await openCommand([cmd, ...argv], { implicit: true, usage: `${USAGE}\n` }));
 }
 
 void main(process.argv.slice(2)).catch((e) => {

@@ -2,19 +2,20 @@
 // repositories it is nested in and those inside it), the status, the log,
 // a commit's or a compare's changes, a file's contents at a side, the
 // branches, tags and stashes, the lines changed per path, and the token the
-// panel polls. Results are written as the Go agent wrote them, which the
-// hub passes on to the page: a member Go wrote with omitempty is left out
-// when empty, a list it always wrote is a list.
+// panel polls. The hub passes the results on to the page: an optional
+// member is left out when empty, which the page reads as empty, and a list
+// the page always reads is a list, also an empty one.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, readlink, realpath, stat } from 'node:fs/promises';
+import { lstat, open, readlink, realpath, stat } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
+import { DirNames, folders } from '#machine/sys/dirnames.ts';
 import { MAX_IGNORED, MAX_STATUS, badParams, cleanPath, remoteURLs } from './check.ts';
 import { MAX_OUTPUT } from './run.ts';
 import { Repo, gitDirs, progress, readSmall, text, type GitContext } from './repo.ts';
-import { MAX_SCAN_DIRS, SKIPPED_DIRS } from './repos.ts';
+import { MAX_SCAN_DIRS, SKIPPED_DIRS, folderEntries } from './repos.ts';
 
 /** Bounds a file's contents the diff pane gets. */
 export const MAX_BLOB = 8 << 20;
@@ -32,8 +33,8 @@ const MAX_WATCHED = 4000;
 
 type Obj = Record<string, unknown>;
 
-/** v without the members of keys that are empty (Go's omitempty: "", 0,
- * false, an empty list or map, none). */
+/** v without the members of keys that are empty ("", 0, false, an empty
+ * list or object, none). */
 export function omitEmpty<T extends Obj>(v: T, keys: readonly (keyof T)[]): T {
   for (const k of keys) {
     const x = v[k];
@@ -205,25 +206,29 @@ export async function nestedRepos(root: string): Promise<{ repos: string[]; trun
   }
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   let scanned = 0;
-  search: while (queue.length > 0 && !truncated) {
-    const cur = queue.shift()!;
-    let entries;
-    try {
-      entries = (await readdir(cur.dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    } catch {
-      continue;
+  const reader = new DirNames();
+  try {
+    while (queue.length > 0 && !truncated) {
+      const cur = queue.shift()!;
+      const more = await folderEntries(
+        reader,
+        cur.dir,
+        cur.depth === 0,
+        () => MAX_SCAN_DIRS - scanned + 1,
+        async (e) => {
+          if (e.kind !== 'dir' || SKIPPED_DIRS.has(e.name)) return true;
+          if (scanned >= MAX_SCAN_DIRS) return !(truncated = true);
+          scanned++;
+          const sub = posix.join(cur.dir, e.name);
+          if ((await isGitRoot(sub)) && !add(sub)) return false;
+          if (cur.depth + 1 < MAX_NESTED_DEPTH) queue.push({ dir: sub, depth: cur.depth + 1 });
+          return true;
+        },
+      );
+      if (!more) break;
     }
-    for (const e of entries) {
-      if (e.isSymbolicLink() || !e.isDirectory() || SKIPPED_DIRS.has(e.name)) continue;
-      if (scanned >= MAX_SCAN_DIRS) {
-        truncated = true;
-        break search;
-      }
-      scanned++;
-      const sub = posix.join(cur.dir, e.name);
-      if ((await isGitRoot(sub)) && !add(sub)) break search;
-      if (cur.depth + 1 < MAX_NESTED_DEPTH) queue.push({ dir: sub, depth: cur.depth + 1 });
-    }
+  } finally {
+    void reader.end();
   }
   return { repos: [...out].sort(), truncated };
 }
@@ -449,8 +454,7 @@ export function parseStatus(out: Buffer, cut: boolean): { st: Obj & { files: Obj
   return { st, whole: false };
 }
 
-/** s split at sep into at most n parts, the last with the rest (Go's
- * strings.SplitN). */
+/** s split at sep into at most n parts, the last with the rest. */
 function splitN(s: string, sep: string, n: number): string[] {
   const out: string[] = [];
   let rest = s;
@@ -904,7 +908,9 @@ export async function watch(root: string): Promise<Obj> {
       if (st.isSymbolicLink()) await add(refsHash, p);
       else refsHash.update(`${p} ${st.mtimeNs} ${st.size}\n`);
       if (!st.isDirectory()) return true;
-      names = (await readdir(p)).sort();
+      // No more names than the entries left to look at (Bun's readdir
+      // holds a whole folder: #machine/sys/dirnames.ts).
+      names = (await folders.list(p, MAX_WATCHED - n + 1)).map((e) => e.name).sort();
     } catch {
       return true;
     }

@@ -16,12 +16,12 @@ const MAX_LINE = 16 << 20;
 /** Bounds the paths of one download (the agent's limit). */
 const MAX_DOWNLOAD_PATHS = 1000;
 
-/** A message of a window. Like Go's decoding, a member of the wrong type
- * drops the message. */
+/** A message of a window; one with a member of the wrong type is
+ * dropped. */
 const message = z.object({
   type: z.string(),
   id: z.string().optional(),
-  folders: z.array(z.string()).nullable().optional(),
+  folders: z.array(z.string()).optional(),
   focused: z.boolean().optional(),
   ok: z.boolean().optional(),
   error: z.string().optional(),
@@ -29,7 +29,7 @@ const message = z.object({
   file: z.string().optional(),
   line: z.number().int().optional(),
   end_line: z.number().int().optional(),
-  paths: z.array(z.string()).nullable().optional(),
+  paths: z.array(z.string()).optional(),
 });
 
 /** A VS Code window: a VS Code pane of a page, or VS Code on its own. */

@@ -1,6 +1,5 @@
 // The feature's routes in a hub whose machines' agents answer the usage
-// actions as the Go agent does (the Go hub's session_test.go and the
-// routes of usage_test.go): what is guarded, the ETags, the refresh, the
+// actions as a node does: what is guarded, the ETags, the refresh, the
 // DeepSeek key, and a session's numbers.
 import { afterEach, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
@@ -151,9 +150,13 @@ test('refresh and the DeepSeek key', async () => {
   expect(of('setDeepseekKey')).toEqual([{ key: 'sk-secret' }]);
   res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: 'x'.repeat(5000) });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
+  // A body without its key is not one that removes it.
+  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: 'null' });
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
+  expect(of('setDeepseekKey')).toHaveLength(1);
   // The key is not audited.
   expect(audit.text()).not.toContain('sk-secret');
-  expect(audit.records().map((a) => a.event)).toEqual(['usage.refresh', 'usage.deepseek_key', 'usage.deepseek_key']);
+  expect(audit.records().map((a) => a.event)).toEqual(['usage.refresh', 'usage.deepseek_key', 'usage.deepseek_key', 'usage.deepseek_key']);
 });
 
 const session = (request: Awaited<ReturnType<typeof withHub>>['request'], kind: string, id: string, m = 'box') =>

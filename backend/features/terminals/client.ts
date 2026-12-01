@@ -18,9 +18,19 @@ import {
   MAX_INLINE,
   Op,
   type Header,
+  type OpenFile,
   type TermEnvStageParams,
 } from '#shared/proto/agentproto/index.ts';
-import { HCError, isolatedRun, type AttachParams, type Conn, type Output, type Stream } from '#shared/proto/hc/index.ts';
+import {
+  HCError,
+  isolatedRun,
+  validPathDir,
+  withPath,
+  type AttachParams,
+  type Conn,
+  type Output,
+  type Stream,
+} from '#shared/proto/hc/index.ts';
 import { atLeast, type Level } from '#kernel/access/index.ts';
 import type { Caller } from '#kernel/access/caller.ts';
 import type { Audit, AuditFields } from '#kernel/audit.ts';
@@ -42,7 +52,7 @@ import {
   type Params,
 } from './allowlist.ts';
 import { NotClients, type Backend, type ClientStream, type Subscriber } from './backend.ts';
-import { Code, frame, FrameKind, goQuote, parseInbound, resizeFrame, type Inbound } from './messages.ts';
+import { Code, frame, FrameKind, parseInbound, resizeFrame, type Inbound } from './messages.ts';
 import { cleanRecord, hiddenRecord, isObject, otherMachine } from './records.ts';
 import type { Timing } from './timing.ts';
 
@@ -89,6 +99,9 @@ interface TermStream extends ClientStream {
    * while it lasts (Backend.track). */
   readonly backend: Backend;
   focused: boolean;
+  /** When the client last typed into it (performance.now()), 0 before it
+   * did: where `<slug> open` in the terminal shows files (opener). */
+  typed: number;
   /** Output sent to the client that it has not returned as credit; an ack
    * returns at most this much. */
   unacked: number;
@@ -128,6 +141,9 @@ export class TermClient implements Subscriber {
   private next = 0;
   private closed = false;
   private overflowed = false;
+  /** The client shows the files its terminals ask to open (it sent
+   * `opens`): the hub sends `open` to no other. */
+  private opens = false;
 
   constructor(ch: Channel, caller: Caller, d: ClientDeps) {
     this.ch = ch;
@@ -175,6 +191,48 @@ export class TermClient implements Subscriber {
 
   dropped(machine: string, b: Backend): void {
     if (this.subs.get(machine)?.b === b) this.unsubscribe(machine);
+  }
+
+  // `<slug> open` in a terminal (Switchboard.opener)
+
+  /** When the client last typed into machine's terminal (performance.now()),
+   * through a stream it may still type on; 0 when it did not. */
+  typedAt(machine: string, terminal: string): number {
+    let at = 0;
+    for (const ts of this.attached.values())
+      if (ts.machine === machine && ts.terminal === terminal && ts.typed > at && this.types(ts)) at = ts.typed;
+    return at;
+  }
+
+  /** Whether the client's window may show the files machine's terminals ask
+   * to open: it asked for them (opens), and its user may read the machine's
+   * files (a phone may not, kernel/access), which the window reads with its
+   * own access. */
+  opensFiles(machine: string): boolean {
+    return this.opens && !this.closed && this.caller.machineLevel(machine, 'files') !== undefined;
+  }
+
+  /** Whom the client acts for: its kind and its user. Of the windows that
+   * may show files, only that user's stand in for the one that typed. */
+  get user(): string {
+    return `${this.caller.client}\0${this.caller.who.user ?? ''}`;
+  }
+
+  /** Whether the client has a stream of machine's terminal. */
+  shows(machine: string, terminal: string): boolean {
+    for (const ts of this.attached.values()) if (ts.machine === machine && ts.terminal === terminal) return true;
+    return false;
+  }
+
+  /** Whether the client follows machine's terminals and may view them. */
+  follows(machine: string): boolean {
+    return this.subs.get(machine)?.allowed === true;
+  }
+
+  /** Shows files of machine's terminal in the client's window. */
+  open(machine: string, terminal: string, files: OpenFile[]): void {
+    this.audit('term.open', { machine, terminal, files: files.length });
+    this.sendJSON({ t: 'open', m: machine, terminal, files });
   }
 
   private sendJSON(v: object): void {
@@ -226,6 +284,7 @@ export class TermClient implements Subscriber {
     if (f.length < 5) return;
     const ts = this.attached.get(f.readUInt32LE(0));
     if (!ts || !this.types(ts)) return;
+    if (f[4] === FrameKind.Data) ts.typed = performance.now();
     try {
       if (f[4] === FrameKind.Data) ts.stream.write(f.subarray(5));
       else if (f[4] === FrameKind.Automatic) ts.stream.writeAutomatic(f.subarray(5));
@@ -290,6 +349,10 @@ export class TermClient implements Subscriber {
         if (ts) this.release(ts);
         return;
       }
+      case 'opens':
+        // The client shows the files its terminals ask to open (open).
+        this.opens = true;
+        return;
     }
   }
 
@@ -411,7 +474,7 @@ export class TermClient implements Subscriber {
   private noTerminal(m: Inbound, method: string, param: string, target: string, why: NotClients): void {
     this.audit('denied.term', { machine: m.m, method, param, terminal: target, reason: why.reason });
     const i = target.indexOf('/');
-    this.fail(m.rid, 'not_found', `no terminal ${goQuote(i >= 0 ? target.slice(i + 1) : target)}`);
+    this.fail(m.rid, 'not_found', `no terminal ${JSON.stringify(i >= 0 ? target.slice(i + 1) : target)}`);
   }
 
   /** Answers a call that would reach a terminal that is none of the
@@ -563,6 +626,17 @@ export class TermClient implements Subscriber {
             runLine = p.line;
           }
           if (runArgv && runLine !== undefined) return this.fail(m.rid, 'usage');
+          // The trampoline execs the program through the shell that puts the
+          // product's command first in PATH (withPath), as isolatedRun does
+          // for the others.
+          const cliDir = mc.state().info?.cli_dir;
+          if (cliDir && validPathDir(cliDir)) {
+            const target = runArgv ?? (runLine !== undefined ? ['sh', '-c', runLine] : mc.state().info?.shell);
+            if (target?.length) {
+              runArgv = withPath(target, cliDir);
+              runLine = undefined;
+            }
+          }
           const stageEnv: Record<string, string> = { ...vaultEnv };
           const coreGiven: Record<string, string> = {};
           if (given) {
@@ -638,8 +712,9 @@ export class TermClient implements Subscriber {
         if (!staged && !plain()) return this.fail(m.rid, 'usage');
         // The program does not see the core's session and socket, so that a
         // herdr-core run in the terminal (an app of its own, `hc`) uses its
-        // own core (isolatedRun); a staged one's trampoline drops them.
-        if (!staged) params = isolatedRun(params ?? {}, mc.state().info?.shell);
+        // own core (isolatedRun); a staged one's trampoline drops them. It
+        // finds the product's command first in PATH (the node's cli_dir).
+        if (!staged) params = isolatedRun(params ?? {}, mc.state().info?.shell, mc.state().info?.cli_dir);
       }
     }
     const drop = () => {
@@ -752,6 +827,7 @@ export class TermClient implements Subscriber {
       machine: m.m,
       terminal: addr,
       focused: false,
+      typed: 0,
       unacked: 0,
     };
     this.attached.set(id, ts);

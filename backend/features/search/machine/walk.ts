@@ -169,8 +169,8 @@ export function searchText(c: Collector, q: Compiled, whole: boolean, rel: strin
     }
     return true;
   }
-  // Not UTF-8: each line as the Go agent decoded it, a byte that is not
-  // UTF-8 one replacement character.
+  // Not UTF-8: each line decoded with a byte that is not UTF-8 as one
+  // replacement character (utf8.ts).
   for (let no = 1, at = 0; at < data.length; no++) {
     const nl = data.indexOf(0x0a, at);
     let line = data.subarray(at, nl < 0 ? data.length : nl);
@@ -192,7 +192,7 @@ export function searchText(c: Collector, q: Compiled, whole: boolean, rel: strin
   return true;
 }
 
-/** Names compared as the Go agent's walk orders them: by their bytes. */
+/** Names compared by their bytes. */
 const byBytes = (a: Dirent, b: Dirent) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name));
 
 /** Searches the files below q.dir. */

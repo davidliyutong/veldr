@@ -6,6 +6,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { FileIcon } from '../../fileIcons';
+import { selectScope } from '../../selectionScope';
 import { gitApi, errorText, type Shown } from './api';
 import { useGitAiHooks } from './aiHooks';
 import { openDiff, openStatusDiff, short } from './ops';
@@ -104,7 +105,7 @@ export function Detail({
       {error && <div className="git-error small">{error}</div>}
       <div className="git-detail-body">
         {c && !compare && (
-          <div className="git-detail-meta small">
+          <div className="git-detail-meta small" {...selectScope}>
             <div>
               <span className="muted">{t('git.graph.commit')}</span> <code>{c.hash}</code>
             </div>

@@ -1150,6 +1150,17 @@
     "region": "osc_title",
     "state": "idle",
     "visible_idle": true
+   },
+   {
+    "contains": [
+     "Approaching rate limits",
+     "Keep current model"
+    ],
+    "id": "rate_limit_switch_prompt",
+    "priority": 900,
+    "region": "bottom_non_empty_lines(20)",
+    "state": "blocked",
+    "visible_blocker": true
    }
   ],
   "updated_at": "2026-10-11T00:00:00Z",

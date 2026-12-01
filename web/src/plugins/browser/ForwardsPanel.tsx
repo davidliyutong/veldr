@@ -104,22 +104,21 @@ export function ForwardsPanel() {
     () => order.map((id) => machines[id]).filter((m): m is NonNullable<typeof m> => !!m && (remoteMode || m.kind === 'ssh')),
     [order, machines, remoteMode],
   );
-  const [addMachine, setAddMachine] = useState<string>(() =>
-    machineId && machines[machineId] && (remoteMode || machines[machineId].kind === 'ssh') ? machineId : (remoteMachines[0]?.id ?? ''),
-  );
+  // The machine the user chose in the form; until then (or once it is gone)
+  // the form shows the main view's machine, else the first one. Derived, not
+  // synced by an effect, so the main view's machine never overrides a choice.
+  const [pickedMachine, setPickedMachine] = useState<string | undefined>();
+  const addMachine = useMemo(() => {
+    const eligible = (id: string | undefined) => !!id && remoteMachines.some((m) => m.id === id);
+    if (eligible(pickedMachine)) return pickedMachine!;
+    if (eligible(machineId)) return machineId!;
+    return remoteMachines[0]?.id ?? '';
+  }, [pickedMachine, machineId, remoteMachines]);
   const [addRemotePort, setAddRemotePort] = useState('');
   const [addLocalPort, setAddLocalPort] = useState('');
   const [addLabel, setAddLabel] = useState('');
   const [addError, setAddError] = useState('');
   const [adding, setAdding] = useState(false);
-
-  useEffect(() => {
-    if (machineId && machines[machineId] && (remoteMode || machines[machineId].kind === 'ssh')) {
-      setAddMachine(machineId);
-    } else if (!addMachine || !machines[addMachine] || (!remoteMode && machines[addMachine].kind !== 'ssh')) {
-      setAddMachine(remoteMachines[0]?.id ?? '');
-    }
-  }, [machineId, machines, remoteMachines, addMachine, remoteMode]);
 
   useEffect(() => {
     void loadForwards();
@@ -564,7 +563,7 @@ export function ForwardsPanel() {
             <div className="muted forwards-add-note">{t('browser.forwardsPanel.noRemoteMachines')}</div>
           ) : (
             <>
-              <select value={addMachine} aria-label={t('browser.forwardsPanel.machine')} onChange={(e) => setAddMachine(e.target.value)}>
+              <select value={addMachine} aria-label={t('browser.forwardsPanel.machine')} onChange={(e) => setPickedMachine(e.target.value)}>
                 {remoteMachines.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}

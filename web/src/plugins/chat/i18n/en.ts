@@ -104,6 +104,9 @@ export const en = {
   'chat.handoff.gone': 'The chat is no longer on the machine.',
   'chat.handoff.noSession': 'This chat has no session a terminal can continue yet.',
   'chat.handoff.failed': 'The chat could not continue in a terminal: {error}',
+  'chat.handoff.terminalFailed':
+    'The chat let its session go, but no terminal could be opened: {error}. Run “{command}” in a terminal of this machine to continue it.',
+  'chat.handoff.termUnavailable': 'the connection to the machine’s terminals is down',
   'chat.reason.busy': 'the agent is working; wait for its turn to end, or stop it',
   'chat.reason.probe_busy': 'too many session or model checks are running at once; try again in a moment',
   'chat.reason.in_terminal': 'the session runs in a terminal',
@@ -117,7 +120,7 @@ export const en = {
   'chat.reason.auth_required': 'the agent wants you to sign in first: run it once in a terminal',
   'chat.reason.unsupported': 'the agent cannot do that',
   'chat.reason.protocol': 'the agent speaks another version of its protocol',
-  'chat.reason.bad_request': 'the machine refused the request',
+  'chat.reason.bad_request': 'the machine refused the request as invalid',
   'chat.reason.forbidden': 'your access does not allow this',
   'chat.reason.offline': 'the machine is not connected',
   'chat.reason.not_implemented': 'this version has no chats',

@@ -1,8 +1,7 @@
 // What the host takes from its clients, checked where it enters: a request
 // (the one line after the hello) and an attached connection's commands. A
-// member of another type than the protocol's refuses the line, as the Go
-// host's decoding does; members the protocol does not know are passed
-// over, and null stands for left out.
+// member of another type than the protocol's refuses the line; members the
+// protocol does not know are passed over, and null stands for left out.
 import { z } from 'zod';
 import type * as chat from '#shared/proto/chatproto/index.ts';
 
@@ -14,14 +13,14 @@ const bool = z
   .boolean()
   .nullish()
   .transform((v) => v ?? undefined);
-/** A sequence number (Go's uint64). */
+/** A sequence number: a non-negative safe integer. */
 const seq = z
   .number()
   .int()
   .nonnegative()
   .nullish()
   .transform((v) => v ?? undefined);
-/** A number of the settings (Go's int and int64). */
+/** A number of the settings: an integer. */
 const int = z
   .number()
   .int()
