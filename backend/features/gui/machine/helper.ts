@@ -33,9 +33,9 @@ export const In = {
   Capture: 8,
   VideoClose: 9,
   Encoder: 10,
-  /** Sets the X11 CLIPBOARD selection: [u32 seq][u32 len][utf8 bytes]. */
+  /** Sets the X11 CLIPBOARD selection: [u32 nonzero seq][u32 len][utf8 bytes]. */
   ClipboardSet: 11,
-  /** Requests the current X11 CLIPBOARD selection: [u32 seq]. */
+  /** Requests the current X11 CLIPBOARD selection: [u32 nonzero seq]. */
   ClipboardRequest: 12,
   /** Maps a transient X11 keycode to a KeySym via ChangeKeyboardMapping: [u8 keycode][u32 keysym]. */
   KeySymMap: 13,
@@ -60,7 +60,8 @@ export const Out = {
   KeymapReset: 11,
 } as const;
 
-/** Capability bits advertised in Out.Ready's optional trailing u32 field
+/** Capability bits advertised in Out.Ready's optional trailing u32 field, at
+ * startup and after Unicode availability changes
  * (older veldr-gui-helper binaries send the 5-byte Ready without caps,
  * decoded as caps = 0). */
 export const HelperCaps = {

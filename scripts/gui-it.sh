@@ -8,6 +8,7 @@
 # Linux host with Xvfb.
 #
 #   scripts/gui-it.sh
+#   GUI_TEST_HELPER=/absolute/path/to/gui-helper-linux-arm64 scripts/gui-it.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -22,7 +23,15 @@ if [[ ! -d backend/node_modules ]]; then
   echo "backend/node_modules is missing; run 'make deps' or 'pnpm -C backend install'" >&2
   exit 1
 fi
-bun backend/scripts/fetch-deps.ts --only gui-helper
+helper_args=()
+if [[ -n "${GUI_TEST_HELPER:-}" ]]; then
+  helper_dir=$(cd "$(dirname "$GUI_TEST_HELPER")" && pwd)
+  helper="$helper_dir/$(basename "$GUI_TEST_HELPER")"
+  [[ -x "$helper" ]] || { echo "GUI_TEST_HELPER is not executable: $helper" >&2; exit 1; }
+  helper_args=(-v "$helper:/x-helper:ro" -e GUI_TEST_HELPER=/x-helper)
+else
+  bun backend/scripts/fetch-deps.ts --only gui-helper
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/x" "$tmp/stage"
@@ -45,6 +54,6 @@ if [[ "$(uname -s)" == Linux && "$(id -u)" != 0 ]]; then
   home_env=(-e HOME=/tmp/it-home)
 fi
 docker run --rm --label "${SLUG}.gui-it=1" -v "$PWD:/w:ro" -v "$tmp/x:/x:ro" \
-  -e GUI_TEST_XCLIENT=/x/e2e-xclient "${home_env[@]+"${home_env[@]}"}" "${user_args[@]}" \
+  -e GUI_TEST_XCLIENT=/x/e2e-xclient "${helper_args[@]+"${helper_args[@]}"}" "${home_env[@]+"${home_env[@]}"}" "${user_args[@]}" \
   -w /w/backend "$image" \
   sh -c 'mkdir -p "${HOME:-/tmp}" && exec bun test features/gui/integration.test.ts'

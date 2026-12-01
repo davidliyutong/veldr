@@ -17,7 +17,7 @@ import { GUIMessage, readGUI, writeGUI, type GUIEvent } from '#shared/proto/agen
 import { machineOf, rig, until, type Rig } from '#machine/testing.ts';
 import { machineAgent } from './agent.ts';
 import { guiMachine, parseCommand } from './machine.ts';
-import { HelperInput, In, input, JOB_LEN, Out, type Proc } from './machine/helper.ts';
+import { HelperCaps, HelperInput, In, input, JOB_LEN, Out, type Proc } from './machine/helper.ts';
 
 test('helper input coalesces pointer motion while the pipe is full', async () => {
   const sent: Buffer[] = [];
@@ -255,6 +255,47 @@ describe('two hubs of one display', () => {
     await until(() => roles().every(Boolean), 'both roles');
     expect(roles().filter((e) => e!.control)).toHaveLength(1);
     expect(started).toBe(1);
+  });
+
+  test('a live Ready update replaces the Unicode pool without restarting the window manager', async () => {
+    const fake = fakeHelper();
+    let started = 0;
+    const ready = (keycode?: number) => {
+      const keys = keycode === undefined ? [] : [keycode];
+      const payload = Buffer.from([1, 0, 10, 0, 6, 0, 0, 0, 0, keys.length, ...keys]);
+      payload.writeUInt32LE(HelperCaps.Clipboard | (keys.length ? HelperCaps.UnicodeKeymap : 0), 5);
+      fake.emit(Out.Ready, payload);
+    };
+    const r = await guiRig({
+      startWM: () => {
+        started++;
+        ready(200);
+        fake.emit(Out.Window, windowMsg(5, 'helper window'));
+        return fake.proc;
+      },
+    });
+    const a = await attach(r);
+    const unicode = () => a.events.filter((e) => e.ev === 'caps').map((e) => e.caps?.unicode);
+    const remaps = () => fake.got.filter((m) => m.t === In.KeySymMap).map((m) => m.p[0]);
+    const sendText = () => a.send({ cmd: 'text', id: 5, text: '你', mode: 'keysym' });
+
+    await a.role(true);
+    await until(() => unicode().length === 1, 'initial capabilities');
+    await sendText();
+    await until(() => remaps().length === 1, 'initial Unicode mapping');
+
+    ready();
+    await until(() => unicode().length === 2, 'capabilities with no Unicode slots');
+    ready(210);
+    await until(() => unicode().length === 3, 'capabilities with new Unicode slots');
+    await sendText();
+    await until(() => remaps().length === 2, 'remapping into the new pool');
+
+    expect(unicode()).toEqual([true, false, true]);
+    expect(remaps()).toEqual([200, 210]);
+    expect(started).toBe(1);
+    expect(fake.ended()).toBe(false);
+    a.close();
   });
 
   test('a display that ends ends the streams', async () => {

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { canOperate } from '../access';
 import { t } from '../i18n';
+import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
+import type { GuiCaps } from './clipboard';
 import { loadGuiImeMode, type GuiImeMode } from './ime';
 import { GuiSession, type SessionStatus } from './session';
 import { openGuiWindow, type GuiWindow } from './state';
@@ -18,6 +20,8 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
   const [viewOnly, setViewOnly] = useState(false);
   const [canControl, setCanControl] = useState(false);
   const [imeMode, setImeMode] = useState<GuiImeMode>(() => loadGuiImeMode());
+  const [caps, setCaps] = useState<GuiCaps>({ clipboard: false, unicode: false });
+  const programClipboard = usePrefs((s) => s.prefs.programClipboard);
   const toasts = useStore((s) => s.toasts);
   const sessionRef = useRef<GuiSession>(undefined);
   const showStats = useRef(wantsStats());
@@ -56,6 +60,7 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
               if (showStats.current) setStats(s);
             },
             role: (control) => setViewOnly(!control),
+            caps: setCaps,
           },
           canOperate(c.level),
         );
@@ -85,7 +90,7 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
       <div className="gui-host" ref={host} />
       {status !== 'open' && <div className="gui-overlay">{t(`gui.status.${status}`)}</div>}
       {stats && <StatsPanel s={stats} />}
-      {status === 'open' && canControl && !viewOnly && (
+      {status === 'open' && canControl && !viewOnly && caps.clipboard && caps.unicode && programClipboard !== 'off' && (
         <div className="gui-ime-bar">
           <button
             type="button"

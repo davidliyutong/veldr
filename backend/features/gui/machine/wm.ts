@@ -376,7 +376,8 @@ export class WindowManager {
   /** Transient X11 keycode pool for dynamic Unicode KeySym injection. */
   readonly keymap = new UnicodeKeycodePool();
   private clipboardSeq = 0;
-  private lastClipboardSent: { seq: number; text: string; at: number } | null = null;
+  private clipboardRequest?: { seq: number; client: Client };
+  private lastClipboardSent?: { text: string; at: number };
   private streamSeq = 0;
   /** The encoder the helper was told to start streams with. */
   private encoder = '';
@@ -523,12 +524,18 @@ export class WindowManager {
         this.frames = this.frames.then(() => this.batch?.done());
         return;
       case Out.Clipboard: {
-        if (!m.text) return;
-        const own = this.lastClipboardSent;
-        if (own && ((m.seq !== 0 && m.seq === own.seq) || (m.seq === 0 && m.text === own.text && this.now() - own.at < 2000))) {
-          return;
+        const controller = this.controller();
+        if (m.seq !== 0) {
+          // Tagged messages are write echoes or replies to a clipboard request.
+          const request = this.clipboardRequest;
+          if (m.seq !== request?.seq) return;
+          this.clipboardRequest = undefined;
+          if (request.client !== controller) return;
+        } else {
+          const own = this.lastClipboardSent;
+          if (own && m.text === own.text && this.now() - own.at < 2000) return;
         }
-        this.controller()?.event({ ev: 'clipboard', clipboard: { text: m.text } });
+        if (m.text) controller?.event({ ev: 'clipboard', clipboard: { text: m.text } });
         return;
       }
       case Out.KeymapReset:
@@ -606,6 +613,7 @@ export class WindowManager {
    * go. */
   private setControl(c: Client): void {
     if (c.control) return;
+    this.clipboardRequest = undefined;
     this.send(input.release());
     for (const o of this.clients) {
       const was = o.control;
@@ -619,6 +627,7 @@ export class WindowManager {
   drop(c: Client): void {
     const i = this.clients.indexOf(c);
     if (i < 0) return;
+    if (this.clipboardRequest?.client === c) this.clipboardRequest = undefined;
     this.clients.splice(i, 1);
     for (const id of c.watched.keys()) {
       const m = this.wins.get(id);
@@ -740,6 +749,7 @@ export class WindowManager {
       case 'clipboard_request': {
         if (!cl.control || !this.hasClipboard) return;
         const seq = this.nextClipboardSeq();
+        this.clipboardRequest = { seq, client: cl };
         this.send(input.clipboardRequest(seq));
         return;
       }
@@ -843,7 +853,7 @@ export class WindowManager {
         const text = c.text;
         if (typeof text !== 'string' || text.length === 0) return;
         if (Buffer.byteLength(text, 'utf8') > MAX_IME_TEXT_BYTES) return;
-        this.injectText(m.id, text, c.mode === 'paste' ? 'paste' : 'keysym');
+        this.injectText(m.id, text, c.mode);
         return;
       }
     }
@@ -857,7 +867,8 @@ export class WindowManager {
 
   private setRemoteClipboard(text: string): void {
     const seq = this.nextClipboardSeq();
-    this.lastClipboardSent = { seq, text, at: this.now() };
+    this.clipboardRequest = undefined;
+    this.lastClipboardSent = { text, at: this.now() };
     this.send(input.clipboardSet(seq, text));
   }
 
@@ -872,9 +883,9 @@ export class WindowManager {
   /** Injects committed IME/Unicode text into winId:
    * - mode === 'paste' (when helper supports Clipboard): sets CLIPBOARD + Ctrl+V
    * - default 'keysym' (when helper supports UnicodeKeymap): dynamic KeySym keycode pool
-   * - fallback when UnicodeKeymap absent but Clipboard present: Clipboard + Ctrl+V
-   * - fallback for older helper binaries (caps === 0): ASCII physical keystrokes only */
-  private injectText(winId: number, text: string, mode: GUITextMode): void {
+   * - omitted mode allows paste fallback when only Clipboard is available
+   * - when neither the selected mode nor KeySyms can be used: physical ASCII */
+  private injectText(winId: number, text: string, mode?: GUITextMode): void {
     if (mode === 'paste' && this.hasClipboard) {
       this.sendClipboardPaste(winId, text);
       return;
@@ -888,12 +899,11 @@ export class WindowManager {
       }
       return;
     }
-    if (this.hasClipboard) {
+    if (mode === undefined && this.hasClipboard) {
       this.sendClipboardPaste(winId, text);
       return;
     }
-    // Older helper without Clipboard or UnicodeKeymap: type ASCII safely without
-    // sending unsupported opcodes.
+    // Explicit keysym mode must not touch the clipboard, even on a clipboard-only helper.
     for (const stroke of asciiKeystrokes(text)) {
       if (stroke.shift) this.send(input.key(winId, X11_SHIFT_L_KEYCODE, true));
       this.send(input.key(winId, stroke.keycode, true));

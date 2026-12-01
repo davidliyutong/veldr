@@ -40,6 +40,7 @@
 - **按需打开 VS Code**：每台机器一个 code-server，由 hub 所在主机安装、机器无需外网，作为窗格显示在终端旁边；终端里的 `path:line` 链接默认在文件资源管理器的预览编辑器中打开，将 `files.openLinks` 设为 `vscode` 时在 VS Code 中打开。
   每台机器的工作台都运行在拥有独立源与独立存储分区的原生 `WebContentsView` 中（[05](docs/features/05-vscode-panes.md)）。
 - **程序窗口**：远端 Linux 机器上程序打开的窗口（matplotlib、MuJoCo、Isaac Sim）会在独立的应用窗口里显示；有 GPU 时用 GPU 绘制，画面变化时以视频传输。
+兼容的 GUI helper 支持双向文本剪贴板同步和中文输入法。
 - **快速查看**：在终端里 ⌘/Ctrl+点击或右键路径，即可在旁边分屏预览图片、视频、音频、PDF、代码（约 125 种语言）或 Markdown；文件夹则在文件资源管理器的树中展开。
 - **每个终端里都有 `veldr`**：应用在任何机器上启动的终端，`PATH` 里最先找到的就是 `veldr`。
   像 VS Code 的 `code FILE` 一样，`veldr open FILE`（或直接 `veldr FILE`，相对于 shell 的当前目录，`-g FILE:LINE` 指定位置）会在你的窗口的编辑器中打开文件，文件夹则在文件资源管理器中展开（[49](docs/features/49-terminal-command.md)）。
