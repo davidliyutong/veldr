@@ -329,6 +329,7 @@ export class GUI {
     void (async () => {
       try {
         for await (const m of messages(proc.reader)) {
+          // The first Ready resolves startup. Later ones refresh the helper's capabilities.
           if (m.t === Out.Ready) ready();
           wm.onHelper(m);
         }

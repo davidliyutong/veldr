@@ -90,15 +90,15 @@ export const GPUPICK: SubmoduleRelease = {
 
 export const GUI_HELPER: SubmoduleRelease = {
   repo: `${UPSTREAM}-gui-helper`,
-  version: '0.1.0',
+  version: '0.2.0',
   artifacts: {
     'linux-amd64': {
       name: `${UPSTREAM}-gui-helper-linux-amd64.tar.gz`,
-      sha256: '254f912684dd636cf97321178254f0d12879748a7b727f9fd35c5e49b60fd810',
+      sha256: '8c03cbf4f3f15ad49b0f62380db70de0ef2ad6f994c0dde682aa482a69c59bbd',
     },
     'linux-arm64': {
       name: `${UPSTREAM}-gui-helper-linux-arm64.tar.gz`,
-      sha256: 'a326e81e8b067665be5ff14fb58954cf6e0cae4dd886ff050f489c6e797ffe77',
+      sha256: 'a5a1635359f21f4d7149d9bfc07e2ec47edc6a1c524bf1ea16b74f8efa1a0e19',
     },
   },
 };

@@ -500,9 +500,14 @@ describe('helper clipboard & Chinese IME protocol', () => {
     const sentSeq = sent[0]!.readUInt32LE(5);
     expect(sent[0]!.subarray(13).toString('utf8')).toBe('copied from browser');
 
-    // Echoed XFIXES notification matching our seq (or same text within 2s) is suppressed.
+    wm.command(ctrl.c, { cmd: 'clipboard', id: 1, text: 'new browser selection' });
+    const newerSeq = sent[1]!.readUInt32LE(5);
+    expect(newerSeq).toBeGreaterThan(sentSeq);
+
+    // Both outstanding write echoes are suppressed, including one arriving after the newer write.
     wm.onHelper({ t: Out.Clipboard, seq: sentSeq, owner: 1, text: 'copied from browser' });
-    wm.onHelper({ t: Out.Clipboard, seq: 0, owner: 1, text: 'copied from browser' });
+    wm.onHelper({ t: Out.Clipboard, seq: newerSeq, owner: 1, text: 'new browser selection' });
+    wm.onHelper({ t: Out.Clipboard, seq: 0, owner: 1, text: 'new browser selection' });
     await Promise.resolve();
     expect(ctrl.events().filter((e) => e.ev === 'clipboard')).toHaveLength(0);
 
@@ -510,6 +515,13 @@ describe('helper clipboard & Chinese IME protocol', () => {
     wm.onHelper({ t: Out.Clipboard, seq: 0, owner: 99, text: 'from remote x11' });
     await Promise.resolve();
     expect(ctrl.events().filter((e) => e.ev === 'clipboard')).toEqual([{ ev: 'clipboard', clipboard: { text: 'from remote x11' } }]);
+    expect(viewer.events().filter((e) => e.ev === 'clipboard')).toHaveLength(0);
+
+    wm.command(ctrl.c, { cmd: 'clipboard_request', id: 1 });
+    const requestSeq = sent.at(-1)!.readUInt32LE(5);
+    wm.command(viewer.c, { cmd: 'control', id: 1 });
+    wm.onHelper({ t: Out.Clipboard, seq: requestSeq, owner: 99, text: 'old controller request' });
+    await Promise.resolve();
     expect(viewer.events().filter((e) => e.ev === 'clipboard')).toHaveLength(0);
   });
 
@@ -552,5 +564,13 @@ describe('helper clipboard & Chinese IME protocol', () => {
       [55, 0],
       [37, 0],
     ]);
+
+    wm.onHelper({ t: Out.Ready, shm: true, width: 1920, height: 1080, caps: HelperCaps.Clipboard, freeKeycodes: [] });
+    sent.length = 0;
+    wm.command(ctrl.c, { cmd: 'text', id: 1, text: 'a你', mode: 'keysym' });
+    expect(sent.map((b) => b[4])).toEqual([In.Key, In.Key]);
+    sent.length = 0;
+    wm.command(ctrl.c, { cmd: 'text', id: 1, text: '你' });
+    expect(sent[0]![4]).toBe(In.ClipboardSet);
   });
 });

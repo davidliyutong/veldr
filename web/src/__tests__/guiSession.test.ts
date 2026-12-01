@@ -59,6 +59,44 @@ describe('a viewed program window', () => {
     s.dispose();
   });
 
+  it('replays the paste chord if the modifier was released during clipboard permission', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const prior = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    let finishRead!: (text: string) => void;
+    const read = new Promise<string>((resolve) => (finishRead = resolve));
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText: () => read } });
+    const s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const ws = FakeWS.last;
+      ws.event({ ev: 'caps', caps: { clipboard: true, unicode: true } });
+      const key = (type: 'keydown' | 'keyup', code: string, ctrlKey = false) =>
+        window.dispatchEvent(new KeyboardEvent(type, { code, ctrlKey }));
+      key('keydown', 'ControlLeft', true);
+      key('keydown', 'KeyV', true);
+      key('keyup', 'KeyV', true);
+      key('keyup', 'ControlLeft');
+      finishRead('中文');
+      await read;
+      await Promise.resolve();
+      expect(ws.sent).toEqual([
+        { cmd: 'key', keycode: 37, down: true },
+        { cmd: 'key', keycode: 37, down: false },
+        { cmd: 'clipboard', text: '中文' },
+        { cmd: 'key', keycode: 37, down: true },
+        { cmd: 'key', keycode: 55, down: true },
+        { cmd: 'key', keycode: 55, down: false },
+        { cmd: 'key', keycode: 37, down: false },
+      ]);
+    } finally {
+      s.dispose();
+      host.remove();
+      if (prior) Object.defineProperty(navigator, 'clipboard', prior);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
   it('pauses on visibilitychange hidden and resumes when visible again', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

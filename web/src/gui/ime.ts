@@ -68,7 +68,7 @@ export class GuiImeController {
 
     listen('compositionend', (e) => {
       this.composing = false;
-      const text = e.data || el.value;
+      const text = e.data;
       el.value = '';
       if (text) {
         this.committedInComposition = true;

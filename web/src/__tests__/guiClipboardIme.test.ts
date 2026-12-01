@@ -121,12 +121,12 @@ describe('GUI clipboard bridge (vt/clipboard.ts gating + fallback)', () => {
     expect(await bridge.syncLocalToRemote()).toBe(false);
     expect(sent).toHaveLength(0);
 
-    // Re-enable clipboard -> syncLocalToRemote sends once and deduplicates identical content.
+    // Sync the current text for each gesture. The X selection owner can change between pastes.
     setProgramClipboard('auto');
     expect(await bridge.syncLocalToRemote()).toBe(true);
     expect(sent.splice(0)).toEqual([{ cmd: 'clipboard', text: 'from browser' }]);
-    expect(await bridge.syncLocalToRemote()).toBe(false);
-    expect(sent).toHaveLength(0);
+    expect(await bridge.syncLocalToRemote()).toBe(true);
+    expect(sent.splice(0)).toEqual([{ cmd: 'clipboard', text: 'from browser' }]);
   });
 
   it('serves recent remote copy on copy event and requests X11 selection when none is cached', () => {
@@ -152,6 +152,23 @@ describe('GUI clipboard bridge (vt/clipboard.ts gating + fallback)', () => {
     expect(bridge.handleCopyEvent(copyEv)).toBe(true);
     expect(setData).toHaveBeenCalledWith('text/plain', 'cached remote text');
     expect(preventDefault).toHaveBeenCalled();
+  });
+
+  it('only puts IME commits on the remote clipboard when clipboard sync is enabled', () => {
+    const send = vi.fn();
+    const caps: GuiCaps = { clipboard: true, unicode: true };
+    const bridge = new GuiClipboardBridge({ machine: 'gpu', canControl: () => true, caps: () => caps, send });
+
+    bridge.commitIme('你好', 'keysym');
+    expect(send).toHaveBeenLastCalledWith({ cmd: 'text', text: '你好', mode: 'keysym' });
+    bridge.commitIme('你好', 'paste');
+    expect(send).toHaveBeenLastCalledWith({ cmd: 'text', text: '你好', mode: 'paste' });
+    caps.unicode = false;
+    bridge.commitIme('你好', 'keysym');
+    expect(send).toHaveBeenLastCalledWith({ cmd: 'text', text: '你好', mode: 'paste' });
+    setProgramClipboard('off');
+    bridge.commitIme('你好', 'paste');
+    expect(send).toHaveBeenLastCalledWith({ cmd: 'text', text: '你好', mode: 'keysym' });
   });
 });
 
@@ -198,6 +215,11 @@ describe('GUI Chinese IME controller (imeKey isolation + mode toggle)', () => {
     expect(ime.isComposing()).toBe(false);
     // Matching keyup of the Enter that committed composition is suppressed.
     expect(ime.shouldIgnoreKeyUp({ isComposing: false, keyCode: 13, code: 'Enter' })).toBe(true);
+
+    ime.input.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+    ime.input.value = 'uncommitted';
+    ime.input.dispatchEvent(new CompositionEvent('compositionend', { data: '' }));
+    expect(commits).toHaveLength(1);
 
     // Paste input events are skipped (handled by GuiClipboardBridge).
     ime.input.value = 'pasted';

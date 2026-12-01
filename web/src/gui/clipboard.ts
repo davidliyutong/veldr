@@ -58,9 +58,19 @@ const CTRL_L = xKeycode('ControlLeft') ?? 37;
 const KEY_V = xKeycode('KeyV') ?? 55;
 
 export class GuiClipboardBridge {
-  private lastSynced = '';
-
   constructor(private readonly o: GuiClipboardOptions) {}
+
+  canSyncClipboard(): boolean {
+    return this.o.canControl() && this.o.caps().clipboard && getPrefs().programClipboard !== 'off';
+  }
+
+  /** Sends committed IME text using the local clipboard policy and helper capabilities. */
+  commitIme(text: string, mode: GuiClipboardMode): void {
+    if (!this.o.canControl()) return;
+    this.recordInput();
+    const usePaste = this.canSyncClipboard() && (mode === 'paste' || !this.o.caps().unicode);
+    this.o.send({ cmd: 'text', text, mode: usePaste ? 'paste' : 'keysym' });
+  }
 
   /** Records user input into the GUI window so remote clipboard updates
    * triggered in response pass the vt/clipboard.ts automatic gate. */
@@ -77,7 +87,6 @@ export class GuiClipboardBridge {
    * by web/src/vt/clipboard.ts (terminal.programClipboard policy). */
   onRemoteClipboard(text: string): boolean {
     if (!text || !this.o.canControl()) return false;
-    this.lastSynced = text;
     return programCopied(this.o.machine, text);
   }
 
@@ -115,11 +124,9 @@ export class GuiClipboardBridge {
   pasteText(raw: string, imeMode: GuiClipboardMode = 'paste'): boolean {
     if (!this.o.canControl() || !raw) return false;
     this.recordInput();
-    const allowClipboard = this.o.caps().clipboard && getPrefs().programClipboard !== 'off';
-    if (allowClipboard) {
+    if (this.canSyncClipboard()) {
       const text = utf8TrimToBytes(raw, MAX_GUI_CLIPBOARD_BYTES);
       if (!text) return false;
-      this.lastSynced = text;
       if (encoder.encode(text).byteLength <= MAX_GUI_IME_TEXT_BYTES) {
         this.o.send({ cmd: 'text', text, mode: 'paste' });
       } else {
@@ -139,17 +146,15 @@ export class GuiClipboardBridge {
 
   /** Syncs the local browser/desktop clipboard to the remote X11 CLIPBOARD
    * before forwarding Ctrl+V / Shift+Insert, gated by programClipboard policy. */
-  async syncLocalToRemote(): Promise<boolean> {
-    if (!this.o.canControl() || !this.o.caps().clipboard) return false;
-    if (getPrefs().programClipboard === 'off') return false;
+  async syncLocalToRemote(stillCurrent: () => boolean = () => true): Promise<boolean> {
+    if (!this.canSyncClipboard()) return false;
     const readText = navigator.clipboard?.readText;
     if (typeof readText !== 'function') return false;
     try {
       const raw = await readText.call(navigator.clipboard);
-      if (!raw) return false;
+      if (!raw || !stillCurrent() || !this.canSyncClipboard()) return false;
       const text = utf8TrimToBytes(raw, MAX_GUI_CLIPBOARD_BYTES);
-      if (!text || text === this.lastSynced) return false;
-      this.lastSynced = text;
+      if (!text) return false;
       this.o.send({ cmd: 'clipboard', text });
       return true;
     } catch {
@@ -164,7 +169,6 @@ export class GuiClipboardBridge {
     if (getPrefs().programClipboard === 'off') return false;
     const text = utf8TrimToBytes(raw, MAX_GUI_CLIPBOARD_BYTES);
     if (!text) return false;
-    this.lastSynced = text;
     this.o.send({ cmd: 'clipboard', text });
     return true;
   }

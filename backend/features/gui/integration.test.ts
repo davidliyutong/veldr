@@ -5,7 +5,7 @@
 // display; on the GPU display too where the machine has Xwayland and a
 // render node it may open. Linux with Xvfb; the X program is
 // e2e/fakes/xclient.ts (GUI_TEST_XCLIENT, else compiled now with bun build
-// --compile):
+// --compile). GUI_TEST_HELPER exercises a local helper build.
 //
 //	bun test features/gui/integration.test.ts        (make it)
 //	scripts/gui-it.sh                                (in Docker, from any host)
@@ -33,7 +33,8 @@ import { guiMachine } from './machine.ts';
 import { lookPath } from './machine/gpu.ts';
 
 const arch = process.arch === 'x64' ? 'amd64' : process.arch;
-const helperBin = posix.join(import.meta.dir, '..', '..', '..', 'dist', 'deps', 'gui-helper', `gui-helper-linux-${arch}`);
+const helperBin =
+  process.env.GUI_TEST_HELPER ?? posix.join(import.meta.dir, '..', '..', '..', 'dist', 'deps', 'gui-helper', `gui-helper-linux-${arch}`);
 
 /** The X program: GUI_TEST_XCLIENT, else e2e/fakes/xclient.ts compiled now. */
 function xclient(): string {
@@ -172,7 +173,7 @@ async function windowsOn(kind: string) {
   })();
   const send = (c: object) => writeGUI(conn.stream, GUIMessage.JSON, Buffer.from(JSON.stringify(c)));
 
-  const prog = spawn(xprog, [], {
+  const prog = spawn(xprog, ['--clipboard-ime'], {
     env: {
       PATH: '/usr/bin:/bin',
       DISPLAY: st.display!,
@@ -208,6 +209,61 @@ async function windowsOn(kind: string) {
   await send({ cmd: 'key', id: w.id, keycode: 38, down: true });
   await send({ cmd: 'key', id: w.id, keycode: 38 });
   expect(await out.next('key')).toBe('key 38');
+
+  const caps = events.find((e) => e.ev === 'caps')?.caps;
+  if (kind === GUIDisplay.Xvfb || process.env.GUI_TEST_HELPER) expect(caps).toEqual({ clipboard: true, unicode: true });
+  if (caps?.clipboard && caps.unicode) {
+    const chord = async (keycode: number) => {
+      await send({ cmd: 'key', id: w.id, keycode: 37, down: true });
+      await send({ cmd: 'key', id: w.id, keycode, down: true });
+      await send({ cmd: 'key', id: w.id, keycode });
+      await send({ cmd: 'key', id: w.id, keycode: 37 });
+    };
+    await chord(54);
+    await out.next('key 37');
+    await out.next('key 54');
+    const clipboard = () => events.filter((e) => e.ev === 'clipboard');
+    await until(() => clipboard().length === 1, 'XFIXES clipboard notification');
+    expect(clipboard()[0]?.clipboard?.text).toBe('远端复制𠮷');
+    await send({ cmd: 'clipboard_request', id: w.id });
+    await until(() => clipboard().length === 2, 'clipboard request response');
+    expect(clipboard()[1]?.clipboard?.text).toBe('远端复制𠮷');
+    await chord(31);
+    await out.next('key 37');
+    await out.next('key 31');
+    await until(() => clipboard().length === 3, 'incremental clipboard notification from the same owner');
+    expect(clipboard()[2]?.clipboard?.text).toBe('远端复制𠮷');
+
+    await send({ cmd: 'text', id: w.id, mode: 'keysym', text: '你𠮷你' });
+    for (const sym of ['1004f60', '1020bb7', '1004f60']) {
+      expect(await out.next('keysym')).toBe(`keysym ${sym}`);
+      await out.next('key');
+    }
+    await chord(45);
+    await out.next('key 37');
+    await out.next('key 45');
+    await send({ cmd: 'clipboard_request', id: w.id });
+    await until(() => clipboard().length === 4, 'clipboard response after external keymap change');
+    await send({ cmd: 'text', id: w.id, mode: 'keysym', text: '你' });
+    expect(await out.next('keysym')).toBe('keysym 1004f60');
+    await out.next('key');
+
+    // Switch to a direct selection for the X client, whose paste only reads direct properties.
+    await chord(54);
+    await out.next('key 37');
+    await out.next('key 54');
+    await until(() => clipboard().length === 5, 'direct clipboard notification');
+    await chord(55);
+    await out.next('key 37');
+    await out.next('key 55');
+    expect(await out.next('paste')).toBe('paste 远端复制𠮷');
+
+    await send({ cmd: 'text', id: w.id, mode: 'paste', text: '本地粘贴' });
+    await out.next('key 37');
+    await out.next('key 55');
+    expect(await out.next('paste')).toBe('paste 本地粘贴');
+    expect(clipboard()).toHaveLength(5);
+  }
 
   // The keeper holds the display.
   await machineAgent.request(m, 'keep', { signal });

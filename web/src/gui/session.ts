@@ -78,7 +78,9 @@ export class GuiSession {
   private caps: GuiCaps = { clipboard: false, unicode: false };
   private clipboard: GuiClipboardBridge;
   private ime?: GuiImeController;
+  private pressed = new Set<string>();
   private suppressedPasteKeyup?: string;
+  private inputEpoch = 0;
 
   constructor(
     private m: string,
@@ -151,6 +153,7 @@ export class GuiSession {
    * clipboard-paste fallback ('paste'). */
   setImeMode(mode: GuiImeMode) {
     this.ime?.setMode(mode);
+    this.ime?.focus();
   }
 
   /** Returns the current IME text injection mode. */
@@ -184,6 +187,8 @@ export class GuiSession {
     ws.onmessage = (e) => this.message(e);
     ws.onclose = () => {
       if (this.disposed || this.gone) return;
+      this.resetInput();
+      this.setCaps({ clipboard: false, unicode: false });
       if (openedAt !== undefined && performance.now() - openedAt >= RETRY_RESET_MS) this.backoff = BACKOFF_MIN_MS;
       this.on.status('reconnecting');
       this.retry = window.setTimeout(() => !this.disposed && void this.connect(), retryDelay(this.backoff));
@@ -218,6 +223,7 @@ export class GuiSession {
         this.resize(ev.window.w, ev.window.h);
         this.on.window(ev.window);
         this.on.status('open');
+        if (document.hasFocus() && document.activeElement === document.body) this.ime?.focus();
         break;
       case 'gone':
         if (ev.id !== this.id) break;
@@ -249,17 +255,28 @@ export class GuiSession {
         break;
       case 'role':
         this.control = !!ev.control;
-        if (!this.control) this.ime?.reset();
+        if (!this.control) this.resetInput();
         this.on.role?.(this.control);
         break;
       case 'caps':
-        this.caps = { clipboard: !!ev.caps?.clipboard, unicode: !!ev.caps?.unicode };
-        this.on.caps?.(this.caps);
+        this.setCaps({ clipboard: !!ev.caps?.clipboard, unicode: !!ev.caps?.unicode });
         break;
       case 'clipboard':
         if (typeof ev.clipboard?.text === 'string') this.clipboard.onRemoteClipboard(ev.clipboard.text);
         break;
     }
+  }
+
+  private setCaps(caps: GuiCaps) {
+    this.caps = caps;
+    this.on.caps?.(caps);
+  }
+
+  private resetInput() {
+    this.inputEpoch++;
+    this.pressed.clear();
+    this.suppressedPasteKeyup = undefined;
+    this.ime?.reset();
   }
 
   private layer(l: Layer) {
@@ -417,10 +434,7 @@ export class GuiSession {
     this.ime = new GuiImeController({
       host: el,
       canControl: () => this.control,
-      onCommit: (text, mode) => {
-        this.clipboard.recordInput();
-        this.input({ cmd: 'text', text, mode });
-      },
+      onCommit: (text, mode) => this.clipboard.commitIme(text, mode),
     });
     this.listen(el, 'pointermove', (e) => {
       // At most one motion per animation frame.
@@ -467,9 +481,12 @@ export class GuiSession {
     const key = (down: boolean) => (e: KeyboardEvent) => {
       if (!this.control) return;
       // Keep IME composition events isolated from physical X11 keycodes.
-      if (down ? this.ime?.shouldIgnoreKeyDown(e) : this.ime?.shouldIgnoreKeyUp(e)) return;
+      // Release any key the program was already holding when composition started.
+      const composing = down ? this.ime?.shouldIgnoreKeyDown(e) : this.ime?.shouldIgnoreKeyUp(e);
+      const held = !down && this.pressed.has(e.code);
+      if (composing && !held) return;
       // Command-key shortcuts stay with the browser (close, copy, paste, reload).
-      if (e.metaKey) return;
+      if (e.metaKey && !held) return;
       const keycode = xKeycode(e.code);
       if (keycode === undefined) return;
       if (!down && this.suppressedPasteKeyup && e.code === this.suppressedPasteKeyup) {
@@ -481,14 +498,26 @@ export class GuiSession {
       if (down) this.clipboard.recordInput();
       else this.clipboard.recordRelease();
       // Before forwarding Ctrl+V / Shift+Insert, sync local clipboard to X11 CLIPBOARD when available.
-      if (down && this.caps.clipboard && isRemotePasteShortcut(e) && typeof navigator.clipboard?.readText === 'function') {
+      if (down && this.clipboard.canSyncClipboard() && isRemotePasteShortcut(e) && typeof navigator.clipboard?.readText === 'function') {
+        if (e.repeat) return;
         this.suppressedPasteKeyup = e.code;
-        void this.clipboard.syncLocalToRemote().finally(() => {
+        const epoch = this.inputEpoch;
+        const current = () => !this.disposed && this.control && this.inputEpoch === epoch;
+        const modifier = e.ctrlKey ? 'Control' : 'Shift';
+        void this.clipboard.syncLocalToRemote(current).then(() => {
+          if (!current()) return;
+          // Clipboard permissions may take longer than the physical modifier is held.
+          const modifierHeld = this.pressed.has(`${modifier}Left`) || this.pressed.has(`${modifier}Right`);
+          const modifierCode = xKeycode(`${modifier}Left`);
+          if (!modifierHeld) this.input({ cmd: 'key', keycode: modifierCode, down: true });
           this.input({ cmd: 'key', keycode, down: true });
           this.input({ cmd: 'key', keycode, down: false });
+          if (!modifierHeld) this.input({ cmd: 'key', keycode: modifierCode, down: false });
         });
         return;
       }
+      if (down) this.pressed.add(e.code);
+      else this.pressed.delete(e.code);
       this.input({ cmd: 'key', keycode, down });
     };
     this.listen(window, 'keydown', key(true));
@@ -503,8 +532,7 @@ export class GuiSession {
     });
     // Keys held when focus leaves would stay pressed in the program.
     this.listen(window, 'blur', () => {
-      this.suppressedPasteKeyup = undefined;
-      this.ime?.reset();
+      this.resetInput();
       this.input({ cmd: 'release' });
     });
   }

@@ -3,7 +3,8 @@
 // machine matrix's gui payload): on the display of $DISPLAY (with
 // $XAUTHORITY) it shows a red window titled "e2e window" and prints what it
 // receives, one line each: mapped, button <n> <x> <y>, key <keycode>,
-// delete. With -anim it is 640×360 and repaints itself in another color 60
+// delete. With --clipboard-ime it also copies, pastes and prints Unicode
+// keysyms. With -anim it is 640×360 and repaints itself in another color 60
 // times a second (a window that keeps changing, sent as video).
 //
 // A minimal X11 client of its own, speaking the core protocol over the
@@ -18,6 +19,7 @@ import { hostname } from 'node:os';
 import { connect, type Socket } from 'node:net';
 
 const anim = process.argv.slice(2).some((a) => a === '-anim' || a === '--anim');
+const clipboardIme = process.argv.includes('--clipboard-ime');
 
 function die(msg: string): never {
   process.stderr.write(msg + '\n');
@@ -283,6 +285,73 @@ const u32s = (...v: number[]) => {
 const XA_ATOM = 4;
 const XA_STRING = 31;
 const XA_WM_NAME = 39;
+const remoteCopy = '远端复制𠮷';
+
+async function clipboardAndIme(x: X, win: number, utf8: number) {
+  const clip = await x.internAtom('CLIPBOARD');
+  const paste = await x.internAtom('_GUI_TEST_PASTE');
+  const incr = await x.internAtom('INCR');
+  let incremental = false;
+  let transient = 0;
+  const transfers = new Map<number, { property: number; chunks: Buffer[] }>();
+  const copiedBytes = Buffer.from(remoteCopy);
+  return async (e: Buffer) => {
+    switch (e[0] & 0x7f) {
+      case 2: {
+        // KeyPress
+        const control = (e.readUInt16LE(28) & 4) !== 0;
+        if (control && (e[1] === 54 || e[1] === 31)) {
+          incremental = e[1] === 31; // Ctrl+C uses a direct property, Ctrl+I uses INCR.
+          x.request(22, 0, u32s(win, clip, 0));
+        }
+        if (control && e[1] === 55) x.request(24, 0, u32s(win, clip, utf8, paste, 0)); // Ctrl+V, ConvertSelection
+        if (control && e[1] === 45 && transient) {
+          x.request(100, 1, Buffer.concat([Buffer.from([transient, 1, 0, 0]), u32s(0x01003042)]));
+          await x.sync(); // Ctrl+K occupies the last transient slot from another X client.
+        }
+        if (e[1] > 135) {
+          transient = e[1];
+          const map = await x.call(101, 0, Buffer.from([e[1], 1, 0, 0])); // GetKeyboardMapping
+          out(`keysym ${map.readUInt32LE(32).toString(16)}`);
+        }
+        break;
+      }
+      case 30: {
+        // SelectionRequest
+        const [time, , requestor, selection, target, property] = Array.from({ length: 6 }, (_, i) => e.readUInt32LE(4 + i * 4));
+        const dest = target === utf8 ? property : 0;
+        if (dest && incremental) {
+          x.request(2, 0, u32s(requestor, 0x800, 0x400000)); // Select PropertyChange.
+          x.changeProperty(requestor, dest, incr, 32, u32s(copiedBytes.length));
+          transfers.set(requestor, { property: dest, chunks: [copiedBytes.subarray(0, 1), copiedBytes.subarray(1), Buffer.alloc(0)] });
+        } else if (dest) {
+          x.changeProperty(requestor, dest, utf8, 8, copiedBytes);
+        }
+        const notify = Buffer.alloc(32);
+        notify[0] = 31;
+        u32s(time, requestor, selection, target, dest).copy(notify, 4);
+        x.request(25, 0, Buffer.concat([u32s(requestor, 0), notify]));
+        break;
+      }
+      case 28: {
+        // PropertyNotify, send the next INCR chunk after each deletion.
+        const requestor = e.readUInt32LE(4);
+        const transfer = transfers.get(requestor);
+        if (e[16] !== 1 || !transfer || e.readUInt32LE(8) !== transfer.property) break;
+        x.changeProperty(requestor, transfer.property, utf8, 8, transfer.chunks.shift()!);
+        if (transfer.chunks.length === 0) transfers.delete(requestor);
+        break;
+      }
+      case 31: {
+        // SelectionNotify
+        if (e.readUInt32LE(20) !== paste) break;
+        const r = await x.call(20, 1, u32s(win, paste, utf8, 0, 16384)); // GetProperty and delete
+        out(`paste ${r.subarray(32, 32 + r.readUInt32LE(16)).toString()}`);
+        break;
+      }
+    }
+  };
+}
 
 async function main(): Promise<void> {
   const d = parseDisplay(process.env.DISPLAY);
@@ -317,6 +386,7 @@ async function main(): Promise<void> {
   const [netWMName, utf8, protocols, del] = await Promise.all(
     ['_NET_WM_NAME', 'UTF8_STRING', 'WM_PROTOCOLS', 'WM_DELETE_WINDOW'].map((n) => x.internAtom(n)),
   );
+  const handleInput = clipboardIme ? await clipboardAndIme(x, win, utf8) : undefined;
   const title = Buffer.from('e2e window');
   x.changeProperty(win, netWMName, utf8, 8, title);
   x.changeProperty(win, XA_WM_NAME, XA_STRING, 8, title);
@@ -354,6 +424,7 @@ async function main(): Promise<void> {
   for (;;) {
     const e = await x.nextEvent();
     if (!e) return;
+    if (handleInput) await handleInput(e);
     switch (e[0] & 0x7f) {
       case 19: // MapNotify
         out('mapped');
