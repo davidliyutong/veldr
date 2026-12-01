@@ -101,7 +101,7 @@ function stubFetch() {
       const p = url.searchParams.get('path')!;
       const gate = held.get(p);
       if (gate) await gate;
-      if (failList.has(p)) return json({ error: 'input/output error' }, 404);
+      if (failList.has(p)) return json({ error: 'io', message: 'input/output error' }, 500);
       if (!tree[p]) return json({ error: 'no such directory' }, 404);
       return json({ dir: { name: p, path: p, is_dir: true }, entries: tree[p] });
     }
@@ -668,7 +668,7 @@ describe('FilesPanel', () => {
     await act(async () => poll());
     await flush();
     expect(rows()).toContain('/home/u/src/main.go');
-    expect(note()).toBe('input/output error');
+    expect(note()).toBe(t('error.io'));
     // Once it answers, the error goes: the folder unchanged since is listed
     // again, as a failed listing forgot its time.
     failList.clear();

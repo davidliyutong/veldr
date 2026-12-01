@@ -18,6 +18,7 @@ import { askUnsaved } from '../../unsaved';
 import type { PaneViewProps } from '../api';
 import {
   whiteboardApi,
+  WhiteboardCode,
   WhiteboardError,
   whiteboardErrorText,
   type WhiteboardRecord,
@@ -29,7 +30,9 @@ import {
   AUTOSAVE_DEBOUNCE_MS,
   EMPTY_WHITEBOARD_DATA,
   fingerprintStoredScene,
+  persistentAppState,
   savePayloadBytes,
+  sceneWatcher,
   serializeScene,
   WHITEBOARD_MAX_PAYLOAD_BYTES,
   type WhiteboardData,
@@ -54,6 +57,15 @@ type SaveState =
   | { kind: 'conflict'; serverVersion: number; updatedAt?: number }
   | { kind: 'too_large' }
   | { kind: 'error'; message: string };
+
+// The save states without data, one object each: setting the one the pane is
+// in renders nothing. Excalidraw's onChange, called on each update of the
+// editor (a pointer move, a selection), sets SAVED or DIRTY.
+const LOADING: SaveState = { kind: 'loading' };
+const SAVED: SaveState = { kind: 'saved' };
+const DIRTY: SaveState = { kind: 'dirty' };
+const SAVING: SaveState = { kind: 'saving' };
+const TOO_LARGE: SaveState = { kind: 'too_large' };
 
 type LoadState =
   | { kind: 'empty' }
@@ -124,7 +136,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   }, [termMachines, machines, m, currentWorkspaceId]);
 
   const [loadState, setLoadState] = useState<LoadState>(() => (boardId ? { kind: 'loading' } : { kind: 'empty' }));
-  const [saveState, setSaveState] = useState<SaveState>({ kind: 'loading' });
+  const [saveState, setSaveState] = useState<SaveState>(LOADING);
   const [version, setVersion] = useState(1);
   const [title, setTitle] = useState('');
   const [bindings, setBindings] = useState<WorkspaceRef[]>([]);
@@ -159,6 +171,8 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   const loadRef = useRef(0);
   /** Set while the pane settles its edit to show another board. */
   const switchingRef = useRef(false);
+  /** Whether the editor's scene changed since its last onChange (most of its updates change nothing saved). */
+  const [watcher] = useState(sceneWatcher);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== undefined) {
@@ -176,20 +190,21 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   useEffect(() => {
     mountedRef.current = true;
     clearTimer();
+    watcher.reset();
     loadRef.current += 1;
     savingRef.current = null;
     queuedRef.current = false;
     conflictRef.current = false;
     if (!boardId) {
       setLoadState({ kind: 'empty' });
-      setSaveState({ kind: 'saved' });
+      setSaveState(SAVED);
       setBindings([]);
       setTitle('');
       return;
     }
     const ac = new AbortController();
     setLoadState({ kind: 'loading' });
-    setSaveState({ kind: 'loading' });
+    setSaveState(LOADING);
     whiteboardApi
       .get(boardId, ac.signal)
       .then((rec) => {
@@ -206,7 +221,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
         setTitle(rec.title);
         setBindings(rec.workspaces);
         setLoadState({ kind: 'ready', record: rec, generation: generationRef.current });
-        setSaveState({ kind: 'saved' });
+        setSaveState(SAVED);
         noteBoardSummary({
           id: rec.id,
           title: rec.title,
@@ -219,7 +234,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       })
       .catch((e) => {
         if (ac.signal.aborted || !mountedRef.current) return;
-        if (e instanceof WhiteboardError && e.code === 'not_found') {
+        if (e instanceof WhiteboardError && e.code === WhiteboardCode.NotFound) {
           noteBoardDeleted(boardId);
           setLoadState({ kind: 'not_found' });
           setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
@@ -233,7 +248,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       ac.abort();
       clearTimer();
     };
-  }, [boardId, reloadTick, clearTimer]);
+  }, [boardId, reloadTick, clearTimer, watcher]);
 
   useEffect(() => {
     return () => {
@@ -258,18 +273,18 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       const nextData = latestDataRef.current;
       const nextFp = latestFingerprintRef.current;
       if (overrideBaseVersion === undefined && nextFp === savedFingerprintRef.current && nextTitle === savedTitleRef.current) {
-        setSaveState({ kind: 'saved' });
+        setSaveState(SAVED);
         return Promise.resolve(true);
       }
       if (savePayloadBytes(baseVersion, nextTitle, nextData) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
         conflictRef.current = false;
-        setSaveState({ kind: 'too_large' });
+        setSaveState(TOO_LARGE);
         return Promise.resolve(false);
       }
 
       queuedRef.current = false;
       conflictRef.current = false;
-      setSaveState({ kind: 'saving' });
+      setSaveState(SAVING);
       const load = loadRef.current;
       const saving = save();
       savingRef.current = saving;
@@ -303,20 +318,20 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
 
         if (queuedRef.current || isDirty()) {
           queuedRef.current = false;
-          setSaveState({ kind: 'dirty' });
+          setSaveState(DIRTY);
           clearTimer();
           timerRef.current = setTimeout(() => {
             timerRef.current = undefined;
             void performSave();
           }, debounceMs);
         } else {
-          setSaveState({ kind: 'saved' });
+          setSaveState(SAVED);
         }
         return true;
       }
 
       function onFailed(e: unknown): boolean {
-        if (e instanceof WhiteboardError && e.code === 'version_conflict') {
+        if (e instanceof WhiteboardError && e.code === WhiteboardCode.VersionConflict) {
           conflictRef.current = true;
           clearTimer();
           queuedRef.current = false;
@@ -327,10 +342,10 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
           });
           return false;
         }
-        if (e instanceof WhiteboardError && e.code === 'payload_too_large') {
+        if (e instanceof WhiteboardError && e.code === WhiteboardCode.PayloadTooLarge) {
           clearTimer();
           queuedRef.current = false;
-          setSaveState({ kind: 'too_large' });
+          setSaveState(TOO_LARGE);
           return false;
         }
         setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
@@ -344,10 +359,10 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
     if (!boardId || readOnly || conflictRef.current) return;
     if (savePayloadBytes(versionRef.current, titleRef.current, latestDataRef.current) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
       clearTimer();
-      setSaveState({ kind: 'too_large' });
+      setSaveState(TOO_LARGE);
       return;
     }
-    setSaveState({ kind: 'dirty' });
+    setSaveState(DIRTY);
     clearTimer();
     timerRef.current = setTimeout(() => {
       timerRef.current = undefined;
@@ -397,19 +412,20 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
 
   const handleSceneChange = useCallback(
     (elements: readonly unknown[], appState: Record<string, unknown>, files: Record<string, unknown>) => {
+      if (!watcher.changed(elements, appState, files)) return;
       const { data, fingerprint } = serializeScene(elements, appState, files);
       latestDataRef.current = data;
       latestFingerprintRef.current = fingerprint;
       if (fingerprint === savedFingerprintRef.current) {
         if (titleRef.current === savedTitleRef.current && !savingRef.current && !conflictRef.current) {
           clearTimer();
-          setSaveState({ kind: 'saved' });
+          setSaveState(SAVED);
         }
         return;
       }
       scheduleSave();
     },
-    [clearTimer, scheduleSave],
+    [clearTimer, scheduleSave, watcher],
   );
 
   const handleTitleChange = (next: string) => {
@@ -417,7 +433,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
     titleRef.current = next;
     if (next === savedTitleRef.current && latestFingerprintRef.current === savedFingerprintRef.current && !conflictRef.current) {
       clearTimer();
-      setSaveState({ kind: 'saved' });
+      setSaveState(SAVED);
       return;
     }
     scheduleSave();
@@ -440,7 +456,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       setVersion(fresh.version);
       setTitle(fresh.title);
       setBindings(fresh.workspaces);
-      setSaveState({ kind: 'saved' });
+      setSaveState(SAVED);
       noteBoardSummary({
         id: fresh.id,
         title: fresh.title,
@@ -451,9 +467,10 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
         workspaces: fresh.workspaces,
       });
       if (apiRef.current) {
+        watcher.reset();
         apiRef.current.updateScene({
           elements: fresh.data.elements ?? [],
-          appState: fresh.data.appState ?? {},
+          appState: persistentAppState(fresh.data),
         });
         const fileList = Object.values(fresh.data.files ?? {});
         if (fileList.length > 0) apiRef.current.addFiles(fileList);
@@ -465,7 +482,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       if (!mountedRef.current) return;
       setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
     }
-  }, [boardId, clearTimer]);
+  }, [boardId, clearTimer, watcher]);
 
   const handleOverwriteConflict = useCallback(() => {
     if (saveState.kind !== 'conflict') return;

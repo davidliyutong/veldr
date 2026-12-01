@@ -101,14 +101,17 @@ test('through the machine', async () => {
     reason: 'max_results',
   };
   const { tc, calls } = await withMachine((p) =>
-    p.query === 'bad(' ? { ok: false, code: 'bad_regex', error: 'bad_regex: missing )' } : { ok: true, plugin: result },
+    p.query === 'bad('
+      ? { ok: false, code: 'bad_regex', error: 'bad_regex: missing )', detail: 'missing )' }
+      : { ok: true, plugin: result },
   );
   let res = await tc.request('POST', '/api/m/x/p/search/search', {
     body: '{"dir":"~/p","query":"ab","regex":false,"caseSensitive":true,"include":"","maxResults":0,"other":1}',
   });
   expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([200, 'no-store', result]);
   res = await tc.request('POST', '/api/m/x/p/search/search', { body: '{"dir":"~","query":"bad(","regex":true,"maxResults":10}' });
-  expect([res.status, await res.json()]).toEqual([400, { error: 'bad_regex', message: 'bad_regex: missing )' }]);
+  // The engine's words reach the UI as the failure's detail.
+  expect([res.status, await res.json()]).toEqual([400, { error: 'bad_regex', message: 'bad_regex: missing )', detail: 'missing )' }]);
   expect(calls).toEqual([
     { dir: '~/p', query: 'ab', caseSensitive: true },
     { dir: '~', query: 'bad(', regex: true, maxResults: 10 },

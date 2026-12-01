@@ -8,7 +8,7 @@ import { join, posix } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { sleep, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
-import { offline } from '#kernel/fail.ts';
+import { ERROR_CODE_HEADER, offline } from '#kernel/fail.ts';
 import { fileTransfersFeature, statStatus } from './hub.ts';
 import { serveFile, TransferFail } from './serve.ts';
 import { filesHub, testPage, type FilesHub } from './testdata/hub.ts';
@@ -175,6 +175,8 @@ describe('file', () => {
     expect([res.headers.get('Content-Type'), await res.text()]).toEqual(['text/markdown; charset=utf-8', '# notes']);
     res = await file(at('proj'));
     expect([res.status, await res.text(), res.headers.get('Content-Type')]).toEqual([400, 'is a directory\n', 'text/plain; charset=utf-8']);
+    // The code the UI shows the text of.
+    expect(res.headers.get(ERROR_CODE_HEADER)).toBe('is_dir');
     res = await fetch(`${fc.url}/api/m/local/file`);
     expect(res.status).toBe(400);
 
@@ -229,9 +231,14 @@ test('list', async () => {
   r = await list(at('empty'));
   expect([r.status, r.body.entries]).toEqual([200, []]);
   r = await list(at('missing'));
-  // The agent's code, and its text, which the UI matches (lib/paths.ts folderProblem).
+  // The agent's code, which the UI goes by (lib/paths.ts folderProblem).
   expect([r.status, r.body.error]).toEqual([404, 'not_found']);
   expect(r.body.message).toContain('no such file or directory');
+  // A file is there, but no folder.
+  r = await list(at('proj/a.txt'));
+  expect([r.status, r.body.error]).toEqual([400, 'not_dir']);
+  r = await list(at('proj/a.txt/below'));
+  expect([r.status, r.body.error]).toEqual([404, 'not_found']);
 
   // An offline/disabled machine returns 409 for /list and 502 for direct /file
   // (never masquerading as 404).

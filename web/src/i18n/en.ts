@@ -18,6 +18,7 @@ import { en as databasesEn } from '../plugins/databases/i18n/en';
 import { en as collabEn } from '../plugins/collab/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
+import { errorsEn } from './errors.en';
 
 export const en = {
   'desktop.failed': 'The desktop app could not start or lost its server.',
@@ -80,7 +81,7 @@ export const en = {
   'app.noAgentPane': 'No pane to receive it: focus an agent pane first',
   'app.noAgentInWorkspace': 'No agent pane in {workspace}, the workspace of this VS Code pane',
   'app.uploadFailed': 'Upload failed: {error}',
-  'app.uploadDirFailed': 'Could not save into {dir} ({error}); uploading to the upload folder instead.',
+  'app.uploadDirFailed': 'Could not save into {dir}: {error} Uploading to the upload folder instead.',
   'transfers.title': 'Uploads',
   'transfers.tray': '{n} · {pct}%',
   'transfers.show': 'Show',
@@ -101,7 +102,6 @@ export const en = {
   'transfers.copyPath': 'Copy path',
   'transfers.copied': 'Copied {path}',
   'transfers.forget': 'Remove from the list',
-  'transfers.disconnected': 'connection to the server lost',
   'transfers.someFailed': '{n} of {total} files failed, {name} first: {error}',
   'transfers.underSecond': 'under 1 s',
   'transfers.seconds': '{n} s',
@@ -204,6 +204,7 @@ export const en = {
 
   'notify.blocked': '{who} needs your input',
   'notify.done': '{who} finished',
+  'notify.anAgent': 'An agent',
 
   'status.working': 'Working',
   'status.blocked': 'Needs input',
@@ -231,10 +232,10 @@ export const en = {
   'machine.targetUpdated': 'Updated SSH host for {machine}.',
   'machine.replaceFailed': 'Could not update {machine}: {detail}',
   'machine.orderFailed': 'Could not reorder the machines: {detail}',
-  'machine.labelTaken': 'another machine has this name.',
-  'machine.exists': 'the machine is there already.',
-  'machine.invalid': 'the name was refused: up to 64 characters without control characters.',
-  'machine.invalidTarget':
+  'machine.error.label_taken': 'another machine has this name.',
+  'machine.error.machine_exists': 'the machine is there already.',
+  'machine.error.invalid': 'the name was refused: up to 64 characters without control characters.',
+  'machine.error.invalid_target':
     'the ssh target was refused: it must not start with “-” nor hold whitespace, control characters or any of ! " $ & \' ( ) * ; < > ? \\ ` { | }.',
   'machine.code.invalid_target':
     'Its ssh target is refused (it starts with “-” or holds whitespace, control characters or shell characters such as $ ; |), so it is never connected. Rename or remove it, or correct the target in the machines file and restart.',
@@ -248,10 +249,10 @@ export const en = {
     'The machine build for musl needs libstdc++ and libgcc on this machine. On Alpine: apk add libstdc++ libgcc.',
   'machine.failure.build_unavailable':
     'The machine build could not be had: the machine could not download it from the release, and this computer has it neither in its machine build directory (--agent-dir) nor in its cache, nor could download it. Put the release’s machine build for this machine into that directory, or let this computer or the machine reach the release.',
-  'machine.gone': 'the machine is no longer there.',
-  'machine.localOnly': 'the local machine cannot be changed this way.',
-  'machine.notSaved': 'the machines file could not be saved.',
-  'machine.changedOnDisk': 'the machines file was changed on disk; restart the hub to use it.',
+  'machine.error.unknown': 'the machine is no longer there.',
+  'machine.error.local': 'the local machine cannot be changed this way.',
+  'machine.error.save': 'the machines file could not be saved.',
+  'machine.error.machines_changed': 'the machines file was changed on disk; restart the hub to use it.',
   'machine.notSavedBecause': 'the machines file could not be saved ({detail}).',
   'machine.addFailed': 'Could not add {machine}: {detail}',
   'command.app.keyboardShortcuts': 'Keyboard Shortcuts',
@@ -1215,11 +1216,21 @@ export const en = {
   'hubs.pair.submit': 'Pair over SSH',
   'hubs.pair.submitting': 'Pairing…',
   'hubs.pairPending': 'Pairing request {id} submitted. Ask a Hub administrator to approve it in Settings › Paired Devices.',
-  'hubs.pairError.invalid_target': 'Enter a valid SSH target.',
-  'hubs.pairError.ssh_failed': 'SSH pairing failed.',
+  // The desktop shell's pairing codes (desktop/src/hubs.ts pairSsh) and the
+  // remote command's (backend/hosts/bun/remote-cli.ts).
   'hubs.pairError.key_mismatch': 'This Hub returned a different public key than the pinned key.',
-  'hubs.pairError.pair_request_failed': 'Could not submit pairing request.',
-  'hubs.pairError.unsupported': 'Pairing is not supported in this window.',
+  'hubs.pairError.pair_failed': 'SSH pairing failed; see what ssh said below.',
+  'hubs.pairError.ssh_unavailable': 'ssh could not be started on this computer.',
+  'hubs.pairError.invalid_pubkey': 'The Hub public key is not valid.',
+  'hubs.pairError.restricted_ssh_requires_pubkey':
+    'This SSH key only lets the app dial the Hub: enter the Hub’s public key to send a pairing request.',
+  'hubs.pairError.invalid_pair_reply': 'The Hub’s answer to the pairing was not understood.',
+  'hubs.pairError.save_failed': 'The paired Hub could not be saved on this computer.',
+  'hubs.pairError.already_paired': 'This Hub is paired already.',
+  'hubs.pairError.unsupported_platform': 'The remote computer’s system cannot run the Hub.',
+  'hubs.pairError.invalid_args': 'The pairing command was refused as malformed.',
+  'hubs.pairError.invalid_instance': 'The instance name is not valid.',
+  'hubs.pairError.invalid_env': 'The remote command’s environment is not valid.',
   'hubs.banner.connectingTitle': 'Connecting to {name}…',
   'hubs.banner.connectingDetail': 'Establishing an encrypted session to the remote Hub.',
   'hubs.banner.pairingTitle': 'Waiting for approval on {name}',
@@ -1267,6 +1278,7 @@ export const en = {
   ...collabEn,
   ...aiProvidersEn,
   ...conversationEn,
+  ...errorsEn,
 } as const;
 
 export type MessageKey = keyof typeof en;

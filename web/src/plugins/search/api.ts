@@ -1,6 +1,6 @@
 // Project Search's request to the hub (backend/features/search): a search
 // of the files below a directory of a machine.
-import { answer, failureOf, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
+import { answer, ApiError, failureOf, jsonInit, makeErrorText, request } from '../../lib/api';
 
 /** What a search looks for (the agent's search.Params). */
 export interface SearchParams {
@@ -44,24 +44,22 @@ export interface SearchResult {
   reason?: string;
 }
 
-export class SearchError extends PluginError {
-  constructor(code: string, message: string) {
-    super(code, message);
+export class SearchError extends ApiError {
+  constructor(code: string, message: string, detail?: string) {
+    super(code, message, 0, detail);
     this.name = 'SearchError';
   }
 }
 
-/** A failure as the user reads it; a refused regular expression says
- * why. */
-export const errorText = makeErrorText(SearchError, 'search.error', {
-  detail: (e, text) => (e.code === 'bad_regex' && e.message ? `${text} ${e.message.replace(/^bad_regex: /, '')}` : text),
-});
+/** A failure as the user reads it; a refused regular expression says why
+ * (the failure's detail: the engine's or ripgrep's words). */
+export const errorText = makeErrorText(SearchError, 'search.error');
 
 /** Runs a search on machine m; signal cancels it (the machine stops it). */
 export async function search(m: string, p: SearchParams, signal?: AbortSignal): Promise<SearchResult> {
-  const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/search/search`, { ...jsonInit('POST', p), signal });
+  const r = await request(`/api/m/${encodeURIComponent(m)}/p/search/search`, { ...jsonInit('POST', p), signal });
   return answer<SearchResult>(
     r,
-    failureOf((code, message) => new SearchError(code, message)),
+    failureOf((code, message, _status, detail) => new SearchError(code, message, detail)),
   );
 }

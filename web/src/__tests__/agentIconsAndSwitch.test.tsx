@@ -8,7 +8,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentIcon } from '../components/AgentIcon';
 import { TerminalTabAgentIcon } from '../components/terminalPreview/TerminalTabAgentIcon';
-import { previewKey, useTerminalPreviewState } from '../components/terminalPreview/state';
+import { CurtainMode, previewKey, useTerminalPreviewState } from '../components/terminalPreview/state';
 import { confirmDialog } from '../dialog';
 import { activeChatTarget, EXIT_COMMAND, switchActiveCliToChat } from '../plugins/agents/switchToChat';
 import { ChatHeader } from '../plugins/chat/ChatHeader';
@@ -275,9 +275,9 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
       'Claude Code shows a list or dialog in the terminal, and Enter would pick its selected option. Answer or close it there, then try again.',
     );
     expect(toast.action?.label).toBe('Show Terminal');
-    useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
     toast.action!.run();
-    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Cli);
   });
 
   it('types nothing more once the agent left the foreground, and imports once the machine reports it gone', async () => {

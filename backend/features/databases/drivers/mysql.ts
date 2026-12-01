@@ -18,7 +18,9 @@ import {
 import {
   ambiguousRowFail,
   ConflictFail,
+  engineFail,
   normalizeRow,
+  QueryFailCode,
   sanitizeDbError,
   type DbColumn,
   type DbConnectionSummary,
@@ -64,17 +66,23 @@ interface MysqlTableMeta {
   primaryKeys: string[];
 }
 
+/** A failure as the hub answers it: the engine's own errors with their
+ * message as detail too (EngineFail), the driver's Fails as they are. */
 function mapMysqlError(e: unknown): Fail {
-  if (e instanceof Fail) return e;
+  return e instanceof Fail ? e : engineFail(mysqlFailure(e));
+}
+
+/** The failure of an error of the engine's, its message sanitized. */
+function mysqlFailure(e: unknown): Fail {
   const code = (e as { code?: string })?.code;
   const msg = sanitizeDbError(e);
   if (code === 'ER_ACCESS_DENIED_ERROR' || code === 'ER_DBACCESS_DENIED_ERROR') return new Fail('auth_failed', 401, msg);
   if (code === 'ER_TABLEACCESS_DENIED_ERROR' || code === 'ER_COLUMNACCESS_DENIED_ERROR') return new Fail('denied', 403, msg);
   if (code === 'ER_DUP_ENTRY' || code === 'ER_NO_REFERENCED_ROW_2' || code === 'ER_ROW_IS_REFERENCED_2') {
-    return new Fail('constraint', 409, msg);
+    return new Fail(QueryFailCode.Constraint, 409, msg);
   }
   if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND') return new Fail('connect_failed', 502, msg);
-  return new Fail('query_failed', 400, msg);
+  return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 
 export class MysqlDriver implements DbDriver {

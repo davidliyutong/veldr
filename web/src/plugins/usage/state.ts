@@ -8,7 +8,7 @@ import { loadPref, savePref } from '../../state/store';
 import { dispatchNotification } from '../../notify';
 import { settingValue } from '../../settings';
 import { storage } from '../../brand';
-import { failureCode, jsonBody } from '../../lib/pluginApi';
+import { apiFailure, ApiError, ClientCode, failureCode, jsonBody, jsonInit } from '../../lib/api';
 import { alertText, type CostReport, type SessionUsage, type UsageAlert, type UsageSnapshot } from './model';
 
 /** The panel shows the overview or one service (its id). */
@@ -201,7 +201,7 @@ export async function refreshNow(): Promise<string | undefined> {
     if (r.ok) return undefined;
     return failureCode(r, await jsonBody(r));
   } catch {
-    return 'network';
+    return ClientCode.Network;
   }
 }
 
@@ -239,7 +239,7 @@ export async function fetchCost(): Promise<void> {
       useUsage.setState({ cost: { ...cur, generatedAt: Math.floor(Date.now() / 1000) }, costLoading: false });
       return;
     }
-    if (!r.ok) throw new Error(`http_${r.status}`);
+    if (!r.ok) throw apiFailure(r, await jsonBody(r));
     const etag = r.headers?.get('ETag') ?? undefined;
     const cost = (await r.json()) as CostReport;
     if (seq !== costSeq || ac.signal.aborted) return;
@@ -248,7 +248,7 @@ export async function fetchCost(): Promise<void> {
     useUsage.setState({ cost, costLoading: false });
   } catch (e) {
     if (seq !== costSeq || ac.signal.aborted) return;
-    useUsage.setState({ costLoading: false, costError: e instanceof Error ? e.message : 'failed' });
+    useUsage.setState({ costLoading: false, costError: e instanceof ApiError ? e.code : ClientCode.Network });
   } finally {
     if (costAbort === ac) costAbort = undefined;
   }
@@ -258,14 +258,10 @@ export async function fetchCost(): Promise<void> {
  * code when it fails. */
 export async function setDeepseekKey(m: string, key: string): Promise<string | undefined> {
   try {
-    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/deepseek-key`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key }),
-    });
+    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/deepseek-key`, jsonInit('PUT', { key }));
     if (r.ok) return undefined;
     return failureCode(r, await jsonBody(r));
   } catch {
-    return 'network';
+    return ClientCode.Network;
   }
 }

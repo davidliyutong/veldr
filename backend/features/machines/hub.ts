@@ -46,7 +46,8 @@ const newMachineID = () => randomBytes(8).toString('hex');
 const saving = <T>(fn: () => T): T => {
   const fail = (e: unknown): never => {
     if (e instanceof Fail) throw e;
-    throw new Fail('save', 500, (e as Error).message);
+    // The system's reason, which the dialog shows (it names the user's file).
+    throw new Fail('save', 500, (e as Error).message, { detail: (e as Error).message });
   };
   try {
     const r = fn();

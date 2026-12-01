@@ -6,6 +6,7 @@
 import { useEffect, useState } from 'react';
 import { Globe, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { CorePageProps } from '../../components/settings/pages';
+import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
 import {
   deleteProfileWithFlow,
@@ -61,7 +62,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
       await saveWebApps({ version: WEBAPPS_VERSION, apps: nextApps, profiles: nextProfiles });
       return true;
     } catch (e) {
-      setError(t('browser.webApps.saveFailed', { error: e instanceof Error ? e.message : String(e) }));
+      setError(t('browser.webApps.saveFailed', { error: errorText(e) }));
       return false;
     } finally {
       setSaving(false);
@@ -106,7 +107,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
     try {
       await deleteProfileWithFlow(profileId);
     } catch (e) {
-      setError(t('browser.webApps.saveFailed', { error: e instanceof Error ? e.message : String(e) }));
+      setError(t('browser.webApps.saveFailed', { error: errorText(e) }));
     } finally {
       setSaving(false);
     }
@@ -159,7 +160,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
       <p className="muted webapps-settings-desc">{t('browser.webApps.settingsDesc')}</p>
 
       {error && (
-        <div className="forwards-error" role="alert" data-testid="webapps-settings-error">
+        <div className="callout error" role="alert" data-testid="webapps-settings-error">
           {error}
         </div>
       )}

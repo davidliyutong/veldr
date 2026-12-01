@@ -276,7 +276,7 @@ export function notifyAgent(m: string, ev: AgentStatusEvent, sound: boolean) {
   if (ev.agent_status === 'blocked' && key && !firstBlocked(key, Date.now())) return;
   // Where the agent is: its machine, workspace and tab.
   const label = [s.machines[m]?.label ?? m, pane && terminalPlace(m, pane)].filter(Boolean).join(' · ');
-  const who = ev.display_agent || ev.agent || 'agent';
+  const who = ev.display_agent || ev.agent || t('notify.anAgent');
   const title = t(ev.agent_status === 'blocked' ? 'notify.blocked' : 'notify.done', { who });
   const visible = isPageVisible();
   const prefs = getPrefs();

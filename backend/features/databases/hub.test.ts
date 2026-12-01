@@ -160,6 +160,21 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
     });
     expect(insRes.status).toBe(201);
 
+    // The database's own failures of the user's change and query carry its
+    // message as detail; others carry none.
+    const dupRes = await h.request('POST', `/api/p/databases/connections/${created.id}/rows`, {
+      origin: ORIGIN,
+      body: JSON.stringify({ table: 'users', values: { id: 3, name: 'Carol again' } }),
+    });
+    expect(dupRes.status).toBe(409);
+    const dup = await body(dupRes);
+    expect(dup.error).toBe('constraint');
+    expect(dup.detail).toContain('UNIQUE constraint failed');
+    const badColumn = encodeURIComponent(JSON.stringify([{ column: 'nope', op: 'eq', value: 1 }]));
+    const badRes = await h.request('GET', `/api/p/databases/connections/${created.id}/rows?table=users&filters=${badColumn}`);
+    expect(badRes.status).toBeGreaterThanOrEqual(400);
+    expect((await body(badRes)).detail).toBeUndefined();
+
     // Optimistic conflict on PATCH.
     const conflictRes = await h.request('PATCH', `/api/p/databases/connections/${created.id}/rows`, {
       origin: ORIGIN,
@@ -302,6 +317,17 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
         body: JSON.stringify({ path: dbPath, table: 'kv', values: { k: 'b', v: '2' }, allowWrite: true }),
       });
       expect(wrRes.status).toBe(201);
+
+      // A constraint's refusal carries the database's message as detail
+      // across the agent boundary, without the agent's code prefix.
+      const dupRes = await h.request('POST', '/api/m/box/p/databases/sqlite/rows', {
+        origin: ORIGIN,
+        body: JSON.stringify({ path: dbPath, table: 'kv', values: { k: 'b', v: '3' }, allowWrite: true }),
+      });
+      expect(dupRes.status).toBe(409);
+      const dup = await body(dupRes);
+      expect(dup.error).toBe('constraint');
+      expect(dup.detail).toStartWith('UNIQUE constraint failed');
 
       // Stale PATCH returns 409 conflict with fresh current row across agent boundary.
       const confRes = await h.request('PATCH', '/api/m/box/p/databases/sqlite/rows', {

@@ -9,11 +9,20 @@
 // - Auto-slide-up to cli when detected agent enters `blocked`
 // - Strict ambiguity rule (never fetches/renders transcript on ambiguous/guess)
 // - Rich Conversation rendering with clean image placeholder blocks (no <img>)
+// - The pull pill and the bottom handle riding the curtain's edge, one of them
+//   always there; Switch Agent Preview Layout (agents.preview.cycle)
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APP_SLUG, storage } from '../brand';
-import { TerminalPreviewCurtain } from '../components/terminalPreview/TerminalPreviewCurtain';
+import { FRACTION_VAR, TerminalPreviewCurtain } from '../components/terminalPreview/TerminalPreviewCurtain';
+import { DragClass } from '../drag';
+import { cyclePreview, PREVIEW_CYCLE_COMMAND } from '../components/terminalPreview/cycle';
+import { agentsPlugin } from '../plugins/agents';
+import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
+import { definePlugins } from '../plugins/registry';
+import { useKeys } from '../keybindings';
+import { commandEnabled, runCommand } from '../keymap';
 import {
   BRACKETED_PASTE_END,
   BRACKETED_PASTE_START,
@@ -23,7 +32,9 @@ import {
 } from '../components/terminalPreview/sendToTerminal';
 import { animateSpring, prefersReducedMotion, resolveSnapTarget } from '../components/terminalPreview/spring';
 import {
+  CurtainMode,
   TERMINAL_PREVIEW_STORAGE_KEY,
+  nextMode,
   previewKey,
   reloadTerminalPreviewState,
   useTerminalPreviewState,
@@ -132,12 +143,13 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
 
   it('persists curtain mode & split ratio in localStorage only (never mutates layout)', () => {
     const beforeLayout = JSON.stringify(terms.layout('m'));
-    useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);
     useTerminalPreviewState.getState().setSplitRatio('m', 't1', 0.62);
 
     const raw = storage.get(TERMINAL_PREVIEW_STORAGE_KEY);
     expect(raw).toBeTruthy();
     const parsed = JSON.parse(raw!);
+    // The stored values are the modes' (CurtainMode), which a release keeps.
     expect(parsed[previewKey('m', 't1')]).toMatchObject({ mode: 'split', splitRatio: 0.62 });
 
     // Layout document on hub is completely untouched.
@@ -147,19 +159,19 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     useTerminalPreviewState.setState({ panes: {} });
     reloadTerminalPreviewState();
     expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]).toMatchObject({
-      mode: 'split',
+      mode: CurtainMode.Split,
       splitRatio: 0.62,
     });
   });
 
   it('snaps magnetically at top/bottom edges and immediately when prefers-reduced-motion is set', () => {
-    expect(resolveSnapTarget(0.08, 0)).toEqual({ mode: 'cli', targetFraction: 0 });
-    expect(resolveSnapTarget(0.9, 0)).toEqual({ mode: 'fullscreen', targetFraction: 1 });
-    expect(resolveSnapTarget(0.45, 0)).toEqual({ mode: 'split', targetFraction: 0.45, splitRatio: 0.45 });
+    expect(resolveSnapTarget(0.08, 0)).toEqual({ mode: CurtainMode.Cli, targetFraction: 0 });
+    expect(resolveSnapTarget(0.9, 0)).toEqual({ mode: CurtainMode.Fullscreen, targetFraction: 1 });
+    expect(resolveSnapTarget(0.45, 0)).toEqual({ mode: CurtainMode.Split, targetFraction: 0.45, splitRatio: 0.45 });
     // Fast downward flick expands; fast upward flick collapses.
-    expect(resolveSnapTarget(0.3, 2.0).mode).toBe('split');
-    expect(resolveSnapTarget(0.7, 2.0).mode).toBe('fullscreen');
-    expect(resolveSnapTarget(0.4, -2.0).mode).toBe('cli');
+    expect(resolveSnapTarget(0.3, 2.0).mode).toBe(CurtainMode.Split);
+    expect(resolveSnapTarget(0.7, 2.0).mode).toBe(CurtainMode.Fullscreen);
+    expect(resolveSnapTarget(0.4, -2.0).mode).toBe(CurtainMode.Cli);
 
     // With prefers-reduced-motion: reduce, animateSpring jumps directly without rAF.
     mockReducedMotion(true);
@@ -179,6 +191,60 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     expect(completed).toBe(true);
     expect(rafSpy).not.toHaveBeenCalled();
     rafSpy.mockRestore();
+  });
+
+  it('springs from the first frame without a bounce, and hands its speed on when interrupted', () => {
+    mockReducedMotion(false);
+    const frames = new Map<number, FrameRequestCallback>();
+    let ids = 0;
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      frames.set(++ids, cb);
+      return ids;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+    let at = 5000;
+    /** n frames, 16 ms apart. */
+    const run = (n: number) => {
+      for (let i = 0; i < n && frames.size; i++) {
+        const [id, cb] = frames.entries().next().value!;
+        frames.delete(id);
+        cb((at += 16));
+      }
+    };
+    try {
+      const values: Array<[number, number]> = [];
+      let done = false;
+      animateSpring({ from: 0, to: 0.5, onUpdate: (v, vel) => values.push([v, vel]), onComplete: () => (done = true) });
+      // The first frame moves it already.
+      run(1);
+      expect(values[0][0]).toBeGreaterThan(0);
+      run(100);
+      expect(done).toBe(true);
+      // Critically damped: never back, never past the target, ending on it, still.
+      const vs = values.map(([v]) => v);
+      for (let i = 1; i < vs.length; i++) expect(vs[i]).toBeGreaterThanOrEqual(vs[i - 1]);
+      expect(Math.max(...vs)).toBeLessThanOrEqual(0.5);
+      expect(values[values.length - 1]).toEqual([0.5, 0]);
+      expect(values.length * 16).toBeLessThan(600);
+
+      // Interrupted on its way down: the next spring, up, goes on down a little
+      // before it turns, with no kink.
+      values.length = 0;
+      const cancel = animateSpring({ from: 0, to: 1, onUpdate: (v, vel) => values.push([v, vel]) });
+      run(5);
+      cancel();
+      const [pos, vel] = values[values.length - 1];
+      expect(vel).toBeGreaterThan(0);
+      const next: number[] = [];
+      animateSpring({ from: pos, to: 0, velocity: vel, onUpdate: (v) => next.push(v) });
+      run(1);
+      expect(next[0]).toBeGreaterThan(pos);
+      run(100);
+      expect(next[next.length - 1]).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      mockReducedMotion(true);
+    }
   });
 
   it('sendToTerminal wraps text in bracketed paste, strips embedded markers, waits 250ms, and sends Enter', async () => {
@@ -352,18 +418,18 @@ describe('TerminalPreviewCurtain component behavior', () => {
     });
 
     // Starts in cli mode with top pull-down pill and ZERO tail fetches.
-    expect(host.querySelector('.tp-layer')?.getAttribute('data-curtain-mode')).toBe('cli');
+    expect(host.querySelector('.tp-layer')?.getAttribute('data-curtain-mode')).toBe(CurtainMode.Cli);
     expect(host.querySelector('.tp-pull-pill')).not.toBeNull();
     expect(fetchTail).not.toHaveBeenCalled();
 
     // Switch to split mode -> fetches transcript and preserves focus in underlying terminal!
     focusMock.mockClear();
     await act(async () => {
-      useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+      useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);
     });
     for (let i = 0; i < 4; i++) await act(settle);
 
-    expect(host.querySelector('.tp-curtain')?.getAttribute('data-curtain-mode')).toBe('split');
+    expect(host.querySelector('.tp-curtain')?.getAttribute('data-curtain-mode')).toBe(CurtainMode.Split);
     expect(focusMock).toHaveBeenCalled();
     expect(fetchTail).toHaveBeenCalledTimes(2); // initial ~0~b + live poll
     expect(host.textContent).toContain('Inspect screenshot');
@@ -376,7 +442,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
 
     // Switch to fullscreen -> shows bottom "Send to terminal" bar!
     await act(async () => {
-      useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+      useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
     });
     expect(host.querySelector('[data-send-bar="true"]')).not.toBeNull();
 
@@ -414,7 +480,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
         };
       return new Promise<never>(() => {});
     });
-    useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
     await act(async () => {
       root.render(
         createElement(TerminalPreviewCurtain, {
@@ -454,10 +520,10 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(host.querySelector('.tp-send-error')?.textContent).toContain('OpenCode shows a list or dialog in the terminal');
     expect(input().value).toBe('ship it');
     await act(async () => host.querySelector<HTMLButtonElement>('.tp-send-error-action')!.click());
-    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Cli);
 
     screen = '';
-    await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen'));
+    await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen));
     for (let i = 0; i < 2; i++) await act(settle);
     await send();
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
@@ -475,15 +541,24 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(input().value).toBe('');
   });
 
-  // The pill gives way to the curtain as soon as it is pressed: the rest of
-  // the press is followed on the window, never on the pill.
-  describe('pull pill', () => {
+  // The pull pill and the curtain's bottom handle ride the curtain's edge:
+  // what was pressed stays under the pointer (the rest of the press is
+  // followed on the window), and one of them is always there to take hold
+  // of, whatever the form and while it changes.
+  describe('pull pill and handle', () => {
     const LAYER_H = 400;
     const pointer = (type: string, clientY: number) =>
       new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 7, clientY });
-    const mode = () => useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode ?? 'cli';
+    const mode = () => useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode ?? CurtainMode.Cli;
+    const pill = () => host.querySelector<HTMLElement>('.tp-pull-pill');
+    const pillShown = () => pill()?.getAttribute('data-shown') === 'true';
+    const handle = () => host.querySelector<HTMLElement>('.tp-curtain .tp-handle');
+    /** The fraction of the pane the curtain covers (FRACTION_VAR), on the layer. */
+    const fraction = () => Number(host.querySelector<HTMLElement>('.tp-layer')!.style.getPropertyValue(FRACTION_VAR));
+    /** Something to take hold of: the pill shown, or the open curtain's handle. */
+    const holdable = () => pillShown() || !!handle();
 
-    async function renderPressed(y = 10) {
+    async function render() {
       const fetchTail = vi.fn(() => new Promise<never>(() => {}));
       vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
         const h = this.classList.contains('tp-layer') ? LAYER_H : 0;
@@ -494,41 +569,66 @@ describe('TerminalPreviewCurtain component behavior', () => {
           createElement(TerminalPreviewCurtain, { m: 'm', terminal: 't1', focused: true, shown: true, sourceOptions: { fetchTail } }),
         );
       });
-      const pill = host.querySelector('.tp-pull-pill')!;
-      expect(pill).not.toBeNull();
+    }
+
+    async function renderPressed(y = 10) {
+      await render();
+      expect(pillShown()).toBe(true);
       await act(async () => {
-        pill.dispatchEvent(pointer('pointerdown', y));
+        pill()!.dispatchEvent(pointer('pointerdown', y));
       });
-      // Pressed: the pill is gone, the curtain follows the pointer.
-      expect(host.querySelector('.tp-pull-pill')).toBeNull();
-      expect(host.querySelector('.tp-curtain')).not.toBeNull();
+      // Pressed: the pill stays where it was, under the pointer; the curtain
+      // comes with the first move.
+      expect(pillShown()).toBe(true);
+      expect(pill()!.getAttribute('aria-hidden')).toBeNull();
+      expect(host.querySelector('.tp-curtain')).toBeNull();
     }
 
     afterEach(() => vi.restoreAllMocks());
 
-    it('opens the split curtain on a click', async () => {
+    it('opens the split curtain on a click, the handle taking over from the pill', async () => {
       await renderPressed();
       await act(async () => {
         window.dispatchEvent(pointer('pointerup', 11));
       });
-      expect(mode()).toBe('split');
+      expect(mode()).toBe(CurtainMode.Split);
       const curtain = host.querySelector('.tp-curtain');
-      expect(curtain?.getAttribute('data-curtain-mode')).toBe('split');
+      expect(curtain?.getAttribute('data-curtain-mode')).toBe(CurtainMode.Split);
       // Its wheel and clicks are its own, not the terminal's (vt/pane.ts).
       expect(curtain?.hasAttribute('data-term-overlay')).toBe(true);
+      expect(fraction()).toBe(0.5);
+      // The pill slipped under the edge, into the curtain's handle.
+      expect(handle()).not.toBeNull();
+      expect(pillShown()).toBe(false);
+      expect(pill()!.getAttribute('aria-hidden')).toBe('true');
     });
 
     it('follows a drag and snaps where it is let go', async () => {
+      // A frame between events.
+      let now = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => (now += 16));
       await renderPressed(10);
       await act(async () => {
         window.dispatchEvent(pointer('pointermove', 10 + 0.5 * LAYER_H));
       });
-      expect(host.querySelector<HTMLElement>('.tp-curtain')!.style.height).toBe('50%');
+      expect(fraction()).toBe(0.5);
+      expect(document.body.classList.contains(DragClass.ResizingRow)).toBe(true);
+      // Far enough to open on a release: the handle at the edge, under the pointer.
+      expect(handle()?.getAttribute('data-dragging')).toBe('true');
+      expect(pillShown()).toBe(false);
+      // Back near the top, where a release folds it: the pill again.
+      await act(async () => {
+        window.dispatchEvent(pointer('pointermove', 10 + 0.05 * LAYER_H));
+      });
+      expect(pillShown()).toBe(true);
+      expect(holdable()).toBe(true);
       await act(async () => {
         window.dispatchEvent(pointer('pointermove', 10 + 0.95 * LAYER_H));
         window.dispatchEvent(pointer('pointerup', 10 + 0.95 * LAYER_H));
       });
-      expect(mode()).toBe('fullscreen');
+      expect(mode()).toBe(CurtainMode.Fullscreen);
+      expect(fraction()).toBe(1);
+      expect(document.body.classList.contains(DragClass.ResizingRow)).toBe(false);
     });
 
     it('comes back when the press is cancelled', async () => {
@@ -536,20 +636,62 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await act(async () => {
         window.dispatchEvent(pointer('pointercancel', 10));
       });
-      expect(mode()).toBe('cli');
-      expect(host.querySelector('.tp-pull-pill')).not.toBeNull();
+      expect(mode()).toBe(CurtainMode.Cli);
+      expect(pillShown()).toBe(true);
       expect(host.querySelector('.tp-curtain')).toBeNull();
       // Its listeners are gone with the press: a later release changes nothing.
       await act(async () => {
         window.dispatchEvent(pointer('pointerup', 10));
       });
-      expect(mode()).toBe('cli');
+      expect(mode()).toBe(CurtainMode.Cli);
+    });
+
+    it('leaves something to take hold of in every form, and folds from the handle', async () => {
+      await render();
+      for (const m of [CurtainMode.Split, CurtainMode.Fullscreen, CurtainMode.Cli, CurtainMode.Fullscreen, CurtainMode.Split] as const) {
+        await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', m));
+        expect(holdable(), m).toBe(true);
+        // Exactly one: the pill while folded, the handle while open.
+        expect(pillShown(), m).toBe(m === CurtainMode.Cli);
+        expect(!!handle(), m).toBe(m !== CurtainMode.Cli);
+      }
+      // Split at half the pane: the handle dragged up to the top folds it.
+      await act(async () => {
+        handle()!.dispatchEvent(pointer('pointerdown', 0.5 * LAYER_H - 6));
+      });
+      await act(async () => {
+        window.dispatchEvent(pointer('pointermove', 0.02 * LAYER_H));
+      });
+      expect(pillShown()).toBe(true);
+      expect(holdable()).toBe(true);
+      await act(async () => {
+        window.dispatchEvent(pointer('pointerup', 0.02 * LAYER_H));
+      });
+      expect(mode()).toBe(CurtainMode.Cli);
+      expect(pillShown()).toBe(true);
+      expect(host.querySelector('.tp-curtain')).toBeNull();
+    });
+
+    it('takes no flick from a pointer held still before its release', async () => {
+      let now = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      await renderPressed(0);
+      // Fast enough for a flick (several panes a second)...
+      for (const f of [0.3, 0.45, 0.6]) {
+        now += 16;
+        await act(async () => window.dispatchEvent(pointer('pointermove', f * LAYER_H)));
+      }
+      // ...but held still a moment: split where it was, not full.
+      now += 200;
+      await act(async () => window.dispatchEvent(pointer('pointerup', 0.6 * LAYER_H)));
+      expect(mode()).toBe(CurtainMode.Split);
+      expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.splitRatio).toBe(0.6);
     });
   });
 
   it('auto-slides up to cli and focuses terminal when agent enters blocked state', async () => {
     const fetchTail = vi.fn(() => new Promise<never>(() => {}));
-    useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
 
     await act(async () => {
       root.render(
@@ -562,7 +704,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
         }),
       );
     });
-    expect(host.querySelector('.tp-curtain')?.getAttribute('data-curtain-mode')).toBe('fullscreen');
+    expect(host.querySelector('.tp-curtain')?.getAttribute('data-curtain-mode')).toBe(CurtainMode.Fullscreen);
     focusMock.mockClear();
 
     // Agent enters blocked state (waiting on CLI confirmation prompt).
@@ -576,7 +718,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await settle();
     });
 
-    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Cli);
     expect(host.querySelector('.tp-curtain')).toBeNull();
     expect(host.querySelector('[data-blocked-notice="true"]')).not.toBeNull();
     expect(focusMock).toHaveBeenCalled();
@@ -592,7 +734,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       agent_session_status: 'ambiguous',
     });
     await settle();
-    useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);
 
     await act(async () => {
       root.render(
@@ -627,7 +769,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
 
   it('auto-folds on blocked without stealing focus when tab is hidden (shown=false)', async () => {
     const fetchTail = vi.fn(() => new Promise<never>(() => {}));
-    useTerminalPreviewState.getState().setMode('m', 't1', 'split');
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);
 
     await act(async () => {
       root.render(
@@ -652,8 +794,71 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await settle();
     });
 
-    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe('cli');
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Cli);
     expect(focusMock).not.toHaveBeenCalled();
+  });
+
+  // Switch Agent Preview Layout (agents.preview.cycle; Cmd+Shift+V in the
+  // desktop app on macOS): CLI, Split, Full and back, the keyboard going
+  // with it, its key working from the Send to Terminal bar too.
+  describe('Switch Agent Preview Layout', () => {
+    const shownMode = () => host.querySelector('.tp-layer')?.getAttribute('data-curtain-mode');
+    const savedKeys = useKeys.getState();
+    afterEach(() => {
+      useKeys.setState(savedKeys);
+      definePlugins([]);
+    });
+
+    it('steps through the forms, the keyboard going with them', async () => {
+      expect(([CurtainMode.Cli, CurtainMode.Split, CurtainMode.Fullscreen] as const).map(nextMode)).toEqual([
+        CurtainMode.Split,
+        CurtainMode.Fullscreen,
+        CurtainMode.Cli,
+      ]);
+      const fetchTail = vi.fn(() => new Promise<never>(() => {}));
+      await act(async () =>
+        root.render(
+          createElement(TerminalPreviewCurtain, { m: 'm', terminal: 't1', focused: true, shown: true, sourceOptions: { fetchTail } }),
+        ),
+      );
+      focusMock.mockClear();
+      await act(async () => void cyclePreview('m', 't1'));
+      expect(shownMode()).toBe(CurtainMode.Split);
+      expect(focusMock).toHaveBeenCalled();
+      // Full: the terminal is out of sight, its Send to Terminal bar has the keyboard.
+      await act(async () => void cyclePreview('m', 't1'));
+      expect(shownMode()).toBe(CurtainMode.Fullscreen);
+      const input = host.querySelector<HTMLTextAreaElement>('.tp-send-input')!;
+      expect(document.activeElement).toBe(input);
+      // Its key there too (a field's keys are not the page's): back to the terminal.
+      useKeys.setState({ effective: [{ key: 'cmd+shift+v', command: PREVIEW_CYCLE_COMMAND, when: 'terminal' }] });
+      focusMock.mockClear();
+      const ev = new KeyboardEvent('keydown', { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      await act(async () => void input.dispatchEvent(ev));
+      expect(ev.defaultPrevented).toBe(true);
+      expect(shownMode()).toBe(CurtainMode.Cli);
+      expect(focusMock).toHaveBeenCalled();
+    });
+
+    it('is a command of the focused terminal with a curtain, and of none other', async () => {
+      definePlugins([agentsPlugin]);
+      const s = useStore.getState();
+      s.setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as never]);
+      s.selectMachine('m');
+      expect(commandEnabled(PREVIEW_CYCLE_COMMAND)).toBe(true);
+      runCommand(PREVIEW_CYCLE_COMMAND);
+      expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Split);
+      // Its agent gone: no curtain, nothing to switch.
+      await act(async () => {
+        hub.event('m', 'agent', 't1', { agent: null, agent_status: null, agent_session: null, agent_session_source: null });
+        await settle();
+      });
+      expect(commandEnabled(PREVIEW_CYCLE_COMMAND)).toBe(false);
+      runCommand(PREVIEW_CYCLE_COMMAND);
+      expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Split);
+      // Never taken from a browser pane's page (Cmd+Shift+V pastes without formatting there).
+      expect(collectBrowserShortcuts([{ key: 'cmd+shift+v', command: PREVIEW_CYCLE_COMMAND, when: 'terminal' }])).toEqual([]);
+    });
   });
 });
 

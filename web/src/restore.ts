@@ -26,7 +26,7 @@ import * as L from './term/layout';
 import { CORE_ENDED, isLive, type TerminalRecord } from './term/protocol';
 import { agentOf, agentSession } from './lib/machine';
 import { agentKind, isSessionId, resumeCommand } from './conversation/kinds';
-import { jsonBody } from './lib/pluginApi';
+import { jsonBody } from './lib/api';
 
 /** How long a terminal is without its agent before the layout forgets it:
  * longer than a machine takes to go down, during which its programs end

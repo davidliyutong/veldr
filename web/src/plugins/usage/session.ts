@@ -14,7 +14,7 @@
 // sessions are not priced (bad_request) not again.
 import { useEffect, useRef } from 'react';
 import type { AgentStatus } from '../../lib/machine';
-import { jsonBody } from '../../lib/pluginApi';
+import { jsonBody } from '../../lib/api';
 import { sessionUsageOf } from './model';
 import { useUsage, type SessionCode, type SessionEntry } from './state';
 

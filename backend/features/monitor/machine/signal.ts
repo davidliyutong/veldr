@@ -22,7 +22,7 @@ export function sendSignal(pid: number, name: string, self = process.pid): { ok:
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ESRCH') throw new Fail('not_found', 404, `process ${pid} not found`);
     if (code === 'EPERM') throw new Fail('permission_denied', 403, `permission denied signaling pid ${pid}`);
-    throw new Fail('signal_failed', 500, `signal ${sig} to ${pid}: ${(e as Error).message}`);
+    throw new Fail('signal_failed', 500, `signal ${sig} to ${pid}: ${(e as Error).message}`, { detail: (e as Error).message });
   }
   return { ok: true, pid, signal: sig };
 }

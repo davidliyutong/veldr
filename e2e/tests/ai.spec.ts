@@ -105,7 +105,10 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   await instance.fetch('PUT', '/api/settings', { key: 'purpose.ai.explain', value: 'local-llm/qwen2.5' });
   const unreachable = await instance.fetch('POST', '/api/p/ai/run', { task: 'explain', text: 'const x = 1;' });
   expect(unreachable.status).toBe(502);
-  expect(await unreachable.json()).toMatchObject({ error: 'upstream_unreachable', detail: { provider: 'local-llm', model: 'qwen2.5' } });
+  // Which entry and model (provider), and what the network said (detail: the host and its error code).
+  const said = (await unreachable.json()) as { error: string; provider: unknown; detail: string };
+  expect(said).toMatchObject({ error: 'upstream_unreachable', provider: { id: 'local-llm', model: 'qwen2.5' } });
+  expect(said.detail).toMatch(/^127\.0\.0\.1:9: \S/);
 
   // Removing the provider resets the purpose that used it.
   expect((await instance.fetch('DELETE', '/api/p/providers/local-llm')).status).toBe(200);

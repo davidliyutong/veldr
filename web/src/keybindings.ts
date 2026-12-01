@@ -9,7 +9,8 @@ import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
 import { canOperate } from './access';
 import { isDesktopHost } from './host';
-import { hasMessage, t } from './i18n';
+import { ApiError, ClientCode, codeText, jsonBody, jsonInit, request } from './lib/api';
+import { SETTINGS_ERRORS, settingsFailure } from './settings';
 
 export type When = 'terminal' | 'editor' | 'vscode' | 'dialog' | 'always';
 
@@ -119,20 +120,13 @@ export async function loadKeybindings(): Promise<boolean> {
 /** Replaces the user's rules; resolves to an error message, or undefined. */
 export async function saveUserRules(rules: UserRule[]): Promise<string | undefined> {
   try {
-    const r = await fetch('/api/keybindings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(rules),
-    });
-    const j = await r.json();
-    if (!r.ok) {
-      const code = `settings.error.${j.error}`;
-      return (hasMessage(code) ? t(code) : String(j.error)) + (j.detail ? `: ${j.detail}` : '');
-    }
-    applyKeybindings(j);
+    const r = await request('/api/keybindings', jsonInit('PUT', rules));
+    const j = await jsonBody(r);
+    if (!r.ok) return settingsFailure(r, j, () => true);
+    applyKeybindings(j as { user?: unknown });
     return undefined;
-  } catch {
-    return t('settings.error.network');
+  } catch (e) {
+    return codeText(e instanceof ApiError ? e.code : ClientCode.Network, SETTINGS_ERRORS);
   }
 }
 

@@ -12,6 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
+import { t } from '../i18n';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
@@ -97,7 +98,10 @@ describe('the panel', () => {
         requests.push({ p, signal: init?.signal ?? undefined });
         if (hold) await hold;
         if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
-        if (p.query === '(') return new Response(JSON.stringify({ error: 'bad_regex', message: 'bad_regex: missing )' }), { status: 400 });
+        if (p.query === '(')
+          return new Response(JSON.stringify({ error: 'bad_regex', message: 'bad_regex: missing )', detail: 'missing )' }), {
+            status: 400,
+          });
         return new Response(JSON.stringify({ ...result, dir: p.dir }));
       }
       return new Response('{}');
@@ -181,7 +185,8 @@ describe('the panel', () => {
     hold = undefined;
     setSearch({ query: '(' });
     await runSearch('a', '/d');
-    expect(useSearch.getState().error).toMatch(/regular expression.*missing \)/);
+    // The engine's words (the failure's detail) after the code's text.
+    expect(useSearch.getState().error).toBe(`${t('search.error.bad_regex')} — missing )`);
   });
 
   it('opens a line in the editor at its line and column without VS Code', async () => {

@@ -1,6 +1,6 @@
 // HTTP client for the whiteboard backend feature (/api/p/whiteboard/*).
-import { hasMessage, t } from '../../i18n';
-import { answer, failureCode, jsonInit, PluginError, type AnswerBody } from '../../lib/pluginApi';
+import { t } from '../../i18n';
+import { answer, type AnswerBody, ApiError, ClientCode, codeText, errorText, failureCode, jsonInit, makeErrorText } from '../../lib/api';
 import type { WhiteboardData } from './scene';
 
 export interface WorkspaceRef {
@@ -29,15 +29,22 @@ export interface WhiteboardChangeEvent {
   version?: number;
 }
 
-export class WhiteboardError extends PluginError {
-  readonly status: number;
+/** Codes of the whiteboard routes' failures the pane answers in its own way
+ * (backend/features/whiteboard). */
+export const WhiteboardCode = {
+  NotFound: 'not_found',
+  /** The board changed since the version a save was based on. */
+  VersionConflict: 'version_conflict',
+  PayloadTooLarge: 'payload_too_large',
+} as const;
+
+export class WhiteboardError extends ApiError {
   readonly currentVersion?: number;
   readonly updatedAt?: number;
 
   constructor(code: string, message: string, status = 0, currentVersion?: number, updatedAt?: number) {
-    super(code, message);
+    super(code, message, status);
     this.name = 'WhiteboardError';
-    this.status = status;
     this.currentVersion = currentVersion;
     this.updatedAt = updatedAt;
   }
@@ -47,7 +54,7 @@ function makeFailure(r: Response, j: AnswerBody): WhiteboardError {
   const code = failureCode(r, j);
   const currentVersion = typeof j.version === 'number' && Number.isInteger(j.version) ? j.version : undefined;
   const updatedAt = typeof j.updatedAt === 'number' && Number.isFinite(j.updatedAt) ? j.updatedAt : undefined;
-  return new WhiteboardError(code, j.message ?? r.statusText, r.status, currentVersion, updatedAt);
+  return new WhiteboardError(code, typeof j.message === 'string' ? j.message : r.statusText, r.status, currentVersion, updatedAt);
 }
 
 const isAbortError = (e: unknown, signal?: AbortSignal | null): boolean =>
@@ -59,7 +66,7 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
     r = await fetch(url, init);
   } catch (e) {
     if (isAbortError(e, init?.signal)) throw e;
-    throw new WhiteboardError('network', e instanceof Error ? e.message : String(e));
+    throw new WhiteboardError(ClientCode.Network, e instanceof Error ? e.message : String(e));
   }
   return answer<T>(r, makeFailure);
 }
@@ -112,16 +119,11 @@ export const whiteboardApi = {
   },
 };
 
-export function whiteboardErrorText(e: unknown): string {
-  if (e instanceof WhiteboardError) {
-    const key = `whiteboard.error.${e.code}`;
-    if (hasMessage(key)) {
-      return t(key, {
-        error: e.message || e.code,
-        version: e.currentVersion ?? '?',
-      });
-    }
-    return t('whiteboard.error.failed', { error: e.message || e.code });
-  }
-  return t('whiteboard.error.failed', { error: e instanceof Error ? e.message : String(e) });
-}
+/** A failure as the user reads it: the whiteboard's text of its code (a
+ * version conflict with the version now), else what failed in the
+ * request's words, by the code's common text. */
+export const whiteboardErrorText = makeErrorText(WhiteboardError, 'whiteboard.error', {
+  special: (e) =>
+    e.code === WhiteboardCode.VersionConflict ? t('whiteboard.error.version_conflict', { version: e.currentVersion ?? '?' }) : undefined,
+  fallback: (e) => t('whiteboard.error.failed', { error: e instanceof WhiteboardError ? codeText(e.code) : errorText(e) }),
+});

@@ -13,6 +13,7 @@ import {
   saveAsDialog,
   useDialog,
 } from '../dialog';
+import { ApiError } from '../lib/api';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 
@@ -85,17 +86,21 @@ describe('expandPath and folderProblem', () => {
     expect(expandPath('~/x/', '/home/u/')).toBe('/home/u/x');
     expect(expandPath('x/y', '/home/u')).toBe('/home/u/x/y');
     expect(expandPath('/opt/', '/home/u')).toBe('/opt');
-    expect(folderProblem(new Error('readdir /a: not a directory'))).toBe('file');
-    expect(folderProblem(new Error('open /a: no such file or directory'))).toBe('missing');
-    expect(folderProblem(new Error('open /root: permission denied'))).toBe('denied');
-    expect(folderProblem(new Error('Failed to fetch'))).toBeUndefined();
+    expect(folderProblem(new ApiError('not_dir', 'readdir /a: not a directory'))).toBe('file');
+    expect(folderProblem(new ApiError('not_found', 'open /a: no such file or directory'))).toBe('missing');
+    expect(folderProblem(new ApiError('denied', 'open /root: permission denied'))).toBe('denied');
+    expect(folderProblem(new ApiError('forbidden'))).toBe('denied');
+    // The code says it, never the message.
+    expect(folderProblem(new Error('open /a: no such file or directory'))).toBeUndefined();
+    expect(folderProblem(new ApiError('network', 'Failed to fetch'))).toBeUndefined();
   });
 });
 
 describe('workspace dialog', () => {
-  const folders: Record<string, string | Error> = {
+  // A folder's path, or the code of the hub's failure for it.
+  const folders: Record<string, string | { error: string }> = {
     '~/x': '/home/u/x',
-    '/home/u/file': new Error('readdir /home/u/file: not a directory'),
+    '/home/u/file': { error: 'not_dir' },
   };
   const mount = async () => {
     vi.useFakeTimers();
@@ -103,9 +108,9 @@ describe('workspace dialog', () => {
       'fetch',
       vi.fn(async (url: string) => {
         const path = new URLSearchParams(url.split('?')[1]).get('path')!;
-        const r = folders[path] ?? new Error(`open ${path}: no such file or directory`);
-        return r instanceof Error
-          ? { ok: false, statusText: 'x', json: async () => ({ error: r.message }) }
+        const r = folders[path] ?? { error: 'not_found' };
+        return typeof r !== 'string'
+          ? { ok: false, status: 404, statusText: 'x', json: async () => ({ ...r, message: `open ${path}: no such file or directory` }) }
           : { ok: true, json: async () => ({ dir: { name: 'x', path: r, is_dir: true, size: 0, mode: 0, mtime: 0 }, entries: [] }) };
       }),
     );
@@ -197,7 +202,12 @@ describe('save as dialog', () => {
         const f = folders[path];
         return f
           ? { ok: true, json: async () => ({ dir: { ...stat('x', true), path: f.path }, entries: f.entries }) }
-          : { ok: false, statusText: 'x', json: async () => ({ error: `open ${path}: no such file or directory` }) };
+          : {
+              ok: false,
+              status: 404,
+              statusText: 'x',
+              json: async () => ({ error: 'not_found', message: `open ${path}: no such file or directory` }),
+            };
       }),
     );
     const host = document.createElement('div');

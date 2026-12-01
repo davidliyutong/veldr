@@ -128,6 +128,28 @@ describe('runs of git', () => {
     expect(classify('merge', { out: Buffer.from('CONFLICT (content): a.txt'), err: Buffer.alloc(0) }).code).toBe('conflicts');
   });
 
+  // What git said is the failure's detail where the UI's text cannot say
+  // it: the refusal, the sign-in it could not do, the conflicts' lines.
+  test('a failed run keeps what git said as its detail', () => {
+    const said = (out: string, err: string) => classify('push', { out: Buffer.from(out), err: Buffer.from(err) });
+    const push = said('', ' ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs\n');
+    expect([push.code, push.message, push.detail]).toEqual([
+      'git_failed',
+      'git push: ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs',
+      '! [rejected] main -> main (fetch first) error: failed to push some refs',
+    ]);
+    const merge = said(
+      'Auto-merging a.txt\nCONFLICT (content): Merge conflict in a.txt\nCONFLICT (modify/delete): b.txt\n',
+      'Automatic merge failed',
+    );
+    expect(merge.detail).toBe('CONFLICT (content): Merge conflict in a.txt; CONFLICT (modify/delete): b.txt');
+    expect(said('', "fatal: Authentication failed for 'https://me:secret@example.com/r.git/'").detail).toBe(
+      "fatal: Authentication failed for 'https://[key]@example.com/r.git/'",
+    );
+    // A repository the UI already explains needs no words of git's.
+    expect(said('', 'fatal: not a git repository').detail).toBeUndefined();
+  });
+
   test('the environment points git nowhere else and asks for nothing; reads take no optional locks', () => {
     const base = {
       PATH: '/bin',

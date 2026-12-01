@@ -56,6 +56,8 @@
 - **Git**：不用 VS Code 也有 VS Code 的源代码管理和 Git Graph，作用于当前窗格所在的仓库，任何机器都可以：暂存所选范围、提交、分支、拉取和推送（[31](docs/features/31-git.md)）。
 - **系统监控与任务管理器**：每台机器的 CPU、内存、GPU、网络和磁盘，硬件温度与风扇转速，以及带确认的进程树（[34](docs/features/34-system-monitor.md)）。
 - **项目搜索**：搜索面板像 VS Code 的搜索视图一样，在任一机器上某个文件夹的文件中查找文本，支持区分大小写、全字匹配、正则表达式以及包含和排除的文件，点击即在匹配处打开；机器上有 ripgrep 时使用 ripgrep，否则使用自带的有限搜索（[41](docs/features/41-project-search.md)）。
+- **数据库查看器**：默认关闭的插件，可查看 PostgreSQL、MySQL 与 MongoDB 连接（密码加密保存在 hub 所在电脑上）以及任一机器上 SQLite 文件中的表和数据行，SQLite 文件在你开启编辑前保持只读；支持筛选、排序和分页，逐行编辑且不会覆盖期间发生的修改。
+  在编辑器中打开 SQLite 文件时，会根据文件头识别出数据库，点击一下即可在查看器中打开（[50](docs/features/50-database-viewer.md)）。
 - **变量库**：API 密钥用你的主口令加密，保存在 hub 所在电脑上，可按分组和可复用预设管理；各机器上的编程 agent 可通过 MCP 服务器按机器授权或经你用主口令、触控 ID、Windows Hello 或 WebAuthn 凭据批准后读取，也可在解锁时按需注入已关联工作区的新建终端与对话（[30](docs/features/30-variable-vault.md)）。
 - **AI 用量**：显示各机器上已登录的 AI 订阅还剩多少（Claude、Codex、Grok、Antigravity、Kimi Code、DeepSeek），支持按价值加权的多账号合并与提醒，按 API 价格折算本地日志的费用，并显示当前窗格里各编程智能体会话到目前为止的费用（[29](docs/features/29-ai-usage.md)）。
 - **AI 提供方**：在「设置 › AI」中统一管理应用调用模型的所有方式：OpenAI、Anthropic 以及任意 OpenAI 兼容端点（每种可添加多个，密钥保存在 hub 主机上且不再显示）、各机器上已登录的编程智能体和本地模型；各功能的用途（与各智能体的对话、AI 助手的每项任务）用同一个选择器选定提供方和模型，模型的显示与屏蔽在各处一致（[44](docs/features/44-ai-providers.md)）。

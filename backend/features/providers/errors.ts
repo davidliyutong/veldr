@@ -1,55 +1,43 @@
-// Failures of a provider, with what the user needs to fix them: the
-// entry, the model, the endpoint's HTTP status and its own error message,
-// cleaned of control characters and of anything that looks like a key.
-// The code is translated by the web UI (codes, not prose); the endpoint's
-// message is the endpoint's text, shown as it is beside the translation.
-import { Fail } from '#kernel/fail.ts';
+// Failures of a provider, with what the user needs to fix them: which
+// entry and model, the endpoint's HTTP status and its own error code
+// (provider), and the endpoint's own error message as the failure's detail
+// (shared/lib/fail.ts), cleaned of control characters and of anything that
+// looks like a key. The code is translated by the web UI (codes, not
+// prose); the endpoint's message is the endpoint's text, shown as it is
+// after the translation.
+import { Fail, type FailBody } from '#kernel/fail.ts';
+import { sanitize } from '#shared/lib/redact.ts';
 
-/** What an answer's detail carries. */
-export interface ProviderErrorDetail {
-  provider?: string;
+/** Which entry and model failed, and how the endpoint answered. */
+export interface ProviderInfo {
+  /** The registry entry's id. */
+  id?: string;
   model?: string;
   /** The endpoint's HTTP status. */
   status?: number;
   /** The endpoint's own error code or type. */
-  upstreamCode?: string;
-  /** The endpoint's message, or the network's error code. */
-  message?: string;
+  code?: string;
 }
 
 export class ProviderFail extends Fail {
-  readonly detail: ProviderErrorDetail;
+  readonly provider: ProviderInfo;
 
-  constructor(code: string, status: number, detail: ProviderErrorDetail = {}, message = code) {
-    super(code, status, message);
-    this.detail = detail;
+  /** A failure with code and status of the entry and model provider names;
+   * detail is what the endpoint (or the network) said. */
+  constructor(code: string, status: number, provider: ProviderInfo = {}, o: { message?: string; detail?: string } = {}) {
+    super(code, status, o.message ?? code, { detail: o.detail });
+    this.provider = provider;
   }
 
-  override body(): { error: string; message: string; detail: ProviderErrorDetail } {
-    return { ...super.body(), detail: this.detail };
+  override body(): FailBody & { provider: ProviderInfo } {
+    return { ...super.body(), provider: this.provider };
   }
 }
 
-/** The most of an error body read, and of its message kept. */
+/** The most of an error body read. */
 const MAX_ERROR_BODY = 16 << 10;
-const MAX_MESSAGE = 300;
-
-/** text without control characters, keys or bearer tokens, at most
- * MAX_MESSAGE characters. */
-export function sanitize(text: string, key?: string): string {
-  let s = text;
-  if (key && key.length >= 4) s = s.split(key).join('[key]');
-  s = s
-    .replace(/\b(sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, '[key]')
-    .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, '[key]')
-    .replace(/\bBearer\s+\S+/gi, 'Bearer [key]')
-    .replace(/\bx-(?:api|goog-api)-key:\s*\S+/gi, 'x-api-key: [key]')
-    .replace(/\b(key|api_key|apikey|token)=[^\s&]+/gi, '$1=[key]')
-    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return s.length > MAX_MESSAGE ? s.slice(0, MAX_MESSAGE - 1) + '…' : s;
-}
+/** The most of an endpoint's own error code kept. */
+const MAX_UPSTREAM_CODE = 64;
 
 /** The body's first bytes, as text. */
 async function readSome(res: Response, limit = MAX_ERROR_BODY): Promise<string> {
@@ -98,23 +86,24 @@ export function parseErrorBody(text: string): { code?: string; message?: string 
 /** The failure an endpoint's error answer is. */
 export async function upstreamFail(res: Response, o: { provider: string; model?: string; key?: string }): Promise<ProviderFail> {
   const parsed = parseErrorBody(await readSome(res));
-  const detail: ProviderErrorDetail = {
-    provider: o.provider,
+  const upstreamCode = parsed.code ? sanitize(parsed.code, { key: o.key, max: MAX_UPSTREAM_CODE }) : '';
+  const info: ProviderInfo = {
+    id: o.provider,
     ...(o.model ? { model: o.model } : {}),
     status: res.status,
-    ...(parsed.code ? { upstreamCode: sanitize(parsed.code, o.key).slice(0, 64) } : {}),
-    ...(parsed.message ? { message: sanitize(parsed.message, o.key) } : {}),
+    ...(upstreamCode ? { code: upstreamCode } : {}),
   };
+  const said = { message: `HTTP ${res.status}`, detail: parsed.message ? sanitize(parsed.message, { key: o.key }) : undefined };
   const quota = res.status === 402 || /insufficient_quota|quota|billing|credit/i.test(parsed.code ?? '');
-  if (res.status === 401 || res.status === 403) return new ProviderFail('auth_failed', 502, detail, `HTTP ${res.status}`);
-  if (quota) return new ProviderFail('quota_exceeded', 502, detail, `HTTP ${res.status}`);
-  if (res.status === 429 || res.status === 529) return new ProviderFail('rate_limited', 429, detail, `HTTP ${res.status}`);
-  if (res.status >= 500) return new ProviderFail('upstream_error', 502, detail, `HTTP ${res.status}`);
-  return new ProviderFail('upstream_rejected', 502, detail, `HTTP ${res.status}`);
+  if (res.status === 401 || res.status === 403) return new ProviderFail('auth_failed', 502, info, said);
+  if (quota) return new ProviderFail('quota_exceeded', 502, info, said);
+  if (res.status === 429 || res.status === 529) return new ProviderFail('rate_limited', 429, info, said);
+  if (res.status >= 500) return new ProviderFail('upstream_error', 502, info, said);
+  return new ProviderFail('upstream_rejected', 502, info, said);
 }
 
 /** The failure of a request that got no answer: the network's error code
- * (ECONNREFUSED, ENOTFOUND, a refused redirect) as the message. */
+ * (ECONNREFUSED, ENOTFOUND, a refused redirect) as the detail. */
 export function unreachable(e: unknown, o: { provider: string; model?: string; url: string }): ProviderFail {
   const err = e as { code?: unknown; cause?: { code?: unknown; message?: unknown }; message?: unknown };
   const code = [err.cause?.code, err.code].find((x) => typeof x === 'string') as string | undefined;
@@ -128,11 +117,13 @@ export function unreachable(e: unknown, o: { provider: string; model?: string; u
   return new ProviderFail(
     'upstream_unreachable',
     502,
-    { provider: o.provider, ...(o.model ? { model: o.model } : {}), message: sanitize(host ? `${host}: ${text}` : text) },
-    'unreachable',
+    { id: o.provider, ...(o.model ? { model: o.model } : {}) },
+    { message: 'unreachable', detail: host ? `${host}: ${text}` : text },
   );
 }
 
-/** An answer that is not what the API returns. */
-export const invalidResponse = (provider: string, model: string | undefined, why: string) =>
-  new ProviderFail('invalid_response', 502, { provider, ...(model ? { model } : {}), message: why }, why);
+/** An answer that is not what the API returns: why, for the log, and
+ * what the endpoint answered instead when that is worth showing (said,
+ * already cleaned of the entry's key). */
+export const invalidResponse = (provider: string, model: string | undefined, why: string, said?: string) =>
+  new ProviderFail('invalid_response', 502, { id: provider, ...(model ? { model } : {}) }, { message: why, detail: said });

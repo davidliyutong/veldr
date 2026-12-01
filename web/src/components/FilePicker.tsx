@@ -8,6 +8,7 @@ import { Eye, EyeOff, FolderRoot, Search, X } from 'lucide-react';
 import type { FilePickerEntry, FilePickerProps, FileSuggestion } from '../conversation/source';
 import { FileIcon } from '../fileIcons';
 import { t } from '../i18n';
+import { errorText } from '../lib/api';
 import { formatSize, listDir as defaultListDir } from '../lib/files';
 import { match, type MatchRange } from '../lib/match';
 import { join as joinPosix, normalizeDir, parentOf, relativePath } from '../lib/paths';
@@ -100,8 +101,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
         (e: unknown) => {
           if (!live.current || ac?.signal.aborted) return;
           requestedRef.current.delete(clean);
-          const msg = e instanceof Error ? e.message : String(e);
-          setDirs((prev) => ({ ...prev, [clean]: { error: msg } }));
+          setDirs((prev) => ({ ...prev, [clean]: { error: errorText(e) } }));
         },
       );
     },

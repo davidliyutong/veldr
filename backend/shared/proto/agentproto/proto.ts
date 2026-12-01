@@ -200,6 +200,9 @@ export interface Reply {
   ok: boolean;
   error?: string;
   code?: string;
+  /** A refusal's detail: what a program outside the agent said about it
+   * (shared/lib/fail.ts Fail.detail). */
+  detail?: string;
   info?: Info;
   node?: NodeInfo;
   ssh?: string;

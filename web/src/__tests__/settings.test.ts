@@ -101,6 +101,12 @@ describe('settings store', () => {
       throw new Error('offline');
     });
     expect(await setSetting('terminal.fontSize', 18)).toBe('Could not reach the server');
+    // A code the settings have no text for: the common one; a failed save
+    // with what the system said of the user's file.
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'forbidden', message: 'not allowed' }), { status: 403 }));
+    expect(await setSetting('terminal.fontSize', 18)).toBe('Your access does not allow this.');
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'save', detail: 'EACCES' }), { status: 500 }));
+    expect(await setSetting('terminal.fontSize', 18)).toBe('Could not save the settings file: EACCES');
   });
 });
 

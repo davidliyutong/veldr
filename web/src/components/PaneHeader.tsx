@@ -17,7 +17,7 @@ import { PaneActions } from './PaneActions';
 import { PluginBoundary } from './PluginBoundary';
 import { t } from '../i18n';
 import { FileTitle, LeafIcon, pluginName, ViewTitle } from './PluginPane';
-import { describeView, paneView, TerminalHeaderActions, useActivePlugins, useViewStatus } from '../plugins/registry';
+import { paneView, TerminalHeaderActions, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugins/registry';
 
 interface Props {
   m: string;
@@ -88,6 +88,8 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   // The terminal's record, for its title, agent and folder.
   const record = useTerms((s) => (L.isTerminalLeaf(leaf) ? s.machines[m]?.terminals[pane] : undefined));
   useActivePlugins();
+  // A plugin's pane's title follows its plugin's state too (a chat renamed).
+  useViewsOf(() => (L.isPluginLeaf(leaf) ? paneTitle(m, leaf, pane) : ''));
   const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : paneTitle(m, leaf, pane);
   const ref = useRef<HTMLDivElement>(null);
   const onRename = viewOnly
@@ -215,7 +217,7 @@ export function PaneTitle({ m, terminal, title, name }: { m: string; terminal: s
  * one, else its agent's state (ViewStatusDef), its icon, title and path. */
 function PluginHeading({ m, pane, view, home }: { m: string; pane: string; view: L.PluginView; home?: string }) {
   const { def, on } = paneView(view.plugin, view.kind);
-  const d = describeView(m, view);
+  const d = useDescribeView(m, view);
   const status = useViewStatus(m, view);
   if (on && def?.header) {
     const Header = def.header;

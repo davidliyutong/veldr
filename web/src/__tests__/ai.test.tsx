@@ -2,6 +2,7 @@
 import { useStore } from '../state/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
+import { t } from '../i18n';
 import { createRoot, type Root } from 'react-dom/client';
 import { defaultTargetLanguage, sliceUtf8Head, sliceUtf8Tail } from '../plugins/ai/api';
 import { CommitButton } from '../plugins/ai/CommitButton';
@@ -297,6 +298,48 @@ describe('CommitButton', () => {
     await flush();
     expect(apply).toHaveBeenCalledWith('feat: add ai helper');
     expect(host.querySelector('.ai-commit-banner.is-info')).toBeTruthy();
+  });
+
+  // A subscription's agent at its usage limit: the assistant's text for the
+  // code, which entry, and the agent's own words (the reset time) as it
+  // said them; a limit it does not name is provider_error with its words.
+  it('shows what the provider’s agent said when it fails, a usage limit’s reset included', async () => {
+    const said = "You've hit your limit · resets 3pm (Asia/Shanghai)";
+    const fail = (error: string, detail: string) =>
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(JSON.stringify({ error, message: `claude: ${detail}`, detail, provider: { id: 'cc', model: 'sonnet' } }), {
+          status: 429,
+        }),
+      );
+    const render = async () => {
+      await act(async () => {
+        root.render(
+          createElement(CommitButton, {
+            machine: 'local',
+            repo: '/repo',
+            stagedCount: 1,
+            stagedFingerprint: '1\nM:a.ts',
+            draft: '',
+            amend: false,
+            busy: false,
+            onApplyDraft: vi.fn(),
+          }),
+        );
+      });
+      await act(async () => {
+        (host.querySelector('button') as HTMLButtonElement).click();
+      });
+      await flush();
+      return host.querySelector('.ai-commit-banner.is-error')?.textContent ?? '';
+    };
+    fail('rate_limited', said);
+    expect(await render()).toContain(t('failure.withDetail', { text: `${t('ai.error.rate_limited')} (cc · sonnet)`, detail: said }));
+    vi.restoreAllMocks();
+    const odd = 'Claude AI usage limit reached|1767225600';
+    fail('provider_error', odd);
+    const text = await render();
+    expect(text).toContain(t('ai.error.provider_error'));
+    expect(text).toContain(odd);
   });
 
   it('cancels mid-flight generation when clicking Cancel', async () => {

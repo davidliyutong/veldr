@@ -10,7 +10,8 @@
 // text has no unsaved changes, a change on disk loads it again by itself, as
 // an edit that undo takes back; typing meanwhile keeps the text and offers the
 // change. Binary files, text that is not UTF-8 and files over MAX_SIZE offer a
-// download; a UTF-8 byte order mark is kept. A view-only page edits nothing.
+// download, and a SQLite database (by its header) the database viewer in the
+// pane's place; a UTF-8 byte order mark is kept. A view-only page edits nothing.
 //
 // Loaded files are cached (fileCache.ts) and kept panes stay mounted across
 // tab switches (keptPanes.ts) so returning to an already-opened file never
@@ -34,7 +35,8 @@ import {
   Save,
   WrapText,
 } from 'lucide-react';
-import { fileUrl } from '../../lib/files';
+import { plainFailure } from '../../lib/api';
+import { FileCode, fileUrl } from '../../lib/files';
 import { canDownload, startDownload } from '../../download';
 import { APP_SLUG } from '../../brand';
 import { loadPref, savePref, useStore } from '../../state/store';
@@ -70,19 +72,24 @@ import { isMediaPath, MediaView } from '../../components/PreviewPane';
 import { isMarkdownPath, safeLink } from '../../markdown/links';
 import { Markdown } from '../../markdown/Markdown';
 import { isMixed, restoreEols, useMixedLineEndings } from '../../eol';
+import { hasSqliteHeader, sniffSqliteFile } from '../databases/sqliteFile';
+import { SqliteNote } from './SqliteNote';
 import './files.css';
 
 export { isMarkdownPath, resetFileCache };
 
+/** The browser's key of the override of soft-wrapping (useWordWrapPref). */
+const WORD_WRAP_PREF = 'files.wordWrap';
+
 /** Browser-local override for soft-wrapping in the file explorer's Monaco editor;
  * null falls back to the `files.wordWrap` hub setting. */
 const useWordWrapPref = createStore<{ override: boolean | null }>(() => ({
-  override: loadPref<boolean | null>('files.wordWrap', null),
+  override: loadPref<boolean | null>(WORD_WRAP_PREF, null),
 }));
 
 /** Toggles soft-wrap in every open editor pane and remembers it in this browser. */
 export function setWordWrap(on: boolean) {
-  savePref('files.wordWrap', on);
+  savePref(WORD_WRAP_PREF, on);
   useWordWrapPref.setState({ override: on });
 }
 
@@ -132,12 +139,12 @@ const BOM = '\ufeff';
 /** A file's state on disk as a key: what Keep Editing dismissed. */
 const diskKey = (e: Pick<Entry, 'exists' | 'size' | 'mtime'>) => (e.exists ? `${e.size}:${e.mtime}` : 'gone');
 
-/** Why a file could not be read, from the status of /file (404 is a file
- * not there yet, not a failure). */
-function readFailure(r: Response, body = ''): string {
+/** Why a file could not be read, from the status of /file and its code
+ * (404 is a file not there yet, not a failure). */
+function readFailure(r: Response): string {
   if (r.status === 403) return t('files.error.denied');
   if (r.status === 502 || r.status === 504) return t('files.error.transport');
-  return t('files.readFailed', { error: body.trim() || r.statusText || `HTTP ${r.status}` });
+  return t('files.readFailed', { error: errorText(plainFailure(r)) });
 }
 
 /** The line end Monaco gives a model of text (its text buffer's rule):
@@ -203,11 +210,19 @@ export function versionOf(etag: string | null): Version | undefined {
   return m ? { size: parseInt(m[1], 16), mtime: parseInt(m[2], 16) } : undefined;
 }
 
+/** What the editor found in a file of machine m: text to edit, none there
+ * yet, or why it shows a note instead. A file that is not text, or too large
+ * to edit, says whether it is a SQLite database by its first bytes: the
+ * editor then offers the database viewer (SqliteNote.tsx). */
 export type Loaded =
   | { kind: 'text'; text: string; version: Version }
   | { kind: 'missing' }
-  | { kind: 'binary' | 'tooLarge' | 'notUtf8' | 'isDir' }
+  | { kind: 'binary' | 'tooLarge'; sqlite: boolean }
+  | { kind: 'notUtf8' | 'isDir' }
   | { kind: 'error'; message: string };
+
+/** A file too large to edit, whose header alone is read (for SQLite's). */
+const tooLarge = async (m: string, path: string): Promise<Loaded> => ({ kind: 'tooLarge', sqlite: await sniffSqliteFile(m, path) });
 
 /** Reads a file for the editor in a single HTTP request (passing max_size so
  * the hub rejects oversized files with 413 without streaming them, and checking
@@ -217,21 +232,20 @@ export async function loadText(m: string, path: string): Promise<Loaded> {
   const url = `${fileUrl(m, path)}&max_size=${MAX_SIZE}`;
   const r = await fetch(url, { cache: 'no-store' });
   if (r.status === 404) return { kind: 'missing' };
-  if (r.status === 413) return { kind: 'tooLarge' };
+  if (r.status === 413) return tooLarge(m, path);
   if (!r.ok) {
-    const body = await r.text().catch(() => '');
-    if (r.status === 400 && /is a directory/i.test(body)) return { kind: 'isDir' };
-    return { kind: 'error', message: readFailure(r, body) };
+    if (plainFailure(r).code === FileCode.IsDir) return { kind: 'isDir' };
+    return { kind: 'error', message: readFailure(r) };
   }
   const declared = Number(r.headers.get('Content-Length') ?? 0);
   if (declared > MAX_SIZE) {
     void r.body?.cancel?.().catch(() => {});
-    return { kind: 'tooLarge' };
+    return tooLarge(m, path);
   }
   const version = versionOf(r.headers.get('ETag'));
   const buf = new Uint8Array(await r.arrayBuffer());
-  if (buf.byteLength > MAX_SIZE) return { kind: 'tooLarge' };
-  if (buf.subarray(0, 8000).includes(0)) return { kind: 'binary' };
+  if (buf.byteLength > MAX_SIZE) return { kind: 'tooLarge', sqlite: hasSqliteHeader(buf) };
+  if (buf.subarray(0, 8000).includes(0)) return { kind: 'binary', sqlite: hasSqliteHeader(buf) };
   let text: string;
   try {
     // The byte order mark stays in the text here, to be taken off below.
@@ -1214,14 +1228,15 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   );
 
   const name = path.split('/').pop() || path;
+  const download = canDownload(m) && (
+    <button className="btn" onClick={() => startDownload(m, [path])}>
+      <Download /> {t('preview.download')}
+    </button>
+  );
   const note = (key: Parameters<typeof t>[0]) => (
     <div className="files-editor-note muted">
       <p>{t(key, { name })}</p>
-      {canDownload(m) && (
-        <button className="btn" onClick={() => startDownload(m, [path])}>
-          <Download /> {t('preview.download')}
-        </button>
-      )}
+      {download}
     </div>
   );
 
@@ -1343,8 +1358,14 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
           {t(eolMode === 'readOnly' ? 'eol.readOnly' : eolMode === 'unify' ? 'eol.unify' : 'eol.keep', { name })}
         </div>
       )}
-      {status.kind === 'binary' && note('files.binary')}
-      {status.kind === 'tooLarge' && note('files.tooLarge')}
+      {(status.kind === 'binary' || status.kind === 'tooLarge') &&
+        (status.sqlite ? (
+          <SqliteNote m={m} pane={pane} path={path}>
+            {download}
+          </SqliteNote>
+        ) : (
+          note(status.kind === 'binary' ? 'files.binary' : 'files.tooLarge')
+        ))}
       {status.kind === 'notUtf8' && note('files.notUtf8')}
       {status.kind === 'isDir' && (
         <div className="files-editor-note muted">

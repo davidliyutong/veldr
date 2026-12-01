@@ -31,7 +31,7 @@ import {
 } from '#shared/proto/agentproto/index.ts';
 import { hubDBBeside, noisy, released, Result, type Access, type AccessLogOptions } from './accesslog.ts';
 import { WorkerAccessLog } from './accesslog-worker.ts';
-import { b64url, isCode, Mutex, unb64, unb64url, VaultError } from './crypto.ts';
+import { b64url, isCode, Mutex, Subject, unb64, unb64url, VaultError } from './crypto.ts';
 import { desktopOf, proofMessage, relayAD, type Desktop } from './desktop.ts';
 import { Gate, since, type Nonce, type Purpose, type Stamp } from './gate.ts';
 import {
@@ -1194,7 +1194,10 @@ export class Vault {
   async fileWork<T>(c: Ctx, fn: () => Promise<T>): Promise<T> {
     if (this.#fileWork) {
       c.header('Retry-After', '1');
-      throw new Fail('busy', 429, 'another file is being encrypted or read; try again in a moment');
+      throw new VaultError('busy', 'another file is being encrypted or read; try again in a moment', {
+        subject: Subject.File,
+        status: 429,
+      });
     }
     this.#fileWork = true;
     try {

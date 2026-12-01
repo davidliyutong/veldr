@@ -5,8 +5,15 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, Copy, Trash2 } from 'lucide-react';
 import { loadCapabilities, subscribeAccessChanges, useAccess } from '../../access';
-import { approvePairRequest, fetchAccessSnapshot, rejectPairRequest, type AccessUser, type PendingPairRequest } from '../../accessApi';
-import { hasMessage, t, type MessageKey } from '../../i18n';
+import {
+  accessErrorText,
+  approvePairRequest,
+  fetchAccessSnapshot,
+  rejectPairRequest,
+  type AccessUser,
+  type PendingPairRequest,
+} from '../../accessApi';
+import { t, type MessageKey } from '../../i18n';
 import type { CorePageProps } from '../settings/pages';
 import { fetchPairedDevices, revokePairedDevice, type PairedDevicesSnapshot } from './devicesApi';
 import './hubs.css';
@@ -32,12 +39,6 @@ function formatExpiry(expiresAt: number): string {
   const hours = Math.floor(remMs / 3_600_000);
   const mins = Math.max(1, Math.floor((remMs % 3_600_000) / 60_000));
   return hours > 0 ? t('access.pairing.expiresHours', { hours, mins }) : t('access.pairing.expiresMins', { mins });
-}
-
-function errorText(code: string, message?: string): string {
-  const key = `access.error.${code}`;
-  if (hasMessage(key)) return t(key as MessageKey);
-  return message || code;
 }
 
 export function PairedDevicesPage({ visit }: CorePageProps) {
@@ -69,7 +70,7 @@ export function PairedDevicesPage({ visit }: CorePageProps) {
       setSnapshot(devRes.data);
       setError(undefined);
     } else {
-      setError(errorText(devRes.error, devRes.message));
+      setError(accessErrorText(devRes.error));
     }
     if (accRes.ok) {
       setUsers(accRes.data.users.filter((u) => !u.disabled));
@@ -100,7 +101,7 @@ export function PairedDevicesPage({ visit }: CorePageProps) {
     setError(undefined);
     try {
       const res = await revokePairedDevice(deviceId);
-      if (!res.ok) setError(errorText(res.error, res.message));
+      if (!res.ok) setError(accessErrorText(res.error));
       else await reload();
     } finally {
       setBusyId(null);
@@ -116,7 +117,7 @@ export function PairedDevicesPage({ visit }: CorePageProps) {
     setError(undefined);
     try {
       const res = await approvePairRequest(req.id, user);
-      if (!res.ok) setError(errorText(res.error, res.message));
+      if (!res.ok) setError(accessErrorText(res.error));
       else await reload();
     } finally {
       setBusyId(null);
@@ -129,7 +130,7 @@ export function PairedDevicesPage({ visit }: CorePageProps) {
     setError(undefined);
     try {
       const res = await rejectPairRequest(req.id);
-      if (!res.ok) setError(errorText(res.error, res.message));
+      if (!res.ok) setError(accessErrorText(res.error));
       else await reload();
     } finally {
       setBusyId(null);

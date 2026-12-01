@@ -28,8 +28,8 @@ import {
 } from './ops';
 import { CHAT_STATES } from './protocol';
 import { chatUserTurns } from './source';
-import { chatGone, liveKey, useChats } from './state';
-import { chatRef } from './view';
+import { chatGone, chatTitle, liveKey, useChats } from './state';
+import { chatRef, keptTitle } from './view';
 
 /** The words of a chat's state; handed off and offline are the pane's own. */
 export function stateLabel(state: string | undefined, o: { handedOff?: boolean; offline?: boolean } = {}): string | undefined {
@@ -56,8 +56,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
   const viewOnly = useStore((s) => s.viewOnly);
   const renaming = useChatUi((s) => s.renaming === `${m}\n${view.id}`);
 
-  const kept = typeof view.title === 'string' ? view.title.slice(0, 500) : '';
-  const title = live?.info?.title || st?.title || kept || '';
+  const title = useChats((s) => (chat ? chatTitle(m, chat, s) : '')) || keptTitle(view);
   const cwd = live?.info?.cwd || st?.cwd || '';
   const state = live?.state ?? st?.state;
   const status = (st?.status as AgentStatus | undefined) ?? undefined;

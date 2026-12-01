@@ -309,160 +309,223 @@
   background: var(--bg-3);
 }
 
-/* ---------- Port Forwards right panel ---------- */
+/* ---------- Port Forwards right panel (ForwardsPanel.tsx) ---------- */
 .forwards-panel {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  gap: 8px;
-  padding: 8px;
-  box-sizing: border-box;
+  container-type: inline-size;
 }
-.forwards-head {
+/* The scope and Refresh: a toolbar as the other panels have. */
+.forwards-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
   flex: none;
+  min-width: 0;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 10px;
 }
 .forwards-scope {
-  display: flex;
-  gap: 4px;
+  flex-shrink: 1;
+  min-width: 0;
 }
-.forwards-scope button.active {
-  background: var(--bg-3);
-  color: var(--fg);
+.forwards-scope button {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.forwards-banner {
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-2);
-  font-size: var(--fs-sm);
-}
-.forwards-error {
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--error);
-  color: var(--error);
-  font-size: var(--fs-sm);
-}
-.forwards-list {
+.forwards-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-}
-.forwards-empty {
-  padding: 16px 8px;
-  text-align: center;
-  font-size: var(--fs-sm);
+  gap: 10px;
+  padding: 2px 10px 12px;
 }
 .forwards-group {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.forwards-group-head {
-  font-size: var(--fs-xs);
+.forwards-group-head,
+.forwards-add-title {
+  margin: 0;
+  font-size: var(--fs-sm);
   font-weight: 600;
-  text-transform: uppercase;
   letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--fg-dim);
-  padding: 2px 4px;
+}
+/* The forwards of a Hub: rows in a box, as the vault's variables. */
+.forwards-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  overflow: hidden;
 }
 .forward-row {
+  --forward-lh: calc(var(--fs-md) * 1.45);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  padding: 8px 8px 6px 10px;
+}
+.forward-row + .forward-row {
+  border-top: 1px solid var(--line);
+}
+.forward-row:hover {
+  background: var(--bg-2);
+}
+/* The machine's status, centered on the first line. */
+.forward-row > .mstatus {
+  margin-top: calc((var(--forward-lh) - 8px) / 2);
+}
+.forward-main {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--card);
+  gap: 3px;
+  min-width: 0;
 }
-.forward-row-top {
+/* machine:port → localhost:port, wrapping rather than hiding the local
+   port, and whether the forward is kept (manual) or ends when unused
+   (auto). */
+.forward-head {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 8px;
   min-width: 0;
 }
 .forward-mapping {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
-  font-family: var(--mono);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-md);
+  line-height: var(--forward-lh);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 .forward-machine {
-  font-family: var(--font);
   font-weight: 600;
 }
-.forward-badge {
+.tag.forward-mode {
   flex: none;
+  height: 1.6em;
+  margin-top: calc((var(--forward-lh) - 1.6 * var(--fs-xs)) / 2);
   font-size: var(--fs-xs);
-  padding: 1px 5px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  color: var(--fg-dim);
 }
-.forward-badge.manual {
-  border-color: var(--accent);
-  color: var(--accent);
+.forward-mode .lucide {
+  width: 1em;
+  height: 1em;
 }
-.forward-row-meta {
+/* The label and the connections. */
+.forward-meta {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 8px;
-  font-size: var(--fs-xs);
+  min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
 }
 .forward-label {
   color: var(--fg);
-  font-weight: 500;
 }
 .forward-conns {
+  flex: none;
   margin-left: auto;
+  font-variant-numeric: tabular-nums;
 }
-.forward-row-actions {
+/* Use the forward on the left, change it on the right: quiet until the
+   row is pointed at or has the keyboard. */
+.forward-actions {
   display: flex;
   align-items: center;
   gap: 2px;
+  margin: 2px 0 0 -4px;
+  opacity: 0.7;
 }
-.forward-inline-edit {
+.forward-row:hover .forward-actions,
+.forward-actions:focus-within {
+  opacity: 1;
+}
+.forward-manage {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+.forward-actions .icon.danger:hover:not(:disabled) {
+  color: var(--error);
+}
+.forward-edit {
   display: flex;
   align-items: center;
   gap: 4px;
+  margin: 4px 0 2px;
 }
-.forward-inline-edit input {
+.forward-edit .input {
   flex: 1;
   min-width: 0;
+  height: var(--ctl-sm);
+  min-height: 0;
+  font-size: var(--fs-md);
 }
+.forward-row .callout {
+  margin: 4px 0 2px;
+  padding: 4px 8px;
+  font-size: var(--fs-sm);
+}
+/* Adding a forward: a form at the bottom, the mapping's arrow between the
+   ports. */
 .forwards-add {
   flex: none;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-top: 8px;
+  padding: 8px 10px 10px;
   border-top: 1px solid var(--line);
 }
-.forwards-add-title {
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--fg-dim);
-}
-.forwards-add-note {
-  font-size: var(--fs-sm);
-}
-.forwards-add-ports {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+.forwards-add-ports,
+.forwards-add-last {
+  display: flex;
+  align-items: center;
   gap: 6px;
 }
-.forwards-add-btn {
-  align-self: flex-start;
+.forwards-add-ports .input,
+.forwards-add-last .input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.forwards-add-arrow {
+  color: var(--fg-mute);
+}
+.forwards-add-last button {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+/* Ports are typed, not stepped. */
+.forwards-panel input[type='number'] {
+  appearance: textfield;
+}
+.forwards-panel input[type='number']::-webkit-inner-spin-button,
+.forwards-panel input[type='number']::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+@container (max-width: 18rem) {
+  .forwards-add-ports {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .forwards-add-arrow {
+    display: none;
+  }
 }
 
 /* ---------- Web Apps sidebar section ---------- */

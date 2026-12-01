@@ -26,7 +26,7 @@ import type { ParamsOf } from '#shared/proto/protocol.ts';
 import { agentFail, open } from '#kernel/agent.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext } from '#kernel/feature.ts';
-import { Fail, failOf, forbidden } from '#kernel/fail.ts';
+import { ERROR_CODE_HEADER, Fail, failOf, forbidden } from '#kernel/fail.ts';
 import { jsonBody, readBody } from '#kernel/http/app.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
 import type { Ctx, Env } from '#kernel/http/env.ts';
@@ -34,7 +34,7 @@ import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { agentBody, sendChunks, type Transfer } from './body.ts';
 import { Downloads, DownloadCode, type Download } from './downloads.ts';
-import { assertLocalHubPathAllowed, isLocalHubPathDenied } from './guard.ts';
+import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied } from './guard.ts';
 import { archiveName, downloadPaths, uploadTarget } from './names.ts';
 import {
   CHANGES,
@@ -71,24 +71,36 @@ function contentLength(req: Request): number {
 }
 
 /** A listing's failure: the agent's code (not_found, denied…) and text
- * with the status of a stat's failure, the machine's own failure (offline)
- * as it is, transport for a machine that did not answer. */
-function listFailure(e: unknown): Fail {
+ * with the status of a stat's failure, not_dir for a path that is there
+ * but no folder (the agent says not_found for any ENOTDIR), the machine's
+ * own failure (offline) as it is, transport for a machine that did not
+ * answer. */
+async function listFailure(m: Machine, path: string, e: unknown, signal: AbortSignal): Promise<Fail> {
   if (e instanceof Fail) return e;
   const text = (e as Error).message;
-  if (e instanceof AgentError && e.reply) return new Fail(e.reply.code || 'failed', statStatus(e), text);
-  return new Fail('transport', 502, text);
+  if (!(e instanceof AgentError && e.reply)) return new Fail('transport', 502, text);
+  if (e.reply.code === 'not_found' && path) {
+    const st = await statOf(m, path, signal).catch(() => undefined);
+    if (st && !st.is_dir) return new Fail('not_dir', 400, text);
+  }
+  return new Fail(e.reply.code || 'failed', statStatus(e), text, { detail: e.reply.detail });
 }
 
-/** Answers the failures of a route as plain text: the editor shows that
- * text (EditorPane readFailure), as does a browser tab opened on it. */
+/** Answers the failures of a route as plain text, which a browser tab
+ * opened on it shows, with the code in ERROR_CODE_HEADER, which the UI
+ * shows the text of (EditorPane readFailure, download.ts). */
 const plainErrors = createMiddleware<Env>(async (c, next) => {
   await next();
   if (!c.error) return;
   const f = failOf(c.error);
   c.res = new Response(`${f.message}\n`, {
     status: f.status,
-    headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' },
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+      [ERROR_CODE_HEADER]: f.code,
+    },
   });
 });
 
@@ -151,7 +163,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           isLocalHubPathDenied({
             machine: c.var.machine,
             level: c.var.level,
-            action: 'read',
+            action: HubFileAction.Read,
             paths: [path],
             settingsPath: ctx.settings.path,
           })
@@ -186,7 +198,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           isLocalHubPathDenied({
             machine: c.var.machine,
             level: c.var.level,
-            action: 'read',
+            action: HubFileAction.Read,
             paths: [path],
             settingsPath: ctx.settings.path,
           })
@@ -199,7 +211,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           rep = await c.var.machine.request({ op: Op.FsList, ...(path ? { path } : {}) }, { signal: c.req.raw.signal, timeoutMs: STAT_MS });
           if (!rep.stat) throw new Error('missing stat');
         } catch (e) {
-          throw listFailure(e);
+          throw await listFailure(c.var.machine, path, e, c.req.raw.signal);
         }
         noStore(c);
         return c.json({ dir: rep.stat, entries: rep.entries ?? [] });
@@ -224,7 +236,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           isLocalHubPathDenied({
             machine: m,
             level: c.var.level,
-            action: 'upload',
+            action: HubFileAction.Upload,
             paths: [target.path, ...(q.get('dir') ? [q.get('dir')!] : [])],
             settingsPath: ctx.settings.path,
           })
@@ -281,7 +293,7 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
     isLocalHubPathDenied({
       machine: m,
       level: c.var.level,
-      action: 'download',
+      action: HubFileAction.Download,
       paths,
       settingsPath: ctx.settings.path,
     })
@@ -415,7 +427,7 @@ async function send(
   } catch (e) {
     throw new Fail('transport', 502, (e as Error).message);
   }
-  if (!rep.ok) throw agentFail(rep.code || 'failed', rep.error ?? '');
+  if (!rep.ok) throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
   const r = result.safeParse(rep.plugin ?? {});
   if (!r.success) throw new Fail('invalid_result', 502, `files.${action}: ${r.error.message}`);
   return r.data;
@@ -443,7 +455,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'read',
+          action: HubFileAction.Read,
           paths,
           settingsPath: ctx.settings.path,
         });
@@ -462,7 +474,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'read',
+          action: HubFileAction.Read,
           paths: [dir],
           settingsPath: ctx.settings.path,
         });
@@ -528,7 +540,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'read',
+          action: HubFileAction.Read,
           paths,
           settingsPath: ctx.settings.path,
         });
@@ -559,7 +571,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
           assertLocalHubPathAllowed({
             machine: c.var.machine,
             level: c.var.level,
-            action: 'mutate',
+            action: HubFileAction.Mutate,
             paths: targets,
             settingsPath: ctx.settings.path,
           });
@@ -578,7 +590,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'write',
+          action: HubFileAction.Write,
           paths: [p.path],
           settingsPath: ctx.settings.path,
         });
@@ -607,7 +619,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'upload',
+          action: HubFileAction.Upload,
           paths: [p.path],
           settingsPath: ctx.settings.path,
         });
@@ -646,7 +658,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
             assertLocalHubPathAllowed({
               machine: c.var.machine,
               level: c.var.level,
-              action: 'read',
+              action: HubFileAction.Read,
               paths: [path],
               settingsPath: ctx.settings.path,
             });

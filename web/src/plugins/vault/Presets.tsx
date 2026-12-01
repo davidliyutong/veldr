@@ -11,7 +11,7 @@ import { resolvePresetSummary, workspaceKey } from '../../state/workspacePresets
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { Picker, type PickerItem } from '../../components/Picker';
-import { errorText, loadVault, useVault, vaultApi, VaultError, type VaultPreset } from './api';
+import { errorText, loadVault, useVault, vaultApi, VaultCode, VaultError, type VaultPreset } from './api';
 import { FreshPassphrase } from './fields';
 import { isComposing, useBackdropDismiss } from './shared';
 
@@ -297,7 +297,7 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
       await loadVault();
       onDone();
     } catch (e) {
-      if (e instanceof VaultError && e.code === 'vault_proof' && !asking) {
+      if (e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
         setAsking(true);
         setErr('');
       } else {
@@ -596,7 +596,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
       refreshed = true;
       onDone();
     } catch (e) {
-      if (e instanceof VaultError && e.code === 'vault_proof' && !asking) {
+      if (e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
         setAsking(true);
         setErr('');
       } else {

@@ -16,7 +16,9 @@ import {
 import {
   ambiguousRowFail,
   ConflictFail,
+  engineFail,
   normalizeRow,
+  QueryFailCode,
   sanitizeDbError,
   type DbColumn,
   type DbConnectionSummary,
@@ -59,15 +61,21 @@ interface PgTableMeta {
   primaryKeys: string[];
 }
 
+/** A failure as the hub answers it: the engine's own errors with their
+ * message as detail too (EngineFail), the driver's Fails as they are. */
 function mapPgError(e: unknown): Fail {
-  if (e instanceof Fail) return e;
+  return e instanceof Fail ? e : engineFail(pgFailure(e));
+}
+
+/** The failure of an error of the engine's, its message sanitized. */
+function pgFailure(e: unknown): Fail {
   const code = (e as { code?: string })?.code;
   const msg = sanitizeDbError(e);
   if (code === '28P01' || code === '28000') return new Fail('auth_failed', 401, msg);
   if (code === '42501') return new Fail('denied', 403, msg);
-  if (code === '23505' || code === '23503' || code === '23502' || code === '23514') return new Fail('constraint', 409, msg);
+  if (code === '23505' || code === '23503' || code === '23502' || code === '23514') return new Fail(QueryFailCode.Constraint, 409, msg);
   if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND') return new Fail('connect_failed', 502, msg);
-  return new Fail('query_failed', 400, msg);
+  return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 
 export class PostgresDriver implements DbDriver {

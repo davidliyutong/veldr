@@ -17,6 +17,7 @@
 import { resumeArgv, resumeInTerminal, sessionTerminal } from '../../agentTerminal';
 import { actions } from '../../actions';
 import { t } from '../../i18n';
+import { errorText } from '../../lib/api';
 import { agentOf } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
@@ -51,13 +52,13 @@ function workspaceOf(m: string, pane: string): string | undefined {
 }
 
 /** Why the terminal protocol did not start a terminal, as the user reads it
- * within a sentence: the phrase of its code where there is one, else its
- * message. */
+ * within a sentence: the chat's phrase of its code where there is one,
+ * else the code's text. */
 function terminalReason(e: unknown): string {
   const kind = e instanceof TermError ? e.kind : '';
   if (kind === 'forbidden') return t('chat.reason.forbidden');
   if (kind === 'unavailable') return t('chat.handoff.termUnavailable');
-  return e instanceof Error && e.message ? e.message : String(e);
+  return errorText(e);
 }
 
 /** Codes of a handoff's refusal that leave the session free all the

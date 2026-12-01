@@ -10,7 +10,8 @@ import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
 import { agentEnv, type Env } from '../host/env.ts';
-import { Conn, PROTOCOL_VERSION, RequestError, RpcCode } from './rpc.ts';
+import { OneshotCode, oneshotFail, stderrSaid } from '../oneshotfail.ts';
+import { ClosedError, Conn, PROTOCOL_VERSION, RequestError, RpcCode } from './rpc.ts';
 import { isObj, str, type Obj } from './state.ts';
 
 const ACP_ONESHOT_TIMING: StopTiming = { grace: 2000, term: 3000, drain: 1500 };
@@ -58,8 +59,18 @@ function extractUpdateText(params: unknown): string {
   return '';
 }
 
+/** What an agent said in its error answer: the message, and the data's
+ * details when it gives them as text. */
+export function acpSaid(e: RequestError): string {
+  const d = e.data;
+  const details = typeof d === 'string' ? d : isObj(d) && typeof d.details === 'string' ? d.details : '';
+  const msg = e.message.trim();
+  return details.trim() && details.trim() !== msg ? `${msg} (${details.trim()})` : msg;
+}
+
 export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotResult> {
   req.signal.throwIfAborted();
+  const agent = `acp(${req.kind})`;
   const scratchDir = makeScratchDir(req.scratchRoot);
   let proc: AgentProcess | undefined;
   let conn: Conn | undefined;
@@ -115,7 +126,7 @@ export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotR
     )) as Obj;
 
     sessionId = str(created.sessionId) ?? '';
-    if (!sessionId) throw new Fail('provider_error', 502, `acp(${req.kind}): empty sessionId`);
+    if (!sessionId) throw oneshotFail(OneshotCode.ProviderError, agent, '', 'empty sessionId');
 
     // Prefer read-only/plan mode if advertised by the agent.
     const modes = isObj(created.modes) && Array.isArray(created.modes.availableModes) ? created.modes.availableModes : [];
@@ -140,15 +151,20 @@ export async function runAcpOneshot(req: AcpOneshotRequest): Promise<AcpOneshotR
     );
 
     const text = chunks.join('').trim();
-    if (!text) throw new Fail('provider_error', 502, `acp(${req.kind}): empty response`);
+    if (!text) throw oneshotFail(OneshotCode.ProviderError, agent, '', 'empty response');
     return { text, model: req.model || req.kind };
   } catch (e) {
     if (req.signal.aborted) throw e;
     if (e instanceof Fail) throw e;
-    if (e instanceof RequestError && e.code === RpcCode.AuthRequired) {
-      throw new Fail('auth_required', 503, `${req.kind} subscription requires login`);
+    // The agent's error answer: the protocol's code says a sign-in is
+    // needed (as the chat adapter reads it: acp/session.ts callError);
+    // ACP has none for a usage limit, whose text the agent's message is.
+    if (e instanceof RequestError) {
+      throw oneshotFail(e.code === RpcCode.AuthRequired ? OneshotCode.AuthRequired : OneshotCode.ProviderError, agent, acpSaid(e));
     }
-    throw new Fail('provider_error', 502, `acp(${req.kind}): ${(e as Error).message}`);
+    // The agent ended: its last words on its standard error.
+    if (e instanceof ClosedError && proc) throw oneshotFail(OneshotCode.ProviderError, agent, stderrSaid(proc.stderr()), e.message);
+    throw oneshotFail(OneshotCode.ProviderError, agent, (e as Error).message);
   } finally {
     if (conn && sessionId && supportsClose) {
       await conn.call('session/close', { sessionId }, { ms: 2_000 }).catch(() => {});

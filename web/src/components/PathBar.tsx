@@ -9,6 +9,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ButtonHTML
 import { ArrowUp } from 'lucide-react';
 import { t } from '../i18n';
 import { isMac } from '../keys';
+import { errorText } from '../lib/api';
 import { listDir, type RemoteStat } from '../lib/files';
 import { crumbs, normalizeDir, parentOf } from '../lib/paths';
 
@@ -113,7 +114,7 @@ export function useFolder(m: string, dir: string, reload = 0): Folder {
         const entries = [...d.entries].sort((a, b) => (a.is_dir !== b.is_dir ? (a.is_dir ? -1 : 1) : collator.compare(a.name, b.name)));
         setFolder({ path: d.dir.path || dir, entries });
       })
-      .catch((e: Error) => !ac.signal.aborted && setFolder({ path: dir, error: e.message }));
+      .catch((e: unknown) => !ac.signal.aborted && setFolder({ path: dir, error: errorText(e) }));
     return () => ac.abort();
   }, [m, dir, reload]);
   return folder;

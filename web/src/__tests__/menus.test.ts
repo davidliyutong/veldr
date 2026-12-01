@@ -903,6 +903,14 @@ describe('machineMenu', () => {
       fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'label_taken' }), { status: 409 }));
       await actions.renameMachine('gpu', 'robot');
       expect(toast).toHaveBeenLastCalledWith('Could not rename gpu: another machine has this name.');
+      // A code without a machine's text: the common one, never the hub's words.
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'forbidden', message: 'not allowed' }), { status: 403 }));
+      await actions.renameMachine('gpu', 'robot');
+      expect(toast).toHaveBeenLastCalledWith('Could not rename gpu: Your access does not allow this.');
+      // A hub it cannot reach.
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      await actions.renameMachine('gpu', 'robot');
+      expect(toast).toHaveBeenLastCalledWith('Could not reach the Hub.');
     } finally {
       toast.mockRestore();
       vi.unstubAllGlobals();

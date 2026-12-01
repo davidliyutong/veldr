@@ -14,6 +14,15 @@ import { isChatId } from './protocol';
 export const CHAT_PLUGIN = 'chat';
 export const CHAT_VIEW = 'chat';
 
+/** The most of a chat's title its pane's leaf keeps. */
+const MAX_KEPT_TITLE = 500;
+
+/** The chat's title as its pane's leaf keeps it (ChatPane writes it), shown
+ * before the chats' states come; '' for none. */
+export function keptTitle(view: PluginView): string {
+  return typeof view.title === 'string' ? view.title.slice(0, MAX_KEPT_TITLE) : '';
+}
+
 /** What a chat pane's leaf names. */
 export interface ChatRef {
   /** The host's chat id; undefined when the leaf holds none that is one. */

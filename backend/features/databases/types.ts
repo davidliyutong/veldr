@@ -186,6 +186,31 @@ export class ConflictFail extends Fail {
   }
 }
 
+/** The codes of failures the database reported about what the user asked
+ * of it. */
+export const QueryFailCode = {
+  /** A change a constraint of the table refused (409). */
+  Constraint: 'constraint',
+  /** A read or change the database could not run (400). */
+  QueryFailed: 'query_failed',
+} as const;
+export type QueryFailCode = (typeof QueryFailCode)[keyof typeof QueryFailCode];
+
+/** A failure a database engine reported (the drivers' map*Error): its
+ * message, sanitized and bounded (sanitizeDbError), is the answer's
+ * `detail` too, external text the UI shows as it is after the code's text
+ * ("UNIQUE constraint failed: users.email", "no such column: x", a
+ * server's refusal of the sign-in). The failures of the plugin's own
+ * checks carry none: their messages are the log's. */
+export class EngineFail extends Fail {
+  constructor(code: string, status: number, detail: string) {
+    super(code, status, detail || code, { detail });
+  }
+}
+
+/** The failure f of an engine's error as the hub answers it. */
+export const engineFail = (f: Fail): EngineFail => new EngineFail(f.code, f.status, f.message);
+
 /** Returned with HTTP 409 when a single-row update or delete matched more than
  * one row: the driver rolls the write back, so nothing changed. */
 export function ambiguousRowFail(rows: number): Fail {

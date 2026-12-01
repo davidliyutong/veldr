@@ -48,6 +48,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 47 | [Agent collaboration](47-agent-collab.md) | Workspace-scoped agent interconnect MCP (27 tools), default-off per-workspace switches, strict approval binding, SQLite mailbox and wake controller, and Git-backed managed config distribution activated atomically into chat sessions only. |
 | 48 | [Agent browser extraction and CDP automation](48-agent-browser-cdp.md) | Isolated-world read-only `read_browser` extractor and on-demand CDP 1.3 browser automation (`browser_act`) on desktop `WebContentsView`s with strict per-action approvals and immediate user takeover. |
 | 49 | [The command in terminals](49-terminal-command.md) | `veldr` first in `PATH` in the terminals the product starts, linked from each machine's data directory; `veldr open PATH` shows files in the editor of the window whose user typed into that terminal last. |
+| 50 | [Database viewer](50-database-viewer.md) | Default-off tabs of PostgreSQL, MySQL and MongoDB connections opened by the hub with credentials encrypted on its host, and of SQLite files on any machine, read-only until asked, told by their header from the editor; tables, filtered and sorted pages, single-row edits that never overwrite a change made meanwhile. |
 
 ## Writing a feature document
 

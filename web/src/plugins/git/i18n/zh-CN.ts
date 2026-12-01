@@ -234,7 +234,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'git.error.diverged':
     '分支与其上游已分叉，且 Git 配置未指定拉取时如何合并（pull.rebase 或 pull.ff）：请使用“拉取（变基）”，或在终端中设置其中之一。',
   'git.error.stale': '储藏列表已在此期间更改，已重新读取。',
-  'git.error.git_failed': 'Git 执行失败：',
+  'git.error.git_failed': 'Git 执行失败。',
   'git.error.timeout': 'Git 运行时间过长，已停止。',
   'git.error.too_large': 'Git 的输出过大。',
   'git.error.busy': '此机器上的 Git 正忙，请稍后再试。',

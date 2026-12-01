@@ -4,6 +4,7 @@
 import { hasMessage, t, type MessageKey } from '../i18n';
 import { displayName, statusOf, type TerminalRecord } from '../term/protocol';
 import { agentKind, isSessionId, isSessionIdFor } from '../conversation/kinds';
+import { codeText } from './api';
 import { formatSize } from './files';
 
 /** What a coding agent in a terminal is doing (docs/features/25-agent-detection.md). */
@@ -196,12 +197,12 @@ export function aggregate(list: Array<AgentStatus | undefined>): AgentStatus | u
   return best;
 }
 
-/** What a machine's code means (invalid_target, local_unsupported), else
- * the code. */
-export function codeText(code: string): string {
-  const k = `machine.code.${code}`;
-  return hasMessage(k) ? t(k as MessageKey) : code;
-}
+/** What a machine's code means (invalid_target, local_unsupported). */
+export const machineCodeText = (code: string): string => codeText(code, 'machine.code');
+
+/** What the state of a machine's terminal service says (its code,
+ * features/terminals/messages.ts Code). */
+export const backendText = (code: string): string => codeText(code, 'backend');
 
 /** Whether a machine is actively connecting or waiting to retry automatically
  * (offers Stop only, no manual Retry/Disable intervention). */
@@ -221,7 +222,4 @@ export function machineStatusLabel(m: Pick<MachineState, 'status' | 'stopped'>):
 }
 
 /** What to do about a deployment failure (MachineState.failure). */
-export function failureText(code: string): string {
-  const k = `machine.failure.${code}`;
-  return hasMessage(k) ? t(k as MessageKey) : code;
-}
+export const failureText = (code: string): string => codeText(code, 'machine.failure');

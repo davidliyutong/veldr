@@ -4,7 +4,7 @@
 // file contents come from the hub's own routes (lib/files.ts).
 import { t } from '../../i18n';
 import { sendBody, type UploadOptions } from '../../lib/files';
-import { answer, failureCode, jsonInit, makeErrorText, PluginError, type AnswerBody } from '../../lib/pluginApi';
+import { answer, type AnswerBody, ApiError, failureCode, failureDetail, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
 
 /** The state of a path on a machine. */
 export interface Entry {
@@ -85,15 +85,10 @@ export interface Usage {
 }
 
 /** A failure with the code the hub or the machine gave. */
-export class FilesError extends PluginError {
-  constructor(code: string, message: string) {
-    super(code, message);
+export class FilesError extends ApiError {
+  constructor(code: string, message: string, detail?: string) {
+    super(code, message, 0, detail);
     this.name = 'FilesError';
-  }
-
-  /** The failure as the user reads it (the uploads panel asks). */
-  userText(): string {
-    return errorText(this);
   }
 }
 
@@ -106,7 +101,8 @@ export class ConflictError extends FilesError {
   }
 }
 
-/** A failure as the user reads it. */
+/** A failure as the user reads it (also errorText's of lib/api, which the
+ * uploads panel shows). */
 export const errorText = makeErrorText(FilesError, 'files.error', {
   // The message is the cause's code; legacy agents send EROFS as code
   // 'read_only' (the hub refuses with forbidden).
@@ -124,11 +120,11 @@ const base = (m: string) => `/api/m/${encodeURIComponent(m)}/p/files`;
  * save's conflict. */
 function failure(r: Response, j: AnswerBody): Error {
   if (r.status === 409 && j.error === 'conflict' && j.current) return new ConflictError(j.current as Entry);
-  return new FilesError(failureCode(r, j), j.message ?? r.statusText);
+  return new FilesError(failureCode(r, j), j.message ?? r.statusText, failureDetail(j));
 }
 
 const post = async <T>(m: string, action: string, body: Record<string, unknown>): Promise<T> =>
-  answer<T>(await fetch(`${base(m)}/${action}`, jsonInit('POST', body)), failure);
+  answer<T>(await request(`${base(m)}/${action}`, jsonInit('POST', body)), failure);
 
 const change = (m: string, action: string, body: Record<string, unknown>) => post<Result>(m, action, body);
 
@@ -158,7 +154,7 @@ export const filesApi = {
   /** What paths hold (Properties): walked on the machine, bounded there;
    * aborting signal stops the walk. */
   async usage(m: string, paths: string[], signal?: AbortSignal): Promise<Usage> {
-    const r = await fetch(`${base(m)}/usage`, { ...jsonInit('POST', { paths }), cache: 'no-store', signal });
+    const r = await request(`${base(m)}/usage`, { ...jsonInit('POST', { paths }), cache: 'no-store', signal });
     return answer<Usage>(r, failure);
   },
 
@@ -174,7 +170,7 @@ export const filesApi = {
       if (p.exclude.length === 0) q.append('exclude', '');
       else for (const pat of p.exclude) q.append('exclude', pat);
     }
-    const r = await fetch(`${base(m)}/find?${q}`, { cache: 'no-store', signal });
+    const r = await request(`${base(m)}/find?${q}`, { cache: 'no-store', signal });
     const data = await answer<FindResult>(r, failure);
     return { matches: Array.isArray(data.matches) ? data.matches : [], truncated: data.truncated };
   },
@@ -185,7 +181,7 @@ export const filesApi = {
 
   /** Whether reveal is offered to this page for machine m's paths. */
   async revealAvailable(m: string): Promise<boolean> {
-    const r = await fetch(`${base(m)}/reveal`, { cache: 'no-store' });
+    const r = await request(`${base(m)}/reveal`, { cache: 'no-store' });
     return !!(await answer<{ available?: boolean }>(r, failure)).available;
   },
 
@@ -198,7 +194,7 @@ export const filesApi = {
     if (o.replace) q.set('replace', '1');
     const r = (await sendBody(`${base(m)}/upload?${q}`, file, {
       ...o,
-      failure: (status, j) => new FilesError(j.error === 'too_large' ? 'upload_too_large' : (j.error ?? `http_${status}`), j.message ?? ''),
+      failure: (status, j) => new FilesError(j.error === 'too_large' ? 'upload_too_large' : (j.error ?? httpCode(status)), j.message ?? ''),
     })) as Result;
     return r.paths?.[0] ?? path;
   },
@@ -214,7 +210,7 @@ export const filesApi = {
       q.set('mtime', String(expect.mtime));
       q.set('size', String(expect.size));
     }
-    const r = await fetch(`${base(m)}/write?${q}`, {
+    const r = await request(`${base(m)}/write?${q}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: new TextEncoder().encode(text),

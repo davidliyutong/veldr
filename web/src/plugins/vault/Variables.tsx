@@ -27,7 +27,7 @@ import { useStore } from '../../state/store';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
-import { errorText, loadVault, useVault, vaultApi, VaultError, type VaultGroup, type VaultVariable } from './api';
+import { errorText, loadVault, useVault, vaultApi, VaultCode, VaultError, type VaultGroup, type VaultVariable } from './api';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { FreshPassphrase } from './fields';
 import { openVaultExport, openVaultImport } from './dialogs';
@@ -469,7 +469,7 @@ async function eachVariable(names: string[], change: (name: string) => Promise<u
     } catch (e) {
       failed.push(`${n}: ${errorText(e)}`);
       // Without the session, the others fail alike.
-      if (e instanceof VaultError && e.code === 'vault_session') break;
+      if (e instanceof VaultError && e.code === VaultCode.Session) break;
     }
   }
   return failed.length ? t('vault.bulk.failed', { failed: failed.join('; ') }) : '';
@@ -827,7 +827,7 @@ function BulkGroup({ names, onDone }: { names: string[]; onDone(err?: string): v
       await loadVault();
       onDone();
     } catch (e) {
-      if (e instanceof VaultError && e.code === 'vault_proof' && !asking) {
+      if (e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
         setAsking(true);
         setErr('');
       } else {
@@ -1079,7 +1079,7 @@ function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVariable; 
       await loadVault();
       onDone();
     } catch (e) {
-      if (!variable && e instanceof VaultError && e.code === 'vault_proof' && !asking) {
+      if (!variable && e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
         setAsking(true);
         setErr('');
       } else {

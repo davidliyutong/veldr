@@ -29,7 +29,8 @@ vi.mock('../bootstrap', () => ({
   retryFailedBootstrap: vi.fn(async () => {}),
   loadConfig: vi.fn(async () => {}),
 }));
-vi.mock('../lib/files', () => ({
+vi.mock('../lib/files', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/files')>()),
   listDir: vi.fn(async (_m: string, path: string) => ({
     dir: { path: path === '~' ? '/home/u' : path, is_dir: true },
     entries: [],

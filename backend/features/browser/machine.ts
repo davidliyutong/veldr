@@ -80,7 +80,10 @@ export function browserMachine(o: BrowserMachineOptions = {}) {
               last = e;
             }
           }
-          if (!c) throw new Fail('refused', 502, `nothing answers on port ${p.port} of the machine: ${(last as Error).message}`);
+          if (!c) {
+            const said = (last as Error).message;
+            throw new Fail('refused', 502, `nothing answers on port ${p.port} of the machine: ${said}`, { detail: said });
+          }
           const sock = c;
           sock.on('error', () => {});
           try {

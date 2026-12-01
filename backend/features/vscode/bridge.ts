@@ -8,6 +8,7 @@
 // which it acknowledges, and the theme the pages chose.
 import { z } from 'zod';
 import { writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Fail } from '#kernel/fail.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import type { Timing } from './timing.ts';
 
@@ -175,7 +176,7 @@ export class Bridge {
         const done = w.pending.get(m.id ?? '');
         if (!done) return;
         w.pending.delete(m.id ?? '');
-        done(m.ok ? undefined : new Error(m.error ?? ''));
+        done(m.ok ? undefined : new Fail('command_failed', 502, m.error ?? ''));
         return;
       }
       case 'sendToAgent':
@@ -294,7 +295,7 @@ export class Bridge {
         ready = !!cand && (p.score === 3 || t.folder === '' || (grace && p.score >= 2));
       }
       if (cand && (ready || this.now() >= deadline)) return cand;
-      if (this.now() >= deadline) throw new Error('no VS Code window is connected (code-server may still be starting)');
+      if (this.now() >= deadline) throw new Fail('no_window', 503, 'no VS Code window is connected (code-server may still be starting)');
       await this.wait(Math.min(this.timing.bridgePollMs, deadline - this.now()), signal);
     }
   }
@@ -323,7 +324,7 @@ export class Bridge {
       await Promise.race([
         acked,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('VS Code did not answer')), this.timing.bridgeAckMs);
+          timer = setTimeout(() => reject(new Fail('timeout', 504, 'VS Code did not answer')), this.timing.bridgeAckMs);
         }),
       ]);
     } finally {

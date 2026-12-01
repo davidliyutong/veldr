@@ -1,5 +1,6 @@
 // HTTP client for the Hub's authorization management endpoints (/api/access/*).
 import type { DeviceClass, Level, ResourceKind } from './access';
+import { answer, ApiError, ClientCode, codeText, jsonInit, request } from './lib/api';
 
 export interface AccessUser {
   id: string;
@@ -55,31 +56,32 @@ export interface AccessAdminSnapshot {
   };
 }
 
-export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; message?: string };
+/** An answer of the access endpoints: its data, or the code of its failure
+ * (accessErrorText says it). */
+export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string };
 
-async function request<T>(method: string, url: string, body?: unknown): Promise<ApiResult<T>> {
+/** Where the access endpoints' failure codes have texts of their own. */
+const ACCESS_ERRORS = 'access.error';
+
+/** The text of an access endpoint's failure code. */
+export const accessErrorText = (code: string): string => codeText(code, ACCESS_ERRORS);
+
+/** The answer of a request to the hub as an ApiResult. */
+export async function apiResult<T>(url: string, init?: RequestInit): Promise<ApiResult<T>> {
   try {
-    const r = await fetch(url, {
-      method,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const j = (await r.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!r.ok) {
-      return {
-        ok: false,
-        error: typeof j.error === 'string' && j.error ? j.error : 'failed',
-        message: typeof j.message === 'string' ? j.message : undefined,
-      };
-    }
-    return { ok: true, data: j as T };
-  } catch {
-    return { ok: false, error: 'network' };
+    return { ok: true, data: await answer<T>(await request(url, init)) };
+  } catch (e) {
+    return { ok: false, error: e instanceof ApiError ? e.code : ClientCode.Network };
   }
 }
 
+const call = <T>(method: string, url: string, body?: unknown): Promise<ApiResult<T>> => apiResult<T>(url, jsonInit(method, body));
+
+/** The hub's routes of authorization management. */
+const BASE = '/api/access';
+
 export function fetchAccessSnapshot(): Promise<ApiResult<AccessAdminSnapshot>> {
-  return request<AccessAdminSnapshot>('GET', '/api/access');
+  return call<AccessAdminSnapshot>('GET', BASE);
 }
 
 export function createAccessUser(input: {
@@ -88,22 +90,22 @@ export function createAccessUser(input: {
   defaultLevel?: Level | null;
   disabled?: boolean;
 }): Promise<ApiResult<{ rev: number; user: AccessUser }>> {
-  return request('POST', '/api/access/users', input);
+  return call('POST', `${BASE}/users`, input);
 }
 
 export function updateAccessUser(
   uid: string,
   patch: { name?: string; defaultLevel?: Level | null; disabled?: boolean },
 ): Promise<ApiResult<{ rev: number; user: AccessUser }>> {
-  return request('PATCH', `/api/access/users/${encodeURIComponent(uid)}`, patch);
+  return call('PATCH', `${BASE}/users/${encodeURIComponent(uid)}`, patch);
 }
 
 export function deleteAccessUser(uid: string): Promise<ApiResult<{ rev: number; deleted: string }>> {
-  return request('DELETE', `/api/access/users/${encodeURIComponent(uid)}`);
+  return call('DELETE', `${BASE}/users/${encodeURIComponent(uid)}`);
 }
 
 export function setAccessGrant(grant: AccessGrant): Promise<ApiResult<{ rev: number; grant: AccessGrant; grants: AccessGrant[] }>> {
-  return request('PUT', '/api/access/grants', grant);
+  return call('PUT', `${BASE}/grants`, grant);
 }
 
 export function deleteAccessGrant(
@@ -111,7 +113,7 @@ export function deleteAccessGrant(
   tag: string,
 ): Promise<ApiResult<{ rev: number; deleted: { subject: string; tag: string }; grants: AccessGrant[] }>> {
   const q = new URLSearchParams({ subject, tag });
-  return request('DELETE', `/api/access/grants?${q}`);
+  return call('DELETE', `${BASE}/grants?${q}`);
 }
 
 export function setResourceTags(
@@ -119,13 +121,13 @@ export function setResourceTags(
   resourceId: string,
   tags: readonly string[],
 ): Promise<ApiResult<{ rev: number; kind: ResourceKind; resourceId: string; tags: string[] }>> {
-  return request('PUT', '/api/access/tags', { kind, resourceId, tags });
+  return call('PUT', `${BASE}/tags`, { kind, resourceId, tags });
 }
 
 export function approvePairRequest(rid: string, user: string): Promise<ApiResult<{ rev: number; approved: ApprovedPairDevice }>> {
-  return request('POST', `/api/access/pair-requests/${encodeURIComponent(rid)}/approve`, { user });
+  return call('POST', `${BASE}/pair-requests/${encodeURIComponent(rid)}/approve`, { user });
 }
 
 export function rejectPairRequest(rid: string): Promise<ApiResult<{ rev: number; rejected: string }>> {
-  return request('DELETE', `/api/access/pair-requests/${encodeURIComponent(rid)}`);
+  return call('DELETE', `${BASE}/pair-requests/${encodeURIComponent(rid)}`);
 }

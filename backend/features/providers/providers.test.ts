@@ -11,7 +11,8 @@ import { Guard } from '#kernel/http/guard.ts';
 import { localSpec, memoryAudit, running, testMachines } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { listModels, MAX_MODELS_ANSWER, readBoundedText } from './clients.ts';
-import { parseErrorBody, ProviderFail, sanitize, upstreamFail } from './errors.ts';
+import { MAX_EXTERNAL_TEXT, sanitize } from '#shared/lib/redact.ts';
+import { parseErrorBody, ProviderFail, upstreamFail } from './errors.ts';
 import { parseEntries } from './files.ts';
 import { providersFeature, waitPollTick } from './hub.ts';
 import { MemoryModelCache } from './modelcache.ts';
@@ -106,12 +107,12 @@ describe('base URLs', () => {
 
 describe('errors', () => {
   test('sanitize drops keys, bearer tokens and control characters', () => {
-    const s = sanitize('Incorrect API key provided: sk-abcdefghijklmnop\u0007 Bearer xyz.abc key=SECRET', 'SECRET');
+    const s = sanitize('Incorrect API key provided: sk-abcdefghijklmnop\u0007 Bearer xyz.abc key=SECRET', { key: 'SECRET' });
     expect(s).not.toContain('sk-abcdefghijklmnop');
     expect(s).not.toContain('xyz.abc');
     expect(s).not.toContain('SECRET');
     expect(s).not.toMatch(/[\u0000-\u001f]/);
-    expect(sanitize('x'.repeat(1000)).length).toBeLessThanOrEqual(300);
+    expect(sanitize('x'.repeat(1000)).length).toBeLessThanOrEqual(MAX_EXTERNAL_TEXT);
   });
 
   test('parses OpenAI and Anthropic error bodies', () => {
@@ -129,13 +130,18 @@ describe('errors', () => {
       model: 'm',
     });
     expect(auth.code).toBe('auth_failed');
-    expect(auth.detail).toMatchObject({ provider: 'work', model: 'm', status: 401 });
-    expect(auth.detail.message).not.toContain('sk-1234567890abcdef');
+    expect(auth.provider).toMatchObject({ id: 'work', model: 'm', status: 401 });
+    expect(auth.detail).toBe('Incorrect API key [key]');
+    expect(auth.body()).toMatchObject({ error: 'auth_failed', detail: 'Incorrect API key [key]', provider: { id: 'work', status: 401 } });
     expect((await upstreamFail(res(429, '{}'), { provider: 'p' })).code).toBe('rate_limited');
     expect((await upstreamFail(res(429, '{"error":{"code":"insufficient_quota"}}'), { provider: 'p' })).code).toBe('quota_exceeded');
     expect((await upstreamFail(res(404, '{"error":{"message":"no such model"}}'), { provider: 'p' })).code).toBe('upstream_rejected');
     expect((await upstreamFail(res(503, 'busy'), { provider: 'p' })).code).toBe('upstream_error');
-    expect(new ProviderFail('auth_failed', 502, { provider: 'p' }).body().detail).toEqual({ provider: 'p' });
+    expect(new ProviderFail('auth_failed', 502, { id: 'p' }).body()).toEqual({
+      error: 'auth_failed',
+      message: 'auth_failed',
+      provider: { id: 'p' },
+    });
   });
 });
 
@@ -365,7 +371,7 @@ describe('streaming response byte cap', () => {
         },
         AbortSignal.timeout(5000),
       ),
-    ).rejects.toMatchObject({ code: 'invalid_response', detail: { message: 'answer too large' } });
+    ).rejects.toMatchObject({ code: 'invalid_response', message: 'answer too large', provider: { id: 'p' } });
 
     expect(cancelled).toBe(true);
     // Stopped immediately once chunk 5 crossed MAX_MODELS_ANSWER (1 MiB), without consuming trailing chunks up to 20.

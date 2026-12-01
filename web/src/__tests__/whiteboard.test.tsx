@@ -42,7 +42,7 @@ import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
 import { EXCALIDRAW_ASSET_PATH, ensureExcalidrawAssetPath } from '../plugins/whiteboard/excalidrawAssets';
-import { serializeScene } from '../plugins/whiteboard/scene';
+import { fingerprintStoredScene, sceneWatcher, serializeScene } from '../plugins/whiteboard/scene';
 import { openExistingWhiteboard, openNewWhiteboard, useWhiteboards } from '../plugins/whiteboard/state';
 import { WhiteboardPane } from '../plugins/whiteboard/WhiteboardPane';
 import type { WhiteboardRecord, WhiteboardSummary } from '../plugins/whiteboard/api';
@@ -195,6 +195,44 @@ describe('whiteboard plugin', () => {
     expect(s1.data.elements).toHaveLength(2);
     expect(Object.keys(s1.data.files ?? {})).toEqual(['f1']);
     expect(s1.data.appState).toEqual({ viewBackgroundColor: '#fff' });
+  });
+
+  it("leaves Excalidraw's defaults out of the scene, so a board stored without appState is the scene the editor reports", () => {
+    const defaults = { viewBackgroundColor: '#ffffff', gridSize: 20, gridStep: 5, gridModeEnabled: false, objectsSnapModeEnabled: false };
+    const reported = serializeScene([], { ...defaults, theme: 'dark', scrollX: 3 }, {});
+    expect(reported.data.appState).toEqual({});
+    expect(reported.fingerprint).toBe(fingerprintStoredScene({ elements: [], appState: {}, files: {} }));
+    // A board saved before with every key spelled out compares the same.
+    expect(fingerprintStoredScene({ elements: [], appState: { ...defaults }, files: {} })).toBe(reported.fingerprint);
+    // A changed one is kept.
+    expect(serializeScene([], { ...defaults, gridModeEnabled: true }, {}).data.appState).toEqual({ gridModeEnabled: true });
+  });
+
+  it('tells a change of what is saved from an update of the editor that changes nothing saved', () => {
+    const watch = sceneWatcher();
+    const el: Record<string, unknown> = { id: 'r1', version: 1, versionNonce: 11 };
+    const elements = [el];
+    const files = {};
+    expect(watch.changed(elements, { viewBackgroundColor: '#ffffff' }, files)).toBe(true);
+    // A pointer move: a new appState object, nothing persistent changed.
+    expect(watch.changed(elements, { viewBackgroundColor: '#ffffff', cursorX: 4, selectedElementIds: { r1: true } }, files)).toBe(false);
+    // Excalidraw changes an element in place, bumping its version.
+    el.x = 10;
+    el.version = 2;
+    el.versionNonce = 12;
+    expect(watch.changed(elements, { viewBackgroundColor: '#ffffff' }, files)).toBe(true);
+    expect(watch.changed(elements, { viewBackgroundColor: '#ffffff' }, files)).toBe(false);
+    // An element replaced, added, a file added, a persistent setting changed.
+    expect(watch.changed([{ ...el }], { viewBackgroundColor: '#ffffff' }, files)).toBe(true);
+    const next = [elements[0], { id: 'r2', version: 1, versionNonce: 5 }];
+    expect(watch.changed(next, { viewBackgroundColor: '#ffffff' }, files)).toBe(true);
+    const withFile = { f1: {} };
+    expect(watch.changed(next, { viewBackgroundColor: '#ffffff' }, withFile)).toBe(true);
+    expect(watch.changed(next, { viewBackgroundColor: '#000000' }, withFile)).toBe(true);
+    expect(watch.changed(next, { viewBackgroundColor: '#000000' }, withFile)).toBe(false);
+    // Another scene loaded.
+    watch.reset();
+    expect(watch.changed(next, { viewBackgroundColor: '#000000' }, withFile)).toBe(true);
   });
 
   it('debounces autosave and increments optimistic version across saves', async () => {
@@ -377,9 +415,10 @@ describe('whiteboard plugin', () => {
     await flushMicrotasks();
 
     expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+    // The scene's appState with the defaults it leaves out, so the editor drops local grid or snap changes too.
     expect(canvasSpy.updateScene).toHaveBeenCalledWith({
       elements: [{ id: 'remote-v4' }],
-      appState: { viewBackgroundColor: '#eeeeee' },
+      appState: { viewBackgroundColor: '#eeeeee', gridSize: 20, gridStep: 5, gridModeEnabled: false, objectsSnapModeEnabled: false },
     });
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v4');
 
@@ -501,7 +540,8 @@ describe('whiteboard plugin', () => {
       {
         id: 'board-1',
         version: 1,
-        data: { elements: [{ id: 'e1' }, { id: 'drawn' }], appState: { viewBackgroundColor: '#ffffff' }, files: {} },
+        // Excalidraw's default background is left out.
+        data: { elements: [{ id: 'e1' }, { id: 'drawn' }], appState: {}, files: {} },
       },
     ]);
     expect(boards['board-1'].version).toBe(2);

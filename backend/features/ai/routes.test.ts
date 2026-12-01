@@ -764,6 +764,34 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
+  // A subscription's agent at its usage limit: the answer has the code, the
+  // entry and model, and what the agent said, verbatim, as the detail.
+  test("a subscription's failure names its entry and model and keeps what the agent said", async () => {
+    const said = "You've hit your limit · resets 3pm (Asia/Shanghai)";
+    const subs: SubscriptionRunner = {
+      verified: (kind) => kind === 'claude',
+      probe: async () => [{ kind: 'claude', supportedPlatform: true, verified: true, available: true }],
+      run: async () => {
+        // As the one-shot runner fails (chat/machine/oneshotfail.ts).
+        throw new Fail('rate_limited', 429, `claude: ${said}`, { detail: said });
+      },
+      close: async () => {},
+    };
+    const h = makeAiHub({ ai: { subscriptions: subs }, settings: { 'ai.explain.provider': 'sub_claude', 'ai.explain.model': 'sonnet' } });
+    try {
+      const res = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'x' }) });
+      expect(res.status).toBe(429);
+      expect(await res.json()).toEqual({
+        error: 'rate_limited',
+        message: `claude: ${said}`,
+        detail: said,
+        provider: { id: 'claude', model: 'sonnet' },
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
   test("an agent's models are read by its CLI on the hub's host when chats are off, and kept", async () => {
     let asked = 0;
     const subs: SubscriptionRunner = {

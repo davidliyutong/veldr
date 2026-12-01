@@ -200,7 +200,7 @@ describe('ops this build does not serve', () => {
 const testProto = defineProtocol('t', {
   echo: { params: z.object({ text: z.string() }), result: z.object({ text: z.string() }) },
   big: { params: z.object({ n: z.int() }), result: z.object({ data: z.string() }) },
-  fail: { params: z.object({ code: z.string() }), result: z.object({}) },
+  fail: { params: z.object({ code: z.string(), detail: z.string().optional() }), result: z.object({}) },
   boom: { params: z.object({}), result: z.object({}) },
   wait: { params: z.object({}), result: z.object({}) },
   pipe: { params: z.object({}), result: z.object({}), stream: true },
@@ -213,7 +213,7 @@ describe('the plugin op', () => {
       echo: (p) => ({ text: p.text }),
       big: (p) => ({ data: 'x'.repeat(p.n) }),
       fail: (p) => {
-        throw new Fail(p.code, 400, 'it went wrong');
+        throw new Fail(p.code, 400, 'it went wrong', { detail: p.detail });
       },
       boom: () => {
         throw new TypeError('a bug');
@@ -257,6 +257,13 @@ describe('the plugin op', () => {
     r = await rig({ features: [side] });
     const ask = (action: string, params: unknown) => refusalOf(r!.session.request({ op: Op.Plugin, plugin: 't', action, params }));
     expect(await ask('fail', { code: 'conflict' })).toEqual({ ok: false, code: 'conflict', error: 'conflict: it went wrong' });
+    // What a program said comes as the refusal's detail.
+    expect(await ask('fail', { code: 'git_failed', detail: 'fatal: bad\n' })).toEqual({
+      ok: false,
+      code: 'git_failed',
+      error: 'git_failed: it went wrong',
+      detail: 'fatal: bad',
+    });
     expect((await ask('boom', {})).code).toBe('failed');
     expect((await ask('echo', { text: 7 })).code).toBe('bad_params');
     expect((await ask('nope', {})).code).toBe('bad_params');

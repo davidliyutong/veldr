@@ -17,7 +17,8 @@ import {
   workspaceTitle,
 } from '../actions';
 import {
-  codeText,
+  backendText,
+  machineCodeText,
   failureText,
   isMachineAttempting,
   isMachineStoppedOrFailed,
@@ -25,10 +26,10 @@ import {
   shortPath,
   type MachineState,
 } from '../lib/machine';
-import { useSidebarSections, useViewStatusOf } from '../plugins/registry';
+import { useSidebarSections, useViewsOf, useViewStatusOf } from '../plugins/registry';
 import { PluginBoundary } from './PluginBoundary';
 import { StatusDot, statusLabel } from './StatusDot';
-import { t, type MessageKey } from '../i18n';
+import { t } from '../i18n';
 import { withKey } from '../keymap';
 import { APP_NAME, storage } from '../brand';
 import { InlineEdit } from './InlineEdit';
@@ -53,6 +54,7 @@ import { navigationKey, TypeAhead, type NavRow } from './tree';
 import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW } from '../rowKeys';
 import { agentKey, agentOfKey, useSwipe, workspaceKey } from '../swipe';
 import { isMac } from '../keys';
+import { DragClass } from '../drag';
 
 const MACHINES: MultiScope = { kind: 'machine' };
 const workspacesOf = (m: string): MultiScope => ({ kind: 'workspace', m });
@@ -348,7 +350,7 @@ const SidebarResizer = memo(function SidebarResizer() {
     const startW = s.sidebarWidth;
     const appEl = ev.currentTarget.closest<HTMLElement>('.app');
     let moved = false;
-    document.body.classList.add('resizing');
+    document.body.classList.add(DragClass.Resizing);
     const rawWidth = (e: PointerEvent) => startW + e.clientX - start;
     const clamp = (w: number) => Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, w)));
     const move = (e: PointerEvent) => {
@@ -356,7 +358,7 @@ const SidebarResizer = memo(function SidebarResizer() {
       appEl?.style.setProperty('--sidebar-w', `${clamp(rawWidth(e))}px`);
     };
     const finish = (e: PointerEvent, commit: boolean) => {
-      document.body.classList.remove('resizing');
+      document.body.classList.remove(DragClass.Resizing);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
@@ -424,11 +426,13 @@ const Inbox = memo(function Inbox() {
       })
       .join('\n'),
   );
-  useViewStatusOf(() =>
+  const attentionSig = () =>
     attentionList()
       .map((i) => `${i.m} ${i.terminal} ${i.status} ${attentionName(i)}`)
-      .join('\n'),
-  );
+      .join('\n');
+  useViewStatusOf(attentionSig);
+  // A plugin's pane's title follows its plugin's state too (a chat renamed).
+  useViewsOf(attentionSig);
   const all = attentionList();
   const items = all.filter((i) => i.status === 'blocked' || i.status === 'done');
   const working = all.filter((i) => i.status === 'working').length;
@@ -500,7 +504,7 @@ const Inbox = memo(function Inbox() {
 
 /** Why a machine is not connected, as its tooltip says it. */
 function machineProblem(m: MachineState): string {
-  return [m.code && codeText(m.code), m.failure && failureText(m.failure), m.error].filter(Boolean).join('\n');
+  return [m.code && machineCodeText(m.code), m.failure && failureText(m.failure), m.error].filter(Boolean).join('\n');
 }
 
 const WorkspaceItem = memo(function WorkspaceItem({
@@ -527,6 +531,8 @@ const WorkspaceItem = memo(function WorkspaceItem({
   const agg = useTerms((s) => workspaceStatus(m.id, w, s.machines[m.id]?.terminals));
   useViewStatusOf(() => workspaceStatus(m.id, w) ?? '');
   const name = useTerms(() => workspaceTitle(m.id, w));
+  // Named after a plugin's pane's directory, which follows its plugin's state.
+  useViewsOf(() => workspaceTitle(m.id, w));
   const linkedPresetsLabel = useWorkspacePresets((s) => workspacePresetNames(m.id, w.id, s).join(', '));
   // The row stays quiet: the tab count and linked presets are in the tooltip.
   const about = [
@@ -723,7 +729,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
               {machineStatusLabel(m)}
               {m.status === 'connecting' && m.deploy && <DeployProgress deploy={m.deploy} />}
               {m.status === 'error' && m.retrying && <div className="small">{t('machine.retrying')}</div>}
-              {m.code && <div className="small">{codeText(m.code)}</div>}
+              {m.code && <div className="small">{machineCodeText(m.code)}</div>}
               {m.failure && <div className="small">{failureText(m.failure)}</div>}
               {m.error && <div className="small ellipsis2">{m.error}</div>}
               {m.status === 'disabled' && !viewOnly && (
@@ -754,7 +760,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
           )}
           {m.status === 'ready' && backend?.phase === 'error' && (
             <div className="machine-status ms-notice" title={backend.code}>
-              {t(`backend.${backend.code}` as MessageKey)}
+              {backendText(backend.code)}
               {!viewOnly && (
                 <div className="row">
                   <button disabled={busy} onClick={() => void actions.terminalCore(m.id, 'start')}>

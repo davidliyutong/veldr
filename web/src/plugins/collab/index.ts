@@ -1,17 +1,18 @@
 // Agent Collaboration plugin (docs/features/47-agent-collab.md).
-import { Network } from 'lucide-react';
+import { Handshake } from 'lucide-react';
 import type { PluginDef } from '../api';
 import { collabMessage } from './api';
 import { CollabOverlays } from './Approvals';
 import { CollabPanel } from './CollabPanel';
+import { COLLAB_PANEL_COMMAND, COLLAB_PLUGIN } from './constants';
 
 export const collabPlugin: PluginDef = {
-  id: 'collab',
+  id: COLLAB_PLUGIN,
   title: 'plugins.collab.title',
   description: 'plugins.collab.description',
-  icon: Network,
-  panels: [{ id: 'collab', title: 'plugins.collab.title', icon: Network, component: CollabPanel, command: 'view.panel.collab' }],
+  icon: Handshake,
+  panels: [{ id: COLLAB_PLUGIN, title: 'plugins.collab.title', icon: Handshake, component: CollabPanel, command: COLLAB_PANEL_COMMAND }],
   statusItems: [CollabOverlays],
-  settings: { section: 'collab' },
+  settings: { section: COLLAB_PLUGIN },
   onMessage: collabMessage,
 };

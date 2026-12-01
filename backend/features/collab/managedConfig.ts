@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
-import { dirname, join, posix } from 'node:path';
+import { basename, dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '#kernel/fail.ts';
 import type { ExecutableMcpEntry, ManagedConfigFile, ManagedConfigRelease } from './types.ts';
@@ -19,6 +19,20 @@ const ALLOWED_ROOTS: ReadonlySet<string> = new Set(ALLOWED_CONFIG_CATEGORIES);
 export const MAX_CONFIG_FILES = 256;
 export const MAX_CONFIG_FILE_BYTES = 256 * 1024;
 export const MAX_CONFIG_BUNDLE_BYTES = 4 * 1024 * 1024;
+/** The commit message of a version published without a summary; the
+ * release itself keeps none (ManagedConfigRelease.summary ''). */
+const COMMIT_MESSAGE = 'Update managed config';
+/** The most of git's output a failure carries. */
+const MAX_GIT_DETAIL = 2000;
+
+/** A git command of the repository that failed (500 git_failed): what git
+ * printed is the answer's `detail` too, external text the UI shows as it is
+ * after the code's text. */
+export class GitFail extends Fail {
+  constructor(command: string, detail: string) {
+    super('git_failed', 500, `git ${command}: ${detail}`, { detail });
+  }
+}
 
 export interface CredentialFinding {
   path: string;
@@ -292,21 +306,32 @@ export class ManagedConfigRepo {
     return this.repoDir;
   }
 
+  /** git's stdout; a failure is git_missing without git, else a GitFail
+   * with what git printed. */
   private async git(args: string[]): Promise<string> {
-    const { stdout } = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args], {
-      cwd: this.repoDir,
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: 'collab-config',
-        GIT_AUTHOR_EMAIL: 'collab-config@local',
-        GIT_COMMITTER_NAME: 'collab-config',
-        GIT_COMMITTER_EMAIL: 'collab-config@local',
-        GIT_TERMINAL_PROMPT: '0',
-      },
-      timeout: 15_000,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    return stdout;
+    try {
+      const { stdout } = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args], {
+        cwd: this.repoDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'collab-config',
+          GIT_AUTHOR_EMAIL: 'collab-config@local',
+          GIT_COMMITTER_NAME: 'collab-config',
+          GIT_COMMITTER_EMAIL: 'collab-config@local',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+        timeout: 15_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      return stdout;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') throw new Fail('git_missing', 503, 'git is not installed on the hub');
+      const stderr = (e as { stderr?: unknown }).stderr;
+      const said = typeof stderr === 'string' && stderr.trim() ? stderr : e instanceof Error ? e.message : String(e);
+      // The repository's place is its administrators' (GET /config tells it
+      // to them alone): git's words name it by its folder's name.
+      throw new GitFail(args[0] ?? '', said.replaceAll(this.repoDir, basename(this.repoDir)).trim().slice(0, MAX_GIT_DETAIL));
+    }
   }
 
   private async ensureInit(): Promise<void> {
@@ -446,9 +471,12 @@ export class ManagedConfigRepo {
       fs.writeFileSync(abs, f.content, { encoding: 'utf8', mode: 0o600 });
     }
 
-    const summary = (input.summary?.trim() || 'Update managed config').slice(0, 200);
+    // The publisher's summary, or none: the UI says a release without one
+    // in its own words. The commit needs a message, which is the
+    // repository's only.
+    const summary = (input.summary?.trim() ?? '').slice(0, 200);
     await this.git(['add', '-A']);
-    await this.git(['commit', '--allow-empty', '-m', summary]);
+    await this.git(['commit', '--allow-empty', '-m', summary || COMMIT_MESSAGE]);
     const commitSha = (await this.git(['rev-parse', 'HEAD'])).trim();
     this.versionSeq++;
     const version = `v${this.versionSeq}-${commitSha.slice(0, 8)}`;

@@ -16,6 +16,7 @@ import { openMenu, type MenuEntry } from '../contextMenu';
 import { PluginBoundary } from './PluginBoundary';
 import { openPanelInPane, startPanelDrag } from '../panelPanes';
 import { useSwipe } from '../swipe';
+import { DragClass } from '../drag';
 
 /** A press that may become a drag of a panel along the rail or onto the panes. */
 function dragPanel(ev: React.PointerEvent, panel: PanelDef, fromRail = false) {
@@ -202,7 +203,7 @@ const PanelResizer = memo(function PanelResizer() {
     const panel = s.panel;
     const appEl = ev.currentTarget.closest<HTMLElement>('.app');
     let moved = false;
-    document.body.classList.add('resizing');
+    document.body.classList.add(DragClass.Resizing);
     const rawWidth = (e: PointerEvent) => startW - (e.clientX - start);
     const clamp = (w: number) => Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
     const applyVar = (w: number) => {
@@ -215,7 +216,7 @@ const PanelResizer = memo(function PanelResizer() {
       applyVar(clamp(rawWidth(e)));
     };
     const finish = (e: PointerEvent, commit: boolean) => {
-      document.body.classList.remove('resizing');
+      document.body.classList.remove(DragClass.Resizing);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);

@@ -62,6 +62,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'whiteboard.error.forbidden': '你没有修改白板的权限。',
   'whiteboard.error.read_only': 'Hub 数据库当前为只读状态。',
   'whiteboard.error.limit_exceeded': '已达到白板数量上限。',
-  'whiteboard.error.network': '无法连接到 Hub：{error}',
+  'whiteboard.error.network': '无法连接到 Hub。',
   'whiteboard.error.failed': '白板请求失败：{error}',
 };

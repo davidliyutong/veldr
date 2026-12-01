@@ -4,7 +4,7 @@ import { PanelTopOpen, PanelTopClose } from 'lucide-react';
 import { agentKind } from '../../conversation/kinds';
 import { t } from '../../i18n';
 import { agentOf } from '../../lib/machine';
-import { previewKey, useTerminalPreviewState } from '../../components/terminalPreview/state';
+import { CurtainMode, previewKey, useTerminalPreviewState } from '../../components/terminalPreview/state';
 import { useTerms } from '../../state/terms';
 import { isLive } from '../../term/protocol';
 import type { HeaderActionsComponent } from '../api';
@@ -12,14 +12,14 @@ import type { HeaderActionsComponent } from '../api';
 export const PreviewToggle: HeaderActionsComponent = ({ m, terminal }) => {
   const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
   const key = previewKey(m, terminal);
-  const mode = useTerminalPreviewState((s) => s.panes[key]?.mode ?? 'cli');
+  const mode = useTerminalPreviewState((s) => s.panes[key]?.mode ?? CurtainMode.Cli);
   const toggle = useTerminalPreviewState((s) => s.toggle);
 
   const agent = agentOf(record);
   const kind = agent ? agentKind(agent) : undefined;
   if (!record || !isLive(record) || !kind?.transcript) return null;
 
-  const open = mode !== 'cli';
+  const open = mode !== CurtainMode.Cli;
   const label = open ? t('agents.preview.close', { agent: kind.title }) : t('agents.preview.open', { agent: kind.title });
 
   return (

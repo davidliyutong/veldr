@@ -47,4 +47,5 @@ export const zhCN: Record<keyof typeof en, string> = {
   'agents.preview.sendViewOnly': '只读模式下无法向终端发送输入。',
   'agents.preview.sendNotLive': '终端已结束运行。',
   'agents.preview.sendFailed': '无法向终端发送输入。',
+  'command.agents.preview.cycle': '切换智能体预览形态',
 };

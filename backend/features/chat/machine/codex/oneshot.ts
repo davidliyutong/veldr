@@ -28,11 +28,48 @@ import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
 import { agentEnv, type Env } from '../host/env.ts';
-import type { ThreadStartParams, TurnStartParams } from './appserver.gen.ts';
-import { Conn, RpcError } from './rpc.ts';
+import { httpStatusCode, OneshotCode, oneshotFail, stderrSaid } from '../oneshotfail.ts';
+import type { CodexErrorInfo, RateLimitReachedType, ThreadStartParams, TurnError, TurnStartParams } from './appserver.gen.ts';
+import { httpStatusOf, unauthorized } from './mapping.ts';
+import { Conn } from './rpc.ts';
 import { initialize, listModels, refuse } from './session.ts';
 
 const CODEX_ONESHOT_TIMING: StopTiming = { grace: 2000, term: 5000, drain: 1000 };
+/** The agent's name in the failures' messages. */
+const AGENT = 'codex';
+
+/** The codexErrorInfo kinds a failure's code is read from. */
+const CodexError = {
+  UsageLimitExceeded: 'usageLimitExceeded',
+  RateLimitExceeded: 'rateLimitExceeded',
+} as const satisfies Record<string, CodexErrorInfo>;
+
+/** The limits a rate limit snapshot says were reached that are the
+ * account's credit, not a window that comes back. */
+const CREDITS_DEPLETED: readonly RateLimitReachedType[] = ['workspace_owner_credits_depleted', 'workspace_member_credits_depleted'];
+
+/** The code of a failed turn, from what Codex states: its error's
+ * codexErrorInfo (a refused sign-in as the chat adapter reads it:
+ * mapping.ts unauthorized; a usage or rate limit; the endpoint's HTTP
+ * status) and the limit its rate limit snapshot says was reached (credits
+ * depleted is the quota); anything else is provider_error. */
+export function codexFailureCode(e: TurnError | null | undefined, reached?: RateLimitReachedType | null): OneshotCode {
+  const info = e?.codexErrorInfo;
+  if (unauthorized(info)) return OneshotCode.AuthRequired;
+  if (info === CodexError.UsageLimitExceeded || info === CodexError.RateLimitExceeded) {
+    return reached && CREDITS_DEPLETED.includes(reached) ? OneshotCode.QuotaExceeded : OneshotCode.RateLimited;
+  }
+  return httpStatusCode(httpStatusOf(info)) ?? OneshotCode.ProviderError;
+}
+
+/** What Codex said of a failed turn: its message, and its additional
+ * details when it has them. */
+export function codexSaid(e: TurnError | null | undefined): string {
+  if (!e) return '';
+  const more = typeof e.additionalDetails === 'string' ? e.additionalDetails.trim() : '';
+  const msg = typeof e.message === 'string' ? e.message.trim() : '';
+  return more && more !== msg ? `${msg} (${more})` : msg;
+}
 
 /** CLI -c overrides passed to `codex app-server` so user MCP servers, apps,
  * plugins, hooks, shell/browser/computer-use tools, and shell snapshots are
@@ -93,6 +130,11 @@ export interface CodexOneshotResult {
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Whether v is a TurnError (it has its message). */
+function isTurnError(v: unknown): v is TurnError {
+  return isObj(v) && typeof v.message === 'string';
 }
 
 function makeScratchDir(root?: string): string {
@@ -212,7 +254,11 @@ export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOn
   let finalText = '';
   let inputTokens: number | undefined;
   let outputTokens: number | undefined;
-  let turnError: string | undefined;
+  // A failed turn: its error (or the last error Codex gave up on), and the
+  // limit the rate limit snapshot says was reached.
+  let turnFailed = false;
+  let turnError: TurnError | undefined;
+  let reached: RateLimitReachedType | null | undefined;
   let activeTurnId = '';
   let turnFinished = false;
   let resolveTurn!: () => void;
@@ -258,13 +304,18 @@ export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOn
             if (activeTurnId && id && id !== activeTurnId) return;
             const status = typeof turn?.status === 'string' ? turn.status : 'completed';
             if (status === 'failed') {
-              const err = isObj(turn?.error) && typeof turn.error.message === 'string' ? turn.error.message : 'Codex turn failed';
-              turnError = err;
+              turnFailed = true;
+              if (isTurnError(turn?.error)) turnError = turn.error;
             }
             turnFinished = true;
             resolveTurn();
-          } else if (method === 'error' && typeof params.message === 'string' && !params.willRetry) {
-            turnError = params.message;
+          } else if (method === 'error' && isTurnError(params.error) && !params.willRetry) {
+            // ErrorNotification: an error Codex does not retry, which fails the turn.
+            turnFailed = true;
+            turnError = params.error;
+          } else if (method === 'account/rateLimits/updated' && isObj(params.rateLimits)) {
+            const r = params.rateLimits.rateLimitReachedType;
+            if (typeof r === 'string') reached = r as RateLimitReachedType;
           }
         },
         request(r) {
@@ -307,7 +358,7 @@ export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOn
     };
     const started = await conn.call('thread/start', threadParams, req.signal);
     const threadId = started.thread?.id;
-    if (!threadId) throw new Fail('provider_error', 502, 'codex: empty thread id');
+    if (!threadId) throw oneshotFail(OneshotCode.ProviderError, AGENT, '', 'empty thread id');
 
     const turnParams: TurnStartParams = {
       threadId,
@@ -323,16 +374,18 @@ export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOn
     const turnStart = await conn.call('turn/start', turnParams, req.signal);
     activeTurnId = turnStart.turn?.id ?? '';
 
+    const p = proc;
     await Promise.race([
       turnDone,
       conn.closed.then(() => {
-        if (!turnFinished) throw new Fail('provider_error', 502, 'codex app-server exited before turn completed');
+        if (!turnFinished)
+          throw oneshotFail(OneshotCode.ProviderError, AGENT, stderrSaid(p.stderr()), 'app-server exited before the turn completed');
       }),
     ]);
 
-    if (turnError) throw new Fail('provider_error', 502, `codex: ${turnError}`);
+    if (turnFailed) throw oneshotFail(codexFailureCode(turnError, reached), AGENT, codexSaid(turnError), 'the turn failed');
     const text = (finalText || deltas.join('')).trim();
-    if (!text) throw new Fail('provider_error', 502, 'codex: empty output');
+    if (!text) throw oneshotFail(OneshotCode.ProviderError, AGENT, '', 'empty output');
     return {
       text,
       model: started.model || req.model || 'codex',
@@ -342,8 +395,8 @@ export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOn
   } catch (e) {
     if (req.signal.aborted) throw e;
     if (e instanceof Fail) throw e;
-    if (e instanceof RpcError) throw new Fail('provider_error', 502, `codex: ${e.message}`);
-    throw new Fail('provider_error', 502, `codex: ${(e as Error).message}`);
+    // A call Codex refused (RpcError: its own message), or one that broke.
+    throw oneshotFail(OneshotCode.ProviderError, AGENT, (e as Error).message);
   } finally {
     req.signal.removeEventListener('abort', onAbort);
     conn?.close();
@@ -381,7 +434,7 @@ export async function listCodexModels(req: CodexModelsRequest): Promise<{ id: st
     const models = await Promise.race([
       ask,
       conn.closed.then(() => {
-        throw new Fail('provider_error', 502, 'codex app-server exited before listing its models');
+        throw oneshotFail(OneshotCode.ProviderError, AGENT, '', 'app-server exited before listing its models');
       }),
     ]);
     return models.toModelOptions().map((m) => ({
@@ -393,7 +446,7 @@ export async function listCodexModels(req: CodexModelsRequest): Promise<{ id: st
     if (req.signal.aborted) throw e;
     if (signal.aborted) throw new Fail('timeout', 504, 'codex: no model list in time');
     if (e instanceof Fail) throw e;
-    throw new Fail('provider_error', 502, `codex: models: ${(e as Error).message}`);
+    throw oneshotFail(OneshotCode.ProviderError, `${AGENT}: models`, (e as Error).message);
   } finally {
     conn?.close();
     if (proc) await proc.stop(CODEX_ONESHOT_TIMING).catch(() => {});

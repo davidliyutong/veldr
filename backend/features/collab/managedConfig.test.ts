@@ -7,6 +7,7 @@ import { SLUG } from '#shared/lib/brand.ts';
 import {
   confirmationTokenFor,
   detectExecutableMcp,
+  GitFail,
   ManagedConfigRepo,
   scanCredentials,
   scrubCredentials,
@@ -56,6 +57,22 @@ describe('Git-backed managed config repository (§9.4)', () => {
       publisher: 'alice',
     });
     expect(clean.status).toBe('published');
+    if (clean.status === 'published') expect(clean.release.summary).toBe('Initial clean config');
+
+    // A version published without a summary keeps none (the UI says so in
+    // its own words), though its commit has a message.
+    const bare = await repo.publish({ files: [{ path: 'rules/style.md', content: 'Run the tests.\n' }], summary: '  ' });
+    expect(bare.status === 'published' && bare.release.summary).toBe('');
+
+    // A git failure carries what git printed as detail, which names the
+    // repository by its folder's name only.
+    fs.writeFileSync(join(repo.dir, '.git', 'index'), 'not an index');
+    const failed = await repo.publish({ files: [{ path: 'rules/style.md', content: 'Run all the tests.\n' }] }).catch((e: unknown) => e);
+    expect(failed).toBeInstanceOf(GitFail);
+    const answer = (failed as GitFail).body();
+    expect(answer.error).toBe('git_failed');
+    expect(answer.detail).toMatch(/index/);
+    expect(answer.detail).not.toContain(repo.dir);
 
     // Literal API keys, GitHub tokens, AWS keys, PEM keys, and Basic Auth URLs are rejected!
     const badSamples = [

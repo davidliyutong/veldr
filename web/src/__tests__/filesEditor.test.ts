@@ -209,9 +209,12 @@ vi.mock('../plugins/monaco', () => ({
 }));
 
 import { useStore } from '../state/store';
-import { useTerms } from '../state/terms';
+import { terms, useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
+import * as L from '../term/layout';
 import type { Layout } from '../term/layout';
+import { definePlugins } from '../plugins/registry';
+import { DATABASES_PLUGIN, DATABASES_VIEW, SQLITE_SOURCE } from '../plugins/databases/view';
 import { t } from '../i18n';
 import { keyLabel } from '../keys';
 import {
@@ -238,15 +241,16 @@ import { settle } from './fakeTerms';
 
 /** The file on the machine. */
 let file: { text: string | Uint8Array<ArrayBuffer>; size: number; mtime: number } | undefined;
-/** The status /file answers with instead of the file (a stat that failed). */
+/** The status /file answers with instead of the file (a stat that failed),
+ * and its code (the header of a plain-text failure). */
 let fileStatus: number | undefined;
-let fileErrorBody: string | undefined;
+let fileErrorCode: string | undefined;
 /** While set, reading the file's contents waits for it. */
 let hold: Promise<void> | undefined;
 /** While set, saving the file waits for it. */
 let holdWrite: Promise<void> | undefined;
 const writes: Array<{ q: URLSearchParams; body: string; raw: Uint8Array }> = [];
-const fileRequests: Array<{ method: string; path: string; maxSize: string | null }> = [];
+const fileRequests: Array<{ method: string; path: string; maxSize: string | null; range: string | null }> = [];
 const statRequests: string[][] = [];
 /** The next write stops partway (the machine's disk is full). */
 let failWrite = false;
@@ -256,10 +260,21 @@ function stubFetch() {
     const url = new URL(input, 'http://x');
     const method = init?.method ?? 'GET';
     if (url.pathname === '/api/m/m/file') {
-      fileRequests.push({ method, path: url.searchParams.get('path') ?? '', maxSize: url.searchParams.get('max_size') });
-      if (fileStatus) return new Response(fileErrorBody ?? 'lstat: input/output error', { status: fileStatus });
+      const range = new Headers(init?.headers).get('Range');
+      fileRequests.push({ method, path: url.searchParams.get('path') ?? '', maxSize: url.searchParams.get('max_size'), range });
+      if (fileStatus)
+        return new Response('lstat: input/output error', {
+          status: fileStatus,
+          headers: fileErrorCode ? { 'X-Error-Code': fileErrorCode } : {},
+        });
       if (!file) return new Response('not found', { status: 404 });
       const etag = `W/"${file.size.toString(16)}-${file.mtime.toString(16)}"`;
+      // A range of the file's first bytes, as the hub answers one (serve.ts).
+      const first = range && /^bytes=0-(\d+)$/.exec(range);
+      if (first) {
+        const bytes = typeof file.text === 'string' ? new TextEncoder().encode(file.text) : file.text;
+        return new Response(bytes.slice(0, Number(first[1]) + 1), { status: 206, headers: { ETag: etag } });
+      }
       const headers = { ETag: etag, 'Content-Length': String(file.size) };
       if (method !== 'HEAD' && hold) await hold;
       return new Response(method === 'HEAD' ? null : file.text, { status: 200, headers });
@@ -321,7 +336,7 @@ describe('EditorPane', () => {
   beforeEach(() => {
     file = { text: 'hello', size: 5, mtime: 7000 };
     fileStatus = undefined;
-    fileErrorBody = undefined;
+    fileErrorCode = undefined;
     hold = undefined;
     holdWrite = undefined;
     writes.length = 0;
@@ -594,6 +609,90 @@ describe('EditorPane', () => {
     }
   });
 
+  describe('SQLite databases', () => {
+    const header = new TextEncoder().encode('SQLite format 3\0');
+    /** A database's first page, as SQLite writes it: the header, then binary. */
+    const database = () => new Uint8Array([...header, 0x10, 0x00, 0x01, 0x01, 0x00, 0x40, 0x20, 0x20, ...new Uint8Array(64)]);
+    const setDatabasesOn = (on: boolean) =>
+      useSettings.setState((s) => ({ values: { ...s.values, [`plugins.${DATABASES_PLUGIN}.enabled`]: { value: on, source: 'global' } } }));
+
+    beforeEach(() => definePlugins([{ id: DATABASES_PLUGIN, title: 'databases.title', icon: () => null }]));
+    afterEach(() => {
+      definePlugins([]);
+      useSettings.setState((s) => {
+        const { [`plugins.${DATABASES_PLUGIN}.enabled`]: _, ...values } = s.values;
+        return { values };
+      });
+      vi.restoreAllMocks();
+    });
+
+    it('tells a database from other files that are not text by its header, whatever its name', async () => {
+      file = { text: database(), size: 88, mtime: 1 };
+      expect(await loadText('m', '/home/u/History')).toEqual({ kind: 'binary', sqlite: true });
+      file = { text: new Uint8Array([0x89, 0x50, 0, 1]), size: 4, mtime: 1 };
+      expect(await loadText('m', '/home/u/app.db')).toEqual({ kind: 'binary', sqlite: false });
+    });
+
+    it('reads only the header of a database too large to edit', async () => {
+      file = { text: database(), size: 9 << 20, mtime: 1 };
+      expect(await loadText('m', '/home/u/big.sqlite')).toEqual({ kind: 'tooLarge', sqlite: true });
+      expect(fileRequests.map((r) => [r.maxSize, r.range])).toEqual([
+        [String(8 << 20), null],
+        [null, `bytes=0-${header.length - 1}`],
+      ]);
+      file = { text: 'x', size: 9 << 20, mtime: 1 };
+      expect(await loadText('m', '/home/u/big.db')).toEqual({ kind: 'tooLarge', sqlite: false });
+    });
+
+    it('turns the editor into the database viewer of the file, in its place', async () => {
+      setDatabasesOn(true);
+      file = { text: database(), size: 88, mtime: 1 };
+      const mutate = vi.spyOn(terms, 'mutate').mockReturnValue(true);
+      await render('/home/u/app.db');
+      expect(host.textContent).toContain(t('files.sqlite', { name: 'app.db' }));
+      expect(host.textContent).not.toContain(t('files.binary', { name: 'app.db' }));
+      expect(button(t('preview.download'))).toBeDefined();
+      const open = button(t('files.openInDatabaseViewer'))!;
+      expect(open.classList.contains('primary')).toBe(true);
+      mutate.mockClear();
+      await act(async () => open.click());
+      expect(mutate).toHaveBeenCalledTimes(1);
+      const before = L.openPane(L.createWorkspace(L.emptyLayout, 'w', 'home', '/home/u'), {
+        view: { id: 'v1', plugin: 'files', kind: 'editor', path: '/home/u/app.db' },
+      });
+      const after = mutate.mock.calls[0][1](before);
+      expect(mutate.mock.calls[0][0]).toBe('m');
+      expect((L.findLeaf(after, 'view:v1') as L.PluginLeaf).view).toEqual({
+        id: 'v1',
+        plugin: DATABASES_PLUGIN,
+        kind: DATABASES_VIEW,
+        source: SQLITE_SOURCE,
+        path: '/home/u/app.db',
+      });
+    });
+
+    it('offers to turn the databases plugin on while it is off, unless view only', async () => {
+      setDatabasesOn(false);
+      file = { text: database(), size: 88, mtime: 1 };
+      await render('/home/u/app.db');
+      expect(host.textContent).toContain(t('files.sqlite', { name: 'app.db' }));
+      expect(host.textContent).toContain(t('files.sqlite.pluginOff'));
+      expect(button(t('files.openInDatabaseViewer'))).toBeUndefined();
+      await act(async () => button(t('files.sqlite.turnOn'))!.click());
+      await flush();
+      expect(useSettings.getState().values[`plugins.${DATABASES_PLUGIN}.enabled`]?.value).toBe(true);
+      expect(button(t('files.openInDatabaseViewer'))).toBeDefined();
+
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      setDatabasesOn(false);
+      useStore.getState().setViewOnly(true);
+      await render('/home/u/app.db');
+      expect(host.textContent).toContain(t('files.sqlite.pluginOff'));
+      expect(button(t('files.sqlite.turnOn'))).toBeUndefined();
+    });
+  });
+
   it("marks the lines that differ from the quick diff provider's text", async () => {
     const stop = registerQuickDiff({ follow: () => () => {}, original: async () => 'hello\nold\n' });
     try {
@@ -616,12 +715,14 @@ describe('EditorPane', () => {
     fileStatus = 502;
     expect(await loadText('m', '/a.txt')).toEqual({ kind: 'error', message: t('files.error.transport') });
     fileStatus = 500;
+    fileErrorCode = 'stat';
+    // Its code's text, never the machine's words.
+    expect(await loadText('m', '/a.txt')).toEqual({ kind: 'error', message: t('files.readFailed', { error: t('error.stat') }) });
+    fileErrorCode = undefined;
     expect(await loadText('m', '/a.txt')).toEqual({
       kind: 'error',
-      message: t('files.readFailed', { error: 'lstat: input/output error' }),
+      message: t('files.readFailed', { error: t('failure.unexpected', { code: 'http_500' }) }),
     });
-    fileErrorBody = '';
-    expect(await loadText('m', '/a.txt')).toEqual({ kind: 'error', message: t('files.readFailed', { error: 'HTTP 500' }) });
     expect(writes).toEqual([]);
   });
 
@@ -1270,7 +1371,7 @@ describe('EditorPane', () => {
 
     it('shows a folder notice with Show in Explorer when /file reports a directory', async () => {
       fileStatus = 400;
-      fileErrorBody = 'is a directory\n';
+      fileErrorCode = 'is_dir';
       await render('/home/u/configs');
       expect(host.textContent).toContain(t('files.isDir', { name: 'configs' }));
       expect(button(t('files.reveal'))).toBeDefined();

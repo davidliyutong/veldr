@@ -5,6 +5,7 @@ import { Bell, BellOff, ChevronDown, Plus, RefreshCw, Server, Trash2, X } from '
 import { host, hostCaps } from '../../host';
 import type { HubAddress, HubConnectionState, HubListSnapshot, HubStatusEvent, PairedHubSummary } from '../../host/contract';
 import { hasMessage, t, type MessageKey } from '../../i18n';
+import { codeText } from '../../lib/api';
 import './hubs.css';
 
 function addressSummary(addr: HubAddress): string {
@@ -22,11 +23,9 @@ function stateLabel(state: HubConnectionState): string {
   return hasMessage(key) ? t(key as MessageKey) : state;
 }
 
-function pairErrorText(code: string, message?: string): string {
-  const key = `hubs.pairError.${code}`;
-  if (hasMessage(key)) return t(key as MessageKey);
-  return message || code;
-}
+/** The text of a pairing's failure code (hubs.pairError.<code>, then the
+ * common ones). */
+const pairErrorText = (code: string): string => codeText(code, 'hubs.pairError');
 
 export function applyHubStatusEvent(snap: HubListSnapshot, ev: HubStatusEvent): HubListSnapshot {
   const activeHubId = ev.activeHubId ?? snap.activeHubId;
@@ -179,7 +178,7 @@ export function HubSwitcher() {
       } else if (!res.ok) {
         setPairFeedback({
           kind: 'error',
-          message: pairErrorText(res.error, res.message),
+          message: pairErrorText(res.error),
           stderr: res.stderr,
         });
       }

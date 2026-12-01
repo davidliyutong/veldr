@@ -17,6 +17,7 @@ import { platform, useKeys, type Binding, type When } from './keybindings';
 import { fullDiskAccessAvailable } from './fullDiskAccess';
 import type { CommandDef } from './plugins/api';
 import { commandOfOffPlugin, pluginCommand } from './plugins/registry';
+import { BrowserCommand } from './plugins/browser/view';
 import { setNativeFocused, useFrames, windowFocused } from './codeFrames';
 import { terms } from './state/terms';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
@@ -306,7 +307,7 @@ const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
   'pane.leave',
   'pane.back',
   'pane.forward',
-  'browser.focusAddress',
+  BrowserCommand.FocusAddress,
   'tab.select1',
   'tab.select2',
   'tab.select3',
@@ -329,7 +330,7 @@ export function handleEditorKey(ev: KeyboardEvent): boolean {
   if (!stroke) return false;
   const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && EDITOR_COMMANDS.has(b.command));
   if (!match) return false;
-  if (match.command === 'browser.focusAddress' && !commandEnabled(match.command)) return false;
+  if (match.command === BrowserCommand.FocusAddress && !commandEnabled(match.command)) return false;
   ev.preventDefault();
   ev.stopPropagation();
   if (!ev.repeat || REPEATING_COMMANDS.has(match.command)) runCommand(match.command);

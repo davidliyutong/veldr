@@ -5,11 +5,24 @@
 // chooses a model reads them here; the settings tab's AI page edits them.
 
 import { create } from 'zustand';
-import { hasMessage, t } from '../i18n';
-import { answer, failureCode, jsonInit, PluginError } from '../lib/pluginApi';
+import { t, type MessageNamespace } from '../i18n';
+import {
+  answer,
+  apiErrorText,
+  ApiError,
+  errorText,
+  failureCode,
+  failureDetail,
+  hubMessage,
+  jsonInit,
+  knownCodeText,
+  request,
+  withDetail,
+  type AnswerBody,
+} from '../lib/api';
 import type {
   ModelList,
-  ProviderErrorDetail,
+  ProviderInfo,
   ProvidersResponse,
   ProviderView,
   PurposeView,
@@ -21,27 +34,30 @@ import type {
 
 const BASE = '/api/p/providers';
 
-/** A failure of the registry's routes, or of a provider (with what the
- * endpoint said). */
-export class ProviderError extends PluginError {
+/** A failure of the registry's routes, or of a provider: which entry and
+ * model, and how its endpoint answered (provider); what it said is the
+ * detail. */
+export class ProviderError extends ApiError {
   constructor(
     code: string,
     message: string,
-    readonly detail?: ProviderErrorDetail,
+    readonly provider?: ProviderInfo,
+    detail?: string,
+    status = 0,
   ) {
-    super(code, message);
+    super(code, message, status, detail);
   }
 }
 
-const fail = (r: Response, j: { error?: string; message?: string; detail?: unknown }) =>
-  new ProviderError(
-    failureCode(r, j),
-    j.message ?? r.statusText,
-    j.detail && typeof j.detail === 'object' ? (j.detail as ProviderErrorDetail) : undefined,
-  );
+/** The provider info of a failed answer, if it has one. */
+export const providerInfoOf = (j: AnswerBody): ProviderInfo | undefined =>
+  j.provider && typeof j.provider === 'object' ? (j.provider as ProviderInfo) : undefined;
+
+const fail = (r: Response, j: AnswerBody) =>
+  new ProviderError(failureCode(r, j), j.message ?? r.statusText, providerInfoOf(j), failureDetail(j), r.status);
 
 async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  return answer<T>(await fetch(BASE + path, { ...jsonInit(method, body), signal }), fail);
+  return answer<T>(await request(BASE + path, { ...jsonInit(method, body), signal }), fail);
 }
 
 export const providersApi = {
@@ -74,17 +90,26 @@ export const providersApi = {
   test: (id: string) => call<{ ok: true; latencyMs: number; models: number }>('POST', `/${encodeURIComponent(id)}/test`, {}),
 };
 
-/** A provider failure as the user reads it: the code's text, then what
- * the endpoint said (its status and message), and which entry and model. */
+/** A provider's failure as the user reads it: its code's text (under
+ * namespaces, then the common ones), which entry and model (names says an
+ * entry's name), then what the endpoint said: its HTTP status, and its
+ * message (the detail) or its own code. A failure of no provider reads as
+ * apiErrorText says it. */
+export function providerFailureText(e: ApiError, names: (id: string) => string, ...namespaces: MessageNamespace[]): string {
+  const info = e instanceof ProviderError ? e.provider : undefined;
+  if (!info) return apiErrorText(e, ...namespaces);
+  const known = knownCodeText(e.code, ...namespaces);
+  const head = known ?? t('failure.unexpected', { code: e.code });
+  const who = [info.id ? names(info.id) : '', info.model].filter(Boolean).join(' · ');
+  const said = [info.status ? `HTTP ${info.status}` : '', e.detail ?? info.code ?? ''].filter(Boolean).join(': ');
+  return withDetail(who ? `${head} (${who})` : head, said || (known === undefined ? hubMessage(e) : undefined));
+}
+
+/** A failure of the registry or a provider as the user reads it
+ * (providerFailureText); names says an entry's name (default: its id). */
 export function providerErrorText(e: unknown, o: { names?: (id: string) => string } = {}): string {
-  if (!(e instanceof PluginError)) return e instanceof Error ? e.message : String(e);
-  const k = `aiProviders.error.${e.code}`;
-  const head = hasMessage(k) ? t(k) : e.message || e.code;
-  const d = e instanceof ProviderError ? e.detail : undefined;
-  if (!d) return head;
-  const who = [d.provider ? (o.names?.(d.provider) ?? d.provider) : '', d.model].filter(Boolean).join(' · ');
-  const said = [d.status ? `HTTP ${d.status}` : '', d.message ?? d.upstreamCode ?? ''].filter(Boolean).join(': ');
-  return [head, who && `(${who})`, said && `— ${said}`].filter(Boolean).join(' ');
+  if (!(e instanceof ApiError)) return errorText(e);
+  return providerFailureText(e, o.names ?? ((id) => id), 'aiProviders.error');
 }
 
 interface ModelsState extends Partial<ModelList> {

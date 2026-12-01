@@ -488,6 +488,17 @@
       "bytes": null
     },
     {
+      "name": "Cmd+Shift+V (the desktop app's Switch Agent Preview Layout on macOS; else the browser's)",
+      "event": {
+        "key": "V",
+        "code": "KeyV",
+        "metaKey": true,
+        "shiftKey": true
+      },
+      "note": "Never the terminal's: the app's matcher takes it first where it is bound (agents.preview.cycle), and Ctrl+Shift+V, the paste of terminals on Windows and Linux, stays unbound.",
+      "bytes": null
+    },
+    {
       "name": "Cmd+= (the desktop app's Zoom In; else the browser zooms)",
       "event": {
         "key": "=",

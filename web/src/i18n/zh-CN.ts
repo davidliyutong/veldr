@@ -16,6 +16,7 @@ import { zhCN as databasesZhCN } from '../plugins/databases/i18n/zh-CN';
 import { zhCN as collabZhCN } from '../plugins/collab/i18n/zh-CN';
 import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
+import { errorsZhCN } from './errors.zh-CN';
 
 export const zhCN: Messages = {
   'desktop.failed': '桌面应用启动失败或与服务器的连接已中断。',
@@ -75,7 +76,7 @@ export const zhCN: Messages = {
   'app.noAgentPane': '没有可接收的窗格：请先聚焦一个智能体窗格',
   'app.noAgentInWorkspace': '{workspace}（这个 VS Code 窗格所在的工作区）里没有智能体窗格',
   'app.uploadFailed': '上传失败：{error}',
-  'app.uploadDirFailed': '无法保存到 {dir}（{error}），改为上传到上传目录。',
+  'app.uploadDirFailed': '无法保存到 {dir}：{error}改为上传到上传目录。',
   'transfers.title': '上传',
   'transfers.tray': '{n} · {pct}%',
   'transfers.show': '查看',
@@ -96,7 +97,6 @@ export const zhCN: Messages = {
   'transfers.copyPath': '复制路径',
   'transfers.copied': '已复制 {path}',
   'transfers.forget': '从列表中移除',
-  'transfers.disconnected': '与服务器的连接中断',
   'transfers.someFailed': '{total} 个文件中有 {n} 个失败，第一个是 {name}：{error}',
   'transfers.underSecond': '不到 1 秒',
   'transfers.seconds': '{n} 秒',
@@ -197,6 +197,7 @@ export const zhCN: Messages = {
 
   'notify.blocked': '{who} 需要你的输入',
   'notify.done': '{who} 已完成',
+  'notify.anAgent': '智能体',
 
   'status.working': '工作中',
   'status.blocked': '等待输入',
@@ -224,10 +225,11 @@ export const zhCN: Messages = {
   'machine.targetUpdated': '已更新 {machine} 的 SSH 主机。',
   'machine.replaceFailed': '无法更新 {machine}：{detail}',
   'machine.orderFailed': '无法调整机器的顺序：{detail}',
-  'machine.labelTaken': '已有另一台机器使用这个名称。',
-  'machine.exists': '这台机器已经在列表中。',
-  'machine.invalid': '名称被拒绝：名称最多 64 个字符，不能含控制字符。',
-  'machine.invalidTarget': 'ssh 目标被拒绝：不能以“-”开头，也不能含空白、控制字符或 ! " $ & \' ( ) * ; < > ? \\ ` { | } 中的任何字符。',
+  'machine.error.label_taken': '已有另一台机器使用这个名称。',
+  'machine.error.machine_exists': '这台机器已经在列表中。',
+  'machine.error.invalid': '名称被拒绝：名称最多 64 个字符，不能含控制字符。',
+  'machine.error.invalid_target':
+    'ssh 目标被拒绝：不能以“-”开头，也不能含空白、控制字符或 ! " $ & \' ( ) * ; < > ? \\ ` { | } 中的任何字符。',
   'machine.code.invalid_target':
     '它的 ssh 目标被拒绝（以“-”开头，或含空白、控制字符或 $ ; | 等 shell 字符），因此不会连接。可以重命名或移除它，或在机器列表文件中改正目标后重启。',
   'machine.code.local_unsupported':
@@ -239,10 +241,10 @@ export const zhCN: Messages = {
   'machine.failure.libs_missing': 'musl 版的机器端构建需要这台机器上有 libstdc++ 和 libgcc。在 Alpine 上：apk add libstdc++ libgcc。',
   'machine.failure.build_unavailable':
     '无法获得机器端构建：机器无法从发布页下载它，这台电脑的机器端构建目录（--agent-dir）和缓存中也没有，且无法下载。请把发布页中适用于这台机器的机器端构建放入该目录，或让这台电脑或机器能访问发布页。',
-  'machine.gone': '这台机器已不在列表中。',
-  'machine.localOnly': '本机不能这样修改。',
-  'machine.notSaved': '无法保存机器列表文件。',
-  'machine.changedOnDisk': '机器列表文件已在磁盘上被修改，请重启 hub 以使用它。',
+  'machine.error.unknown': '这台机器已不在列表中。',
+  'machine.error.local': '本机不能这样修改。',
+  'machine.error.save': '无法保存机器列表文件。',
+  'machine.error.machines_changed': '机器列表文件已在磁盘上被修改，请重启 hub 以使用它。',
   'machine.notSavedBecause': '无法保存机器列表文件（{detail}）。',
   'machine.addFailed': '无法添加 {machine}：{detail}',
   'command.app.keyboardShortcuts': '键盘快捷键',
@@ -1181,11 +1183,18 @@ export const zhCN: Messages = {
   'hubs.pair.submit': '通过 SSH 配对',
   'hubs.pair.submitting': '正在配对…',
   'hubs.pairPending': '配对请求 {id} 已提交，请让 Hub 管理员在「设置 › 已配对设备」中批准。',
-  'hubs.pairError.invalid_target': '请输入有效的 SSH 目标。',
-  'hubs.pairError.ssh_failed': 'SSH 配对失败。',
   'hubs.pairError.key_mismatch': '远程 Hub 返回的公钥与已固定公钥不一致。',
-  'hubs.pairError.pair_request_failed': '提交配对请求失败。',
-  'hubs.pairError.unsupported': '当前窗口不支持配对操作。',
+  'hubs.pairError.pair_failed': 'SSH 配对失败，请查看下方 ssh 的输出。',
+  'hubs.pairError.ssh_unavailable': '无法在这台电脑上启动 ssh。',
+  'hubs.pairError.invalid_pubkey': 'Hub 公钥无效。',
+  'hubs.pairError.restricted_ssh_requires_pubkey': '这个 SSH 密钥只允许应用连接 Hub：请输入 Hub 的公钥以发送配对请求。',
+  'hubs.pairError.invalid_pair_reply': '无法理解 Hub 对配对的回应。',
+  'hubs.pairError.save_failed': '无法在这台电脑上保存已配对的 Hub。',
+  'hubs.pairError.already_paired': '这个 Hub 已经配对过了。',
+  'hubs.pairError.unsupported_platform': '远程电脑的系统无法运行 Hub。',
+  'hubs.pairError.invalid_args': '配对命令因格式不正确被拒绝。',
+  'hubs.pairError.invalid_instance': '实例名称无效。',
+  'hubs.pairError.invalid_env': '远程命令的环境无效。',
   'hubs.banner.connectingTitle': '正在连接到 {name}…',
   'hubs.banner.connectingDetail': '正在与远程 Hub 建立加密会话。',
   'hubs.banner.pairingTitle': '等待 {name} 批准配对',
@@ -1233,4 +1242,5 @@ export const zhCN: Messages = {
   ...collabZhCN,
   ...aiProvidersZhCN,
   ...conversationZhCN,
+  ...errorsZhCN,
 };

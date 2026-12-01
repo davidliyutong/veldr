@@ -1,23 +1,83 @@
-// Database Viewer client API, layout helpers and cell formatting/parsing
-// utilities (backend/features/databases). Layout views store ONLY `connId`
+// Database Viewer client API, opening its panes and cell formatting/parsing
+// utilities (backend/features/databases). A pane's leaf holds ONLY `connId`
 // (for saved connections) or `{ source: 'sqlite', path }` (for machine SQLite
-// files) — never passwords, credentials or DSNs.
+// files) — never passwords, credentials or DSNs (view.ts).
+//
+// A failure is a DatabaseError, said with dbErrorText: the text of its code
+// (databases.error.<code>, else the common error.<code>), not the hub's
+// message (lib/api.ts). What the database engine itself said (a constraint
+// a change breaks, a column a query lacks, a server's refusal) is external
+// text, which the hub gives as the answer's detail: the error keeps it
+// (detail), and the app shows it as it is after the code's text.
 import { actions } from '../../actions';
 import { t } from '../../i18n';
-import { answer, jsonInit, makeErrorText, PluginError, type AnswerBody } from '../../lib/pluginApi';
-import type { PluginView } from '../../term/layout';
+import { answer, ApiError, failureCode, jsonInit, makeErrorText, request, type AnswerBody } from '../../lib/api';
+import { terms } from '../../state/terms';
+import * as L from '../../term/layout';
+import { connectionViewFields, sqlitePathOf, sqliteViewFields } from './view';
 
-export type RemoteEngine = 'postgres' | 'mysql' | 'mongodb';
-export type DbEngine = RemoteEngine | 'sqlite';
-export type FilterOp = 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'like' | 'is_null' | 'is_not_null';
+/** The engines of the databases the viewer shows. */
+export const Engine = {
+  Postgres: 'postgres',
+  MySQL: 'mysql',
+  MongoDB: 'mongodb',
+  SQLite: 'sqlite',
+} as const;
+export type DbEngine = (typeof Engine)[keyof typeof Engine];
+/** The engines of the servers a saved connection reaches. */
+export type RemoteEngine = Exclude<DbEngine, typeof Engine.SQLite>;
+
+/** The servers' engines, in the order the connection form offers them. */
+export const REMOTE_ENGINES: readonly RemoteEngine[] = [Engine.Postgres, Engine.MySQL, Engine.MongoDB];
 
 export const DEFAULT_PORTS: Readonly<Record<RemoteEngine, number>> = {
-  postgres: 5432,
-  mysql: 3306,
-  mongodb: 27017,
+  [Engine.Postgres]: 5432,
+  [Engine.MySQL]: 3306,
+  [Engine.MongoDB]: 27017,
 };
 
-export const FILTER_OPS: readonly FilterOp[] = ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'is_null', 'is_not_null'];
+/** A filter's comparison of a column with its value. */
+export const FilterOp = {
+  Eq: 'eq',
+  Neq: 'neq',
+  Gt: 'gt',
+  Gte: 'gte',
+  Lt: 'lt',
+  Lte: 'lte',
+  Like: 'like',
+  IsNull: 'is_null',
+  IsNotNull: 'is_not_null',
+} as const;
+export type FilterOp = (typeof FilterOp)[keyof typeof FilterOp];
+
+/** The comparisons, in the order the filter bar offers them. */
+export const FILTER_OPS: readonly FilterOp[] = Object.values(FilterOp);
+
+/** Whether a comparison takes a value (IS NULL and IS NOT NULL do not). */
+export const needsValue = (op: FilterOp): boolean => op !== FilterOp.IsNull && op !== FilterOp.IsNotNull;
+
+/** What a database holds rows in. */
+export const ObjectKind = {
+  Table: 'table',
+  View: 'view',
+  Collection: 'collection',
+} as const;
+export type ObjectKind = (typeof ObjectKind)[keyof typeof ObjectKind];
+
+/** The direction of a sort. */
+export const SortDir = {
+  Asc: 'asc',
+  Desc: 'desc',
+} as const;
+export type SortDir = (typeof SortDir)[keyof typeof SortDir];
+
+/** A save or delete of a row changed or removed since it was read: the
+ * failure holds the row as it is now (DatabaseError.current). */
+export const CONFLICT = 'conflict';
+
+/** Where the plugin's failure codes have texts of their own (lib/api.ts
+ * makeErrorText), before the common ones. */
+export const DB_ERRORS = 'databases.error';
 
 export interface DbConnectionSummary {
   id: string;
@@ -53,7 +113,7 @@ export interface DbColumn {
 export interface DbObject {
   schema?: string;
   name: string;
-  kind: 'table' | 'view' | 'collection';
+  kind: ObjectKind;
   columns?: DbColumn[];
   rowCountEstimate?: number;
 }
@@ -73,7 +133,7 @@ export interface RowFilter {
 
 export interface RowSort {
   column: string;
-  dir: 'asc' | 'desc';
+  dir: SortDir;
 }
 
 export interface QueryRowsParams {
@@ -122,42 +182,32 @@ export interface UpdateConnectionBody {
   readOnly?: boolean;
 }
 
-export class DatabaseError extends PluginError {
-  readonly status: number;
-  readonly current?: Record<string, unknown> | null;
-
-  constructor(code: string, message: string, status = 400, current?: Record<string, unknown> | null) {
-    super(code, message);
+/** A failed request: its code, the hub's message for the log and the
+ * status; a conflict's row as it is now (null: it is gone), and what the
+ * database engine said (detail, its own words). */
+export class DatabaseError extends ApiError {
+  constructor(
+    code: string,
+    message: string,
+    status: number,
+    readonly current?: Record<string, unknown> | null,
+    readonly detail = '',
+  ) {
+    super(code, message, status);
     this.name = 'DatabaseError';
-    this.status = status;
-    this.current = current;
   }
 }
 
-function makeFailure(r: Response, j: AnswerBody): DatabaseError {
-  const code = typeof j.error === 'string' && j.error ? j.error : `http_${r.status}`;
-  const message = typeof j.message === 'string' && j.message ? j.message : r.statusText || code;
-  const current =
-    j.current === null
-      ? null
-      : typeof j.current === 'object' && j.current !== null && !Array.isArray(j.current)
-        ? (j.current as Record<string, unknown>)
-        : undefined;
-  return new DatabaseError(code, message, r.status, current);
-}
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-const isAbortError = (e: unknown, signal?: AbortSignal | null): boolean =>
-  !!signal?.aborted || (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'AbortError');
+function failure(r: Response, j: AnswerBody): DatabaseError {
+  const current = j.current === null ? null : isRecord(j.current) ? j.current : undefined;
+  const message = typeof j.message === 'string' ? j.message : r.statusText;
+  return new DatabaseError(failureCode(r, j), message, r.status, current, typeof j.detail === 'string' ? j.detail : '');
+}
 
 async function send<T>(url: string, init?: RequestInit): Promise<T> {
-  let r: Response;
-  try {
-    r = await fetch(url, init);
-  } catch (e) {
-    if (isAbortError(e, init?.signal)) throw e;
-    throw new DatabaseError('network', e instanceof Error ? e.message : String(e), 0);
-  }
-  return answer<T>(r, makeFailure);
+  return answer<T>(await request(url, init), failure);
 }
 
 function rowsSearchParams(q: QueryRowsParams, extra: Record<string, string> = {}): string {
@@ -171,25 +221,25 @@ function rowsSearchParams(q: QueryRowsParams, extra: Record<string, string> = {}
   return sp.toString();
 }
 
-const connBase = (connId: string) => `/api/p/databases/connections/${encodeURIComponent(connId)}`;
+const CONNECTIONS = '/api/p/databases/connections';
+const connBase = (connId: string) => `${CONNECTIONS}/${encodeURIComponent(connId)}`;
 const sqliteBase = (m: string) => `/api/m/${encodeURIComponent(m)}/p/databases/sqlite`;
+
+/** A read's options: never from the browser's cache. */
+const read = (signal?: AbortSignal): RequestInit => ({ cache: 'no-store', signal });
 
 export const databasesApi = {
   listConnections: (signal?: AbortSignal) =>
-    send<{ connections: DbConnectionSummary[]; sessions: DbSessionInfo[]; maxSessions: number }>('/api/p/databases/connections', {
-      cache: 'no-store',
-      signal,
-    }),
-  createConnection: (body: CreateConnectionBody) =>
-    send<{ connection: DbConnectionSummary }>('/api/p/databases/connections', jsonInit('POST', body)),
+    send<{ connections: DbConnectionSummary[]; sessions: DbSessionInfo[]; maxSessions: number }>(CONNECTIONS, read(signal)),
+  createConnection: (body: CreateConnectionBody) => send<{ connection: DbConnectionSummary }>(CONNECTIONS, jsonInit('POST', body)),
   updateConnection: (connId: string, body: UpdateConnectionBody) =>
     send<{ connection: DbConnectionSummary }>(connBase(connId), jsonInit('PATCH', body)),
   deleteConnection: (connId: string) => send<{ ok: boolean }>(connBase(connId), { method: 'DELETE' }),
   testConnection: (connId: string) => send<{ ok: boolean; latencyMs: number }>(`${connBase(connId)}/test`, { method: 'POST' }),
   closeSession: (connId: string) => send<{ ok: boolean; closed: boolean }>(`${connBase(connId)}/session`, { method: 'DELETE' }),
-  schema: (connId: string, signal?: AbortSignal) => send<DbSchemaResult>(`${connBase(connId)}/schema`, { cache: 'no-store', signal }),
+  schema: (connId: string, signal?: AbortSignal) => send<DbSchemaResult>(`${connBase(connId)}/schema`, read(signal)),
   queryRows: (connId: string, params: QueryRowsParams, signal?: AbortSignal) =>
-    send<QueryRowsResult>(`${connBase(connId)}/rows?${rowsSearchParams(params)}`, { cache: 'no-store', signal }),
+    send<QueryRowsResult>(`${connBase(connId)}/rows?${rowsSearchParams(params)}`, read(signal)),
   insertRow: (connId: string, body: { schema?: string; table: string; values: Record<string, unknown> }) =>
     send<{ inserted: number; row?: Record<string, unknown> }>(`${connBase(connId)}/rows`, jsonInit('POST', body)),
   updateRow: (
@@ -207,9 +257,9 @@ export const databasesApi = {
 
   // Machine-side SQLite routes.
   sqliteSchema: (m: string, path: string, signal?: AbortSignal) =>
-    send<DbSchemaResult>(`${sqliteBase(m)}/schema?${new URLSearchParams({ path }).toString()}`, { cache: 'no-store', signal }),
+    send<DbSchemaResult>(`${sqliteBase(m)}/schema?${new URLSearchParams({ path }).toString()}`, read(signal)),
   sqliteRows: (m: string, path: string, params: QueryRowsParams, signal?: AbortSignal) =>
-    send<QueryRowsResult>(`${sqliteBase(m)}/rows?${rowsSearchParams(params, { path })}`, { cache: 'no-store', signal }),
+    send<QueryRowsResult>(`${sqliteBase(m)}/rows?${rowsSearchParams(params, { path })}`, read(signal)),
   sqliteInsertRow: (m: string, body: { path: string; table: string; values: Record<string, unknown>; allowWrite: boolean }) =>
     send<{ inserted: number; row?: Record<string, unknown> }>(`${sqliteBase(m)}/rows`, jsonInit('POST', body)),
   sqliteUpdateRow: (
@@ -237,44 +287,44 @@ export const databasesApi = {
     send<{ ok: boolean; closed: boolean }>(`${sqliteBase(m)}/session?${new URLSearchParams({ path }).toString()}`, { method: 'DELETE' }),
 };
 
-export const dbErrorText = makeErrorText(DatabaseError, 'databases.error', {
-  special: (e) => (e.code === 'network' ? t('databases.error.network', { error: e.message }) : undefined),
-});
+/** A failure as the user reads it. */
+export const dbErrorText = makeErrorText(DatabaseError, DB_ERRORS);
 
-/** Opens a Database Explorer tab on machine m. Layout stores ONLY `connId`
- * (or `{ source: 'sqlite', path }` for SQLite files) — never credentials. */
+/** Opens a Database Explorer tab on machine m: of the saved connections
+ * (connId's chosen), or of the SQLite file at path, whose tab is shown
+ * again when the workspace has one already. */
 export async function openDatabaseTab(m: string, opts: { connId?: string; path?: string } = {}): Promise<string | undefined> {
-  if (opts.path) {
-    return actions.openView(m, { plugin: 'databases', kind: 'explorer', source: 'sqlite', path: opts.path }, { tab: true });
-  }
-  return actions.openView(m, { plugin: 'databases', kind: 'explorer', ...(opts.connId ? { connId: opts.connId } : {}) }, { tab: true });
+  const { path } = opts;
+  if (path) return actions.openView(m, sqliteViewFields(path), { tab: true, reuse: (v) => sqlitePathOf(v) === path });
+  return actions.openView(m, connectionViewFields(opts.connId), { tab: true });
 }
 
-/** Computes a safe tab title from a Database Explorer layout view. */
-export function databaseViewTitle(v: PluginView, connName?: string): string {
-  if (v.source === 'sqlite' && typeof v.path === 'string' && v.path) {
-    const clean = v.path.replace(/\/+$/, '');
-    const i = clean.lastIndexOf('/');
-    return i >= 0 ? clean.slice(i + 1) || clean : clean;
-  }
-  if (connName) return connName;
-  return t('databases.title');
+/** Shows the SQLite file at path of machine m in pane's place (the editor
+ * pane that cannot show it as text): the pane keeps its id, tab and place. */
+export function showSqliteInPane(m: string, pane: string, path: string): void {
+  terms.mutate(m, (l) => L.setViewKind(l, pane, sqliteViewFields(path)));
 }
+
+/** The tag of binary data as the hub sends it: {$type: 'bytes', base64}. */
+const BYTES_TAG = 'bytes';
+
+/** Binary data as the hub sends it. */
+export const isBytesValue = (v: unknown): v is { $type: typeof BYTES_TAG; base64: string } =>
+  isRecord(v) && v.$type === BYTES_TAG && typeof v.base64 === 'string';
+
+/** A MongoDB ObjectId as the hub sends it: {$oid}. */
+export const isObjectIdValue = (v: unknown): v is { $oid: string } =>
+  isRecord(v) && typeof v.$oid === 'string' && Object.keys(v).length === 1;
 
 /** Formats a cell value for grid display. */
 export function formatCellValue(v: unknown): { text: string; isNull: boolean } {
   if (v === null || v === undefined) return { text: t('databases.rows.null'), isNull: true };
-  if (typeof v === 'object') {
-    const o = v as Record<string, unknown>;
-    if (o.$type === 'bytes' && typeof o.base64 === 'string') {
-      const approx = Math.floor((o.base64.replace(/=+$/, '').length * 3) / 4);
-      return { text: t('databases.rows.bytes', { n: approx }), isNull: false };
-    }
-    if (typeof o.$oid === 'string' && Object.keys(o).length === 1) {
-      return { text: o.$oid, isNull: false };
-    }
-    return { text: JSON.stringify(v), isNull: false };
+  if (isBytesValue(v)) {
+    const approx = Math.floor((v.base64.replace(/=+$/, '').length * 3) / 4);
+    return { text: t('databases.rows.bytes', { n: approx }), isNull: false };
   }
+  if (isObjectIdValue(v)) return { text: v.$oid, isNull: false };
+  if (typeof v === 'object') return { text: JSON.stringify(v), isNull: false };
   return { text: String(v), isNull: false };
 }
 
@@ -289,7 +339,7 @@ export function valueToInput(v: unknown): string {
 export function parseCellInput(raw: string, columnType: string, isNull: boolean, engine: DbEngine): unknown {
   if (isNull) return null;
   const lower = columnType.toLowerCase();
-  if (engine === 'mongodb') {
+  if (engine === Engine.MongoDB) {
     const trimmed = raw.trim();
     if (trimmed === 'true') return true;
     if (trimmed === 'false') return false;

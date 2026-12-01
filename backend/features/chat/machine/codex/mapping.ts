@@ -605,6 +605,18 @@ export function turnErrorOf(e: TurnError | null | undefined): ChatError {
   return { code: unauthorized(e.codexErrorInfo) ? Code.AuthRequired : Code.Failed, message: e.message };
 }
 
+/** The HTTP status a codexErrorInfo's variant forwards
+ * ({httpConnectionFailed: {httpStatusCode}}…), if any. */
+export function httpStatusOf(v: CodexErrorInfo | unknown): number | undefined {
+  if (!isObj(v)) return undefined;
+  if (typeof v.httpStatusCode === 'number') return v.httpStatusCode;
+  for (const x of Object.values(v)) {
+    const s = httpStatusOf(x);
+    if (s !== undefined) return s;
+  }
+  return undefined;
+}
+
 /** Whether a codexErrorInfo tells of a refused sign-in: "unauthorized", or
  * a variant whose httpStatusCode is 401. */
 export function unauthorized(v: CodexErrorInfo | unknown): boolean {

@@ -222,7 +222,7 @@ export async function runRg(bin: string, q: Query, env: Record<string, string>, 
   try {
     await started;
   } catch (e) {
-    throw new Fail('failed', 400, `ripgrep did not start: ${(e as Error).message}`);
+    throw new Fail('failed', 400, 'ripgrep did not start', { detail: (e as Error).message });
   }
   stop.signal.addEventListener('abort', kill, { once: true });
   p.stderr.setEncoding('utf8').on('data', (s: string) => {
@@ -249,10 +249,10 @@ export async function runRg(bin: string, q: Query, env: Record<string, string>, 
   c.finish(stop.timedOut());
   if (stop.signal.aborted && !stop.timedOut()) throw new Fail('cancelled', 400, 'the search was given up');
   if (exit === 2 && !c.res.truncated && !parser.seen) {
-    // Nothing searched: the query or a glob was refused.
+    // Nothing searched: the query or a glob was refused, as ripgrep says.
     let msg = stderr.trim();
     if (msg.length > 2000) msg = msg.slice(0, 2000) + '…';
-    throw new Fail(msg.includes('regex') ? 'bad_regex' : msg.includes('glob') ? 'bad_glob' : 'failed', 400, msg);
+    throw new Fail(msg.includes('regex') ? 'bad_regex' : msg.includes('glob') ? 'bad_glob' : 'failed', 400, msg, { detail: msg });
   }
   return c.res;
 }

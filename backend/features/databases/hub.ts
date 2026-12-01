@@ -45,6 +45,7 @@ import {
   createConnectionSchema,
   DEFAULT_PAGE_SIZE,
   deleteRowBodySchema,
+  EngineFail,
   insertRowBodySchema,
   MAX_BODY,
   MAX_FILTERS,
@@ -52,6 +53,7 @@ import {
   MAX_PAGE,
   MAX_PAGE_SIZE,
   MAX_SORTS,
+  QueryFailCode,
   rowFilterSchema,
   rowSortSchema,
   sqliteDeleteBodySchema,
@@ -169,8 +171,18 @@ function parseSqlitePathQuery(q: URLSearchParams): string {
   return path;
 }
 
+/** The codes a node's SQLite fails with from SQLite's own errors alone
+ * (drivers/sqlite.ts mapSqliteError), whose detail is SQLite's words. */
+const SQLITE_ENGINE_STATUS: Readonly<Record<string, number>> = {
+  [QueryFailCode.Constraint]: 409,
+  [QueryFailCode.QueryFailed]: 400,
+  busy: 503,
+};
+
 /** Translates machine-agent Fail codes (such as `conflict`, `read_only`,
- * `refused`, `too_many_sessions`) into proper HTTP statuses & bodies. */
+ * `refused`, `too_many_sessions`) into proper HTTP statuses & bodies; a
+ * failure of SQLite's own (SQLITE_ENGINE_STATUS) into an EngineFail, its
+ * message the answer's detail too. */
 export function mapMachineError(e: unknown): never {
   if (e instanceof Fail) {
     if (e.code === 'conflict') {
@@ -186,16 +198,16 @@ export function mapMachineError(e: unknown): never {
       throw new ConflictFail(current);
     }
     if (e.code === 'read_only' || e.code === 'refused' || e.code === 'denied') {
-      throw new Fail(e.code, 403, e.message);
+      throw new Fail(e.code, 403, e.message, { detail: e.detail });
     }
     if (e.code === 'too_many_sessions') {
-      throw new Fail(e.code, 429, e.message);
+      throw new Fail(e.code, 429, e.message, { detail: e.detail });
     }
-    if (e.code === 'busy') {
-      throw new Fail(e.code, 503, e.message);
-    }
-    if (e.code === 'constraint') {
-      throw new Fail(e.code, 409, e.message);
+    const status = SQLITE_ENGINE_STATUS[e.code];
+    if (status !== undefined) {
+      // The node's refusal carries SQLite's words as its detail
+      // (#machine/dispatch.ts refusal).
+      throw new EngineFail(e.code, status, e.detail ?? '');
     }
   }
   throw e;

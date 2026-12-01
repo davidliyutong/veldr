@@ -360,7 +360,7 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
     try {
       regex = RE2JS.compile(rawQuery, RE2JS.CASE_INSENSITIVE);
     } catch (e) {
-      throw new Fail('bad_regex', 400, (e as Error).message);
+      throw new Fail('bad_regex', 400, (e as Error).message, { detail: (e as Error).message });
     }
   }
 

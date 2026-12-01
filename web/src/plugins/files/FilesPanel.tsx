@@ -87,6 +87,7 @@ import { canDownload } from '../../download';
 import { downloadUrl } from '../../lib/files';
 import { startPolling } from './poller';
 import { selectionCounts, selectionText, showProperties } from './properties';
+import { EDITOR_VIEW, FILES_PLUGIN } from './view';
 import './files.css';
 
 /** How often the shown directories are checked for changes. */
@@ -200,7 +201,7 @@ export function FilesPanel() {
     const tab = selectedWs?.tabs[selectedWs.selected];
     if (!tab?.focused) return undefined;
     const leaf = L.leafOf(tab.root, tab.focused);
-    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== 'files' || leaf.view.kind !== 'editor') return undefined;
+    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
     const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
     return path ? { pane: tab.focused, path } : undefined;
   }, [m, layout]);

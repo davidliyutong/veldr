@@ -535,24 +535,26 @@ describe('vault', () => {
     expect(setupSnippets({ home: '/home/a b' }).claude).toContain("'/home/a b/.veldr/bin/veldr-mcp'");
   });
 
-  it('maps overloaded server error codes to distinct localized messages', () => {
-    expect(errorText(new VaultError('busy', 'another passphrase is being checked'))).toBe(t('vault.error.busy'));
-    expect(errorText(new VaultError('busy', 'another file is being encrypted or read; try again in a moment'))).toBe(
-      t('vault.error.file_busy'),
-    );
-    expect(errorText(new VaultError('full', 'too many variables'))).toBe(t('vault.error.full'));
-    expect(errorText(new VaultError('full', 'too many groups'))).toBe(t('vault.error.full_groups'));
-    expect(errorText(new VaultError('full', 'too many presets'))).toBe(t('vault.error.full_presets'));
-    expect(errorText(new VaultError('full', 'too many workspace links'))).toBe(t('vault.error.full_links'));
-    expect(errorText(new VaultError('not_found', 'no such variable'))).toBe(t('vault.error.not_found'));
-    expect(errorText(new VaultError('not_found', 'no such group'))).toBe(t('vault.error.group_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such preset'))).toBe(t('vault.error.preset_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such authenticator'))).toBe(t('vault.error.authenticator_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such exemption'))).toBe(t('vault.error.exemption_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such request (answered or expired)'))).toBe(t('vault.error.request_not_found'));
-    expect(errorText(new VaultError('exists', 'a variable of that name exists'))).toBe(t('vault.error.exists'));
-    expect(errorText(new VaultError('exists', 'a group of that name exists'))).toBe(t('vault.error.group_exists'));
-    expect(errorText(new VaultError('exists', 'a preset of that name exists'))).toBe(t('vault.error.preset_exists'));
+  it('maps overloaded server error codes to distinct localized messages by their subject', () => {
+    const e = (code: string, subject?: string) => new VaultError(code, 'the hub’s words', undefined, subject);
+    expect(errorText(e('busy'))).toBe(t('vault.error.busy'));
+    expect(errorText(e('busy', 'file'))).toBe(t('vault.error.file_busy'));
+    expect(errorText(e('full'))).toBe(t('vault.error.full'));
+    expect(errorText(e('full', 'group'))).toBe(t('vault.error.full_groups'));
+    expect(errorText(e('full', 'preset'))).toBe(t('vault.error.full_presets'));
+    expect(errorText(e('full', 'workspace_link'))).toBe(t('vault.error.full_links'));
+    expect(errorText(e('not_found'))).toBe(t('vault.error.not_found'));
+    expect(errorText(e('not_found', 'group'))).toBe(t('vault.error.group_not_found'));
+    expect(errorText(e('not_found', 'preset'))).toBe(t('vault.error.preset_not_found'));
+    expect(errorText(e('not_found', 'authenticator'))).toBe(t('vault.error.authenticator_not_found'));
+    expect(errorText(e('not_found', 'exemption'))).toBe(t('vault.error.exemption_not_found'));
+    expect(errorText(e('not_found', 'request'))).toBe(t('vault.error.request_not_found'));
+    expect(errorText(e('exists'))).toBe(t('vault.error.exists'));
+    expect(errorText(e('exists', 'group'))).toBe(t('vault.error.group_exists'));
+    expect(errorText(e('exists', 'preset'))).toBe(t('vault.error.preset_exists'));
+    // The message says nothing: a subject the code has no text for is the code's.
+    expect(errorText(new VaultError('full', 'too many groups'))).toBe(t('vault.error.full'));
+    expect(errorText(e('exists', 'nonsense'))).toBe(t('vault.error.exists'));
   });
 
   it('prevents an earlier slow loadVault() from overwriting a newer loadVault()', async () => {

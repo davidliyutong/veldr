@@ -5,6 +5,7 @@
 // shapes: readers check the type of every member they keep and pass over
 // members and values this version does not know.
 import type { ChatError, ChatEvent, ContentBlock, Cost, Question } from '../../conversation/model';
+import { ClientCode } from '../../lib/api';
 
 export type { ChatError, Question };
 /** An event of a chat (chatproto.Event). */
@@ -475,7 +476,7 @@ export const HUB_CODES = ['forbidden', 'offline', 'unknown_sub', 'too_many', 'no
 /** Every code of an error the page may receive: the host's, the
  * machine's, the hub's, and network when the page did not reach the
  * hub. */
-export const ERROR_CODES = [...new Set<string>([...HOST_CODES, ...MACHINE_CODES, ...HUB_CODES, 'network'])];
+export const ERROR_CODES = [...new Set<string>([...HOST_CODES, ...MACHINE_CODES, ...HUB_CODES, ClientCode.Network])];
 
 /** The chat plugin's message on the hub's event channel for a machine:
  * every chat of it (full), or those that changed (one that is no more in

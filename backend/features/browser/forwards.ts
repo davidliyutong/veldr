@@ -325,7 +325,8 @@ export class Forwards {
     } catch (e) {
       if (e instanceof Fail) throw e;
       if (strict && inUse(e)) throw new Fail('port_in_use', 409, `local port ${pref} is already in use`);
-      throw new Fail('listen', 400, e instanceof Error ? e.message : String(e));
+      const said = e instanceof Error ? e.message : String(e);
+      throw new Fail('listen', 400, said, { detail: said });
     }
   }
 

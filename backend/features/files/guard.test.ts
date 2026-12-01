@@ -3,9 +3,9 @@
 // generic file read, download, list, find, usage, upload, write and mutation
 // routes.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Access, type Level } from '#kernel/access/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
@@ -14,7 +14,7 @@ import { Guard as HttpGuard } from '#kernel/http/guard.ts';
 import { agentDialer, localSpec, memoryAudit, running, sshSpec, TEST_INFO, testMachines, waitFor } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
-import { assertLocalHubPathAllowed, expandMachinePath, isLocalHubPathDenied } from './guard.ts';
+import { assertLocalHubPathAllowed, expandMachinePath, isLocalHubPathDenied, type HubFileAction } from './guard.ts';
 import { fileTransfersFeature, filesFeature } from './hub.ts';
 import { fsAgent, type PluginHandler } from './testdata/agent.ts';
 
@@ -200,6 +200,31 @@ describe('guard path matching (cross-platform)', () => {
       }),
     ).toBe(false);
   });
+
+  test.skipIf(process.platform === 'win32')('only a new file right in the upload directory of the state directory may be uploaded', () => {
+    const fx = makeLocalFixture();
+    const uploads = join(fx.dataDir, 'uploads');
+    mkdirSync(uploads);
+    writeFileSync(join(uploads, 'old.png'), 'old');
+    const local = (uploadDir: string) =>
+      ({ local: true, state: () => ({ info: { home: fx.home, data_dir: fx.dataDir, upload_dir: uploadDir } }) }) as never;
+    const denied = (uploadDir: string, action: HubFileAction, path: string) =>
+      isLocalHubPathDenied({ machine: local(uploadDir), level: 'operate', action, paths: [path], settingsPath: fx.settingsPath });
+
+    expect(denied(uploads, 'upload', join(uploads, 'new.png'))).toBe(false);
+    // Anything else there: an existing file, a subdirectory, another action,
+    // an upload directory that is the state directory itself or a link
+    // (dangling here).
+    expect(denied(uploads, 'upload', join(uploads, 'old.png'))).toBe(true);
+    expect(denied(uploads, 'upload', join(uploads, 'sub', 'new.png'))).toBe(true);
+    expect(denied(uploads, 'upload', uploads)).toBe(true);
+    for (const action of ['read', 'write', 'mutate', 'download'] as const)
+      expect(denied(uploads, action, join(uploads, 'new.png'))).toBe(true);
+    expect(denied(fx.dataDir, 'upload', join(fx.dataDir, 'new.png'))).toBe(true);
+    const linked = join(fx.dataDir, 'linked-uploads');
+    symlinkSync(join(fx.dataDir, 'gone'), linked);
+    expect(denied(linked, 'upload', join(linked, 'new.png'))).toBe(true);
+  });
 });
 
 describe('hub state file API permission boundary', () => {
@@ -341,6 +366,41 @@ describe('hub state file API permission boundary', () => {
       const okWrite = await h.req('POST', `/api/m/local/p/files/write?path=${enc(fx.userFile)}&force=1`, 'updated');
       expect(okWrite.status).toBe(200);
       expect(h.writes).toHaveLength(1);
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    'files pasted into a terminal go to the upload directory inside the hub state directory, and nowhere else in it',
+    async () => {
+      const fx = makeLocalFixture();
+      // A node's upload directory is in its data directory, which a hub of
+      // its instance shares on its host (backend/machine/agent.ts info()).
+      const uploads = join(fx.dataDir, 'uploads');
+      for (const level of ['operate', 'admin'] as const) {
+        const h = await startFixtureHub({ level, home: fx.home, dataDir: fx.dataDir, uploads, settingsPath: fx.settingsPath });
+        const res = await h.req('POST', '/api/m/local/upload?name=image.png', 'pasted');
+        const st = (await res.json()) as { path?: string };
+        expect([level, res.status]).toEqual([level, 200]);
+        expect([dirname(st.path ?? ''), basename(st.path ?? '')]).toEqual([
+          uploads,
+          expect.stringMatching(/^\d{8}-\d{6}-[0-9a-f]{8}-image\.png$/),
+        ]);
+        expect(readFileSync(st.path!, 'utf8')).toBe('pasted');
+        // Naming a directory of the state directory, the upload directory
+        // included, stays refused.
+        for (const dir of [uploads, fx.dataDir]) {
+          const named = await h.req('POST', `/api/m/local/upload?dir=${enc(dir)}&name=image.png`, 'named');
+          expect([level, dir, named.status]).toEqual([level, dir, 403]);
+        }
+      }
+
+      // An upload directory that is a link (here to the state directory) is
+      // the state directory: refused at every level.
+      rmSync(uploads, { recursive: true });
+      symlinkSync(fx.dataDir, uploads);
+      const h = await startFixtureHub({ level: 'admin', home: fx.home, dataDir: fx.dataDir, uploads, settingsPath: fx.settingsPath });
+      expect((await h.req('POST', '/api/m/local/upload?name=image.png', 'pasted')).status).toBe(403);
+      expect(readdirSync(fx.dataDir).filter((n) => n.endsWith('image.png'))).toEqual([]);
     },
   );
 

@@ -43,22 +43,38 @@ const STATUS: Record<string, number> = {
   failed: 500,
 };
 
+/** What a failure of a code several things share (not_found, exists,
+ * full, busy) is about, which its answer says (subject) and the UI shows
+ * the text of. */
+export const Subject = {
+  Group: 'group',
+  Preset: 'preset',
+  WorkspaceLink: 'workspace_link',
+  Authenticator: 'authenticator',
+  Exemption: 'exemption',
+  Request: 'request',
+  File: 'file',
+} as const;
+export type Subject = (typeof Subject)[keyof typeof Subject];
+
 /** A failure of the store or of an export file. why tells failures of one
  * code apart (an unlock's wrap that did not open, an orphan entry);
  * variable is the variable a failure of several is about, which the answer
- * names. */
+ * names; subject what a failure of a shared code is about. */
 export class VaultError extends Fail {
   readonly why: string;
   readonly variable: string;
+  readonly subject: string;
 
-  constructor(code: string, message = code, o: { why?: string; variable?: string } = {}) {
-    super(code, STATUS[code] ?? 400, message);
+  constructor(code: string, message = code, o: { why?: string; variable?: string; subject?: Subject; status?: number } = {}) {
+    super(code, o.status ?? STATUS[code] ?? 400, message);
     this.why = o.why ?? '';
     this.variable = o.variable ?? '';
+    this.subject = o.subject ?? '';
   }
 
   body(): { error: string; message: string } {
-    return this.variable ? Object.assign(super.body(), { name: this.variable }) : super.body();
+    return Object.assign(super.body(), this.variable ? { name: this.variable } : {}, this.subject ? { subject: this.subject } : {});
   }
 }
 

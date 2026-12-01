@@ -51,8 +51,19 @@ export interface TranscriptSourceOptions {
 const DEFAULT_WAIT_MS = 10_000;
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 10_000;
+/** The codes of a tail that has no events
+ * (backend/shared/proto/agentproto/transcript.ts TranscriptCode). */
+export const TranscriptCode = {
+  /** No transcript of the session (yet). */
+  NotFound: 'not_found',
+  /** A transcript the machine does not read (compressed). */
+  Compressed: 'compressed',
+  TooLarge: 'too_large',
+  BadRequest: 'bad_request',
+} as const;
+
 /** Error codes that are permanent for this session/request and must stop polling. */
-const TERMINAL_ERROR_CODES = new Set(['compressed', 'bad_request', 'too_large']);
+const TERMINAL_ERROR_CODES: ReadonlySet<string> = new Set([TranscriptCode.Compressed, TranscriptCode.BadRequest, TranscriptCode.TooLarge]);
 
 function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();

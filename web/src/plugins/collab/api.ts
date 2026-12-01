@@ -1,10 +1,20 @@
 // Hub API client and Zustand store for Agent Collaboration (/api/p/collab).
+// A failure is a CollabError, said with collabErrorText: the text of its
+// code (collab.error.<code>, else the common error.<code>), not the hub's
+// message (lib/api.ts); the external text it carries (detail) follows it.
 import { create } from 'zustand';
-import { jsonBody, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
-import { t } from '../../i18n';
+import { answer, ApiError, failureCode, jsonInit, makeErrorText, request, type AnswerBody } from '../../lib/api';
+import {
+  COLLAB_API,
+  COLLAB_ERRORS,
+  CONFIRMATION_REQUIRED,
+  PENDING,
+  type CrossWorkspaceMode,
+  type Decision,
+  type PermissionTier,
+} from './constants';
 
-export type CrossWorkspaceMode = 'always_ask' | 'full_access';
-export type PermissionTier = 'restricted' | 'standard' | 'full_access';
+export type { CrossWorkspaceMode, PermissionTier } from './constants';
 export type ApprovalReason = 'close_user_terminal' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace' | 'browser_automation';
 
 export interface CollabWorkspace {
@@ -47,7 +57,7 @@ export interface CollabApproval {
   action: string;
   reason: ApprovalReason;
   detail: Record<string, unknown>;
-  status: 'pending' | 'approved' | 'denied' | 'cancelled' | 'expired';
+  status: typeof PENDING | 'approved' | 'denied' | 'cancelled' | 'expired';
   createdAt: number;
   expiresAt: number;
 }
@@ -61,7 +71,7 @@ export interface CollabQuestion {
   agentSessionId: string;
   question: string;
   options?: string[];
-  status: 'pending' | 'answered' | 'cancelled' | 'expired';
+  status: typeof PENDING | 'answered' | 'cancelled' | 'expired';
   answer?: string;
   createdAt: number;
   expiresAt: number;
@@ -119,6 +129,13 @@ export interface CollabNodeActivation {
   updatedAt: number;
 }
 
+/** Where the managed config repository is on disk (told to administrators
+ * only): its directory on the hub's own machine (node; null for none). */
+export interface CollabConfigRepository {
+  node: string | null;
+  path: string;
+}
+
 export interface CollabConfigFile {
   path: string;
   content: string;
@@ -131,19 +148,30 @@ export interface PendingExecMcpConfirmation {
   executableMcp: ExecutableMcpEntry[];
 }
 
-export class CollabError extends PluginError {
+/** A failed request: its code, the hub's message for the log, the
+ * answer's body (data), which a code may say more in, and the external
+ * text it carries (detail: what git printed, which the app shows as it is
+ * after the code's text). */
+export class CollabError extends ApiError {
+  readonly detail: string;
+
   constructor(
     code: string,
     message: string,
-    readonly data?: Record<string, unknown>,
+    status: number,
+    readonly data: AnswerBody = {},
   ) {
-    super(code, message);
+    super(code, message, status);
+    this.name = 'CollabError';
+    this.detail = typeof data.detail === 'string' ? data.detail : '';
   }
 }
 
-export const collabErrorText = makeErrorText(CollabError, 'collab.error', {
-  fallback: (e) => (e instanceof Error && e.message ? e.message : t('collab.error.generic')),
-});
+/** A failure as the user reads it. */
+export const collabErrorText = makeErrorText(CollabError, COLLAB_ERRORS);
+
+const failure = (r: Response, j: AnswerBody): CollabError =>
+  new CollabError(failureCode(r, j), typeof j.message === 'string' ? j.message : r.statusText, r.status, j);
 
 interface CollabStoreState {
   hubId: string;
@@ -158,6 +186,7 @@ interface CollabStoreState {
   configFiles: CollabConfigFile[];
   configReleases: CollabConfigRelease[];
   nodeActivations: CollabNodeActivation[];
+  configRepository: CollabConfigRepository | null;
   pendingConfirmation: PendingExecMcpConfirmation | null;
 }
 
@@ -174,16 +203,15 @@ export const useCollab = create<CollabStoreState>(() => ({
   configFiles: [],
   configReleases: [],
   nodeActivations: [],
+  configRepository: null,
   pendingConfirmation: null,
 }));
 
+/** The managed config's routes, below COLLAB_API. */
+const CONFIG = '/config';
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(`/api/p/collab${path}`, init);
-  const body = await jsonBody(r);
-  if (!r.ok) {
-    throw new CollabError(body.error ?? `http_${r.status}`, body.message ?? r.statusText, body);
-  }
-  return body as T;
+  return answer<T>(await request(`${COLLAB_API}${path}`, init), failure);
 }
 
 export async function loadCollab(): Promise<void> {
@@ -199,12 +227,17 @@ export async function loadCollab(): Promise<void> {
         configReleases: CollabConfigRelease[];
         nodeActivations: CollabNodeActivation[];
       }>(''),
-      req<{ releases: CollabConfigRelease[]; activations: CollabNodeActivation[]; files: CollabConfigFile[] }>('/config'),
+      req<{
+        releases: CollabConfigRelease[];
+        activations: CollabNodeActivation[];
+        files: CollabConfigFile[];
+        repository?: CollabConfigRepository | null;
+      }>(CONFIG),
     ]);
     const approvals: Record<string, CollabApproval> = {};
-    for (const a of snap.approvals) if (a.status === 'pending') approvals[a.id] = a;
+    for (const a of snap.approvals) if (a.status === PENDING) approvals[a.id] = a;
     const questions: Record<string, CollabQuestion> = {};
-    for (const q of snap.questions) if (q.status === 'pending') questions[q.id] = q;
+    for (const q of snap.questions) if (q.status === PENDING) questions[q.id] = q;
     useCollab.setState({
       hubId: snap.hubId,
       loading: false,
@@ -216,6 +249,7 @@ export async function loadCollab(): Promise<void> {
       configFiles: cfg.files,
       configReleases: cfg.releases,
       nodeActivations: cfg.activations,
+      configRepository: cfg.repository ?? null,
     });
   } catch (e) {
     useCollab.setState({ loading: false, error: collabErrorText(e) });
@@ -260,7 +294,7 @@ export async function setSessionPermissions(
   return res.session;
 }
 
-export async function answerApproval(id: string, decision: 'approve' | 'deny'): Promise<void> {
+export async function answerApproval(id: string, decision: Decision): Promise<void> {
   await req(`/approvals/${encodeURIComponent(id)}`, jsonInit('POST', { decision }));
   dropApproval(id);
 }
@@ -285,7 +319,7 @@ export async function publishManagedConfig(input: {
   confirmationToken?: string;
 }): Promise<{ published: boolean; confirmation?: PendingExecMcpConfirmation }> {
   try {
-    const res = await req<{ release: CollabConfigRelease; files: CollabConfigFile[] }>('/config/publish', jsonInit('POST', input));
+    const res = await req<{ release: CollabConfigRelease; files: CollabConfigFile[] }>(`${CONFIG}/publish`, jsonInit('POST', input));
     useCollab.setState((s) => ({
       pendingConfirmation: null,
       configFiles: res.files,
@@ -293,7 +327,7 @@ export async function publishManagedConfig(input: {
     }));
     return { published: true };
   } catch (e) {
-    if (e instanceof CollabError && e.code === 'executable_mcp_confirmation_required' && e.data) {
+    if (e instanceof CollabError && e.code === CONFIRMATION_REQUIRED) {
       const confirmation: PendingExecMcpConfirmation = {
         confirmationToken: String(e.data.confirmationToken ?? ''),
         bundleDigest: String(e.data.bundleDigest ?? ''),
@@ -307,7 +341,7 @@ export async function publishManagedConfig(input: {
 }
 
 export async function activateManagedConfig(nodeIds: string[], version?: string): Promise<CollabNodeActivation[]> {
-  const res = await req<{ activations: CollabNodeActivation[] }>('/config/activate', jsonInit('POST', { nodeIds, version }));
+  const res = await req<{ activations: CollabNodeActivation[] }>(`${CONFIG}/activate`, jsonInit('POST', { nodeIds, version }));
   useCollab.setState((s) => {
     const map = new Map(s.nodeActivations.map((a) => [a.nodeId, a]));
     for (const a of res.activations) map.set(a.nodeId, a);
@@ -373,7 +407,7 @@ export function collabMessage(_m: string, raw: unknown): void {
     }
     case 'approval_created': {
       const a = data.approval as CollabApproval | undefined;
-      if (a && a.status === 'pending') {
+      if (a && a.status === PENDING) {
         useCollab.setState((s) => ({ approvals: { ...s.approvals, [a.id]: a } }));
       }
       break;
@@ -394,7 +428,7 @@ export function collabMessage(_m: string, raw: unknown): void {
     }
     case 'question_created': {
       const q = data.question as CollabQuestion | undefined;
-      if (q && q.status === 'pending') {
+      if (q && q.status === PENDING) {
         useCollab.setState((s) => ({ questions: { ...s.questions, [q.id]: q } }));
       }
       break;

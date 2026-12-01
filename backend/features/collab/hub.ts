@@ -8,6 +8,7 @@
 //   - Git-backed managed config publishing & atomic node activation (§9.4)
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import { atLeast } from '#kernel/access/index.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -89,6 +90,14 @@ const NODE_HEADER = 'x-collab-node';
  * answer. */
 const NODE_REQUEST_MS = 30_000;
 const NODE_REPLY_MS = 10_000;
+
+/** Where the managed config repository is on disk (GET /config): its
+ * directory, and the hub's own machine (null for none), whose files routes
+ * reach it. */
+export interface ConfigRepository {
+  node: string | null;
+  path: string;
+}
 
 /** What a node relay sends after the hub took its stream (op collab.mcp). */
 interface NodeMcpRequest {
@@ -473,11 +482,19 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       });
 
       // 8. Managed Config (Git-backed)
+      // The repository's folder, which the panel shows in the system's file
+      // manager or the file explorer through the files routes of the hub's
+      // own machine: told to an administrator only, as those routes open the
+      // hub's state directory to administrators alone.
+      const repository = (c: Ctx): ConfigRepository | null => {
+        if (!configRepo || !atLeast(c.var.level, 'admin')) return null;
+        return { node: listNodes().find((n) => n.local)?.id ?? null, path: configRepo.dir };
+      };
       api.get('/config', async (c) => {
         const releases = store.listConfigReleases();
         const activations = store.listNodeActivations();
         const currentFiles = configRepo ? await configRepo.readFiles('HEAD').catch(() => []) : [];
-        return c.json({ releases, activations, files: currentFiles });
+        return c.json({ releases, activations, files: currentFiles, repository: repository(c) });
       });
 
       const publishBody = z.object({

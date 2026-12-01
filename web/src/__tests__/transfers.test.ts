@@ -14,7 +14,17 @@ vi.stubGlobal('XMLHttpRequest', FakeXhr);
 
 import { useStore } from '../state/store';
 import { actions } from '../actions';
-import { cancelAllUploads, cancelUpload, clearUploadHistory, forgetUpload, HISTORY_MAX, uploadFiles, useTransfers } from '../transfers';
+import {
+  cancelAllUploads,
+  cancelUpload,
+  clearUploadHistory,
+  forgetUpload,
+  HISTORY_MAX,
+  uploadFiles,
+  uploadPasted,
+  useTransfers,
+} from '../transfers';
+import { setLocale } from '../i18n';
 import { detail, duration, TransfersTray } from '../components/Transfers';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -100,18 +110,50 @@ describe('an upload', () => {
 
   it('goes to the upload directory when the directory refuses it; a lost connection fails it', async () => {
     const done = uploadFiles('ws2', [file('a.png', 1)], '/readonly');
-    FakeXhr.requests[0].respond(502, { error: 'agent fs.write: open /readonly/.tmp: permission denied' });
+    FakeXhr.requests[0].respond(403, { error: 'denied', message: 'agent fs.write: open /readonly/.tmp: permission denied' });
     await vi.waitFor(() => expect(FakeXhr.requests).toHaveLength(2));
     expect(FakeXhr.requests[1].url).toBe('/api/m/ws2/upload?name=a.png');
     expect(active()[0].dir).toBeUndefined();
     FakeXhr.requests[1].fail();
     expect(await done).toEqual([undefined]);
     expect(FakeXhr.requests).toHaveLength(2);
-    expect(history()).toMatchObject([{ status: 'failed', error: 'connection to the server lost' }]);
+    expect(history()).toMatchObject([{ status: 'failed', error: 'The connection to the Hub was lost.' }]);
     expect(toasts()).toEqual([
-      'Could not save into /readonly (permission denied); uploading to the upload folder instead.',
-      'Upload failed: connection to the server lost',
+      'Could not save into /readonly: Permission denied. Uploading to the upload folder instead.',
+      'Upload failed: The connection to the Hub was lost.',
     ]);
+  });
+
+  it('says a failure by its code in the user’s language, the hub’s English only for a code without a text', async () => {
+    setLocale('zh-CN');
+    try {
+      // A pasted image refused by the user's access (kernel/fail.ts forbidden).
+      const pasted = uploadPasted('ws2', [new File([new Uint8Array(1)], '', { type: 'image/png' })]);
+      FakeXhr.requests[0].respond(403, { error: 'forbidden', message: 'not allowed' });
+      expect(await pasted).toBeUndefined();
+      // A code without a text of its own is named in the generic one, with
+      // the hub's message, the only account of it there is; what the
+      // system said (the detail) comes after a code's text.
+      const other = uploadFiles('ws2', [file('b.txt', 1)]);
+      FakeXhr.requests[1].respond(500, { error: 'no_such_code', message: 'internal detail' });
+      await other;
+      // An answer that is not the hub's JSON: its status.
+      const proxy = uploadFiles('ws2', [file('c.txt', 1)]);
+      FakeXhr.requests[2].respond(502, 'Bad Gateway');
+      await proxy;
+      expect(toasts()).toEqual([
+        '上传失败：你的权限不允许这样做。',
+        '上传失败：意外错误（no_such_code）。——internal detail',
+        '上传失败：意外错误（http_502）。',
+      ]);
+      expect(history().map((x) => x.error)).toEqual([
+        '意外错误（http_502）。',
+        '意外错误（no_such_code）。——internal detail',
+        '你的权限不允许这样做。',
+      ]);
+    } finally {
+      setLocale('en');
+    }
   });
 });
 

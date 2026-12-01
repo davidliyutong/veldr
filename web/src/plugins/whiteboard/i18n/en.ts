@@ -64,6 +64,6 @@ export const en = {
   'whiteboard.error.forbidden': 'You do not have permission to modify whiteboards.',
   'whiteboard.error.read_only': 'The hub database is read-only.',
   'whiteboard.error.limit_exceeded': 'Maximum number of whiteboards reached.',
-  'whiteboard.error.network': 'Could not reach the hub: {error}',
+  'whiteboard.error.network': 'Could not reach the hub.',
   'whiteboard.error.failed': 'Whiteboard request failed: {error}',
 } as const;

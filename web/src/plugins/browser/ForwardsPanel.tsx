@@ -1,18 +1,22 @@
-// Right-hand "Port Forwards" panel (`browser.forwards`):
+// Right-hand "Port Forwards" panel (`browser.forwards`), laid out as the
+// other panels are: a toolbar (Current machine / All machines, Refresh), the
+// forwards as a list in a box per Hub, and the add form at the bottom.
 // - Defaults to current machine with a toggle to All machines.
 // - Grouped cleanly by Hub (`ForwardGroup[]`) so P5c multi-hub grouping slots
 //   in without changing row rendering.
-// - Shows `machine:remotePort → localhost:localPort`, label, auto/manual badge,
-//   machine online status, and row actions (copy URL, change local port with
-//   409 port_in_use handling, rename, convert to manual, stop, plus Open in
-//   Browser / Open in OS Browser for probed http(s) ports).
+// - Each row shows `machine:remotePort → localhost:localPort`, the machine's
+//   status, the auto/manual tag, label and connections, and its actions:
+//   copy URL, Open in Browser / Open in OS Browser for probed http(s) ports,
+//   then change local port (409 port_in_use handling), rename, convert to
+//   manual and stop; a failed action's error is shown in its row.
 // - Adding a forward from the panel grants that port on this client.
 // - Non-same-host clients (`available === false`) get a read-only view.
 
 import { useEffect, useMemo, useState } from 'react';
-import { Copy, ExternalLink, Globe, Pencil, Pin, Plus, RefreshCw, Square, Wrench } from 'lucide-react';
+import { ArrowRight, Copy, ExternalLink, Globe, Lock, Network, Pencil, Pin, Plus, RefreshCw, Square, Wrench } from 'lucide-react';
 import { host, hostCaps } from '../../host';
 import { t } from '../../i18n';
+import { machineStatusLabel } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import {
   applyRemoteForwardsEvent,
@@ -28,7 +32,7 @@ import {
   type Forward,
   type PortProtocol,
 } from './api';
-import { markForwardStopped, unloadForward } from './frames';
+import { forwardKey, markForwardStopped, unloadForward } from './frames';
 import './browser.css';
 
 export interface ForwardGroup {
@@ -77,6 +81,8 @@ const copyToClipboard = async (text: string): Promise<boolean> => {
 };
 
 type RowEdit = { kind: 'local'; key: string; value: string } | { kind: 'label'; key: string; value: string };
+/** A failed row action: shown in the row it belongs to. */
+type RowError = { key: string; text: string };
 
 export function ForwardsPanel() {
   const machineId = useStore((s) => s.machineId);
@@ -91,7 +97,7 @@ export function ForwardsPanel() {
   const [scope, setScope] = useState<'current' | 'all'>('current');
   const [protos, setProtos] = useState<Record<string, PortProtocol>>({});
   const [edit, setEdit] = useState<RowEdit | undefined>();
-  const [rowError, setRowError] = useState<string>('');
+  const [rowError, setRowError] = useState<RowError | undefined>();
   const [busyKey, setBusyKey] = useState<string | undefined>();
 
   const caps = hostCaps();
@@ -177,7 +183,7 @@ export function ForwardsPanel() {
             let changed = false;
             for (const p of ports) {
               if (!p.protocol) continue;
-              const pk = `${id}|${p.port}`;
+              const pk = forwardKey(id, p.port);
               if (next[pk] !== p.protocol) {
                 next[pk] = p.protocol;
                 changed = true;
@@ -213,22 +219,22 @@ export function ForwardsPanel() {
   };
 
   const handleToManual = async (f: Forward) => {
-    const k = `${f.m}|${f.port}`;
-    setRowError('');
+    const k = forwardKey(f.m, f.port);
+    setRowError(undefined);
     setBusyKey(k);
     try {
       const updated = await browserApi.set(f.m, f.port, { mode: 'manual' });
       noteForward(updated);
     } catch (e) {
-      setRowError(errorText(e, machines[f.m]?.label ?? f.m, f.local));
+      setRowError({ key: k, text: errorText(e, machines[f.m]?.label ?? f.m, f.local) });
     } finally {
       setBusyKey(undefined);
     }
   };
 
   const handleStop = async (f: Forward) => {
-    const k = `${f.m}|${f.port}`;
-    setRowError('');
+    const k = forwardKey(f.m, f.port);
+    setRowError(undefined);
     setBusyKey(k);
     revokeForward(f.m, f.port);
     markForwardStopped(f.m, f.port);
@@ -245,13 +251,14 @@ export function ForwardsPanel() {
 
   const handleSaveEdit = async (f: Forward) => {
     if (!edit) return;
-    const k = `${f.m}|${f.port}`;
+    const k = forwardKey(f.m, f.port);
     const label = machines[f.m]?.label ?? f.m;
-    setRowError('');
+    const fail = (text: string) => setRowError({ key: k, text });
+    setRowError(undefined);
     if (edit.kind === 'local') {
       const nextLocal = Number(edit.value.trim());
       if (!Number.isInteger(nextLocal) || nextLocal < 1024 || nextLocal > 65535) {
-        setRowError(t('browser.forwardsPanel.invalidLocalPort'));
+        fail(t('browser.forwardsPanel.invalidLocalPort'));
         return;
       }
       setBusyKey(k);
@@ -261,9 +268,9 @@ export function ForwardsPanel() {
         setEdit(undefined);
       } catch (e) {
         if (e instanceof BrowserError && e.code === 'port_in_use') {
-          setRowError(t('browser.error.port_in_use', { port: nextLocal }));
+          fail(t('browser.error.port_in_use', { port: nextLocal }));
         } else {
-          setRowError(errorText(e, label, nextLocal));
+          fail(errorText(e, label, nextLocal));
         }
       } finally {
         setBusyKey(undefined);
@@ -278,7 +285,7 @@ export function ForwardsPanel() {
       noteForward(updated);
       setEdit(undefined);
     } catch (e) {
-      setRowError(errorText(e, label, f.port));
+      fail(errorText(e, label, f.port));
     } finally {
       setBusyKey(undefined);
     }
@@ -330,16 +337,24 @@ export function ForwardsPanel() {
   };
 
   const currentLabel = machineId ? (machines[machineId]?.label ?? machineId) : '';
+  const startEdit = (next: RowEdit) => {
+    setRowError(undefined);
+    setEdit(next);
+  };
+  const cancelEdit = () => {
+    setEdit(undefined);
+    setRowError(undefined);
+  };
 
   return (
     <div className="forwards-panel" data-testid="forwards-panel">
-      <div className="forwards-head">
-        <div className="forwards-scope" role="tablist" aria-label={t('browser.forwardsPanel.title')}>
+      <div className="forwards-toolbar">
+        <div className="segmented sm forwards-scope" role="tablist" aria-label={t('browser.forwardsPanel.title')}>
           <button
             type="button"
             role="tab"
             aria-selected={scope === 'current'}
-            className={`sm ${scope === 'current' ? 'active' : ''}`}
+            className={scope === 'current' ? 'on' : ''}
             data-testid="forwards-scope-current"
             onClick={() => setScope('current')}
           >
@@ -349,16 +364,17 @@ export function ForwardsPanel() {
             type="button"
             role="tab"
             aria-selected={scope === 'all'}
-            className={`sm ${scope === 'all' ? 'active' : ''}`}
+            className={scope === 'all' ? 'on' : ''}
             data-testid="forwards-scope-all"
             onClick={() => setScope('all')}
           >
             {t('browser.forwardsPanel.allMachines')}
           </button>
         </div>
+        <span className="spacer" />
         <button
           type="button"
-          className="icon sm"
+          className="icon"
           title={t('browser.reload')}
           aria-label={t('browser.reload')}
           onClick={() => void loadForwards()}
@@ -367,200 +383,201 @@ export function ForwardsPanel() {
         </button>
       </div>
 
-      {available === false && (
-        <div className="forwards-banner muted" data-testid="forwards-readonly">
-          {t('browser.forwardsPanel.readOnly')}
-        </div>
-      )}
+      <div className="forwards-body">
+        {available === false && (
+          <div className="callout" data-testid="forwards-readonly">
+            <Lock />
+            <span>{t('browser.forwardsPanel.readOnly')}</span>
+          </div>
+        )}
 
-      {rowError && (
-        <div className="forwards-error" role="alert" data-testid="forwards-error">
-          {rowError}
-        </div>
-      )}
-
-      <div className="forwards-list">
         {groups.length === 0 ? (
-          <div className="forwards-empty muted">
-            {scope === 'current' && currentLabel
-              ? t('browser.forwardsPanel.emptyMachine', { machine: currentLabel })
-              : t('browser.forwardsPanel.empty')}
+          <div className="empty-note">
+            <Network />
+            <span>
+              {scope === 'current' && currentLabel
+                ? t('browser.forwardsPanel.emptyMachine', { machine: currentLabel })
+                : t('browser.forwardsPanel.empty')}
+            </span>
           </div>
         ) : (
           groups.map((group) => (
-            <div key={group.hubId} className="forwards-group" data-hub={group.hubId}>
-              {(groups.length > 1 || group.hubLabel) && <div className="forwards-group-head">{group.hubLabel ?? group.hubId}</div>}
-              {group.forwards.map((f) => {
-                const k = `${f.m}|${f.port}`;
-                const rowKey = `${group.hubId}|${k}`;
-                const machine = machines[f.m];
-                const mLabel = machine?.label ?? f.m;
-                const status = machine?.status ?? 'offline';
-                const proto = protos[k];
-                const httpProto = isHttpProto(proto) ? proto : undefined;
-                const isManual = f.mode === 'manual';
-                const editingThis = edit?.key === k ? edit : undefined;
-                const busy = busyKey === k;
+            <section key={group.hubId} className="forwards-group" data-hub={group.hubId} aria-label={group.hubLabel}>
+              {(groups.length > 1 || group.hubLabel) && <h4 className="forwards-group-head">{group.hubLabel ?? group.hubId}</h4>}
+              <ul className="forwards-list">
+                {group.forwards.map((f) => {
+                  const k = forwardKey(f.m, f.port);
+                  const rowKey = `${group.hubId}|${k}`;
+                  const machine = machines[f.m];
+                  const mLabel = machine?.label ?? f.m;
+                  const status = machine?.status ?? 'offline';
+                  const statusText = machine ? machineStatusLabel(machine) : undefined;
+                  const proto = protos[k];
+                  const httpProto = isHttpProto(proto) ? proto : undefined;
+                  const isManual = f.mode === 'manual';
+                  const editingThis = edit?.key === k ? edit : undefined;
+                  const busy = busyKey === k;
+                  const error = rowError?.key === k ? rowError.text : undefined;
+                  const editLabel = t(editingThis?.kind === 'local' ? 'browser.forwardsPanel.changeLocal' : 'browser.forwardsPanel.rename');
 
-                return (
-                  <div key={rowKey} className="forward-row" data-testid={`forward-row-${f.m}-${f.port}`}>
-                    <div className="forward-row-top">
-                      <span className={`mstatus ms-${status}`} title={status} aria-label={status} />
-                      <span className="forward-mapping ellipsis" title={`${mLabel}:${f.port} → localhost:${f.local}`}>
-                        <span className="forward-machine">{mLabel}</span>:{f.port} → localhost:{f.local}
-                      </span>
-                      <span className={`forward-badge ${isManual ? 'manual' : 'auto'}`}>
-                        {t(isManual ? 'browser.forwardsPanel.modeManual' : 'browser.forwardsPanel.modeAuto')}
-                      </span>
-                    </div>
-                    {(f.label || f.connections > 0) && (
-                      <div className="forward-row-meta">
-                        {f.label && <span className="forward-label ellipsis">{f.label}</span>}
-                        {f.connections > 0 && (
-                          <span className="forward-conns muted">{t('browser.forwardsPanel.connections', { n: f.connections })}</span>
-                        )}
-                      </div>
-                    )}
-                    {editingThis ? (
-                      <form
-                        className="forward-inline-edit"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          void handleSaveEdit(f);
-                        }}
-                      >
-                        <input
-                          autoFocus
-                          type={editingThis.kind === 'local' ? 'number' : 'text'}
-                          min={editingThis.kind === 'local' ? 1024 : undefined}
-                          max={editingThis.kind === 'local' ? 65535 : undefined}
-                          maxLength={editingThis.kind === 'label' ? 64 : undefined}
-                          value={editingThis.value}
-                          aria-label={t(
-                            editingThis.kind === 'local' ? 'browser.forwardsPanel.changeLocal' : 'browser.forwardsPanel.rename',
-                          )}
-                          onChange={(e) => setEdit({ ...editingThis, value: e.target.value })}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Escape') {
-                              setEdit(undefined);
-                              setRowError('');
-                            }
-                          }}
-                        />
-                        <button type="submit" className="sm primary" disabled={busy}>
-                          {t('browser.forwardsPanel.save')}
-                        </button>
-                        <button
-                          type="button"
-                          className="sm"
-                          onClick={() => {
-                            setEdit(undefined);
-                            setRowError('');
-                          }}
-                        >
-                          {t('browser.forwardsPanel.cancel')}
-                        </button>
-                      </form>
-                    ) : (
-                      <div className="forward-row-actions">
-                        <button
-                          type="button"
-                          className="icon sm"
-                          title={t('browser.forwardsPanel.copyUrl')}
-                          aria-label={t('browser.forwardsPanel.copyUrl')}
-                          onClick={() => void handleCopy(f, proto)}
-                        >
-                          <Copy />
-                        </button>
-                        {httpProto && (
-                          <>
-                            <button
-                              type="button"
-                              className="icon sm"
-                              title={t('browser.forwardsPanel.openBrowser')}
-                              aria-label={t('browser.forwardsPanel.openBrowser')}
-                              onClick={() => handleOpenBrowser(f, httpProto)}
-                            >
-                              <Globe />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon sm"
-                              title={t('browser.forwardsPanel.openOsBrowser')}
-                              aria-label={t('browser.forwardsPanel.openOsBrowser')}
-                              onClick={() => handleOpenOs(f, httpProto)}
-                            >
-                              <ExternalLink />
-                            </button>
-                          </>
-                        )}
-                        {!readOnly && (
-                          <>
-                            <button
-                              type="button"
-                              className="icon sm"
-                              title={t('browser.forwardsPanel.changeLocal')}
-                              aria-label={t('browser.forwardsPanel.changeLocal')}
-                              disabled={busy}
-                              onClick={() => {
-                                setRowError('');
-                                setEdit({ kind: 'local', key: k, value: String(f.local) });
-                              }}
-                            >
-                              <Wrench />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon sm"
-                              title={t('browser.forwardsPanel.rename')}
-                              aria-label={t('browser.forwardsPanel.rename')}
-                              disabled={busy}
-                              onClick={() => {
-                                setRowError('');
-                                setEdit({ kind: 'label', key: k, value: f.label ?? '' });
-                              }}
-                            >
-                              <Pencil />
-                            </button>
-                            {!isManual && (
-                              <button
-                                type="button"
-                                className="icon sm"
-                                title={t('browser.forwardsPanel.toManual')}
-                                aria-label={t('browser.forwardsPanel.toManual')}
-                                disabled={busy}
-                                onClick={() => void handleToManual(f)}
-                              >
-                                <Pin />
-                              </button>
+                  return (
+                    <li key={rowKey} className="forward-row" data-testid={`forward-row-${f.m}-${f.port}`}>
+                      <span
+                        className={`mstatus ms-${status}`}
+                        role={statusText ? 'img' : undefined}
+                        title={statusText}
+                        aria-label={statusText}
+                        aria-hidden={statusText ? undefined : true}
+                      />
+                      <div className="forward-main">
+                        <div className="forward-head">
+                          <span className="forward-mapping" title={`${mLabel}:${f.port} → localhost:${f.local}`}>
+                            <span className="forward-machine">{mLabel}</span>:{f.port} → localhost:{f.local}
+                          </span>
+                          <span className="tag forward-mode">
+                            {isManual && <Pin aria-hidden />}
+                            {t(isManual ? 'browser.forwardsPanel.modeManual' : 'browser.forwardsPanel.modeAuto')}
+                          </span>
+                        </div>
+                        {(f.label || f.connections > 0) && (
+                          <div className="forward-meta">
+                            {f.label && <span className="forward-label ellipsis">{f.label}</span>}
+                            {f.connections > 0 && (
+                              <span className="forward-conns">{t('browser.forwardsPanel.connections', { n: f.connections })}</span>
                             )}
+                          </div>
+                        )}
+                        {editingThis ? (
+                          <form
+                            className="forward-edit"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void handleSaveEdit(f);
+                            }}
+                          >
+                            <input
+                              autoFocus
+                              className="input"
+                              type={editingThis.kind === 'local' ? 'number' : 'text'}
+                              min={editingThis.kind === 'local' ? 1024 : undefined}
+                              max={editingThis.kind === 'local' ? 65535 : undefined}
+                              maxLength={editingThis.kind === 'label' ? 64 : undefined}
+                              value={editingThis.value}
+                              aria-label={editLabel}
+                              placeholder={editLabel}
+                              onChange={(e) => setEdit({ ...editingThis, value: e.target.value })}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') cancelEdit();
+                              }}
+                            />
+                            <button type="button" className="sm ghost" onClick={cancelEdit}>
+                              {t('browser.forwardsPanel.cancel')}
+                            </button>
+                            <button type="submit" className="sm primary" disabled={busy}>
+                              {t('browser.forwardsPanel.save')}
+                            </button>
+                          </form>
+                        ) : (
+                          <div className="forward-actions">
                             <button
                               type="button"
-                              className="icon sm danger"
-                              title={t('browser.forwardsPanel.stop')}
-                              aria-label={t('browser.forwardsPanel.stop')}
-                              disabled={busy}
-                              onClick={() => void handleStop(f)}
+                              className="icon sm"
+                              title={t('browser.forwardsPanel.copyUrl')}
+                              aria-label={t('browser.forwardsPanel.copyUrl')}
+                              onClick={() => void handleCopy(f, proto)}
                             >
-                              <Square />
+                              <Copy />
                             </button>
-                          </>
+                            {httpProto && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="icon sm"
+                                  title={t('browser.forwardsPanel.openBrowser')}
+                                  aria-label={t('browser.forwardsPanel.openBrowser')}
+                                  onClick={() => handleOpenBrowser(f, httpProto)}
+                                >
+                                  <Globe />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon sm"
+                                  title={t('browser.forwardsPanel.openOsBrowser')}
+                                  aria-label={t('browser.forwardsPanel.openOsBrowser')}
+                                  onClick={() => handleOpenOs(f, httpProto)}
+                                >
+                                  <ExternalLink />
+                                </button>
+                              </>
+                            )}
+                            {!readOnly && (
+                              <span className="forward-manage">
+                                <button
+                                  type="button"
+                                  className="icon sm"
+                                  title={t('browser.forwardsPanel.changeLocal')}
+                                  aria-label={t('browser.forwardsPanel.changeLocal')}
+                                  disabled={busy}
+                                  onClick={() => startEdit({ kind: 'local', key: k, value: String(f.local) })}
+                                >
+                                  <Wrench />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon sm"
+                                  title={t('browser.forwardsPanel.rename')}
+                                  aria-label={t('browser.forwardsPanel.rename')}
+                                  disabled={busy}
+                                  onClick={() => startEdit({ kind: 'label', key: k, value: f.label ?? '' })}
+                                >
+                                  <Pencil />
+                                </button>
+                                {!isManual && (
+                                  <button
+                                    type="button"
+                                    className="icon sm"
+                                    title={t('browser.forwardsPanel.toManual')}
+                                    aria-label={t('browser.forwardsPanel.toManual')}
+                                    disabled={busy}
+                                    onClick={() => void handleToManual(f)}
+                                  >
+                                    <Pin />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="icon sm danger"
+                                  title={t('browser.forwardsPanel.stop')}
+                                  aria-label={t('browser.forwardsPanel.stop')}
+                                  disabled={busy}
+                                  onClick={() => void handleStop(f)}
+                                >
+                                  <Square />
+                                </button>
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {error && (
+                          <div className="callout error" role="alert" data-testid="forwards-error">
+                            {error}
+                          </div>
                         )}
                       </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           ))
         )}
       </div>
 
       {!readOnly && (
         <form className="forwards-add" onSubmit={(e) => void handleAdd(e)} data-testid="forwards-add-form">
-          <div className="forwards-add-title">{t('browser.forwardsPanel.addTitle')}</div>
+          <h4 className="forwards-add-title">{t('browser.forwardsPanel.addTitle')}</h4>
           {remoteMachines.length === 0 ? (
-            <div className="muted forwards-add-note">{t('browser.forwardsPanel.noRemoteMachines')}</div>
+            <div className="muted small">{t('browser.forwardsPanel.noRemoteMachines')}</div>
           ) : (
             <>
               <select value={addMachine} aria-label={t('browser.forwardsPanel.machine')} onChange={(e) => setPickedMachine(e.target.value)}>
@@ -572,6 +589,7 @@ export function ForwardsPanel() {
               </select>
               <div className="forwards-add-ports">
                 <input
+                  className="input"
                   type="number"
                   min={1}
                   max={65535}
@@ -580,7 +598,9 @@ export function ForwardsPanel() {
                   value={addRemotePort}
                   onChange={(e) => setAddRemotePort(e.target.value)}
                 />
+                <ArrowRight className="forwards-add-arrow" aria-hidden />
                 <input
+                  className="input"
                   type="number"
                   min={1024}
                   max={65535}
@@ -590,22 +610,25 @@ export function ForwardsPanel() {
                   onChange={(e) => setAddLocalPort(e.target.value)}
                 />
               </div>
-              <input
-                type="text"
-                maxLength={64}
-                placeholder={t('browser.forwardsPanel.label')}
-                aria-label={t('browser.forwardsPanel.label')}
-                value={addLabel}
-                onChange={(e) => setAddLabel(e.target.value)}
-              />
+              <div className="forwards-add-last">
+                <input
+                  className="input"
+                  type="text"
+                  maxLength={64}
+                  placeholder={t('browser.forwardsPanel.label')}
+                  aria-label={t('browser.forwardsPanel.label')}
+                  value={addLabel}
+                  onChange={(e) => setAddLabel(e.target.value)}
+                />
+                <button type="submit" className="primary" disabled={adding}>
+                  <Plus /> {t('browser.forwardsPanel.add')}
+                </button>
+              </div>
               {addError && (
-                <div className="forwards-error" role="alert" data-testid="forwards-add-error">
+                <div className="callout error" role="alert" data-testid="forwards-add-error">
                   {addError}
                 </div>
               )}
-              <button type="submit" className="primary sm forwards-add-btn" disabled={adding}>
-                <Plus /> {t('browser.forwardsPanel.add')}
-              </button>
             </>
           )}
         </form>

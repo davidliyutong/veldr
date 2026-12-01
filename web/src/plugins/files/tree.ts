@@ -8,6 +8,7 @@
 // kept.
 
 import { create } from 'zustand';
+import { httpCode } from '../../lib/api';
 import { listDir, type RemoteStat } from '../../lib/files';
 import { baseName, crumbs, join, parentOf, relativePath, within } from '../../lib/paths';
 import { loadPref, savePref } from '../../state/store';
@@ -100,14 +101,19 @@ export interface TreeState {
 export type SortOrder = 'default' | 'mixed' | 'filesFirst' | 'type' | 'modified';
 export const SORT_ORDERS: readonly SortOrder[] = ['default', 'mixed', 'filesFirst', 'type', 'modified'];
 
+/** The browser's keys of the switches it sets over the settings
+ * (files.followFocus, files.showHidden). */
+const FOLLOW_PREF = 'files.follow';
+const HIDDEN_PREF = 'files.hidden';
+
 /** What the settings decide: the switches this browser did not set, the
  * names excluded and the order. */
 export function fromSettings(): Pick<TreeState, 'follow' | 'hidden' | 'exclude' | 'sort'> {
   const exclude = settingValue('files.exclude');
   const sort = settingValue('files.sortOrder');
   return {
-    follow: loadPref<boolean | null>('files.follow', null) ?? settingValue('files.followFocus') !== false,
-    hidden: loadPref<boolean | null>('files.hidden', null) ?? settingValue('files.showHidden') === true,
+    follow: loadPref<boolean | null>(FOLLOW_PREF, null) ?? settingValue('files.followFocus') !== false,
+    hidden: loadPref<boolean | null>(HIDDEN_PREF, null) ?? settingValue('files.showHidden') === true,
     exclude: Array.isArray(exclude) ? exclude : [],
     sort: SORT_ORDERS.includes(sort as SortOrder) ? (sort as SortOrder) : 'default',
   };
@@ -535,7 +541,7 @@ export function scheduleFilterSearch(debounced = true) {
   }
   const key = filterSearchKey(s);
   if (compiled.error) {
-    set({ filterSearch: { key, error: errorText(new FilesError('bad_regex', compiled.error)), errorCode: 'bad_regex' } });
+    set({ filterSearch: { key, error: errorText(new FilesError('bad_regex', compiled.error, compiled.error)), errorCode: 'bad_regex' } });
     return;
   }
   const prev = s.filterSearch;
@@ -571,7 +577,7 @@ export function scheduleFilterSearch(debounced = true) {
       if (filterSearchKey(useTree.getState()) !== key) return;
       if (e instanceof FilesError) {
         // Older agents without /find fall back silently to already-listed folders.
-        if (e.code === 'unknown_plugin' || e.code === 'plugin_disabled' || e.code === 'http_404') {
+        if (e.code === 'unknown_plugin' || e.code === 'plugin_disabled' || e.code === httpCode(404)) {
           set({ filterSearch: undefined });
           return;
         }
@@ -739,7 +745,7 @@ export async function loadDir(path: string, mtime?: number) {
       return mtime === undefined ? { dirs } : { dirs, mtimes: { ...s.mtimes, [path]: mtime } };
     });
   } catch (e) {
-    const error = e instanceof Error ? e.message : String(e);
+    const error = errorText(e);
     set((s) => {
       if (!wanted(s)) return {};
       const was = s.dirs[path];
@@ -782,12 +788,12 @@ export function collapseAll() {
 }
 
 export function setFollow(follow: boolean) {
-  savePref('files.follow', follow);
+  savePref(FOLLOW_PREF, follow);
   set({ follow });
 }
 
 export function setHidden(hidden: boolean) {
-  savePref('files.hidden', hidden);
+  savePref(HIDDEN_PREF, hidden);
   set({ hidden });
   const s = useTree.getState();
   if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);

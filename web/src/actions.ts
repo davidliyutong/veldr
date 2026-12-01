@@ -23,7 +23,16 @@ import { useStore } from './state/store';
 import { saveWorkspacePresets } from './state/workspacePresets';
 import { withView, unsavedPanes } from './state/panes';
 import { settingValue } from './settings';
-import { aggregate, agentOf, agentStatus, statusRank, terminalTitle, type AgentStatus, type MachineState } from './lib/machine';
+import {
+  aggregate,
+  agentOf,
+  agentStatus,
+  backendText,
+  statusRank,
+  terminalTitle,
+  type AgentStatus,
+  type MachineState,
+} from './lib/machine';
 import { mediaExt } from './terminal/links';
 import { bridge, hasFrame, type BridgeCommand } from './lib/bridge';
 import { reloadFrame, setStopped } from './codeFrames';
@@ -31,9 +40,9 @@ import { closingGroup, rememberClosed, rememberWorkspace, takeClosed, undoMs, ty
 import { clearMulti, nameList } from './state/multiSelect';
 import { confirmUnsaved } from './unsaved';
 import { go, paneOpen, type Spot } from './paneHistory';
-import { hasMessage, t } from './i18n';
+import { t } from './i18n';
+import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from './lib/api';
 import { confirmCheckDialog, confirmDialog, editWorkspaceDialog, newWorkspaceDialog } from './dialog';
-import type { MessageKey } from './i18n/en';
 
 export interface AttentionItem {
   m: string;
@@ -259,30 +268,20 @@ async function codeBeside(m: string, folder: string | undefined, from: string | 
 
 function report(e: unknown) {
   console.warn(e);
-  const msg = e instanceof Error ? e.message : String(e);
-  useStore.getState().toast?.(msg);
+  useStore.getState().toast?.(errorText(e));
 }
 
-/** The translations of the hub's error codes for machine requests. */
-const machineErrors: Record<string, MessageKey> = {
-  label_taken: 'machine.labelTaken',
-  machine_exists: 'machine.exists',
-  invalid: 'machine.invalid',
-  invalid_target: 'machine.invalidTarget',
-  unknown: 'machine.gone',
-  local: 'machine.localOnly',
-  save: 'machine.notSaved',
-  machines_changed: 'machine.changedOnDisk',
-};
+/** Where the machine requests' failure codes have texts of their own
+ * (machine.error.<code>), before the common ones. */
+const MACHINE_ERRORS = 'machine.error';
 
 /** The reason a machine request failed, from the hub's error code (with
  * the system's reason when the file could not be saved). */
 async function machineError(res: Response): Promise<string> {
-  const body = (await res.json().catch(() => ({}))) as { error?: string; detail?: string };
-  const key = body.error ? machineErrors[body.error] : undefined;
-  if (body.error === 'save' && body.detail) return t('machine.notSavedBecause', { detail: body.detail });
-  if (key) return t(key);
-  return body.detail || body.error || String(res.status);
+  const body = await jsonBody(res);
+  const code = failureCode(res, body);
+  if (code === 'save' && typeof body.detail === 'string' && body.detail) return t('machine.notSavedBecause', { detail: body.detail });
+  return codeText(code, MACHINE_ERRORS);
 }
 
 /** How long a new machine is watched for a login it needs. */
@@ -350,11 +349,7 @@ function tabsAt(layout: L.Layout, keys: readonly string[]): { ws: L.Workspace; i
 /** Enables or disables a machine (PUT /api/m/{id}/enabled); failures are reported. */
 async function putEnabled(m: string, enabled: boolean) {
   try {
-    const res = await fetch(`/api/m/${encodeURIComponent(m)}/enabled`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
+    const res = await request(`/api/m/${encodeURIComponent(m)}/enabled`, jsonInit('PUT', { enabled }));
     if (!res.ok) throw new Error(t('machine.enableFailed', { detail: await machineError(res) }));
   } catch (e) {
     report(e);
@@ -380,12 +375,8 @@ async function runCore(m: string, action: 'start' | 'restart' | 'stop') {
   if (s.hcBusy[m]) return;
   s.setHcBusy(m, true);
   try {
-    const res = await fetch(`/api/m/${encodeURIComponent(m)}/hc/${action}`, { method: 'POST' });
-    if (!res.ok) {
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
-      const code = `backend.${body.error}`;
-      throw new Error(t('core.failed', { machine, error: hasMessage(code) ? t(code) : body.error || String(res.status) }));
-    }
+    const res = await request(`/api/m/${encodeURIComponent(m)}/hc/${action}`, { method: 'POST' });
+    if (!res.ok) throw new Error(t('core.failed', { machine, error: backendText(failureCode(res, await jsonBody(res))) }));
     s.toast(t(action === 'stop' ? 'core.stopped' : action === 'restart' ? 'core.restarted' : 'core.started', { machine }));
     // A started core is followed again.
     if (action !== 'stop') terms.subscribe(m);
@@ -446,14 +437,7 @@ export const actions = {
     if (input.presets?.length) {
       await ensureVaultReady();
       await saveWorkspacePresets(m, id, input.presets, input.passphrase).catch((e) =>
-        useStore
-          .getState()
-          .toast(
-            t('vault.workspace.presetsSaveFailed', { error: e instanceof Error ? e.message : String(e) }),
-            undefined,
-            undefined,
-            'warning',
-          ),
+        useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
       );
     }
   },
@@ -644,14 +628,7 @@ export const actions = {
     if (input.presets?.length) {
       await ensureVaultReady();
       await saveWorkspacePresets(m, id, input.presets, input.passphrase).catch((e) =>
-        useStore
-          .getState()
-          .toast(
-            t('vault.workspace.presetsSaveFailed', { error: e instanceof Error ? e.message : String(e) }),
-            undefined,
-            undefined,
-            'warning',
-          ),
+        useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
       );
     }
   },
@@ -662,11 +639,7 @@ export const actions = {
   async addMachine(form: { target: string; label: string }): Promise<boolean> {
     const machine = form.label.trim() || form.target.trim();
     try {
-      const res = await fetch('/api/machines', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: form.target.trim(), label: form.label.trim() }),
-      });
+      const res = await request('/api/machines', jsonInit('POST', { target: form.target.trim(), label: form.label.trim() }));
       if (!res.ok) throw new Error(t('machine.addFailed', { machine, detail: await machineError(res) }));
       const st = (await res.json()) as { id: string };
       useStore.getState().toast(t('addMachine.addedToast', { machine }));
@@ -749,7 +722,7 @@ export const actions = {
     )
       return;
     try {
-      const res = await fetch(`/api/m/${encodeURIComponent(m)}`, { method: 'DELETE' });
+      const res = await request(`/api/m/${encodeURIComponent(m)}`, { method: 'DELETE' });
       if (!res.ok) throw new Error(t('machine.removeFailed', { machine, detail: await machineError(res) }));
       useStore.getState().toast(t('machine.removed', { machine }));
     } catch (e) {
@@ -774,7 +747,7 @@ export const actions = {
     let removed = 0;
     for (const st of list) {
       try {
-        const res = await fetch(`/api/m/${encodeURIComponent(st.id)}`, { method: 'DELETE' });
+        const res = await request(`/api/m/${encodeURIComponent(st.id)}`, { method: 'DELETE' });
         if (!res.ok) throw new Error(t('machine.removeFailed', { machine: st.label, detail: await machineError(res) }));
         removed++;
       } catch (e) {
@@ -789,11 +762,7 @@ export const actions = {
     const st = useStore.getState().machines[m];
     if (!label || !st || label === st.label) return;
     try {
-      const res = await fetch(`/api/m/${encodeURIComponent(m)}/label`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label }),
-      });
+      const res = await request(`/api/m/${encodeURIComponent(m)}/label`, jsonInit('PUT', { label }));
       if (!res.ok) throw new Error(t('machine.renameFailed', { machine: st.label, detail: await machineError(res) }));
     } catch (e) {
       report(e);
@@ -818,11 +787,7 @@ export const actions = {
     )
       return undefined;
     try {
-      const res = await fetch(`/api/m/${encodeURIComponent(m)}/target`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target: next }),
-      });
+      const res = await request(`/api/m/${encodeURIComponent(m)}/target`, jsonInit('PUT', { target: next }));
       if (!res.ok) throw new Error(t('machine.replaceFailed', { machine, detail: await machineError(res) }));
       const created = (await res.json()) as MachineState;
       if (created.id !== m) {
@@ -856,11 +821,7 @@ export const actions = {
     if (order.every((x, i) => x === before[i])) return;
     useStore.setState({ order });
     try {
-      const res = await fetch('/api/machines/order', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ order }),
-      });
+      const res = await request('/api/machines/order', jsonInit('PUT', { order }));
       if (!res.ok) throw new Error(t('machine.orderFailed', { detail: await machineError(res) }));
     } catch (e) {
       if (useStore.getState().order === order) useStore.setState({ order: before });
@@ -918,14 +879,7 @@ export const actions = {
     if (presets?.length) {
       await ensureVaultReady();
       await saveWorkspacePresets(m, id, presets, passphrase).catch((e) =>
-        useStore
-          .getState()
-          .toast(
-            t('vault.workspace.presetsSaveFailed', { error: e instanceof Error ? e.message : String(e) }),
-            undefined,
-            undefined,
-            'warning',
-          ),
+        useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
       );
     }
     await actions.newTab(m, id);
@@ -1014,14 +968,7 @@ export const actions = {
     if (input.presets !== undefined) {
       await ensureVaultReady();
       await saveWorkspacePresets(m, ws, input.presets, input.passphrase).catch((e) =>
-        useStore
-          .getState()
-          .toast(
-            t('vault.workspace.presetsSaveFailed', { error: e instanceof Error ? e.message : String(e) }),
-            undefined,
-            undefined,
-            'warning',
-          ),
+        useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
       );
     }
   },

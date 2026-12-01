@@ -128,7 +128,8 @@ export function CommitButton(props: GitCommitActionProps) {
       </button>
       {error && (
         <div className="ai-commit-banner is-error small" role="alert">
-          <span className="ellipsis" title={error}>
+          {/* Two lines: what the provider said (a usage limit's reset) follows the code's text. */}
+          <span className="ellipsis2" title={error}>
             {error}
           </span>
           <button type="button" className="icon" aria-label={t('ai.close')} onClick={() => setError(undefined)}>

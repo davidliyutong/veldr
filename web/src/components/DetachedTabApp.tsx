@@ -21,6 +21,7 @@ import { host, hostCaps, isDesktopHost } from '../host';
 import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
 import { frameKey as browserFrameKey, nativeViewId as browserNativeViewId } from '../plugins/browser/frames';
 import { loadWebApps } from '../plugins/browser/webApps';
+import { BROWSER_PLUGIN, isBrowserView } from '../plugins/browser/view';
 import { applySettings, loadSettings } from '../settings';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
@@ -28,7 +29,7 @@ import * as L from '../term/layout';
 import { useGui } from '../gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
 import { sendTarget } from '../lib/bridge';
-import { pluginMessage, usePluginOn } from '../plugins/registry';
+import { pluginMessage, usePluginOn, useViewsOf } from '../plugins/registry';
 import { actions, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
 import {
@@ -92,7 +93,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
   const machine = useStore((s) => s.machines[m]);
   const mt = useTerms((s) => s.machines[m]);
   const toasts = useStore((s) => s.toasts);
-  const browserOn = usePluginOn('browser');
+  const browserOn = usePluginOn(BROWSER_PLUGIN);
   const paletteOpen = useStore((s) => !!s.palette);
   const authOpen = useStore((s) => !!s.auth);
   const dialogOpen = useDialog((s) => !!s.current);
@@ -166,7 +167,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
         const h = host();
         const tasks: Promise<unknown>[] = [];
         for (const leaf of L.leavesOf(live.tab.root)) {
-          if (caps.nativeBrowser && L.isPluginLeaf(leaf) && leaf.view.plugin === 'browser' && leaf.view.kind === 'page') {
+          if (caps.nativeBrowser && L.isPluginLeaf(leaf) && isBrowserView(leaf.view)) {
             const viewId = browserNativeViewId(browserFrameKey(m, leaf.view.id));
             tasks.push(h.browser.reparent({ viewId, target: { window: 'main' } }));
           } else if (caps.isolatedVscode && L.isCodeLeaf(leaf)) {
@@ -404,16 +405,22 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     if (panesSig) syncRef.current?.announce();
   }, [panesSig]);
 
-  // Keep native window title synced to the active pane / tab title.
+  // Keep native window title synced to the active pane / tab title, which
+  // for a plugin's pane follows its plugin's state too (a chat renamed).
+  const windowLabel = (): string => {
+    if (!found) return '';
+    const leaf = L.leafOf(found.tab.root, found.tab.focused);
+    return found.tab.name || (leaf ? paneTitle(m, leaf, found.tab.focused) : tabName(m, found.tab));
+  };
+  const viewLabel = useViewsOf(windowLabel);
   useEffect(() => {
     if (!found) {
       document.title = machine?.label ? `${machine.label} · ${APP_NAME}` : APP_NAME;
       return;
     }
-    const leaf = L.leafOf(found.tab.root, found.tab.focused);
-    const label = found.tab.name || (leaf ? paneTitle(m, leaf, found.tab.focused) : tabName(m, found.tab));
+    const label = windowLabel();
     document.title = machine?.label ? `${label} · ${machine.label}` : label;
-  }, [m, found, machine?.label, mt?.terminals]);
+  }, [m, found, machine?.label, mt?.terminals, viewLabel]);
 
   // If the tab disappeared after we showed it (e.g. its last pane was closed),
   // close this detached window automatically.

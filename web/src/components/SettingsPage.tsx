@@ -26,7 +26,7 @@ import { openMenu, type MenuEntry } from '../contextMenu';
 import { actions } from '../actions';
 import { isMac, useKeys } from '../keybindings';
 import {
-  codeText,
+  machineCodeText,
   failureText,
   isMachineAttempting,
   isMachineStoppedOrFailed,
@@ -1295,7 +1295,7 @@ function MachinePage({ m, viewOnly, onReplaced }: { m: MachineState; viewOnly: b
           )}
         </div>
         {m.status === 'connecting' && m.deploy && <DeployProgress deploy={m.deploy} />}
-        {m.code && <div className="setting-desc">{codeText(m.code)}</div>}
+        {m.code && <div className="setting-desc">{machineCodeText(m.code)}</div>}
         {m.failure && <div className="setting-desc">{failureText(m.failure)}</div>}
         {m.error && <div className="setting-desc">{m.error}</div>}
       </div>

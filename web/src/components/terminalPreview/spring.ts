@@ -1,6 +1,6 @@
 // Spring physics, magnetic edge snapping, and prefers-reduced-motion handling
 // for the Terminal Advanced Preview Roll-Down Curtain.
-import { clampSplitRatio, CURTAIN_MAX_SPLIT, CURTAIN_MIN_SPLIT, type CurtainMode } from './state';
+import { clampSplitRatio, CURTAIN_MAX_SPLIT, CURTAIN_MIN_SPLIT, CurtainMode } from './state';
 
 /** Magnetic snap thresholds (fraction of terminal height). */
 export const SNAP_CLOSE_THRESHOLD = 0.14;
@@ -28,48 +28,65 @@ export function resolveSnapTarget(
 
   // Fast upward flick collapses cleanly (fullscreen -> split -> cli).
   if (velocityFractionPerSec <= -FLICK_VELOCITY_PER_SEC) {
-    if (f < 0.6) return { mode: 'cli', targetFraction: 0 };
+    if (f < 0.6) return { mode: CurtainMode.Cli, targetFraction: 0 };
     const ratio = clampSplitRatio(0.5);
-    return { mode: 'split', targetFraction: ratio, splitRatio: ratio };
+    return { mode: CurtainMode.Split, targetFraction: ratio, splitRatio: ratio };
   }
 
   // Fast downward flick expands cleanly (cli -> split -> fullscreen).
   if (velocityFractionPerSec >= FLICK_VELOCITY_PER_SEC) {
-    if (f > 0.55) return { mode: 'fullscreen', targetFraction: 1 };
+    if (f > 0.55) return { mode: CurtainMode.Fullscreen, targetFraction: 1 };
     const ratio = clampSplitRatio(Math.max(f, 0.5));
-    return { mode: 'split', targetFraction: ratio, splitRatio: ratio };
+    return { mode: CurtainMode.Split, targetFraction: ratio, splitRatio: ratio };
   }
 
   // Magnetic snap at top and bottom edges.
-  if (f <= SNAP_CLOSE_THRESHOLD) return { mode: 'cli', targetFraction: 0 };
-  if (f >= SNAP_FULL_THRESHOLD) return { mode: 'fullscreen', targetFraction: 1 };
+  if (f <= SNAP_CLOSE_THRESHOLD) return { mode: CurtainMode.Cli, targetFraction: 0 };
+  if (f >= SNAP_FULL_THRESHOLD) return { mode: CurtainMode.Fullscreen, targetFraction: 1 };
 
   const ratio = clampSplitRatio(Math.min(Math.max(f, CURTAIN_MIN_SPLIT), CURTAIN_MAX_SPLIT));
-  return { mode: 'split', targetFraction: ratio, splitRatio: ratio };
+  return { mode: CurtainMode.Split, targetFraction: ratio, splitRatio: ratio };
 }
 
 export interface SpringOptions {
   from: number;
   to: number;
-  /** Initial velocity in units per second (fraction / s). */
+  /** Initial velocity in units per second (fraction / s): a released drag's,
+   * or that of the spring it interrupts, so the motion goes on without a
+   * kink. */
   velocity?: number;
   /** Spring stiffness constant (higher = snappier). */
   stiffness?: number;
-  /** Spring damping constant (higher = less overshoot). */
+  /** Spring damping constant (higher = less overshoot); 2 * sqrt(stiffness)
+   * is critical: no bounce. */
   damping?: number;
-  onUpdate(value: number): void;
+  /** Each frame's value and velocity (units / s; 0 once settled). */
+  onUpdate(value: number, velocity: number): void;
   onComplete?(): void;
 }
 
-/** Animates a normalized value [0..1] from `from` to `to` using critically-tuned
- * spring physics on `requestAnimationFrame`. When `prefers-reduced-motion` is
- * enabled (or `from === to`), snaps immediately without animation frames.
- * Returns a cancellation function. */
-export function animateSpring(opts: SpringOptions): () => void {
-  const { from, to, velocity = 0, stiffness = 360, damping = 32, onUpdate, onComplete } = opts;
+/** The curtain's spring: critically damped (damping = 2 * sqrt(stiffness)),
+ * so it settles in about 0.3 s without a bounce, about as quick as the
+ * app's other transitions (0.12 to 0.25 s) while it carries a flick's
+ * speed. */
+export const SPRING_STIFFNESS = 400;
+export const SPRING_DAMPING = 40;
 
-  if (Math.abs(to - from) < 0.001 || prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
-    onUpdate(to);
+/** The most time one frame advances the spring: a late frame (a busy main
+ * thread) moves it no further than two frames would. */
+const MAX_FRAME_S = 1 / 30;
+
+/** Animates a normalized value [0..1] from `from` to `to` with spring
+ * physics on `requestAnimationFrame`, independent of the frame rate. When
+ * `prefers-reduced-motion` is enabled (or it is there and still), snaps
+ * immediately without animation frames. Returns a cancellation function: a
+ * spring started where a cancelled one was, with its velocity, takes over
+ * from it smoothly. */
+export function animateSpring(opts: SpringOptions): () => void {
+  const { from, to, velocity = 0, stiffness = SPRING_STIFFNESS, damping = SPRING_DAMPING, onUpdate, onComplete } = opts;
+
+  if ((Math.abs(to - from) < 0.001 && Math.abs(velocity) < 0.01) || prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+    onUpdate(to, 0);
     onComplete?.();
     return () => {};
   }
@@ -78,17 +95,24 @@ export function animateSpring(opts: SpringOptions): () => void {
   let rafId = 0;
   let pos = from;
   let vel = velocity;
-  let lastTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  // The first frame advances one frame's time: its timestamp is when the
+  // frame began, which may be before the spring was made (no stall, no jump).
+  let lastTime: number | undefined;
 
   const step = (now: number) => {
     if (cancelled) return;
-    const dt = Math.min(Math.max((now - lastTime) / 1000, 0.001), 0.032);
+    const dt = lastTime === undefined ? 1 / 60 : Math.min(Math.max((now - lastTime) / 1000, 0.001), MAX_FRAME_S);
     lastTime = now;
 
-    // Semi-implicit Euler integration of Hooke's law + viscous damping.
-    const force = -stiffness * (pos - to) - damping * vel;
-    vel += force * dt;
-    pos += vel * dt;
+    // Semi-implicit Euler integration of Hooke's law + viscous damping, in
+    // steps of at most 1/120 s so that a long frame stays as smooth.
+    const n = Math.ceil(dt * 120);
+    const h = dt / n;
+    for (let i = 0; i < n; i++) {
+      const force = -stiffness * (pos - to) - damping * vel;
+      vel += force * h;
+      pos += vel * h;
+    }
 
     // Clamp overshoots outside [0, 1] so overlay never clips out of bounds.
     if (pos < 0) {
@@ -99,13 +123,14 @@ export function animateSpring(opts: SpringOptions): () => void {
       if (vel > 0) vel = 0;
     }
 
-    if (Math.abs(to - pos) < 0.002 && Math.abs(vel) < 0.01) {
-      onUpdate(to);
+    // Settled: within half a pixel of a 1000 px pane, and nearly still.
+    if (Math.abs(to - pos) < 0.0005 && Math.abs(vel) < 0.01) {
+      onUpdate(to, 0);
       onComplete?.();
       return;
     }
 
-    onUpdate(pos);
+    onUpdate(pos, vel);
     rafId = requestAnimationFrame(step);
   };
 

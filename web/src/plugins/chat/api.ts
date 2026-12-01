@@ -11,7 +11,7 @@
 import { useProviders } from '../../ai/providers';
 import { parsePurpose } from '../../ai/types';
 import { hasMessage, t, type MessageKey } from '../../i18n';
-import { answer, failureOf, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
+import { answer, ApiError, ClientCode, failureOf, jsonInit, makeErrorText } from '../../lib/api';
 import { builtinDefaults, setSetting, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import {
@@ -32,7 +32,7 @@ import {
 
 /** A failure with the hub's or the chat host's code (chatproto's codes,
  * forbidden, offline, …), or network when the hub did not answer. */
-export class ChatFailure extends PluginError {
+export class ChatFailure extends ApiError {
   constructor(code: string, message: string) {
     super(code, message);
     this.name = 'ChatFailure';
@@ -47,7 +47,7 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
     r = await fetch(url, init);
   } catch (e) {
     if (init?.signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
-    throw new ChatFailure('network', e instanceof Error ? e.message : String(e));
+    throw new ChatFailure(ClientCode.Network, e instanceof Error ? e.message : String(e));
   }
   return answer<T>(r, failure);
 }

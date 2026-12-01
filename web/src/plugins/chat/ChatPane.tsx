@@ -23,7 +23,7 @@ import { compactOptionsEnabled, failureText, fullAccessAllowed, rememberModel } 
 import { stateLabel, useChatKind } from './ChatHeader';
 import { agentName, brandKindIcon, forkChat, openChat, useChatUi } from './ops';
 import { useChatSource } from './source';
-import { chatGone, follow, liveKey, useChats } from './state';
+import { chatGone, chatTitle, follow, liveKey, useChats } from './state';
 import { chatRef } from './view';
 import './chat.css';
 
@@ -56,7 +56,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const rewindRequest = useMemo(() => (rewindReq ? { seq: rewindReq.seq, nonce: rewindReq.nonce } : undefined), [rewindReq]);
   const conv = useRef<ConversationHandle>(null);
 
-  const title = live?.info?.title || st?.title || '';
+  const title = useChats((s) => chatTitle(m, chat, s));
   const cwd = live?.info?.cwd || st?.cwd || '';
   const mdBase = useMemo(() => (cwd ? { m, dir: cwd } : undefined), [m, cwd]);
   const gitPluginDef = usePluginList((s) => s.list.find((p) => p.id === 'git'));

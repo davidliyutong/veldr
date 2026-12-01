@@ -220,6 +220,12 @@ describe('keybindings', () => {
       ['windows', 'pane.forward', ['alt+right']],
       ['linux', 'pane.forward', ['alt+right']],
       ['mac', 'pane.undoClose', ['cmd+shift+t']],
+      // Ctrl+Shift+V pastes in terminals on Windows and Linux; browsers
+      // keep Cmd+Shift+V (Firefox's plain-text paste).
+      ['mac', 'agents.preview.cycle', ['cmd+shift+v']],
+      ['mac-browser', 'agents.preview.cycle', []],
+      ['windows', 'agents.preview.cycle', []],
+      ['linux', 'agents.preview.cycle', []],
       ['windows', 'pane.undoClose', ['ctrl+shift+t']],
       ['linux', 'pane.undoClose', ['ctrl+shift+t']],
       ['windows', 'workspace.next', ['ctrl+shift+pagedown']],

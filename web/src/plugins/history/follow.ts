@@ -45,6 +45,7 @@ import {
   type HistoryList,
   type HistorySnapshot,
 } from './api';
+import { ClientCode } from '../../lib/api';
 
 /** The setting that has a machine keep snapshots. */
 export const CAPTURE = 'history.capture';
@@ -245,7 +246,7 @@ const backendReady = (m: string) => useTerms.getState().machines[m]?.backend?.ph
 
 /** Codes of failures a later try may not have: the machine away or busy,
  * the network, a reply not understood, the hub's own failure. */
-const TRANSIENT: ReadonlySet<string> = new Set(['network', 'offline', 'busy', 'timeout', 'transport', 'bad_reply', 'failed']);
+const TRANSIENT: ReadonlySet<string> = new Set([ClientCode.Network, 'offline', 'busy', 'timeout', 'transport', 'bad_reply', 'failed']);
 
 /** Whether a failure is the machine's or the network's for the moment,
  * not a refusal (the page asked wrongly, it is read-only, the machine has

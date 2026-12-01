@@ -8,6 +8,7 @@ import { useTerms, type MachineTerms } from '../state/terms';
 import * as L from '../term/layout';
 import { bindWindow, frameKey, frameOfWindow, framesShowing, hasWindowFocus, useFrames, windowFocused } from '../codeFrames';
 import { agentOf, agentStatus } from './machine';
+import { answer, jsonInit, request } from './api';
 
 export interface BridgeCommand {
   cmd: 'openFile' | 'openDiff' | 'gitGraph' | 'openMedia' | 'reveal';
@@ -17,22 +18,10 @@ export interface BridgeCommand {
   col?: number;
 }
 
+/** Sends a command; a failure is an ApiError (no_window, timeout,
+ * command_failed, code_server_unavailable…). */
 async function post(m: string, body: Record<string, unknown>): Promise<{ window?: string }> {
-  const r = await fetch(`/api/m/${encodeURIComponent(m)}/bridge`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) {
-    let msg = r.statusText;
-    try {
-      msg = (await r.json()).error ?? msg;
-    } catch {
-      /* not json */
-    }
-    throw new Error(msg);
-  }
-  return r.json().catch(() => ({}));
+  return answer(await request(`/api/m/${encodeURIComponent(m)}/bridge`, jsonInit('POST', body)));
 }
 
 /** Resolves with the window frame k shows once the page learns it (the

@@ -43,7 +43,7 @@ import { bridgeDownload, downloadEvent, resyncDownloads } from './download';
 import { noteFocusedTerminal, sendTarget } from './lib/bridge';
 import { windowFocused } from './codeFrames';
 import { isStatusWidget, type StatusWidgetDef } from './plugins/api';
-import { describeView, pluginMessage, useActivePlugins, usePanels, usePluginOn } from './plugins/registry';
+import { describedView, describeView, pluginMessage, useActivePlugins, usePanels, usePluginOn, useViewsOf } from './plugins/registry';
 import { RightBar } from './components/RightBar';
 import { PanelSwitcher } from './components/PanelSwitcher';
 import { PluginBoundary } from './components/PluginBoundary';
@@ -53,6 +53,8 @@ import './commands';
 import { actions, current, workspaceTitle } from './actions';
 import { initMainWindowSync } from './detachedWindow';
 import { loadWebApps } from './plugins/browser/webApps';
+import { BROWSER_PLUGIN } from './plugins/browser/view';
+import { SCRATCH_STORAGE } from './plugins/files/view';
 import { noteFocus } from './paneHistory';
 import { followSwipe } from './swipe';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from './bootstrap';
@@ -139,7 +141,7 @@ export function App() {
   const connected = useStore((s) => s.connected);
   const toasts = useStore((s) => s.toasts);
   const panels = usePanels();
-  const browserOn = usePluginOn('browser');
+  const browserOn = usePluginOn(BROWSER_PLUGIN);
   const panel = useStore((s) => s.panel);
   const panelWidth = useStore((s) => s.panelWidth);
   const panelShown = panels.some((p) => p.id === panel);
@@ -246,10 +248,10 @@ export function App() {
     const offSwipe = followSwipe();
     // Scratchpads' texts kept by an earlier page are asked about when their
     // panes close and go with them, before the file explorer's plugin loads
-    // (plugins/files/scratch.ts, its storage key SCRATCH_STORAGE).
+    // (plugins/files/scratch.ts).
     let offScratch: (() => void) | undefined;
     let gone = false;
-    if (storage.get('scratch'))
+    if (storage.get(SCRATCH_STORAGE))
       void import('./plugins/files/scratch').then((sc) => {
         if (!gone) offScratch = sc.followScratches();
       });
@@ -400,6 +402,8 @@ export const StatusBar = memo(function StatusBar({ connected, chord }: { connect
   const terminal = leaf && L.isTerminalLeaf(leaf) ? leaf.terminal : undefined;
   const cwd = useTerms(() => (m && terminal ? terms.directory(m, terminal) : undefined));
   const title = useTerms((s) => (m && terminal ? terminalTitle(s.machines[m]?.terminals[terminal], terminal) : undefined));
+  // A plugin's pane's title and path follow its plugin's state too.
+  useViewsOf(() => (m && leaf && L.isPluginLeaf(leaf) ? describedView(m, leaf.view) : ''));
   const about = !leaf
     ? undefined
     : L.isCodeLeaf(leaf)

@@ -53,4 +53,5 @@ export const en = {
   'agents.preview.sendViewOnly': 'Cannot send input in read-only mode.',
   'agents.preview.sendNotLive': 'Terminal is no longer running.',
   'agents.preview.sendFailed': 'Could not send input to the terminal.',
+  'command.agents.preview.cycle': 'Switch Agent Preview Layout',
 } as const;

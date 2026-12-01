@@ -240,7 +240,7 @@ export const en = {
   'git.error.diverged':
     'The branch and its upstream have diverged, and Git’s configuration does not say how to pull them together (pull.rebase or pull.ff): use Pull (Rebase), or set one in a terminal.',
   'git.error.stale': 'The stashes changed meanwhile; they were read again.',
-  'git.error.git_failed': 'Git failed:',
+  'git.error.git_failed': 'Git failed.',
   'git.error.timeout': 'Git took too long and was stopped.',
   'git.error.too_large': 'Git’s output is too large.',
   'git.error.busy': 'Git is busy on this machine; try again in a moment.',

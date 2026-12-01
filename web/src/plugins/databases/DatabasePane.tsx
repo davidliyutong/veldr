@@ -1,140 +1,84 @@
-// Database Explorer pane (PLAN.md §11.2):
+// Database Explorer pane (backend/features/databases, docs/features/50-database-viewer.md):
 //   - Connection list & editor (PostgreSQL, MySQL, MongoDB) with encrypted
-//     credentials on the Hub; workspace layout persists `connId` ONLY.
-//   - Machine SQLite mode opened from File Explorer ("Open as Database"),
-//     read-only by default with an explicit user toggle to enable editing.
-//   - Schema tree (tables, views, collections, columns & PK badges).
+//     credentials on the Hub; workspace layout persists `connId` ONLY (view.ts).
+//   - Machine SQLite mode opened from the File Explorer's menu or from the
+//     editor pane of a SQLite file ("Open in Database Viewer"), read-only by
+//     default with an explicit user toggle to enable editing.
+//   - Schema tree (tables, views, collections, columns & keys), Navigator.tsx.
 //   - Paginated data grid with parameterized filters, column sorting, and
-//     single-row insert/edit/delete with 409 optimistic conflict warnings.
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  ChevronLeft,
-  ChevronRight,
-  Database,
-  Edit3,
-  Eye,
-  Lock,
-  Pencil,
-  PlugZap,
-  Plus,
-  RefreshCw,
-  Table2,
-  Trash2,
-  Unlock,
-  X,
-} from 'lucide-react';
+//     single-row insert/edit/delete with 409 optimistic conflict warnings
+//     (FilterBar.tsx, RowsGrid.tsx, RowEditorDialog.tsx).
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Database, Lock, LockOpen, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Table2, TriangleAlert, Unplug } from 'lucide-react';
+import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
-import { useStore } from '../../state/store';
+import { loadPref, savePref, useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PaneViewProps } from '../api';
 import {
+  CONFLICT,
   DatabaseError,
   databasesApi,
   dbErrorText,
-  DEFAULT_PORTS,
-  FILTER_OPS,
-  formatCellValue,
+  Engine,
+  ObjectKind,
   parseCellInput,
+  SortDir,
   valueToInput,
-  type CreateConnectionBody,
   type DbColumn,
   type DbConnectionSummary,
   type DbEngine,
-  type DbObject,
   type DbSchemaResult,
-  type FilterOp,
   type QueryRowsResult,
-  type RemoteEngine,
   type RowFilter,
   type RowSort,
-  type UpdateConnectionBody,
 } from './api';
+import { ConflictNotice } from './ConflictNotice';
+import { ConnectionDialog } from './ConnectionDialog';
+import { FilterBar } from './FilterBar';
+import {
+  createBody,
+  EditorMode,
+  emptyForm,
+  extractKey,
+  formFromSummary,
+  sameObject,
+  type ConflictState,
+  type ConnFormState,
+  type ObjectRef,
+  type RowEditorState,
+  type RowField,
+  updateBody,
+} from './model';
+import { Navigator } from './Navigator';
+import { EmptyState, ErrorNote, FailedState, KindIcon, LoadingState, ToolLabel } from './parts';
+import { RowEditorDialog } from './RowEditorDialog';
+import { RowsGrid, StatusRow } from './RowsGrid';
+import { connIdOf, sqlitePathOf } from './view';
 import './databases.css';
 
-interface ConnFormState {
-  editingId?: string;
-  name: string;
-  engine: RemoteEngine;
-  host: string;
-  port: string;
-  database: string;
-  username: string;
-  password: string;
-  clearPassword: boolean;
-  authSource: string;
-  ssl: boolean;
-  readOnly: boolean;
-  hasPassword: boolean;
-}
+/** Whether the sidebar is shown, kept per browser. */
+const SIDEBAR_PREF = 'databases.sidebar';
 
-function emptyForm(): ConnFormState {
-  return {
-    name: '',
-    engine: 'postgres',
-    host: '127.0.0.1',
-    port: String(DEFAULT_PORTS.postgres),
-    database: '',
-    username: '',
-    password: '',
-    clearPassword: false,
-    authSource: '',
-    ssl: false,
-    readOnly: false,
-    hasPassword: false,
-  };
-}
-
-function formFromSummary(c: DbConnectionSummary): ConnFormState {
-  return {
-    editingId: c.id,
-    name: c.name,
-    engine: c.engine,
-    host: c.host,
-    port: String(c.port),
-    database: c.database,
-    username: c.username,
-    password: '',
-    clearPassword: false,
-    authSource: '',
-    ssl: c.ssl,
-    readOnly: c.readOnly,
-    hasPassword: c.hasPassword,
-  };
-}
-
-interface RowEditorState {
-  mode: 'insert' | 'edit';
-  original?: Record<string, unknown>;
-  key?: Record<string, unknown>;
-  fields: Record<string, { text: string; isNull: boolean }>;
-}
-
-interface ConflictState {
-  action: 'update' | 'delete';
-  current: Record<string, unknown> | null;
-}
-
-function extractKey(row: Record<string, unknown>, primaryKeys: readonly string[]): Record<string, unknown> {
-  const key: Record<string, unknown> = {};
-  for (const pk of primaryKeys) {
-    if (Object.hasOwn(row, pk)) key[pk] = row[pk];
-  }
-  return key;
-}
+/** A badge of the toolbar, hidden where the pane is narrow. */
+const Badge = ({ title, children }: { title?: string; children: ReactNode }) => (
+  <span className="tag db-hide-narrow" title={title}>
+    {children}
+  </span>
+);
 
 export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const viewOnly = useStore((s) => s.viewOnly);
   const toast = useStore((s) => s.toast);
 
-  const isSqlite = view.source === 'sqlite' && typeof view.path === 'string' && view.path.length > 0;
-  const sqlitePath = isSqlite ? String(view.path) : '';
-  const initialConnId = !isSqlite && typeof view.connId === 'string' ? view.connId : '';
+  const sqlitePath = sqlitePathOf(view) ?? '';
+  const isSqlite = sqlitePath !== '';
+  const initialConnId = connIdOf(view);
 
+  const [sideOpen, setSideOpen] = useState(() => loadPref<boolean>(SIDEBAR_PREF, true));
   const [connections, setConnections] = useState<DbConnectionSummary[]>([]);
+  const [connectionsError, setConnectionsError] = useState<string | null>(null);
   const [selectedConnId, setSelectedConnId] = useState<string>(initialConnId);
   const [sqliteAllowWrite, setSqliteAllowWrite] = useState(false);
 
@@ -145,22 +89,16 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const [schema, setSchema] = useState<DbSchemaResult | null>(null);
   const [schemaLoading, setSchemaLoading] = useState(false);
   const [schemaError, setSchemaError] = useState<string | null>(null);
-  const [objectFilter, setObjectFilter] = useState('');
-  const [selectedObj, setSelectedObj] = useState<{ schema?: string; name: string } | null>(null);
-  const [expandedObjs, setExpandedObjs] = useState<Record<string, boolean>>({});
+  const [selectedObj, setSelectedObj] = useState<ObjectRef | null>(null);
 
   const [rowsResult, setRowsResult] = useState<QueryRowsResult | null>(null);
   const [rowsLoading, setRowsLoading] = useState(false);
   const [rowsError, setRowsError] = useState<string | null>(null);
+  const [elapsed, setElapsed] = useState<number | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [filters, setFilters] = useState<RowFilter[]>([]);
   const [sort, setSort] = useState<RowSort[]>([]);
-
-  // Filter draft bar state
-  const [filterCol, setFilterCol] = useState('');
-  const [filterOp, setFilterOp] = useState<FilterOp>('eq');
-  const [filterVal, setFilterVal] = useState('');
 
   // Row editor & conflict state
   const [rowEditor, setRowEditor] = useState<RowEditorState | null>(null);
@@ -170,9 +108,24 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
 
   const selectedConn = useMemo(() => connections.find((c) => c.id === selectedConnId) ?? null, [connections, selectedConnId]);
 
-  const activeEngine: DbEngine = isSqlite ? 'sqlite' : (schema?.engine ?? selectedConn?.engine ?? 'postgres');
+  const activeEngine: DbEngine = isSqlite ? Engine.SQLite : (schema?.engine ?? selectedConn?.engine ?? Engine.Postgres);
   const isReadOnly =
     viewOnly || (isSqlite ? !sqliteAllowWrite : Boolean(selectedConn?.readOnly || schema?.readOnly || rowsResult?.readOnly));
+  const hasSource = isSqlite || selectedConnId !== '';
+
+  const reload = () => setReloadTick((n) => n + 1);
+  /** Says a failed action. */
+  const failed = (e: unknown) => toast(dbErrorText(e), undefined, undefined, 'error');
+  /** Says a failed change of a row: a conflict above the row's dialog or
+   * the grid, any other failure as failed does. */
+  const changeFailed = (e: unknown) => {
+    if (e instanceof DatabaseError && e.code === CONFLICT) setConflict({ current: e.current ?? null });
+    else failed(e);
+  };
+  const toggleSide = () => {
+    savePref(SIDEBAR_PREF, !sideOpen);
+    setSideOpen(!sideOpen);
+  };
 
   // Persist ONLY `connId` into the workspace layout (never passwords/DSNs).
   const selectConnection = useCallback(
@@ -190,15 +143,26 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     [m, pane],
   );
 
+  const selectObject = (o: ObjectRef) => {
+    if (!sameObject(selectedObj, o)) setRowsResult(null);
+    setSelectedObj({ ...(o.schema ? { schema: o.schema } : {}), name: o.name });
+    setPage(1);
+    setFilters([]);
+    setSort([]);
+    setConflict(null);
+    setRowEditor(null);
+  };
+
   const loadConnections = useCallback(
     async (signal?: AbortSignal) => {
       if (isSqlite) return;
       try {
         const res = await databasesApi.listConnections(signal);
         setConnections(res.connections);
+        setConnectionsError(null);
       } catch (e) {
-        if ((e as Error)?.name === 'AbortError') return;
-        setSchemaError(dbErrorText(e));
+        if (signal?.aborted) return;
+        setConnectionsError(dbErrorText(e));
       }
     },
     [isSqlite],
@@ -227,7 +191,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
         if (ac.signal.aborted) return;
         setSchema(res);
         setSelectedObj((prev) => {
-          if (prev && res.objects.some((o) => o.name === prev.name && (o.schema ?? '') === (prev.schema ?? ''))) return prev;
+          if (prev && res.objects.some((o) => sameObject(prev, o))) return prev;
           const first = res.objects[0];
           return first ? { ...(first.schema ? { schema: first.schema } : {}), name: first.name } : null;
         });
@@ -250,6 +214,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
       return;
     }
     const ac = new AbortController();
+    const started = performance.now();
     setRowsLoading(true);
     setRowsError(null);
     const params = {
@@ -267,9 +232,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
       .then((res) => {
         if (ac.signal.aborted) return;
         setRowsResult(res);
-        if (res.columns.length > 0) {
-          setFilterCol((cur) => (cur && res.columns.some((c) => c.name === cur) ? cur : res.columns[0]!.name));
-        }
+        setElapsed(Math.round(performance.now() - started));
       })
       .catch((e) => {
         if (ac.signal.aborted) return;
@@ -281,21 +244,15 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     return () => ac.abort();
   }, [isSqlite, m, sqlitePath, selectedConnId, selectedObj, page, pageSize, filters, sort, reloadTick]);
 
-  const filteredObjects = useMemo(() => {
-    const list = schema?.objects ?? [];
-    const q = objectFilter.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((o) => o.name.toLowerCase().includes(q) || (o.schema?.toLowerCase().includes(q) ?? false));
-  }, [schema, objectFilter]);
-
   const activeColumns: DbColumn[] = useMemo(() => {
     if (rowsResult?.columns?.length) return rowsResult.columns;
     if (!selectedObj || !schema) return [];
-    const found = schema.objects.find((o) => o.name === selectedObj.name && (o.schema ?? '') === (selectedObj.schema ?? ''));
-    return found?.columns ?? [];
+    return schema.objects.find((o) => sameObject(selectedObj, o))?.columns ?? [];
   }, [rowsResult, selectedObj, schema]);
+  const selectedKind = schema?.objects.find((o) => selectedObj && sameObject(selectedObj, o))?.kind;
 
-  const canMutateTable = !isReadOnly && (rowsResult?.primaryKeys.length ?? 0) > 0;
+  const hasKey = (rowsResult?.primaryKeys.length ?? 0) > 0;
+  const canMutateTable = !isReadOnly && hasKey;
 
   // ---- Connection CRUD handlers ----
 
@@ -304,44 +261,19 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     if (!connForm || savingConn) return;
     setSavingConn(true);
     try {
-      const portNum = Number(connForm.port);
       if (connForm.editingId) {
-        const body: UpdateConnectionBody = {
-          name: connForm.name.trim(),
-          engine: connForm.engine,
-          host: connForm.host.trim(),
-          port: Number.isInteger(portNum) && portNum > 0 ? portNum : DEFAULT_PORTS[connForm.engine],
-          database: connForm.database.trim(),
-          username: connForm.username.trim(),
-          ssl: connForm.ssl,
-          readOnly: connForm.readOnly,
-          ...(connForm.clearPassword ? { password: null } : connForm.password ? { password: connForm.password } : {}),
-          ...(connForm.authSource.trim() ? { authSource: connForm.authSource.trim() } : {}),
-        };
-        const res = await databasesApi.updateConnection(connForm.editingId, body);
+        const res = await databasesApi.updateConnection(connForm.editingId, updateBody(connForm));
         setConnForm(null);
         await loadConnections();
-        if (selectedConnId === res.connection.id) setReloadTick((n) => n + 1);
+        if (selectedConnId === res.connection.id) reload();
       } else {
-        const body: CreateConnectionBody = {
-          name: connForm.name.trim(),
-          engine: connForm.engine,
-          host: connForm.host.trim(),
-          port: Number.isInteger(portNum) && portNum > 0 ? portNum : DEFAULT_PORTS[connForm.engine],
-          database: connForm.database.trim(),
-          username: connForm.username.trim(),
-          ...(connForm.password ? { password: connForm.password } : {}),
-          ...(connForm.authSource.trim() ? { authSource: connForm.authSource.trim() } : {}),
-          ssl: connForm.ssl,
-          readOnly: connForm.readOnly,
-        };
-        const res = await databasesApi.createConnection(body);
+        const res = await databasesApi.createConnection(createBody(connForm));
         setConnForm(null);
         await loadConnections();
         selectConnection(res.connection.id);
       }
     } catch (e) {
-      toast(dbErrorText(e), undefined, undefined, 'error');
+      failed(e);
     } finally {
       setSavingConn(false);
     }
@@ -353,22 +285,26 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
       const res = await databasesApi.testConnection(connId);
       toast(t('databases.testOk', { ms: res.latencyMs }), undefined, undefined, 'info');
     } catch (e) {
-      toast(dbErrorText(e), undefined, undefined, 'error');
+      failed(e);
     } finally {
       setTestingConnId(null);
     }
   };
 
   const handleDeleteConnection = async (conn: DbConnectionSummary) => {
-    if (typeof window !== 'undefined' && !window.confirm(t('databases.deleteConnectionConfirm', { name: conn.name }))) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: t('databases.deleteConnection'),
+      message: t('databases.deleteConnectionConfirm', { name: conn.name }),
+      confirm: t('databases.delete'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await databasesApi.deleteConnection(conn.id);
       if (selectedConnId === conn.id) selectConnection('');
       await loadConnections();
     } catch (e) {
-      toast(dbErrorText(e), undefined, undefined, 'error');
+      failed(e);
     }
   };
 
@@ -380,28 +316,17 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
         await databasesApi.closeSession(selectedConnId);
       }
     } catch (e) {
-      toast(dbErrorText(e), undefined, undefined, 'error');
+      failed(e);
     }
   };
 
   // ---- Filtering & sorting ----
 
-  const addFilter = (ev: React.FormEvent) => {
-    ev.preventDefault();
-    if (!filterCol) return;
-    const needsVal = filterOp !== 'is_null' && filterOp !== 'is_not_null';
-    const colMeta = activeColumns.find((c) => c.name === filterCol);
-    const parsedVal = needsVal ? parseCellInput(filterVal, colMeta?.type ?? 'text', false, activeEngine) : undefined;
-    setFilters((prev) => [...prev, { column: filterCol, op: filterOp, ...(needsVal ? { value: parsedVal } : {}) }]);
-    setFilterVal('');
-    setPage(1);
-  };
-
   const toggleSort = (colName: string) => {
     setSort((prev) => {
       const existing = prev.find((s) => s.column === colName);
-      if (!existing) return [{ column: colName, dir: 'asc' }];
-      if (existing.dir === 'asc') return [{ column: colName, dir: 'desc' }];
+      if (!existing) return [{ column: colName, dir: SortDir.Asc }];
+      if (existing.dir === SortDir.Asc) return [{ column: colName, dir: SortDir.Desc }];
       return [];
     });
     setPage(1);
@@ -410,24 +335,24 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
   // ---- Single-row insert / edit / delete with optimistic conflict detection ----
 
   const openInsertEditor = () => {
-    const fields: Record<string, { text: string; isNull: boolean }> = {};
+    const fields: Record<string, RowField> = {};
     for (const c of activeColumns) {
       fields[c.name] = { text: '', isNull: c.nullable };
     }
     setConflict(null);
-    setRowEditor({ mode: 'insert', fields });
+    setRowEditor({ mode: EditorMode.Insert, fields });
   };
 
   const openEditEditor = (row: Record<string, unknown>) => {
     if (!rowsResult) return;
-    const fields: Record<string, { text: string; isNull: boolean }> = {};
+    const fields: Record<string, RowField> = {};
     for (const c of activeColumns) {
       const v = row[c.name];
       fields[c.name] = { text: valueToInput(v), isNull: v === null || v === undefined };
     }
     setConflict(null);
     setRowEditor({
-      mode: 'edit',
+      mode: EditorMode.Edit,
       original: { ...row },
       key: extractKey(row, rowsResult.primaryKeys),
       fields,
@@ -440,7 +365,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     setMutatingRow(true);
     setConflict(null);
     try {
-      if (rowEditor.mode === 'insert') {
+      if (rowEditor.mode === EditorMode.Insert) {
         const values: Record<string, unknown> = {};
         for (const c of activeColumns) {
           const f = rowEditor.fields[c.name];
@@ -459,7 +384,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
           });
         }
         setRowEditor(null);
-        setReloadTick((n) => n + 1);
+        reload();
       } else {
         const original = rowEditor.original ?? {};
         const key = rowEditor.key ?? {};
@@ -496,14 +421,10 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
           });
         }
         setRowEditor(null);
-        setReloadTick((n) => n + 1);
+        reload();
       }
     } catch (e) {
-      if (e instanceof DatabaseError && e.code === 'conflict') {
-        setConflict({ action: 'update', current: e.current ?? null });
-      } else {
-        toast(dbErrorText(e), undefined, undefined, 'error');
-      }
+      changeFailed(e);
     } finally {
       setMutatingRow(false);
     }
@@ -511,7 +432,13 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
 
   const handleDeleteRow = async (row: Record<string, unknown>) => {
     if (!selectedObj || !rowsResult || mutatingRow) return;
-    if (typeof window !== 'undefined' && !window.confirm(t('databases.rows.deleteConfirm'))) return;
+    const ok = await confirmDialog({
+      title: t('databases.rows.delete'),
+      message: t('databases.rows.deleteConfirm'),
+      confirm: t('databases.delete'),
+      danger: true,
+    });
+    if (!ok) return;
     setMutatingRow(true);
     setConflict(null);
     const key = extractKey(row, rowsResult.primaryKeys);
@@ -532,13 +459,9 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
           original: row,
         });
       }
-      setReloadTick((n) => n + 1);
+      reload();
     } catch (e) {
-      if (e instanceof DatabaseError && e.code === 'conflict') {
-        setConflict({ action: 'delete', current: e.current ?? null });
-      } else {
-        toast(dbErrorText(e), undefined, undefined, 'error');
-      }
+      changeFailed(e);
     } finally {
       setMutatingRow(false);
     }
@@ -547,612 +470,215 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const handleReloadAfterConflict = () => {
     const latest = conflict?.current ?? null;
     setConflict(null);
-    setReloadTick((n) => n + 1);
-    if (rowEditor?.mode === 'edit') {
+    reload();
+    if (rowEditor?.mode === EditorMode.Edit) {
       if (latest) openEditEditor(latest);
       else setRowEditor(null);
     }
   };
 
-  const totalPages = rowsResult && rowsResult.total !== null ? Math.max(1, Math.ceil(rowsResult.total / rowsResult.pageSize)) : page;
+  const conflictNotice = conflict && (
+    <ConflictNotice conflict={conflict} onReload={handleReloadAfterConflict} onDismiss={() => setConflict(null)} />
+  );
 
   return (
     <div className="db-pane" data-engine={activeEngine}>
-      <aside className="db-sidebar">
-        {isSqlite ? (
-          <div className="db-sqlite-card">
-            <div className="db-section-head">
-              <span className="db-section-title">
-                <Database className="db-ico" /> {t('databases.engine.sqlite')}
-              </span>
-              <span className={`db-badge ${sqliteAllowWrite ? 'warn' : ''}`}>
-                {sqliteAllowWrite ? t('databases.sqlite.editable') : t('databases.sqlite.readOnly')}
-              </span>
-            </div>
-            <div className="db-sqlite-path" title={sqlitePath}>
-              {sqlitePath}
-            </div>
-            {!viewOnly && (
-              <div className="db-sqlite-actions">
-                <button
-                  type="button"
-                  className={`db-btn ${sqliteAllowWrite ? 'warn' : ''}`}
-                  onClick={() => {
-                    setSqliteAllowWrite((v) => !v);
-                    setConflict(null);
-                    setRowEditor(null);
-                  }}
-                >
-                  {sqliteAllowWrite ? <Lock className="db-ico" /> : <Unlock className="db-ico" />}
-                  {sqliteAllowWrite ? t('databases.sqlite.disableEdit') : t('databases.sqlite.enableEdit')}
-                </button>
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="db-connections">
-            <div className="db-section-head">
-              <span className="db-section-title">{t('databases.connections')}</span>
-              {!viewOnly && (
-                <button
-                  type="button"
-                  className="icon"
-                  title={t('databases.newConnection')}
-                  aria-label={t('databases.newConnection')}
-                  onClick={() => setConnForm(emptyForm())}
-                >
-                  <Plus />
-                </button>
-              )}
-            </div>
-            {connections.length === 0 ? (
-              <div className="db-muted">{t('databases.noConnections')}</div>
-            ) : (
-              <ul className="db-conn-list" role="listbox" aria-label={t('databases.connections')}>
-                {connections.map((c) => {
-                  const active = c.id === selectedConnId;
-                  return (
-                    <li key={c.id} className={`db-conn-item ${active ? 'active' : ''}`}>
-                      <button type="button" className="db-conn-select" aria-selected={active} onClick={() => selectConnection(c.id)}>
-                        <span className="db-conn-name">{c.name}</span>
-                        <span className="db-conn-meta">
-                          {t(`databases.engine.${c.engine}`)} · {c.host}:{c.port}
-                        </span>
-                      </button>
-                      {!viewOnly && (
-                        <div className="db-conn-ops">
-                          <button
-                            type="button"
-                            className="icon"
-                            title={t('databases.test')}
-                            aria-label={`${t('databases.test')} ${c.name}`}
-                            disabled={testingConnId === c.id}
-                            onClick={() => void handleTestConnection(c.id)}
-                          >
-                            <PlugZap />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon"
-                            title={t('databases.edit')}
-                            aria-label={`${t('databases.edit')} ${c.name}`}
-                            onClick={() => setConnForm(formFromSummary(c))}
-                          >
-                            <Pencil />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon"
-                            title={t('databases.delete')}
-                            aria-label={`${t('databases.delete')} ${c.name}`}
-                            onClick={() => void handleDeleteConnection(c)}
-                          >
-                            <Trash2 />
-                          </button>
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-        )}
+      <div className="db-layout">
+        <Navigator
+          hidden={!sideOpen}
+          viewOnly={viewOnly}
+          sqlitePath={sqlitePath}
+          sqliteAllowWrite={sqliteAllowWrite}
+          connections={connections}
+          connectionsError={connectionsError}
+          selectedConnId={selectedConnId}
+          testingConnId={testingConnId}
+          onSelectConnection={selectConnection}
+          onNewConnection={() => setConnForm(emptyForm())}
+          onEditConnection={(c) => setConnForm(formFromSummary(c))}
+          onDeleteConnection={(c) => void handleDeleteConnection(c)}
+          onTestConnection={(id) => void handleTestConnection(id)}
+          schema={schema}
+          schemaLoading={schemaLoading}
+          schemaError={selectedObj ? schemaError : null}
+          selectedObj={selectedObj}
+          onSelectObject={selectObject}
+          onRefresh={reload}
+        />
 
-        <div className="db-schema">
-          <div className="db-section-head">
-            <span className="db-section-title">{t('databases.tables')}</span>
+        <div className="db-main">
+          <div className="db-toolbar">
             <button
               type="button"
               className="icon"
-              title={t('databases.refresh')}
-              aria-label={t('databases.refresh')}
-              onClick={() => setReloadTick((n) => n + 1)}
+              title={t(sideOpen ? 'databases.sidebar.hide' : 'databases.sidebar.show')}
+              aria-label={t(sideOpen ? 'databases.sidebar.hide' : 'databases.sidebar.show')}
+              onClick={toggleSide}
             >
-              <RefreshCw />
+              {sideOpen ? <PanelLeftClose /> : <PanelLeftOpen />}
             </button>
-          </div>
-          <input
-            type="search"
-            className="db-search"
-            placeholder={t('databases.filterObjects')}
-            value={objectFilter}
-            onChange={(e) => setObjectFilter(e.target.value)}
-          />
-          {schemaLoading && <div className="db-muted">{t('databases.rows.loading')}</div>}
-          {schemaError && (
-            <div className="db-error" role="alert">
-              {schemaError}
-            </div>
-          )}
-          {!schemaLoading && !schemaError && schema && filteredObjects.length === 0 && (
-            <div className="db-muted">{t('databases.noObjects')}</div>
-          )}
-          <ul className="db-obj-list">
-            {filteredObjects.map((obj: DbObject) => {
-              const key = `${obj.schema ?? ''}.${obj.name}`;
-              const isSelected = selectedObj?.name === obj.name && (selectedObj.schema ?? '') === (obj.schema ?? '');
-              const expanded = Boolean(expandedObjs[key]);
-              return (
-                <li key={key} className="db-obj-entry">
-                  <div className={`db-obj-row ${isSelected ? 'active' : ''}`}>
-                    <button
-                      type="button"
-                      className="db-obj-btn"
-                      onClick={() => {
-                        setSelectedObj({ ...(obj.schema ? { schema: obj.schema } : {}), name: obj.name });
-                        setPage(1);
-                        setFilters([]);
-                        setSort([]);
-                        setConflict(null);
-                        setRowEditor(null);
-                      }}
-                    >
-                      {obj.kind === 'view' ? <Eye className="db-ico" /> : <Table2 className="db-ico" />}
-                      <span className="db-obj-name">{obj.schema ? `${obj.schema}.${obj.name}` : obj.name}</span>
-                      {obj.kind === 'view' && <span className="db-badge">{t('databases.badge.view')}</span>}
-                    </button>
-                    {obj.columns && obj.columns.length > 0 && (
-                      <button
-                        type="button"
-                        className="db-cols-toggle"
-                        aria-expanded={expanded}
-                        onClick={() => setExpandedObjs((prev) => ({ ...prev, [key]: !prev[key] }))}
-                      >
-                        {obj.columns.length}
-                      </button>
-                    )}
-                  </div>
-                  {expanded && obj.columns && (
-                    <ul className="db-col-list">
-                      {obj.columns.map((c) => (
-                        <li key={c.name} className="db-col-item">
-                          <span className="db-col-name">{c.name}</span>
-                          {c.primaryKey && <span className="db-badge pk">{t('databases.badge.pk')}</span>}
-                          <span className="db-col-type">{c.type}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      </aside>
-
-      <main className="db-main">
-        {connForm && (
-          <form
-            className="db-modal"
-            onSubmit={(e) => void submitConnForm(e)}
-            aria-label={t(connForm.editingId ? 'databases.editConnection' : 'databases.newConnection')}
-          >
-            <div className="db-modal-head">
-              <strong>{t(connForm.editingId ? 'databases.editConnection' : 'databases.newConnection')}</strong>
-              <button type="button" className="icon" onClick={() => setConnForm(null)} aria-label={t('databases.cancel')}>
-                <X />
-              </button>
-            </div>
-            <div className="db-form-grid">
-              <label>
-                <span>{t('databases.field.name')}</span>
-                <input required value={connForm.name} onChange={(e) => setConnForm({ ...connForm, name: e.target.value })} />
-              </label>
-              <label>
-                <span>{t('databases.field.engine')}</span>
-                <select
-                  value={connForm.engine}
-                  onChange={(e) => {
-                    const next = e.target.value as RemoteEngine;
-                    setConnForm({ ...connForm, engine: next, port: String(DEFAULT_PORTS[next]) });
-                  }}
-                >
-                  <option value="postgres">{t('databases.engine.postgres')}</option>
-                  <option value="mysql">{t('databases.engine.mysql')}</option>
-                  <option value="mongodb">{t('databases.engine.mongodb')}</option>
-                </select>
-              </label>
-              <label>
-                <span>{t('databases.field.host')}</span>
-                <input required value={connForm.host} onChange={(e) => setConnForm({ ...connForm, host: e.target.value })} />
-              </label>
-              <label>
-                <span>{t('databases.field.port')}</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={connForm.port}
-                  onChange={(e) => setConnForm({ ...connForm, port: e.target.value })}
-                />
-              </label>
-              <label>
-                <span>{t('databases.field.database')}</span>
-                <input value={connForm.database} onChange={(e) => setConnForm({ ...connForm, database: e.target.value })} />
-              </label>
-              <label>
-                <span>{t('databases.field.username')}</span>
-                <input value={connForm.username} onChange={(e) => setConnForm({ ...connForm, username: e.target.value })} />
-              </label>
-              <label>
-                <span>{t('databases.field.password')}</span>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={connForm.editingId && connForm.hasPassword ? t('databases.field.passwordUnchanged') : ''}
-                  value={connForm.password}
-                  onChange={(e) => setConnForm({ ...connForm, password: e.target.value, clearPassword: false })}
-                />
-              </label>
-              {connForm.engine === 'mongodb' && (
-                <label>
-                  <span>{t('databases.field.authSource')}</span>
-                  <input value={connForm.authSource} onChange={(e) => setConnForm({ ...connForm, authSource: e.target.value })} />
-                </label>
-              )}
-            </div>
-            <div className="db-form-checks">
-              <label className="db-check">
-                <input type="checkbox" checked={connForm.ssl} onChange={(e) => setConnForm({ ...connForm, ssl: e.target.checked })} />
-                {t('databases.field.ssl')}
-              </label>
-              <label className="db-check">
-                <input
-                  type="checkbox"
-                  checked={connForm.readOnly}
-                  onChange={(e) => setConnForm({ ...connForm, readOnly: e.target.checked })}
-                />
-                {t('databases.field.readOnly')}
-              </label>
-              {connForm.editingId && connForm.hasPassword && (
-                <label className="db-check">
-                  <input
-                    type="checkbox"
-                    checked={connForm.clearPassword}
-                    onChange={(e) => setConnForm({ ...connForm, clearPassword: e.target.checked, password: '' })}
-                  />
-                  {t('databases.field.clearPassword')}
-                </label>
-              )}
-            </div>
-            <div className="db-modal-actions">
-              <button type="button" className="db-btn" onClick={() => setConnForm(null)}>
-                {t('databases.cancel')}
-              </button>
-              <button type="submit" className="db-btn primary" disabled={savingConn}>
-                {t('databases.save')}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {conflict && (
-          <div className="db-conflict" role="alert">
-            <div className="db-conflict-head">
-              <AlertTriangle className="db-ico" />
-              <strong>{t('databases.conflict.title')}</strong>
-            </div>
-            <p>{conflict.current ? t('databases.conflict.modified') : t('databases.conflict.deleted')}</p>
-            {conflict.current && (
-              <div className="db-conflict-current">
-                <div className="db-conflict-label">{t('databases.conflict.currentValues')}</div>
-                <pre>{JSON.stringify(conflict.current, null, 2)}</pre>
-              </div>
-            )}
-            <div className="db-conflict-actions">
-              <button type="button" className="db-btn primary" onClick={handleReloadAfterConflict}>
-                {t('databases.conflict.reload')}
-              </button>
-              <button type="button" className="db-btn" onClick={() => setConflict(null)}>
-                {t('databases.conflict.dismiss')}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {!isSqlite && !selectedConnId ? (
-          <div className="db-empty">{t('databases.selectPrompt')}</div>
-        ) : !selectedObj ? (
-          <div className="db-empty">{t('databases.selectTable')}</div>
-        ) : (
-          <>
-            <div className="db-toolbar">
-              <span className="db-active-title">{selectedObj.schema ? `${selectedObj.schema}.${selectedObj.name}` : selectedObj.name}</span>
-              {isReadOnly && <span className="db-badge">{t('databases.badge.readOnly')}</span>}
-              {!isReadOnly && (rowsResult?.primaryKeys.length ?? 0) === 0 && rowsResult && (
-                <span className="db-muted">{t('databases.rows.noPrimaryKey')}</span>
-              )}
-              <span className="spacer" />
-              {!isReadOnly && (
-                <button type="button" className="db-btn primary" onClick={openInsertEditor}>
-                  <Plus className="db-ico" /> {t('databases.rows.add')}
-                </button>
-              )}
-              <button type="button" className="db-btn" onClick={() => setReloadTick((n) => n + 1)}>
-                <RefreshCw className="db-ico" /> {t('databases.refresh')}
-              </button>
-              {!viewOnly && (
-                <button type="button" className="db-btn" onClick={() => void handleDisconnect()}>
-                  {t('databases.disconnect')}
-                </button>
-              )}
-            </div>
-
-            {isSqlite && sqliteAllowWrite && <div className="db-edit-banner">{t('databases.sqlite.editNotice')}</div>}
-
-            <form className="db-filter-bar" onSubmit={addFilter}>
-              <select aria-label={t('databases.filter.column')} value={filterCol} onChange={(e) => setFilterCol(e.target.value)}>
-                {activeColumns.map((c) => (
-                  <option key={c.name} value={c.name}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              <select aria-label={t('databases.filter.op')} value={filterOp} onChange={(e) => setFilterOp(e.target.value as FilterOp)}>
-                {FILTER_OPS.map((op) => (
-                  <option key={op} value={op}>
-                    {t(`databases.filter.op.${op}`)}
-                  </option>
-                ))}
-              </select>
-              {filterOp !== 'is_null' && filterOp !== 'is_not_null' && (
-                <input
-                  aria-label={t('databases.filter.value')}
-                  placeholder={t('databases.filter.value')}
-                  value={filterVal}
-                  onChange={(e) => setFilterVal(e.target.value)}
-                />
-              )}
-              <button type="submit" className="db-btn">
-                {t('databases.filter.add')}
-              </button>
-              {filters.length > 0 && (
-                <button
-                  type="button"
-                  className="db-btn"
-                  onClick={() => {
-                    setFilters([]);
-                    setPage(1);
-                  }}
-                >
-                  {t('databases.filter.clear')}
-                </button>
-              )}
-            </form>
-
-            {filters.length > 0 && (
-              <div className="db-filter-chips">
-                {filters.map((f, idx) => (
-                  <span key={`${f.column}:${f.op}:${idx}`} className="db-chip">
-                    {f.column} {t(`databases.filter.op.${f.op}`)}{' '}
-                    {f.op !== 'is_null' && f.op !== 'is_not_null' ? String(f.value ?? '') : ''}
-                    <button
-                      type="button"
-                      className="db-chip-x"
-                      aria-label={t('databases.filter.clear')}
-                      onClick={() => {
-                        setFilters((prev) => prev.filter((_, i) => i !== idx));
-                        setPage(1);
-                      }}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {rowEditor && (
-              <form
-                className="db-row-editor"
-                onSubmit={(e) => void submitRowEditor(e)}
-                aria-label={t(rowEditor.mode === 'insert' ? 'databases.rows.add' : 'databases.rows.edit')}
-              >
-                <div className="db-modal-head">
-                  <strong>{t(rowEditor.mode === 'insert' ? 'databases.rows.add' : 'databases.rows.edit')}</strong>
-                  <button type="button" className="icon" onClick={() => setRowEditor(null)} aria-label={t('databases.cancel')}>
-                    <X />
-                  </button>
-                </div>
-                <div className="db-row-fields">
-                  {activeColumns.map((c) => {
-                    const field = rowEditor.fields[c.name] ?? { text: '', isNull: false };
-                    return (
-                      <div key={c.name} className="db-row-field">
-                        <label htmlFor={`db-field-${c.name}`}>
-                          <span>{c.name}</span>
-                          <span className="db-col-type">{c.type}</span>
-                          {c.primaryKey && <span className="db-badge pk">{t('databases.badge.pk')}</span>}
-                        </label>
-                        <div className="db-row-input-wrap">
-                          <input
-                            id={`db-field-${c.name}`}
-                            disabled={field.isNull || (rowEditor.mode === 'edit' && activeEngine === 'mongodb' && c.name === '_id')}
-                            value={field.text}
-                            onChange={(e) =>
-                              setRowEditor((prev) =>
-                                prev ? { ...prev, fields: { ...prev.fields, [c.name]: { text: e.target.value, isNull: false } } } : null,
-                              )
-                            }
-                          />
-                          {c.nullable && (
-                            <label className="db-null-toggle">
-                              <input
-                                type="checkbox"
-                                checked={field.isNull}
-                                onChange={(e) =>
-                                  setRowEditor((prev) =>
-                                    prev
-                                      ? {
-                                          ...prev,
-                                          fields: {
-                                            ...prev.fields,
-                                            [c.name]: { text: field.text, isNull: e.target.checked },
-                                          },
-                                        }
-                                      : null,
-                                  )
-                                }
-                              />
-                              {t('databases.rows.setNull')}
-                            </label>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-                <div className="db-modal-actions">
-                  <button type="button" className="db-btn" onClick={() => setRowEditor(null)}>
-                    {t('databases.cancel')}
-                  </button>
-                  <button type="submit" className="db-btn primary" disabled={mutatingRow}>
-                    {t('databases.save')}
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {rowsError && (
-              <div className="db-error" role="alert">
-                {rowsError}
-              </div>
-            )}
-
-            <div className="db-grid-wrap">
-              {rowsLoading && !rowsResult ? (
-                <div className="db-empty">{t('databases.rows.loading')}</div>
-              ) : !rowsResult || rowsResult.rows.length === 0 ? (
-                <div className="db-empty">{t('databases.rows.empty')}</div>
-              ) : (
-                <table className="db-grid">
-                  <thead>
-                    <tr>
-                      {activeColumns.map((col) => {
-                        const s = sort.find((x) => x.column === col.name);
-                        return (
-                          <th key={col.name} className="db-grid-th">
-                            <button type="button" className="db-th-btn" onClick={() => toggleSort(col.name)}>
-                              <span>{col.name}</span>
-                              {col.primaryKey && <span className="db-badge pk">{t('databases.badge.pk')}</span>}
-                              {s?.dir === 'asc' && <ArrowUp className="db-ico" />}
-                              {s?.dir === 'desc' && <ArrowDown className="db-ico" />}
-                            </button>
-                          </th>
-                        );
-                      })}
-                      {canMutateTable && <th className="db-grid-th db-actions-col">{t('databases.rows.actions')}</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rowsResult.rows.map((row, idx) => (
-                      <tr key={idx}>
-                        {activeColumns.map((col) => {
-                          const cell = formatCellValue(row[col.name]);
-                          return (
-                            <td key={col.name} className={cell.isNull ? 'null' : ''} title={cell.text}>
-                              {cell.text}
-                            </td>
-                          );
-                        })}
-                        {canMutateTable && (
-                          <td className="db-row-actions">
-                            <button
-                              type="button"
-                              className="icon"
-                              title={t('databases.rows.edit')}
-                              aria-label={t('databases.rows.edit')}
-                              onClick={() => openEditEditor(row)}
-                            >
-                              <Edit3 />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon"
-                              title={t('databases.rows.delete')}
-                              aria-label={t('databases.rows.delete')}
-                              disabled={mutatingRow}
-                              onClick={() => void handleDeleteRow(row)}
-                            >
-                              <Trash2 />
-                            </button>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-
-            {rowsResult && (
-              <div className="db-pager">
-                <span className="db-muted">
-                  {t('databases.rows.pageInfo', {
-                    page: rowsResult.page,
-                    pages: totalPages,
-                    total: rowsResult.total ?? rowsResult.rows.length,
-                  })}
+            {hasSource && selectedObj && (
+              <span className="db-title" title={selectedObj.schema ? `${selectedObj.schema}.${selectedObj.name}` : selectedObj.name}>
+                <KindIcon kind={selectedKind ?? ObjectKind.Table} />
+                <span className="ellipsis">
+                  {selectedObj.schema && <span className="db-title-schema">{selectedObj.schema}.</span>}
+                  {selectedObj.name}
                 </span>
-                <span className="spacer" />
-                <label className="db-pagesize">
-                  <span>{t('databases.rows.pageSize')}</span>
-                  <select
-                    value={pageSize}
-                    onChange={(e) => {
-                      setPageSize(Number(e.target.value));
-                      setPage(1);
-                    }}
-                  >
-                    {[25, 50, 100, 200].map((n) => (
-                      <option key={n} value={n}>
-                        {n}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  className="db-btn"
-                  disabled={page <= 1 || rowsLoading}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                >
-                  <ChevronLeft className="db-ico" /> {t('databases.rows.prev')}
-                </button>
-                <button
-                  type="button"
-                  className="db-btn"
-                  disabled={!rowsResult.hasMore || rowsLoading}
-                  onClick={() => setPage((p) => p + 1)}
-                >
-                  {t('databases.rows.next')} <ChevronRight className="db-ico" />
-                </button>
-              </div>
+              </span>
             )}
-          </>
-        )}
-      </main>
+            {hasSource && selectedObj && isReadOnly && !isSqlite && (
+              <Badge>
+                <Lock />
+                {t('databases.badge.readOnly')}
+              </Badge>
+            )}
+            {hasSource && selectedObj && !isReadOnly && rowsResult && !hasKey && (
+              <Badge title={t('databases.rows.noPrimaryKey')}>{t('databases.badge.noKey')}</Badge>
+            )}
+            <span className="spacer" />
+            {isSqlite && !viewOnly && (
+              <button
+                type="button"
+                className="sm db-edit-toggle"
+                aria-pressed={sqliteAllowWrite}
+                title={sqliteAllowWrite ? t('databases.sqlite.disableEdit') : t('databases.sqlite.enableEdit')}
+                onClick={() => {
+                  setSqliteAllowWrite((v) => !v);
+                  setConflict(null);
+                  setRowEditor(null);
+                }}
+              >
+                {sqliteAllowWrite ? <Lock /> : <LockOpen />}
+                <ToolLabel>{sqliteAllowWrite ? t('databases.sqlite.disableEdit') : t('databases.sqlite.enableEdit')}</ToolLabel>
+              </button>
+            )}
+            {hasSource && selectedObj && !isReadOnly && (
+              <button type="button" className="sm primary" title={t('databases.rows.add')} onClick={openInsertEditor}>
+                <Plus />
+                <ToolLabel>{t('databases.rows.add')}</ToolLabel>
+              </button>
+            )}
+            {hasSource && (
+              <button type="button" className="icon" title={t('databases.refresh')} aria-label={t('databases.refresh')} onClick={reload}>
+                <RefreshCw />
+              </button>
+            )}
+            {hasSource && !viewOnly && (
+              <button
+                type="button"
+                className="icon"
+                title={t('databases.disconnect')}
+                aria-label={t('databases.disconnect')}
+                onClick={() => void handleDisconnect()}
+              >
+                <Unplug />
+              </button>
+            )}
+            {(rowsLoading || schemaLoading) && <div className="db-busy" aria-hidden />}
+          </div>
+
+          {isSqlite && sqliteAllowWrite && (
+            <div className="callout warning db-note">
+              <TriangleAlert />
+              <span>{t('databases.sqlite.editNotice')}</span>
+            </div>
+          )}
+          {!rowEditor && conflictNotice}
+
+          {!hasSource ? (
+            connectionsError ? (
+              <FailedState text={connectionsError} onRetry={() => void loadConnections()} />
+            ) : (
+              <EmptyState icon={<Database />} text={t('databases.selectPrompt')}>
+                {!viewOnly && connections.length === 0 && (
+                  <button type="button" className="primary" onClick={() => setConnForm(emptyForm())}>
+                    {t('databases.newConnection')}
+                  </button>
+                )}
+              </EmptyState>
+            )
+          ) : !selectedObj ? (
+            schemaError ? (
+              <FailedState text={schemaError} onRetry={reload} />
+            ) : schemaLoading ? (
+              <LoadingState />
+            ) : (
+              <EmptyState icon={<Table2 />} text={t('databases.selectTable')} />
+            )
+          ) : (
+            <>
+              <FilterBar
+                columns={activeColumns}
+                engine={activeEngine}
+                filters={filters}
+                onAdd={(f) => {
+                  setFilters((prev) => [...prev, f]);
+                  setPage(1);
+                }}
+                onRemove={(idx) => {
+                  setFilters((prev) => prev.filter((_, i) => i !== idx));
+                  setPage(1);
+                }}
+                onClear={() => {
+                  setFilters([]);
+                  setPage(1);
+                }}
+              />
+              {rowsError && rowsResult && <ErrorNote className="db-note" text={rowsError} />}
+              <RowsGrid
+                result={rowsResult}
+                columns={activeColumns}
+                loading={rowsLoading}
+                error={rowsResult ? null : rowsError}
+                onRetry={reload}
+                filtered={filters.length > 0}
+                sort={sort}
+                canMutate={canMutateTable}
+                mutating={mutatingRow}
+                onSort={toggleSort}
+                onEdit={openEditEditor}
+                onDelete={(row) => void handleDeleteRow(row)}
+              />
+              <StatusRow
+                result={rowsResult}
+                loading={rowsLoading}
+                elapsed={elapsed}
+                pageSize={pageSize}
+                onPageSize={(n) => {
+                  setPageSize(n);
+                  setPage(1);
+                }}
+                onPage={setPage}
+              />
+            </>
+          )}
+        </div>
+      </div>
+
+      {connForm && (
+        <ConnectionDialog
+          form={connForm}
+          saving={savingConn}
+          onChange={setConnForm}
+          onSubmit={(e) => void submitConnForm(e)}
+          onClose={() => setConnForm(null)}
+        />
+      )}
+      {rowEditor && (
+        <RowEditorDialog
+          editor={rowEditor}
+          columns={activeColumns}
+          engine={activeEngine}
+          saving={mutatingRow}
+          notice={conflictNotice}
+          onField={(column, field) => setRowEditor((prev) => (prev ? { ...prev, fields: { ...prev.fields, [column]: field } } : null))}
+          onSubmit={(e) => void submitRowEditor(e)}
+          onClose={() => {
+            setRowEditor(null);
+            setConflict(null);
+          }}
+        />
+      )}
     </div>
   );
 }

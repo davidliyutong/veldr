@@ -27,6 +27,7 @@ import {
   unb64,
   unwrap,
   validPoint,
+  Subject,
   VaultError,
   wrap,
   type KDF,
@@ -99,20 +100,20 @@ const ZERO_TIME = '0001-01-01T00:00:00Z';
 const err = {
   locked: () => new VaultError('vault_locked', 'the vault is locked'),
   notFound: (variable = '') => new VaultError('not_found', 'no such variable', { variable }),
-  groupNotFound: () => new VaultError('not_found', 'no such group'),
-  presetNotFound: () => new VaultError('not_found', 'no such preset'),
+  groupNotFound: () => new VaultError('not_found', 'no such group', { subject: Subject.Group }),
+  presetNotFound: () => new VaultError('not_found', 'no such preset', { subject: Subject.Preset }),
   invalidName: (variable = '') =>
     new VaultError('invalid_name', 'a name is a letter or _ followed by letters, digits and _, at most 128', { variable }),
   invalid: (why: string, variable = '') => new VaultError('invalid', `invalid variable: ${why}`, { variable }),
   passphrase: () => new VaultError('wrong_passphrase', 'wrong passphrase'),
   weak: () => new VaultError('weak_passphrase', 'the passphrase must have at least 8 characters'),
   full: () => new VaultError('full', 'too many variables'),
-  tooManyGroups: () => new VaultError('full', 'too many groups'),
-  tooManyPresets: () => new VaultError('full', 'too many presets'),
-  tooManyLinks: () => new VaultError('full', 'too many workspace links'),
+  tooManyGroups: () => new VaultError('full', 'too many groups', { subject: Subject.Group }),
+  tooManyPresets: () => new VaultError('full', 'too many presets', { subject: Subject.Preset }),
+  tooManyLinks: () => new VaultError('full', 'too many workspace links', { subject: Subject.WorkspaceLink }),
   exists: (variable = '') => new VaultError('exists', 'a variable of that name exists', { variable }),
-  groupExists: () => new VaultError('exists', 'a group of that name exists'),
-  presetExists: () => new VaultError('exists', 'a preset of that name exists'),
+  groupExists: () => new VaultError('exists', 'a group of that name exists', { subject: Subject.Group }),
+  presetExists: () => new VaultError('exists', 'a preset of that name exists', { subject: Subject.Preset }),
   noPassphrase: () => new VaultError('no_passphrase', 'the vault has no passphrase yet'),
   proof: (why = '') => new VaultError('vault_proof', "the authenticator's unlock did not open or verify", { why }),
   stale: (why = '') => new VaultError('unlock_stale', 'the unlock entry or its authenticator is gone', { why }),
@@ -1544,7 +1545,9 @@ export class Store {
           wrapped: null,
         };
         if (ownerOf(await this.#guardWith(k), entry) < 0)
-          throw new VaultError('not_found', `no such variable: authenticator ${JSON.stringify(e.authenticator)}`);
+          throw new VaultError('not_found', `no such variable: authenticator ${JSON.stringify(e.authenticator)}`, {
+            subject: Subject.Authenticator,
+          });
         const exportable = await this.#checked(passphrase, true);
         entry.wrapped = await wrap(await kekKey(kekRaw), exportable, entryAD(entry, FILE_VERSION));
         const list = this.#f.unlock.filter((o) => !clash(o, entry));

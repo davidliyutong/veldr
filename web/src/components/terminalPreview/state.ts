@@ -5,7 +5,16 @@
 import { create } from 'zustand';
 import { storage } from '../../brand';
 
-export type CurtainMode = 'cli' | 'split' | 'fullscreen';
+/** The curtain's forms, in the order Switch Preview Layout
+ * (agents.preview.cycle) steps through them, back to the first after the
+ * last: folded (the terminal alone), over the pane's top part, over all of
+ * it. Their values are stored (TERMINAL_PREVIEW_STORAGE_KEY). */
+export const CurtainMode = {
+  Cli: 'cli',
+  Split: 'split',
+  Fullscreen: 'fullscreen',
+} as const;
+export type CurtainMode = (typeof CurtainMode)[keyof typeof CurtainMode];
 
 export interface PaneCurtainState {
   mode: CurtainMode;
@@ -30,8 +39,16 @@ export function previewKey(m: string, terminal: string): string {
   return `${m}\0${terminal}`;
 }
 
+/** The forms in the order of the cycle (CurtainMode). */
+const CYCLE: readonly CurtainMode[] = Object.values(CurtainMode);
+
+/** The form after mode in the cycle. */
+export function nextMode(mode: CurtainMode): CurtainMode {
+  return CYCLE[(CYCLE.indexOf(mode) + 1) % CYCLE.length];
+}
+
 function isCurtainMode(v: unknown): v is CurtainMode {
-  return v === 'cli' || v === 'split' || v === 'fullscreen';
+  return (CYCLE as readonly unknown[]).includes(v);
 }
 
 function readPersisted(): Record<string, PaneCurtainState> {
@@ -108,7 +125,7 @@ export const useTerminalPreviewState = create<PreviewStore>((set) => ({
       const next: Record<string, PaneCurtainState> = {
         ...s.panes,
         [k]: {
-          mode: prev?.mode ?? 'split',
+          mode: prev?.mode ?? CurtainMode.Split,
           splitRatio: clamped,
           updatedAt: Date.now(),
         },
@@ -122,7 +139,7 @@ export const useTerminalPreviewState = create<PreviewStore>((set) => ({
     const k = previewKey(m, terminal);
     set((s) => {
       const prev = s.panes[k];
-      const nextMode: CurtainMode = !prev || prev.mode === 'cli' ? 'split' : 'cli';
+      const nextMode: CurtainMode = !prev || prev.mode === CurtainMode.Cli ? CurtainMode.Split : CurtainMode.Cli;
       const next: Record<string, PaneCurtainState> = {
         ...s.panes,
         [k]: {

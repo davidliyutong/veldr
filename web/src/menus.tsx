@@ -75,7 +75,8 @@ const workspaceOf = (m: string, ws: string) => terms.layout(m)?.workspaces.find(
 
 /** The new-tab button's menu: the kinds of tab, Terminal first, then what
  * each plugin that is on offers (plugin order, a separator between
- * plugins). The tab opens in workspace ws of machine m. */
+ * plugins, or groups of several plugins' items: newTabGroups). The tab
+ * opens in workspace ws of machine m. */
 export function newTabMenu(m: string, ws: string): MenuEntry[] {
   if (useStore.getState().viewOnly) return [];
   const out: MenuEntry[] = [

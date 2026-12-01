@@ -68,7 +68,7 @@ vi.stubGlobal('XMLHttpRequest', FakeXhr);
 function answer(url: string): [number, unknown] {
   const q = new URL(url, 'http://hub').searchParams;
   const dir = q.get('dir') ?? '/home/u/uploads';
-  if (dir === '/readonly') return [502, { error: 'agent fs.write: open /readonly/.tmp-1: permission denied' }];
+  if (dir === '/readonly') return [403, { error: 'denied', message: 'agent fs.write: open /readonly/.tmp-1: permission denied' }];
   return [200, { name: q.get('name'), size: 0, path: `${dir}/${q.get('name')}` }];
 }
 const uploads = () => FakeXhr.requests.map((r) => r.url);
@@ -283,7 +283,7 @@ describe('files dropped on a pane', () => {
       '/api/m/ws2/upload?name=a.png&dir=%2Freadonly',
       '/api/m/ws2/upload?name=a.png',
     ]);
-    expect(toasts()).toContain('Could not save into /readonly (permission denied); uploading to the upload folder instead.');
+    expect(toasts()).toContain('Could not save into /readonly: Permission denied. Uploading to the upload folder instead.');
   });
 });
 

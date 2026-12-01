@@ -9,7 +9,8 @@ import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { registerPane } from '../state/panes';
 import * as L from '../term/layout';
-import { fileUrl, formatSize, listDir, type RemoteStat } from '../lib/files';
+import { errorText, plainFailure, request } from '../lib/api';
+import { FileCode, fileUrl, formatSize, listDir, type RemoteStat } from '../lib/files';
 import { mediaExt } from '../terminal/links';
 import { actions } from '../actions';
 import { canDownload, startDownload } from '../download';
@@ -164,18 +165,14 @@ export function PreviewPane({
       // list as a directory when the hub reports 400 is a directory.
       if (!isMedia) {
         try {
-          const r = await fetch(url, { headers: { Range: 'bytes=0-2097151' }, signal: ac.signal });
-          if (r.status === 400) {
-            const msg = await r.text().catch(() => '');
-            if (/is a directory/i.test(msg)) {
-              const d = await listDir(m, path, ac.signal);
-              if (ac.signal.aborted) return;
-              setText(undefined);
-              setDirEntries(d.entries);
-              keepShown(key, { dirEntries: d.entries });
-              return;
-            }
-            throw new Error(msg || r.statusText);
+          const r = await request(url, { headers: { Range: 'bytes=0-2097151' }, signal: ac.signal });
+          if (!r.ok && plainFailure(r).code === FileCode.IsDir) {
+            const d = await listDir(m, path, ac.signal);
+            if (ac.signal.aborted) return;
+            setText(undefined);
+            setDirEntries(d.entries);
+            keepShown(key, { dirEntries: d.entries });
+            return;
           }
           if (r.status === 404 && last) {
             // Gone since it was shown: what it showed stays.
@@ -184,7 +181,7 @@ export function PreviewPane({
             else setDirEntries(last.dirEntries);
             return;
           }
-          if (!r.ok) throw new Error(await r.text());
+          if (!r.ok) throw plainFailure(r);
           const buf = new Uint8Array(await r.arrayBuffer());
           if (buf.subarray(0, 8000).includes(0)) {
             if (ac.signal.aborted) return;
@@ -200,7 +197,7 @@ export function PreviewPane({
           setText(next);
           keepShown(key, { text: next });
         } catch (e) {
-          if (!ac.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+          if (!ac.signal.aborted) setError(errorText(e));
         }
       }
     })();

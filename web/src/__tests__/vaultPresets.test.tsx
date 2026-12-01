@@ -8,7 +8,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
-vi.mock('../lib/files', () => ({
+vi.mock('../lib/files', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/files')>()),
   listDir: vi.fn(async (_m: string, path: string) => ({
     dir: { path: path === '~' ? '/home/u' : path, is_dir: true },
     entries: [],

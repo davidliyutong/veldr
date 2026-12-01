@@ -70,11 +70,13 @@ beforeAll(async () => {
     if (u.pathname.endsWith('/list')) {
       const path = u.searchParams.get('path')!;
       const entries = dirs[path];
-      if (!entries) return Promise.resolve(new Response(JSON.stringify({ error: 'no such directory' }), { status: 404 }));
+      if (!entries)
+        return Promise.resolve(new Response(JSON.stringify({ error: 'not_found', message: 'no such directory' }), { status: 404 }));
       return Promise.resolve(new Response(JSON.stringify({ dir: { name: '', path, is_dir: true }, entries })));
     }
     const missing = u.searchParams.getAll('path').some((p) => p.includes('missing'));
-    return Promise.resolve(new Response(null, { status: missing ? 404 : 200 }));
+    // A failed download answers its message as text, its code in a header.
+    return Promise.resolve(new Response(null, missing ? { status: 404, headers: { 'X-Error-Code': 'not_found' } } : { status: 200 }));
   });
   store = await import('../state/store');
   menus = await import('../menus');
@@ -138,7 +140,7 @@ describe('pane menu', () => {
     item(entries, 'Download missing.txt').run!();
     await flush();
     expect(clicked).toEqual([]);
-    expect(store.useStore.getState().toasts.map((x) => x.msg)).toEqual(['Could not download missing.txt: not found']);
+    expect(store.useStore.getState().toasts.map((x) => x.msg)).toEqual(['Could not download missing.txt: It was not found.']);
   });
 
   it('has no downloads for the desktop app’s own local machine, and enables them in remote mode', () => {
@@ -250,7 +252,7 @@ describe('download chooser', () => {
 
   it('shows why a directory cannot be listed and closes on Escape', async () => {
     const { host, closed } = await render('/nope');
-    expect(host.querySelector('.download-list .error')?.textContent).toBe('Could not list /nope: no such directory');
+    expect(host.querySelector('.download-list .error')?.textContent).toBe('Could not list /nope: It was not found.');
     act(() => {
       host.querySelector('.modal')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });

@@ -4,7 +4,7 @@
 // machine's dial is doing (MachineState.deploy) says its step, and an
 // upload its share.
 import { beforeAll, describe, expect, test } from 'vitest';
-import { setLocale } from '../i18n';
+import { setLocale, t } from '../i18n';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
 import { deployPercent, deployText, failureText } from '../lib/machine';
@@ -22,8 +22,8 @@ describe('deployment failures', () => {
     }
   });
 
-  test('an unknown code shows as it is', () => {
-    expect(failureText('something_new')).toBe('something_new');
+  test('an unknown code is named in the generic text', () => {
+    expect(failureText('something_new')).toBe(t('failure.unexpected', { code: 'something_new' }));
   });
 });
 

@@ -10,6 +10,7 @@
 // agent is finishing the file, and it can no longer be cancelled.
 
 import { t } from './i18n';
+import { errorText } from './lib/api';
 import { shellQuote, UploadCancelled, UploadDisconnected, uploadFile, uploadName, type UploadOptions } from './lib/files';
 import { useStore } from './state/store';
 import { Speed, transferList } from './transferList';
@@ -100,17 +101,6 @@ export function queueUploads(m: string, files: File[], dir?: string): string[] {
   return items.map((x) => x.id);
 }
 
-/** A failure as the user reads it; errors that know their text (the file
- * explorer's codes) give it with userText. */
-const message = (e: unknown) =>
-  e instanceof UploadDisconnected
-    ? t('transfers.disconnected')
-    : e && typeof (e as { userText?: unknown }).userText === 'function'
-      ? (e as { userText(): string }).userText()
-      : e instanceof Error
-        ? e.message
-        : String(e);
-
 /** Uploads a queued file and returns its path on the machine: into its
  * directory, else (not writable, gone) the upload directory. Undefined when
  * it was cancelled or failed; failures are shown as toasts. */
@@ -134,10 +124,7 @@ export async function runUpload(id: string, file: File): Promise<string | undefi
         return await attempt(x.dir);
       } catch (e) {
         if (e instanceof UploadCancelled || e instanceof UploadDisconnected) throw e;
-        // The cause only ("permission denied"): the rest repeats the path.
-        useStore
-          .getState()
-          .toast(t('app.uploadDirFailed', { dir: x.dir, error: message(e).split(': ').pop()! }), undefined, undefined, 'error');
+        useStore.getState().toast(t('app.uploadDirFailed', { dir: x.dir, error: errorText(e) }), undefined, undefined, 'error');
       }
     }
     return attempt(undefined);
@@ -152,8 +139,8 @@ export async function runUpload(id: string, file: File): Promise<string | undefi
       end(id, { status: 'cancelled' });
       return undefined;
     }
-    end(id, { status: 'failed', error: message(e) });
-    useStore.getState().toast(t('app.uploadFailed', { error: message(e) }), undefined, undefined, 'error');
+    end(id, { status: 'failed', error: errorText(e) });
+    useStore.getState().toast(t('app.uploadFailed', { error: errorText(e) }), undefined, undefined, 'error');
   }
 }
 
@@ -240,7 +227,9 @@ async function runPlaced(id: string, it: PlacedUpload): Promise<string | undefin
   if (failed.length) {
     const [name, e] = failed[0];
     const error =
-      it.files.length > 1 ? t('transfers.someFailed', { n: failed.length, total: it.files.length, name, error: message(e) }) : message(e);
+      it.files.length > 1
+        ? t('transfers.someFailed', { n: failed.length, total: it.files.length, name, error: errorText(e) })
+        : errorText(e);
     end(id, { status: 'failed', error });
     useStore.getState().toast(t('app.uploadFailed', { error }), undefined, undefined, 'error');
     return undefined;

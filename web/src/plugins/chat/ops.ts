@@ -41,7 +41,7 @@ import {
 } from './api';
 import { canContinueInTerminal, continueInTerminal } from './handoff';
 import { STATE_DELETED, type Options } from './protocol';
-import { applyStates, chatGone, chatState, liveKey, loadAgents, offeredKinds, upsertState, useChats } from './state';
+import { applyStates, chatGone, chatState, chatTitle, liveKey, loadAgents, offeredKinds, upsertState, useChats } from './state';
 import { CHAT_PLUGIN, CHAT_VIEW, chatPane, chatRef } from './view';
 
 /** External request to open inline rewind on a specific user turn in a pane. */
@@ -528,10 +528,8 @@ export async function exportChatMarkdown(
   chat: string,
   o: { upToSeq?: number; kind?: string; maxBytes?: number } = {},
 ): Promise<boolean> {
-  const st = chatState(m, chat);
-  const live = useChats.getState().live[liveKey(m, chat)];
-  const kind = o.kind ?? st?.kind;
-  const title = live?.info?.title || st?.title;
+  const kind = o.kind ?? chatState(m, chat)?.kind;
+  const title = chatTitle(m, chat);
   const maxBytes = customHandoffBytes(o.maxBytes);
   try {
     const md = await chatApi.exportMarkdown(m, chat, o.upToSeq, maxBytes);
@@ -545,10 +543,8 @@ export async function exportChatMarkdown(
 
 /** Exports a chat's lossless raw events and metadata as a JSON file download. */
 export async function exportChatJson(m: string, chat: string, o: { upToSeq?: number; kind?: string } = {}): Promise<boolean> {
-  const st = chatState(m, chat);
-  const live = useChats.getState().live[liveKey(m, chat)];
-  const kind = o.kind ?? st?.kind;
-  const title = live?.info?.title || st?.title;
+  const kind = o.kind ?? chatState(m, chat)?.kind;
+  const title = chatTitle(m, chat);
   try {
     const data = await chatApi.exportJson(m, chat, o.upToSeq);
     saveDownload(JSON.stringify(data, null, 2) + '\n', chatExportFileName(title, kind, chat, 'json'), 'application/json;charset=utf-8');

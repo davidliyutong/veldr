@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { Trash2 } from 'lucide-react';
 import { loadCapabilities, subscribeAccessChanges, useAccess, type Level, type ResourceKind } from '../../access';
 import {
+  accessErrorText,
   approvePairRequest,
   createAccessUser,
   deleteAccessGrant,
@@ -21,7 +22,7 @@ import {
   type AccessUser,
   type PendingPairRequest,
 } from '../../accessApi';
-import { hasMessage, t, type MessageKey } from '../../i18n';
+import { t, type MessageKey } from '../../i18n';
 import { useStore } from '../../state/store';
 import type { CorePageProps } from './pages';
 import './access.css';
@@ -32,12 +33,6 @@ type Tab = 'users' | 'grants' | 'tags' | 'pairing';
 
 const LEVELS: readonly Level[] = ['view', 'operate', 'admin'];
 const RESOURCE_KINDS: readonly ResourceKind[] = ['machine', 'workspace', 'plugin'];
-
-function accessErrorText(code: string, message?: string): string {
-  const key = `access.error.${code}`;
-  if (hasMessage(key)) return t(key);
-  return message || code;
-}
 
 function levelLabel(level: Level | null): string {
   if (!level) return t('access.level.none');
@@ -81,7 +76,7 @@ export function AccessPage({ visit }: CorePageProps) {
       setSnapshot(res.data);
       setError(undefined);
     } else {
-      setError(accessErrorText(res.error, res.message));
+      setError(accessErrorText(res.error));
     }
   }, []);
 
@@ -229,7 +224,7 @@ function UsersTab({
     });
     setBusy(false);
     if (!res.ok) {
-      onError(accessErrorText(res.error, res.message));
+      onError(accessErrorText(res.error));
       return;
     }
     onError(undefined);
@@ -241,7 +236,7 @@ function UsersTab({
 
   const onChangeLevel = async (u: AccessUser, next: string) => {
     const res = await updateAccessUser(u.id, { defaultLevel: next ? (next as Level) : null });
-    if (!res.ok) onError(accessErrorText(res.error, res.message));
+    if (!res.ok) onError(accessErrorText(res.error));
     else {
       onError(undefined);
       await onChanged();
@@ -250,7 +245,7 @@ function UsersTab({
 
   const onToggleDisabled = async (u: AccessUser) => {
     const res = await updateAccessUser(u.id, { disabled: !u.disabled });
-    if (!res.ok) onError(accessErrorText(res.error, res.message));
+    if (!res.ok) onError(accessErrorText(res.error));
     else {
       onError(undefined);
       await onChanged();
@@ -259,7 +254,7 @@ function UsersTab({
 
   const onDelete = async (uid: string) => {
     const res = await deleteAccessUser(uid);
-    if (!res.ok) onError(accessErrorText(res.error, res.message));
+    if (!res.ok) onError(accessErrorText(res.error));
     else {
       onError(undefined);
       await onChanged();
@@ -394,7 +389,7 @@ function GrantsTab({
     const res = await setAccessGrant({ subject: subject.trim(), tag: tag.trim(), level });
     setBusy(false);
     if (!res.ok) {
-      onError(accessErrorText(res.error, res.message));
+      onError(accessErrorText(res.error));
       return;
     }
     onError(undefined);
@@ -403,7 +398,7 @@ function GrantsTab({
 
   const onRemove = async (g: AccessGrant) => {
     const res = await deleteAccessGrant(g.subject, g.tag);
-    if (!res.ok) onError(accessErrorText(res.error, res.message));
+    if (!res.ok) onError(accessErrorText(res.error));
     else {
       onError(undefined);
       await onChanged();
@@ -538,7 +533,7 @@ function ResourceTagsTab({
     const res = await setResourceTags(kind, resourceId.trim(), tags);
     setBusy(false);
     if (!res.ok) {
-      onError(accessErrorText(res.error, res.message));
+      onError(accessErrorText(res.error));
       return;
     }
     onError(undefined);
@@ -644,7 +639,7 @@ function PairingTab({
     const uid = chosenUser(req.id);
     if (!uid) return;
     const res = await approvePairRequest(req.id, uid);
-    if (!res.ok) onError(accessErrorText(res.error, res.message));
+    if (!res.ok) onError(accessErrorText(res.error));
     else {
       onError(undefined);
       await onChanged();
@@ -653,7 +648,7 @@ function PairingTab({
 
   const onReject = async (rid: string) => {
     const res = await rejectPairRequest(rid);
-    if (!res.ok) onError(accessErrorText(res.error, res.message));
+    if (!res.ok) onError(accessErrorText(res.error));
     else {
       onError(undefined);
       await onChanged();

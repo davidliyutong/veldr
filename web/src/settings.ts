@@ -9,7 +9,7 @@ import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
 import { canOperate, type Level } from './access';
 import { hostCaps } from './host';
-import { hasMessage, t } from './i18n';
+import { ApiError, ClientCode, codeText, failureCode, jsonBody, jsonInit, request, type AnswerBody } from './lib/api';
 
 export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'list';
 export type SettingValue = boolean | number | string | string[];
@@ -248,11 +248,17 @@ export async function loadSettings(): Promise<boolean> {
   }
 }
 
-/** A failed change as the dialog shows it: a translated code, and the OS
- * error of a failed save. */
-function errorText(j: { error?: string; detail?: string }): string {
-  const code = `settings.error.${j.error}`;
-  return (hasMessage(code) ? t(code) : String(j.error)) + (j.error === 'save' && j.detail ? `: ${j.detail}` : '');
+/** Where the settings' and keybindings' failure codes have texts of their
+ * own (settings.error.<code>), before the common ones. */
+export const SETTINGS_ERRORS = 'settings.error';
+
+/** A failed change as the dialog shows it: the text of its code, and the
+ * detail the hub gives (the OS error of a failed save, the rules a
+ * keybindings file refuses), which says the user's own file. */
+export function settingsFailure(r: Response, j: AnswerBody, withDetail: (code: string) => boolean): string {
+  const code = failureCode(r, j);
+  const detail = withDetail(code) && typeof j.detail === 'string' ? j.detail : '';
+  return codeText(code, SETTINGS_ERRORS) + (detail ? `: ${detail}` : '');
 }
 
 /** Sends a change; on failure the values shown before it come back (unless
@@ -269,21 +275,17 @@ async function change(
     if (before && useSettings.getState().values === shown) useSettings.setState({ values: before });
   };
   try {
-    const r = await fetch(url, {
-      method,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const j = await r.json();
+    const r = await request(url, jsonInit(method, body));
+    const j = await jsonBody(r);
     if (!r.ok) {
       restore();
-      return errorText(j);
+      return settingsFailure(r, j, (code) => code === 'save');
     }
-    applySettings(j, owner);
+    applySettings(j as { values?: unknown }, owner);
     return undefined;
-  } catch {
+  } catch (e) {
     restore();
-    return t('settings.error.network');
+    return codeText(e instanceof ApiError ? e.code : ClientCode.Network, SETTINGS_ERRORS);
   }
 }
 

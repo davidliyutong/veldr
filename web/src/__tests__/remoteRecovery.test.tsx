@@ -87,6 +87,7 @@ vi.mock('../plugins/monaco', () => ({
   }),
 }));
 
+import { t } from '../i18n';
 import { useStore } from '../state/store';
 import type { MachineState, MachineStatus } from '../lib/machine';
 import type { EditorViewState } from '../plugins/monaco';
@@ -170,7 +171,7 @@ describe('remote host reboot and disable -> re-enable recovery', () => {
       vi.fn(async (input: string, init?: RequestInit) => {
         const url = new URL(input, 'http://x');
         if (url.pathname === '/api/m/box/file') {
-          if (!online) return new Response('machine not connected', { status: 409 });
+          if (!online) return new Response('machine not connected', { status: 409, headers: { 'X-Error-Code': 'offline' } });
           const text = 'export const ok = true;\n';
           const headers = { ETag: `W/"${text.length.toString(16)}-1"`, 'Content-Length': String(text.length) };
           return new Response(init?.method === 'HEAD' ? null : text, { status: 200, headers });
@@ -264,9 +265,9 @@ describe('remote host reboot and disable -> re-enable recovery', () => {
       vi.fn(async (input: string) => {
         const url = new URL(input, 'http://x');
         if (url.pathname === '/api/m/box/list')
-          return new Response(JSON.stringify({ error: 'not a directory' }), { status: online ? 404 : 409 });
+          return new Response(JSON.stringify({ error: online ? 'not_dir' : 'offline' }), { status: online ? 400 : 409 });
         if (url.pathname === '/api/m/box/file') {
-          if (!online) return new Response('machine not connected', { status: 409 });
+          if (!online) return new Response('machine not connected', { status: 409, headers: { 'X-Error-Code': 'offline' } });
           return new Response('hello after reboot', { status: 200 });
         }
         return new Response('{}', { status: 200 });
@@ -285,7 +286,7 @@ describe('remote host reboot and disable -> re-enable recovery', () => {
       );
     });
     await flush();
-    expect(host.querySelector('.error')?.textContent).toContain('machine not connected');
+    expect(host.querySelector('.error')?.textContent).toContain(t('error.offline'));
 
     // Simulate broken video while machine is disabled.
     const video = host.querySelector('video')!;

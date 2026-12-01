@@ -45,7 +45,8 @@ export function compile(q: Pick<Query, 'query' | 'regex' | 'caseSensitive'>): Co
     const whole = !q.regex || !/\\[Az]|\(\?[a-zA-Z]*-/.test(expr);
     return { re, any: whole ? RE2JS.compile(expr, flags | RE2JS.MULTILINE) : null };
   } catch (e) {
-    throw new Fail('bad_regex', 400, (e as Error).message);
+    // The engine's words say what is wrong with the expression.
+    throw new Fail('bad_regex', 400, (e as Error).message, { detail: (e as Error).message });
   }
 }
 

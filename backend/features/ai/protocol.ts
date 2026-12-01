@@ -277,6 +277,8 @@ export interface ReviewItemResult {
   status: ReviewItemStatus;
   summary?: string;
   reason?: string;
+  /** What the provider said about an `error` item's failure (Fail.detail). */
+  detail?: string;
   /** The model that wrote the explanation (items with a summary). */
   model?: string;
   /** When the cached explanation was written (ms since the epoch; `cached` items). */

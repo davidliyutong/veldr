@@ -22,6 +22,7 @@ import { ago, badgesOf, folderOf, leafName, letterColor, type Badge } from './sh
 import { FileIcon } from '../../fileIcons';
 import { copy, openDiff, openGraph, short } from './ops';
 import { panelMemory, useKept } from './memory';
+import { DragClass } from '../../drag';
 
 /** The commits of a page. */
 export const PAGE = 200;
@@ -192,13 +193,13 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
     const startH = list.current?.parentElement?.clientHeight ?? 0;
     const max = (panel?.clientHeight ?? 600) - 4 * rowH;
     let h = startH;
-    document.body.classList.add('resizing-row');
+    document.body.classList.add(DragClass.ResizingRow);
     const move = (e: PointerEvent) => {
       h = Math.max(2 * rowH, Math.min(max, startH - (e.clientY - start)));
       setHeight(h);
     };
     const up = () => {
-      document.body.classList.remove('resizing-row');
+      document.body.classList.remove(DragClass.ResizingRow);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       store(HEIGHT_KEY, h);

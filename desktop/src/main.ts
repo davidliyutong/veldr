@@ -1667,7 +1667,7 @@ if (debugPort.kind === 'rejected') {
         onAgentEvent: (ev) => {
           if (ev.hubId === mainHubId) return;
           const formatted = formatRemoteAgentNotification(ev, (status, who) =>
-            t(status === 'blocked' ? 'notify.blocked' : 'notify.done', { who }),
+            t(status === 'blocked' ? 'notify.blocked' : 'notify.done', { who: who || t('notify.anAgent') }),
           );
           if (!formatted) return;
           notifications.show({

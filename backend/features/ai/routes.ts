@@ -32,7 +32,7 @@
 import { randomUUID } from 'node:crypto';
 import { estimateAiCostMicros } from '#shared/pricing/index.ts';
 import { atLeast } from '#kernel/access/index.ts';
-import { ProviderFail } from '#features/providers/errors.ts';
+import { ProviderFail, type ProviderInfo } from '#features/providers/errors.ts';
 import { parsePurpose } from '#features/providers/purpose.ts';
 import type { Registry } from '#features/providers/registry.ts';
 import { isApiEntry, type Entry } from '#features/providers/types.ts';
@@ -187,9 +187,25 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     return map;
   }
 
+  /** The entry and model a purpose's resolution names. */
+  const infoOf = (d: { provider?: string; model?: string }): ProviderInfo => ({
+    ...(d.provider ? { id: d.provider } : {}),
+    ...(d.model ? { model: d.model } : {}),
+  });
+
+  /** A subscription's failure as a provider's, naming its entry and model
+   * (its code, message and what the agent said kept). */
+  const ofEntry =
+    (info: ProviderInfo) =>
+    (e: unknown): never => {
+      if (e instanceof Fail && !(e instanceof ProviderFail))
+        throw new ProviderFail(e.code, e.status, info, { message: e.message, detail: e.detail });
+      throw e;
+    };
+
   const failed = (code: string, status: number, e: { id?: string; type?: Entry['type'] } | undefined, model: string): Resolved => ({
     ok: false,
-    fail: new ProviderFail(code, status, { ...(e?.id ? { provider: e.id } : {}), ...(model ? { model } : {}) }, code),
+    fail: new ProviderFail(code, status, { ...(e?.id ? { id: e.id } : {}), ...(model ? { model } : {}) }),
     provider: e?.id ?? '',
     providerType: e?.type,
     model,
@@ -211,7 +227,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
       const e = r.detail.provider ? deps.registry.get(r.detail.provider) : undefined;
       return {
         ok: false,
-        fail: new ProviderFail(r.code, r.status, r.detail, r.code),
+        fail: new ProviderFail(r.code, r.status, infoOf(r.detail)),
         provider: r.detail.provider ?? '',
         providerType: e?.type,
         model: r.detail.model ?? '',
@@ -226,7 +242,11 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
       const runner = deps.subscriptions;
       const st = (await subscriptionStatuses(signal)).get(e.kind);
       if (!runner || !st?.available) return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model);
-      return { ok: true, exec: { ...base, cloud: true, lane: subLane, invoke: (req) => runner.run({ ...req, kind: e.kind }) } };
+      const info: ProviderInfo = { id: e.id, ...(r.model ? { model: r.model } : {}) };
+      return {
+        ok: true,
+        exec: { ...base, cloud: true, lane: subLane, invoke: (req) => runner.run({ ...req, kind: e.kind }).catch(ofEntry(info)) },
+      };
     }
     const m = localModel(r.model, 'text');
     if (typeof m === 'string') return failed(m, m === 'model_unavailable' ? 400 : 503, e, r.model);
@@ -257,13 +277,13 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     | { ok: false; fail: Fail; entry?: Entry; model: string }
   > {
     const r = await deps.registry.resolve(taskPurpose('complete'));
-    if (!r.ok) return { ok: false, fail: new ProviderFail(r.code, r.status, r.detail, r.code), model: r.detail.model ?? '' };
+    if (!r.ok) return { ok: false, fail: new ProviderFail(r.code, r.status, infoOf(r.detail)), model: r.detail.model ?? '' };
     if (r.entry.type === 'local') {
       const m = localModel(r.model, 'fim');
       if (typeof m === 'string')
         return {
           ok: false,
-          fail: new ProviderFail(m, m === 'model_unavailable' ? 400 : 503, { provider: r.entry.id, model: r.model }, m),
+          fail: new ProviderFail(m, m === 'model_unavailable' ? 400 : 503, { id: r.entry.id, model: r.model }),
           entry: r.entry,
           model: r.model,
         };
@@ -272,7 +292,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     if (!isApiEntry(r.entry))
       return {
         ok: false,
-        fail: new ProviderFail('model_unavailable', 400, { provider: r.entry.id, model: r.model }),
+        fail: new ProviderFail('model_unavailable', 400, { id: r.entry.id, model: r.model }),
         entry: r.entry,
         model: r.model,
       };
@@ -450,7 +470,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     // ai_usage_daily request counts.
     if (body.task === 'review' && body.cacheOnly) {
       const chosen = parsePurpose(deps.registry.purposeValue(taskPurpose('review')));
-      if (!chosen) throw new ProviderFail('not_configured', 400, {}, 'no model chosen for review');
+      if (!chosen) throw new ProviderFail('not_configured', 400, {}, { message: 'no model chosen for review' });
       if (!deps.runReview) throw new Fail('provider_unavailable', 503, 'Git review is not enabled in this build');
       const { provider, model } = chosen;
       const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), deps.limits.timeoutMs.review);
@@ -505,7 +525,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
                 .warmFim(fim.local.path, deps.hubSignal() ?? AbortSignal.timeout(120_000))
                 .catch((e) => ctx.logger(`ai: loading the completion model: ${(e as Error).message}`));
             }
-            throw new ProviderFail('warming', 503, { provider: fim.entry.id, model: fim.model }, 'loading the completion model');
+            throw new ProviderFail('warming', 503, { id: fim.entry.id, model: fim.model }, { message: 'loading the completion model' });
           }
           auditModel = `${fim.model}@${fim.local.version}`;
           const out = await deps.llama.completeFim({
@@ -861,7 +881,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const ready = speechReady();
     if (!ready.ok && (ready.code === 'not_configured' || ready.code === 'provider_missing' || ready.code === 'provider_disabled')) {
-      throw new ProviderFail(ready.code, 400, {}, 'dictation is not set up');
+      throw new ProviderFail(ready.code, 400, {}, { message: 'dictation is not set up' });
     }
     const who = c.var.who;
     const speechModels = resolveSpeechModels();

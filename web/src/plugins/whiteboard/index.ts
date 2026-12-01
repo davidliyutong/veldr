@@ -5,9 +5,9 @@ import { PenTool } from 'lucide-react';
 import { actions, current } from '../../actions';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import type { PluginDef } from '../api';
+import { NewTabGroup, type PluginDef } from '../api';
 import { applyWhiteboardMessage, boardTitleOf, openNewWhiteboard, useWhiteboards } from './state';
-import { boardIdOf, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './view';
+import { boardIdOf, WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './view';
 import { WhiteboardPane } from './WhiteboardPane';
 
 export const whiteboardPlugin: PluginDef = {
@@ -19,6 +19,11 @@ export const whiteboardPlugin: PluginDef = {
     [WHITEBOARD_VIEW]: {
       icon: PenTool,
       title: (_m, v) => boardTitleOf(boardIdOf(v)),
+      // The title is the board's: the tabs follow a rename.
+      subscribe: (fn) =>
+        useWhiteboards.subscribe((s, prev) => {
+          if (s.boards !== prev.boards) fn();
+        }),
       useGone(_m, v) {
         const id = boardIdOf(v);
         const gone = useWhiteboards((s) => !!id && !!s.deleted[id]);
@@ -28,7 +33,7 @@ export const whiteboardPlugin: PluginDef = {
     },
   },
   commands: {
-    'whiteboard.open': {
+    [WHITEBOARD_OPEN_COMMAND]: {
       enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext(),
       run() {
         const c = current();
@@ -42,6 +47,7 @@ export const whiteboardPlugin: PluginDef = {
       id: WHITEBOARD_PLUGIN,
       title: 'whiteboard.newTab',
       icon: PenTool,
+      group: NewTabGroup.Notes,
       run: (m, ws) => void openNewWhiteboard(m, ws),
     },
   ],

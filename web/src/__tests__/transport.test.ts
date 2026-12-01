@@ -242,7 +242,7 @@ describe('uploads in the desktop app', () => {
   it('fail with the answer, are cancelled by their signal, and lose their connection', async () => {
     const { uploadFile, UploadCancelled, UploadDisconnected } = await import('../lib/files');
     vi.stubGlobal('fetch', async () => Response.json({ error: 'too_large' }, { status: 413 }));
-    await expect(uploadFile('local', 'a', new Blob(['x']))).rejects.toThrow('too_large');
+    await expect(uploadFile('local', 'a', new Blob(['x']))).rejects.toMatchObject({ code: 'too_large', status: 413 });
     const cancel = new AbortController();
     vi.stubGlobal('fetch', (_u: string, init: RequestInit) => {
       cancel.abort();

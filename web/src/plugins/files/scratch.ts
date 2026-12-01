@@ -14,13 +14,8 @@ import { useStore } from '../../state/store';
 import { terms, useTerms, type MachineTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { ConflictError, errorText, filesApi } from './api';
+import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND, SCRATCH_STORAGE } from './view';
 
-/** The pane view's kind. */
-export const SCRATCH_KIND = 'scratch';
-
-/** The storage key of the texts (App.tsx follows them from the start when
- * there are any). */
-export const SCRATCH_STORAGE = 'scratch';
 const KEY = SCRATCH_STORAGE;
 type Texts = Record<string, string>;
 const keyOf = (m: string, id: string) => `${m}\n${id}`;
@@ -104,7 +99,7 @@ export function followScratches(): () => void {
 
 /** Opens a new scratchpad as a tab of the workspace shown on machine m. */
 export function openScratchpad(m: string) {
-  return actions.openView(m, { plugin: 'files', kind: SCRATCH_KIND }, { tab: true });
+  return actions.openView(m, { plugin: FILES_PLUGIN, kind: SCRATCH_KIND }, { tab: true });
 }
 
 /** The name a scratchpad's file is offered: its first line's words (a
@@ -155,6 +150,6 @@ export async function saveScratch(m: string, id: string): Promise<boolean> {
     }
   }
   dropScratch(m, id);
-  terms.mutate(m, (l) => L.setViewKind(l, L.viewKey(id), { plugin: 'files', kind: 'editor', path }));
+  terms.mutate(m, (l) => L.setViewKind(l, L.viewKey(id), { plugin: FILES_PLUGIN, kind: EDITOR_VIEW, path }));
   return true;
 }

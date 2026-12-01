@@ -8,6 +8,7 @@ import { createElement, lazy, type ComponentType } from 'react';
 import type {
   CommandDef,
   IconComponent,
+  NewTabGroup,
   NewTabItem,
   PanelDef,
   PaneViewDef,
@@ -50,6 +51,8 @@ export interface LazyPaneViewStub {
   path?(m: string, view: PluginView): string | undefined;
   directory?(m: string, view: PluginView): string | undefined;
   preview?(m: string, view: PluginView): boolean;
+  /** As PaneViewDef.subscribe, for what the stub's members read. */
+  subscribe?(fn: () => void): () => void;
   useTabIndicator?(m: string, view: PluginView): TabIndicator | undefined;
 }
 
@@ -69,6 +72,8 @@ export interface LazyNewTabStub {
   id: string;
   title: MessageKey;
   icon: IconComponent;
+  /** NewTabItem.group, the same as the loaded plugin's item. */
+  group?: NewTabGroup;
 }
 
 export interface LazyPluginStub {
@@ -174,6 +179,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
             ...(v.path ? { path: (m, view) => loaded?.paneViews?.[kind]?.path?.(m, view) ?? v.path!(m, view) } : {}),
             ...(v.directory ? { directory: (m, view) => loaded?.paneViews?.[kind]?.directory?.(m, view) ?? v.directory!(m, view) } : {}),
             ...(v.preview ? { preview: (m, view) => loaded?.paneViews?.[kind]?.preview?.(m, view) ?? v.preview!(m, view) } : {}),
+            ...(v.subscribe ? { subscribe: v.subscribe } : {}),
             ...(v.useTabIndicator ? { useTabIndicator: (m, view) => v.useTabIndicator!(m, view) } : {}),
             menu: (m, view) => {
               if (loaded) return loaded.paneViews?.[kind]?.menu?.(m, view) ?? [];
@@ -273,6 +279,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
           id: item.id,
           title: item.title,
           icon: item.icon,
+          ...(item.group !== undefined ? { group: item.group } : {}),
           run: (machine, ws) => {
             void ensure().then(
               (real) =>

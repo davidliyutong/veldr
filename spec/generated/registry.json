@@ -506,6 +506,11 @@
       "when": "terminal"
     },
     {
+      "id": "agents.preview.cycle",
+      "section": "pane",
+      "when": "terminal"
+    },
+    {
       "id": "view.toggleSidebar",
       "section": "view",
       "when": "terminal"
@@ -617,6 +622,7 @@
     }
   ],
   "i18n": [
+    "command.agents.preview.cycle",
     "command.ai.pushToTalk",
     "command.app.addMachine",
     "command.app.agentAttention",
@@ -1490,6 +1496,11 @@
       {
         "key": "cmd+shift+t",
         "command": "pane.undoClose",
+        "when": "terminal"
+      },
+      {
+        "key": "cmd+shift+v",
+        "command": "agents.preview.cycle",
         "when": "terminal"
       },
       {

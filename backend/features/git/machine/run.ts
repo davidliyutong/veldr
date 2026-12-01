@@ -210,19 +210,33 @@ const AUTH_FAILURE =
   /terminal prompts disabled|could not read (username|password)|authentication failed|permission denied \(publickey|host key verification failed|askpass|invalid username or password|access denied|HTTP Basic: Access denied/i;
 
 /** The failure of a run of git that exited otherwise than its run allows:
- * not_a_repo, auth_required, conflicts, diverged, or git_failed with what
- * git said. */
+ * not_a_repo, auth_required, conflicts, diverged, or git_failed, with what
+ * git said as the detail where the UI's text cannot say it (a refused
+ * sign-in, the conflicts, any other refusal). */
 export function classify(sub: string, res: Pick<Result, 'out' | 'err'>): Fail {
   let msg = res.err.toString('utf8').trim();
   if (msg === '') msg = res.out.toString('utf8').trim();
   if (msg.length > 4000) msg = msg.slice(0, 4000) + '…';
   const out = res.out.toString('utf8');
   if (msg.includes('not a git repository')) return new Fail('not_a_repo', 400, msg);
-  if (AUTH_FAILURE.test(msg)) return new Fail('auth_required', 400, msg);
-  if (out.includes('CONFLICT') || msg.includes('CONFLICT') || msg.includes('could not apply'))
-    return new Fail('conflicts', 409, `${out}\n${msg}`.trim());
+  if (AUTH_FAILURE.test(msg)) return new Fail('auth_required', 400, msg, { detail: msg });
+  if (out.includes('CONFLICT') || msg.includes('CONFLICT') || msg.includes('could not apply')) {
+    const said = conflictLines(`${out}\n${msg}`);
+    return new Fail('conflicts', 409, `${out}\n${msg}`.trim(), { detail: said || msg });
+  }
   if (DIVERGED.test(msg)) return new Fail('diverged', 409, msg);
-  return new Fail('git_failed', 400, `git ${sub}: ${msg}`);
+  return new Fail('git_failed', 400, `git ${sub}: ${msg}`, { detail: msg });
+}
+
+/** git's lines that name a conflict ("CONFLICT (content): Merge conflict
+ * in a.txt", "could not apply 1a2b3c… subject"), which say more in the
+ * detail's bound than the output around them. */
+function conflictLines(text: string): string {
+  return text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('CONFLICT') || l.startsWith('error: could not apply') || l.startsWith('could not apply'))
+    .join('; ');
 }
 
 export interface RunnerOptions {
@@ -280,7 +294,7 @@ function startError(bin: string, dir: string, e: unknown): Fail {
       return new Fail('not_found', 404, `${dir}: ${(se as Error).message}`);
     }
   }
-  return new Fail('failed', 500, `git did not start: ${(e as Error)?.message ?? e}`);
+  return new Fail('failed', 500, 'git did not start', { detail: String((e as Error)?.message ?? e) });
 }
 
 function spawnGit(

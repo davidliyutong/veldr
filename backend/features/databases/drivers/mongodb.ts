@@ -8,12 +8,14 @@ import { Fail } from '#kernel/fail.ts';
 import { assertMongoCollection, buildMongoFilter, buildMongoOptimisticMatch, buildMongoSort, sanitizeMongoDoc } from '../query.ts';
 import {
   ConflictFail,
+  engineFail,
   DEFAULT_PAGE_SIZE,
   isBytesTag,
   isOidTag,
   MAX_PAGE,
   MAX_PAGE_SIZE,
   normalizeRow,
+  QueryFailCode,
   sanitizeDbError,
   type DbColumn,
   type DbConnectionSummary,
@@ -106,16 +108,22 @@ function inferColumns(docs: readonly Record<string, unknown>[]): DbColumn[] {
   });
 }
 
+/** A failure as the hub answers it: the engine's own errors with their
+ * message as detail too (EngineFail), the driver's Fails as they are. */
 function mapMongoError(e: unknown): Fail {
-  if (e instanceof Fail) return e;
+  return e instanceof Fail ? e : engineFail(mongoFailure(e));
+}
+
+/** The failure of an error of the engine's, its message sanitized. */
+function mongoFailure(e: unknown): Fail {
   const code = (e as { code?: number | string })?.code;
   const msg = sanitizeDbError(e);
   if (code === 18 || code === 'AuthenticationFailed') return new Fail('auth_failed', 401, msg);
   if (code === 13) return new Fail('denied', 403, msg);
-  if (code === 11000) return new Fail('constraint', 409, msg);
+  if (code === 11000) return new Fail(QueryFailCode.Constraint, 409, msg);
   const name = (e as { name?: string })?.name ?? '';
   if (name.includes('Network') || name.includes('ServerSelection')) return new Fail('connect_failed', 502, msg);
-  return new Fail('query_failed', 400, msg);
+  return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 
 /** Builds a safe MongoDB connection URI without injecting raw unescaped credentials. */

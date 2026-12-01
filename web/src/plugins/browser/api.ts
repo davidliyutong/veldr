@@ -8,8 +8,9 @@ import { actions, current } from '../../actions';
 import { useStore } from '../../state/store';
 import { host, hostCaps, type BrowserPopupOpen, type RemoteForwardsChangedEvent } from '../../host';
 import * as L from '../../term/layout';
-import { answer, failureOf, jsonInit, PluginError } from '../../lib/pluginApi';
+import { answer, apiErrorText, ApiError, ClientCode, errorText as appErrorText, failureOf, jsonInit, withDetail } from '../../lib/api';
 import { isLoopbackName, isOwnAddress } from '../../lib/webUrl';
+import { BROWSER_PLUGIN, BROWSER_VIEW } from './view';
 import {
   bindPopupView,
   clearForwardStopped,
@@ -54,7 +55,7 @@ export interface ForwardChangeInput {
 
 /** A failure with the code the hub gave (forward_local_only, offline,
  * too_many, local_machine, port_in_use, ...) or `network` when it did not answer. */
-export class BrowserError extends PluginError {
+export class BrowserError extends ApiError {
   constructor(code: string, message: string) {
     super(code, message);
     this.name = 'BrowserError';
@@ -72,7 +73,7 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
     r = await fetch(url, init);
   } catch (e) {
     if (isAbortError(e, init?.signal)) throw e;
-    throw new BrowserError('network', e instanceof Error ? e.message : String(e));
+    throw new BrowserError(ClientCode.Network, e instanceof Error ? e.message : String(e));
   }
   return answer<T>(r, failure);
 }
@@ -285,14 +286,17 @@ export async function attachForward(m: string, port: number): Promise<Forward | 
   return f;
 }
 
-/** The text of a failure for the user. */
+/** The text of a failure for the user: the browser's text of its code
+ * (naming the machine and the port), else that the port could not be
+ * forwarded, by the code's common text; either with what the system said
+ * (the failure's detail: a refused connection, a port it could not bind). */
 export function errorText(e: unknown, machine = '', port?: number): string {
   if (e instanceof BrowserError) {
     const key = `browser.error.${e.code}`;
-    if (hasMessage(key)) return t(key, { machine, port: port ?? '', error: e.message });
-    return t('browser.error.failed', { error: e.message || e.code });
+    if (hasMessage(key)) return withDetail(t(key, { machine, port: port ?? '' }), e.detail);
+    return t('browser.error.failed', { error: apiErrorText(e) });
   }
-  return t('browser.error.failed', { error: e instanceof Error ? e.message : String(e) });
+  return t('browser.error.failed', { error: appErrorText(e) });
 }
 
 // Addresses.
@@ -447,8 +451,8 @@ export async function openBrowserTab(m: string, input = '', opts: { ask?: boolea
   if (!fields) return undefined;
   if (fields.m && fields.port && !opts.ask) grantForward(fields.m, fields.port);
   const view: { plugin: string; kind: string } & Record<string, unknown> = {
-    plugin: 'browser',
-    kind: 'page',
+    plugin: BROWSER_PLUGIN,
+    kind: BROWSER_VIEW,
     ...fields,
     ...(opts.profile ? { profile: opts.profile } : {}),
   };
@@ -464,14 +468,14 @@ export async function openPopup(url: string, profile?: string) {
     if (meant) {
       return void (await actions.openView(
         f.m,
-        { plugin: 'browser', kind: 'page', url: meant, m: f.m, port: f.port, ...(profile ? { profile } : {}) },
+        { plugin: BROWSER_PLUGIN, kind: BROWSER_VIEW, url: meant, m: f.m, port: f.port, ...(profile ? { profile } : {}) },
         { tab: true },
       ));
     }
   }
   const p = parseAddress(url);
   if (p.kind !== 'page') return;
-  await actions.openView(m, { plugin: 'browser', kind: 'page', url: p.url, ...(profile ? { profile } : {}) }, { tab: true });
+  await actions.openView(m, { plugin: BROWSER_PLUGIN, kind: BROWSER_VIEW, url: p.url, ...(profile ? { profile } : {}) }, { tab: true });
 }
 
 /** Opens a native `window.open` popup (pre-created by `desktop/src/browserHost.ts`
@@ -492,8 +496,8 @@ export async function openNativePopup(popup: BrowserPopupOpen): Promise<string |
       return actions.openView(
         f.m,
         {
-          plugin: 'browser',
-          kind: 'page',
+          plugin: BROWSER_PLUGIN,
+          kind: BROWSER_VIEW,
           url: meant,
           m: f.m,
           port: f.port,
@@ -511,8 +515,8 @@ export async function openNativePopup(popup: BrowserPopupOpen): Promise<string |
   return actions.openView(
     targetM,
     {
-      plugin: 'browser',
-      kind: 'page',
+      plugin: BROWSER_PLUGIN,
+      kind: BROWSER_VIEW,
       url: p.url,
       ...(popup.profile ? { profile: popup.profile } : {}),
     },

@@ -4,7 +4,7 @@
 // backend/features/files/machine.ts.
 import { FilePen, Files, StickyNote } from 'lucide-react';
 import { useEffect } from 'react';
-import type { PluginDef } from '../api';
+import { NewTabGroup, type PluginDef } from '../api';
 import type { PluginView } from '../../term/layout';
 import { t } from '../../i18n';
 import { FilesPanel } from './FilesPanel';
@@ -13,8 +13,9 @@ import { useFileGone } from './gone';
 import { openFolder, revealEntries } from './ops';
 import { FileProperties } from './PropertiesDialog';
 import { ScratchPane } from './ScratchPane';
-import { followScratches, openScratchpad, SCRATCH_KIND } from './scratch';
+import { followScratches, openScratchpad } from './scratch';
 import { baseName, parentOf } from './tree';
+import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './view';
 
 export { registerFileDecorations, refreshDecorations } from './decorations';
 export type { DecorationProvider, FileDecoration } from './decorations';
@@ -31,7 +32,7 @@ function ScratchKeeper() {
 }
 
 export const filesPlugin: PluginDef = {
-  id: 'files',
+  id: FILES_PLUGIN,
   title: 'files.title',
   description: 'files.description',
   icon: Files,
@@ -42,11 +43,13 @@ export const filesPlugin: PluginDef = {
   openFolder,
   panels: [{ id: 'files', title: 'files.title', icon: Files, component: FilesPanel, command: 'view.panel.files' }],
   // A scratchpad: notes saved as a file when they are worth it (scratch.ts).
-  newTabItems: () => [{ id: 'scratch', title: 'files.scratch.title', icon: StickyNote, run: (m) => void openScratchpad(m) }],
+  newTabItems: () => [
+    { id: SCRATCH_KIND, title: 'files.scratch.title', icon: StickyNote, group: NewTabGroup.Notes, run: (m) => void openScratchpad(m) },
+  ],
   // The Properties dialog (PropertiesDialog.tsx), drawn while it is asked for.
   statusItems: [ScratchKeeper, FileProperties],
   paneViews: {
-    editor: {
+    [EDITOR_VIEW]: {
       icon: FilePen,
       title: (_m, v) => baseName(pathOf(v)) || 'editor',
       path: (_m, v) => pathOf(v) || undefined,

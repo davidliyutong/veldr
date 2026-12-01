@@ -3,6 +3,8 @@
 // explorer, the chat's file picker, the workspace, download and save
 // dialogs, the search's scope, a folder's preview (components/PathBar.tsx,
 // components/PathInput.tsx).
+import { ApiError } from './api';
+import { FileCode } from './files';
 
 /** p without trailing slashes; "/" for the root. */
 export function normalizeDir(p: string): string {
@@ -80,13 +82,19 @@ export function tildePath(p: string, home?: string): string {
 
 export type FolderProblem = 'missing' | 'file' | 'denied';
 
+/** The problems of a typed folder by the code of its listing's failure
+ * (lib/files.ts listDir). */
+const FOLDER_PROBLEMS: Readonly<Record<string, FolderProblem>> = {
+  [FileCode.NotFound]: 'missing',
+  [FileCode.NotDir]: 'file',
+  [FileCode.Denied]: 'denied',
+  // The user's level does not allow it (the hub's).
+  forbidden: 'denied',
+};
+
 /** What a failed listing of a typed folder says: the path is not there, it
  * is not a folder, the user may not read it, or the failure tells nothing
  * about the path (a lost connection). */
 export function folderProblem(err: unknown): FolderProblem | undefined {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/not a directory/i.test(msg)) return 'file';
-  if (/permission denied/i.test(msg)) return 'denied';
-  if (/no such file|not exist/i.test(msg)) return 'missing';
-  return undefined;
+  return err instanceof ApiError ? FOLDER_PROBLEMS[err.code] : undefined;
 }

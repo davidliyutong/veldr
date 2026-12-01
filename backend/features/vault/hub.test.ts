@@ -905,6 +905,9 @@ describe('groups, presets and workspace env injection routes', () => {
     const gRes = await v.call('POST', '/groups', { name: 'LLM', description: 'Model API keys' });
     expect(gRes.status).toBe(200);
     const gid = gRes.json.id as string;
+    // A code several things share says what it is about (the UI's text).
+    const again = await v.call('POST', '/groups', { name: 'LLM' });
+    expect([again.status, again.json.error, again.json.subject]).toEqual([409, 'exists', 'group']);
 
     await v.call('PUT', '/vars/LLM_KEY', { value: 'super-secret-llm', group: gid });
     await v.call('PUT', '/vars/OTHER_KEY', { value: 'super-secret-other' });

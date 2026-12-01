@@ -12,7 +12,8 @@ import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { createEditor, type CodeEditor, type Monaco } from '../monaco';
 import { saveHandlers } from '../saveKey';
-import { keepScratch, saveScratch, SCRATCH_KIND, scratchText } from './scratch';
+import { keepScratch, saveScratch, scratchText } from './scratch';
+import { SCRATCH_KIND } from './view';
 import { CursorStatus } from './CursorStatus';
 
 /** How long typing pauses before the text is kept. */

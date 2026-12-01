@@ -8,6 +8,7 @@ import { isPluginOn } from '../plugins/registry';
 import { safeWebUrl } from '../lib/webUrl';
 import { settingValue } from '../settings';
 import { forwardsAvailable, linkMode, linkPlace, openBrowserTab, useForwards } from '../plugins/browser/api';
+import { BROWSER_PLUGIN } from '../plugins/browser/view';
 import { resolvePath, type FoundLink, type LinkContext } from './links';
 
 /**
@@ -28,7 +29,7 @@ export function openWebLink(href: string, m: string, opts: { ask?: boolean } = {
   if (url === undefined) return;
   // No referrer: the UI's address is nothing for the site to know.
   const outside = () => void window.open(url, '_blank', 'noopener,noreferrer');
-  if (!isPluginOn('browser')) return outside();
+  if (!isPluginOn(BROWSER_PLUGIN)) return outside();
   const pane = () => void openBrowserTab(m, url, opts);
   const place = linkPlace(m, url, linkMode(settingValue('browser.openLinks')));
   if (place === 'pane') return pane();

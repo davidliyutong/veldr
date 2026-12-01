@@ -10,12 +10,13 @@ import { actions, current } from '../../actions';
 import { confirmDialog } from '../../dialog';
 import { host, hostCaps } from '../../host';
 import { t } from '../../i18n';
-import { answer, failureOf, jsonInit, PluginError } from '../../lib/pluginApi';
+import { answer, ApiError, failureOf, jsonInit, request } from '../../lib/api';
 import { safeWebUrl } from '../../lib/webUrl';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { frameKey, useFrames } from './frames';
+import { BROWSER_PLUGIN, BROWSER_VIEW, isBrowserView } from './view';
 
 export const WEBAPPS_VERSION = 1 as const;
 export const MAX_WEB_APPS = 64;
@@ -60,7 +61,7 @@ export interface WebAppsState extends WebAppsDoc {
   rev: number;
 }
 
-export class WebAppsError extends PluginError {
+export class WebAppsError extends ApiError {
   constructor(code: string, message: string) {
     super(code, message);
     this.name = 'WebAppsError';
@@ -100,6 +101,9 @@ function pruneDeletedProfiles(prev: Record<string, true>, profiles: readonly Web
   return next ?? prev;
 }
 
+/** The built-in Hub's route of Web Apps & Profiles (desktop-only). */
+const WEBAPPS_URL = '/api/web-apps';
+
 /** Loads Web Apps & Profiles from the built-in Hub (/api/web-apps).
  * No-ops cleanly in browser clients where `hostCaps().webApps` is false. */
 export function loadWebApps(): Promise<boolean> {
@@ -107,7 +111,7 @@ export function loadWebApps(): Promise<boolean> {
     useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
     return Promise.resolve(false);
   }
-  inflight ??= fetch('/api/web-apps', { cache: 'no-store' })
+  inflight ??= fetch(WEBAPPS_URL, { cache: 'no-store' })
     .then(async (r) => {
       if (r.status === 404) {
         useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
@@ -134,7 +138,7 @@ export function loadWebApps(): Promise<boolean> {
 /** Saves the full Web Apps & Profiles document via PUT /api/web-apps and
  * synchronizes the main process's profile partition whitelist immediately. */
 export async function saveWebApps(doc: WebAppsDoc): Promise<WebAppsState> {
-  const r = await fetch('/api/web-apps', jsonInit('PUT', doc));
+  const r = await request(WEBAPPS_URL, jsonInit('PUT', doc));
   const next = await answer<WebAppsState>(r, failure);
   const nextProfiles = Array.isArray(next.profiles) ? next.profiles : [];
   useWebApps.setState((s) => ({
@@ -199,6 +203,14 @@ export function resolveApp(appId: string, apps: readonly WebApp[] = useWebApps.g
   return apps.find((a) => a.id === appId);
 }
 
+/** Calls fn whenever the web apps change (a page's title is its app's
+ * name: PaneViewDef.subscribe); returns an unsubscribe. */
+export function onWebAppsChange(fn: () => void): () => void {
+  return useWebApps.subscribe((s, prev) => {
+    if (s.apps !== prev.apps) fn();
+  });
+}
+
 export function resolveProfile(
   profileId: string | undefined,
   profiles: readonly WebProfile[] = useWebApps.getState().profiles,
@@ -209,7 +221,7 @@ export function resolveProfile(
 
 /** True when `view` is a Web App tab (`{ plugin: 'browser', kind: 'page', app }`). */
 export function isAppView(view: L.PluginView): boolean {
-  return view.plugin === 'browser' && view.kind === 'page' && typeof view.app === 'string' && view.app.length > 0;
+  return isBrowserView(view) && typeof view.app === 'string' && view.app.length > 0;
 }
 
 /** Resolves the effective profile ID for a Browser view:
@@ -259,7 +271,7 @@ export async function openWebApp(app: WebApp, profileOverride?: string | null): 
     const layout = machines[m]?.layout;
     if (!layout) continue;
     for (const ws of layout.workspaces) {
-      for (const entry of L.pluginViews(ws, 'browser', 'page')) {
+      for (const entry of L.pluginViews(ws, BROWSER_PLUGIN, BROWSER_VIEW)) {
         if (entry.view.app === app.id && effectiveProfileId(entry.view, apps) === targetProfile) {
           actions.focusPane(m, entry.key);
           return entry.key;
@@ -269,7 +281,7 @@ export async function openWebApp(app: WebApp, profileOverride?: string | null): 
   }
 
   if (!currentM) return undefined;
-  const fields: { plugin: string; kind: string } & Record<string, unknown> = { plugin: 'browser', kind: 'page', app: app.id };
+  const fields: { plugin: string; kind: string } & Record<string, unknown> = { plugin: BROWSER_PLUGIN, kind: BROWSER_VIEW, app: app.id };
   if (targetProfile) fields.profile = targetProfile;
   else if (app.profile) fields.profile = '';
   return actions.openView(currentM, fields, { tab: true });
@@ -293,7 +305,7 @@ export function findOpenTabsForProfile(profileId: string): OpenProfileTab[] {
     const layout = mt.layout;
     if (!layout) continue;
     for (const ws of layout.workspaces) {
-      for (const entry of L.pluginViews(ws, 'browser', 'page')) {
+      for (const entry of L.pluginViews(ws, BROWSER_PLUGIN, BROWSER_VIEW)) {
         if (effectiveProfileId(entry.view, apps) !== profileId) continue;
         const app = typeof entry.view.app === 'string' ? resolveApp(entry.view.app, apps) : undefined;
         const liveTitle = nav[frameKey(m, entry.view.id)]?.title;

@@ -371,9 +371,9 @@ export class Registry {
     const cred = this.credentials.resolve(e.id, e.baseUrl, legacyBaseUrl(e));
     if (cred.status === 'mismatch') {
       this.#log(`ai providers: refusing credential for ${e.id}: endpoint does not match bound baseUrl`);
-      throw new ProviderFail('auth_required', 503, { provider: e.id, message: 'credential bound to another endpoint' });
+      throw new ProviderFail('auth_required', 503, { id: e.id }, { message: 'credential bound to another endpoint' });
     }
-    if (needsKey(e) && cred.status !== 'ok') throw new ProviderFail('auth_required', 503, { provider: e.id });
+    if (needsKey(e) && cred.status !== 'ok') throw new ProviderFail('auth_required', 503, { id: e.id });
     return cred.status === 'ok' ? cred.apiKey : '';
   }
 
@@ -383,8 +383,8 @@ export class Registry {
 
   #apiEntry(id: string): ApiEntry {
     const e = this.get(id);
-    if (!e || !isApiEntry(e)) throw new ProviderFail('provider_missing', 400, { provider: id });
-    if (!e.enabled) throw new ProviderFail('provider_disabled', 503, { provider: id });
+    if (!e || !isApiEntry(e)) throw new ProviderFail('provider_missing', 400, { id });
+    if (!e.enabled) throw new ProviderFail('provider_disabled', 503, { id });
     this.#resolveKey(e);
     return e;
   }

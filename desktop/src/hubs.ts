@@ -513,7 +513,11 @@ export function removeHubPartitionDir(userDataDir: string, hubId: string): boole
 export interface SshPairCommandResult {
   readonly code: number | null;
   readonly stdout: string;
+  /** What ssh and the remote command wrote, as they wrote it. */
   readonly stderr: string;
+  /** Why the shell ended it, when it did: ssh did not start (spawn) or did
+   * not finish in time (timeout). */
+  readonly failure?: 'spawn' | 'timeout';
 }
 
 export type SshPairRunner = (opts: {
@@ -554,20 +558,19 @@ export function runSystemSshPair(opts: Parameters<SshPairRunner>[0]): Promise<Ss
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    const finish = (code: number | null) => {
+    const finish = (code: number | null, failure?: SshPairCommandResult['failure']) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolveResult({ code, stdout: stdout.trim(), stderr: stderr.trim() });
+      resolveResult({ code, stdout: stdout.trim(), stderr: stderr.trim(), ...(failure ? { failure } : {}) });
     };
     const timer = setTimeout(() => {
-      stderr = (stderr + '\nssh pair timed out').slice(-MAX_PAIR_STDERR);
       try {
         proc.kill('SIGKILL');
       } catch {
         // ignore
       }
-      finish(124);
+      finish(124, 'timeout');
     }, timeoutMs);
     (timer as { unref?: () => void }).unref?.();
 
@@ -577,10 +580,7 @@ export function runSystemSshPair(opts: Parameters<SshPairRunner>[0]): Promise<Ss
     proc.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
       stderr = (stderr + chunk).slice(-MAX_PAIR_STDERR);
     });
-    proc.once('error', (err) => {
-      stderr = (stderr + (stderr ? '\n' : '') + err.message).slice(-MAX_PAIR_STDERR);
-      finish(1);
-    });
+    proc.once('error', () => finish(1, 'spawn'));
     proc.once('close', (code) => finish(code));
     try {
       proc.stdin?.end(opts.stdinJson);
@@ -619,10 +619,11 @@ export function formatRemoteAgentNotification(
 ): FormattedRemoteAgentNotification | undefined {
   const status = typeof ev.data.agent_status === 'string' ? ev.data.agent_status : '';
   if (status !== 'blocked' && status !== 'done') return undefined;
+  // Empty when the event names no agent: formatTitle says it in the user's language.
   const who =
     (typeof ev.data.display_agent === 'string' && ev.data.display_agent.trim()) ||
     (typeof ev.data.agent === 'string' && ev.data.agent.trim()) ||
-    'agent';
+    '';
   const eventTitle = typeof ev.data.title === 'string' ? ev.data.title.trim() : '';
   const terminal = typeof ev.data.terminal === 'string' ? ev.data.terminal.trim() : '';
   const chat = typeof ev.data.chat === 'string' ? ev.data.chat.trim() : '';
@@ -1234,6 +1235,10 @@ export class RemoteHubManager implements RemoteSessionProvider {
       stdinJson: JSON.stringify({ pubkey: deviceIdentity.publicKeyHex, name: deviceName, deviceClass: 'desktop' }) + '\n',
     });
 
+    // The shell's own failures say their code; stderr stays ssh's.
+    if (res.failure === 'timeout') return { ok: false, error: 'timeout', message: 'ssh pair timed out', stderr: res.stderr || undefined };
+    if (res.failure === 'spawn')
+      return { ok: false, error: 'ssh_unavailable', message: 'ssh did not start', stderr: res.stderr || undefined };
     if (res.code !== 0) {
       // Detect when remote authorized_keys forced `command="<slug> dial",restrict`.
       const combined = `${res.stderr}\n${res.stdout}`;
@@ -1247,19 +1252,20 @@ export class RemoteHubManager implements RemoteSessionProvider {
       }
       let errCode = 'pair_failed';
       let errMessage = res.stderr || `SSH pairing failed (exit ${res.code ?? 'unknown'})`;
+      // The remote command's failure as its JSON says it: its code, not
+      // its English shown as ssh's output.
+      let stderr: string | undefined = res.stderr || undefined;
       try {
         const parsedErr = JSON.parse(res.stderr) as { error?: unknown; message?: unknown };
-        if (typeof parsedErr.error === 'string') errCode = parsedErr.error;
+        if (typeof parsedErr.error === 'string') {
+          errCode = parsedErr.error;
+          stderr = undefined;
+        }
         if (typeof parsedErr.message === 'string') errMessage = parsedErr.message;
       } catch {
         // plain ssh stderr text
       }
-      return {
-        ok: false,
-        error: errCode,
-        message: errMessage,
-        stderr: res.stderr || undefined,
-      };
+      return { ok: false, error: errCode, message: errMessage, ...(stderr ? { stderr } : {}) };
     }
 
     let reply: { hubId?: unknown; pubkey?: unknown; device?: { id?: unknown } };

@@ -15,6 +15,8 @@ import { useStore } from './state/store';
 import { terms } from './state/terms';
 import * as L from './term/layout';
 import { confirmUnsaved } from './unsaved';
+import { PREVIEW_CYCLE_COMMAND } from './components/terminalPreview/cycle';
+import { BrowserCommand } from './plugins/browser/view';
 
 /** Client-side route served by index.html for a standalone tab window. */
 export const DETACHED_TAB_PATH = '/window/tab';
@@ -44,8 +46,10 @@ export const DETACHED_ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
   'find.open',
   'find.next',
   'find.previous',
-  'browser.reload',
-  'browser.focusAddress',
+  // The focused terminal's agent preview curtain, which detached windows draw too.
+  PREVIEW_CYCLE_COMMAND,
+  BrowserCommand.Reload,
+  BrowserCommand.FocusAddress,
   'view.zoomIn',
   'view.zoomOut',
   'view.zoomReset',

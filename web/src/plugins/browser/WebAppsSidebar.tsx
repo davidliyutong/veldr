@@ -11,6 +11,7 @@ import { storage } from '../../brand';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { hostCaps } from '../../host';
+import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { loadWebApps, openWebApp, resolveProfile, saveWebApps, useWebApps, WEBAPPS_PAGE, WEBAPPS_VERSION, type WebApp } from './webApps';
@@ -69,9 +70,7 @@ export function WebAppsSidebar() {
         profiles: latest.profiles,
       });
     } catch (e) {
-      useStore
-        .getState()
-        .toast(t('browser.webApps.saveFailed', { error: e instanceof Error ? e.message : String(e) }), undefined, undefined, 'error');
+      useStore.getState().toast(t('browser.webApps.saveFailed', { error: errorText(e) }), undefined, undefined, 'error');
     }
   };
 

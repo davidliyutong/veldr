@@ -1,5 +1,6 @@
 // The hub's terminal protocol (/api/v1/term): JSON text messages with a "t"
 // field and binary frames [stream u32 LE][kind u8][payload].
+import { ApiError } from '../lib/api';
 
 /** Output to the client, input from it. */
 export const FRAME_DATA = 0;
@@ -37,13 +38,15 @@ export function frameGrid(frame: Frame): { cols: number; rows: number } | null {
   return { cols: p[0] | (p[1] << 8), rows: p[2] | (p[3] << 8) };
 }
 
-/** A failed call: the hub's error kind (not_found, forbidden, refused, unavailable, ...). */
-export class TermError extends Error {
+/** A failed call: the hub's error kind (not_found, forbidden, refused,
+ * unavailable, ...), which is its code as errorText reads it. */
+export class TermError extends ApiError {
   constructor(
     readonly kind: string,
     message = '',
   ) {
-    super(message || kind);
+    super(kind, message || kind);
+    this.name = 'TermError';
   }
 }
 

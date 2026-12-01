@@ -14,6 +14,7 @@ import {
   addAuthenticator,
   openSessionWithUnlock,
   vaultApi,
+  VaultCode,
   VaultError,
   type DesktopProof,
   type Proof,
@@ -195,7 +196,7 @@ export async function prove(purpose: ProofPurpose): Promise<Proof | null> {
   const ch = await vaultApi.proof(purpose);
   if (ch.desktop && verifyUser()) return desktopMac(ch.nonce);
   if (browserCan() && ch.credentials.length) return webauthnGet(ch, ch.credentials);
-  throw new VaultError('vault_proof');
+  throw new VaultError(VaultCode.Proof);
 }
 
 // ---- unlocking a locked vault ----
@@ -356,7 +357,7 @@ export async function withFresh<T>(o: {
   try {
     return await sent(undefined);
   } catch (e) {
-    if (!(e instanceof VaultError && e.code === 'vault_proof')) throw e;
+    if (!(e instanceof VaultError && e.code === VaultCode.Proof)) throw e;
     const f = await make();
     if (f === null) return { done: false, reason: 'cancelled' };
     if (f === 'passphrase') return { done: false, reason: 'passphrase' };

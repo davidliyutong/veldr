@@ -34,7 +34,7 @@ Non-goals: injecting the vault into every terminal (every program would get ever
 
 ### Hub (`backend/features/vault`: `vault.ts`, `gate.ts`, `hub.ts`)
 
-The plugin `vault` (`plugins.vault.enabled`) opens the store at first use; a file that does not open answers `503` with its code and is tried again at the next use. Routes: [reference](../reference.md#variable-vault). Every route that changes something is refused below `operate` and audited, never with values or passphrases.
+The plugin `vault` (`plugins.vault.enabled`) opens the store at first use; a file that does not open answers `503` with its code and is tried again at the next use. Routes: [reference](../reference.md#variable-vault). A failure of a code several things share (`not_found`, `exists`, `full`, `busy`) says in `subject` what it is about (`group`, `preset`, `workspace_link`, `authenticator`, `exemption`, `request`, `file`), which the UI shows the text of. Every route that changes something is refused below `operate` and audited, never with values or passphrases.
 
 #### The gate
 

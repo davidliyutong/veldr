@@ -1,10 +1,57 @@
 // File helpers: URLs for previews and uploads into a machine.
+import { answer, ApiError, ClientCode, failureCode, failureDetail, request, type AnswerBody } from './api';
 import { viaDesktop } from './transport';
+
+/** Codes of the file routes' failures the UI tells apart
+ * (backend/features/files/hub.ts). */
+export const FileCode = {
+  /** A file's route named a folder. */
+  IsDir: 'is_dir',
+  /** A folder's listing named a file. */
+  NotDir: 'not_dir',
+  NotFound: 'not_found',
+  /** The machine's system refused (permission denied). */
+  Denied: 'denied',
+} as const;
 
 /** URL showing a file of machine m (ranges, for media). Saving one goes
  * through download.ts startDownload, which the downloads panel follows. */
 export function fileUrl(m: string, path: string): string {
   return `/api/m/${encodeURIComponent(m)}/file?${new URLSearchParams({ path })}`;
+}
+
+/** The first n bytes of a file of machine m (fewer when it is shorter),
+ * asked for as a range so that a large file is not sent whole and read no
+ * further than n bytes should the answer hold more; undefined when the file
+ * cannot be read. */
+export async function readFileHead(m: string, path: string, n: number, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+  let r: Response;
+  try {
+    r = await fetch(fileUrl(m, path), { headers: { Range: `bytes=0-${n - 1}` }, cache: 'no-store', signal });
+  } catch {
+    return undefined;
+  }
+  const reader = r.body?.getReader();
+  if (r.status !== 200 && r.status !== 206) {
+    void reader?.cancel().catch(() => {});
+    return undefined;
+  }
+  const head = new Uint8Array(n);
+  let got = 0;
+  try {
+    while (reader && got < n) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.length, n - got);
+      head.set(value.subarray(0, take), got);
+      got += take;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    void reader?.cancel().catch(() => {});
+  }
+  return head.subarray(0, got);
 }
 
 /** URL saving paths of machine m: one file as itself, a directory or
@@ -24,26 +71,24 @@ export interface RemoteStat {
   is_dir: boolean;
 }
 
+/** A folder's stat and entries; a failure is an ApiError with the agent's
+ * code (not_found, not_dir, denied…), which folderProblem reads. */
 export async function listDir(m: string, path: string, signal?: AbortSignal): Promise<{ dir: RemoteStat; entries: RemoteStat[] }> {
-  const r = await fetch(`/api/m/${encodeURIComponent(m)}/list?${new URLSearchParams({ path })}`, signal ? { signal } : undefined);
-  const j = await r.json();
-  // A failure's message is the machine's text, which folderProblem matches.
-  if (!r.ok) throw new Error(j.message || j.error || r.statusText);
-  return j;
+  return answer(await request(`/api/m/${encodeURIComponent(m)}/list?${new URLSearchParams({ path })}`, signal ? { signal } : undefined));
 }
 
 /** An upload ended by its signal. */
-export class UploadCancelled extends Error {
+export class UploadCancelled extends ApiError {
   constructor() {
-    super('upload cancelled');
+    super(ClientCode.Cancelled, 'upload cancelled');
     this.name = 'UploadCancelled';
   }
 }
 
 /** An upload that lost its connection to the server. */
-export class UploadDisconnected extends Error {
+export class UploadDisconnected extends ApiError {
   constructor() {
-    super('connection lost');
+    super(ClientCode.Disconnected, 'connection lost');
     this.name = 'UploadDisconnected';
   }
 }
@@ -66,17 +111,18 @@ export function uploadFile(m: string, name: string, body: Blob, dir?: string, op
   return sendBody(`/api/m/${encodeURIComponent(m)}/upload?${q}`, body, opts) as Promise<RemoteStat>;
 }
 
-type SendOptions = UploadOptions & { failure?(status: number, answer: { error?: string; message?: string }): Error };
+type SendOptions = UploadOptions & { failure?(status: number, answer: AnswerBody): Error };
 
-/** The error of a failed answer. */
-function failed(status: number, statusText: string, j: { error?: string; message?: string }, opts: SendOptions): Error {
+/** The error of a failed answer: failure's, by default an ApiError with
+ * the answer's code (http_NNN without one). */
+function failed(status: number, j: AnswerBody, opts: SendOptions): Error {
   if (opts.failure) return opts.failure(status, j);
-  return new Error(j.message || j.error || statusText || `HTTP ${status}`);
+  return new ApiError(failureCode({ status }, j), typeof j.message === 'string' ? j.message : '', status, failureDetail(j));
 }
 
 /** POSTs body to url with the progress and cancelling of uploadFile, and
  * resolves with the JSON answer. A failure rejects with failure(status,
- * answer), by default an Error with the answer's message. In a browser it is
+ * answer), by default an ApiError (failed). In a browser it is
  * an XMLHttpRequest: only it reports how much of a request body is sent.
  * The desktop app's shell gets an XMLHttpRequest's body whole, without
  * progress, so there it is a fetch with the body streamed: what the shell
@@ -97,14 +143,14 @@ function xhrBody(url: string, body: Blob, opts: SendOptions): Promise<unknown> {
     xhr.upload.onload = () => opts.onSent?.();
     xhr.onload = () => {
       done();
-      let j: { error?: string; message?: string } = {};
+      let j: AnswerBody = {};
       try {
         j = JSON.parse(xhr.responseText);
       } catch {
         /* not JSON: the status says it */
       }
       if (xhr.status >= 200 && xhr.status < 300) resolve(j);
-      else reject(failed(xhr.status, xhr.statusText, j, opts));
+      else reject(failed(xhr.status, j, opts));
     };
     xhr.onerror = () => {
       done();
@@ -146,7 +192,7 @@ async function streamBody(url: string, body: Blob, opts: SendOptions): Promise<u
   } catch {
     throw opts.signal?.aborted ? new UploadCancelled() : new UploadDisconnected();
   }
-  let j: { error?: string; message?: string } = {};
+  let j: AnswerBody = {};
   try {
     j = await res.json();
   } catch {
@@ -154,7 +200,7 @@ async function streamBody(url: string, body: Blob, opts: SendOptions): Promise<u
     /* not JSON: the status says it */
   }
   if (res.ok) return j;
-  throw failed(res.status, res.statusText, j, opts);
+  throw failed(res.status, j, opts);
 }
 
 /** The name a pasted or dropped file is uploaded under: clipboard images

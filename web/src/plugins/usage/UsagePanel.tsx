@@ -13,6 +13,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../../state/store';
 import { setSetting, useSettings } from '../../settings';
 import { t } from '../../i18n';
+import { codeText } from '../../lib/api';
 import { usePluginOn } from '../registry';
 import {
   type Metric,
@@ -254,7 +255,7 @@ function Meta({ now }: { now: number }) {
   const refresh = async () => {
     setError(undefined);
     const err = await refreshNow();
-    if (err) setError(t('usage.refreshFailed', { code: err }));
+    if (err) setError(t('usage.refreshFailed', { error: codeText(err) }));
     void fetchCost();
   };
   return (
@@ -921,7 +922,7 @@ function Spend() {
           ))}
         </div>
       </div>
-      {costError && <div className="callout error">{t('usage.cost.failed', { code: costError })}</div>}
+      {costError && <div className="callout error">{t('usage.cost.failed', { error: codeText(costError) })}</div>}
       {!cost && costLoading && <div className="muted usage-loading">{t('usage.cost.loading')}</div>}
       {cost &&
         (() => {
@@ -1256,7 +1257,7 @@ function DeepseekKey() {
   const save = async (value: string) => {
     setMsg(undefined);
     const err = await setDeepseekKey(target, value);
-    setMsg(err ? t('usage.deepseek.failed', { code: err }) : value ? t('usage.deepseek.saved') : t('usage.deepseek.removed'));
+    setMsg(err ? t('usage.deepseek.failed', { error: codeText(err) }) : value ? t('usage.deepseek.saved') : t('usage.deepseek.removed'));
     if (!err) setKey('');
   };
   return (

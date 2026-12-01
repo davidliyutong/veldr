@@ -1,7 +1,7 @@
 // The Git plugin's requests to the hub (backend/features/git): reads are
 // GETs with their parameters in the query, changes POSTs with a JSON body.
 // The types are those of the machine side (backend/features/git/protocol.ts).
-import { answer, failureOf, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
+import { answer, ApiError, failureOf, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
 
 export interface RepoInfo {
   root: string;
@@ -176,10 +176,11 @@ export interface Watch {
   config?: string;
 }
 
-/** A failure with the code the hub or the machine gave. */
-export class GitError extends PluginError {
-  constructor(code: string, message: string) {
-    super(code, message);
+/** A failure with the code the hub or the machine gave, and what git said
+ * (detail). */
+export class GitError extends ApiError {
+  constructor(code: string, message: string, detail?: string) {
+    super(code, message, 0, detail);
     this.name = 'GitError';
   }
 }
@@ -198,20 +199,17 @@ export function unknownAction(e: unknown): boolean {
   if (!(e instanceof GitError)) return false;
   if (e.code === 'bad_params') return /unknown action/i.test(e.message);
   if (e.code === 'not_found') return /no route/i.test(e.message);
-  return e.code === 'unknown_action' || e.code === 'http_404' || e.code === 'http_405';
+  return e.code === 'unknown_action' || e.code === httpCode(404) || e.code === httpCode(405);
 }
 
-/** A failure as the user reads it: the code's text, with what git said. */
-export const errorText = makeErrorText(GitError, 'git.error', {
-  detail: (e, text) => {
-    const detail = e.code === 'git_failed' || e.code === 'conflicts' ? e.message.replace(/^[a-z_]+: /, '') : '';
-    return detail ? `${text} ${detail}` : text;
-  },
-});
+/** A failure as the user reads it: the code's text, with what git said
+ * (the failure's detail: a refusal, the conflicts, a sign-in it could not
+ * do). */
+export const errorText = makeErrorText(GitError, 'git.error');
 
 const base = (m: string) => `/api/m/${encodeURIComponent(m)}/p/git`;
 
-const failure = failureOf((code, message) => new GitError(code, message));
+const failure = failureOf((code, message, _status, detail) => new GitError(code, message, detail));
 
 /** Whether e is a fetch AbortError from a cancelled request. */
 export const isAbortError = (e: unknown): boolean => e instanceof Error && e.name === 'AbortError';
@@ -274,12 +272,12 @@ async function get<T>(m: string, action: string, q: Query, signal?: AbortSignal)
     if (Array.isArray(v)) for (const x of v) p.append(k, x);
     else p.set(k, v === true ? '1' : String(v));
   }
-  return answer<T>(await fetch(`${base(m)}/${action}?${p}`, signal ? { cache: 'no-store', signal } : { cache: 'no-store' }), failure);
+  return answer<T>(await request(`${base(m)}/${action}?${p}`, signal ? { cache: 'no-store', signal } : { cache: 'no-store' }), failure);
 }
 
 async function post<T = { output?: string }>(m: string, action: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const init = jsonInit('POST', body);
-  return answer<T>(await fetch(`${base(m)}/${action}`, signal ? { ...init, cache: 'no-store', signal } : init), failure);
+  return answer<T>(await request(`${base(m)}/${action}`, signal ? { ...init, cache: 'no-store', signal } : init), failure);
 }
 
 /** Where a blob comes from: the working tree, the index, HEAD or a

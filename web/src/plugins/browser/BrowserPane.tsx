@@ -69,6 +69,8 @@ import {
   WEBAPPS_PAGE,
   type WebProfile,
 } from './webApps';
+import { FORWARDS_PANEL } from './view';
+import { ClientCode } from '../../lib/api';
 
 type Status =
   | { s: 'start' }
@@ -216,7 +218,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
         },
         (e) => {
           if (dead) return;
-          const code = e instanceof BrowserError ? e.code : 'network';
+          const code = e instanceof BrowserError ? e.code : ClientCode.Network;
           fail({ s: 'error', code, text: errorText(e, label, port) });
         },
       );
@@ -904,7 +906,7 @@ function PortsPopover({
           data-testid="browser-manage-forwards"
           onClick={() => {
             close();
-            useStore.getState().setPanel('browser.forwards');
+            useStore.getState().setPanel(FORWARDS_PANEL);
           }}
         >
           <Network />

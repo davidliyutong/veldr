@@ -193,6 +193,40 @@ function scanGuiProtocol(root: string): { viewerCommands: string[]; viewerComman
   };
 }
 
+/** Every .ts source under absPath but tests and their data, the machine
+ * side's included. */
+function collectAllTsFiles(absPath: string): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(absPath)) {
+    if (name === 'node_modules' || name === 'testdata') continue;
+    const child = join(absPath, name);
+    if (statSync(child).isDirectory()) out.push(...collectAllTsFiles(child));
+    else if (name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'testing.ts') out.push(child);
+  }
+  return out;
+}
+
+/** The literal values of the members of exported constant objects
+ * (`export const Code = { Offline: 'offline' }`), by object and member
+ * name; objects of one name in several modules give each value. */
+function codeConstants(sources: readonly string[]): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const src of sources) {
+    for (const obj of src.matchAll(/\bexport\s+const\s+(\w+)\s*=\s*\{([\s\S]*?)\n\}/g)) {
+      for (const m of obj[2]!.matchAll(/\b(\w+):\s*'([a-z][a-z0-9_]*)'/g)) {
+        const k = `${obj[1]}.${m[1]}`;
+        out.set(k, (out.get(k) ?? new Set()).add(m[2]!));
+      }
+    }
+  }
+  return out;
+}
+
+/** The codes the hub's failures carry: what its routes and protocols
+ * answer with, and what a machine's agent refuses with, which the hub
+ * relays (kernel/agent.ts agentFail). A machine-side module counts its
+ * Fails only; the hub's its answers' error and code fields too. The web
+ * UI has a text for each (web/src/__tests__/api.test.ts). */
 function scanBackendErrorCodes(root: string): string[] {
   const out = new Set<string>([
     'proto_mismatch',
@@ -206,22 +240,29 @@ function scanBackendErrorCodes(root: string): string[] {
     'device_class_denied',
     'hub_not_running',
   ]);
-  const patterns = [
-    /\bnew\s+Fail\(\s*'([a-z][a-z0-9_]*)'/g,
+  // Fail and its subclasses (ProviderFail, EngineFail, ConfigFail…).
+  const fails = [/\bnew\s+\w*Fail\(\s*'([a-z][a-z0-9_]*)'/g];
+  const answers = [
     /\bnew\s+VaultError\(\s*'([a-z][a-z0-9_]*)'/g,
     /\bnew\s+OpenError\(\s*'([a-z][a-z0-9_]*)'/g,
     /\berror:\s*'([a-z][a-z0-9_]*)'/g,
     /\bcode:\s*'([a-z][a-z0-9_]*)'/g,
   ];
-  for (const rel of ['backend/kernel', 'backend/features']) {
-    for (const abs of collectBackendTsFiles(join(root, rel))) {
-      // Skip UI-side-only modules since UI routes are outside the backend API contract.
-      const norm = abs.replaceAll('\\', '/');
-      if (norm.includes('/kernel/ui/') || norm.includes('/kernel/webapps/') || norm.includes('/kernel/config/ui/')) continue;
-      const src = stripComments(readFileSync(abs, 'utf8'));
-      for (const re of patterns) {
-        for (const m of src.matchAll(re)) out.add(m[1]!);
-      }
+  const files = ['backend/kernel', 'backend/features', 'backend/machine', 'backend/shared', 'backend/hosts']
+    .flatMap((rel) => collectAllTsFiles(join(root, rel)))
+    .sort()
+    .map((abs) => ({ norm: abs.replaceAll('\\', '/'), src: stripComments(readFileSync(abs, 'utf8')) }))
+    // UI-side-only modules: UI routes are outside the backend API contract.
+    .filter(({ norm }) => !norm.includes('/kernel/ui/') && !norm.includes('/kernel/webapps/') && !norm.includes('/kernel/config/ui/'));
+  const constants = codeConstants(files.map((f) => f.src));
+  for (const { norm, src } of files) {
+    const hubSide = (norm.includes('/backend/kernel/') || norm.includes('/backend/features/')) && !/\/machine(\/|\.ts$)/.test(norm);
+    for (const re of hubSide ? [...fails, ...answers] : fails) {
+      for (const m of src.matchAll(re)) out.add(m[1]!);
+    }
+    // A Fail whose code is a constant's member (Code.Offline, chat.Code.SdkUnavailable).
+    for (const m of src.matchAll(/\bnew\s+\w*Fail\(\s*(?:\w+\.)?(\w+\.\w+)\b/g)) {
+      for (const v of constants.get(m[1]!) ?? []) out.add(v);
     }
   }
   return [...out].sort();

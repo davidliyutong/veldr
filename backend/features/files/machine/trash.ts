@@ -44,7 +44,7 @@ export function trash(p: string, home: string, o: { platform?: string; dataHome?
     const top = mountTop(rp);
     return trashFreedesktop(mountTrash(top, process.getuid!()), top, rp, now);
   } catch (e) {
-    throw new Fail('trash_unavailable', 409, `no trash for ${p}: ${(e as Error).message}`);
+    throw new Fail('trash_unavailable', 409, `no trash for ${p}: ${(e as Error).message}`, { detail: (e as Error).message });
   }
 }
 

@@ -2,7 +2,7 @@
 // to our local bundled assets BEFORE dynamically importing @excalidraw/excalidraw,
 // ensuring zero external CDN requests offline/in desktop and keeping vendor code
 // in its own chunk (no bloated vendor source maps in the embedded hub binary).
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useCallback, useRef } from 'react';
 import type { ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawProps } from '@excalidraw/excalidraw/types';
 import type { ThemeKind } from '../../appearance';
 import { locale, t } from '../../i18n';
@@ -41,8 +41,17 @@ export function ExcalidrawCanvas({ boardKey, initialData, theme, readOnly, onSce
     files: (initialData.files ?? {}) as ExcalidrawInitialDataState['files'],
   };
 
-  const handleApi = (api: ExcalidrawImperativeAPI) => {
-    onApiReady?.({
+  // Excalidraw is a React.memo comparing its props (but initialData and
+  // UIOptions) by identity, and its editor calls onChange from
+  // componentDidUpdate on every update. A callback of a new identity on each
+  // render would update the editor whenever the pane renders, whose onChange
+  // sets the pane's state and renders it again: a loop (React error #185).
+  // The callbacks it gets keep their identity and call the latest props.
+  const latest = useRef({ onSceneChange, onApiReady });
+  latest.current = { onSceneChange, onApiReady };
+
+  const handleApi = useCallback((api: ExcalidrawImperativeAPI) => {
+    latest.current.onApiReady?.({
       updateScene: (scene) => {
         api.updateScene(scene as Parameters<ExcalidrawImperativeAPI['updateScene']>[0]);
       },
@@ -50,11 +59,11 @@ export function ExcalidrawCanvas({ boardKey, initialData, theme, readOnly, onSce
         if (files.length > 0) api.addFiles(files as Parameters<ExcalidrawImperativeAPI['addFiles']>[0]);
       },
     });
-  };
+  }, []);
 
-  const handleChange: NonNullable<ExcalidrawProps['onChange']> = (elements, appState, files) => {
-    onSceneChange(elements, appState as unknown as Record<string, unknown>, files as unknown as Record<string, unknown>);
-  };
+  const handleChange = useCallback<NonNullable<ExcalidrawProps['onChange']>>((elements, appState, files) => {
+    latest.current.onSceneChange(elements, appState as unknown as Record<string, unknown>, files as unknown as Record<string, unknown>);
+  }, []);
 
   return (
     <div className="whiteboard-excalidraw" data-board-key={boardKey}>

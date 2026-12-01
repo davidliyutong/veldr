@@ -128,7 +128,7 @@ function makeTestHub(
     return { status: r.status, raw: json, isError: Boolean(json.result?.isError), body: parsed };
   };
 
-  return { hub, feature, service: feature.service()!, settings, req, mcp, activations };
+  return { hub, feature, service: feature.service()!, settings, req, mcp, activations, configRepoDir };
 }
 
 describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
@@ -709,6 +709,22 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     const asDesktop = { client: 'desktop' as const, principal: DESKTOP_PRINCIPAL };
     expect((await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', id: 1, method: 'unknown/method' }, asDesktop))?.error?.code).toBe(-32601);
     expect(await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', method: 'notifications/initialized' }, asDesktop)).toBeNull();
+  });
+
+  test("tells only an administrator where the managed config repository is, on the hub's own machine", async () => {
+    type ConfigBody = { repository: { node: string | null; path: string } | null };
+    const admin = makeTestHub();
+    const r = await admin.req('/api/p/collab/config');
+    expect(r.status).toBe(200);
+    expect(((await r.json()) as ConfigBody).repository).toEqual({ node: 'local', path: admin.configRepoDir });
+    const page = await admin.req('/api/p/collab/config', {}, { desktop: false });
+    expect(((await page.json()) as ConfigBody).repository).toEqual({ node: 'local', path: admin.configRepoDir });
+
+    // An operator, from a page of no administrator's, learns nothing of the hub's state directory.
+    const operator = makeTestHub({ access: new Access([{ subject: '*', tag: '*', level: 'operate' }]) });
+    const denied = await operator.req('/api/p/collab/config', {}, { desktop: false });
+    expect(denied.status).toBe(200);
+    expect(((await denied.json()) as ConfigBody).repository).toBeNull();
   });
 
   test('buildCollabTerminalBridge skips hidden terminals and strictly passes lines: 0 to herdr-core; viewers cannot mutate collab routes', async () => {

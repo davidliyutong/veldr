@@ -7,7 +7,17 @@
 // top or bottom edge of the sidebar's list, the pointer scrolls it, so a
 // workspace or machine out of view can be reached.
 
+import { errorText } from './lib/api';
 import { useStore } from './state/store';
+
+/** The body's classes while a drag lasts (styles/base.css): a resize of
+ * columns (col-resize cursor) or of rows (row-resize), or a drag of an item;
+ * no text is selected and no iframe takes the pointer meanwhile. */
+export const DragClass = {
+  Resizing: 'resizing',
+  ResizingRow: 'resizing-row',
+  Dragging: 'dragging',
+} as const;
 
 export interface Box {
   left: number;
@@ -122,7 +132,7 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     if (e.pointerId !== ev.pointerId) return;
     if (!ghost) {
       if (!dragBegins(ev, e)) return;
-      document.body.classList.add('dragging');
+      document.body.classList.add(DragClass.Dragging);
       ghost = document.createElement('div');
       ghost.className = 'drag-ghost';
       ghost.textContent = ops.label;
@@ -163,13 +173,13 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     ops.end?.(commit && !!target);
     ghost.remove();
     marker?.remove();
-    document.body.classList.remove('dragging');
+    document.body.classList.remove(DragClass.Dragging);
     // The click that follows pointerup must not count as a click on the source.
     window.addEventListener('click', swallow, true);
     setTimeout(() => window.removeEventListener('click', swallow, true), 0);
     if (commit && target)
       ops.drop(target).catch((e) => {
-        const error = String(e?.message ?? e);
+        const error = errorText(e);
         useStore.getState().toast(ops.failed ? ops.failed(error) : error, undefined, undefined, 'error');
       });
   };

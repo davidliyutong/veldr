@@ -14,6 +14,7 @@ import {
   PANEL_VIEW,
   useActivePlugins,
   usePluginList,
+  useViewsOf,
 } from '../plugins/registry';
 import type { PluginDef } from '../plugins/api';
 import { t } from '../i18n';
@@ -91,7 +92,8 @@ interface TitleProps {
 export function ViewTitle(p: TitleProps & { view: L.PluginView }) {
   usePluginList((s) => s.list);
   const { def, on } = paneView(p.view.plugin, p.view.kind);
-  const className = `${p.className} ${def?.preview?.(p.m, p.view) ? 'is-preview' : ''}`;
+  const preview = useViewsOf(() => !!paneView(p.view.plugin, p.view.kind).def?.preview?.(p.m, p.view));
+  const className = `${p.className} ${preview ? 'is-preview' : ''}`;
   const use = on ? def?.useGone : undefined;
   // A component of its own for the hook, which only an active plugin has.
   if (use) return <GoneTitle key={`${p.view.plugin}:${p.view.kind}`} {...p} className={className} useGone={() => use(p.m, p.view)} />;
@@ -160,16 +162,19 @@ function GoneTitle(p: Omit<TitleProps, 'm'> & { useGone(): string | undefined })
   );
 }
 
-/** The icon of a pane that is not a terminal: VS Code, a preview, or its plugin's. */
+/** The icon of a pane that is not a terminal: VS Code, a preview, or its
+ * plugin's (kept current as the plugin's state changes: a chat's agent). */
 export function LeafIcon({ m, leaf, className }: { m: string; leaf: L.Leaf; className?: string }) {
-  if (L.isCodeLeaf(leaf)) return <CodeIcon className={className} />;
-  if (L.isPluginLeaf(leaf)) {
-    const v = leaf.view;
-    const def = paneView(v.plugin, v.kind).def;
-    const Icon = (v.kind === PANEL_VIEW ? findPanel(v.plugin, v.panel)?.icon : undefined) ?? def?.iconFor?.(m, v) ?? def?.icon ?? Puzzle;
-    return <Icon className={className} />;
-  }
-  return <Eye className={className} />;
+  const Icon = useViewsOf(() => leafIcon(m, leaf));
+  return <Icon className={className} />;
+}
+
+function leafIcon(m: string, leaf: L.Leaf) {
+  if (L.isCodeLeaf(leaf)) return CodeIcon;
+  if (!L.isPluginLeaf(leaf)) return Eye;
+  const v = leaf.view;
+  const def = paneView(v.plugin, v.kind).def;
+  return (v.kind === PANEL_VIEW ? findPanel(v.plugin, v.panel)?.icon : undefined) ?? def?.iconFor?.(m, v) ?? def?.icon ?? Puzzle;
 }
 
 /** Optional colored dot on a plugin pane's tab header (`PaneViewDef.useTabIndicator`). */

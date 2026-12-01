@@ -212,7 +212,7 @@ export function ChatSettingsExtra({ viewOnly }: PluginSettingsProps) {
                     )}
                   </div>
                   {stats.length > 0 && <div className="chat-host-stats small muted">{stats.join(' · ')}</div>}
-                  {(h.error || h.message) && <div className="error small">{[h.error, h.message].filter(Boolean).join(': ')}</div>}
+                  {h.error && <div className="error small">{reasonText(new ChatFailure(h.error, h.message ?? ''))}</div>}
                   {h.sessions.length > 0 ? (
                     <div className="chat-host-sessions" role="list">
                       {h.sessions.map((s) => {

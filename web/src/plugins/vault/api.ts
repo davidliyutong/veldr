@@ -7,8 +7,8 @@
 // and sends as X-Vault-Session; the hub ends it once unused for a while (a
 // setting), and a page that is refused asks again.
 import { create } from 'zustand';
-import { hasMessage, t } from '../../i18n';
-import { jsonBody, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
+import { hasMessage, t, type MessageKey } from '../../i18n';
+import { ApiError, failureCode, jsonBody, jsonInit, makeErrorText } from '../../lib/api';
 import { registerWorkspacePresetSaver, syncVaultWorkspacePresets, useWorkspacePresets } from '../../state/workspacePresets';
 import type { Fresh } from './proof';
 
@@ -106,47 +106,70 @@ export function processText(ps?: VaultProcess[]): string {
 
 export type Answer = 'once' | 'always' | 'deny';
 
+/** The codes of the vault's gate, which answer for what the page must do
+ * first (backend/features/vault/vault.ts). */
+export const VaultCode = {
+  /** The page's vault session ended (idle, locked, passphrase changed). */
+  Session: 'vault_session',
+  /** A session the vault's passphrase opened is needed. */
+  Passphrase: 'vault_passphrase',
+  /** An authenticator's proof or the vault's passphrase is needed. */
+  Proof: 'vault_proof',
+} as const;
+
 /** A failed call: the hub's error code. */
-export class VaultError extends PluginError {
+export class VaultError extends ApiError {
   /** The variable a failure of several is about (an import's, an export's). */
   readonly variable?: string;
-  constructor(code: string, message?: string, variable?: string) {
+  /** What a failure of a shared code (busy, full, not_found, exists) is
+   * about (backend/features/vault/crypto.ts Subject). */
+  readonly subject?: string;
+  constructor(code: string, message?: string, variable?: string, subject?: string) {
     super(code, message || code);
     this.variable = variable;
+    this.subject = subject;
   }
 }
 
-/** A failure's message in the UI's language: distinguishes overloaded hub
- * error codes (busy, full, not_found, exists) by the server's structured
- * detail so groups, presets, workspace links and file transfers get accurate
- * localized copy instead of variable/passphrase messages. */
+/** What a failure of a code several things share (busy, full, not_found,
+ * exists) is about, as its answer says (backend/features/vault/crypto.ts
+ * Subject). */
+export const VaultSubject = {
+  Group: 'group',
+  Preset: 'preset',
+  WorkspaceLink: 'workspace_link',
+  Authenticator: 'authenticator',
+  Exemption: 'exemption',
+  Request: 'request',
+  File: 'file',
+} as const;
+
+/** The texts of the shared codes by what they are about. */
+const SUBJECT_TEXTS: Readonly<Record<string, Readonly<Record<string, MessageKey>>>> = {
+  busy: { [VaultSubject.File]: 'vault.error.file_busy' },
+  full: {
+    [VaultSubject.Group]: 'vault.error.full_groups',
+    [VaultSubject.Preset]: 'vault.error.full_presets',
+    [VaultSubject.WorkspaceLink]: 'vault.error.full_links',
+  },
+  not_found: {
+    [VaultSubject.Group]: 'vault.error.group_not_found',
+    [VaultSubject.Preset]: 'vault.error.preset_not_found',
+    [VaultSubject.Authenticator]: 'vault.error.authenticator_not_found',
+    [VaultSubject.Exemption]: 'vault.error.exemption_not_found',
+    [VaultSubject.Request]: 'vault.error.request_not_found',
+  },
+  exists: { [VaultSubject.Group]: 'vault.error.group_exists', [VaultSubject.Preset]: 'vault.error.preset_exists' },
+};
+
+/** A failure's message in the UI's language: overloaded hub error codes
+ * (busy, full, not_found, exists) by what the answer says they are about,
+ * so groups, presets, workspace links and file transfers get their own
+ * text instead of the variables'. */
 export const errorText = makeErrorText(VaultError, 'vault.error', {
   special: (e) => {
-    const msg = e.message.toLowerCase();
-    if (e.code === 'busy') {
-      if (msg.includes('file')) return t('vault.error.file_busy');
-      return undefined;
-    }
-    if (e.code === 'full') {
-      if (msg.includes('group')) return t('vault.error.full_groups');
-      if (msg.includes('preset')) return t('vault.error.full_presets');
-      if (msg.includes('workspace link')) return t('vault.error.full_links');
-      return undefined;
-    }
-    if (e.code === 'not_found') {
-      if (msg.includes('group')) return t('vault.error.group_not_found');
-      if (msg.includes('preset')) return t('vault.error.preset_not_found');
-      if (msg.includes('authenticator')) return t('vault.error.authenticator_not_found');
-      if (msg.includes('exemption')) return t('vault.error.exemption_not_found');
-      if (msg.includes('request')) return t('vault.error.request_not_found');
-      return undefined;
-    }
-    if (e.code === 'exists') {
-      if (msg.includes('group')) return t('vault.error.group_exists');
-      if (msg.includes('preset')) return t('vault.error.preset_exists');
-      return undefined;
-    }
-    return undefined;
+    const k = e.subject ? SUBJECT_TEXTS[e.code]?.[e.subject] : undefined;
+    return k ? t(k) : undefined;
   },
   fallback: () => t('vault.error.failed'),
 });
@@ -168,12 +191,17 @@ async function request(method: string, path: string, body?: unknown, signal?: Ab
   const res = await fetch(base + path, signal ? { ...init, signal } : init);
   if (!res.ok) {
     const data = await jsonBody(res);
-    const code = String(data.error ?? res.status);
+    const code = failureCode(res, data);
     // The gate refused: the session ended (idle, locked, passphrase changed).
-    if (code === 'vault_session' && endOnAuthFail) endLocalSession();
+    if (code === VaultCode.Session && endOnAuthFail) endLocalSession();
     // The session a proof opened may not change what guards the vault.
-    if (code === 'vault_passphrase') useVault.setState({ sessionProof: true });
-    throw new VaultError(code, data.message, typeof data.name === 'string' ? data.name : undefined);
+    if (code === VaultCode.Passphrase) useVault.setState({ sessionProof: true });
+    throw new VaultError(
+      code,
+      typeof data.message === 'string' ? data.message : undefined,
+      typeof data.name === 'string' ? data.name : undefined,
+      typeof data.subject === 'string' ? data.subject : undefined,
+    );
   }
   return res;
 }

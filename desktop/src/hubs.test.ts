@@ -37,6 +37,8 @@ import {
   HubsStore,
   parseRevokedCloseReason,
   RemoteHubManager,
+  runSystemSshPair,
+  type SshPairCommandResult,
 } from './hubs';
 import { channels } from './bridge';
 import { createIpcRouter, type IpcEventLike, type IpcWebContentsLike } from './ipcContract';
@@ -645,6 +647,49 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
 // ---------------------------------------------------------------------------
 // 5. Ownership-driven HTTP & WS dispatch + origin isolation + upgrade/revoked
 // ---------------------------------------------------------------------------
+test('SSH pairing says its own failures by code, leaving stderr to ssh and the remote command', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-pair-'));
+  try {
+    // ssh that is not there: spawn, nothing of Node's words in stderr.
+    const missing = await runSystemSshPair({ target: 'dev@lab', stdinJson: '{}\n', sshBin: join(dir, 'no-ssh') });
+    assert.equal(missing.failure, 'spawn');
+    assert.equal(missing.stderr, '');
+    const pair = async (res: SshPairCommandResult) => {
+      const mgr = new RemoteHubManager({
+        userDataDir: dir,
+        safeStorage: fakeSafeStorage(true),
+        appVersion: '1.0.0-test',
+        runSshPair: async () => res,
+      });
+      await mgr.start();
+      try {
+        return await mgr.pairSsh({ target: 'dev@lab' });
+      } finally {
+        mgr.dispose();
+      }
+    };
+    assert.deepEqual(await pair({ code: 124, stdout: '', stderr: 'partial', failure: 'timeout' }), {
+      ok: false,
+      error: 'timeout',
+      message: 'ssh pair timed out',
+      stderr: 'partial',
+    });
+    const spawned = await pair({ code: 1, stdout: '', stderr: '', failure: 'spawn' });
+    assert.equal(!spawned.ok && spawned.error, 'ssh_unavailable');
+    // The remote command's JSON failure: its code, and no stderr to show.
+    const json = await pair({ code: 1, stdout: '', stderr: JSON.stringify({ error: 'invalid_instance', message: 'bad instance' }) });
+    assert.equal(json.ok, false);
+    assert.equal(!json.ok && json.error, 'invalid_instance');
+    assert.equal(!json.ok && json.stderr, undefined);
+    // ssh's own words stay, under its code.
+    const ssh = await pair({ code: 255, stdout: '', stderr: 'ssh: connect to host lab port 22: Network is unreachable' });
+    assert.equal(!ssh.ok && ssh.error, 'pair_failed');
+    assert.equal(!ssh.ok && ssh.stderr, 'ssh: connect to host lab port 22: Network is unreachable');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backend routes/WS over hublink, and enforce origin/version guards', async () => {
   const remote = createMockRemoteHub('prod-hub');
   const local = makeLocalMockHub('local-hub');

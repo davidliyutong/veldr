@@ -5,7 +5,8 @@
 // lists. One request each, redirects refused, answers read within a bound;
 // keys travel in headers only and appear in no message.
 import type { ApiEntry, FetchLike, FimRequest, FimResult, ModelInfo, TextRequest, TextResult } from './types.ts';
-import { invalidResponse, ProviderFail, sanitize, unreachable, upstreamFail } from './errors.ts';
+import { sanitize } from '#shared/lib/redact.ts';
+import { invalidResponse, ProviderFail, unreachable, upstreamFail } from './errors.ts';
 
 export const ANTHROPIC_VERSION = '2023-06-01';
 /** The most of an answer read (UTF-8 bytes). */
@@ -90,7 +91,7 @@ async function readJson(res: Response, limit: number, c: Call, model?: string): 
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw invalidResponse(c.entry.id, model, sanitize(`not JSON: ${text.slice(0, 120)}`, c.key));
+    throw invalidResponse(c.entry.id, model, 'not JSON', sanitize(text.slice(0, 120), { key: c.key }));
   }
 }
 
@@ -124,7 +125,7 @@ const obj = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, u
 /** Whether a failed structured-output call should retry without json_schema. */
 function isSchemaRejected(e: unknown): boolean {
   if (!(e instanceof ProviderFail)) return false;
-  const st = e.detail.status;
+  const st = e.provider.status;
   return (e.code === 'upstream_rejected' && (st === 400 || st === 422)) || (e.code === 'upstream_error' && st === 501);
 }
 
@@ -313,7 +314,7 @@ async function chat(c: Call, req: TextRequest): Promise<TextResult> {
 /** The code between a prefix and a suffix, from an entry with a FIM style. */
 export async function fim(c: Call, req: FimRequest): Promise<FimResult> {
   const style = c.entry.fim;
-  if (!style) throw new ProviderFail('model_unavailable', 400, { provider: c.entry.id, model: req.model, message: 'no code completion' });
+  if (!style) throw new ProviderFail('model_unavailable', 400, { id: c.entry.id, model: req.model }, { message: 'no code completion' });
   const payload = {
     model: req.model,
     prompt: req.prefix,

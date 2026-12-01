@@ -27,7 +27,9 @@ import {
 import {
   ambiguousRowFail,
   ConflictFail,
+  engineFail,
   normalizeRow,
+  QueryFailCode,
   sanitizeDbError,
   SQLITE_ROWID_COL,
   type DbColumn,
@@ -82,18 +84,24 @@ function asSqlParams(params: readonly unknown[]): SQLInputValue[] {
   });
 }
 
+/** A failure as the hub answers it: the engine's own errors with their
+ * message as detail too (EngineFail), the driver's Fails as they are. */
 function mapSqliteError(e: unknown): Fail {
-  if (e instanceof Fail) return e;
+  return e instanceof Fail ? e : engineFail(sqliteFailure(e));
+}
+
+/** The failure of an error of the engine's, its message sanitized. */
+function sqliteFailure(e: unknown): Fail {
   const code = (e as { errcode?: number })?.errcode;
   const msg = sanitizeDbError(e);
   if (typeof code === 'number') {
     const primary = code & 0xff;
     if (primary === 8) return new Fail('read_only', 403, msg); // SQLITE_READONLY
-    if (primary === 19) return new Fail('constraint', 409, msg); // SQLITE_CONSTRAINT
+    if (primary === 19) return new Fail(QueryFailCode.Constraint, 409, msg); // SQLITE_CONSTRAINT
     if (primary === 5 || primary === 6) return new Fail('busy', 503, msg); // SQLITE_BUSY / LOCKED
     if (primary === 26) return new Fail('not_sqlite', 400, msg); // SQLITE_NOTADB
   }
-  return new Fail('query_failed', 400, msg);
+  return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 
 export class SqliteDriver implements DbDriver {

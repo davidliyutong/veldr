@@ -1,45 +1,82 @@
-/* Agent Collaboration plugin (web/src/plugins/collab) */
+/* Agent Collaboration plugin (web/src/plugins/collab): the panel, laid out
+   as the vault's and the usage panel's, and the prompts drawn over the page,
+   as the vault's approval prompts. */
 .collab-panel {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 6px 10px 16px;
+  height: 100%;
+  min-height: 0;
+  container-type: inline-size;
 }
-.collab-panel .lucide,
-.collab-overlays .lucide {
+.collab-overlays .lucide,
+.collab-row-icon,
+.collab-file > .lucide,
+.collab-confirm-head > .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
-  flex-shrink: 0;
+  flex: none;
 }
-.collab-panel-bar {
+
+/* ---- the tabs and Refresh ---- */
+.collab-toolbar {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: none;
+  min-width: 0;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 10px;
 }
 .collab-tabs {
+  flex-shrink: 1;
+  min-width: 0;
+}
+.collab-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.collab-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Where the four labels do not fit, only the shown tab keeps its own (the
+   others have it as their tooltip). */
+@container (max-width: 30rem) {
+  .collab-tabs button:not(.on) .collab-tab-label {
+    display: none;
+  }
+}
+.collab-refresh .spin {
+  animation: collab-spin 1s linear infinite;
+}
+@keyframes collab-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .collab-refresh .spin {
+    animation: none;
+  }
+}
+
+/* ---- a tab ---- */
+.collab-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  flex: 1;
-}
-.collab-tab {
-  font-size: var(--fs-sm);
-  padding: 4px 8px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--fg-dim);
-  cursor: pointer;
-}
-.collab-tab.active {
-  background: var(--bg-3);
-  color: var(--fg);
-  border-color: var(--accent);
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 10px 16px;
 }
 .collab-section {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 .collab-hint {
   margin: 0;
@@ -47,140 +84,355 @@
   font-size: var(--fs-sm);
   line-height: 1.45;
 }
-.collab-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.collab-heading {
+  margin: 4px 0 -4px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
 }
-.collab-row,
-.collab-form,
-.collab-confirm-box {
+/* Workspaces, sessions, messages and versions: rows in a box, as the
+   vault's variables. */
+.collab-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  overflow: hidden;
+}
+.collab-row {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px;
+  padding: 9px 10px;
+}
+.collab-row + .collab-row {
+  border-top: 1px solid var(--line);
+}
+.collab-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.collab-row-title {
+  font-weight: 600;
+}
+.collab-row-title.mono {
+  font-size: var(--fs-md);
+}
+.collab-row-sub {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+}
+.collab-row-head .collab-row-sub {
+  flex: 1 1 auto;
+}
+.collab-row-head .tag {
+  flex: none;
+  font-size: var(--fs-xs);
+}
+/* The agent's icon says its kind where the panel is too narrow for both. */
+@container (max-width: 19rem) {
+  .collab-row-head .tag.collab-kind {
+    display: none;
+  }
+}
+.collab-row-head .tag .lucide {
+  width: 1em;
+  height: 1em;
+}
+.collab-row-icon {
+  color: var(--fg-dim);
+}
+.ai-logo.collab-agent-icon {
+  width: var(--ic);
+  height: var(--ic);
+}
+.collab-row-action {
+  flex: none;
+  margin-left: auto;
+}
+/* A folder's Reveal in Finder and Reveal in Explorer, at the row's end. */
+.collab-folder-actions {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  margin: -2px -4px -2px auto;
+}
+.collab-path {
+  font-family: var(--mono);
+}
+/* A setting of a row or a form: its name, its control at the end. */
+.collab-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: var(--ctl-sm);
+  font-size: var(--fs-md);
+}
+.collab-setting-label {
+  min-width: 0;
+}
+.collab-setting select {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: var(--ctl-sm);
+  font-size: var(--fs-sm);
+}
+/* A message: unread ones are marked with the accent. */
+.collab-message.unread .collab-row-icon,
+.collab-message.unread .tag.collab-read {
+  color: var(--accent);
+}
+.collab-message.unread .tag.collab-read {
+  border-color: var(--accent);
+}
+.collab-message-body {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  font-family: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Forms: a card with a title, fields, settings and the action at the end. */
+.collab-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--card);
 }
-.collab-confirm-box {
-  border-color: var(--accent);
+.collab-card-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
 }
-.collab-row-head,
-.collab-card-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--fs-sm);
-}
-.collab-badge {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: var(--radius);
-  background: var(--bg-3);
-  color: var(--fg-dim);
-}
-.collab-left {
-  margin-left: auto;
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-}
-.collab-toggles {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.collab-toggle,
-.collab-select-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--fs-sm);
-}
-.collab-select-row select {
-  margin-left: auto;
+.collab-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
+  gap: 8px;
 }
 .collab-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
   font-size: var(--fs-sm);
+  color: var(--fg-dim);
 }
-.collab-form-title {
-  font-weight: 600;
-  font-size: var(--fs-sm);
+.collab-field .input,
+.collab-field select {
+  font-size: var(--fs-md);
+}
+/* A choice of a form (the machine, the workspace): as wide as its field. */
+.collab-field .picker-button {
+  width: 100%;
+  min-width: 0;
+  font-size: var(--fs-md);
+  color: var(--fg);
 }
 .collab-textarea {
   font-family: var(--mono);
   resize: vertical;
 }
-.collab-file-item {
+.collab-actions {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: var(--fs-sm);
-}
-.collab-message-body {
-  margin: 0;
-  padding: 6px 8px;
-  background: var(--bg-2);
-  border-radius: var(--radius);
-  font-size: var(--fs-sm);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.collab-exec-list {
-  margin: 0;
-  padding-left: 18px;
-  font-size: var(--fs-sm);
-}
-
-/* Portal overlay for live approvals, ask_user prompts & notifications */
-.collab-overlays {
-  position: fixed;
-  right: 16px;
-  bottom: 40px;
-  z-index: 60;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-width: 420px;
-  width: calc(100vw - 32px);
-}
-.collab-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--card);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-}
-.collab-card-meta {
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-  word-break: break-word;
-}
-.collab-card-actions {
-  display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
 }
-.collab-options {
+.collab-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+/* The files of the version to publish. */
+.collab-files {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.collab-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 2px 0 8px;
+  min-height: var(--h-row);
+  font-size: var(--fs-md);
+}
+.collab-file:hover {
+  background: var(--bg-2);
+}
+.collab-file > .lucide {
+  color: var(--fg-dim);
+}
+.collab-file code {
+  flex: 1;
+  font-family: var(--mono);
+}
+/* Executable MCP servers to confirm before publishing: a warning. */
+.collab-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-lg);
+  background: var(--bg-2);
+  box-shadow: inset 3px 0 0 var(--warning);
+  font-size: var(--fs-md);
+}
+.collab-confirm-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.4;
+}
+.collab-confirm-head .lucide {
+  margin-top: 1px;
+  color: var(--warning);
+}
+/* Where the panel is narrow, the long confirmation goes above Cancel. */
+@container (max-width: 26rem) {
+  .collab-confirm .collab-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .collab-confirm .collab-actions button {
+    justify-content: center;
+  }
+}
+.collab-exec-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.collab-exec-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.collab-exec-name {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.collab-exec-name .muted {
+  font-size: var(--fs-sm);
+}
+.collab-exec-list code {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-3);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+/* ---- approvals, ask_user prompts and notifications over the page ---- */
+.collab-overlays {
+  position: fixed;
+  right: 14px;
+  bottom: calc(var(--h-status) + 10px);
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(400px, calc(100vw - 28px));
+}
+.collab-prompt {
+  --bar: var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-lg);
+  background: var(--bg-2);
+  box-shadow:
+    inset 3px 0 0 var(--bar),
+    0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+}
+.collab-notify-info {
+  --bar: var(--fg-mute);
+}
+.collab-notify-warn {
+  --bar: var(--warning);
+}
+.collab-notify-error {
+  --bar: var(--error);
+}
+.collab-prompt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.collab-overlays .collab-prompt-head > .lucide {
+  width: var(--ic);
+  height: var(--ic);
+  color: var(--bar);
+}
+.collab-prompt-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.collab-prompt-left {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.collab-prompt-text {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.collab-prompt-meta {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.collab-prompt-meta code {
+  font-family: var(--mono);
+}
+.collab-prompt-options {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
-.collab-question-form {
+.collab-prompt-form {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.collab-prompt-actions {
+  display: flex;
+  justify-content: flex-end;
   gap: 6px;
 }
-.collab-question-form .input {
-  flex: 1;
-  min-width: 0;
-}
 .collab-dismiss {
-  margin-left: auto;
+  margin: -4px -6px -4px 0;
 }

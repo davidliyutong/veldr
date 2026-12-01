@@ -12,7 +12,7 @@ import { SLUG } from '#shared/lib/brand.ts';
 import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { Result } from './accesslog.ts';
-import { b64url, isCode, unb64, unb64url } from './crypto.ts';
+import { b64url, isCode, Subject, unb64, unb64url, VaultError } from './crypto.ts';
 import { proofMessage } from './desktop.ts';
 import { MAX_EXPORT_FILE, MIN_EXPORT_PASSPHRASE, openExport, sealExport, weakExport, type ExportMachine } from './exportfile.ts';
 import { PROOF_TTL, type Purpose } from './gate.ts';
@@ -82,7 +82,7 @@ async function body<S extends z.ZodType>(c: Ctx, schema: S, limit: number, optio
 }
 
 const bad = (message: string) => new Fail('bad_request', 400, message);
-const notFound = (message: string) => new Fail('not_found', 404, message);
+const notFound = (message: string, subject?: Subject) => new VaultError('not_found', message, { subject });
 
 export interface VaultFeature extends FeatureDef {
   /** Resolves environment variables of presets linked to (machine, workspace)
@@ -506,7 +506,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
             break;
           case For.Answer:
             if (b.answer !== Answer.Once && b.answer !== Answer.Always) throw bad('answer is once or always');
-            if (!v.pendingRequest(b.request ?? '')) throw notFound('no such request (answered or expired)');
+            if (!v.pendingRequest(b.request ?? '')) throw notFound('no such request (answered or expired)', Subject.Request);
             pu = { for: For.Answer, request: b.request!, answer: b.answer };
             break;
           case For.Register: {
@@ -570,7 +570,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
         if (pu.for === For.Reveal || pu.for === For.Change) out.name = pu.request;
         if (pu.for === For.Answer) {
           const req = v.pendingRequest(pu.request ?? '');
-          if (!req) throw notFound('no such request (answered or expired)');
+          if (!req) throw notFound('no such request (answered or expired)', Subject.Request);
           // The label is the user's name for the machine, which programs can
           // change; the target (an ssh machine's address) is beside it.
           const m = ctx.machines.get(req.m);
@@ -693,7 +693,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
           found = !!g.authenticators?.some((a) => a.id === id);
           g.authenticators = g.authenticators?.filter((a) => a.id !== id);
         });
-        if (!found) throw notFound('no such authenticator');
+        if (!found) throw notFound('no such authenticator', Subject.Authenticator);
         v.auditRemovedSince(c, s, before, 'orphan');
         v.changed();
         return c.json({ guard: await v.guardState(c, s, true) });
@@ -762,7 +762,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
           }
           g.exempt = g.exempt?.filter((x) => x.id !== id);
         });
-        if (!found) throw notFound('no such exemption');
+        if (!found) throw notFound('no such exemption', Subject.Exemption);
         v.changed();
         return c.json({ guard: await v.guardState(c, s, true) });
       });
@@ -790,7 +790,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
         } else {
           throw bad('answer is once, always or deny');
         }
-        if (!req) throw notFound('no such request (answered or expired)');
+        if (!req) throw notFound('no such request (answered or expired)', Subject.Request);
         v.audit(c, 'vault.answered', { id: req.id, machine: req.m, tool: req.tool, names: req.names, answer: b.answer });
         return c.json({ ok: true });
       });

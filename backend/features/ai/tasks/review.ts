@@ -538,12 +538,14 @@ export class ReviewService {
             };
           } catch (e) {
             if (exec.signal.aborted) throw e;
+            // The other request's failure, as it was.
             results[item.index] = {
               path: item.path,
               hunkId: item.hunkId,
               contentHash: item.contentHash,
               status: 'error',
-              reason: 'provider_error',
+              reason: e instanceof Fail ? e.code : 'provider_error',
+              ...(e instanceof Fail && e.detail ? { detail: e.detail } : {}),
             };
           }
         }),

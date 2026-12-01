@@ -21,7 +21,7 @@
 // agent gone; each step that fails says which and why.
 import { actions } from '../../actions';
 import { screenShowsMenu } from '../../components/terminalPreview/screenMenu';
-import { useTerminalPreviewState } from '../../components/terminalPreview/state';
+import { CurtainMode, useTerminalPreviewState } from '../../components/terminalPreview/state';
 import { agentKind, chatAdapter, isSessionIdFor } from '../../conversation/kinds';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
@@ -190,7 +190,7 @@ export async function switchActiveCliToChat(
         {
           label: t('agents.switchToChat.showTerminal'),
           run: () => {
-            useTerminalPreviewState.getState().setMode(m, terminal, 'cli');
+            useTerminalPreviewState.getState().setMode(m, terminal, CurtainMode.Cli);
             actions.focusPane(m, terminal);
           },
         },

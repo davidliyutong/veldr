@@ -1,6 +1,6 @@
 // HTTP client of the System Monitor & Task Manager plugin
 // (backend/features/monitor).
-import { answer, failureOf, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
+import { answer, ApiError, failureOf, jsonInit, makeErrorText, request } from '../../lib/api';
 
 export interface CPUMetric {
   usagePct: number;
@@ -133,7 +133,7 @@ export interface SignalReply {
   signal: SignalName;
 }
 
-export class MonitorError extends PluginError {}
+export class MonitorError extends ApiError {}
 
 const fail = failureOf((code, message) => new MonitorError(code, message));
 
@@ -143,17 +143,17 @@ const base = (m: string) => `/api/m/${encodeURIComponent(m)}/p/monitor`;
 
 export const monitorApi = {
   async metrics(m: string, signal?: AbortSignal): Promise<Metrics> {
-    const r = await fetch(`${base(m)}/metrics`, { signal });
+    const r = await request(`${base(m)}/metrics`, { signal });
     return answer<Metrics>(r, fail);
   },
 
   async processes(m: string, signal?: AbortSignal): Promise<ProcessesReply> {
-    const r = await fetch(`${base(m)}/processes`, { signal });
+    const r = await request(`${base(m)}/processes`, { signal });
     return answer<ProcessesReply>(r, fail);
   },
 
   async signal(m: string, pid: number, sig: SignalName): Promise<SignalReply> {
-    const r = await fetch(`${base(m)}/signal`, jsonInit('POST', { pid, signal: sig }));
+    const r = await request(`${base(m)}/signal`, jsonInit('POST', { pid, signal: sig }));
     return answer<SignalReply>(r, fail);
   },
 };

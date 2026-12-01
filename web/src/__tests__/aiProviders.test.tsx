@@ -14,7 +14,7 @@ import { setLocale, t } from '../i18n';
 import { AiPage } from '../ai/AiPage';
 import { ModelChecklist } from '../ai/ModelChecklist';
 import { ModelPicker } from '../ai/ModelPicker';
-import { ProviderError, providerErrorText, providersMessage, useProviders } from '../ai/providers';
+import { ProviderError, providerErrorText, providersApi, providersMessage, useProviders } from '../ai/providers';
 import type { ProviderView, ProvidersResponse } from '../ai/types';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
@@ -266,10 +266,39 @@ describe('AiPage', () => {
 
 describe('providerErrorText', () => {
   it('says the code, the provider and model, and what the provider said', () => {
-    const e = new ProviderError('auth_failed', 'HTTP 401', { provider: 'work', model: 'gpt-5', status: 401, message: 'Incorrect API key' });
+    const e = new ProviderError('auth_failed', 'HTTP 401', { id: 'work', model: 'gpt-5', status: 401 }, 'Incorrect API key');
     const text = providerErrorText(e, { names: (id) => (id === 'work' ? 'Work' : id) });
-    expect(text).toContain(t('aiProviders.error.auth_failed'));
-    expect(text).toContain('(Work · gpt-5)');
-    expect(text).toContain('HTTP 401: Incorrect API key');
+    expect(text).toBe(
+      t('failure.withDetail', { text: `${t('aiProviders.error.auth_failed')} (Work · gpt-5)`, detail: 'HTTP 401: Incorrect API key' }),
+    );
+    // The endpoint's own code when it gave no message.
+    expect(providerErrorText(new ProviderError('rate_limited', 'HTTP 429', { id: 'p', status: 429, code: 'rate_limit_error' }))).toBe(
+      t('failure.withDetail', { text: `${t('aiProviders.error.rate_limited')} (p)`, detail: 'HTTP 429: rate_limit_error' }),
+    );
+  });
+
+  it('reads the answer’s provider and detail', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: 'quota_exceeded',
+            message: 'HTTP 402',
+            detail: 'Your credit balance is too low',
+            provider: { id: 'work', status: 402 },
+          }),
+          { status: 502 },
+        ),
+    );
+    const e = await providersApi.test('work').catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ProviderError);
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      detail: 'Your credit balance is too low',
+      provider: { id: 'work', status: 402 },
+      status: 502,
+    });
+    vi.unstubAllGlobals();
   });
 });

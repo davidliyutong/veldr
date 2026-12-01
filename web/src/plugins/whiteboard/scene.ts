@@ -24,6 +24,27 @@ export const EMPTY_WHITEBOARD_DATA: WhiteboardData = {
  * is intentionally excluded so theme toggles or panning never trigger writes. */
 const PERSISTENT_APP_STATE_KEYS = ['viewBackgroundColor', 'gridSize', 'gridStep', 'gridModeEnabled', 'objectsSnapModeEnabled'] as const;
 
+type PersistentKey = (typeof PERSISTENT_APP_STATE_KEYS)[number];
+
+/** What Excalidraw's appState holds of the persistent keys when a scene does
+ * not say (getDefaultAppState of @excalidraw/excalidraw 0.18). A value equal
+ * to its default is left out of what is saved and compared, so a scene that
+ * never changed one (a board the hub just made, stored without appState) is
+ * the scene the editor reports, and opening it is no edit. */
+const APP_STATE_DEFAULTS: Readonly<Record<PersistentKey, unknown>> = {
+  viewBackgroundColor: '#ffffff',
+  gridSize: 20,
+  gridStep: 5,
+  gridModeEnabled: false,
+  objectsSnapModeEnabled: false,
+};
+
+/** A stored scene's persistent appState with the defaults it leaves out, for
+ * an editor that already shows a scene (updateScene keeps what it is not given). */
+export function persistentAppState(data: WhiteboardData): Record<string, unknown> {
+  return { ...APP_STATE_DEFAULTS, ...data.appState };
+}
+
 const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : undefined;
 
 export function utf8ByteLength(text: string): number {
@@ -53,7 +74,7 @@ export function serializeScene(
   const keptAppState: Record<string, unknown> = {};
   if (appState && typeof appState === 'object') {
     for (const key of PERSISTENT_APP_STATE_KEYS) {
-      if (appState[key] !== undefined) keptAppState[key] = appState[key];
+      if (appState[key] !== undefined && appState[key] !== APP_STATE_DEFAULTS[key]) keptAppState[key] = appState[key];
     }
   }
 
@@ -73,6 +94,60 @@ export function serializeScene(
   };
   const fingerprint = JSON.stringify(data);
   return { data, fingerprint, bytes: utf8ByteLength(fingerprint) };
+}
+
+/** Tells, without serializing, whether what serializeScene keeps of
+ * Excalidraw's onChange arguments may have changed. The editor calls onChange
+ * on each of its updates (a pointer move, a hover, a selection), and
+ * serializing a scene costs its whole size, images included. Excalidraw
+ * changes an element in place bumping its version and versionNonce, or
+ * replaces it, and replaces its files object when files are added: the scene
+ * is the same while the elements are the same objects at the same versions,
+ * the files the same object and the persistent appState values the same. */
+export interface SceneWatcher {
+  /** Whether the scene may have changed since the last call; true on the first. */
+  changed(elements: readonly unknown[], appState?: Record<string, unknown> | null, files?: Record<string, unknown> | null): boolean;
+  /** Forgets the last scene (another one was loaded): the next call says changed. */
+  reset(): void;
+}
+
+/** What of an element Excalidraw changes whenever it changes the element in place. */
+const STAMP_KEYS = ['version', 'versionNonce', 'isDeleted'] as const;
+
+export function sceneWatcher(): SceneWatcher {
+  let seen = false;
+  let elements: readonly unknown[] = [];
+  /** The STAMP_KEYS of each element, in turn. */
+  let stamps: unknown[] = [];
+  let appState: unknown[] = [];
+  let files: unknown;
+  const field = (el: unknown, key: string): unknown => (el && typeof el === 'object' ? (el as Record<string, unknown>)[key] : undefined);
+  return {
+    changed(nextElements, nextAppState, nextFiles) {
+      const nextApp = PERSISTENT_APP_STATE_KEYS.map((key) => nextAppState?.[key]);
+      const same =
+        seen &&
+        nextFiles === files &&
+        nextApp.every((value, i) => value === appState[i]) &&
+        nextElements.length === elements.length &&
+        nextElements.every(
+          (el, i) => el === elements[i] && STAMP_KEYS.every((key, j) => field(el, key) === stamps[STAMP_KEYS.length * i + j]),
+        );
+      if (same) return false;
+      seen = true;
+      elements = [...nextElements];
+      stamps = elements.flatMap((el) => STAMP_KEYS.map((key) => field(el, key)));
+      appState = nextApp;
+      files = nextFiles;
+      return true;
+    },
+    reset() {
+      seen = false;
+      elements = [];
+      stamps = [];
+      files = undefined;
+    },
+  };
 }
 
 /** Normalizes a stored WhiteboardData payload into a deterministic fingerprint. */

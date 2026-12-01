@@ -234,6 +234,29 @@ describe('the chat pane', () => {
     expect(chatPlugin.paneViews!.chat.title('m', { ...view(A), title: 'Kept' })).toBe('Kept');
   });
 
+  it('shows a rename on the chat’s tab at once, whichever of the host’s info and states comes first', async () => {
+    chats.chat(B, { kind: 'claude', title: 'Old', state: 'idle' });
+    applyStates('m', [st(B, { title: 'Old' })], false);
+    await act(async () => root.render(createElement(Workspace)));
+    await tick();
+    const label = () => qa('.tab[role="tab"]')[1].querySelector('.tab-label')?.textContent;
+    expect(label()).toBe('Old');
+    // In a tab not shown (its pane not drawn), from the states.
+    chats.chat(B, { kind: 'claude', title: 'Renamed', state: 'idle' });
+    await act(async () => applyStates('m', [st(B, { title: 'Renamed' })], false));
+    expect(label()).toBe('Renamed');
+    // Shown, from the info event of its attached chat, before the states.
+    await act(async () => hub.model.mutate('m', (l) => L.selectTab(l, 'w1w1w1w1', 1)));
+    await vi.waitFor(async () => {
+      await tick();
+      expect(q('.pane-header .chat-title')?.textContent).toBe('Renamed');
+    });
+    await act(async () => chats.event(B, { seq: 2, t: 'info', chat: { id: B, kind: 'claude', title: 'From the header', state: 'idle' } }));
+    await tick();
+    expect(q('.pane-header .chat-title')!.textContent).toBe('From the header');
+    expect(label()).toBe('From the header');
+  });
+
   it('offers full access as the machine’s setting allows, and trusts the chat’s folder', async () => {
     const modes = {
       id: 'mode',

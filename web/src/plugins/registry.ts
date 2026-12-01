@@ -237,11 +237,20 @@ export function setPanelCommand(f: (panel: PanelDef) => CommandDef) {
 export const pluginPaletteItems = (): PaletteItem[] => activePlugins().flatMap((p) => p.paletteItems?.() ?? []);
 
 /** The kinds of tab the plugins that are on add to the new-tab menu for
- * machine m, a group for each plugin that has any, in plugin order. */
+ * machine m, in plugin order: a group for each plugin that has any, but
+ * the items naming a group (NewTabItem.group) of every plugin in one, where
+ * the first of them is. */
 export function newTabGroups(m: string): NewTabItem[][] {
-  return activePlugins()
-    .map((p) => p.newTabItems?.(m) ?? [])
-    .filter((items) => items.length > 0);
+  const groups = new Map<string, NewTabItem[]>();
+  for (const p of activePlugins()) {
+    for (const item of p.newTabItems?.(m) ?? []) {
+      const key = item.group === undefined ? `plugin:${p.id}` : `group:${item.group}`;
+      const group = groups.get(key);
+      if (group) group.push(item);
+      else groups.set(key, [item]);
+    }
+  }
+  return [...groups.values()];
 }
 
 /** Tells the plugins that are on of a workspace the user made
@@ -440,4 +449,76 @@ export function describeView(m: string, view: import('../term/layout').PluginVie
     directory: def?.directory?.(m, view),
     preview: def?.preview?.(m, view) ?? false,
   };
+}
+
+// One subscription to each plugin's panes' state (PaneViewDef.subscribe)
+// serves every listener, as the statuses' does: taken with the first
+// listener, given back with the last, taken again when the plugins change
+// (a lazy plugin replaced by the one it loaded).
+const viewListeners = new Set<() => void>();
+let viewSubs: Array<() => void> = [];
+let viewListOff: (() => void) | undefined;
+
+function viewsChanged() {
+  for (const f of [...viewListeners]) f();
+}
+
+function subscribeViews() {
+  for (const off of viewSubs) off();
+  viewSubs = plugins.flatMap((p) =>
+    Object.entries(p.paneViews ?? {}).flatMap(([kind, def]) => {
+      if (!def.subscribe) return [];
+      try {
+        return [def.subscribe(viewsChanged)];
+      } catch (e) {
+        console.warn(`plugin ${p.id}: paneViews.${kind}.subscribe`, e);
+        return [];
+      }
+    }),
+  );
+}
+
+/** Calls fn whenever what the app shows of a plugin's pane (describeView,
+ * PaneViewDef.iconFor) may have changed: the plugin's state its drawer
+ * reads (PaneViewDef.subscribe), or the plugins; returns an unsubscribe. */
+export function onViewChange(fn: () => void): () => void {
+  viewListeners.add(fn);
+  if (viewListeners.size === 1) {
+    subscribeViews();
+    viewListOff = usePluginList.subscribe(() => {
+      subscribeViews();
+      viewsChanged();
+    });
+  }
+  return () => {
+    if (!viewListeners.delete(fn) || viewListeners.size) return;
+    for (const off of viewSubs) off();
+    viewSubs = [];
+    viewListOff?.();
+    viewListOff = undefined;
+  };
+}
+
+/** A React hook: what f makes of plugins' panes' titles, icons, paths and
+ * directories (describeView, PaneViewDef.iconFor, and what is made of them:
+ * paneTitle, tabName, workspaceTitle), made again whenever they may have
+ * changed (onViewChange); the component draws again only when that changed
+ * (Object.is), so f returns a string, a number or a value the plugin keeps
+ * (an icon). Every component that draws a plugin's pane's title calls it,
+ * besides the stores it follows for the rest (the layout, terminals). */
+export function useViewsOf<T>(f: () => T): T {
+  return useSyncExternalStore(onViewChange, f);
+}
+
+/** describeView of a plugin's pane as a string, which changes when it
+ * does: what a component that shows it follows (useViewsOf). */
+export function describedView(m: string, view: PluginView): string {
+  const d = describeView(m, view);
+  return `${d.title}\n${d.path ?? ''}\n${d.directory ?? ''}\n${d.preview}`;
+}
+
+/** A React hook: describeView of a plugin's pane, kept current (useViewsOf). */
+export function useDescribeView(m: string, view: PluginView): ReturnType<typeof describeView> {
+  useViewsOf(() => describedView(m, view));
+  return describeView(m, view);
 }

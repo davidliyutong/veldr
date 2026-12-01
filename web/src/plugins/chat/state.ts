@@ -97,6 +97,13 @@ export function chatCwd(m: string, chat: string): string | undefined {
   return useChats.getState().live[liveKey(m, chat)]?.info?.cwd || chatState(m, chat)?.cwd || undefined;
 }
 
+/** A chat's title: what its attached source states (a rename's info event
+ * comes before the states that follow it), else its state's; '' when it
+ * has none. */
+export function chatTitle(m: string, chat: string, s: ChatsState = useChats.getState()): string {
+  return s.live[liveKey(m, chat)]?.info?.title || s.states[m]?.[chat]?.title || '';
+}
+
 /** Whether a chat is no more: the host said so, a full list came without
  * it, or attaching it found none. */
 export function chatGone(s: ChatsState, m: string, chat: string): boolean {

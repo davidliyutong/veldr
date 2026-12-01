@@ -18,7 +18,8 @@ import { downloadUrl } from './lib/files';
 import { frameOfWindow } from './codeFrames';
 import { useStore } from './state/store';
 import { conn } from './lib/conn';
-import { hasMessage, t } from './i18n';
+import { t } from './i18n';
+import { codeText, errorText, plainFailure, request } from './lib/api';
 import { Speed, transferList } from './transferList';
 
 /** Whether files of machine m can be downloaded from this page: not the
@@ -89,10 +90,10 @@ const live = new Map<string, Live>();
 
 const find = list.find;
 
-/** The message for a failure's code. */
+/** The message for a failure's code (downloads.error.<code>, then the
+ * common ones). */
 export function downloadError(code?: string): string {
-  const key = `downloads.error.${code}`;
-  return code && hasMessage(key) ? t(key) : t('transfers.failed');
+  return code ? codeText(code, 'downloads.error') : t('transfers.failed');
 }
 
 /** Moves a download to the history. */
@@ -254,10 +255,10 @@ export function downloadsProgress(active: Download[]): { sent: number; size?: nu
 export async function downloadPath(m: string, path: string) {
   const name = path.split('/').pop() || path;
   try {
-    const r = await fetch(downloadUrl(m, [path]), { method: 'HEAD' });
-    if (!r.ok) throw new Error(r.status === 404 ? 'not found' : r.statusText || `HTTP ${r.status}`);
+    const r = await request(downloadUrl(m, [path]), { method: 'HEAD' });
+    if (!r.ok) throw plainFailure(r);
   } catch (e) {
-    useStore.getState().toast(t('download.failed', { name, error: (e as Error).message }), undefined, undefined, 'error');
+    useStore.getState().toast(t('download.failed', { name, error: errorText(e) }), undefined, undefined, 'error');
     return;
   }
   startDownload(m, [path]);

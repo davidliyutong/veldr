@@ -75,13 +75,17 @@ export interface ModelList {
   fetchedAt?: string;
 }
 
-/** What a provider failure's answer carries (backend errors.ts). */
-export interface ProviderErrorDetail {
-  provider?: string;
+/** Which entry and model a provider's failure is of, and how its endpoint
+ * answered: the answer's provider (backend/features/providers/errors.ts
+ * ProviderInfo); what the endpoint said is the failure's detail. */
+export interface ProviderInfo {
+  /** The registry entry's id. */
+  id?: string;
   model?: string;
+  /** The endpoint's HTTP status. */
   status?: number;
-  upstreamCode?: string;
-  message?: string;
+  /** The endpoint's own error code or type. */
+  code?: string;
 }
 
 /** The model a chat starts with when it is the one chosen last. */

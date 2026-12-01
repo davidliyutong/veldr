@@ -4,8 +4,13 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { host, hostCaps } from '../../host';
 import type { HubConnectionState, HubListSnapshot, PairedHubSummary } from '../../host/contract';
 import { t } from '../../i18n';
+import { knownCodeText } from '../../lib/api';
 import { applyHubStatusEvent } from './HubSwitcher';
 import './hubs.css';
+
+/** Why the connection to a remote hub ended, by the desktop shell's code
+ * (desktop/src/hubs.ts errorCode): never its English error. */
+const codeDetail = (hub: PairedHubSummary): string | undefined => (hub.errorCode ? knownCodeText(hub.errorCode) : undefined);
 
 function bannerCopy(hub: PairedHubSummary): { title: string; detail: string; warn: boolean; canRetry: boolean } {
   const name = hub.name || hub.id;
@@ -34,7 +39,7 @@ function bannerCopy(hub: PairedHubSummary): { title: string; detail: string; war
     case 'upgrade_required':
       return {
         title: t('hubs.banner.upgradeTitle', { name }),
-        detail: hub.error || t('hubs.banner.upgradeDetail'),
+        detail: codeDetail(hub) ?? t('hubs.banner.upgradeDetail'),
         warn: false,
         canRetry: false,
       };
@@ -57,7 +62,7 @@ function bannerCopy(hub: PairedHubSummary): { title: string; detail: string; war
     default:
       return {
         title: t('hubs.banner.disconnectedTitle', { name }),
-        detail: hub.error || t('hubs.banner.disconnectedDetail'),
+        detail: codeDetail(hub) ?? t('hubs.banner.disconnectedDetail'),
         warn: false,
         canRetry: true,
       };

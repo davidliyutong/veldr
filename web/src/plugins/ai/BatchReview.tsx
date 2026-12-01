@@ -22,7 +22,7 @@ import {
   fixedInSettings,
   notReadyTitle,
   openTaskSettings,
-  reasonText,
+  reviewItemText,
   type ReviewFileInput,
   type ReviewItemResult,
 } from './api';
@@ -386,7 +386,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
                 : it.status === 'unavailable' && it.reason === 'too_large'
                   ? t('ai.review.unavailableLarge')
                   : it.reason
-                    ? reasonText(it.reason)
+                    ? reviewItemText(it.reason, it.detail)
                     : '';
             const badgeCls =
               it.status === 'ok' || it.status === 'cached' || it.status === 'joined' ? 'ok' : it.status === 'error' ? 'err' : 'off';

@@ -13,7 +13,10 @@
 //     hub-*.db*, settings.json, keybindings.json, machines.json, etc.), nor
 //     download an ancestor directory (e.g. ~ or /) whose archive would sweep it up.
 //   - Generic /api/m/local/upload (fs.write) cannot write into the hub's
-//     state directory at any level, matching files/machine/guard.ts.
+//     state directory at any level, matching files/machine/guard.ts, but
+//     for a new file right in the machine's upload directory (isNewUpload):
+//     a node keeps it in its data directory, which a hub of its instance
+//     shares on its host, and it holds uploads alone, no hub state.
 //   - Checks both normalized path names (case-insensitively on darwin/win32)
 //     and file/directory identities (dev:ino) after resolving symlinks
 //     (including dangling symlinks) and hard links, so symlinks, relative
@@ -228,7 +231,16 @@ export function containsDir(abs: string, dir: string): boolean {
   return false;
 }
 
-export type HubFileAction = 'read' | 'download' | 'write' | 'upload' | 'mutate';
+/** What a request does with the paths it names, which decides the hub
+ * state paths it may not reach. */
+export const HubFileAction = {
+  Read: 'read',
+  Download: 'download',
+  Write: 'write',
+  Upload: 'upload',
+  Mutate: 'mutate',
+} as const;
+export type HubFileAction = (typeof HubFileAction)[keyof typeof HubFileAction];
 
 export interface HubFileGuardInput {
   machine: Machine;
@@ -264,6 +276,30 @@ function candidateHomes(machine: Machine): string[] {
   return [...homes];
 }
 
+/** Whether p is a symbolic link; a path that cannot be looked at counts as
+ * one (fails closed), a missing one does not. */
+function isLink(p: string): boolean {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch (e) {
+    return (e as NodeJS.ErrnoException)?.code !== 'ENOENT';
+  }
+}
+
+/** Whether abs is a file not there yet right in the machine's upload
+ * directory uploadDir (Info.upload_dir, <data_dir>/uploads on a node), where
+ * the upload route puts pasted files under a name it makes
+ * (names.ts uploadTarget): that directory holds uploads alone, no hub state.
+ * It counts only as a directory of its own: not a link, which could lead
+ * the write anywhere in the state directory, and neither one of dataDirs
+ * nor a directory holding one. An entry already at abs (a link, a hard
+ * link) is checked as any other path. */
+function isNewUpload(abs: string, uploadDir: string, dataDirs: readonly string[]): boolean {
+  if (!uploadDir || !samePath(dirname(abs), uploadDir)) return false;
+  if (identity(abs, false) !== null || isLink(uploadDir)) return false;
+  return !dataDirs.some((dir) => containsDir(uploadDir, dir));
+}
+
 /** Checks whether a local-machine file API request crosses the hub state
  * directory permission boundary. Returns true when denied. */
 export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
@@ -273,6 +309,7 @@ export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
 
   const homes = candidateHomes(o.machine);
   const isAdmin = atLeast(o.level, 'admin');
+  const uploadDir = o.machine.state().info?.upload_dir ?? '';
 
   for (const raw of o.paths) {
     if (!raw) continue;
@@ -290,21 +327,26 @@ export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
     }
 
     for (const abs of expanded) {
+      // ai-credentials.json is never exposed or mutated via generic file routes.
+      if (dataDirs.some((dir) => isHubSecretFile(abs, dir))) return true;
+      // A pasted file in the machine's upload directory writes no hub state.
+      if (o.action === HubFileAction.Upload && isNewUpload(abs, uploadDir, dataDirs)) continue;
       for (const dir of dataDirs) {
-        // ai-credentials.json is never exposed or mutated via generic file routes.
-        if (isHubSecretFile(abs, dir)) return true;
         // Downloading the hub state directory itself would archive ai-credentials.json.
-        if (o.action === 'download' && (samePath(resolveFollow(abs) ?? abs, dir) || samePath(resolveFollow(abs) ?? abs, realDir(dir)))) {
+        if (
+          o.action === HubFileAction.Download &&
+          (samePath(resolveFollow(abs) ?? abs, dir) || samePath(resolveFollow(abs) ?? abs, realDir(dir)))
+        ) {
           for (const secret of HUB_SECRET_FILES) {
             if (identity(join(dir, secret), true) !== null) return true;
           }
         }
         // Generic upload (fs.write) bypasses files/machine/guard.ts, so block
         // uploading into the hub state directory at any level.
-        if (o.action === 'upload' && reachesDir(abs, dir)) return true;
+        if (o.action === HubFileAction.Upload && reachesDir(abs, dir)) return true;
         if (!isAdmin) {
           if (reachesDir(abs, dir)) return true;
-          if (o.action === 'download' && containsDir(abs, dir)) return true;
+          if (o.action === HubFileAction.Download && containsDir(abs, dir)) return true;
         }
       }
     }

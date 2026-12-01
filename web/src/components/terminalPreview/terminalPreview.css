@@ -1,8 +1,16 @@
 /* Terminal Advanced Preview Roll-Down Curtain (PLAN.md §11.1).
    Renders as an absolute overlay inside .term-host so the underlying terminal's
-   dimensions and PTY cols/rows are ALWAYS preserved untouched. */
+   dimensions and PTY cols/rows are ALWAYS preserved untouched.
+
+   --tp-f on the layer is the fraction of the pane the curtain covers, written
+   each frame while it is dragged or springs (TerminalPreviewCurtain.tsx): the
+   curtain's height and the pull pill's place follow it, without transitions
+   (the spring is the motion). The pill's and the handle's own changes ease
+   over 0.2 s, as the app's other small transitions do. */
 
 .tp-layer {
+  --tp-f: 0;
+  --tp-ease: cubic-bezier(0.2, 0, 0, 1);
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -10,9 +18,13 @@
   overflow: hidden;
 }
 
+/* Hangs below the curtain's edge (the pane's top while folded) and rides it:
+   under the pointer that drags it. While the curtain is open it slips up
+   under the edge, into the curtain's handle, and comes back out as the
+   curtain folds. */
 .tp-pull-pill {
   position: absolute;
-  top: 4px;
+  top: calc(var(--tp-f) * 100% + 4px);
   left: 50%;
   transform: translateX(-50%);
   pointer-events: auto;
@@ -33,11 +45,21 @@
   user-select: none;
   touch-action: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
-  transition: border-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    opacity 0.16s ease,
+    transform 0.2s var(--tp-ease);
 }
 
-.tp-pull-pill:hover {
+.tp-pull-pill:hover,
+.tp-layer[data-dragging='true'] .tp-pull-pill {
   border-color: var(--accent);
+}
+
+.tp-pull-pill[data-shown='false'] {
+  opacity: 0;
+  transform: translate(-50%, calc(-100% - 6px)) scale(0.9);
+  pointer-events: none;
 }
 
 .tp-pull-pill .lucide {
@@ -46,11 +68,17 @@
   color: var(--fg-dim);
 }
 
+/* Its bottom 12 px are the handle's (.tp-handle), drawn over whatever of the
+   content is left there at any height: the handle never scrolls or clips
+   away, even while the curtain is only a few pixels tall. */
 .tp-curtain {
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
+  height: calc(var(--tp-f) * 100%);
+  padding-bottom: 12px;
+  box-sizing: border-box;
   pointer-events: auto;
   display: flex;
   flex-direction: column;
@@ -58,7 +86,6 @@
   border-bottom: 1px solid var(--line);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   overflow: hidden;
-  will-change: height;
 }
 
 .tp-curtain[data-curtain-mode='fullscreen'] {
@@ -293,7 +320,11 @@
 }
 
 .tp-handle {
-  flex: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
   height: 12px;
   display: flex;
   align-items: center;
@@ -311,7 +342,7 @@
   background: var(--line-strong, var(--line));
   transition:
     background-color 0.12s ease,
-    width 0.12s ease;
+    width 0.2s var(--tp-ease);
 }
 
 .tp-handle:hover .tp-handle-grip,

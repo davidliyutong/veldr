@@ -194,6 +194,14 @@ export const COMMANDS: readonly Command[] = [
   // Brings back what Close Pane or Close Tab closed in the last seconds,
   // with browsers' key for reopening a closed tab.
   cmd('pane.undoClose', 'pane', on(macApp, 'cmd+shift+t'), on(winLinuxApp, 'ctrl+shift+t')),
+  // The agents plugin's transcript preview over the focused terminal
+  // (web/src/components/terminalPreview/cycle.ts): its forms CLI, Split and
+  // Full in turn. Cmd+Shift+V in the desktop app on macOS, VS Code's key
+  // for a preview, which no terminal program gets there (Cmd keys are the
+  // app's) and no menu item holds; none elsewhere: Ctrl+Shift+V pastes in
+  // terminals on Windows and Linux, and browsers keep it (Firefox pastes
+  // plain text with Cmd+Shift+V).
+  cmd('agents.preview.cycle', 'pane', on(macApp, 'cmd+shift+v')),
 
   cmd('view.toggleSidebar', 'view', on(macApp, 'cmd+b'), on(winLinuxApp, 'ctrl+shift+b')),
   // The right sidebar: the plugins' panels (web/src/plugins), with VS

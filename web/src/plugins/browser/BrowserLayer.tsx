@@ -8,6 +8,7 @@ import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { CONTRACT_LIMITS, host, hostCaps } from '../../host';
 import { actions, focusPaneInLayout } from '../../actions';
+import { PREVIEW_CYCLE_COMMAND } from '../../components/terminalPreview/cycle';
 import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
 import { useKeys, type Binding } from '../../keybindings';
 import { applies, handleForwardedShortcut } from '../../keymap';
@@ -35,6 +36,7 @@ import {
 } from './frames';
 import { applyRemoteForwardsEvent, attachForward, errorText, meantUrl, openNativePopup, openPopup } from './api';
 import { markProfileDeleted } from './webApps';
+import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand } from './view';
 import './browser.css';
 
 type Layouts = ReturnType<typeof useTerms.getState>['machines'];
@@ -53,7 +55,8 @@ function browserViewsOfLayouts(s: { machines: Layouts }): string {
     for (const [m, mt] of Object.entries(s.machines)) {
       if (!mt.layout) continue;
       out.push(`${m}|`);
-      for (const ws of mt.layout.workspaces) for (const v of L.pluginViews(ws, 'browser', 'page')) out.push(frameKey(m, v.view.id));
+      for (const ws of mt.layout.workspaces)
+        for (const v of L.pluginViews(ws, BROWSER_PLUGIN, BROWSER_VIEW)) out.push(frameKey(m, v.view.id));
     }
     viewsOf = { machines: s.machines, list: out.sort().join('\n') };
   }
@@ -69,10 +72,10 @@ const SHORTCUT_STROKE_RE = /^[a-z0-9+]{1,64}$/;
 /** Priority order when selecting up to 64 single-stroke app shortcuts to
  * intercept from native browser WebContentsViews. */
 const PRIORITY_COMMANDS: readonly string[] = [
-  'browser.focusAddress',
-  'browser.reload',
-  'browser.open',
-  'browser.forwards',
+  BrowserCommand.FocusAddress,
+  BrowserCommand.Reload,
+  BrowserCommand.Open,
+  BrowserCommand.Forwards,
   'app.commandPalette',
   'tab.close',
   'pane.close',
@@ -100,6 +103,11 @@ const PRIORITY_COMMANDS: readonly string[] = [
   'view.zoomReset',
 ];
 
+/** Commands that act on the focused terminal alone, which a browser pane
+ * never is: their keys stay the page's (Cmd+Shift+V, Switch Agent Preview
+ * Layout's, pastes without formatting in many web apps). */
+const TERMINAL_ONLY_COMMANDS: ReadonlySet<string> = new Set([PREVIEW_CYCLE_COMMAND]);
+
 /** Collects up to 64 canonical single-stroke app shortcuts valid for `browser.setShortcuts`. */
 export function collectBrowserShortcuts(bindings: readonly Binding[]): string[] {
   const seen = new Set<string>();
@@ -111,7 +119,7 @@ export function collectBrowserShortcuts(bindings: readonly Binding[]): string[] 
     seen.add(stroke);
     out.push(stroke);
   };
-  const applicable = bindings.filter((b) => applies(b.when, 'terminal'));
+  const applicable = bindings.filter((b) => applies(b.when, 'terminal') && !TERMINAL_ONLY_COMMANDS.has(b.command));
   const byCmd = new Map<string, Binding[]>();
   for (const b of applicable) {
     const list = byCmd.get(b.command);

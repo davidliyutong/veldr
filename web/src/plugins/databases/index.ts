@@ -1,28 +1,29 @@
-// Database Viewer plugin (PLAN.md §11.2, backend/features/databases):
+// Database Viewer plugin (backend/features/databases, docs/features/50-database-viewer.md):
 // default OFF, provides a Database Explorer tab for PostgreSQL, MySQL,
 // MongoDB and machine-side SQLite files opened from the File Explorer.
 import { Database } from 'lucide-react';
 import { actions } from '../../actions';
 import type { PluginDef } from '../api';
-import { databaseViewTitle, openDatabaseTab } from './api';
+import { openDatabaseTab } from './api';
 import { DatabasePane } from './DatabasePane';
+import { DATABASES_OPEN_COMMAND, DATABASES_PLUGIN, DATABASES_VIEW, databaseViewTitle, sqlitePathOf } from './view';
 
 export const databasesPlugin: PluginDef = {
-  id: 'databases',
+  id: DATABASES_PLUGIN,
   title: 'databases.title',
   description: 'databases.description',
   icon: Database,
-  settings: { section: 'databases' },
+  settings: { section: DATABASES_PLUGIN },
   paneViews: {
-    explorer: {
+    [DATABASES_VIEW]: {
       icon: Database,
       title: (_m, v) => databaseViewTitle(v),
-      path: (_m, v) => (v.source === 'sqlite' && typeof v.path === 'string' && v.path ? v.path : undefined),
+      path: (_m, v) => sqlitePathOf(v),
       component: DatabasePane,
     },
   },
   commands: {
-    'databases.open': {
+    [DATABASES_OPEN_COMMAND]: {
       enabled: () => !!actions.focusedContext(),
       run() {
         const c = actions.focusedContext();
@@ -30,5 +31,5 @@ export const databasesPlugin: PluginDef = {
       },
     },
   },
-  newTabItems: () => [{ id: 'databases', title: 'databases.title', icon: Database, run: (m) => void openDatabaseTab(m) }],
+  newTabItems: () => [{ id: DATABASES_PLUGIN, title: 'databases.title', icon: Database, run: (m) => void openDatabaseTab(m) }],
 };

@@ -15,6 +15,7 @@ import {
   GitBranch,
   GitGraph,
   Globe,
+  Handshake,
   History,
   KeyRound,
   MessagesSquare,
@@ -32,6 +33,7 @@ import * as L from '../term/layout';
 import { registerCorePage } from '../components/settings/pages';
 import { definePlugins, ensurePluginLoaded, setPanelCommand } from './registry';
 import { lazyPlugin } from './lazy';
+import { NewTabGroup } from './api';
 import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
 import { guiPlugin } from './gui';
@@ -39,9 +41,14 @@ import { vscodePlugin } from './vscode';
 import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
 import { browserMessage } from './browser/api';
-import { resolveApp, useBrowserTabIndicator, WEBAPPS_PAGE } from './browser/webApps';
+import { onWebAppsChange, resolveApp, useBrowserTabIndicator, WEBAPPS_PAGE } from './browser/webApps';
+import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
+import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
+import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
 import { vaultMessage } from './vault/api';
 import { collabMessage } from './collab/api';
+import { COLLAB_PANEL_COMMAND, COLLAB_PLUGIN } from './collab/constants';
+import { DATABASES_OPEN_COMMAND, DATABASES_PLUGIN, DATABASES_VIEW, databaseViewTitle, sqlitePathOf } from './databases/view';
 // The AI providers' registry: its settings page and messages (always on).
 import '../ai';
 import { registerProviderPanel } from '../ai/panels';
@@ -71,7 +78,7 @@ const urlHost = (raw: string): string => {
 function focusedBrowser(): boolean {
   const c = current();
   const leaf = c?.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
-  return !!(c && leaf && L.isPluginLeaf(leaf) && leaf.view.plugin === 'browser' && leaf.view.kind === 'page');
+  return !!(c && leaf && L.isPluginLeaf(leaf) && isBrowserView(leaf.view));
 }
 
 function gitDiffTitle(v: L.PluginView): string {
@@ -103,15 +110,15 @@ registerCorePage({
 
 const browserPlugin = lazyPlugin(
   {
-    id: 'browser',
+    id: BROWSER_PLUGIN,
     title: 'browser.title',
     description: 'browser.description',
     icon: Globe,
     settings: { section: 'browser' },
-    panels: [{ id: 'browser.forwards', title: 'browser.forwardsPanel.title', icon: Network, command: 'browser.forwards' }],
-    sidebar: [{ id: 'web-apps', visible: () => hostCaps().webApps }],
+    panels: [{ id: FORWARDS_PANEL, title: 'browser.forwardsPanel.title', icon: Network, command: BrowserCommand.Forwards }],
+    sidebar: [{ id: WEBAPPS_SIDEBAR, visible: () => hostCaps().webApps }],
     paneViews: {
-      page: {
+      [BROWSER_VIEW]: {
         icon: Globe,
         title: (_m, v) =>
           typeof v.app === 'string' && v.app
@@ -121,15 +128,16 @@ const browserPlugin = lazyPlugin(
               : typeof v.url === 'string' && v.url
                 ? urlHost(v.url)
                 : t('browser.title'),
+        subscribe: onWebAppsChange,
         useTabIndicator: useBrowserTabIndicator,
       },
     },
     commands: {
-      'browser.open': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
-      'browser.reload': { enabled: focusedBrowser },
-      'browser.focusAddress': { enabled: focusedBrowser },
+      [BrowserCommand.Open]: { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      [BrowserCommand.Reload]: { enabled: focusedBrowser },
+      [BrowserCommand.FocusAddress]: { enabled: focusedBrowser },
     },
-    newTabItems: [{ id: 'browser', title: 'browser.title', icon: Globe }],
+    newTabItems: [{ id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe }],
     onMessage: browserMessage,
   },
   () => import('./browser').then((m) => m.browserPlugin),
@@ -137,14 +145,14 @@ const browserPlugin = lazyPlugin(
 
 const filesPlugin = lazyPlugin(
   {
-    id: 'files',
+    id: FILES_PLUGIN,
     title: 'files.title',
     description: 'files.description',
     icon: Files,
     settings: { section: 'files' },
     panels: [{ id: 'files', title: 'files.title', icon: Files, command: 'view.panel.files' }],
     paneViews: {
-      editor: {
+      [EDITOR_VIEW]: {
         icon: FilePen,
         title: (_m, v) => baseName(typeof v.path === 'string' ? v.path : '') || 'editor',
         path: (_m, v) => (typeof v.path === 'string' && v.path ? v.path : undefined),
@@ -152,9 +160,9 @@ const filesPlugin = lazyPlugin(
         preview: (_m, v) => v.preview === true,
       },
       // A scratchpad (files/scratch.ts).
-      scratch: { icon: StickyNote, title: () => t('files.scratch.title') },
+      [SCRATCH_KIND]: { icon: StickyNote, title: () => t('files.scratch.title') },
     },
-    newTabItems: [{ id: 'scratch', title: 'files.scratch.title', icon: StickyNote }],
+    newTabItems: [{ id: SCRATCH_KIND, title: 'files.scratch.title', icon: StickyNote, group: NewTabGroup.Notes }],
   },
   // Load git in parallel before files resolves so file-tree decorations,
   // useShownDirs listeners and editor quick-diff providers are registered
@@ -314,20 +322,20 @@ const aiPlugin = lazyPlugin(
 
 const whiteboardPlugin = lazyPlugin(
   {
-    id: 'whiteboard',
+    id: WHITEBOARD_PLUGIN,
     title: 'whiteboard.title',
     description: 'whiteboard.description',
     icon: PenTool,
     paneViews: {
-      board: {
+      [WHITEBOARD_VIEW]: {
         icon: PenTool,
         title: () => t('whiteboard.title'),
       },
     },
     commands: {
-      'whiteboard.open': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      [WHITEBOARD_OPEN_COMMAND]: { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
     },
-    newTabItems: [{ id: 'whiteboard', title: 'whiteboard.newTab', icon: PenTool }],
+    newTabItems: [{ id: WHITEBOARD_PLUGIN, title: 'whiteboard.newTab', icon: PenTool, group: NewTabGroup.Notes }],
     receivesMessages: true,
   },
   () => import('./whiteboard').then((m) => m.whiteboardPlugin),
@@ -335,35 +343,34 @@ const whiteboardPlugin = lazyPlugin(
 
 const databasesPlugin = lazyPlugin(
   {
-    id: 'databases',
+    id: DATABASES_PLUGIN,
     title: 'databases.title',
     description: 'databases.description',
     icon: Database,
     settings: { section: 'databases' },
     paneViews: {
-      explorer: {
+      [DATABASES_VIEW]: {
         icon: Database,
-        title: (_m, v) =>
-          v.source === 'sqlite' && typeof v.path === 'string' && v.path ? baseName(v.path) || t('databases.title') : t('databases.title'),
-        path: (_m, v) => (v.source === 'sqlite' && typeof v.path === 'string' && v.path ? v.path : undefined),
+        title: (_m, v) => databaseViewTitle(v),
+        path: (_m, v) => sqlitePathOf(v),
       },
     },
     commands: {
-      'databases.open': { enabled: () => !!actions.focusedContext() },
+      [DATABASES_OPEN_COMMAND]: { enabled: () => !!actions.focusedContext() },
     },
-    newTabItems: [{ id: 'databases', title: 'databases.title', icon: Database }],
+    newTabItems: [{ id: DATABASES_PLUGIN, title: 'databases.title', icon: Database }],
   },
   () => import('./databases').then((m) => m.databasesPlugin),
 );
 
 const collabPlugin = lazyPlugin(
   {
-    id: 'collab',
+    id: COLLAB_PLUGIN,
     title: 'plugins.collab.title',
     description: 'plugins.collab.description',
-    icon: Network,
+    icon: Handshake,
     settings: { section: 'collab' },
-    panels: [{ id: 'collab', title: 'plugins.collab.title', icon: Network, command: 'view.panel.collab' }],
+    panels: [{ id: COLLAB_PLUGIN, title: 'plugins.collab.title', icon: Handshake, command: COLLAB_PANEL_COMMAND }],
     hasBackgroundStatus: true,
     onMessage: collabMessage,
   },

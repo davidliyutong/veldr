@@ -27,6 +27,7 @@ import {
   removeExemption,
   setVerifyEachAllow,
   useVault,
+  VaultCode,
   VaultError,
   type Authenticator,
   type VaultExemption,
@@ -122,7 +123,7 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
       await fn();
       return true;
     } catch (e) {
-      setErr(e instanceof VaultError && e.code === 'vault_passphrase' ? t('vault.guard.needPassphrase') : errorText(e));
+      setErr(e instanceof VaultError && e.code === VaultCode.Passphrase ? t('vault.guard.needPassphrase') : errorText(e));
       return false;
     } finally {
       setBusy(false);

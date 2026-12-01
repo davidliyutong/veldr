@@ -208,8 +208,7 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
       });
 
       // A command from the UI for a VS Code window of the machine; brings
-      // code-server up if no VS Code pane was shown yet. Its failures'
-      // error is the text the UI shows.
+      // code-server up if no VS Code pane was shown yet.
       api.post('/bridge', ctx.writable, audited(ctx, 'bridge.command'), async (c) => {
         const m = c.var.machine;
         let body: unknown;
@@ -231,7 +230,17 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         const own = work.signal(c.var.client, true);
         if (!own) throw featureOff();
         const signal = both(c.req.raw.signal, own, AbortSignal.timeout(timing.bridgeCommandMs));
-        const unavailable = (e: unknown) => new Fail(errorText(e), 503, errorText(e));
+        // A failure of the bridge says what failed (no_window, timeout,
+        // command_failed); then VS Code turned off, the command's time
+        // up, else code-server not there.
+        const unavailable = (e: unknown) =>
+          e instanceof Fail
+            ? e
+            : own.aborted
+              ? new Fail('plugin_disabled', 503, errorText(e))
+              : e instanceof Error && e.name === 'TimeoutError'
+                ? new Fail('timeout', 504, errorText(e))
+                : new Fail('code_server_unavailable', 503, errorText(e));
         if (!cs.ready(m)) {
           const prep = work.signal(c.var.client, false);
           if (!prep) throw featureOff();

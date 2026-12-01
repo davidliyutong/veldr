@@ -228,7 +228,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
       const url = tarballURL(CLAUDE_SDK, registry);
       await sdkStore.fetch(url, { env: userEnv, signal });
     } catch (e) {
-      throw new Fail('sdk_missing', 503, `claude SDK provisioning failed: ${(e as Error).message}`);
+      throw new Fail('sdk_missing', 503, 'claude SDK provisioning failed', { detail: (e as Error).message });
     }
     if (!(await sdkStore.installed())) {
       throw new Fail('sdk_missing', 503, 'Claude Agent SDK could not be verified after installation');

@@ -62,7 +62,9 @@ export interface PaneHeaderViewProps {
 export interface PaneViewDef {
   icon: IconComponent;
   /** An icon chosen for this pane's view (e.g. a chat's agent brand mark);
-   * falls back to `icon` when omitted or returning undefined. */
+   * falls back to `icon` when omitted or returning undefined. The same
+   * component each time for the same icon: the app compares them to know
+   * when to draw it again. */
   iconFor?(m: string, view: PluginView): IconComponent | undefined;
   /** The pane's title, for its header and tab. */
   title(m: string, view: PluginView): string;
@@ -73,6 +75,13 @@ export interface PaneViewDef {
   /** Whether the pane is a preview, which the next one replaces (its title
    * is in italics, as VS Code's preview editors). */
   preview?(m: string, view: PluginView): boolean;
+  /** Calls fn whenever what iconFor, title, path, directory or preview give
+   * may have changed for a reason other than the view (the plugin's state
+   * they read, as a chat's title); returns an unsubscribe. Every place the
+   * app draws them (tabs, pane headers, window titles, the sidebar, the
+   * status bar) draws them again then (registry.ts useViewsOf); without
+   * it they are taken to follow the view alone. */
+  subscribe?(fn: () => void): () => void;
   /** A React hook, called wherever the pane's title is drawn (its header,
    * its tab): undefined while what the pane shows is there, else what is
    * said of it (the file was deleted or moved away). The title is then
@@ -157,13 +166,26 @@ export interface PluginSettingsDef {
   controls?: Record<string, ComponentType<SettingControlProps>>;
 }
 
+/** The groups of the new-tab menu that gather several plugins' items
+ * (NewTabItem.group). */
+export const NewTabGroup = {
+  /** The scratchpad and the whiteboard. */
+  Notes: 'notes',
+} as const;
+export type NewTabGroup = (typeof NewTabGroup)[keyof typeof NewTabGroup];
+
 /** A kind of tab a plugin offers in the tab bar's new-tab menu, after
  * Terminal; the plugin's items follow each other, a separator between
- * plugins. */
+ * plugins, or between groups where items name one. */
 export interface NewTabItem {
   id: string;
   title: MessageKey;
   icon: IconComponent;
+  /** Shows the item together with the items of other plugins naming the
+   * same group (NewTabGroup.Notes: the scratchpad and the whiteboard),
+   * where the first of them is in plugin order, instead of with its
+   * plugin's others. */
+  group?: NewTabGroup;
   /** Opens the tab on machine m, in the workspace with id `workspace`
    * (the one shown). */
   run(m: string, workspace: string): void | Promise<void>;

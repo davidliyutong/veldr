@@ -129,7 +129,7 @@ test('turning the switch off ends requests and bridge commands in flight', async
   vc.settings.set('plugins.vscode.enabled', '', false);
   const [h, c] = await Promise.all([held, command]);
   expect([h.status, await errorOf(h)]).toEqual([502, 'code_server_unavailable']);
-  expect([c.status, await errorOf(c)]).toEqual([503, 'VS Code turned off']);
+  expect([c.status, await errorOf(c)]).toEqual([503, 'plugin_disabled']);
   expect(Date.now() - started).toBeLessThan(5000);
   w.stream.end();
 });
@@ -173,10 +173,9 @@ test('the install mode is the machine setting', async () => {
 
 test('bridge commands', async () => {
   const vc = await newHub({ timing: { bridgeWindowMs: 500, bridgeGraceMs: 50, bridgePollMs: 10 } });
-  // No window: code-server is prepared, then the command fails with the
-  // text the UI shows.
+  // No window: code-server is prepared, then the command fails.
   const none = await vc.request('POST', '/api/m/local/bridge', { body: JSON.stringify({ cmd: 'gitGraph', repo: '/srv', folder: '/srv' }) });
-  expect([none.status, await errorOf(none)]).toEqual([503, 'no VS Code window is connected (code-server may still be starting)']);
+  expect([none.status, await errorOf(none)]).toEqual([503, 'no_window']);
   expect(vc.agent.headers.some((h) => h.action === 'start')).toBe(true);
   // A window of the folder takes it.
   const w = await vc.agents[0].open({ op: Op.Bridge });
@@ -193,7 +192,7 @@ test('bridge commands', async () => {
   expect([res.status, await res.json()]).toEqual([200, { ok: true, window: 'w1' }]);
   const records = vc.audit.records().filter((r) => r.event === 'bridge.command');
   expect(records.map((r) => [r.cmd, r.folder, r.status, r.error])).toEqual([
-    ['gitGraph', '/srv', 503, 'no VS Code window is connected (code-server may still be starting)'],
+    ['gitGraph', '/srv', 503, 'no_window'],
     ['openFile', '/srv', 200, undefined],
   ]);
   const bad = await vc.request('POST', '/api/m/local/bridge', { body: '[1]' });

@@ -104,8 +104,9 @@ export class Revealer {
         code = await Promise.race([exited, waited]);
       } catch (e) {
         const c = (e as NodeJS.ErrnoException).code;
-        if (c === 'ENOENT' || c === 'EACCES') throw new Fail('reveal_unavailable', 501, `${argv[0]}: ${(e as Error).message}`);
-        throw new Fail('reveal_failed', 500, `${argv[0]}: ${(e as Error).message}`);
+        const said = { detail: `${argv[0]}: ${(e as Error).message}` };
+        if (c === 'ENOENT' || c === 'EACCES') throw new Fail('reveal_unavailable', 501, said.detail, said);
+        throw new Fail('reveal_failed', 500, said.detail, said);
       } finally {
         clearTimeout(timer);
       }

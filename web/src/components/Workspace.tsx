@@ -13,10 +13,10 @@ import { FileTitle, LeafIcon, PluginPane, TabIndicatorMark, ViewTitle } from './
 
 const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
 const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
-import { describeView, newTabGroups, useActivePlugins, useViewStatusOf, viewActive } from '../plugins/registry';
+import { describeView, newTabGroups, useActivePlugins, useViewsOf, useViewStatusOf, viewActive } from '../plugins/registry';
 import { StatusDot } from './StatusDot';
-import { codeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
-import { t, type MessageKey } from '../i18n';
+import { backendText, machineCodeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
+import { t } from '../i18n';
 import { keyHint, withKey } from '../keymap';
 import { InlineEdit } from './InlineEdit';
 import { startTabDrag } from '../tabDrag';
@@ -38,6 +38,7 @@ import {
 import { usePrefs } from '../prefs';
 import { openMenu } from '../contextMenu';
 import { newTabMenu, tabMenu, tabsMenu } from '../menus';
+import { DragClass } from '../drag';
 import {
   clearMulti,
   clickRow,
@@ -305,6 +306,8 @@ const TabItem = memo(function TabItem({
   useViewStatusOf(() => tabStatus(m, tb, wsMuted) ?? '');
   const name = useTerms((s) => tabName(m, tb, s.machines[m]?.terminals));
   const title = useTerms((s) => paneAbout(m, focusedLeaf, tb.focused, s.machines[m]?.terminals[tb.focused]));
+  // A plugin's pane's title follows its plugin's state too (a chat renamed).
+  useViewsOf(() => (focusedLeaf && L.isPluginLeaf(focusedLeaf) ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
   const id = `${wsId}:${index}`;
   const key = tabId(tb);
   const count = L.tabPanes(tb).length;
@@ -514,7 +517,7 @@ export const Workspace = memo(function Workspace() {
       : machine.status !== 'ready'
         ? t('workspace.machineStatus', { machine: machine.label, status: machineStatusLabel(machine) })
         : backend?.phase === 'error'
-          ? t('workspace.hcError', { machine: machine.label, error: t(`backend.${backend.code}` as MessageKey) })
+          ? t('workspace.hcError', { machine: machine.label, error: backendText(backend.code) })
           : t('workspace.hcStarting', { machine: machine.label });
     return (
       <main className="workspace">
@@ -527,7 +530,7 @@ export const Workspace = memo(function Workspace() {
           <div className="workspace-body empty">
             <div className="muted">
               {status}
-              {machine?.code && <div className="small">{codeText(machine.code)}</div>}
+              {machine?.code && <div className="small">{machineCodeText(machine.code)}</div>}
               <div className="small">{t('workspace.pick')}</div>
             </div>
           </div>
@@ -875,7 +878,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
     };
     const posOf = (ratio: number) => pct(bar.axis === 'horizontal' ? bar.area.x + bar.area.w * ratio : bar.area.y + bar.area.h * ratio);
     let moved = false;
-    const cls = bar.axis === 'horizontal' ? 'resizing' : 'resizing-row';
+    const cls = bar.axis === 'horizontal' ? DragClass.Resizing : DragClass.ResizingRow;
     const move = (ev: PointerEvent) => {
       if (!moved) {
         document.body.classList.add(cls);

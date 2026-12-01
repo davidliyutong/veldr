@@ -27,6 +27,9 @@ import { recheckGone } from './gone';
 import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
 import { isPluginOn } from '../registry';
+import { openDatabaseTab } from '../databases/api';
+import { hasSqliteExtension } from '../databases/sqliteFile';
+import { DATABASES_PLUGIN } from '../databases/view';
 import { settingValue } from '../../settings';
 import {
   chooseFiles,
@@ -450,15 +453,11 @@ export interface FileMenuOptions {
   reveal?: boolean;
 }
 
-/** Whether a file path has a recognized SQLite database extension. */
-export function isSqliteFile(path: string): boolean {
-  return /\.(?:db|sqlite|sqlite3)$/i.test(path);
-}
-
 /** The entries that open paths: Open (the files among them, several at
- * once), Open to the Side, Open Preview (one file), Open as Database (SQLite
- * files when databases plugin is enabled), Open in VS Code and Open in
- * Terminal (one path). */
+ * once), Open to the Side, Open Preview (one file), Open in Database Viewer
+ * (one file named as SQLite databases are, while the databases plugin is
+ * on: a hint the machine side checks against the file's header), Open in VS
+ * Code and Open in Terminal (one path). */
 function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): MenuEntry[] {
   const isDir = o.isDir ?? (() => false);
   const files = paths.filter((p) => !isDir(p));
@@ -472,11 +471,8 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
     });
   }
   if (one && files.length) out.push({ label: t('files.quickLook'), hint: keyLabel('space'), run: () => void quickLook(m, one, o.el) });
-  if (one && !isDir(one) && isPluginOn('databases') && isSqliteFile(one)) {
-    out.push({
-      label: t('files.openAsDatabase'),
-      run: () => void actions.openView(m, { plugin: 'databases', kind: 'explorer', source: 'sqlite', path: one }, { tab: true }),
-    });
+  if (one && !isDir(one) && isPluginOn(DATABASES_PLUGIN) && hasSqliteExtension(one)) {
+    out.push({ label: t('files.openInDatabaseViewer'), run: () => void openDatabaseTab(m, { path: one }) });
   }
   if (one && isPluginOn('vscode'))
     out.push({ label: t('files.openInCode'), run: () => void (isDir(one) ? actions.openCode(m, one) : actions.openInCode(m, one)) });
