@@ -6,7 +6,7 @@ import { Fail } from '#kernel/fail.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import { defaultPermissions } from './policy.ts';
 import { CollabStore } from './store.ts';
-import { MAILBOX_RETENTION_MS, MAX_MESSAGE_BYTES, MAX_MESSAGES_PER_MAILBOX } from './types.ts';
+import { DESKTOP_PRINCIPAL, MAILBOX_RETENTION_MS, MAX_MESSAGE_BYTES, MAX_MESSAGES_PER_MAILBOX } from './types.ts';
 import { WakeController } from './wake.ts';
 
 const dirs: string[] = [];
@@ -131,6 +131,7 @@ describe('SQLite mailbox & wake controller (§9.4)', () => {
       });
 
       const senderStd = store.registerSession({
+        principal: DESKTOP_PRINCIPAL,
         sessionId: 'sender_std',
         nodeId: 'n1',
         workspaceId: 'w1',
@@ -139,6 +140,7 @@ describe('SQLite mailbox & wake controller (§9.4)', () => {
         tier: 'standard',
       });
       const senderLow = store.registerSession({
+        principal: DESKTOP_PRINCIPAL,
         sessionId: 'sender_low',
         nodeId: 'n1',
         workspaceId: 'w1',
@@ -147,6 +149,7 @@ describe('SQLite mailbox & wake controller (§9.4)', () => {
         tier: 'restricted',
       });
       let receiver = store.registerSession({
+        principal: DESKTOP_PRINCIPAL,
         sessionId: 'recv_std',
         nodeId: 'n1',
         workspaceId: 'w1',

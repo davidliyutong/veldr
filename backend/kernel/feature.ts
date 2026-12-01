@@ -7,10 +7,11 @@ import type { Hono, MiddlewareHandler } from 'hono';
 import type { Logger } from '#shared/lib/log.ts';
 import type { Header } from '#shared/proto/agentproto/index.ts';
 import type { Protocol } from '#shared/proto/protocol.ts';
+import type { Caller } from './access/caller.ts';
 import type { Audit } from './audit.ts';
 import type { CallOptions } from './agent.ts';
 import type { Module as SettingsModule, Settings } from './config/settings/index.ts';
-import type { Client, Env } from './http/env.ts';
+import type { Client, Ctx, Env } from './http/env.ts';
 import type { Machine } from './machines/machine.ts';
 import type { Machines } from './machines/manager.ts';
 import type { AgentStream } from './machines/transport/session.ts';
@@ -73,6 +74,11 @@ export interface FeatureContext {
   /** Refuses a request below operate, without an audit record of its
    * own (the handler audits what it does). */
   readonly writable: MiddlewareHandler<Env>;
+  /** The request's caller for a channel the request opens (a WebSocket
+   * whose messages name machines): its level on a machine now and the
+   * changes of the grants (access/caller.ts). c.var.level is the request's,
+   * fixed when it arrived, and names no machine. */
+  caller(c: Ctx): Caller;
   /** Drops what every feature keeps for a removed machine (onForget). */
   forget(machine: string): void;
 

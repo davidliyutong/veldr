@@ -45,7 +45,7 @@
 - **查找**：按 ⌘F（其他系统为 Ctrl+Shift+F）可在窗格的输出里查找文字，包括滚动回看的内容。
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传并粘贴路径；任何路径都可以下载，文件夹打包成 zip。
   状态栏显示传输进度。
-- **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`，默认不监听 TCP 端口），桌面应用与 Mobile PWA 通过 Noise IK hublink（SSH、WebRTC 或显式启用的 WSS）连接。
+- **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`，默认不监听 TCP 端口），桌面应用（经 SSH）与 Mobile PWA（经显式启用的 WSS 端点）通过 Noise IK hublink 连接。
   已配对客户端共享终端、布局与对话，每个用户和设备类别的权限由 hub 数据库中按标签授予的权限决定（在另有授权之前，所有用户都有完全权限）。
 - **插件与右侧栏**：以插件形式提供的功能会添加面板、窗格、命令和状态栏项目；每个插件都可以在“设置 › 插件”中关闭，右侧栏图标也支持在本地拖拽排序或隐藏；按住 Cmd（Windows 和 Linux 上为 Alt）上下来回滑动即可从列表中选择工具，松开按键即切换（macOS 上每走一格触控板会轻震一下）。
 - **文件资源管理器**：机器上文件的树，跟随当前终端，支持全项目文件名筛选（含正则表达式）；把条目拖到终端即粘贴其路径，拖到对话中即作为文件附加；编辑器内置 Markdown 预览/分栏/源码模式，保存时绝不会覆盖在机器上发生的修改；新标签页里的“便笺”可随手记录，保存时再选择位置（[28](docs/features/28-file-explorer.md)）。
@@ -216,7 +216,7 @@ tar -xzf "$name.tar.gz"
 
 ## 桌面应用
 
-桌面应用是主要客户端，基于 Electron，支持 macOS、Windows 和 Linux，内置通过多路复用 stdio 运行、不监听任何端口的 hub（`veldr desktop`，instance 为 `desktop`），并可通过 hublink（SSH、WebRTC 或显式启用的 WSS）连接远端无头 hub。
+桌面应用是主要客户端，基于 Electron，支持 macOS、Windows 和 Linux，内置通过多路复用 stdio 运行、不监听任何端口的 hub（`veldr desktop`，instance 为 `desktop`），并可通过 hublink（SSH）连接远端无头 hub。
 内置 hub 的设置、快捷键、机器列表和变量库保存在 `~/.veldr/`，与不带 `--instance` 运行的 `veldr` 相同，所以在同一台电脑上，其中一个运行时另一个无法启动；各机器上的终端和对话与默认命名空间的所有 hub 共用。
 可从 GitHub Releases 下载：
 
@@ -258,8 +258,9 @@ ARCH=x64 make desktop-dist       # 其他架构；默认使用当前 Node 的架
 ## 远程访问
 
 无头 `veldr serve` 默认不监听任何 TCP 端口，也不提供浏览器 WebUI。
-Linux 与 macOS 上的 hub 仅在 `0600` Unix socket（`<run>/client.sock`）上接受端到端加密的 Noise IK hublink 会话，可通过 SSH（`veldr pair`、`veldr dial`、`veldr devices`，非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）、WebRTC 或显式启用的 WSS 直连端点访问。
-已配对的桌面应用与 Mobile PWA（`device_class: "mobile"`）可以同时使用同一个 hub。
+Linux 与 macOS 上的 hub 仅在 `0600` Unix socket（`<run>/client.sock`）上接受端到端加密的 Noise IK hublink 会话，可通过 SSH（`veldr pair`、`veldr dial`、`veldr devices`，非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）访问。
+手机等没有 SSH 的设备可使用 `veldr serve --wss-listen <host:port>` 显式启用的 WSS 直连端点，承载同样的 Noise IK 会话（用 `--wss-cert`/`--wss-key` 指定手机浏览器信任的证书），并用 `veldr pair --device-class mobile` 配对手机。
+已配对的桌面应用与 Mobile PWA（`device_class: "mobile"`，仅限注意力收件箱、聊天与终端）可以同时使用同一个 hub。
 每个用户能做什么（查看、操作、管理）由 hub 数据库中的标签授权与设备类别决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。
 可通过 `--audit-log` 记录安全相关事件。
 详见 [docs/deployment.md](docs/deployment.md)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。

@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { utf8Decode, utf8Encode } from '../../../backend/shared/push/hpke.ts';
 import {
   BoundedQueue,
   BoundedQueueFullError,
@@ -10,78 +9,7 @@ import {
   assertAllowedMobileOp,
   isAllowedMobileOp,
 } from '../ops/index.ts';
-import type { Lane, Transport } from '../transport/transport.ts';
-
-function createMockTransport(): {
-  readonly transport: Transport;
-  readonly sentControl: Array<Record<string, unknown>>;
-  setBackpressure: (paused: boolean) => void;
-  triggerDrain: () => void;
-  deliverControl: (payload: Record<string, unknown>) => void;
-  disconnect: (reason?: string) => void;
-} {
-  let backpressure = false;
-  let closed = false;
-  const sentControl: Array<Record<string, unknown>> = [];
-  const drainFns = new Set<() => void>();
-  const closeFns = new Set<(reason: string) => void>();
-  let controlRecv: ((msg: Uint8Array) => void) | null = null;
-  let eventsRecv: ((msg: Uint8Array) => void) | null = null;
-
-  const makeLane = (kind: 'control' | 'events' | 'bulk'): Lane => ({
-    send(msg: Uint8Array): boolean {
-      if (closed) return false;
-      if (kind === 'control') {
-        sentControl.push(JSON.parse(utf8Decode(msg)) as Record<string, unknown>);
-      }
-      return !backpressure;
-    },
-    onDrain(fn) {
-      drainFns.add(fn);
-    },
-    onMessage(fn) {
-      if (kind === 'control') controlRecv = fn;
-      if (kind === 'events') eventsRecv = fn;
-    },
-  });
-
-  const transport: Transport = {
-    kind: 'rtc',
-    maxMessage: 65536,
-    lanes: {
-      control: makeLane('control'),
-      events: makeLane('events'),
-      bulk: makeLane('bulk'),
-    },
-    close(reason = 'closed') {
-      if (closed) return;
-      closed = true;
-      for (const fn of [...closeFns]) fn(reason);
-    },
-    onClose(fn) {
-      closeFns.add(fn);
-    },
-  };
-
-  return {
-    transport,
-    sentControl,
-    setBackpressure(paused: boolean) {
-      backpressure = paused;
-    },
-    triggerDrain() {
-      backpressure = false;
-      for (const fn of [...drainFns]) fn();
-    },
-    deliverControl(payload) {
-      controlRecv?.(utf8Encode(JSON.stringify(payload)));
-    },
-    disconnect(reason = 'network_drop') {
-      transport.close(reason);
-      void eventsRecv;
-    },
-  };
-}
+import { createFakeLink } from './fakeLink.ts';
 
 describe('Versioned Mobile v1 Operation Set Allowlist', () => {
   it('allows strictly v1 inbox, chat read/write/approval, and terminal subscribe/input ops', () => {
@@ -176,7 +104,7 @@ describe('Bounded Control & Terminal Queues', () => {
       terminalQueueMaxItems: 3,
     });
 
-    // Offline (no transport attached): items accumulate in their respective bounded queues.
+    // Offline (no link attached): items accumulate in their respective bounded queues.
     client.listInbox();
     client.listInbox();
     expect(() => client.listInbox()).toThrow(BoundedQueueFullError);
@@ -191,15 +119,42 @@ describe('Bounded Control & Terminal Queues', () => {
     expect(client.terminalQueueStats.size).toBe(3);
     expect(client.terminalQueueStats.rejectedCount).toBe(1);
   });
+
+  it('bounds the operations in flight per queue and keeps the rest queued in order', async () => {
+    const client = new MobileOpsClient({ controlMaxInFlight: 1, terminalMaxInFlight: 2 });
+    const f = createFakeLink();
+    client.attachLink(f.link);
+
+    const a = client.listInbox();
+    client.listInbox();
+    client.sendTerminalInput('m1', '%1', 'a');
+    client.sendTerminalInput('m1', '%1', 'b');
+    client.sendTerminalInput('m1', '%1', 'c');
+    expect(f.sent.map((s) => s.op)).toEqual(['inbox.list', 'terminal.input', 'terminal.input']);
+    expect(client.controlQueueStats.size).toBe(1);
+    expect(client.terminalQueueStats.size).toBe(1);
+
+    // The first answer frees a place: the queued one goes, in order.
+    f.sent[0]!.resolve({ states: [] });
+    await expect(a.promise).resolves.toMatchObject({ ok: true, result: { states: [] } });
+    expect(f.sent.map((s) => s.op)).toEqual(['inbox.list', 'terminal.input', 'terminal.input', 'inbox.list']);
+
+    // A refusal of the Hub settles the action as failed (its outcome is known).
+    f.sent[1]!.refuse('not_attached');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(f.sent.map((s) => s.params.data ?? null)).toEqual([null, 'a', 'b', null, 'c']);
+    expect(client.getUncertainActions()).toEqual([]);
+  });
 });
 
 describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
   it('NEVER automatically resends unknown-outcome approvals, chat submissions, or terminal inputs after disconnect/reconnect', async () => {
     const client = new MobileOpsClient();
-    const t1 = createMockTransport();
-    client.attachTransport(t1.transport);
+    const t1 = createFakeLink();
+    client.attachLink(t1.link);
 
-    // 1. Send an approval, a chat submission, and a terminal input over Transport 1.
+    // 1. Send an approval, a chat submission, and a terminal input over link 1.
     const approval = client.submitApproval({
       machineId: 'm1',
       chatId: 'c1',
@@ -210,11 +165,11 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     const chatSubmit = client.sendChatMessage('c1', 'Go ahead and merge PR #42', 'm1');
     const termInput = client.sendTerminalInput('m1', '%1', 'rm -rf ./tmp-build\r');
 
-    // All 3 hit Transport 1 and are currently in-flight with UNKNOWN outcome on Hub!
-    expect(t1.sentControl.length).toBe(3);
+    // All 3 went to the Hub and are currently in-flight with UNKNOWN outcome on Hub!
+    expect(t1.sent.length).toBe(3);
     expect(client.inFlightCount).toBe(3);
 
-    // 2. Transport 1 abruptly disconnects BEFORE Hub sends any ack!
+    // 2. Link 1 abruptly disconnects BEFORE Hub sends any answer!
     t1.disconnect('network_lost');
 
     // All 3 promises reject with MobileActionUncertainError and move into uncertain state.
@@ -227,43 +182,60 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     expect(uncertain.length).toBe(3);
     expect(uncertain.map((u) => u.kind)).toEqual(['approval', 'chat', 'terminal']);
 
-    // 3. Attach a brand-new reconnected Transport 2!
-    const t2 = createMockTransport();
-    client.attachTransport(t2.transport);
+    // 3. Attach a brand-new reconnected link 2!
+    const t2 = createFakeLink();
+    client.attachLink(t2.link);
 
-    // CRITICAL INVARIANT: ZERO messages may be sent automatically on reconnect!
-    expect(t2.sentControl.length).toBe(0);
+    // CRITICAL INVARIANT: ZERO operations may be sent automatically on reconnect!
+    expect(t2.sent.length).toBe(0);
     expect(client.inFlightCount).toBe(0);
     expect(client.getUncertainActions().length).toBe(3);
 
     // 4. User dismisses the terminal input (checked terminal, saw it already ran) -> still 0 sent.
     const termUncertain = uncertain.find((u) => u.kind === 'terminal')!;
     expect(client.dismissUncertainAction(termUncertain.id)).toBe(true);
-    expect(t2.sentControl.length).toBe(0);
+    expect(t2.sent.length).toBe(0);
     expect(client.getUncertainActions().length).toBe(2);
 
     // 5. User explicitly chooses to resend the approval AFTER verifying it is still pending -> sends ONCE with a NEW id!
     const approvalUncertain = uncertain.find((u) => u.kind === 'approval')!;
     const resent = client.explicitlyResendUncertainAction(approvalUncertain.id);
     expect(resent.action.id).not.toBe(approvalUncertain.id);
-    expect(t2.sentControl.length).toBe(1);
-    expect(t2.sentControl[0]!.op).toBe('chat.approve');
-    expect(t2.sentControl[0]!.id).toBe(resent.action.id);
+    expect(t2.sent.length).toBe(1);
+    expect(t2.sent[0]!.op).toBe('chat.approve');
+    expect(t2.sent[0]!.params.approvalId).toBe('ap_deploy_prod');
 
     // Hub acknowledges the explicitly resent approval.
-    t2.deliverControl({ v: 1, id: resent.action.id, ok: true, result: { approved: true } });
+    t2.sent[0]!.resolve({});
     const reply = await resent.promise;
     expect(reply.ok).toBe(true);
     expect(client.getUncertainActions().length).toBe(1);
   });
 
-  it('also quarantines backpressure-queued mutating actions on disconnect so reconnect never replays stale commands', async () => {
+  it('quarantines a command the Hub reports lost (outcome unknown) without waiting for a disconnect', async () => {
     const client = new MobileOpsClient();
-    const t1 = createMockTransport();
-    t1.setBackpressure(true);
-    client.attachTransport(t1.transport);
+    const f = createFakeLink();
+    client.attachLink(f.link);
+    const send = client.sendChatMessage('c1', 'deploy now', 'm1');
+    const list = client.listInbox();
+    // The link stays up, but these two answers were lost (the chat
+    // subscription ended before the Hub's ack).
+    f.sent[0]!.lose('lost');
+    f.sent[1]!.lose('lost');
+    await expect(send.promise).rejects.toThrow(MobileActionUncertainError);
+    await expect(list.promise).rejects.toThrow('lost');
+    expect(client.connected).toBe(true);
+    expect(client.getUncertainActions().map((u) => u.kind)).toEqual(['chat']);
+    // Nothing is resent by itself.
+    expect(f.sent.length).toBe(2);
+  });
 
-    // First send triggers backpressure pause; second sits queued locally.
+  it('also quarantines queued mutating actions on disconnect so reconnect never replays stale commands', async () => {
+    const client = new MobileOpsClient({ controlMaxInFlight: 1 });
+    const t1 = createFakeLink();
+    client.attachLink(t1.link);
+
+    // The first goes in flight; the second sits queued locally.
     const first = client.sendChatMessage('c1', 'first msg', 'm1');
     const second = client.submitApproval({
       machineId: 'm1',
@@ -272,17 +244,17 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
       decision: 'deny',
     });
 
-    expect(t1.sentControl.length).toBe(1);
+    expect(t1.sent.length).toBe(1);
     expect(client.controlQueueStats.size).toBe(1);
 
-    // Disconnect before drain -> BOTH are quarantined as uncertain and NEVER auto-sent on reconnect!
+    // Disconnect before the answer -> BOTH are quarantined as uncertain and NEVER auto-sent on reconnect!
     t1.disconnect('wifi_switch');
     await expect(first.promise).rejects.toThrow(MobileActionUncertainError);
     await expect(second.promise).rejects.toThrow(MobileActionUncertainError);
 
-    const t2 = createMockTransport();
-    client.attachTransport(t2.transport);
-    expect(t2.sentControl.length).toBe(0);
+    const t2 = createFakeLink();
+    client.attachLink(t2.link);
+    expect(t2.sent.length).toBe(0);
     expect(client.getUncertainActions().length).toBe(2);
   });
 
@@ -323,19 +295,19 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     expect(emitted.length).toBe(1);
     expect(client.getUncertainActions().map((u) => u.id)).toEqual(['u_reload_approve']);
 
-    // Explicitly resending a hydrated approval works cleanly over a live transport.
-    const t = createMockTransport();
-    client.attachTransport(t.transport);
-    expect(t.sentControl.length).toBe(0);
+    // Explicitly resending a hydrated approval works cleanly over a live link.
+    const t = createFakeLink();
+    client.attachLink(t.link);
+    expect(t.sent.length).toBe(0);
     const resent = client.explicitlyResendUncertainAction('u_reload_approve');
-    expect(t.sentControl.length).toBe(1);
-    expect(t.sentControl[0]!.op).toBe('chat.approve');
-    t.deliverControl({ v: 1, id: resent.action.id, ok: true });
+    expect(t.sent.length).toBe(1);
+    expect(t.sent[0]!.op).toBe('chat.approve');
+    t.sent[0]!.resolve({});
     await expect(resent.promise).resolves.toMatchObject({ ok: true });
 
     // Clearing via replaceUncertainActions([]) on namespace switch prevents old actions from leaking.
-    const tA = createMockTransport();
-    client.attachTransport(tA.transport);
+    const tA = createFakeLink();
+    client.attachLink(tA.link);
     const inFlightA = client.sendTerminalInput('m1', '%1', 'echo A\r');
     tA.disconnect('switch');
     await expect(inFlightA.promise).rejects.toThrow(MobileActionUncertainError);
@@ -343,8 +315,8 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
 
     // Switch namespace -> replace with empty list -> disconnect on Hub B only records Hub B's action!
     client.replaceUncertainActions([]);
-    const tB = createMockTransport();
-    client.attachTransport(tB.transport);
+    const tB = createFakeLink();
+    client.attachLink(tB.link);
     const inFlightB = client.sendChatMessage('cB', 'msg B', 'mB');
     tB.disconnect('drop');
     await expect(inFlightB.promise).rejects.toThrow(MobileActionUncertainError);

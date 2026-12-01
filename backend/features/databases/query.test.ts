@@ -118,9 +118,32 @@ describe('SQL parameterized query builder', () => {
       primaryKeys: [SQLITE_ROWID_COL],
       key: { [SQLITE_ROWID_COL]: 42 },
       original: { [SQLITE_ROWID_COL]: 42, name: 'Bob', bio: null },
+      sqliteRowId: '_rowid_',
     });
     expect(del.sql).toBe('DELETE FROM "users" WHERE _rowid_ = ? AND "name" = ? AND "bio" IS NULL');
     expect(del.params).toEqual([42, 'Bob']);
+
+    // The rowid under another of its names when a column hides _rowid_.
+    const sel = buildSelectQuery('sqlite', {
+      table: 'users',
+      knownColumns: new Set([...known, SQLITE_ROWID_COL]),
+      sqliteRowId: 'rowid',
+      filters: [{ column: SQLITE_ROWID_COL, op: 'gt', value: 1 }],
+      sort: [{ column: SQLITE_ROWID_COL, dir: 'asc' }],
+    });
+    expect(sel.sql).toBe(
+      'SELECT rowid AS "__rowid__", "id", "name", "age", "bio" FROM "users" WHERE rowid > ? ORDER BY rowid ASC LIMIT ? OFFSET ?',
+    );
+  });
+
+  test('a row key names exactly the primary key columns, none of them NULL', () => {
+    const spec = { table: 'users', knownColumns: known, primaryKeys: ['id'], original: { id: 1, name: 'A' } };
+    // NULL would match every row holding NULL there.
+    expect(() => buildDeleteQuery('sqlite', { ...spec, key: { id: null } })).toThrow(/must not be null/);
+    expect(() => buildUpdateQuery('postgres', { ...spec, key: { id: null }, changes: { name: 'B' } })).toThrow(/must not be null/);
+    // Another column would make the key something other than the row identity.
+    expect(() => buildDeleteQuery('mysql', { ...spec, key: { id: 1, name: 'A' } })).toThrow(/not a primary key column: name/);
+    expect(() => buildDeleteQuery('mysql', { ...spec, key: { name: 'A' } })).toThrow(/missing primary key column: id/);
   });
 
   test('refuses UPDATE/DELETE without primary key or original snapshot', () => {

@@ -29,6 +29,11 @@ import {
 
 export type SqlDialect = 'postgres' | 'mysql' | 'sqlite';
 
+/** The names SQLite accepts for a rowid table's rowid, in the order tried; a
+ * column of the same name (in any letter case) hides that name. */
+export const SQLITE_ROWID_NAMES = ['_rowid_', 'rowid', 'oid'] as const;
+export type SqliteRowIdName = (typeof SQLITE_ROWID_NAMES)[number];
+
 const CTRL_RE = /[\u0000-\u001f\u007f]/;
 const FORBIDDEN_MONGO_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -61,10 +66,20 @@ export function assertKnownColumn(col: string, known: ReadonlySet<string>, label
   return col;
 }
 
-/** Maps a logical column name to its SQL expression (handling synthetic SQLite rowid). */
-function sqlColumnExpr(dialect: SqlDialect, col: string): string {
-  if (dialect === 'sqlite' && col === SQLITE_ROWID_COL) return '_rowid_';
+/** Maps a logical column name to its SQL expression: the synthetic SQLite
+ * rowid column is the table's rowid under the name `rowId` gives. */
+function sqlColumnExpr(dialect: SqlDialect, col: string, rowId?: SqliteRowIdName): string {
+  if (dialect === 'sqlite' && col === SQLITE_ROWID_COL && rowId) return rowId;
   return quoteSqlIdent(dialect, col);
+}
+
+/** Projects the SQLite rowid as the synthetic rowid column. */
+function rowIdProjection(rowId: SqliteRowIdName): string {
+  return `${rowId} AS ${quoteSqlIdent('sqlite', SQLITE_ROWID_COL)}`;
+}
+
+function returningClause(dialect: SqlDialect, rowId?: SqliteRowIdName): string {
+  return dialect === 'sqlite' && rowId ? ` RETURNING ${rowIdProjection(rowId)}, *` : ' RETURNING *';
 }
 
 class ParamBinder {
@@ -81,13 +96,19 @@ class ParamBinder {
   }
 }
 
-function buildWhereFilter(dialect: SqlDialect, filters: readonly RowFilter[], known: ReadonlySet<string>, binder: ParamBinder): string {
+function buildWhereFilter(
+  dialect: SqlDialect,
+  filters: readonly RowFilter[],
+  known: ReadonlySet<string>,
+  binder: ParamBinder,
+  rowId?: SqliteRowIdName,
+): string {
   if (filters.length > MAX_FILTERS) throw new Fail('bad_request', 400, `at most ${MAX_FILTERS} filters allowed`);
   if (filters.length === 0) return '';
   const clauses: string[] = [];
   for (const f of filters) {
     assertKnownColumn(f.column, known, 'filter column');
-    const col = sqlColumnExpr(dialect, f.column);
+    const col = sqlColumnExpr(dialect, f.column, rowId);
     clauses.push(filterClause(dialect, col, f.op, f.value, binder));
   }
   return ` WHERE ${clauses.join(' AND ')}`;
@@ -121,13 +142,13 @@ function filterClause(dialect: SqlDialect, col: string, op: FilterOp, value: unk
   }
 }
 
-function buildOrderBy(dialect: SqlDialect, sort: readonly RowSort[], known: ReadonlySet<string>): string {
+function buildOrderBy(dialect: SqlDialect, sort: readonly RowSort[], known: ReadonlySet<string>, rowId?: SqliteRowIdName): string {
   if (sort.length > MAX_SORTS) throw new Fail('bad_request', 400, `at most ${MAX_SORTS} sort columns allowed`);
   if (sort.length === 0) return '';
   const parts = sort.map((s) => {
     assertKnownColumn(s.column, known, 'sort column');
     const dir = s.dir === 'desc' ? 'DESC' : 'ASC';
-    return `${sqlColumnExpr(dialect, s.column)} ${dir}`;
+    return `${sqlColumnExpr(dialect, s.column, rowId)} ${dir}`;
   });
   return ` ORDER BY ${parts.join(', ')}`;
 }
@@ -138,8 +159,8 @@ export interface SqlSelectSpec {
   knownColumns: ReadonlySet<string>;
   /** Columns to project (if empty, uses knownColumns in iteration order). */
   selectColumns?: readonly string[];
-  /** Include synthetic _rowid_ AS "__rowid__" for SQLite tables without explicit PK. */
-  includeSqliteRowId?: boolean;
+  /** The rowid's name for a SQLite table its rowid identifies: projected as "__rowid__". */
+  sqliteRowId?: SqliteRowIdName;
   filters?: readonly RowFilter[];
   sort?: readonly RowSort[];
   page?: number;
@@ -166,18 +187,16 @@ export function buildSelectQuery(dialect: SqlDialect, spec: SqlSelectSpec): Buil
   for (const c of cols) assertKnownColumn(c, spec.knownColumns, 'select column');
 
   const projParts = cols.map((c) => quoteSqlIdent(dialect, c));
-  if (dialect === 'sqlite' && spec.includeSqliteRowId) {
-    projParts.unshift(`_rowid_ AS ${quoteSqlIdent('sqlite', SQLITE_ROWID_COL)}`);
-  }
+  if (dialect === 'sqlite' && spec.sqliteRowId) projParts.unshift(rowIdProjection(spec.sqliteRowId));
   const projection = projParts.length > 0 ? projParts.join(', ') : '*';
 
   const countBinder = new ParamBinder(dialect);
-  const countWhere = buildWhereFilter(dialect, spec.filters ?? [], spec.knownColumns, countBinder);
+  const countWhere = buildWhereFilter(dialect, spec.filters ?? [], spec.knownColumns, countBinder, spec.sqliteRowId);
   const countSql = `SELECT COUNT(*) AS cnt FROM ${target}${countWhere}`;
 
   const dataBinder = new ParamBinder(dialect);
-  const dataWhere = buildWhereFilter(dialect, spec.filters ?? [], spec.knownColumns, dataBinder);
-  const orderBy = buildOrderBy(dialect, spec.sort ?? [], spec.knownColumns);
+  const dataWhere = buildWhereFilter(dialect, spec.filters ?? [], spec.knownColumns, dataBinder, spec.sqliteRowId);
+  const orderBy = buildOrderBy(dialect, spec.sort ?? [], spec.knownColumns, spec.sqliteRowId);
   const limitPh = dataBinder.bind(pageSize);
   const offsetPh = dataBinder.bind(offset);
   const sql = `SELECT ${projection} FROM ${target}${dataWhere}${orderBy} LIMIT ${limitPh} OFFSET ${offsetPh}`;
@@ -206,7 +225,7 @@ export function buildInsertQuery(
     knownColumns: ReadonlySet<string>;
     values: Record<string, unknown>;
     returning?: boolean;
-    includeSqliteRowId?: boolean;
+    sqliteRowId?: SqliteRowIdName;
   },
 ): BuiltSqlMutation {
   const entries = Object.entries(spec.values).filter(([k]) => k !== SQLITE_ROWID_COL);
@@ -221,12 +240,7 @@ export function buildInsertQuery(
     placeholders.push(binder.bind(v));
   }
   let sql = `INSERT INTO ${target} (${cols.join(', ')}) VALUES (${placeholders.join(', ')})`;
-  if (spec.returning && (dialect === 'postgres' || dialect === 'sqlite')) {
-    sql +=
-      dialect === 'sqlite' && spec.includeSqliteRowId
-        ? ` RETURNING _rowid_ AS ${quoteSqlIdent('sqlite', SQLITE_ROWID_COL)}, *`
-        : ' RETURNING *';
-  }
+  if (spec.returning && (dialect === 'postgres' || dialect === 'sqlite')) sql += returningClause(dialect, spec.sqliteRowId);
   return { sql, params: binder.params };
 }
 
@@ -236,20 +250,25 @@ function buildMatchPredicates(
   known: ReadonlySet<string>,
   binder: ParamBinder,
   label: string,
+  rowId?: SqliteRowIdName,
 ): string[] {
   const entries = Object.entries(record);
   if (entries.length === 0) throw new Fail('bad_request', 400, `${label} must not be empty`);
   const clauses: string[] = [];
   for (const [col, val] of entries) {
     assertKnownColumn(col, known, `${label} column`);
-    const expr = sqlColumnExpr(dialect, col);
+    const expr = sqlColumnExpr(dialect, col, rowId);
     if (val === null || val === undefined) clauses.push(`${expr} IS NULL`);
     else clauses.push(`${expr} = ${binder.bind(val)}`);
   }
   return clauses;
 }
 
-function assertPrimaryKeysCovered(key: Record<string, unknown>, primaryKeys: readonly string[]): void {
+/** A single-row write's key names exactly the row identity's columns, none of
+ * them NULL. Each driver chooses an identity that is unique and never NULL, so
+ * the key matches one row at most: a NULL would match every row holding NULL
+ * there, another column would make the key something other than the identity. */
+function assertRowKey(key: Record<string, unknown>, primaryKeys: readonly string[]): void {
   if (primaryKeys.length === 0) {
     throw new Fail('no_primary_key', 400, 'table has no primary key; single-row edits require a primary key');
   }
@@ -257,6 +276,12 @@ function assertPrimaryKeysCovered(key: Record<string, unknown>, primaryKeys: rea
     if (!Object.hasOwn(key, pk)) {
       throw new Fail('bad_request', 400, `missing primary key column: ${pk}`);
     }
+    if (key[pk] === null || key[pk] === undefined) {
+      throw new Fail('bad_request', 400, `primary key column must not be null: ${pk}`);
+    }
+  }
+  for (const col of Object.keys(key)) {
+    if (!primaryKeys.includes(col)) throw new Fail('bad_request', 400, `not a primary key column: ${col}`);
   }
 }
 
@@ -273,10 +298,10 @@ export function buildUpdateQuery(
     original: Record<string, unknown>;
     changes: Record<string, unknown>;
     returning?: boolean;
-    includeSqliteRowId?: boolean;
+    sqliteRowId?: SqliteRowIdName;
   },
 ): BuiltSqlMutation {
-  assertPrimaryKeysCovered(spec.key, spec.primaryKeys);
+  assertRowKey(spec.key, spec.primaryKeys);
   const changeEntries = Object.entries(spec.changes);
   if (changeEntries.length === 0) throw new Fail('bad_request', 400, 'at least one column change is required');
   if (Object.keys(spec.original).length === 0) {
@@ -294,7 +319,7 @@ export function buildUpdateQuery(
     sets.push(`${quoteSqlIdent(dialect, col)} = ${binder.bind(val)}`);
   }
 
-  const keyClauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key');
+  const keyClauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
   // Avoid duplicating key predicates already added above while still verifying
   // every column provided in `original`.
   const remainingOrig: Record<string, unknown> = {};
@@ -306,15 +331,12 @@ export function buildUpdateQuery(
     }
   }
   const origClauses =
-    Object.keys(remainingOrig).length > 0 ? buildMatchPredicates(dialect, remainingOrig, spec.knownColumns, binder, 'original') : [];
+    Object.keys(remainingOrig).length > 0
+      ? buildMatchPredicates(dialect, remainingOrig, spec.knownColumns, binder, 'original', spec.sqliteRowId)
+      : [];
 
   let sql = `UPDATE ${target} SET ${sets.join(', ')} WHERE ${[...keyClauses, ...origClauses].join(' AND ')}`;
-  if (spec.returning && (dialect === 'postgres' || dialect === 'sqlite')) {
-    sql +=
-      dialect === 'sqlite' && spec.includeSqliteRowId
-        ? ` RETURNING _rowid_ AS ${quoteSqlIdent('sqlite', SQLITE_ROWID_COL)}, *`
-        : ' RETURNING *';
-  }
+  if (spec.returning && (dialect === 'postgres' || dialect === 'sqlite')) sql += returningClause(dialect, spec.sqliteRowId);
   return { sql, params: binder.params };
 }
 
@@ -329,21 +351,24 @@ export function buildDeleteQuery(
     primaryKeys: readonly string[];
     key: Record<string, unknown>;
     original: Record<string, unknown>;
+    sqliteRowId?: SqliteRowIdName;
   },
 ): BuiltSqlMutation {
-  assertPrimaryKeysCovered(spec.key, spec.primaryKeys);
+  assertRowKey(spec.key, spec.primaryKeys);
   if (Object.keys(spec.original).length === 0) {
     throw new Fail('bad_request', 400, 'original row snapshot is required for conflict detection');
   }
   const target = qualifyTable(dialect, spec.table, spec.schema);
   const binder = new ParamBinder(dialect);
-  const keyClauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key');
+  const keyClauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
   const remainingOrig: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(spec.original)) {
     if (!Object.hasOwn(spec.key, k) || spec.key[k] !== v) remainingOrig[k] = v;
   }
   const origClauses =
-    Object.keys(remainingOrig).length > 0 ? buildMatchPredicates(dialect, remainingOrig, spec.knownColumns, binder, 'original') : [];
+    Object.keys(remainingOrig).length > 0
+      ? buildMatchPredicates(dialect, remainingOrig, spec.knownColumns, binder, 'original', spec.sqliteRowId)
+      : [];
   const sql = `DELETE FROM ${target} WHERE ${[...keyClauses, ...origClauses].join(' AND ')}`;
   return { sql, params: binder.params };
 }
@@ -356,13 +381,13 @@ export function buildSelectByKeyQuery(
     table: string;
     knownColumns: ReadonlySet<string>;
     key: Record<string, unknown>;
-    includeSqliteRowId?: boolean;
+    sqliteRowId?: SqliteRowIdName;
   },
 ): BuiltSqlMutation {
   const target = qualifyTable(dialect, spec.table, spec.schema);
   const binder = new ParamBinder(dialect);
-  const clauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key');
-  const proj = dialect === 'sqlite' && spec.includeSqliteRowId ? `_rowid_ AS ${quoteSqlIdent('sqlite', SQLITE_ROWID_COL)}, *` : '*';
+  const clauses = buildMatchPredicates(dialect, spec.key, spec.knownColumns, binder, 'key', spec.sqliteRowId);
+  const proj = dialect === 'sqlite' && spec.sqliteRowId ? `${rowIdProjection(spec.sqliteRowId)}, *` : '*';
   const limitPh = binder.bind(1);
   return {
     sql: `SELECT ${proj} FROM ${target} WHERE ${clauses.join(' AND ')} LIMIT ${limitPh}`,

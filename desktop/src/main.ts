@@ -27,7 +27,7 @@ import { electronPort, refuseChannel, type ElectronPort } from '../../backend/ho
 import registry from '../../spec/generated/registry.json';
 import tokens from '../../spec/tokens.json';
 import { APP_NAME, APP_SLUG } from '../../web/src/brand';
-import type { OpenedFolders, OpenTabWindowOptions, ReparentTarget } from '../../web/src/host/contract';
+import type { CloseReason, OpenedFolders, OpenTabWindowOptions, ReparentTarget } from '../../web/src/host/contract';
 import { detectLocale, translate } from '../../web/src/i18n';
 import type { MessageKey } from '../../web/src/i18n/en';
 import { channels } from './bridge';
@@ -43,6 +43,7 @@ import {
 } from './browserHost';
 import { DesktopBrowserBridge } from './hubBridge';
 import { closeGuard, type CloseGuard } from './closeGuard';
+import { hubSwitch } from './hubSwitch';
 import {
   clampWindowBounds,
   DETACHED_COMMANDS,
@@ -102,6 +103,7 @@ import {
 } from './devMode';
 import { formatRemoteAgentNotification, isKnownAddressKind, RemoteHubManager } from './hubs';
 import { serveApp, serveRemoteHub, windowChannelHead } from './protocol';
+import { RemoteBrowserLinks } from './remoteBrowser';
 import { RemoteForwardsManager } from './remoteForwards';
 import { RemoteWindowRouter } from './remoteRouter';
 import { RemoteVaultRouter } from './remoteVault';
@@ -168,6 +170,7 @@ let profileWhitelist: ProfileWhitelist | undefined;
 let browserHost: BrowserHost | undefined;
 let browserCdp: BrowserCdpController | undefined;
 let desktopBrowserBridge: DesktopBrowserBridge | undefined;
+let remoteBrowserLinks: RemoteBrowserLinks | undefined;
 let vscodeHost: VscodeHost | undefined;
 let remoteHubs: RemoteHubManager | undefined;
 let remoteForwards: RemoteForwardsManager | undefined;
@@ -214,6 +217,13 @@ function windowPartitionFor(hubId: string): string {
 
 function windowModeFor(hubId: string): 'local' | 'remote' {
   return hubId === DEFAULT_LOCAL_HUB_ID ? 'local' : 'remote';
+}
+
+/** The hub whose window windowId is (the views in it are that hub's). */
+function hubOfWindow(windowId: string): string | undefined {
+  if (windowId === MAIN_WINDOW_ID) return mainHubId;
+  if (windowId.startsWith('detached:')) return detachedWindows.get(windowId.slice('detached:'.length))?.hubId;
+  return undefined;
 }
 
 function hubIdOf(ctx: ResolvedIpcSender<DetachedEntry>): string {
@@ -284,13 +294,37 @@ function broadcastForwardsChanged(
   }
 }
 
-function switchMainWindowHub(targetHubId: string): boolean {
+/** Whether the main window may show hubId now. */
+function canShowHub(hubId: string): boolean {
   if (!serving || quitting || reportingError) return false;
-  if (targetHubId !== DEFAULT_LOCAL_HUB_ID) {
-    const rec = remoteHubs?.store.get(targetHubId);
-    if (!rec || !isKnownAddressKind(rec.address)) return false;
-    ensureRemoteHubRouter(targetHubId);
-  }
+  if (hubId === DEFAULT_LOCAL_HUB_ID) return true;
+  const rec = remoteHubs?.store.get(hubId);
+  return !!rec && isKnownAddressKind(rec.address);
+}
+
+/** The close guards of the windows a hub switch replaces. */
+function switchedGuards(): CloseGuard[] {
+  const out: CloseGuard[] = [];
+  for (const entry of detachedWindows.values()) if (!entry.win.isDestroyed()) out.push(entry.guard);
+  if (mainWindow && !mainWindow.isDestroyed() && guard) out.push(guard);
+  return out;
+}
+
+// The page's switches ask its windows' pages about unsaved changes first
+// (hubSwitch.ts); a removed hub's windows go without asking (onRemoved).
+const hubSwitcher = hubSwitch({
+  canSwitch: canShowHub,
+  current: () => (mainWindow && !mainWindow.isDestroyed() ? mainHubId : undefined),
+  guards: switchedGuards,
+  replace: switchMainWindowHub,
+});
+
+/** Replaces the main window (and closes the detached tab windows) with
+ * targetHubId's, without asking their pages: callers ask first
+ * (hubSwitcher), or the hub they show is gone. */
+function switchMainWindowHub(targetHubId: string): boolean {
+  if (!canShowHub(targetHubId)) return false;
+  if (targetHubId !== DEFAULT_LOCAL_HUB_ID) ensureRemoteHubRouter(targetHubId);
   if (targetHubId === mainHubId && mainWindow && !mainWindow.isDestroyed()) return true;
 
   // Close detached windows belonging to the previous Hub before switching partitions.
@@ -653,6 +687,7 @@ async function fail(error: unknown) {
   // Stop before showing a modal dialog, including after a startup timeout.
   stopDevWatch();
   stopFollowing();
+  remoteBrowserLinks?.dispose();
   desktopBrowserBridge?.dispose();
   browserCdp?.dispose();
   remoteForwards?.closeAll();
@@ -1013,7 +1048,7 @@ ipc.handle('hubs.pairSsh', async (_ctx, args) =>
   remoteHubs ? await remoteHubs.pairSsh(args) : ({ ok: false, error: 'unavailable' } as const),
 );
 ipc.handle('hubs.remove', async (_ctx, hubId) => (remoteHubs ? await remoteHubs.removeHub(hubId) : false));
-ipc.handle('hubs.switchWindowHub', (_ctx, hubId) => switchMainWindowHub(hubId));
+ipc.handle('hubs.switchWindowHub', (_ctx, hubId) => hubSwitcher.request(hubId));
 ipc.handle('hubs.reconnect', async (_ctx, hubId) => (remoteHubs ? await remoteHubs.reconnect(hubId) : false));
 ipc.handle('hubs.setNotifications', async (_ctx, { hubId, enabled }) =>
   remoteHubs ? await remoteHubs.setNotifications(hubId, enabled) : false,
@@ -1117,6 +1152,21 @@ function materialOptions(): Pick<BrowserWindowConstructorOptions, 'visualEffectS
   return platform === 'darwin' ? { visualEffectState: 'active' } : {};
 }
 
+/** A page that did not take a hub switch's question (one that hangs):
+ * whether its unsaved changes may go, asked natively over its window. */
+async function leaveNatively(win: BrowserWindow): Promise<boolean> {
+  if (win.isDestroyed()) return false;
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning',
+    buttons: [t('unsaved.leave'), t('dialog.cancel')],
+    defaultId: 1,
+    cancelId: 1,
+    message: t('unsaved.title'),
+    detail: t('unsaved.leaveDetail'),
+  });
+  return response === 0 && !win.isDestroyed();
+}
+
 function createWindow(opts?: { bounds?: Electron.Rectangle; maximized?: boolean }) {
   // When reopening on macOS (`showMain()`), verify the selected remote Hub still
   // exists and re-attach this window so its hublink session resumes/stays active.
@@ -1153,17 +1203,18 @@ function createWindow(opts?: { bounds?: Electron.Rectangle; maximized?: boolean 
   mainWindow = win;
   if (drawnMaterial()) applyMaterial(win);
   const g = closeGuard({
-    ask: () => {
+    ask: (purpose) => {
       // The question shows in the window: in front, also from the Dock's Quit.
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();
-      win.webContents.send(channels.closeRequest);
+      win.webContents.send(channels.closeRequest, purpose === 'switch' ? 'switch' : undefined);
     },
     close: () => {
       if (!win.isDestroyed()) win.close();
     },
     cancelled: cancelQuit,
+    confirmNative: () => leaveNatively(win),
     setTimer: (fn, ms) => {
       const t = setTimeout(fn, ms);
       return () => clearTimeout(t);
@@ -1303,7 +1354,7 @@ function openDetachedTabWindow(req: OpenTabWindowOptions, callerHubId: string = 
   });
   if (drawnMaterial()) applyMaterial(win);
   const g = closeGuard({
-    ask: () => {
+    ask: (purpose) => {
       // Only bring the detached window in front when it actually has unsaved
       // edits to ask about (avoiding focus flashes during clean close/dock).
       if (g.hasUnsaved()) {
@@ -1311,13 +1362,16 @@ function openDetachedTabWindow(req: OpenTabWindowOptions, callerHubId: string = 
         win.show();
         win.focus();
       }
-      const reason: 'close' | 'quit' = quitting || quitAfterClose ? 'quit' : 'close';
+      // A switch keeps the window's tab (as a quit does) and leaves it
+      // detached should the switch not happen.
+      const reason: CloseReason = purpose === 'switch' ? 'switch' : quitting || quitAfterClose ? 'quit' : 'close';
       win.webContents.send(channels.closeRequest, reason);
     },
     close: () => {
       if (!win.isDestroyed()) win.close();
     },
     cancelled: cancelQuit,
+    confirmNative: () => leaveNatively(win),
     setTimer: (fn, ms) => {
       const t = setTimeout(fn, ms);
       return () => clearTimeout(t);
@@ -1402,6 +1456,7 @@ app.on('before-quit', (event) => {
   bootGate?.abort();
   stopDevWatch();
   stopFollowing();
+  remoteBrowserLinks?.dispose();
   desktopBrowserBridge?.dispose();
   browserCdp?.dispose();
   remoteForwards?.closeAll();
@@ -1572,18 +1627,23 @@ if (debugPort.kind === 'rejected') {
         onConnected: (hubId, sess) => {
           remoteVault?.invalidate(hubId);
           remoteForwards?.onHubReconnected(hubId, sess);
+          // The hub's agents reach the browser views of its windows (remoteBrowser.ts).
+          remoteBrowserLinks?.connect(hubId, sess);
         },
         onDisconnected: (hubId) => {
           remoteVault?.invalidate(hubId);
           remoteForwards?.onHubDisconnected(hubId);
+          remoteBrowserLinks?.disconnect(hubId);
         },
         onRevoked: (hubId) => {
           remoteVault?.invalidate(hubId);
           remoteForwards?.onHubRevoked(hubId);
+          remoteBrowserLinks?.disconnect(hubId);
         },
         onRemoved: async (hubId) => {
           remoteVault?.invalidate(hubId);
           remoteForwards?.onHubRemoved(hubId);
+          remoteBrowserLinks?.disconnect(hubId);
           for (const entry of [...detachedWindows.values()]) {
             if (entry.hubId === hubId && !entry.win.isDestroyed()) entry.win.destroy();
           }
@@ -1652,8 +1712,18 @@ if (debugPort.kind === 'rejected') {
       browserHost.configureSession(BROWSER_PARTITION);
       const browserExtractor = new BrowserExtractor({ host: browserHost, origin });
       browserCdp = new BrowserCdpController({ host: browserHost, origin });
-      desktopBrowserBridge = new DesktopBrowserBridge({ extractor: browserExtractor, cdp: browserCdp });
-      desktopBrowserBridge.attachLocalHub(host);
+      // Each hub reaches only the browser views of its own windows.
+      const tracked = browserHost;
+      desktopBrowserBridge = new DesktopBrowserBridge({
+        extractor: browserExtractor,
+        cdp: browserCdp,
+        hubOf: (viewId) => {
+          const view = tracked.getTrackedView(viewId);
+          return view ? hubOfWindow(view.windowId) : undefined;
+        },
+      });
+      desktopBrowserBridge.attachLocalHub(host, DEFAULT_LOCAL_HUB_ID);
+      remoteBrowserLinks = new RemoteBrowserLinks({ bridge: desktopBrowserBridge });
       vscodeHost = new VscodeHost({
         framePreloadPath: join(__dirname, 'frames.cjs'),
         getHub: (hubId) => (hubId === DEFAULT_LOCAL_HUB_ID ? host : ensureRemoteHubRouter(hubId)?.asVscodeHubEndpoint()),

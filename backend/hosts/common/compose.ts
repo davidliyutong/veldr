@@ -118,6 +118,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     chats: () => buildCollabChatBridge(chat),
     browser: desktopBrowser,
     browserCdp: desktopBrowser,
+    desktopControl: (ch, owner) => desktopBrowser.adoptChannel(ch, owner),
   });
   return [
     providers,

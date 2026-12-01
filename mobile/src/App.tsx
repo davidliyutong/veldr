@@ -10,15 +10,15 @@ import {
 } from './auth/index.ts';
 import { APP_NAME } from './brand.ts';
 import { t, type Locale } from './i18n/index.ts';
-import { BoundedQueueFullError, MobileActionUncertainError, MobileOpsClient } from './ops/index.ts';
+import { BoundedQueueFullError, HubOpsLink, MobileActionUncertainError, MobileOpsClient } from './ops/index.ts';
 import { subscribeWebPush, unsubscribeWebPush } from './push/index.ts';
 import { useMobileStore, type AttentionInboxItem, type MobileTab } from './state/mobileStore.ts';
 import { MobileNamespaceStore, type HubPairingRecord } from './storage/index.ts';
 import {
   connectBrowserWebRtcTransport,
   connectBrowserWssTransport,
-  openMobileNoiseSession,
-  type MobileNoiseSession,
+  openMobileHublinkSession,
+  type MobileHublinkSession,
 } from './transport/index.ts';
 import { ChatView } from './ui/ChatView.tsx';
 import { HubsView } from './ui/HubsView.tsx';
@@ -82,7 +82,7 @@ export function App({
   } = useMobileStore();
 
   const [queueError, setQueueError] = useState<string | null>(null);
-  const sessionRef = useRef<MobileNoiseSession | null>(null);
+  const sessionRef = useRef<MobileHublinkSession | null>(null);
   const pairingAbortRef = useRef<AbortController | null>(null);
 
   const opsRef = useRef<MobileOpsClient | null>(null);
@@ -189,7 +189,7 @@ export function App({
   }, [account, activeHubId, storage, setUncertainActions, selectChat, selectTerminal]);
 
   const disconnectActiveHub = useCallback(() => {
-    opsRef.current?.detachTransport('user_disconnect');
+    opsRef.current?.detachLink('user_disconnect');
     sessionRef.current?.close('user_disconnect');
     sessionRef.current = null;
     setConnection({ status: 'disconnected', transportKind: null, noiseVerified: false, leaseExpiresAt: null });
@@ -235,18 +235,27 @@ export function App({
           l0 = rtc;
         }
 
-        const noiseSession = await openMobileNoiseSession(l0, {
+        // The same hublink session layer as the desktop's: Noise IK, then
+        // hublink's multiplexer, the operations being the Hub's own routes.
+        const session = await openMobileHublinkSession(l0, {
           staticKeyPair: {
             privateKey: deviceKeys.noisePrivateKey,
             publicKey: deviceKeys.noisePublicKeyRaw,
           },
           pinnedHubPubkey: pairing.hubPubkey,
         });
+        if (session.noise.mode !== 'normal') {
+          // The Hub takes only a pair request from a device it does not know.
+          session.close('not_paired');
+          setConnection({ status: 'disconnected', noiseVerified: false });
+          setStatusMessage(t('status.notPaired'));
+          return;
+        }
 
-        sessionRef.current = noiseSession;
-        opsRef.current!.attachTransport(noiseSession.transport);
-        noiseSession.transport.onClose(() => {
-          if (sessionRef.current === noiseSession) {
+        sessionRef.current = session;
+        opsRef.current!.attachLink(new HubOpsLink(session, { hubId: pairing.hubId }));
+        session.onClose(() => {
+          if (sessionRef.current === session) {
             sessionRef.current = null;
             setConnection({ status: 'disconnected', noiseVerified: false });
           }
@@ -254,7 +263,7 @@ export function App({
 
         setConnection({
           status: 'connected',
-          transportKind: noiseSession.transportKind === 'wss' ? 'wss' : 'rtc',
+          transportKind: session.transportKind === 'wss' ? 'wss' : 'rtc',
           noiseVerified: true,
           leaseExpiresAt: leaseExpires,
         });
@@ -515,9 +524,10 @@ export function App({
           }}
           onMarkSeen={(id) => {
             markInboxSeenLocal(id);
-            if (isConnected) {
+            const item = inbox.find((i) => i.id === id);
+            if (isConnected && item?.chatId && item.seq) {
               try {
-                void opsRef.current!.markInboxSeen(id).promise.catch(() => {});
+                void opsRef.current!.markInboxSeen(item.machineId, item.chatId, item.seq).promise.catch(() => {});
               } catch {
                 // ignore if queue full
               }

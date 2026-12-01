@@ -2,7 +2,17 @@
 // SubjectPublicKeyInfo (SPKI) SHA-256 pinning helpers for WSS direct endpoints
 // (PLAN.md §8.1). Uses only `node:crypto` and `node:tls` — no external CLI tools.
 
-import { createHash, createSign, generateKeyPairSync, randomBytes, timingSafeEqual, X509Certificate } from 'node:crypto';
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  createSign,
+  generateKeyPairSync,
+  randomBytes,
+  timingSafeEqual,
+  X509Certificate,
+  type KeyObject,
+} from 'node:crypto';
 import type { PeerCertificate } from 'node:tls';
 
 export interface SelfSignedCertOptions {
@@ -18,6 +28,9 @@ export interface SelfSignedCertOptions {
   readonly notBefore?: Date;
   /** Explicit validity end. */
   readonly notAfter?: Date;
+  /** An ECDSA P-256 private key (PKCS#8 PEM) to certify instead of a new
+   * one: a renewed certificate of the same key keeps its SPKI pin. */
+  readonly keyPem?: string;
 }
 
 export interface GeneratedSelfSignedCert {
@@ -272,7 +285,18 @@ const OID_SUBJECT_ALT_NAME = [2, 5, 29, 17] as const;
 
 /** Generates a fresh self-signed ECDSA P-256 X.509 v3 certificate in pure Node crypto. */
 export function generateSelfSignedCert(opts: SelfSignedCertOptions = {}): GeneratedSelfSignedCert {
-  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  let publicKey: KeyObject;
+  let privateKey: KeyObject;
+  if (opts.keyPem) {
+    privateKey = createPrivateKey(opts.keyPem);
+    const curve = privateKey.asymmetricKeyDetails?.namedCurve;
+    if (privateKey.asymmetricKeyType !== 'ec' || (curve !== 'prime256v1' && curve !== 'P-256')) {
+      throw new RangeError('keyPem must be an ECDSA P-256 private key');
+    }
+    publicKey = createPublicKey(privateKey);
+  } else {
+    ({ publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }));
+  }
   const spkiDer = Buffer.from(publicKey.export({ type: 'spki', format: 'der' }));
   const keyPem = String(privateKey.export({ type: 'pkcs8', format: 'pem' }));
 

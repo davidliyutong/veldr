@@ -171,9 +171,120 @@ describe('SqliteDriver (real node:sqlite)', () => {
     }
   });
 
+  // The key the UI sends for a row: its values of the columns queryRows names as its key.
+  const keyOf = (row: Record<string, unknown>, primaryKeys: string[]) => Object.fromEntries(primaryKeys.map((k) => [k, row[k]]));
+  const countRows = (path: string, table: string) => {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      return Number((db.prepare(`SELECT COUNT(*) AS n FROM "${table}"`).get() as { n: number }).n);
+    } finally {
+      db.close();
+    }
+  };
+
+  test('a primary key that may hold NULLs is no row identity: an edit or delete of one of two NULL-keyed twins changes only it', async () => {
+    // SQLite lets an ordinary table's non-INTEGER primary key hold NULL in several rows.
+    const path = tempSqlite(`
+      CREATE TABLE tags (id TEXT PRIMARY KEY, label TEXT);
+      INSERT INTO tags VALUES (NULL, 'dup'), (NULL, 'dup'), ('k', 'keep');
+    `);
+    const rw = new SqliteDriver(path, { readOnly: false });
+    try {
+      const res = await rw.queryRows({ table: 'tags', filters: [{ column: 'id', op: 'is_null' }] });
+      expect(res.rows).toHaveLength(2);
+      const [first, second] = res.rows as [Record<string, unknown>, Record<string, unknown>];
+
+      const del = await rw.deleteRow({ table: 'tags', key: keyOf(second, res.primaryKeys), original: second });
+      expect(del.deleted).toBe(1);
+      expect(countRows(path, 'tags')).toBe(2);
+
+      const upd = await rw.updateRow({ table: 'tags', key: keyOf(first, res.primaryKeys), original: first, changes: { label: 'edited' } });
+      expect(upd.updated).toBe(1);
+      const after = await rw.queryRows({ table: 'tags', sort: [{ column: 'label', dir: 'asc' }] });
+      expect(after.rows.map((r) => r.label)).toEqual(['edited', 'keep']);
+      expect(res.primaryKeys).toEqual([SQLITE_ROWID_COL]);
+    } finally {
+      await rw.close();
+    }
+  });
+
+  test('chooses a row identity SQLite guarantees unique and not NULL, and refuses edits without one', async () => {
+    const path = tempSqlite(`
+      CREATE TABLE alias (id INTEGER PRIMARY KEY, v TEXT);
+      CREATE TABLE nn (k TEXT NOT NULL PRIMARY KEY, v TEXT);
+      CREATE TABLE wr (k TEXT, j INT, v TEXT, PRIMARY KEY (k, j)) WITHOUT ROWID;
+      CREATE TABLE descpk (id INTEGER PRIMARY KEY DESC, v TEXT);
+      CREATE TABLE shadow (_rowid_ TEXT, v TEXT);
+      CREATE TABLE hidden (rowid TEXT, _rowid_ TEXT, oid TEXT);
+      INSERT INTO shadow VALUES ('same', 'a'), ('same', 'b');
+      INSERT INTO hidden VALUES ('r', 'r', 'o');
+      CREATE VIEW v_alias AS SELECT * FROM alias;
+    `);
+    const rw = new SqliteDriver(path, { readOnly: false });
+    try {
+      const keys = async (table: string) => (await rw.queryRows({ table })).primaryKeys;
+      expect(await keys('alias')).toEqual(['id']);
+      expect(await keys('nn')).toEqual(['k']);
+      expect(await keys('wr')).toEqual(['k', 'j']);
+      // INTEGER PRIMARY KEY DESC is not the rowid's alias, so it may hold NULLs.
+      expect(await keys('descpk')).toEqual([SQLITE_ROWID_COL]);
+      expect(await keys('shadow')).toEqual([SQLITE_ROWID_COL]);
+      expect(await keys('hidden')).toEqual([]);
+      expect(await keys('v_alias')).toEqual([]);
+
+      // A column named _rowid_ hides that name: the rowid is reached by another of its names.
+      const shadow = await rw.queryRows({ table: 'shadow', sort: [{ column: 'v', dir: 'asc' }] });
+      const a = shadow.rows[0]!;
+      expect(a.v).toBe('a');
+      const upd = await rw.updateRow({ table: 'shadow', key: keyOf(a, shadow.primaryKeys), original: a, changes: { v: 'a2' } });
+      expect(upd.updated).toBe(1);
+      const after = await rw.queryRows({ table: 'shadow', sort: [{ column: 'v', dir: 'asc' }] });
+      expect(after.rows.map((r) => r.v)).toEqual(['a2', 'b']);
+
+      // Every name of the rowid hidden by a column: no row identity, no single-row edits.
+      const row = (await rw.queryRows({ table: 'hidden' })).rows[0]!;
+      await expect(rw.updateRow({ table: 'hidden', key: { rowid: 'r' }, original: row, changes: { oid: 'x' } })).rejects.toMatchObject({
+        code: 'no_primary_key',
+      });
+    } finally {
+      await rw.close();
+    }
+  });
+
+  test('rolls back an update or delete whose key matches more than one row (409 ambiguous_row)', async () => {
+    // The primary key's index compares with BINARY while "=" on the column uses NOCASE:
+    // 'a' and 'A' are distinct keys that the same key predicate matches.
+    const path = tempSqlite(`
+      CREATE TABLE words (w TEXT COLLATE NOCASE, n INT, PRIMARY KEY (w COLLATE BINARY)) WITHOUT ROWID;
+      INSERT INTO words VALUES ('a', 1), ('A', 1);
+    `);
+    const rw = new SqliteDriver(path, { readOnly: false });
+    try {
+      const res = await rw.queryRows({ table: 'words', filters: [{ column: 'w', op: 'eq', value: 'a' }] });
+      expect(res.primaryKeys).toEqual(['w']);
+      const row = res.rows.find((r) => r.w === 'a')!;
+
+      await expect(
+        rw.updateRow({ table: 'words', key: keyOf(row, res.primaryKeys), original: row, changes: { n: 2 } }),
+      ).rejects.toMatchObject({
+        code: 'ambiguous_row',
+        status: 409,
+      });
+      await expect(rw.deleteRow({ table: 'words', key: keyOf(row, res.primaryKeys), original: row })).rejects.toMatchObject({
+        code: 'ambiguous_row',
+        status: 409,
+      });
+      expect(countRows(path, 'words')).toBe(2);
+      const all = await rw.queryRows({ table: 'words' });
+      expect(all.rows.map((r) => r.n)).toEqual([1, 1]);
+    } finally {
+      await rw.close();
+    }
+  });
+
   test('maps SQLITE_BUSY during BEGIN IMMEDIATE in updateRow and deleteRow to 503 busy', async () => {
     const path = tempSqlite(`
-      CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+      CREATE TABLE kv (k TEXT NOT NULL PRIMARY KEY, v TEXT);
       INSERT INTO kv VALUES ('a', '1');
     `);
     const locker = new DatabaseSync(path);
@@ -225,6 +336,7 @@ describe('PostgresDriver (mock pool)', () => {
   test('executes parameterized queries and handles optimistic 409 conflicts with rollback', async () => {
     const queries: Array<{ sql: string; params?: unknown[] }> = [];
     let updateRowCount = 1;
+    let deleteRowCount = 1;
     const handleQuery = async (sql: string, params?: unknown[]) => {
       queries.push({ sql, params });
       if (sql.includes('FROM information_schema.tables') && sql.includes('table_name = $2')) {
@@ -264,12 +376,12 @@ describe('PostgresDriver (mock pool)', () => {
       if (sql.startsWith('SELECT "id", "balance"')) return { rows: [{ id: 1, balance: 100 }], rowCount: 1 };
       if (sql.startsWith('INSERT INTO')) return { rows: [{ id: 2, balance: 50 }], rowCount: 1 };
       if (sql.startsWith('UPDATE')) {
-        return updateRowCount ? { rows: [{ id: 1, balance: 150 }], rowCount: 1 } : { rows: [], rowCount: 0 };
+        return { rows: Array.from({ length: updateRowCount }, () => ({ id: 1, balance: 150 })), rowCount: updateRowCount };
       }
       if (sql.startsWith('SELECT * FROM "public"."accounts" WHERE "id" = $1')) {
         return { rows: [{ id: 1, balance: 999 }], rowCount: 1 };
       }
-      if (sql.startsWith('DELETE FROM')) return { rows: [], rowCount: 1 };
+      if (sql.startsWith('DELETE FROM')) return { rows: [], rowCount: deleteRowCount };
       return { rows: [], rowCount: 0 };
     };
     const client: PgClientLike = { query: handleQuery, release: () => {} };
@@ -302,6 +414,23 @@ describe('PostgresDriver (mock pool)', () => {
     expect(err).toBeInstanceOf(ConflictFail);
     expect((err as ConflictFail).current).toEqual({ id: 1, balance: 999 });
     expect(queries.some((q) => q.sql === 'ROLLBACK')).toBe(true);
+
+    // A write that changed more than one row is rolled back, never committed.
+    const committed = () => queries.filter((q) => q.sql === 'COMMIT').length;
+    const before = committed();
+    updateRowCount = 2;
+    await expect(
+      drv.updateRow({ schema: 'public', table: 'accounts', key: { id: 1 }, original: { id: 1, balance: 100 }, changes: { balance: 150 } }),
+    ).rejects.toMatchObject({ code: 'ambiguous_row', status: 409 });
+    deleteRowCount = 2;
+    await expect(
+      drv.deleteRow({ schema: 'public', table: 'accounts', key: { id: 1 }, original: { id: 1, balance: 100 } }),
+    ).rejects.toMatchObject({
+      code: 'ambiguous_row',
+      status: 409,
+    });
+    expect(committed()).toBe(before);
+    expect(queries.at(-1)?.sql).toBe('ROLLBACK');
     await drv.close();
   });
 });
@@ -344,13 +473,17 @@ describe('MysqlDriver (mock pool)', () => {
       if (sql.startsWith('SELECT `id`, `status`')) return [[{ id: 10, status: 'open' }], []];
       if (sql.startsWith('UPDATE')) return [{ affectedRows: affected }, []];
       if (sql.startsWith('SELECT * FROM `shop`.`orders`')) return [[{ id: 10, status: 'shipped' }], []];
+      if (sql.startsWith('DELETE')) return [{ affectedRows: affected }, []];
       return [{ affectedRows: 1, insertId: 11 }, []];
     };
     let rolledBack = false;
+    let commits = 0;
     const conn: MysqlConnLike = {
       execute: handleExec,
       beginTransaction: async () => {},
-      commit: async () => {},
+      commit: async () => {
+        commits++;
+      },
       rollback: async () => {
         rolledBack = true;
       },
@@ -378,6 +511,21 @@ describe('MysqlDriver (mock pool)', () => {
     expect(err).toBeInstanceOf(ConflictFail);
     expect((err as ConflictFail).current).toEqual({ id: 10, status: 'shipped' });
     expect(rolledBack).toBe(true);
+
+    // A write that matched more than one row is rolled back, never committed.
+    affected = 2;
+    rolledBack = false;
+    await expect(
+      drv.updateRow({ table: 'orders', key: { id: 10 }, original: { id: 10, status: 'open' }, changes: { status: 'cancelled' } }),
+    ).rejects.toMatchObject({ code: 'ambiguous_row', status: 409 });
+    expect(rolledBack).toBe(true);
+    rolledBack = false;
+    await expect(drv.deleteRow({ table: 'orders', key: { id: 10 }, original: { id: 10, status: 'open' } })).rejects.toMatchObject({
+      code: 'ambiguous_row',
+      status: 409,
+    });
+    expect(rolledBack).toBe(true);
+    expect(commits).toBe(0);
     await drv.close();
   });
 });

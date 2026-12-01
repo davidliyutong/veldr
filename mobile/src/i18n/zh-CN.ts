@@ -12,6 +12,7 @@ export const zhCN: Messages = {
   'status.reconnecting': '重连中…',
   'status.disconnected': '已断开',
   'status.revoked': '已撤销',
+  'status.notPaired': '该 Hub 还不认识这台手机：请先在 Hub 上确认配对。',
   'status.transport.rtc': 'WebRTC 直连',
   'status.transport.wss': 'WSS 直连',
   'status.noiseVerified': 'Noise IK 已校验',

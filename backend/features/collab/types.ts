@@ -46,6 +46,21 @@ export function workspaceKey(ref: WorkspaceRef): string {
   return `${ref.hubId}/${ref.nodeId}/${ref.workspaceId}`;
 }
 
+/** Who presents an agent session's id: the session is bound to the caller
+ * that registered it, as its authenticated transport names it (never a
+ * request's own claim), and only that caller may call tools as it. */
+export type CollabPrincipal = string;
+
+/** The desktop app's built-in hub windows (its main process vouches for them). */
+export const DESKTOP_PRINCIPAL: CollabPrincipal = 'desktop';
+
+/** A paired hublink device, by the id its Noise IK key authenticated. */
+export const devicePrincipal = (deviceId: string): CollabPrincipal => `device:${deviceId}`;
+
+/** A node, by the machine whose agent connection a call came over: the
+ * agents it runs (a session start_agent spawned on it) call through it. */
+export const nodePrincipal = (nodeId: string): CollabPrincipal => `node:${nodeId}`;
+
 export function parseWorkspaceKey(key: string): WorkspaceRef | undefined {
   const parts = key.split('/');
   if (parts.length !== 3) return undefined;

@@ -55,6 +55,8 @@ export type DialogRequest =
       kind: 'unsaved';
       /** The files with unsaved changes, and where each is. */
       files: { name: string; place: string }[];
+      /** A hub switch replaces the window, rather than its closing. */
+      switching?: boolean;
       /** Save all, Don't Save, Cancel, or show the file at that index. */
       resolve(v: UnsavedAnswer | undefined): void;
     };
@@ -133,10 +135,11 @@ export function saveChangesDialog(opts: { title: string; message: string }): Pro
  * the window (cancel), or keep it and show a file (its index). */
 export type UnsavedAnswer = 'save' | 'discard' | 'cancel' | { show: number };
 
-/** Asks, before the app closes, about the files with unsaved changes it
- * lists with where each is (Escape cancels). */
-export function quitDialog(files: { name: string; place: string }[]): Promise<UnsavedAnswer> {
-  return new Promise((resolve) => show({ kind: 'unsaved', files, resolve: (v) => resolve(v ?? 'cancel') }));
+/** Asks, before the app closes (or switching shows another hub in its
+ * window), about the files with unsaved changes it lists with where each
+ * is (Escape cancels). */
+export function quitDialog(files: { name: string; place: string }[], switching = false): Promise<UnsavedAnswer> {
+  return new Promise((resolve) => show({ kind: 'unsaved', files, switching, resolve: (v) => resolve(v ?? 'cancel') }));
 }
 
 /** Asks for the working directory and name of a new workspace on machine m. */

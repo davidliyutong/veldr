@@ -1,6 +1,8 @@
 // PostgreSQL adapter backed by the `pg` JavaScript driver.
 // Every query uses $1..$n bound parameters, schema-whitelisted quoted
 // identifiers, and transactional optimistic conflict detection on writes.
+// A single-row write addresses its row by the primary key (unique and NOT
+// NULL), and is rolled back unless it changed exactly one row.
 import { Pool, type PoolConfig } from 'pg';
 import { Fail } from '#kernel/fail.ts';
 import {
@@ -12,6 +14,7 @@ import {
   buildUpdateQuery,
 } from '../query.ts';
 import {
+  ambiguousRowFail,
   ConflictFail,
   normalizeRow,
   sanitizeDbError,
@@ -316,14 +319,16 @@ export class PostgresDriver implements DbDriver {
       client = await this.#pool.connect();
       await client.query('BEGIN');
       const res = await client.query(built.sql, built.params);
-      if ((res.rowCount ?? res.rows.length) === 0) {
+      const updated = res.rowCount ?? res.rows.length;
+      if (updated === 0) {
         const cur = await client.query(byKey.sql, byKey.params);
         await client.query('ROLLBACK');
         throw new ConflictFail(cur.rows[0] ? normalizeRow(cur.rows[0]) : null);
       }
+      if (updated > 1) throw ambiguousRowFail(updated);
       await client.query('COMMIT');
       return {
-        updated: res.rowCount ?? res.rows.length,
+        updated,
         ...(res.rows[0] ? { row: normalizeRow(res.rows[0]) } : {}),
       };
     } catch (e) {
@@ -360,13 +365,15 @@ export class PostgresDriver implements DbDriver {
       client = await this.#pool.connect();
       await client.query('BEGIN');
       const res = await client.query(built.sql, built.params);
-      if ((res.rowCount ?? 0) === 0) {
+      const deleted = res.rowCount ?? 0;
+      if (deleted === 0) {
         const cur = await client.query(byKey.sql, byKey.params);
         await client.query('ROLLBACK');
         throw new ConflictFail(cur.rows[0] ? normalizeRow(cur.rows[0]) : null);
       }
+      if (deleted > 1) throw ambiguousRowFail(deleted);
       await client.query('COMMIT');
-      return { deleted: res.rowCount ?? 1 };
+      return { deleted };
     } catch (e) {
       if (client) {
         await client.query('ROLLBACK').catch(() => {});

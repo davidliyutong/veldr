@@ -10,6 +10,7 @@ export type DeviceClass = 'desktop' | 'mobile';
 export type ResourceKind = 'machine' | 'workspace' | 'plugin';
 
 export type AccessOperation =
+  | 'hub'
   | 'attention'
   | 'chat'
   | 'terminal'
@@ -26,6 +27,7 @@ export type AccessOperation =
   | 'history'
   | 'ai'
   | 'whiteboard'
+  | 'collab'
   | 'machines'
   | 'settings'
   | 'access';
@@ -157,7 +159,7 @@ export const canAdminResource = (caps: CallerCapabilities | null, kind: Resource
 export const canPerformOperation = (caps: CallerCapabilities | null, op: AccessOperation): boolean => {
   if (!caps) return true;
   if (op in caps.operations) return caps.operations[op] === true;
-  return caps.deviceClass !== 'mobile' || op === 'attention' || op === 'chat' || op === 'terminal';
+  return caps.deviceClass !== 'mobile' || op === 'hub' || op === 'attention' || op === 'chat' || op === 'terminal';
 };
 
 export interface AccessStoreState {

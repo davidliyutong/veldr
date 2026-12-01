@@ -1,7 +1,8 @@
 // Whiteboard tab pane ({view: {id, plugin: 'whiteboard', kind: 'board', boardId}}):
 // embeds Excalidraw with local bundled fonts, debounced autosave with optimistic
 // concurrency version checks, conflict resolution (reload / overwrite), theme
-// synchronization, board switcher, and multi-workspace binding selector.
+// synchronization, board switcher (saving the pending edit before another
+// board loads), and multi-workspace binding selector.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, FolderKanban, PenTool, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { canOperateResource, useAccess } from '../../access';
@@ -13,6 +14,7 @@ import { setUnsaved } from '../../state/panes';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { askUnsaved } from '../../unsaved';
 import type { PaneViewProps } from '../api';
 import {
   whiteboardApi,
@@ -146,12 +148,17 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   const latestFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
   const savedFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const inFlightRef = useRef(false);
+  /** The save in flight, resolving true once saved. */
+  const savingRef = useRef<Promise<boolean> | null>(null);
   const queuedRef = useRef(false);
   const conflictRef = useRef(false);
   const mountedRef = useRef(true);
   const apiRef = useRef<ExcalidrawCanvasHandle | null>(null);
   const generationRef = useRef(0);
+  /** Counts the board loads: a save started under an earlier one leaves the refs alone. */
+  const loadRef = useRef(0);
+  /** Set while the pane settles its edit to show another board. */
+  const switchingRef = useRef(false);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== undefined) {
@@ -169,6 +176,8 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   useEffect(() => {
     mountedRef.current = true;
     clearTimer();
+    loadRef.current += 1;
+    savingRef.current = null;
     queuedRef.current = false;
     conflictRef.current = false;
     if (!boardId) {
@@ -238,11 +247,11 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   }, []);
 
   const performSave = useCallback(
-    async (overrideBaseVersion?: number): Promise<boolean> => {
-      if (!boardId || readOnly) return false;
-      if (inFlightRef.current) {
+    (overrideBaseVersion?: number): Promise<boolean> => {
+      if (!boardId || readOnly) return Promise.resolve(false);
+      if (savingRef.current) {
         queuedRef.current = true;
-        return false;
+        return Promise.resolve(false);
       }
       const baseVersion = overrideBaseVersion ?? versionRef.current;
       const nextTitle = titleRef.current;
@@ -250,33 +259,47 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       const nextFp = latestFingerprintRef.current;
       if (overrideBaseVersion === undefined && nextFp === savedFingerprintRef.current && nextTitle === savedTitleRef.current) {
         setSaveState({ kind: 'saved' });
-        return true;
+        return Promise.resolve(true);
       }
       if (savePayloadBytes(baseVersion, nextTitle, nextData) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
         conflictRef.current = false;
         setSaveState({ kind: 'too_large' });
-        return false;
+        return Promise.resolve(false);
       }
 
-      inFlightRef.current = true;
       queuedRef.current = false;
       conflictRef.current = false;
       setSaveState({ kind: 'saving' });
+      const load = loadRef.current;
+      const saving = save();
+      savingRef.current = saving;
+      return saving;
 
-      try {
-        const saved = await whiteboardApi.save(boardId, {
-          version: baseVersion,
-          title: nextTitle,
-          data: nextData,
-        });
-        if (!mountedRef.current) return true;
+      async function save(): Promise<boolean> {
+        try {
+          const saved = await whiteboardApi.save(boardId, {
+            version: baseVersion,
+            title: nextTitle,
+            data: nextData,
+          });
+          // The pane has loaded a board since (another, or this one again): the refs are that load's.
+          if (loadRef.current !== load) return true;
+          savingRef.current = null;
+          return mountedRef.current ? onSaved(saved) : true;
+        } catch (e) {
+          if (loadRef.current !== load) return false;
+          savingRef.current = null;
+          return mountedRef.current ? onFailed(e) : false;
+        }
+      }
+
+      function onSaved(saved: WhiteboardSummary): boolean {
         versionRef.current = saved.version;
         savedTitleRef.current = saved.title;
         savedFingerprintRef.current = nextFp;
         setVersion(saved.version);
         setBindings(saved.workspaces);
         noteBoardSummary(saved);
-        inFlightRef.current = false;
 
         if (queuedRef.current || isDirty()) {
           queuedRef.current = false;
@@ -290,9 +313,9 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
           setSaveState({ kind: 'saved' });
         }
         return true;
-      } catch (e) {
-        inFlightRef.current = false;
-        if (!mountedRef.current) return false;
+      }
+
+      function onFailed(e: unknown): boolean {
         if (e instanceof WhiteboardError && e.code === 'version_conflict') {
           conflictRef.current = true;
           clearTimer();
@@ -360,7 +383,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       return;
     }
     if (lastChange.kind === 'updated' && typeof lastChange.version === 'number' && lastChange.version > versionRef.current) {
-      if (inFlightRef.current) return;
+      if (savingRef.current) return;
       if (isDirty()) {
         conflictRef.current = true;
         clearTimer();
@@ -378,7 +401,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       latestDataRef.current = data;
       latestFingerprintRef.current = fingerprint;
       if (fingerprint === savedFingerprintRef.current) {
-        if (titleRef.current === savedTitleRef.current && !inFlightRef.current && !conflictRef.current) {
+        if (titleRef.current === savedTitleRef.current && !savingRef.current && !conflictRef.current) {
           clearTimer();
           setSaveState({ kind: 'saved' });
         }
@@ -450,35 +473,73 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
     void performSave(saveState.serverVersion);
   }, [saveState, performSave]);
 
+  /** Before the pane shows another board, whose load cancels the debounced
+   * autosave and replaces the edit: saves this board's unsaved edit now
+   * (after the save in flight). One that cannot be saved (a conflict, too
+   * large, a failed save) is asked about as closing the pane would be; false
+   * keeps this board. */
+  const settleEdits = useCallback(async (): Promise<boolean> => {
+    if (!boardId || readOnly || loadState.kind !== 'ready') return true;
+    for (;;) {
+      clearTimer();
+      if (savingRef.current) {
+        await savingRef.current;
+        continue;
+      }
+      if (!mountedRef.current) return false;
+      if (conflictRef.current || !isDirty() || !(await performSave())) break;
+    }
+    if (!conflictRef.current && !isDirty()) return true;
+    return askUnsaved([{ name: titleRef.current || t('whiteboard.untitled'), save: () => performSave() }]);
+  }, [boardId, readOnly, loadState.kind, clearTimer, isDirty, performSave]);
+
+  /** Shows the board `next` names in this pane once this board's edit is settled. */
+  const showBoard = useCallback(
+    async (next: () => string | Promise<string>) => {
+      if (switchingRef.current) return;
+      switchingRef.current = true;
+      try {
+        if (!(await settleEdits())) return;
+        const id = await next();
+        // Layout stores `boardId` ONLY.
+        terms.mutate(m, (l) => L.setViewFields(l, pane, whiteboardViewFields(id)));
+      } finally {
+        switchingRef.current = false;
+      }
+    },
+    [m, pane, settleEdits],
+  );
+
   const handleSwitchBoard = useCallback(
     (nextBoardId: string) => {
       setBoardsOpen(false);
-      // Layout stores `boardId` ONLY.
-      terms.mutate(m, (l) => L.setViewFields(l, pane, whiteboardViewFields(nextBoardId)));
+      if (nextBoardId !== boardId) void showBoard(() => nextBoardId);
     },
-    [m, pane],
+    [boardId, showBoard],
   );
 
   const handleCreateHere = useCallback(async () => {
     setBoardsOpen(false);
     if (readOnly) return;
     try {
-      const workspaces: WorkspaceRef[] = currentWorkspaceId ? [{ machine: m, workspace: currentWorkspaceId }] : [];
-      const created = await whiteboardApi.create({ workspaces });
-      noteBoardSummary({
-        id: created.id,
-        title: created.title,
-        version: created.version,
-        bytes: created.bytes,
-        createdAt: created.createdAt,
-        updatedAt: created.updatedAt,
-        workspaces: created.workspaces,
+      await showBoard(async () => {
+        const workspaces: WorkspaceRef[] = currentWorkspaceId ? [{ machine: m, workspace: currentWorkspaceId }] : [];
+        const created = await whiteboardApi.create({ workspaces });
+        noteBoardSummary({
+          id: created.id,
+          title: created.title,
+          version: created.version,
+          bytes: created.bytes,
+          createdAt: created.createdAt,
+          updatedAt: created.updatedAt,
+          workspaces: created.workspaces,
+        });
+        return created.id;
       });
-      terms.mutate(m, (l) => L.setViewFields(l, pane, whiteboardViewFields(created.id)));
     } catch (e) {
       useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
     }
-  }, [m, pane, currentWorkspaceId, readOnly]);
+  }, [m, currentWorkspaceId, readOnly, showBoard]);
 
   const handleToggleWorkspace = useCallback(
     async (ref: WorkspaceRef) => {

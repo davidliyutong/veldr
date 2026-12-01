@@ -97,6 +97,7 @@ export const en = {
   'databases.error.not_a_file': 'The selected path is not a regular file.',
   'databases.error.refused': 'Opening files inside protected system or hub data directories is not allowed.',
   'databases.error.no_primary_key': 'This table has no primary key; single-row edits are not supported.',
+  'databases.error.ambiguous_row': "More than one row matched this row's key, so nothing was changed.",
   'databases.error.auth_failed': 'Authentication failed: check username and password.',
   'databases.error.connect_failed': 'Could not connect to the database server.',
   'databases.error.offline': 'The target machine is not connected.',

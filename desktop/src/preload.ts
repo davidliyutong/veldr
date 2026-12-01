@@ -14,6 +14,7 @@ import {
   endpointPermits,
   HOST_ENDPOINTS,
   type CallEndpointName,
+  type CloseReason,
   type DesktopShell,
   type DetachedDesktopShell,
   type EndpointParams,
@@ -116,7 +117,7 @@ const shared = {
       ipcRenderer.send(HOST_ENDPOINTS['closeConfirm.setUnsaved'].channel, Math.min(count, CONTRACT_LIMITS.maxUnsavedCount));
     }
   },
-  onCloseRequest: (fn: (reason?: 'close' | 'quit') => void) => listenEndpoint('closeConfirm.request', (reason) => fn(reason)),
+  onCloseRequest: (fn: (reason?: CloseReason) => void) => listenEndpoint('closeConfirm.request', (reason) => fn(reason)),
   answerClose(answer: EndpointParams<'closeConfirm.answer'>) {
     sendValidated('closeConfirm.answer', answer);
   },

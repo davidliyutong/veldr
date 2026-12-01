@@ -1,7 +1,9 @@
 // L1 wire frame encoding, decoding, stream-kind lane mapping, and message
 // fragmentation for hublink (proto v1, PLAN.md §6.2).
 //
-// Depends ONLY on L0 Transport types (`./transport`).
+// Depends ONLY on L0 Transport types (`./transport`) and the platform's
+// TextEncoder/TextDecoder: the mobile PWA runs this module (and `./mux`) in
+// the browser, so it uses no Node API.
 //
 // Fixed 10-byte big-endian header:
 //   [0]     u8    type      (FrameType: 1..7)
@@ -199,6 +201,9 @@ export function decodeFrame(raw: Uint8Array): DecodedFrame {
 }
 
 const EMPTY = new Uint8Array(0);
+const UTF8_ENCODER = new TextEncoder();
+// ignoreBOM keeps a leading U+FEFF in the decoded text, as Node's decoder does.
+const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 
 /** Encodes a cumulative 64-bit flow credit offset for a CREDIT frame payload. */
 export function encodeCreditPayload(cumulativeBytes: number | bigint): Uint8Array {
@@ -219,7 +224,7 @@ export function decodeCreditPayload(payload: Uint8Array): bigint | null {
 
 /** Encodes a GOAWAY payload: [u16be code][optional UTF-8 reason]. */
 export function encodeGoawayPayload(code: number, reason = ''): Uint8Array {
-  const text = Buffer.from(reason.slice(0, 256), 'utf8');
+  const text = UTF8_ENCODER.encode(reason.slice(0, 256));
   const out = new Uint8Array(2 + text.byteLength);
   new DataView(out.buffer).setUint16(0, code & 0xffff, false);
   if (text.byteLength > 0) out.set(text, 2);
@@ -230,20 +235,20 @@ export function encodeGoawayPayload(code: number, reason = ''): Uint8Array {
 export function decodeGoawayPayload(payload: Uint8Array): { readonly code: number; readonly reason: string } | null {
   if (payload.byteLength < 2) return null;
   const code = new DataView(payload.buffer, payload.byteOffset, 2).getUint16(0, false);
-  const reason = Buffer.from(payload.buffer, payload.byteOffset + 2, payload.byteLength - 2).toString('utf8');
+  const reason = UTF8_DECODER.decode(payload.subarray(2));
   return { code, reason };
 }
 
 /** Encodes a CANCEL reason payload (bounded UTF-8, max 256 bytes). */
 export function encodeCancelReason(reason = ''): Uint8Array {
   if (!reason) return EMPTY;
-  const buf = Buffer.from(reason, 'utf8');
-  return buf.byteLength <= 256 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf.subarray(0, 256));
+  const buf = UTF8_ENCODER.encode(reason);
+  return buf.byteLength <= 256 ? buf : buf.slice(0, 256);
 }
 
 export function decodeCancelReason(payload: Uint8Array): string {
   if (payload.byteLength === 0) return '';
-  return Buffer.from(payload.buffer, payload.byteOffset, Math.min(payload.byteLength, 256)).toString('utf8');
+  return UTF8_DECODER.decode(payload.subarray(0, Math.min(payload.byteLength, 256)));
 }
 
 /** Splits a message into one or more encoded L1 frames using the MORE flag.

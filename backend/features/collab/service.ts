@@ -38,6 +38,7 @@ import {
   MAX_QUESTION_BYTES,
   MAX_RETAINED_CONFIG_VERSIONS,
   MAX_WAIT_SECONDS,
+  nodePrincipal,
   type ApprovalRecord,
   type BrowserCdpAction,
   type BrowserCdpBridge,
@@ -109,7 +110,11 @@ export interface CollabServiceOptions {
 
 export interface ToolCallContext {
   client: Client;
-  /** When relayed by an authenticated Node, binds the call to that Node id. */
+  /** Who calls (CollabPrincipal), as the authenticated transport names it:
+   * only the principal a session is bound to may call tools as it. */
+  principal: string;
+  /** For a call a node relayed over its own agent connection: that node's id
+   * (the hub's machine of the connection), never a request's claim. */
   verifiedNodeId?: string;
   signal?: AbortSignal;
 }
@@ -491,6 +496,8 @@ export class CollabService {
     }
   }
 
+  /** Registers an agent session bound to input.principal, the caller that
+   * registers it: only it may call tools as the session. */
   registerSession(input: Parameters<CollabStore['registerSession']>[0]): CollabSession {
     const ws = this.getWorkspace(input.nodeId, input.workspaceId);
     const cross = input.crossWorkspace ?? ws.crossWorkspaceMode;
@@ -613,13 +620,19 @@ export class CollabService {
     });
   }
 
-  private requireActiveSession(sessionId: string, verifiedNodeId?: string): CollabSession {
+  private requireActiveSession(sessionId: string, principal: string, verifiedNodeId?: string): CollabSession {
+    if (!principal) throw new Fail('unauthenticated', 401, 'collaboration calls need an authenticated caller');
     if (!sessionId || !validCollabId(sessionId)) {
       throw new Fail('invalid_session', 401, 'valid collaboration session required');
     }
     const session = this.store.getSession(sessionId);
     if (!session || session.status === 'closed') {
       throw new Fail('session_not_found', 401, 'collaboration session not found or closed');
+    }
+    // A session's id is no credential (listed to every viewer): it is the
+    // caller it is bound to that may act as it.
+    if (this.store.sessionPrincipal(sessionId) !== principal) {
+      throw new Fail('session_principal_mismatch', 403, 'the session belongs to another caller');
     }
     if (verifiedNodeId && session.nodeId !== verifiedNodeId) {
       throw new Fail('session_node_mismatch', 403, 'session does not belong to the relaying node');
@@ -739,7 +752,7 @@ export class CollabService {
   // --- All 25 MCP Tools (§9.3) ---
 
   async callTool(sessionId: string, toolName: string, args: Record<string, unknown>, ctx: ToolCallContext): Promise<unknown> {
-    const session = this.requireActiveSession(sessionId, ctx.verifiedNodeId);
+    const session = this.requireActiveSession(sessionId, ctx.principal, ctx.verifiedNodeId);
     return this.trackCall(session.workspaceKey, ctx.signal, async (callSignal) => {
       // Re-verify MCP enabled inside tracked call.
       if (!this.isWorkspaceMcpEnabled(session.nodeId, session.workspaceId)) {
@@ -1463,6 +1476,9 @@ export class CollabService {
 
     const created = this.store.registerSession({
       sessionId: spawnedId,
+      // The spawned agent runs on nodeId: it calls through that node's own
+      // connection, not as its spawner.
+      principal: nodePrincipal(nodeId),
       nodeId,
       workspaceId,
       agentKind,

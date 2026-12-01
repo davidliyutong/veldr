@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { sendEmailOtp, verifyEmailOtp } from '../src/core/auth';
 import { base64UrlEncode, randomBytes, toBuffer, utf8Encode } from '../src/core/crypto';
-import { registerDevice, revokeDevice } from '../src/core/devices';
+import { MAX_ACTIVE_DEVICES_PER_ACCOUNT, registerDevice, revokeDevice } from '../src/core/devices';
 import { registerHub } from '../src/core/directory';
 import {
   buildPairingPopMessage,
@@ -235,6 +235,145 @@ describe('QR pairing: 5-minute TTL, Proof-of-Possession, and single-winner confi
         expect(loser.reason).toMatchObject({ status: 409, code: 'pairing_already_confirmed' });
       }
     }
+  });
+
+  async function claimNewDevice(h: TestHarness, accountId: string, hub: { hubId: string; hubPubkey: string }, name: string) {
+    const created = await createPairingSession(h.ctx, { accountId, hubId: hub.hubId });
+    const id = await makeEd25519Identity();
+    const popSignature = await id.sign(
+      buildPairingPopMessage({
+        sessionId: created.session.id,
+        hubId: hub.hubId,
+        hubPubkey: hub.hubPubkey,
+        devicePubkey: id.pubkey,
+        challenge: created.session.challenge,
+      }),
+    );
+    await claimPairingSession(h.ctx, {
+      sessionId: created.session.id,
+      accountId,
+      credential: created.credential,
+      deviceName: name,
+      deviceClass: 'mobile',
+      devicePubkey: id.pubkey,
+      signingPubkey: id.signingPubkey,
+      signingAlg: id.signingAlg,
+      popSignature,
+    });
+    return { sessionId: created.session.id, pubkey: id.pubkey };
+  }
+
+  function pairingState(h: TestHarness, sessionId: string, pubkey: string) {
+    const session = h.db.raw
+      .query('SELECT status, confirmed_by, confirmed_device_id FROM pairing_sessions WHERE id = ?')
+      .get(sessionId) as { status: string; confirmed_by: string | null; confirmed_device_id: string | null };
+    const device = h.db.raw.query('SELECT id FROM devices WHERE pubkey = ?').get(pubkey) as { id: string } | null;
+    const pairings = h.db.raw.query('SELECT device_id FROM hub_device_pairings WHERE pairing_session_id = ?').all(sessionId) as {
+      device_id: string;
+    }[];
+    return { session, device, pairings };
+  }
+
+  test('a confirmation the device quota refuses commits nothing and succeeds when retried with room', async () => {
+    harness = await createTestHarness();
+    const { accountId, hub } = await setupAccountAndHub(harness);
+    const others = [];
+    for (let i = 0; i < MAX_ACTIVE_DEVICES_PER_ACCOUNT; i++) {
+      others.push(
+        await registerDevice(harness.ctx, {
+          accountId,
+          name: `Device ${i}`,
+          pubkey: base64UrlEncode(randomBytes(32)),
+          deviceClass: 'desktop',
+        }),
+      );
+    }
+    const { sessionId, pubkey } = await claimNewDevice(harness, accountId, hub, 'New Phone');
+
+    await expect(confirmPairingSession(harness.ctx, { sessionId, accountId, confirmedBy: 'desktop-ui' })).rejects.toMatchObject({
+      status: 429,
+      code: 'device_limit_reached',
+    });
+    const refused = pairingState(harness, sessionId, pubkey);
+    expect(refused.session).toEqual({ status: 'claimed', confirmed_by: null, confirmed_device_id: null });
+    expect(refused.device).toBeNull();
+    expect(refused.pairings).toEqual([]);
+
+    await revokeDevice(harness.ctx, { accountId, deviceId: others[0]!.id });
+    const confirmed = await confirmPairingSession(harness.ctx, { sessionId, accountId, confirmedBy: 'desktop-ui' });
+    expect(confirmed.session.status).toBe('confirmed');
+    const done = pairingState(harness, sessionId, pubkey);
+    expect(done.device?.id).toBe(confirmed.pairing.deviceId);
+    expect(done.session).toEqual({ status: 'confirmed', confirmed_by: 'desktop-ui', confirmed_device_id: confirmed.pairing.deviceId });
+    expect(done.pairings).toEqual([{ device_id: confirmed.pairing.deviceId }]);
+  });
+
+  test('a store failure while confirming rolls the whole confirmation back, and a retry completes it', async () => {
+    harness = await createTestHarness();
+    const { accountId, hub } = await setupAccountAndHub(harness);
+    const { sessionId, pubkey } = await claimNewDevice(harness, accountId, hub, 'Tablet');
+
+    // The pairing index's write fails, after the session's and the device's would have been made.
+    harness.db.raw.exec(
+      `CREATE TEMP TRIGGER fail_pairing BEFORE INSERT ON hub_device_pairings BEGIN SELECT RAISE(ABORT, 'injected failure'); END;`,
+    );
+    await expect(confirmPairingSession(harness.ctx, { sessionId, accountId, confirmedBy: 'cli' })).rejects.toThrow('injected failure');
+    const failed = pairingState(harness, sessionId, pubkey);
+    expect(failed.session).toEqual({ status: 'claimed', confirmed_by: null, confirmed_device_id: null });
+    expect(failed.device).toBeNull();
+    expect(failed.pairings).toEqual([]);
+
+    harness.db.raw.exec('DROP TRIGGER fail_pairing');
+    const confirmed = await confirmPairingSession(harness.ctx, { sessionId, accountId, confirmedBy: 'cli' });
+    expect(confirmed.session.status).toBe('confirmed');
+    expect(confirmed.session.confirmedDeviceId).toBe(confirmed.pairing.deviceId);
+    expect(pairingState(harness, sessionId, pubkey).pairings).toEqual([{ device_id: confirmed.pairing.deviceId }]);
+
+    // Confirmed once: a later confirmation is refused.
+    await expect(confirmPairingSession(harness.ctx, { sessionId, accountId, confirmedBy: 'cli' })).rejects.toMatchObject({
+      status: 409,
+      code: 'pairing_already_confirmed',
+    });
+  });
+
+  test('a device revoked while its pairing waits for confirmation is refused without confirming', async () => {
+    harness = await createTestHarness();
+    const { accountId, hub } = await setupAccountAndHub(harness);
+    const id = await makeEd25519Identity();
+    const dev = await registerDevice(harness.ctx, {
+      accountId,
+      name: 'Known Laptop',
+      pubkey: id.pubkey,
+      signingPubkey: id.signingPubkey,
+      signingAlg: 'Ed25519',
+      deviceClass: 'desktop',
+    });
+    const created = await createPairingSession(harness.ctx, { accountId, hubId: hub.hubId });
+    await claimPairingSession(harness.ctx, {
+      sessionId: created.session.id,
+      accountId,
+      credential: created.credential,
+      deviceId: dev.id,
+      popSignature: await id.sign(
+        buildPairingPopMessage({
+          sessionId: created.session.id,
+          hubId: hub.hubId,
+          hubPubkey: hub.hubPubkey,
+          devicePubkey: id.pubkey,
+          challenge: created.session.challenge,
+        }),
+      ),
+    });
+    await revokeDevice(harness.ctx, { accountId, deviceId: dev.id });
+
+    await expect(
+      confirmPairingSession(harness.ctx, { sessionId: created.session.id, accountId, confirmedBy: 'cli' }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'device_revoked',
+    });
+    expect(pairingState(harness, created.session.id, id.pubkey).session.status).toBe('claimed');
+    expect(pairingState(harness, created.session.id, id.pubkey).pairings).toEqual([]);
   });
 
   test('concurrent claim race allows EXACTLY ONE claiming device and blocks revoked devices', async () => {

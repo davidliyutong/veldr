@@ -2,11 +2,30 @@
 // (backend/features/databases/machine.ts) and directly in unit tests.
 // Opens read-only by default; writes require readOnly: false and perform
 // transactional optimistic conflict verification against original row values.
+//
+// A single-row edit addresses its row by an identity SQLite keeps unique and
+// never NULL: a declared primary key whose columns are all NOT NULL (always so
+// in a WITHOUT ROWID table) or that is the rowid's alias (INTEGER PRIMARY KEY),
+// else the rowid itself (the synthetic "__rowid__" column). An ordinary table's
+// other primary keys may hold NULL in any number of rows, so they identify
+// nothing. A table with neither (every name of its rowid hidden by a column) is
+// not edited row by row. Every update and delete runs in a transaction that is
+// rolled back unless it changed exactly one row.
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { basename } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
-import { buildDeleteQuery, buildInsertQuery, buildSelectByKeyQuery, buildSelectQuery, buildUpdateQuery, quoteSqlIdent } from '../query.ts';
 import {
+  buildDeleteQuery,
+  buildInsertQuery,
+  buildSelectByKeyQuery,
+  buildSelectQuery,
+  buildUpdateQuery,
+  quoteSqlIdent,
+  SQLITE_ROWID_NAMES,
+  type SqliteRowIdName,
+} from '../query.ts';
+import {
+  ambiguousRowFail,
   ConflictFail,
   normalizeRow,
   sanitizeDbError,
@@ -30,14 +49,15 @@ interface SqliteTableMeta {
   kind: 'table' | 'view';
   columns: DbColumn[];
   knownColumns: Set<string>;
+  /** The columns of the row identity (empty: no single-row edits). */
   primaryKeys: string[];
-  useSyntheticRowId: boolean;
+  /** The rowid's name when the rowid is the identity ("__rowid__"). */
+  rowId?: SqliteRowIdName;
 }
 
 interface MasterRow {
   name: string;
   type: 'table' | 'view';
-  sql: string | null;
 }
 
 interface TableInfoRow {
@@ -46,6 +66,10 @@ interface TableInfoRow {
   notnull: number;
   dflt_value: string | null;
   pk: number;
+}
+
+interface IndexListRow {
+  origin: string;
 }
 
 function asSqlParams(params: readonly unknown[]): SQLInputValue[] {
@@ -107,11 +131,12 @@ export class SqliteDriver implements DbDriver {
   #introspectTable(name: string): SqliteTableMeta {
     const db = this.#conn();
     const row = db
-      .prepare(`SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? AND name NOT LIKE 'sqlite_%'`)
+      .prepare(`SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name = ? AND name NOT LIKE 'sqlite_%'`)
       .get(name) as MasterRow | undefined;
     if (!row) throw new Fail('not_found', 404, `unknown table: ${name}`);
 
-    const info = db.prepare(`PRAGMA table_info(${quoteSqlIdent('sqlite', row.name)})`).all() as unknown as TableInfoRow[];
+    const table = quoteSqlIdent('sqlite', row.name);
+    const info = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as TableInfoRow[];
     const columns: DbColumn[] = info.map((c) => ({
       name: c.name,
       type: c.type || 'ANY',
@@ -119,24 +144,27 @@ export class SqliteDriver implements DbDriver {
       primaryKey: c.pk > 0,
       defaultValue: c.dflt_value,
     }));
-    const pkCols = [...info]
-      .filter((c) => c.pk > 0)
-      .sort((a, b) => a.pk - b.pk)
-      .map((c) => c.name);
-    const withoutRowId = /\bWITHOUT\s+ROWID\b/i.test(row.sql ?? '');
-    const useSyntheticRowId = row.type === 'table' && pkCols.length === 0 && !withoutRowId;
     const knownColumns = new Set(columns.map((c) => c.name));
-    const primaryKeys = row.type === 'view' ? [] : pkCols.length > 0 ? pkCols : useSyntheticRowId ? [SQLITE_ROWID_COL] : [];
-    if (useSyntheticRowId) knownColumns.add(SQLITE_ROWID_COL);
+    const meta: SqliteTableMeta = { name: row.name, kind: row.type, columns, knownColumns, primaryKeys: [] };
+    if (row.type === 'view') return meta;
 
-    return {
-      name: row.name,
-      kind: row.type,
-      columns,
-      knownColumns,
-      primaryKeys,
-      useSyntheticRowId,
-    };
+    const pk = info.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
+    // The rowid's alias has no index of its own: any other primary key has one (origin 'pk').
+    const rowIdAlias =
+      pk.length === 1 && !(db.prepare(`PRAGMA index_list(${table})`).all() as unknown as IndexListRow[]).some((i) => i.origin === 'pk');
+    if (pk.length > 0 && (rowIdAlias || pk.every((c) => c.notnull !== 0))) {
+      meta.primaryKeys = pk.map((c) => c.name);
+      return meta;
+    }
+    // A WITHOUT ROWID table's primary key is always NOT NULL, so this is a rowid table.
+    const names = new Set(columns.map((c) => c.name.toLowerCase()));
+    const rowId = SQLITE_ROWID_NAMES.find((n) => !names.has(n));
+    if (rowId && !names.has(SQLITE_ROWID_COL)) {
+      meta.rowId = rowId;
+      meta.primaryKeys = [SQLITE_ROWID_COL];
+      knownColumns.add(SQLITE_ROWID_COL);
+    }
+    return meta;
   }
 
   async ping(): Promise<void> {
@@ -187,7 +215,7 @@ export class SqliteDriver implements DbDriver {
         table: meta.name,
         knownColumns: meta.knownColumns,
         selectColumns: meta.columns.map((c) => c.name),
-        includeSqliteRowId: meta.useSyntheticRowId,
+        sqliteRowId: meta.rowId,
         filters: input.filters,
         sort: input.sort,
         page: input.page,
@@ -223,7 +251,7 @@ export class SqliteDriver implements DbDriver {
         knownColumns: meta.knownColumns,
         values: input.values,
         returning: true,
-        includeSqliteRowId: meta.useSyntheticRowId,
+        sqliteRowId: meta.rowId,
       });
       const db = this.#conn();
       const inserted = db.prepare(built.sql).get(...asSqlParams(built.params)) as Record<string, unknown> | undefined;
@@ -251,13 +279,13 @@ export class SqliteDriver implements DbDriver {
         original: input.original,
         changes: input.changes,
         returning: true,
-        includeSqliteRowId: meta.useSyntheticRowId,
+        sqliteRowId: meta.rowId,
       });
       const byKey = buildSelectByKeyQuery('sqlite', {
         table: meta.name,
         knownColumns: meta.knownColumns,
         key: input.key,
-        includeSqliteRowId: meta.useSyntheticRowId,
+        sqliteRowId: meta.rowId,
       });
 
       db.exec('BEGIN IMMEDIATE');
@@ -269,6 +297,7 @@ export class SqliteDriver implements DbDriver {
         inTx = false;
         throw new ConflictFail(cur ? normalizeRow(cur) : null);
       }
+      if (updated.length > 1) throw ambiguousRowFail(updated.length);
       db.exec('COMMIT');
       inTx = false;
       return {
@@ -300,26 +329,29 @@ export class SqliteDriver implements DbDriver {
         primaryKeys: meta.primaryKeys,
         key: input.key,
         original: input.original,
+        sqliteRowId: meta.rowId,
       });
       const byKey = buildSelectByKeyQuery('sqlite', {
         table: meta.name,
         knownColumns: meta.knownColumns,
         key: input.key,
-        includeSqliteRowId: meta.useSyntheticRowId,
+        sqliteRowId: meta.rowId,
       });
 
       db.exec('BEGIN IMMEDIATE');
       inTx = true;
       const res = db.prepare(built.sql).run(...asSqlParams(built.params));
-      if (Number(res.changes) === 0) {
+      const deleted = Number(res.changes);
+      if (deleted === 0) {
         const cur = db.prepare(byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
         db.exec('ROLLBACK');
         inTx = false;
         throw new ConflictFail(cur ? normalizeRow(cur) : null);
       }
+      if (deleted > 1) throw ambiguousRowFail(deleted);
       db.exec('COMMIT');
       inTx = false;
-      return { deleted: Number(res.changes) };
+      return { deleted };
     } catch (e) {
       if (inTx) {
         try {

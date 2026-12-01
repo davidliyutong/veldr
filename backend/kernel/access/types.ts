@@ -13,8 +13,14 @@ export const ANY = '*';
 export const DEVICE_CLASSES = ['desktop', 'mobile'] as const;
 export type DeviceClass = (typeof DEVICE_CLASSES)[number];
 
-/** Backend operation areas governed by device-class policy. */
+/** Backend operation areas governed by device-class policy; each request's
+ * comes from its route (target.ts). hub is the shell every client reads:
+ * the hub's configuration, the caller's capabilities, the event channel, the
+ * machine list, settings and the UI's assets. machines is the machines'
+ * management, which includes the lifecycle of what runs on them (the
+ * terminal core, the chat host), not the terminals and chats themselves. */
 export const OPERATIONS = [
+  'hub',
   'attention',
   'chat',
   'terminal',
@@ -31,16 +37,20 @@ export const OPERATIONS = [
   'ai',
   'whiteboard',
   'databases',
+  'collab',
   'machines',
   'settings',
   'access',
 ] as const;
 export type Operation = (typeof OPERATIONS)[number];
 
-/** Operations permitted for mobile clients (v1): attention inbox, chat
- * read/write/approval, and terminal subscribe/input. Files, vault, VS Code,
- * GUI windows, generic port forwarding and hub administration are excluded. */
-export const MOBILE_OPERATIONS_V1: ReadonlySet<Operation> = new Set<Operation>(['attention', 'chat', 'terminal']);
+/** Operations permitted for mobile clients (v1): the hub's shell, the
+ * attention inbox, chat read/write/approval, and the terminal protocol's
+ * subscribe/input. Files, vault, VS Code, GUI windows, generic port
+ * forwarding, agent collaboration, the machines' management (with the
+ * terminal core's and chat host's lifecycle) and hub administration are
+ * excluded. */
+export const MOBILE_OPERATIONS_V1: ReadonlySet<Operation> = new Set<Operation>(['hub', 'attention', 'chat', 'terminal']);
 
 export const RESOURCE_KINDS = ['machine', 'workspace', 'plugin'] as const;
 export type ResourceKind = (typeof RESOURCE_KINDS)[number];
@@ -147,7 +157,8 @@ export interface PolicyCheckInput {
   resourceTags?: readonly string[];
   /** Minimum level needed for the action. */
   requiredLevel: Level;
-  /** Optional backend operation category for device-class checks. */
+  /** The backend operation category for device-class checks; without one a
+   * mobile client is refused (deviceClassAllows). */
   operation?: Operation;
 }
 
@@ -208,11 +219,12 @@ export const isDeviceClass = (v: unknown): v is DeviceClass => typeof v === 'str
 
 export const isResourceKind = (v: unknown): v is ResourceKind => typeof v === 'string' && (RESOURCE_KINDS as readonly string[]).includes(v);
 
-/** Whether deviceClass permits operation. */
+/** Whether deviceClass permits operation. A mobile client gets only the
+ * operations its set names: a request of no category (a route target.ts does
+ * not classify) is refused to it (fails closed). */
 export function deviceClassAllows(deviceClass: DeviceClass, operation?: Operation): boolean {
   if (deviceClass === 'desktop') return true;
-  if (!operation) return true;
-  return MOBILE_OPERATIONS_V1.has(operation);
+  return operation !== undefined && MOBILE_OPERATIONS_V1.has(operation);
 }
 
 /** Full map of operations allowed for deviceClass. */

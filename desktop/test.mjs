@@ -16,6 +16,7 @@ const tests = [
   'hubBridge',
   'hublink',
   'hubs',
+  'hubSwitch',
   'enclave',
   'folders',
   'follow',

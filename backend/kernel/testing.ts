@@ -230,15 +230,17 @@ export interface TestHub {
 }
 
 /** A hub of features over machines that do not connect (the local
- * machine only by default). */
-export function testHub(o: TestHubOptions): TestHub & { setSetting(key: string, value: boolean): void } {
+ * machine only by default), with its grants (access), which a test changes
+ * while channels are open. */
+export function testHub(o: TestHubOptions): TestHub & { access: Access; setSetting(key: string, value: boolean): void } {
   const audit = memoryAudit();
   const settings = o.settings ?? {};
   const store = fakeSettings(settings);
+  const access = new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]);
   const hub = createHub({
     guard: new Guard(o.guard),
     audit: audit.audit,
-    access: new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    access,
     logger: discard,
     machines: o.machines ?? testMachines([localSpec()]),
     settings: store,
@@ -246,6 +248,7 @@ export function testHub(o: TestHubOptions): TestHub & { setSetting(key: string, 
   });
   return {
     hub,
+    access,
     settings,
     audit,
     setSetting: (key, value) => store.set(key, '', value),

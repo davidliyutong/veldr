@@ -432,6 +432,7 @@ export const en = {
   'backend.connect_failed': 'The terminal service does not answer.',
   'backend.disconnected': 'The connection to the terminals was lost. Reconnecting…',
   'backend.stopped': 'The terminal service was stopped.',
+  'backend.forbidden': 'You may not see the terminals of this machine.',
   'backend.not_installed': 'The terminal service is not installed on the machine.',
   'backend.stop_failed': 'The terminal service did not stop.',
   'backend.transport': 'The machine did not answer.',
@@ -1077,6 +1078,9 @@ export const en = {
   'unsaved.discard': 'Don’t Save',
   'unsaved.quitTitle': 'Save Changes Before Closing?',
   'unsaved.quitMessage': 'These files have changes that are not saved ({n}). Show takes you to one and keeps the app open.',
+  'unsaved.switchTitle': 'Save Changes Before Switching Hubs?',
+  'unsaved.switchMessage':
+    'These files have changes that are not saved ({n}). Switching hubs closes their editors. Show takes you to one and stays on this hub.',
   'unsaved.show': 'Show',
   'unsaved.saveAll': 'Save All',
   'unsaved.leave': 'Close Anyway',

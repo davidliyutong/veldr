@@ -101,6 +101,10 @@ export const Op = {
   TermEnv: 'term.env',
   /** Opened by a node towards each hub once another node took its socket. */
   NodeDrain: 'node.drain',
+  /** Opened by the agent towards a hub for one MCP request of an agent's
+   * collaboration session it relays: the hub takes the node's identity from
+   * the connection (backend/features/collab/hub.ts). */
+  CollabMcp: 'collab.mcp',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 

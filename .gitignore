@@ -15,6 +15,7 @@ web/.deps/
 /web/src/vt/LICENSE
 
 TODO.md
+PLAN.md
 .codegraph
 
 # What bun build --compile leaves when it is interrupted.

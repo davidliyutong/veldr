@@ -3,13 +3,14 @@
 // (Configurer), the watches of them (Watcher) and the pages' WebSockets.
 //
 // A change (a POST or DELETE route) and a page's subscription start the
-// machine's host when none serves, but a viewer's page (a user below
-// operate), which reads what runs; a GET route and the watch never do. Before a request that may start
+// machine's host when none serves, but a viewer's subscription (a user below
+// operate on the machine), which reads what runs; a GET route and the watch never do. Before a request that may start
 // an agent, the hub gives the host the machine's settings unless that host
 // process took them already.
 import type { Logger } from '#shared/lib/log.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import type { Audit, Who } from '#kernel/audit.ts';
+import type { Caller } from '#kernel/access/caller.ts';
+import type { Audit } from '#kernel/audit.ts';
 import type { ChannelHandlers, Channel } from '#kernel/channel.ts';
 import type { Change, Store } from '#kernel/config/settings/index.ts';
 import type { AgentEvent, Machines } from '#kernel/machines/manager.ts';
@@ -250,12 +251,13 @@ export class ChatSwitchboard {
     }
   }
 
-  /** Adopts a page's WebSocket; viewOnly: its user is below operate. */
-  connectPage(ch: Channel, who: Who, viewOnly: boolean): ChannelHandlers {
+  /** Adopts a page's WebSocket of caller, whose level on the machine each
+   * attach and command names decides what it may do (page.ts). */
+  connectPage(ch: Channel, caller: Caller): ChannelHandlers {
     const p = new ChatPage(ch, {
       board: this,
-      viewOnly,
-      audit: (event, fields) => this.o.audit.log(who, event, fields),
+      caller,
+      audit: (event, fields) => this.o.audit.log(caller.who, event, fields),
       now: this.o.now,
       timing: this.o.timing,
       limits: this.o.limits,

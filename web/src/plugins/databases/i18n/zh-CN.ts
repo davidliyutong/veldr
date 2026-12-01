@@ -95,6 +95,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'databases.error.not_a_file': '所选路径不是普通文件。',
   'databases.error.refused': '不允许打开受保护的系统目录或 Hub 数据目录中的文件。',
   'databases.error.no_primary_key': '该表缺少主键，不支持单条编辑。',
+  'databases.error.ambiguous_row': '有多行与该行的键匹配，因此未做任何更改。',
   'databases.error.auth_failed': '认证失败，请检查用户名和密码。',
   'databases.error.connect_failed': '无法连接到数据库服务器。',
   'databases.error.offline': '目标机器未连接。',

@@ -1,7 +1,8 @@
 // L1 Multiplexer for hublink (PLAN.md §6.2).
 //
 // Depends ONLY on L0 Transport types (`./transport`) and L1 frame codec (`./frame`).
-// Never imports concrete transports, crypto, or backend application modules.
+// Never imports concrete transports, crypto, or backend application modules,
+// and uses no Node API: the mobile PWA runs it in the browser.
 import {
   CancelCode,
   FRAME_HEADER_LEN,
@@ -898,8 +899,11 @@ export class Multiplexer {
       this.bulkYieldScheduled = false;
       if (!this._closed && !this.pipePaused) this.flushSinglePipe();
     };
-    if (typeof setImmediate === 'function') {
-      const h = setImmediate(run);
+    // setImmediate where the runtime has it (Node, Bun); the browser (the
+    // mobile PWA) has none and continues in a microtask.
+    const immediate = (globalThis as { setImmediate?: (fn: () => void) => unknown }).setImmediate;
+    if (typeof immediate === 'function') {
+      const h = immediate(run);
       (h as { unref?: () => void }).unref?.();
     } else {
       queueMicrotask(run);

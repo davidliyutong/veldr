@@ -172,6 +172,73 @@ export interface DesktopControlChannel {
   onDisconnect(fn: () => void): () => void;
 }
 
+/** A paired desktop app's browser control channel over its hublink session
+ * (`GET /api/p/collab/desktop`, docs/features/48): the hub's calls, the
+ * app's answers and its takeover events, each a JSON text message. */
+export type DesktopControlMessage =
+  { t: 'rpc'; req: DesktopRpcRequest } | { t: 'rpc_res'; res: DesktopRpcResponse } | { t: 'rpc_event'; event: DesktopRpcEvent };
+
+/** The largest message the hub takes on it: an answer with a screenshot
+ * (2 MiB, base64) and its envelope. */
+export const MAX_DESKTOP_CONTROL_MESSAGE = 4 * 1024 * 1024;
+
+/** The hub's side of a paired desktop app's control channel ch: the
+ * DesktopControlChannel the hub calls the app on (hublink), and the
+ * channel's handlers, which pass the app's answers and events on. */
+export function desktopControlOverChannel(ch: HubChannel): { control: DesktopControlChannel; handlers: HubChannelHandlers } {
+  const responses = new Set<(res: DesktopRpcResponse) => void>();
+  const events = new Set<(ev: DesktopRpcEvent) => void>();
+  const disconnects = new Set<() => void>();
+  let connected = true;
+  const control: DesktopControlChannel = {
+    get connected() {
+      return connected;
+    },
+    transportKind: 'hublink',
+    sendRpc(req) {
+      if (connected) ch.send(JSON.stringify({ t: 'rpc', req } satisfies DesktopControlMessage));
+    },
+    onRpcResponse(fn) {
+      responses.add(fn);
+      return () => responses.delete(fn);
+    },
+    onEvent(fn) {
+      events.add(fn);
+      return () => events.delete(fn);
+    },
+    onDisconnect(fn) {
+      disconnects.add(fn);
+      return () => disconnects.delete(fn);
+    },
+  };
+  const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+  return {
+    control,
+    handlers: {
+      message(data) {
+        if (typeof data !== 'string' || data.length > MAX_DESKTOP_CONTROL_MESSAGE) return;
+        let msg: unknown;
+        try {
+          msg = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (!isRecord(msg)) return;
+        if (msg.t === 'rpc_res' && isRecord(msg.res) && typeof msg.res.id === 'string') {
+          for (const fn of [...responses]) fn(msg.res as unknown as DesktopRpcResponse);
+        } else if (msg.t === 'rpc_event' && isRecord(msg.event)) {
+          for (const fn of [...events]) fn(msg.event as unknown as DesktopRpcEvent);
+        }
+      },
+      close() {
+        if (!connected) return;
+        connected = false;
+        for (const fn of [...disconnects]) fn();
+      },
+    },
+  };
+}
+
 /** The main process's messages to the hub; request and channel carry a
  * virtual port. */
 export type ToHub =

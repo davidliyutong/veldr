@@ -237,7 +237,10 @@ describe('device class policy (desktop vs mobile)', () => {
       expect(deviceClassAllows('desktop', op)).toBe(true);
       expect(deviceClassAllows('mobile', op)).toBe(MOBILE_OPERATIONS_V1.has(op));
     }
-    expect([...MOBILE_OPERATIONS_V1].sort()).toEqual(['attention', 'chat', 'terminal']);
+    expect([...MOBILE_OPERATIONS_V1].sort()).toEqual(['attention', 'chat', 'hub', 'terminal']);
+    // A request of no category is refused to mobile clients (fails closed).
+    expect(deviceClassAllows('mobile', undefined)).toBe(false);
+    expect(deviceClassAllows('desktop', undefined)).toBe(true);
   });
 
   test('evaluate combines user, deviceClass, resourceTags, requiredLevel and operation', () => {

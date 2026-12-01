@@ -23,8 +23,9 @@
   padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 90%, transparent);
-  backdrop-filter: blur(8px);
+  /* Opaque, not blurred: a backdrop-filter breaks see-through windows
+     (docs/features/24-design-tokens.md#materials). */
+  background: var(--bg);
   color: var(--fg);
   font-size: var(--fs-xs, 11px);
   font-weight: 500;
@@ -32,14 +33,11 @@
   user-select: none;
   touch-action: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
-  transition:
-    border-color 0.15s ease,
-    background-color 0.15s ease;
+  transition: border-color 0.15s ease;
 }
 
 .tp-pull-pill:hover {
   border-color: var(--accent);
-  background: var(--bg);
 }
 
 .tp-pull-pill .lucide {

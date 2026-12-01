@@ -71,6 +71,8 @@ export class Instance {
   pubkey = '';
   /** Device id of the harness's internal admin hublink session. */
   harnessDeviceId = '';
+  /** The WSS endpoint of a hub started with `--wss-listen` (its ready line). */
+  wss?: { url: string; spkiPin: string };
   private readonly h: TestHome;
   private stopped?: Promise<void>;
   private proc?: ChildProcess;
@@ -84,13 +86,22 @@ export class Instance {
   private readonly shares: boolean;
   /** The SSH machines a peer connects (their ids); empty for the others. */
   private readonly only: readonly string[];
+  /** More flags of `serve` (`--wss-listen …`). */
+  private readonly args: readonly string[];
 
   private constructor(
     of?: Instance,
-    options: { settings?: Record<string, unknown>; codeServerSeed?: string; home?: TestHome; only?: readonly string[] } = {},
+    options: {
+      settings?: Record<string, unknown>;
+      codeServerSeed?: string;
+      home?: TestHome;
+      only?: readonly string[];
+      args?: readonly string[];
+    } = {},
   ) {
     this.shares = !!of;
     this.only = options.only ?? [];
+    this.args = options.args ?? [];
     this.h = options.home ?? of?.h ?? new TestHome(options.settings);
     this.codeServerSeed = options.codeServerSeed ?? of?.codeServerSeed;
     this.name = this.h.name;
@@ -148,7 +159,9 @@ export class Instance {
   }
 
   /** Starts a headless hub on a new instance and waits until its terminal core runs. */
-  static async start(options: { settings?: Record<string, unknown>; codeServerSeed?: string } = {}): Promise<Instance> {
+  static async start(
+    options: { settings?: Record<string, unknown>; codeServerSeed?: string; args?: readonly string[] } = {},
+  ): Promise<Instance> {
     const inst = new Instance(undefined, options);
     try {
       await inst.launch();
@@ -167,6 +180,7 @@ export class Instance {
     const args = ['--instance', this.h.instance, '--node-instance', this.name, '--parent-stdio', '--agent-dir', paths.agentsOf(exe)];
     if (this.codeServerSeed) args.push('--seed-dir', this.codeServerSeed);
     for (const id of this.only) args.push('--machine', id);
+    args.push(...this.args);
     const proc = spawn(exe, args, {
       cwd: this.home,
       env: this.h.env(),
@@ -175,11 +189,12 @@ export class Instance {
     this.proc = proc;
     this.exited = new Promise((resolve) => proc.once('exit', () => resolve()));
     createInterface({ input: proc.stderr! }).on('line', (l) => this.log.push(l));
-    const ready = await new Promise<{ socket?: string; hubId?: string; pubkey?: string }>((resolve, reject) => {
+    type Ready = { socket?: string; hubId?: string; pubkey?: string; wss?: { url: string; spkiPin: string } };
+    const ready = await new Promise<Ready>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the hub did not get ready:\n' + this.logs())), 20_000);
       createInterface({ input: proc.stdout! }).on('line', (l) => {
         try {
-          const m = JSON.parse(l) as { event?: string; socket?: string; hubId?: string; pubkey?: string };
+          const m = JSON.parse(l) as Ready & { event?: string };
           if (m.event === 'ready') {
             clearTimeout(timer);
             resolve(m);
@@ -199,6 +214,7 @@ export class Instance {
     this.socketPath = ready.socket || findClientSocket(this.home, this.name);
     if (ready.hubId) this.hubId = ready.hubId;
     if (ready.pubkey) this.pubkey = ready.pubkey;
+    if (ready.wss) this.wss = ready.wss;
 
     const kp = generateX25519KeyPair();
     const pubHex = Buffer.from(kp.publicKey).toString('hex');

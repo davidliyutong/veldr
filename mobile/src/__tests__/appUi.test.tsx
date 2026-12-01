@@ -1,7 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
-import { base64UrlEncode, utf8Decode } from '../../../backend/shared/push/hpke.ts';
+import { base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import { App } from '../App.tsx';
 import { MobileCloudClient } from '../auth/cloudClient.ts';
 import { en } from '../i18n/en.ts';
@@ -10,49 +10,12 @@ import { zhCN } from '../i18n/zh-CN.ts';
 import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
-import type { Lane, Transport } from '../transport/transport.ts';
+import { createFakeLink } from './fakeLink.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let mountedRoot: Root | null = null;
 let container: HTMLDivElement | null = null;
-
-function createStubTransport(): {
-  readonly transport: Transport;
-  readonly sentControl: Array<Record<string, unknown>>;
-  disconnect: () => void;
-} {
-  let closed = false;
-  const sentControl: Array<Record<string, unknown>> = [];
-  const closeFns = new Set<(r: string) => void>();
-  const makeLane = (kind: 'control' | 'events' | 'bulk'): Lane => ({
-    send(msg: Uint8Array) {
-      if (closed) return false;
-      if (kind === 'control') sentControl.push(JSON.parse(utf8Decode(msg)) as Record<string, unknown>);
-      return true;
-    },
-    onDrain() {},
-    onMessage() {},
-  });
-  const transport: Transport = {
-    kind: 'rtc',
-    maxMessage: 65536,
-    lanes: { control: makeLane('control'), events: makeLane('events'), bulk: makeLane('bulk') },
-    close(reason = 'closed') {
-      if (closed) return;
-      closed = true;
-      for (const fn of [...closeFns]) fn(reason);
-    },
-    onClose(fn) {
-      closeFns.add(fn);
-    },
-  };
-  return {
-    transport,
-    sentControl,
-    disconnect: () => transport.close('network_drop'),
-  };
-}
 
 afterEach(() => {
   if (mountedRoot) {
@@ -143,16 +106,16 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(container.textContent).toContain(t('status.noiseVerified'));
     expect(opsClient!.getUncertainActions().length).toBe(2);
 
-    // Attach live transport and click "Resend now" on first hydrated uncertain action -> sends cleanly!
-    const live = createStubTransport();
-    opsClient!.attachTransport(live.transport);
+    // Attach a live link and click "Resend now" on first hydrated uncertain action -> sends cleanly!
+    const live = createFakeLink();
+    opsClient!.attachLink(live.link);
     const retryButtons = Array.from(container.querySelectorAll('.uncertain-item .btn.primary')) as HTMLButtonElement[];
     await act(async () => {
       retryButtons[0]!.click();
       await Promise.resolve();
     });
-    expect(live.sentControl.length).toBe(1);
-    expect(live.sentControl[0]!.op).toBe('chat.approve');
+    expect(live.sent.length).toBe(1);
+    expect(live.sent[0]!.op).toBe('chat.approve');
     expect(container.textContent).not.toContain('Approve terraform apply');
 
     // Click "Dismiss" on second hydrated uncertain action -> removes & persists cleanly!
@@ -238,8 +201,8 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     });
 
     // Disconnect on hub_1 with an in-flight approval -> persisted to (acc_1, hub_1)
-    const t1 = createStubTransport();
-    opsClient!.attachTransport(t1.transport);
+    const t1 = createFakeLink();
+    opsClient!.attachLink(t1.link);
     const act1 = opsClient!.submitApproval({
       machineId: 'm1',
       chatId: 'c1',
@@ -268,8 +231,8 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(container.textContent).not.toContain('Hub 1 Secret Approval');
 
     // Disconnect on hub_2 with a chat submit -> MUST NOT contain hub_1's approval!
-    const t2 = createStubTransport();
-    opsClient!.attachTransport(t2.transport);
+    const t2 = createFakeLink();
+    opsClient!.attachLink(t2.link);
     const act2 = opsClient!.sendChatMessage('c2', 'Hub 2 Message', 'm2');
     await act(async () => {
       t2.disconnect();

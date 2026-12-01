@@ -226,6 +226,16 @@ export class Backend implements AgentHost {
     if (!this.run) this.start();
   }
 
+  /** Tells c, a subscriber, the backend's state and, when it is ready, its
+   * terminals again: its client's streams of the machine ended without the
+   * backend's doing (what the client may do there changed), and it attaches
+   * anew, as after the machine came back. */
+  resend(c: Subscriber): void {
+    if (!this.subs.has(c)) return;
+    c.send(JSON.stringify(this.stateMsg()));
+    if (this.state === 'ready') c.send(JSON.stringify(this.snapshotMsg()));
+  }
+
   /** Removes c; a backend without subscribers closes its connection after
    * idleMs. */
   unsubscribe(c: Subscriber): void {

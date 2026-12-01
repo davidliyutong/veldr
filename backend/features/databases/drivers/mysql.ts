@@ -1,6 +1,10 @@
 // MySQL adapter backed by the `mysql2/promise` JavaScript driver.
 // Every query uses `?` bound parameters, backtick-quoted schema-whitelisted
 // identifiers, and transactional optimistic conflict detection on writes.
+// A single-row write addresses its row by the columns COLUMN_KEY marks PRI (a
+// primary key, or a UNIQUE index that cannot hold NULL in a table without one), and
+// is rolled back unless it matched exactly one row (mysql2 sets FOUND_ROWS, so
+// affectedRows counts matched rows).
 import mysql, { type PoolOptions } from 'mysql2/promise';
 import { Fail } from '#kernel/fail.ts';
 import {
@@ -12,6 +16,7 @@ import {
   buildUpdateQuery,
 } from '../query.ts';
 import {
+  ambiguousRowFail,
   ConflictFail,
   normalizeRow,
   sanitizeDbError,
@@ -343,6 +348,7 @@ export class MysqlDriver implements DbDriver {
         await conn.rollback();
         throw new ConflictFail(cur ? normalizeRow(cur) : null);
       }
+      if (hdr.affectedRows > 1) throw ambiguousRowFail(hdr.affectedRows);
       // Read back the updated row using the possibly-updated key.
       const nextKey: Record<string, unknown> = { ...input.key };
       for (const pk of meta.primaryKeys) {
@@ -400,6 +406,7 @@ export class MysqlDriver implements DbDriver {
         await conn.rollback();
         throw new ConflictFail(cur ? normalizeRow(cur) : null);
       }
+      if (hdr.affectedRows > 1) throw ambiguousRowFail(hdr.affectedRows);
       await conn.commit();
       return { deleted: hdr.affectedRows };
     } catch (e) {

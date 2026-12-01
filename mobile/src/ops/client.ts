@@ -1,15 +1,17 @@
 // Mobile Operations Client with:
 //   1. Strict versioned mobile v1 allowlist enforcement (`assertAllowedMobileOp`)
-//   2. Separate bounded queues for `control` commands and `terminal` inputs
+//   2. Separate bounded queues for `control` commands and `terminal` inputs,
+//      each with a bounded number of operations in flight
 //   3. Reconnect Safety Invariant (PLAN.md §8.4):
 //        On disconnect, EVERY in-flight (and unsent queued) approval, chat submission,
 //        or terminal input whose outcome is unknown transitions to `uncertain` state
 //        and is NEVER automatically resent on reconnect. Only explicit user action
 //        (`explicitlyResendUncertain` or `dismissUncertain`) can resolve it.
+//
+// Operations reach the Hub through a MobileOpLink (`./hubLink.ts`: the Hub's
+// own routes over the phone's hublink session).
 
-import { utf8Decode, utf8Encode } from '../../../backend/shared/push/hpke.ts';
 import type { UncertainActionRecord } from '../storage/idb.ts';
-import type { Transport } from '../transport/transport.ts';
 import {
   MOBILE_OP_SET_VERSION,
   assertAllowedMobileOp,
@@ -18,21 +20,19 @@ import {
   type MobileAllowedOp,
   type MobileMutatingCategory,
 } from './allowlist.ts';
+import { HubOpError, type MobileOpEvent, type MobileOpLink } from './hubLink.ts';
 import { BoundedQueue, type BoundedQueueStats, type QueueOverflowPolicy } from './queues.ts';
 
 export const DEFAULT_CONTROL_QUEUE_MAX_ITEMS = 64;
 export const DEFAULT_CONTROL_QUEUE_MAX_BYTES = 256 * 1024;
 export const DEFAULT_TERMINAL_QUEUE_MAX_ITEMS = 128;
 export const DEFAULT_TERMINAL_QUEUE_MAX_BYTES = 64 * 1024;
+/** Operations of a queue the link carries at once; the rest wait queued. */
+export const DEFAULT_CONTROL_MAX_IN_FLIGHT = 16;
+export const DEFAULT_TERMINAL_MAX_IN_FLIGHT = 64;
 
-export interface MobileWireRequest {
-  readonly v: typeof MOBILE_OP_SET_VERSION;
-  readonly id: string;
-  readonly op: MobileAllowedOp;
-  readonly params: Record<string, unknown>;
-  readonly ts: number;
-}
-
+/** How an operation ended: `ok` with its result, or refused by the Hub
+ * (`ok: false`, `error` its code). */
 export interface MobileWireReply {
   readonly v: typeof MOBILE_OP_SET_VERSION;
   readonly id: string;
@@ -41,11 +41,7 @@ export interface MobileWireReply {
   readonly error?: string;
 }
 
-export interface MobileWireEvent {
-  readonly v: typeof MOBILE_OP_SET_VERSION;
-  readonly event: 'inbox.update' | 'chat.message' | 'chat.approval' | 'terminal.output' | 'session.notice';
-  readonly data: Record<string, unknown>;
-}
+export type MobileWireEvent = MobileOpEvent;
 
 export type ActionOutcomeState = 'queued' | 'in_flight' | 'acked' | 'failed' | 'uncertain';
 
@@ -70,15 +66,19 @@ export interface MobileOpsClientOptions {
   readonly terminalQueueMaxItems?: number;
   readonly terminalQueueMaxBytes?: number;
   readonly terminalOverflowPolicy?: QueueOverflowPolicy;
+  readonly controlMaxInFlight?: number;
+  readonly terminalMaxInFlight?: number;
   readonly now?: () => number;
   readonly initialUncertain?: readonly UncertainActionRecord[];
   readonly onUncertainChange?: (items: readonly UncertainActionRecord[]) => void;
   readonly onEvent?: (event: MobileWireEvent) => void;
 }
 
+type QueueKind = 'control' | 'terminal';
+
 interface OutboundEntry {
   readonly action: TrackedAction;
-  readonly wireBytes: Uint8Array;
+  readonly queue: QueueKind;
   readonly resolve: (reply: MobileWireReply) => void;
   readonly reject: (err: Error) => void;
 }
@@ -99,12 +99,12 @@ export class MobileActionUncertainError extends Error {
 export class MobileOpsClient {
   private readonly controlQueue: BoundedQueue<OutboundEntry>;
   private readonly terminalQueue: BoundedQueue<OutboundEntry>;
+  private readonly maxInFlight: Readonly<Record<QueueKind, number>>;
   private readonly now: () => number;
   private readonly onUncertainChange?: (items: readonly UncertainActionRecord[]) => void;
   private readonly onEvent?: (event: MobileWireEvent) => void;
 
-  private transport: Transport | null = null;
-  private controlPaused = false;
+  private link: MobileOpLink | null = null;
   private seq = 0;
 
   private readonly inFlight = new Map<string, OutboundEntry>();
@@ -115,6 +115,10 @@ export class MobileOpsClient {
     this.now = opts?.now ?? (() => Date.now());
     this.onUncertainChange = opts?.onUncertainChange;
     this.onEvent = opts?.onEvent;
+    this.maxInFlight = {
+      control: Math.max(1, opts?.controlMaxInFlight ?? DEFAULT_CONTROL_MAX_IN_FLIGHT),
+      terminal: Math.max(1, opts?.terminalMaxInFlight ?? DEFAULT_TERMINAL_MAX_IN_FLIGHT),
+    };
 
     this.controlQueue = new BoundedQueue<OutboundEntry>({
       name: 'control',
@@ -138,7 +142,7 @@ export class MobileOpsClient {
   }
 
   get connected(): boolean {
-    return this.transport !== null;
+    return this.link !== null;
   }
 
   get controlQueueStats(): BoundedQueueStats {
@@ -182,48 +186,33 @@ export class MobileOpsClient {
   }
 
   /**
-   * Attaches a live Noise-encrypted Transport.
+   * Attaches the link of a live session to a Hub.
    * NEVER resends any `uncertain` actions from a prior disconnected session!
    */
-  attachTransport(transport: Transport): void {
-    if (this.transport === transport) return;
-    if (this.transport) {
-      this.handleDisconnect('replaced_transport');
+  attachLink(link: MobileOpLink): void {
+    if (this.link === link) return;
+    if (this.link) {
+      this.handleDisconnect('replaced_link');
     }
 
-    this.transport = transport;
-    this.controlPaused = false;
-
-    transport.lanes.control.onDrain(() => {
-      if (this.transport !== transport) return;
-      this.controlPaused = false;
-      this.flushQueues();
+    this.link = link;
+    link.onEvent((ev) => {
+      if (this.link === link) this.onEvent?.(ev);
     });
-
-    transport.lanes.control.onMessage((msg) => {
-      if (this.transport !== transport) return;
-      this.handleInboundFrame(msg);
-    });
-
-    transport.lanes.events.onMessage((msg) => {
-      if (this.transport !== transport) return;
-      this.handleInboundFrame(msg);
-    });
-
-    transport.onClose((reason) => {
-      if (this.transport === transport) {
+    link.onClose((reason) => {
+      if (this.link === link) {
         this.handleDisconnect(reason);
       }
     });
 
-    // Only non-mutating idempotent ops that may be queued while connecting can flush;
-    // uncertain actions are strictly quarantined and NEVER flushed automatically.
+    // Only actions queued while connecting can flush; uncertain actions are
+    // strictly quarantined and NEVER flushed automatically.
     this.flushQueues();
   }
 
-  /** Detaches the current transport and triggers reconnect-safety quarantine for in-flight mutating ops. */
-  detachTransport(reason = 'disconnected'): void {
-    const prev = this.transport;
+  /** Detaches the current link and triggers reconnect-safety quarantine for in-flight mutating ops. */
+  detachLink(reason = 'disconnected'): void {
+    const prev = this.link;
     this.handleDisconnect(reason);
     prev?.close(reason);
   }
@@ -242,15 +231,8 @@ export class MobileOpsClient {
     const category = mutatingCategoryOf(op);
     const id = `mop_${++this.seq}_${this.now()}`;
     const createdAt = this.now();
-
-    const wireReq: MobileWireRequest = {
-      v: MOBILE_OP_SET_VERSION,
-      id,
-      op,
-      params,
-      ts: createdAt,
-    };
-    const wireBytes = utf8Encode(JSON.stringify(wireReq));
+    // What the operation weighs in its queue: its parameters as JSON.
+    const size = op.length + JSON.stringify(params).length;
 
     const action: TrackedAction = {
       id,
@@ -270,15 +252,16 @@ export class MobileOpsClient {
       rejectFn = reject;
     });
 
+    const queueKind = queueKindOf(op);
     const entry: OutboundEntry = {
       action,
-      wireBytes,
+      queue: queueKind,
       resolve: resolveFn,
       reject: rejectFn,
     };
 
-    const queue = queueKindOf(op) === 'terminal' ? this.terminalQueue : this.controlQueue;
-    const { dropped } = queue.enqueue(entry, wireBytes.byteLength);
+    const queue = queueKind === 'terminal' ? this.terminalQueue : this.controlQueue;
+    const { dropped } = queue.enqueue(entry, size);
     for (const d of dropped) {
       d.action.state = 'failed';
       d.action.error = 'dropped_queue_overflow';
@@ -295,8 +278,9 @@ export class MobileOpsClient {
     return this.invoke('inbox.list', machineId ? { machineId } : {});
   }
 
-  markInboxSeen(eventId: string) {
-    return this.invoke('inbox.markSeen', { eventId }, { targetId: eventId });
+  /** Marks the chat seen up to seq (the sequence number of its last event shown). */
+  markInboxSeen(machineId: string, chatId: string, seq: number) {
+    return this.invoke('inbox.markSeen', { machineId, chatId, seq }, { targetId: chatId });
   }
 
   sendChatMessage(chatId: string, text: string, machineId: string) {
@@ -321,8 +305,12 @@ export class MobileOpsClient {
     );
   }
 
-  subscribeTerminal(machineId: string, terminal: string) {
-    return this.invoke('terminal.subscribe', { machineId, terminal }, { targetId: terminal });
+  listTerminals(machineId: string) {
+    return this.invoke('terminal.list', { machineId });
+  }
+
+  subscribeTerminal(machineId: string, terminal: string, size?: { readonly cols: number; readonly rows: number }) {
+    return this.invoke('terminal.subscribe', { machineId, terminal, ...(size ?? {}) }, { targetId: terminal });
   }
 
   sendTerminalInput(machineId: string, terminal: string, data: string) {
@@ -371,137 +359,125 @@ export class MobileOpsClient {
     return this.invoke(op, { ...rec.payload }, { targetId: rec.targetId, summary: rec.summary });
   }
 
-  // ---- Internal transport dispatch & disconnect safety ----
+  // ---- Internal dispatch & disconnect safety ----
 
   private flushQueues(): void {
-    if (!this.transport || this.controlPaused) return;
-
     // Control commands (inbox/chat/approvals) take priority over terminal input bursts.
-    while (this.transport && !this.controlPaused) {
-      const next = this.controlQueue.dequeue() ?? this.terminalQueue.dequeue();
+    this.flushQueue('control', this.controlQueue);
+    this.flushQueue('terminal', this.terminalQueue);
+  }
+
+  private flushQueue(kind: QueueKind, queue: BoundedQueue<OutboundEntry>): void {
+    let inFlight = 0;
+    for (const e of this.inFlight.values()) if (e.queue === kind) inFlight++;
+    while (this.link && inFlight < this.maxInFlight[kind]) {
+      const next = queue.dequeue();
       if (!next) break;
-
-      next.action.state = 'in_flight';
-      next.action.sentAt = this.now();
-      this.inFlight.set(next.action.id, next);
-
-      const ok = this.transport.lanes.control.send(next.wireBytes);
-      if (!ok) {
-        this.controlPaused = true;
-      }
+      inFlight++;
+      this.dispatch(this.link, next);
     }
   }
 
+  private dispatch(link: MobileOpLink, entry: OutboundEntry): void {
+    const { action } = entry;
+    action.state = 'in_flight';
+    action.sentAt = this.now();
+    this.inFlight.set(action.id, entry);
+
+    const settled = (): boolean => {
+      // A disconnect meanwhile quarantined or failed it already.
+      if (this.inFlight.get(action.id) !== entry) return false;
+      this.inFlight.delete(action.id);
+      action.settledAt = this.now();
+      return true;
+    };
+    link.execute(action.op, action.params).then(
+      (result) => {
+        if (!settled()) return;
+        action.state = 'acked';
+        entry.resolve({ v: MOBILE_OP_SET_VERSION, id: action.id, ok: true, ...(result !== undefined ? { result } : {}) });
+        this.flushQueues();
+      },
+      (err: unknown) => {
+        if (!settled()) return;
+        if (err instanceof HubOpError) {
+          // The Hub refused it: it was not carried out.
+          action.state = 'failed';
+          action.error = err.code;
+          entry.resolve({ v: MOBILE_OP_SET_VERSION, id: action.id, ok: false, error: err.code });
+        } else if (action.category !== null) {
+          // Its outcome is unknown: quarantined, never resent automatically.
+          this.quarantine(entry, action.sentAt ?? action.createdAt, action.settledAt ?? this.now());
+          this.emitUncertain();
+        } else {
+          action.state = 'failed';
+          action.error = err instanceof Error ? err.message : String(err);
+          entry.reject(err instanceof Error ? err : new Error(String(err)));
+        }
+        this.flushQueues();
+      },
+    );
+  }
+
+  /** Moves a mutating action whose outcome is unknown into `uncertain`. */
+  private quarantine(entry: OutboundEntry, sentAt: number, disconnectedAt: number): void {
+    const { action } = entry;
+    const cat = action.category!;
+    action.state = 'uncertain';
+    action.settledAt = disconnectedAt;
+    this.uncertain.set(action.id, {
+      id: action.id,
+      kind: cat,
+      targetId: action.targetId,
+      summary: action.summary,
+      payload: {
+        ...action.params,
+        ...(cat === 'approval' ? { decision: action.op === 'chat.deny' ? 'deny' : 'approve' } : {}),
+      },
+      sentAt,
+      disconnectedAt,
+    });
+    this.uncertainMeta.set(action.id, { op: action.op });
+    entry.reject(new MobileActionUncertainError(action.id, cat));
+  }
+
   private handleDisconnect(reason: string): void {
-    this.transport = null;
-    this.controlPaused = false;
+    this.link = null;
     const disconnectedAt = this.now();
     let uncertainChanged = false;
 
     // 1. Every in-flight mutating action (approval, chat submit, terminal input) has an
     //    UNKNOWN outcome on the Hub -> transition to `uncertain` and NEVER auto-resend!
-    for (const [id, entry] of this.inFlight) {
-      const cat = entry.action.category;
-      if (cat !== null) {
-        entry.action.state = 'uncertain';
-        entry.action.settledAt = disconnectedAt;
-        this.uncertain.set(id, {
-          id,
-          kind: cat,
-          targetId: entry.action.targetId,
-          summary: entry.action.summary,
-          payload: {
-            ...entry.action.params,
-            ...(cat === 'approval' ? { decision: entry.action.op === 'chat.deny' ? 'deny' : 'approve' } : {}),
-          },
-          sentAt: entry.action.sentAt ?? entry.action.createdAt,
-          disconnectedAt,
-        });
-        this.uncertainMeta.set(id, { op: entry.action.op });
+    const inFlight = [...this.inFlight.values()];
+    this.inFlight.clear();
+    for (const entry of inFlight) {
+      if (entry.action.category !== null) {
+        this.quarantine(entry, entry.action.sentAt ?? entry.action.createdAt, disconnectedAt);
         uncertainChanged = true;
-        entry.reject(new MobileActionUncertainError(id, cat));
       } else {
         entry.action.state = 'failed';
         entry.action.error = reason;
         entry.reject(new Error(`Disconnected before reply (${reason})`));
       }
     }
-    this.inFlight.clear();
 
     // 2. Also purge any still-queued mutating actions so reconnecting NEVER fires stale
     //    approvals, chat submits, or terminal inputs automatically!
-    const drainAndQuarantine = (queue: BoundedQueue<OutboundEntry>) => {
-      const queued = queue.drainAll();
-      for (const entry of queued) {
-        const cat = entry.action.category;
-        if (cat !== null) {
-          entry.action.state = 'uncertain';
-          entry.action.settledAt = disconnectedAt;
-          this.uncertain.set(entry.action.id, {
-            id: entry.action.id,
-            kind: cat,
-            targetId: entry.action.targetId,
-            summary: entry.action.summary,
-            payload: {
-              ...entry.action.params,
-              ...(cat === 'approval' ? { decision: entry.action.op === 'chat.deny' ? 'deny' : 'approve' } : {}),
-            },
-            sentAt: entry.action.createdAt,
-            disconnectedAt,
-          });
-          this.uncertainMeta.set(entry.action.id, { op: entry.action.op });
+    for (const queue of [this.controlQueue, this.terminalQueue]) {
+      for (const entry of queue.drainAll()) {
+        if (entry.action.category !== null) {
+          this.quarantine(entry, entry.action.createdAt, disconnectedAt);
           uncertainChanged = true;
-          entry.reject(new MobileActionUncertainError(entry.action.id, cat));
         } else {
           entry.action.state = 'failed';
           entry.action.error = reason;
           entry.reject(new Error(`Disconnected while queued (${reason})`));
         }
       }
-    };
-
-    drainAndQuarantine(this.controlQueue);
-    drainAndQuarantine(this.terminalQueue);
+    }
 
     if (uncertainChanged) {
       this.emitUncertain();
-    }
-  }
-
-  private handleInboundFrame(raw: Uint8Array): void {
-    let parsed: Record<string, unknown>;
-    try {
-      const val: unknown = JSON.parse(utf8Decode(raw));
-      if (!val || typeof val !== 'object' || Array.isArray(val)) return;
-      parsed = val as Record<string, unknown>;
-    } catch {
-      return;
-    }
-
-    if (typeof parsed.id === 'string' && typeof parsed.ok === 'boolean') {
-      const entry = this.inFlight.get(parsed.id);
-      if (!entry) return;
-      this.inFlight.delete(parsed.id);
-      const reply: MobileWireReply = {
-        v: MOBILE_OP_SET_VERSION,
-        id: parsed.id,
-        ok: parsed.ok,
-        ...(parsed.result !== undefined ? { result: parsed.result } : {}),
-        ...(typeof parsed.error === 'string' ? { error: parsed.error } : {}),
-      };
-      entry.action.settledAt = this.now();
-      entry.action.state = reply.ok ? 'acked' : 'failed';
-      if (!reply.ok) entry.action.error = reply.error ?? 'hub_error';
-      entry.resolve(reply);
-      return;
-    }
-
-    if (typeof parsed.event === 'string' && parsed.data && typeof parsed.data === 'object') {
-      this.onEvent?.({
-        v: MOBILE_OP_SET_VERSION,
-        event: parsed.event as MobileWireEvent['event'],
-        data: parsed.data as Record<string, unknown>,
-      });
     }
   }
 

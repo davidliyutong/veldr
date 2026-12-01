@@ -1,4 +1,5 @@
 import { PAIR_POP_DOMAIN } from '../brand';
+import type { SqlBatchStatement } from '../db/adapter';
 import {
   CloudError,
   type CloudServiceContext,
@@ -9,10 +10,13 @@ import {
 } from '../types';
 import { randomId, randomToken, sha256Hex, timingSafeEqualString, utf8Encode, verifyPopSignature } from './crypto';
 import {
+  assertDeviceRoom,
+  type DeviceRegistration,
   getDeviceById,
-  registerDevice,
+  registerDeviceStatement,
   sanitizeDeviceName,
   validateDeviceClass,
+  validateDeviceRegistration,
   validatePublicKey,
   validateSigningAlgorithm,
 } from './devices';
@@ -308,9 +312,60 @@ export async function claimPairingSession(
 }
 
 /**
+ * The device a claimed session pairs, checked before it is confirmed: a
+ * registered device that is still active, or the claim's key to register,
+ * refused when revoked or when the account has no room for a new key. `match`
+ * selects the device's id while it is active.
+ */
+async function confirmableDevice(
+  ctx: CloudServiceContext,
+  row: PairingSessionRow,
+  accountId: string,
+): Promise<{ register?: DeviceRegistration; match: SqlBatchStatement }> {
+  if (row.claimed_device_id) {
+    const dev = await getDeviceById(ctx.db, row.claimed_device_id);
+    if (!dev || dev.accountId !== accountId) {
+      throw new CloudError(404, 'device_not_found', 'Claimed device no longer exists');
+    }
+    if (dev.revokedAt !== null) {
+      throw new CloudError(403, 'device_revoked', 'Claimed device has been revoked');
+    }
+    return { match: { sql: 'SELECT id FROM devices WHERE id = ? AND account_id = ? AND revoked_at IS NULL', params: [dev.id, accountId] } };
+  }
+  if (!row.claimed_device_pubkey || !row.claimed_device_class) {
+    throw new CloudError(409, 'pairing_not_claimed', 'Pairing session has not been claimed with verified PoP');
+  }
+  const register = validateDeviceRegistration({
+    accountId,
+    name: row.claimed_device_name ?? 'Paired Device',
+    pubkey: row.claimed_device_pubkey,
+    signingPubkey: row.claimed_signing_pubkey ?? row.claimed_device_pubkey,
+    signingAlg: row.claimed_signing_alg ?? 'Ed25519',
+    deviceClass: row.claimed_device_class,
+    pushPubkey: row.claimed_push_pubkey,
+  });
+  const existing = await ctx.db.first<{ revoked_at: number | null }>('SELECT revoked_at FROM devices WHERE account_id = ? AND pubkey = ?', [
+    accountId,
+    register.pubkey,
+  ]);
+  if (existing && existing.revoked_at !== null) {
+    throw new CloudError(403, 'device_revoked', 'Claimed device has been revoked');
+  }
+  if (!existing) await assertDeviceRoom(ctx.db, accountId);
+  return {
+    register,
+    match: {
+      sql: 'SELECT id FROM devices WHERE account_id = ? AND pubkey = ? AND revoked_at IS NULL',
+      params: [accountId, register.pubkey],
+    },
+  };
+}
+
+/**
  * Step 3 of QR pairing: Hub operator confirms the claimed device in desktop UI
- * or CLI. Enforces atomic single-winner confirmation so concurrent confirmations
- * can never produce more than one winner.
+ * or CLI. Registers the device, writes the pairing index and confirms the
+ * session in one transaction, so concurrent confirmations produce exactly one
+ * winner and a confirmation that fails partway leaves the session claimed.
  */
 export async function confirmPairingSession(
   ctx: CloudServiceContext,
@@ -363,83 +418,75 @@ export async function confirmPairingSession(
     throw new CloudError(409, 'pairing_pubkey_mismatch', 'Claimed device public key does not match expected key');
   }
 
-  // Pre-check that the claimed device (if already registered) is not revoked.
-  if (row.claimed_device_id) {
-    const dev = await getDeviceById(ctx.db, row.claimed_device_id);
-    if (!dev || dev.accountId !== input.accountId) {
-      throw new CloudError(404, 'device_not_found', 'Claimed device no longer exists');
-    }
-    if (dev.revokedAt !== null) {
-      throw new CloudError(403, 'device_revoked', 'Claimed device has been revoked');
-    }
-  } else {
-    const existingByPub = await ctx.db.first<{ revoked_at: number | null }>(
-      'SELECT revoked_at FROM devices WHERE account_id = ? AND pubkey = ?',
-      [input.accountId, row.claimed_device_pubkey],
-    );
-    if (existingByPub && existingByPub.revoked_at !== null) {
-      throw new CloudError(403, 'device_revoked', 'Claimed device has been revoked');
-    }
-  }
+  const target = await confirmableDevice(ctx, row, input.accountId);
 
-  // Atomic single-winner confirmation FIRST: guaranteed at most ONE concurrent caller gets changes === 1.
-  const confirmRes = await ctx.db.run(
-    `UPDATE pairing_sessions
-     SET status = 'confirmed',
-         confirmed_by = ?,
-         confirmed_at = ?
-     WHERE id = ?
-       AND account_id = ?
-       AND status = 'claimed'
-       AND claimed_pop_verified = 1
-       AND confirmed_at IS NULL
-       AND expires_at > ?`,
-    [confirmedBy, now, row.id, input.accountId, now],
-  );
-
-  if (confirmRes.changes !== 1) {
-    const fresh = await ctx.db.first<PairingSessionRow>('SELECT * FROM pairing_sessions WHERE id = ?', [row.id]);
-    if (fresh && fresh.expires_at <= now && fresh.status !== 'confirmed') {
-      throw new CloudError(410, 'pairing_expired', 'QR pairing session has expired');
-    }
-    throw new CloudError(409, 'pairing_already_confirmed', 'Pairing session has already been confirmed');
-  }
-
-  // Only the single winner registers/resolves the device and writes the cloud pairing index.
-  let deviceId = row.claimed_device_id;
-  if (!deviceId) {
-    const device = await registerDevice(ctx, {
-      accountId: input.accountId,
-      name: row.claimed_device_name ?? 'Paired Device',
-      pubkey: row.claimed_device_pubkey,
-      signingPubkey: row.claimed_signing_pubkey ?? row.claimed_device_pubkey,
-      signingAlg: row.claimed_signing_alg ?? 'Ed25519',
-      deviceClass: row.claimed_device_class,
-      pushPubkey: row.claimed_push_pubkey,
-    });
-    deviceId = device.id;
-  }
-
-  await ctx.db.batch([
-    {
-      sql: 'UPDATE pairing_sessions SET confirmed_device_id = ? WHERE id = ?',
-      params: [deviceId, row.id],
-    },
+  // One transaction confirms the pairing: the device's registration, the
+  // pairing index and, last, the session's move from claimed to confirmed.
+  // Each statement writes only while the session is still claimed, and the
+  // last one is the only one that ends that, so of concurrent confirmations
+  // exactly one transaction writes anything, and a failure anywhere leaves the
+  // session claimed, for a retry to confirm it.
+  const claimed = `status = 'claimed' AND claimed_pop_verified = 1 AND confirmed_at IS NULL AND expires_at > ?`;
+  const stillClaimed: SqlBatchStatement = {
+    sql: `EXISTS (SELECT 1 FROM pairing_sessions WHERE id = ? AND account_id = ? AND ${claimed})`,
+    params: [row.id, input.accountId, now],
+  };
+  const deviceParams = target.match.params ?? [];
+  const statements: SqlBatchStatement[] = [];
+  if (target.register) statements.push(registerDeviceStatement(target.register, now, stillClaimed));
+  statements.push(
     {
       sql: `INSERT INTO hub_device_pairings (
          hub_id, device_id, account_id, pairing_session_id, device_pubkey, hub_pubkey, push_pubkey, revoked_at, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+       ) SELECT ?, d.id, ?, ?, ?, ?, ?, NULL, ? FROM (${target.match.sql}) AS d WHERE ${stillClaimed.sql}
        ON CONFLICT (hub_id, device_id) DO UPDATE SET
          pairing_session_id = excluded.pairing_session_id,
          device_pubkey = excluded.device_pubkey,
          hub_pubkey = excluded.hub_pubkey,
          push_pubkey = COALESCE(excluded.push_pubkey, hub_device_pairings.push_pubkey),
          revoked_at = NULL`,
-      params: [row.hub_id, deviceId, input.accountId, row.id, row.claimed_device_pubkey, row.hub_pubkey, row.claimed_push_pubkey, now],
+      params: [
+        row.hub_id,
+        input.accountId,
+        row.id,
+        row.claimed_device_pubkey,
+        row.hub_pubkey,
+        row.claimed_push_pubkey,
+        now,
+        ...deviceParams,
+        ...(stillClaimed.params ?? []),
+      ],
     },
-  ]);
+    {
+      sql: `UPDATE pairing_sessions
+       SET status = 'confirmed',
+           confirmed_by = ?,
+           confirmed_at = ?,
+           confirmed_device_id = (${target.match.sql})
+       WHERE id = ? AND account_id = ? AND ${claimed} AND EXISTS (${target.match.sql})`,
+      params: [confirmedBy, now, ...deviceParams, row.id, input.accountId, now, ...deviceParams],
+    },
+  );
+  const results = await ctx.db.batch(statements);
+
+  if (results.at(-1)?.changes !== 1) {
+    const fresh = await ctx.db.first<PairingSessionRow>('SELECT * FROM pairing_sessions WHERE id = ?', [row.id]);
+    if (fresh?.status === 'confirmed') {
+      throw new CloudError(409, 'pairing_already_confirmed', 'Pairing session has already been confirmed');
+    }
+    if (!fresh || fresh.expires_at <= now || fresh.status === 'expired') {
+      throw new CloudError(410, 'pairing_expired', 'QR pairing session has expired');
+    }
+    if (fresh.status === 'cancelled') {
+      throw new CloudError(410, 'pairing_cancelled', 'Pairing session was cancelled');
+    }
+    // Still claimed: the device was revoked, or the account ran out of room for it, meanwhile.
+    await confirmableDevice(ctx, fresh, input.accountId);
+    throw new CloudError(409, 'pairing_not_claimed', 'Pairing session has not been claimed with verified PoP');
+  }
 
   const updated = await ctx.db.first<PairingSessionRow>('SELECT * FROM pairing_sessions WHERE id = ?', [row.id]);
+  const deviceId = updated!.confirmed_device_id!;
   return {
     session: mapPairingRow(updated!),
     pairing: {

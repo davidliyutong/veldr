@@ -90,6 +90,10 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     lastTime: number;
     velFracPerSec: number;
     moved: boolean;
+    /** The mode a press without a drag selects (the pill's split). */
+    click?: CurtainMode;
+    /** Removes the drag's window listeners. */
+    off: () => void;
   } | null>(null);
 
   const key = previewKey(m, terminal);
@@ -145,11 +149,13 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     animateTo(targetFraction);
   }, [targetFraction, dragging, animateTo]);
 
-  // Cancel animations / pending sends on unmount.
+  // Cancel animations / pending sends / a drag under way on unmount.
   useEffect(
     () => () => {
       cancelSpringRef.current?.();
       sendAbortRef.current?.abort();
+      dragRef.current?.off();
+      dragRef.current = null;
     },
     [],
   );
@@ -218,30 +224,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     [m, terminal, setMode, animateTo, splitRatio],
   );
 
-  // Pointer drag tracking on both the top pull pill and the bottom handle bar.
-  const startDrag = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    if (e.button !== 0) return;
-    const hostH = layerRef.current?.getBoundingClientRect().height ?? 0;
-    if (hostH <= 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    cancelSpringRef.current?.();
-    cancelSpringRef.current = null;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-    const now = performance.now();
-    dragRef.current = {
-      pointerId: e.pointerId,
-      startY: e.clientY,
-      startFrac: visualRef.current,
-      lastY: e.clientY,
-      lastTime: now,
-      velFracPerSec: 0,
-      moved: false,
-    };
-    setDragging(true);
-  }, []);
-
-  const moveDrag = useCallback((e: React.PointerEvent<HTMLElement>) => {
+  const moveDrag = useCallback((e: PointerEvent) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     const hostH = layerRef.current?.getBoundingClientRect().height ?? 0;
@@ -257,19 +240,23 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     }
     drag.lastY = e.clientY;
     drag.lastTime = now;
+    // A release may come before the next render: it snaps from here.
+    visualRef.current = nextFrac;
     setVisualFraction(nextFrac);
   }, []);
 
+  /** Ends the drag: a press without a drag selects its click mode, a drag
+   * (or a cancelled press) snaps to the nearest mode. */
   const endDrag = useCallback(
-    (e: React.PointerEvent<HTMLElement>, clickFallbackMode?: CurtainMode) => {
+    (e: PointerEvent, cancelled: boolean) => {
       const drag = dragRef.current;
       if (!drag || drag.pointerId !== e.pointerId) return;
+      drag.off();
       dragRef.current = null;
       setDragging(false);
-      e.currentTarget.releasePointerCapture?.(e.pointerId);
 
-      if (!drag.moved && clickFallbackMode) {
-        selectMode(clickFallbackMode);
+      if (!drag.moved && drag.click && !cancelled) {
+        selectMode(drag.click);
         return;
       }
 
@@ -285,6 +272,48 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     },
     [m, terminal, setMode, setSplitRatio, animateTo, selectMode],
   );
+  const moveDragRef = useRef(moveDrag);
+  moveDragRef.current = moveDrag;
+  const endDragRef = useRef(endDrag);
+  endDragRef.current = endDrag;
+
+  // A drag from the top pull pill or the bottom handle. The pill gives way
+  // to the curtain as soon as the press starts, so the drag follows the
+  // pointer on the window rather than on the element pressed: a pill gone
+  // with its listeners would leave the drag, and the curtain, stuck.
+  const startDrag = useCallback((e: React.PointerEvent<HTMLElement>, click?: CurtainMode) => {
+    if (e.button !== 0 || dragRef.current) return;
+    const hostH = layerRef.current?.getBoundingClientRect().height ?? 0;
+    if (hostH <= 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    cancelSpringRef.current?.();
+    cancelSpringRef.current = null;
+    const win = e.currentTarget.ownerDocument.defaultView ?? window;
+    const onMove = (ev: PointerEvent) => moveDragRef.current(ev);
+    const onUp = (ev: PointerEvent) => endDragRef.current(ev, false);
+    const onCancel = (ev: PointerEvent) => endDragRef.current(ev, true);
+    win.addEventListener('pointermove', onMove);
+    win.addEventListener('pointerup', onUp);
+    win.addEventListener('pointercancel', onCancel);
+    const now = performance.now();
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startFrac: visualRef.current,
+      lastY: e.clientY,
+      lastTime: now,
+      velFracPerSec: 0,
+      moved: false,
+      click,
+      off: () => {
+        win.removeEventListener('pointermove', onMove);
+        win.removeEventListener('pointerup', onUp);
+        win.removeEventListener('pointercancel', onCancel);
+      },
+    };
+    setDragging(true);
+  }, []);
 
   const handleSend = useCallback(async () => {
     if (sending || !draft.trim()) return;
@@ -326,10 +355,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
           aria-label={t('agents.preview.open', { agent: agentTitle })}
           title={t('agents.preview.pullHint', { agent: agentTitle })}
           tabIndex={-1}
-          onPointerDown={startDrag}
-          onPointerMove={moveDrag}
-          onPointerUp={(e) => endDrag(e, 'split')}
-          onPointerCancel={(e) => endDrag(e)}
+          onPointerDown={(e) => startDrag(e, 'split')}
         >
           <AgentIcon kind={agent} />
           <span>{agentTitle}</span>
@@ -347,6 +373,8 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
       {showCurtain && (
         <section
           className="tp-curtain"
+          // Its wheel, clicks and menu are its own, not the terminal's (vt/pane.ts).
+          data-term-overlay=""
           data-curtain-mode={mode}
           aria-label={t('agents.preview.region', { agent: agentTitle })}
           style={{ height: `${Math.round(visualFraction * 10000) / 100}%` }}
@@ -483,10 +511,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
             aria-orientation="horizontal"
             aria-label={t('agents.preview.dragHandle')}
             data-dragging={dragging ? 'true' : 'false'}
-            onPointerDown={startDrag}
-            onPointerMove={moveDrag}
-            onPointerUp={(e) => endDrag(e)}
-            onPointerCancel={(e) => endDrag(e)}
+            onPointerDown={(e) => startDrag(e)}
             onDoubleClick={() => selectMode(mode === 'fullscreen' ? 'split' : 'fullscreen')}
           >
             <span className="tp-handle-grip" />

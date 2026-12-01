@@ -682,10 +682,12 @@ export function routes(
     c.json({ hosts: await overviews(board, c.req.raw.signal, timing.overviewMs, { refresh: query(c, 'refresh') === '1' }) }),
   );
   ctx.api.get('/states', (c) => c.json(board.watch.snapshot()));
+  // The page's WebSocket serves every machine's chats: what it may do is
+  // its level on the machine each attach and command names, asked then and
+  // again when the grants change (page.ts), never the request's.
   ctx.api.get('/ws', (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-    const who = c.var.who;
-    const viewOnly = viewer(c);
-    return c.env.upgrade((ch) => board.connectPage(ch, who, viewOnly), { compress: true });
+    const caller = ctx.caller(c);
+    return c.env.upgrade((ch) => board.connectPage(ch, caller), { compress: true });
   });
 }

@@ -282,6 +282,29 @@ describe('a terminal’s pane', () => {
   // A see-through background needs a canvas with an alpha channel: the pane
   // makes another renderer, on another canvas, when it starts or stops being
   // see-through, and keeps it while only the opacity changes.
+  // An agent's preview curtain lies over the terminal inside its host: its
+  // wheel scrolls the curtain, a press in it starts no selection.
+  it('leaves the wheel and presses of a view laid over it to that view', async () => {
+    pane();
+    await loadEmulator();
+    link.handler!.output(enc(NEW_SHELL));
+    await settle(120);
+    const host = document.body.lastElementChild as HTMLElement;
+    const overlay = document.createElement('section');
+    overlay.dataset.termOverlay = '';
+    const inside = document.createElement('p');
+    overlay.append(inside);
+    host.append(overlay);
+    const fire = (target: Element, ev: Event) => (target.dispatchEvent(ev), ev.defaultPrevented);
+    const wheel = () => new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -120 });
+    const press = () => new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    expect(fire(host, wheel())).toBe(true);
+    expect(fire(host, press())).toBe(true);
+    expect(fire(inside, wheel())).toBe(false);
+    expect(fire(inside, press())).toBe(false);
+    expect(fire(inside, new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))).toBe(false);
+  });
+
   it('draws on a translucent canvas while its background is see-through', async () => {
     const { p } = pane();
     await loadEmulator();

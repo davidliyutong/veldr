@@ -6,7 +6,6 @@
 // core's status, its start, stop and restart from the UI, and what macOS's
 // Full Disk Access lets a machine's processes do are routes of their own.
 import { Op, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
-import { atLeast } from '#kernel/access/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
@@ -103,12 +102,13 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
       });
       board = h;
 
+      // The channel serves every machine: what the client may do is its
+      // level on the machine a message names, asked at each message and
+      // again when the grants change (client.ts), never the request's.
       ctx.route('/api/v1').get('/term', (c) => {
         if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-        const who = c.var.who;
-        const client = c.var.client;
-        const viewOnly = !atLeast(c.var.level, 'operate');
-        return c.env.upgrade((ch) => h.connect(ch, who, client, viewOnly));
+        const caller = ctx.caller(c);
+        return c.env.upgrade((ch) => h.connect(ch, caller));
       });
 
       const api = ctx.route('/api');

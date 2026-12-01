@@ -15,10 +15,13 @@ import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
+import type { Dialer } from '#kernel/machines/machine.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
+import { fakeAgent, running, sshSpec, testMachines, waitFor, type FakeAgent } from '#kernel/testing.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
+import { readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { buildCollabDesktopBrowserBridge } from '#hosts/common/collab-bridge.ts';
 import type { Composed } from '#hosts/common/compose.ts';
 import type {
@@ -34,12 +37,14 @@ import { muxChild, muxParent } from '#hosts/desktop/mux.ts';
 import { serveParent } from '#hosts/desktop/serve.ts';
 import { collabFeature } from './hub.ts';
 import { createNodeCollabMcpRelay } from './machine.ts';
-import type {
-  BrowserCdpActionRequest,
-  BrowserCdpActionResult,
-  BrowserCdpBridge,
-  BrowserExtractorBridge,
-  BrowserTakeoverEvent,
+import {
+  DESKTOP_PRINCIPAL,
+  nodePrincipal,
+  type BrowserCdpActionRequest,
+  type BrowserCdpActionResult,
+  type BrowserCdpBridge,
+  type BrowserExtractorBridge,
+  type BrowserTakeoverEvent,
 } from './types.ts';
 
 const dirs: string[] = [];
@@ -60,6 +65,9 @@ function makeCdpTestHub(
     browser?: BrowserExtractorBridge;
     browserCdp?: BrowserCdpBridge;
     access?: Access;
+    /** Machines gpu and box connect over agents in memory, whose streams
+     * towards the hub carry what their nodes relay (relay). */
+    nodes?: boolean;
   } = {},
 ) {
   const dir = tempDir();
@@ -73,15 +81,23 @@ function makeCdpTestHub(
   });
   const modules = hubModules([feature]);
   const settings = new Settings('', { modules });
-  const machines = new Machines({
-    specs: [
-      { id: 'local', kind: 'local', label: 'Local', enabled: true },
-      { id: 'gpu', kind: 'ssh', label: 'GPU', target: 'gpu-host', enabled: true },
-    ],
-    registry: Registry.memory(),
-    logger: discard,
-    dial: () => Promise.reject(new Error('no dial in unit test')),
-  });
+  const agents = new Map<string, FakeAgent>();
+  const dialAgent: Dialer = async (spec) => {
+    const agent = fakeAgent();
+    agents.set(spec.id, agent);
+    return { session: agent.session, platform: 'test/test' };
+  };
+  const machines = opts.nodes
+    ? testMachines([sshSpec('gpu'), sshSpec('box')], { dial: dialAgent })
+    : new Machines({
+        specs: [
+          { id: 'local', kind: 'local', label: 'Local', enabled: true },
+          { id: 'gpu', kind: 'ssh', label: 'GPU', target: 'gpu-host', enabled: true },
+        ],
+        registry: Registry.memory(),
+        logger: discard,
+        dial: () => Promise.reject(new Error('no dial in unit test')),
+      });
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: noAudit,
@@ -96,6 +112,27 @@ function makeCdpTestHub(
     feature.service()?.disableAll();
     feature.service()?.store.close();
   });
+  if (opts.nodes) {
+    const stop = running(machines);
+    cleanups.push(() => void stop());
+  }
+  /** Waits for the nodes' agents to connect. */
+  const nodesReady = () => waitFor('nodes ready', () => ['gpu', 'box'].every((id) => machines.get(id)?.ready));
+  /** The MCP relay of node nodeId: each call a stream over that node's own
+   * agent connection, as its node opens one. */
+  const relay = (nodeId: string) =>
+    createNodeCollabMcpRelay({
+      hub: () => {
+        const agent = agents.get(nodeId);
+        if (!agent) return null;
+        return {
+          async ask(h) {
+            const conn = await agent.open(h);
+            return { conn, reply: await readLine<Reply>(conn.reader) };
+          },
+        };
+      },
+    });
 
   const req = (
     path: string,
@@ -144,7 +181,7 @@ function makeCdpTestHub(
     return { status: r.status, raw: json, isError: Boolean(json.result?.isError), body: parsed };
   };
 
-  return { hub, feature, service: feature.service()!, req, mcp };
+  return { hub, feature, service: feature.service()!, req, mcp, relay, nodesReady };
 }
 
 /** Creates a mock BrowserCdpBridge with controllable takeover events and call log. */
@@ -201,6 +238,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     service.setWorkspace('local', 'ws1', { mcpEnabled: true, crossWorkspaceMode: 'full_access' });
     service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
       sessionId: 'sess_a',
       nodeId: 'local',
       workspaceId: 'ws1',
@@ -210,6 +248,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       crossWorkspace: 'full_access',
     });
     service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
       sessionId: 'sess_b',
       nodeId: 'local',
       workspaceId: 'ws1',
@@ -219,6 +258,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       crossWorkspace: 'full_access',
     });
     service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
       sessionId: 'sess_restricted',
       nodeId: 'local',
       workspaceId: 'ws1',
@@ -341,7 +381,14 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     const { service, mcp } = makeCdpTestHub({ browserCdp: mock.bridge });
 
     // Workspace MCP defaults OFF -> immediately rejected!
-    service.registerSession({ sessionId: 's_off', nodeId: 'local', workspaceId: 'ws_off', agentKind: 'claude', cwd: '/repo' });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's_off',
+      nodeId: 'local',
+      workspaceId: 'ws_off',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
     const disabledAct = await mcp('s_off', 'browser_act', { viewId: 'bv_1', action: 'snapshot' });
     expect(disabledAct.isError).toBe(true);
     expect(disabledAct.body.error).toBe('collab_mcp_disabled');
@@ -394,7 +441,14 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     // 1. Offline desktop (default bridge) -> unavailable on desktop, unsupported on WebUI.
     const offline = makeCdpTestHub();
     offline.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    offline.service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+    offline.service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
 
     const { record: ap1 } = offline.service.approvals.request({
       workspace: { hubId: 'hub_cdp', nodeId: 'local', workspaceId: 'ws1' },
@@ -420,20 +474,28 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       timeoutMs: 10_000,
     });
     offline.service.approvals.resolve(ap2.id, 'approve', 'browser');
-    const webuiRes = await offline.mcp(
+    // A client that is no desktop app (none reaches the MCP route: mobile
+    // devices are refused Collaboration) gets unsupported.
+    const webuiRes = await offline.service.callTool(
       's1',
       'browser_act',
       { viewId: 'bv_off', action: 'snapshot', approvalId: ap2.id },
-      { desktop: false },
+      { client: 'browser', principal: DESKTOP_PRINCIPAL },
     );
-    expect(webuiRes.isError).toBe(false);
-    expect(webuiRes.body).toMatchObject({ status: 'unsupported', code: 'unsupported', viewId: 'bv_off', action: 'snapshot' });
+    expect(webuiRes).toMatchObject({ status: 'unsupported', code: 'unsupported', viewId: 'bv_off', action: 'snapshot' });
 
     // 2. User takeover event cancels pending approval, locks view -> user_takeover, and reauthorize unlocks.
     const mock = makeMockCdpBridge();
     const online = makeCdpTestHub({ browserCdp: mock.bridge });
     online.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    online.service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+    online.service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
 
     // Start browser_act awaiting approval, then Desktop emits user_takeover -> resolves immediately as user_takeover!
     const waitingOp = online.mcp('s1', 'browser_act', { viewId: 'bv_live', action: 'click', x: 10, y: 20 });
@@ -602,45 +664,25 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     expect(desktopBridge.isConnected()).toBe(true);
     expect(desktopBridge.transportKind()).toBe('hublink');
 
-    const { service, req } = makeCdpTestHub({ browser: desktopBridge, browserCdp: desktopBridge });
+    const { service, mcp, relay, nodesReady } = makeCdpTestHub({ browser: desktopBridge, browserCdp: desktopBridge, nodes: true });
+    await nodesReady();
     service.setWorkspace('gpu', 'ws_remote', { mcpEnabled: true });
-    service.registerSession({ sessionId: 'agent_gpu', nodeId: 'gpu', workspaceId: 'ws_remote', agentKind: 'claude', cwd: '/work' });
-
-    // Node-side relay (`agent -> Node -> Backend`): verifies nodeId on Backend!
-    const nodeRelay = createNodeCollabMcpRelay({
+    // The agent runs on node gpu: its calls come over gpu's own connection.
+    service.registerSession({
+      principal: nodePrincipal('gpu'),
+      sessionId: 'agent_gpu',
       nodeId: 'gpu',
-      async forwardToHub(payload, meta) {
-        const res = await req('/api/p/collab/mcp', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-collab-session': meta.sessionId,
-            'x-collab-node': meta.nodeId,
-          },
-          body: JSON.stringify(payload),
-        });
-        return res.json();
-      },
+      workspaceId: 'ws_remote',
+      agentKind: 'claude',
+      cwd: '/work',
     });
 
-    const wrongNodeRelay = createNodeCollabMcpRelay({
-      nodeId: 'local',
-      async forwardToHub(payload, meta) {
-        const res = await req('/api/p/collab/mcp', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-collab-session': meta.sessionId,
-            'x-collab-node': meta.nodeId,
-          },
-          body: JSON.stringify(payload),
-        });
-        return res.json();
-      },
-    });
+    // Node-side relay (`agent -> Node -> Backend`): the hub takes the node from its connection.
+    const nodeRelay = relay('gpu');
+    const wrongNodeRelay = relay('box');
 
-    const callViaNode = async (relay: typeof nodeRelay, name: string, args: Record<string, unknown> = {}) => {
-      const rpc = (await relay.call('agent_gpu', {
+    const callViaNode = async (via: typeof nodeRelay, name: string, args: Record<string, unknown> = {}) => {
+      const rpc = (await via.call('agent_gpu', {
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
@@ -649,10 +691,16 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       return { isError: Boolean(rpc.result.isError), body: JSON.parse(rpc.result.content[0]!.text) };
     };
 
-    // Wrong Node trying to spoof agent_gpu session is rejected!
+    // Another node trying to use agent_gpu's session is rejected, as is a client over HTTP.
     const spoofed = await callViaNode(wrongNodeRelay, 'list_browser');
     expect(spoofed.isError).toBe(true);
-    expect(spoofed.body.error).toBe('session_node_mismatch');
+    expect(spoofed.body.error).toBe('session_principal_mismatch');
+    const overHttp = await mcp('agent_gpu', 'list_browser');
+    expect(overHttp.isError).toBe(true);
+    expect(overHttp.body.error).toBe('session_principal_mismatch');
+    const whoami = await callViaNode(nodeRelay, 'whoami');
+    expect(whoami.isError).toBe(false);
+    expect(whoami.body).toMatchObject({ sessionId: 'agent_gpu', nodeId: 'gpu' });
 
     // 1. list_browser & read_browser end-to-end (defensively sanitized!)
     const listed = await callViaNode(nodeRelay, 'list_browser');
@@ -794,7 +842,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     parent.close();
   });
 
-  test('standalone remote Hub (desktop: false) routes Node-relayed MCP and paired remote desktop takeover calls over hublink while keeping WebUI unsupported', async () => {
+  test('standalone remote Hub (desktop: false) serves node-relayed MCP over the node connection and paired remote desktop takeover calls, refusing unauthenticated MCP callers', async () => {
     const respListeners = new Set<(res: DesktopRpcResponse) => void>();
     const eventListeners = new Set<(ev: DesktopRpcEvent) => void>();
     const disconnectListeners = new Set<() => void>();
@@ -895,30 +943,20 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     });
 
     const bridge = buildCollabDesktopBrowserBridge(makeChannel());
-    const { service, req, mcp } = makeCdpTestHub({ browser: bridge, browserCdp: bridge });
+    const { service, req, mcp, relay, nodesReady } = makeCdpTestHub({ browser: bridge, browserCdp: bridge, nodes: true });
+    await nodesReady();
     service.setWorkspace('gpu', 'ws_r', { mcpEnabled: true });
-    service.registerSession({ sessionId: 'agent_r', nodeId: 'gpu', workspaceId: 'ws_r', agentKind: 'claude', cwd: '/work' });
-
-    // 1. Node-relayed MCP calls on a standalone remote Hub (`desktop: false` + `X-Collab-Node`) succeed over hublink!
-    const remoteNodeRelay = createNodeCollabMcpRelay({
+    service.registerSession({
+      principal: nodePrincipal('gpu'),
+      sessionId: 'agent_r',
       nodeId: 'gpu',
-      async forwardToHub(payload, meta) {
-        const res = await req(
-          '/api/p/collab/mcp',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-collab-session': meta.sessionId,
-              'x-collab-node': meta.nodeId,
-            },
-            body: JSON.stringify(payload),
-          },
-          { desktop: false },
-        );
-        return res.json();
-      },
+      workspaceId: 'ws_r',
+      agentKind: 'claude',
+      cwd: '/work',
     });
+
+    // 1. Node-relayed MCP calls on a standalone remote Hub (over the node's own connection) reach the desktop over hublink!
+    const remoteNodeRelay = relay('gpu');
 
     const callRemote = async (name: string, args: Record<string, unknown> = {}) => {
       const rpc = (await remoteNodeRelay.call('agent_r', {
@@ -960,14 +998,14 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     expect(reauthOk.status).toBe(200);
     expect(await reauthOk.json()).toMatchObject({ status: 'ok', viewId: 'bv_remote', takenOver: false });
 
-    // 3. Plain WebUI browser (`desktop: false`, no `deviceId`, no `X-Collab-Node`) STILL gets `unsupported` even when hublink is online!
+    // 3. A caller of no authenticated identity (`desktop: false`, no `deviceId`) is refused MCP, a node's header or not;
+    // a plain WebUI browser still gets `unsupported` from the takeover routes even when hublink is online!
     const webList = await mcp('agent_r', 'list_browser', {}, { desktop: false });
-    expect(webList.isError).toBe(false);
-    expect(webList.body).toMatchObject({ status: 'unsupported', code: 'unsupported' });
-
-    const webRead = await mcp('agent_r', 'read_browser', { viewId: 'bv_remote' }, { desktop: false });
-    expect(webRead.isError).toBe(false);
-    expect(webRead.body).toMatchObject({ status: 'unsupported', code: 'unsupported' });
+    expect(webList.status).toBe(401);
+    expect((webList.raw as unknown as { error: string }).error).toBe('unauthenticated');
+    const forged = await mcp('agent_r', 'read_browser', { viewId: 'bv_remote' }, { desktop: false, nodeHeader: 'gpu' });
+    expect(forged.status).toBe(403);
+    expect((forged.raw as unknown as { error: string }).error).toBe('node_identity_refused');
 
     const webStatus = await req('/api/p/collab/browser/bv_remote/status', {}, { desktop: false });
     expect(await webStatus.json()).toMatchObject({ status: 'unsupported', code: 'unsupported' });
@@ -1037,7 +1075,14 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     const bridge = buildCollabDesktopBrowserBridge(makeChannel());
     const { service, req, mcp } = makeCdpTestHub({ browser: bridge, browserCdp: bridge });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    service.registerSession({ sessionId: 's_lock', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's_lock',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
 
     // Lock the view via explicit takeover.
     const takeRes = await req('/api/p/collab/browser/bv_lock/takeover', { method: 'POST' }, { desktop: true });

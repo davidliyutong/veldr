@@ -205,6 +205,11 @@ export interface PaneOptions {
 
 const overPopover = (target: EventTarget | null | undefined) => !!(target as Element | null)?.closest?.('.math-popover');
 
+/** A view laid over the terminal inside its host that takes the pointer
+ * and the wheel itself (an agent's preview curtain, [data-term-overlay]):
+ * what happens in it is not the terminal's. */
+const overOverlay = (target: EventTarget | null | undefined) => !!(target as Element | null)?.closest?.('[data-term-overlay]');
+
 /** Whether (px, py) lies in the triangle a, b, c. */
 function inTriangle(px: number, py: number, a: [number, number], b: [number, number], c: [number, number]) {
   const side = (p: [number, number], q: [number, number]) => (q[0] - p[0]) * (py - p[1]) - (q[1] - p[1]) * (px - p[0]);
@@ -1441,7 +1446,7 @@ export class TermPane {
   }
 
   private onMouseDown = (ev: MouseEvent) => {
-    if ((ev.target as Element | null)?.closest?.('button, input, .math-popover, .find-bar, .term-scrollbar')) return;
+    if ((ev.target as Element | null)?.closest?.('button, input, .math-popover, .find-bar, .term-scrollbar, [data-term-overlay]')) return;
     this.hideMath();
     const term = this.term;
     if (!term) return;
@@ -1534,7 +1539,7 @@ export class TermPane {
   /** Moves over the terminal without a button: programs tracking every
    * motion get it; links and formulas follow the pointer. */
   private onHostMove = (ev: MouseEvent) => {
-    if (this.drag) return;
+    if (this.drag || overOverlay(ev.target)) return;
     this.updateHover(ev);
     this.updateMath(ev);
     const term = this.term;
@@ -1547,7 +1552,7 @@ export class TermPane {
   private onWheel = (ev: WheelEvent) => {
     const term = this.term;
     const m = this.metrics;
-    if (!term || !m) return;
+    if (!term || !m || overOverlay(ev.target)) return;
     ev.preventDefault();
     this.hideMath();
     const step = wheelLines(ev, m.ch / this.dpr, term.rows, this.wheelAccum);
@@ -1582,7 +1587,7 @@ export class TermPane {
   }
 
   private onContextMenu = (ev: MouseEvent) => {
-    if ((ev.target as Element | null)?.closest?.('button, input, .find-bar')) return;
+    if ((ev.target as Element | null)?.closest?.('button, input, .find-bar, [data-term-overlay]')) return;
     const term = this.term;
     if (!term) return;
     // Ctrl+click on macOS is a right click too, except the one opening a link.

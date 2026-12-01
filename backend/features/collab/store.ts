@@ -133,6 +133,9 @@ const MIGRATIONS: readonly string[] = [
     retained_versions_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
   );`,
+  // The caller a session is bound to (CollabPrincipal); sessions of before
+  // are bound to none, so no caller can use them until registered again.
+  `ALTER TABLE collab_sessions ADD COLUMN principal TEXT NOT NULL DEFAULT '';`,
 ];
 
 function openMemoryDB(): DB {
@@ -197,6 +200,7 @@ interface SessionRow {
   chain_depth: number;
   created_at: number;
   updated_at: number;
+  principal: string;
 }
 
 interface ObjectRow {
@@ -422,8 +426,13 @@ export class CollabStore {
 
   // --- Sessions ---
 
+  /** Registers an agent session bound to principal (the caller that
+   * registers it); registering an existing id again is its own principal's
+   * only: another's is refused (409 session_exists) and changes nothing. */
   registerSession(input: {
     sessionId?: string;
+    /** Who may call tools as the session (CollabPrincipal). */
+    principal: string;
     nodeId: string;
     workspaceId: string;
     agentKind: string;
@@ -439,6 +448,7 @@ export class CollabStore {
     if (!isFirstWaveAgentKind(input.agentKind)) {
       throw new Fail('unsupported_agent_kind', 400, `unsupported agent kind: ${input.agentKind}`);
     }
+    if (!input.principal) throw new Fail('unauthenticated', 401, 'a session is bound to an authenticated caller');
     const ref = this.verifyWorkspace({ nodeId: input.nodeId, workspaceId: input.workspaceId });
     const wsKey = workspaceKey(ref);
     const sessionId = input.sessionId ?? `sess_${randomBytes(12).toString('hex')}`;
@@ -447,17 +457,18 @@ export class CollabStore {
     const basePerms = input.permissions ?? defaultPermissions(wsKey, input.tier ?? 'standard', input.crossWorkspace ?? 'always_ask');
     const effPerms = input.effectivePermissions ?? basePerms;
     const db = this.open();
-    db.run(
+    const res = db.run(
       `INSERT INTO collab_sessions (
         session_id, hub_id, node_id, workspace_id, agent_kind, cwd, status,
-        permissions_json, effective_permissions_json, wake_enabled, chain_id, chain_depth, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?)
+        permissions_json, effective_permissions_json, wake_enabled, chain_id, chain_depth, created_at, updated_at, principal
+      ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (session_id) DO UPDATE SET
         cwd = excluded.cwd,
         status = 'idle',
         permissions_json = excluded.permissions_json,
         effective_permissions_json = excluded.effective_permissions_json,
-        updated_at = excluded.updated_at`,
+        updated_at = excluded.updated_at
+      WHERE collab_sessions.principal = excluded.principal AND collab_sessions.hub_id = excluded.hub_id`,
       sessionId,
       ref.hubId,
       ref.nodeId,
@@ -471,8 +482,21 @@ export class CollabStore {
       input.chainDepth ?? 0,
       now,
       now,
+      input.principal,
     );
+    if (Number(res.changes) === 0) throw new Fail('session_exists', 409, 'the session id belongs to another caller');
     return this.getSession(sessionId)!;
+  }
+
+  /** The caller a session is bound to; undefined for an unknown session and
+   * "" for one registered before sessions were bound (usable by none). */
+  sessionPrincipal(sessionId: string): string | undefined {
+    const db = this.open();
+    return db.get<{ principal: string }>(
+      'SELECT principal FROM collab_sessions WHERE session_id = ? AND hub_id = ?',
+      sessionId,
+      this.hubId(),
+    )?.principal;
   }
 
   getSession(sessionId: string): CollabSession | undefined {

@@ -2,7 +2,8 @@
 // machine a client followed, kept until the machine is removed or the hub
 // stops; a client per channel.
 import type { Logger } from '#shared/lib/log.ts';
-import type { Audit, Who } from '#kernel/audit.ts';
+import type { Caller } from '#kernel/access/caller.ts';
+import type { Audit } from '#kernel/audit.ts';
 import { CloseCode, type Channel, type ChannelHandlers } from '#kernel/channel.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
@@ -78,9 +79,9 @@ export class Switchboard {
     this.backends.get(id)?.resetStopped();
   }
 
-  /** Adopts a channel of /api/v1/term. */
-  connect(ch: Channel, who: Who, client: Client, viewOnly: boolean): ChannelHandlers {
-    const c = new TermClient(ch, who, client, viewOnly, { ...this.d, backend: (id) => this.backend(id) });
+  /** Adopts a channel of /api/v1/term of caller. */
+  connect(ch: Channel, caller: Caller): ChannelHandlers {
+    const c = new TermClient(ch, caller, { ...this.d, backend: (id) => this.backend(id) });
     const h = c.handlers();
     if (this.life.signal.aborted) {
       queueMicrotask(() => c.close());

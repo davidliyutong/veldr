@@ -223,7 +223,7 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
 
     const dbPath = join(work, 'local.sqlite');
     const db = new DatabaseSync(dbPath);
-    db.exec(`CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES ('a', '1');`);
+    db.exec(`CREATE TABLE kv (k TEXT NOT NULL PRIMARY KEY, v TEXT); INSERT INTO kv VALUES ('a', '1');`);
     db.close();
 
     const ac = new AbortController();

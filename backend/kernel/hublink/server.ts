@@ -39,9 +39,16 @@ import { handleSocketOwnerCommand } from './socket-owner.ts';
 
 export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
 export const VAULT_PROOF_CAPABILITY = 'vault.proof';
+/** A paired desktop app may attach its browser views at `GET /api/p/collab/desktop` (docs/features/48). */
+export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
 
 /** Capabilities advertised by the backend Hub in Noise IK hello. */
-export const HUBLINK_SERVER_CAPS: readonly string[] = [FORWARD_CAPABILITY, PAIRING_REQUEST_CAPABILITY, VAULT_PROOF_CAPABILITY];
+export const HUBLINK_SERVER_CAPS: readonly string[] = [
+  FORWARD_CAPABILITY,
+  PAIRING_REQUEST_CAPABILITY,
+  VAULT_PROOF_CAPABILITY,
+  BROWSER_CONTROL_CAPABILITY,
+];
 
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_MAX_CONCURRENT_REQUESTS = 64;

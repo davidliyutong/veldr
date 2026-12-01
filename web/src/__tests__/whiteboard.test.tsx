@@ -36,6 +36,7 @@ vi.mock('../plugins/whiteboard/ExcalidrawCanvas', () => ({
 
 import { actions } from '../actions';
 import { useSystemDark } from '../appearance';
+import { useDialog } from '../dialog';
 import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
@@ -403,6 +404,157 @@ describe('whiteboard plugin', () => {
     expect(putVersions).toEqual([1, 4, 7]);
     expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v8');
+  });
+
+  /** Two boards behind a fake hub; `conflict` makes every save of board-1 answer 409. */
+  function twoBoards(opts: { conflict?: boolean } = {}) {
+    const boards: Record<string, WhiteboardRecord> = {
+      'board-1': makeRecord(),
+      'board-2': makeRecord({
+        id: 'board-2',
+        title: 'Board Two',
+        version: 3,
+        workspaces: [],
+        data: { elements: [{ id: 'b2' }], appState: { viewBackgroundColor: '#000000' }, files: {} },
+      }),
+    };
+    const board2 = structuredClone(boards['board-2']);
+    const log: string[] = [];
+    const puts: Array<{ id: string; version: number; data?: WhiteboardRecord['data'] }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: Object.values(boards).map(toSummary) });
+        const id = decodeURIComponent(url.slice('/api/p/whiteboard/boards/'.length));
+        const rec = boards[id];
+        if (!rec) return jsonResponse({ error: 'not_found' }, 404);
+        log.push(`${method} ${id}`);
+        if (method === 'GET') return jsonResponse(rec);
+        const body = JSON.parse(String(init?.body ?? '{}')) as { version: number; title?: string; data?: WhiteboardRecord['data'] };
+        puts.push({ id, version: body.version, data: body.data });
+        if (opts.conflict && id === 'board-1') {
+          return jsonResponse({ error: 'version_conflict', message: 'version mismatch', version: 5, updatedAt: 9999 }, 409);
+        }
+        boards[id] = { ...rec, version: body.version + 1, title: body.title ?? rec.title, data: body.data ?? rec.data };
+        return jsonResponse(toSummary(boards[id]));
+      }),
+    );
+    // The layout change the pane asks for; the test renders the pane again with the board it names.
+    const switches: string[] = [];
+    vi.spyOn(terms, 'mutate').mockImplementation((_m, change) => {
+      const next = JSON.stringify(change(useTerms.getState().machines.local!.layout!));
+      const target = /"boardId":"([^"]+)"/.exec(next)?.[1] ?? '';
+      log.push(`switch ${target}`);
+      switches.push(target);
+      return true;
+    });
+    return { boards, board2, log, puts, switches };
+  }
+
+  const pane = (boardId: string) =>
+    createElement(WhiteboardPane, {
+      m: 'local',
+      pane: 'view:v1',
+      view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId },
+      focused: true,
+      debounceMs: 300,
+    });
+
+  async function settle(): Promise<void> {
+    for (let i = 0; i < 10; i++) await flushMicrotasks();
+  }
+
+  async function pickBoard(title: string): Promise<void> {
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click();
+    });
+    await settle();
+    const item = [...host.querySelectorAll<HTMLButtonElement>('.whiteboard-popover-item')].find((b) => b.textContent?.includes(title));
+    expect(item).toBeDefined();
+    await act(async () => {
+      item!.click();
+    });
+    await settle();
+  }
+
+  it('saves the pending edit of the board it leaves before switching boards, and loads the next board intact', async () => {
+    vi.useFakeTimers();
+    const { boards, board2, log, puts, switches } = twoBoards();
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    // Draw, then pick another board within the autosave's debounce window.
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'e1' }, { id: 'drawn' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(puts).toHaveLength(0);
+    await pickBoard('Board Two');
+
+    // The edit is saved to board-1 (its version) before the pane switches.
+    expect(log).toEqual(['GET board-1', 'PUT board-1', 'switch board-2']);
+    expect(puts).toEqual([
+      {
+        id: 'board-1',
+        version: 1,
+        data: { elements: [{ id: 'e1' }, { id: 'drawn' }], appState: { viewBackgroundColor: '#ffffff' }, files: {} },
+      },
+    ]);
+    expect(boards['board-1'].version).toBe(2);
+
+    await act(async () => root.render(pane('board-2')));
+    await settle();
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    await settle();
+
+    // board-2 loads as stored, and nothing is written to it.
+    expect(log).toEqual(['GET board-1', 'PUT board-1', 'switch board-2', 'GET board-2']);
+    expect(canvasSpy.lastProps?.initialData).toEqual(board2.data);
+    expect(boards['board-2']).toEqual(board2);
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v3');
+    expect(switches).toEqual(['board-2']);
+  });
+
+  it('asks before switching boards when the pending edit cannot be saved: Cancel keeps the board, Don’t Save switches', async () => {
+    vi.useFakeTimers();
+    const { log, switches } = twoBoards({ conflict: true });
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange([{ id: 'mine' }], { viewBackgroundColor: '#ffffff' }, {});
+    });
+    await pickBoard('Board Two');
+
+    // The save met a conflict: the switch waits for an answer.
+    let req = useDialog.getState().current;
+    expect(req?.kind).toBe('confirm');
+    expect((req as { message: string }).message).toContain('Design Board');
+    expect(switches).toEqual([]);
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      (req as { resolve: (ok: boolean, checked?: boolean, alt?: boolean) => void }).resolve(false, undefined, false);
+    });
+    await settle();
+    expect(switches).toEqual([]);
+    expect(host.querySelector('[data-whiteboard-conflict]')).not.toBeNull();
+
+    await pickBoard('Board Two');
+    req = useDialog.getState().current;
+    expect(req?.kind).toBe('confirm');
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      (req as { resolve: (ok: boolean, checked?: boolean, alt?: boolean) => void }).resolve(false, undefined, true);
+    });
+    await settle();
+    expect(switches).toEqual(['board-2']);
+    expect(log.filter((l) => l.startsWith('PUT'))).toEqual(['PUT board-1']);
   });
 
   it('synchronizes light/dark theme and updates multi-workspace bindings without polluting layout', async () => {

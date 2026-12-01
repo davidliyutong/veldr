@@ -2,12 +2,72 @@
 // flags, and verifying headless `serve` starts WITHOUT binding any TCP port
 // and serves only `client.sock`.
 import { describe, expect, test } from 'bun:test';
-import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { dataDir } from '#shared/lib/brand.ts';
+import { extended } from '#shared/testdata/extended.ts';
+import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
+import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
+import { openClientSession } from '#shared/proto/hublink/session.ts';
+import { connectWssTransport } from '#shared/proto/hublink-transports/wss.ts';
+import { sendHublinkRequest } from '#kernel/hublink/bridge.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
-import { OPTIONS, urlFlagsRefusal } from './serve.ts';
+import { OPTIONS, urlFlagsRefusal, wssFlagsRefusal } from './serve.ts';
+
+/** Starts `serve` on a new instance in home and resolves with its ready line. */
+function startServe(
+  home: string,
+  inst: string,
+  extra: string[] = [],
+): { child: ChildProcessWithoutNullStreams; ready: Promise<Record<string, unknown>> } {
+  const child = spawn(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', inst, '--parent-stdio', ...extra], {
+    env: { PATH: process.env.PATH ?? '', HOME: home },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => (stderr += chunk));
+  const ready = new Promise<Record<string, unknown>>((resolve, reject) => {
+    let buf = '';
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for ready; stderr:\n${stderr}`)), 30_000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl >= 0) {
+        clearTimeout(timer);
+        try {
+          resolve(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+        } catch (e) {
+          reject(e);
+        }
+      }
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`serve exited early with ${code}; stderr:\n${stderr}`));
+    });
+  });
+  return { child, ready };
+}
+
+/** Stops a serve started by startServe: its stdin closes. */
+async function stopServe(child: ChildProcessWithoutNullStreams): Promise<void> {
+  child.stdin.end();
+  await new Promise<void>((resolve) => {
+    if (child.exitCode !== null) return resolve();
+    const t = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve();
+    }, 10_000);
+    child.once('exit', () => {
+      clearTimeout(t);
+      resolve();
+    });
+  });
+}
 
 describe('serve', () => {
   test('browser/TCP/proxy-auth CLI flags are removed', () => {
@@ -37,6 +97,18 @@ describe('serve', () => {
         // The refusal does not repeat what may be a secret.
         expect(why).not.toContain('u:p');
       }
+  });
+
+  test('the WSS endpoint is off without --wss-listen, which names its address, with a certificate and its key or neither', () => {
+    expect(OPTIONS['wss-listen'].default).toBe('');
+    expect(wssFlagsRefusal({})).toBe('');
+    expect(wssFlagsRefusal({ 'wss-listen': '', 'wss-cert': '', 'wss-key': '' })).toBe('');
+    expect(wssFlagsRefusal({ 'wss-listen': '127.0.0.1:8443' })).toBe('');
+    expect(wssFlagsRefusal({ 'wss-listen': '[::]:8443', 'wss-cert': 'c.pem', 'wss-key': 'k.pem' })).toBe('');
+    expect(wssFlagsRefusal({ 'wss-cert': 'c.pem', 'wss-key': 'k.pem' })).toContain('need --wss-listen');
+    expect(wssFlagsRefusal({ 'wss-listen': ':8443' })).toStartWith('--wss-listen ');
+    expect(wssFlagsRefusal({ 'wss-listen': '8443' })).toStartWith('--wss-listen ');
+    expect(wssFlagsRefusal({ 'wss-listen': '127.0.0.1:8443', 'wss-cert': 'c.pem' })).toContain('go together');
   });
 
   // The executable refuses to start with credentials in a download URL or with removed browser flags.
@@ -140,5 +212,103 @@ describe('serve', () => {
       }
     },
     30_000,
+  );
+
+  // The production entry of the paired phones on the network: serve with
+  // --wss-listen, a device paired as `mobile` on client.sock (as `pair
+  // --device-class mobile` does), its Noise IK session over WSS and the
+  // Hub's answers to it. No machine is connected (--machine names none), so
+  // nothing is started on this host.
+  extended(
+    'with --wss-listen a paired mobile device reaches the hub over WSS, the only TCP port it binds',
+    async () => {
+      if (process.platform === 'win32') return; // pairing goes through client.sock
+      const home = mkdtempSync(join(tmpdir(), 'serve-wss-'));
+      const inst = `e2e-wss-${process.pid}`;
+      const { child, ready } = startServe(home, inst, ['--wss-listen', '127.0.0.1:0', '--machine', 'none']);
+      let firstPin = '';
+      try {
+        const r = await ready;
+        const w = r.wss as { url: string; spkiPin: string };
+        firstPin = w.spkiPin;
+        expect(w.url).toMatch(/^wss:\/\/127\.0\.0\.1:\d+\/hublink$/);
+        expect(w.spkiPin).toMatch(/^sha256\//);
+        // The self-signed certificate is the namespace's, private to the user.
+        const certFile = join(home, dataDir(inst), 'hub-wss.json');
+        expect(existsSync(certFile)).toBe(true);
+        expect(statSync(certFile).mode & 0o777).toBe(0o600);
+        // Its only TCP listener is the endpoint.
+        const lsof = spawnSync('lsof', ['-nP', '-a', '-p', String(child.pid), '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8' });
+        if (!lsof.error) {
+          const listening = lsof.stdout.trim().split('\n').slice(1);
+          expect(listening.length).toBe(1);
+          expect(listening[0]).toContain(`127.0.0.1:${new URL(w.url).port}`);
+        }
+
+        const kp = generateX25519KeyPair();
+        const paired = await callSocketOwner(String(r.socket), {
+          op: 'pair',
+          pubkey: Buffer.from(kp.publicKey).toString('hex'),
+          name: 'Phone',
+          deviceClass: 'mobile',
+        });
+        expect(paired).toMatchObject({ ok: true, hubId: r.hubId });
+
+        const session = await openClientSession(
+          await connectWssTransport({ url: w.url, tls: { mode: 'pinned', pinnedSpkiSha256: w.spkiPin } }),
+          {
+            hello: {
+              proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+              api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+              caps: [],
+              build: 'test',
+            },
+            staticKeyPair: kp,
+            serverStaticPubKey: Buffer.from(String(r.pubkey), 'hex'),
+          },
+        );
+        try {
+          expect(session.mode).toBe('normal');
+          const host = `${String(r.hubId)}.hub.localhost`;
+          const states = await sendHublinkRequest(session, {
+            method: 'GET',
+            url: `https://${host}/api/p/chat/states`,
+            headers: { Host: host },
+          });
+          expect(states.status).toBe(200);
+          const files = await sendHublinkRequest(session, {
+            method: 'GET',
+            url: `https://${host}/api/m/local/list?path=/`,
+            headers: { Host: host },
+          });
+          expect(files.status).toBe(403);
+          expect(((await files.json()) as { error: string }).error).toBe('device_class_denied');
+        } finally {
+          session.close();
+        }
+      } finally {
+        await stopServe(child);
+      }
+
+      // Started again, the hub serves the same certificate key: the pin stays.
+      const again = startServe(home, inst, ['--wss-listen', '127.0.0.1:0', '--machine', 'none']);
+      try {
+        const r2 = await again.ready;
+        expect((r2.wss as { spkiPin: string }).spkiPin).toBe(firstPin);
+      } finally {
+        await stopServe(again.child);
+        rmSync(home, { recursive: true, force: true });
+      }
+
+      // Bad WSS flags: the hub does not start.
+      const bad = spawnSync(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', inst, '--wss-listen', ':8443'], {
+        env: { PATH: process.env.PATH ?? '', HOME: home },
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain('--wss-listen');
+    },
+    90_000,
   );
 });

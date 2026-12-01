@@ -4,7 +4,7 @@
 
 In all-in-one mode the desktop app runs a built-in hub over stdio and a browser connects to a single `veldr serve` hub behind a reverse proxy. Users also run long-lived hubs on remote workstations, servers or lab boxes and want to connect to them from the desktop app (and later mobile clients) without exposing a TCP listener on the remote host, duplicating UI preferences on every backend, or giving non-owner collaborators shell access to the hub account.
 
-Remote mode splits the hub's responsibilities into a **UI half** (`ui`) and a **backend half** (`backend`), and connects clients to remote backend hubs over **hublink** — a layered, end-to-end encrypted multiplexed protocol carried first over SSH (`veldr dial`) and designed to run unchanged over future transports (WebSocket TLS, WebRTC).
+Remote mode splits the hub's responsibilities into a **UI half** (`ui`) and a **backend half** (`backend`), and connects clients to remote backend hubs over **hublink** — a layered, end-to-end encrypted multiplexed protocol carried over SSH (`veldr dial`), over the hub's opt-in WSS direct endpoint (`veldr serve --wss-listen`), and designed to run unchanged over WebRTC.
 
 ## Goals / non-goals
 
@@ -16,8 +16,9 @@ Remote mode splits the hub's responsibilities into a **UI half** (`ui`) and a **
 - Support non-owner collaborators over restricted SSH keys (`command="veldr dial --instance X",restrict`) via pairing-only mode (`mode: 'pairing'`), plus local owner admin recovery via `veldr pair`.
 - Support remote port forwarding (`forward.stream` on the `bulk` lane) and remote Variable Vault biometric proof/unlock using a session-derived `verifyKey`.
 - Freeze the `backend` API surface as a machine-readable contract snapshot (`spec/hub-api/snapshot.json`) checked by `make check`.
+- Let paired devices on the network, the mobile PWA among them, reach a headless hub over an explicitly enabled WSS direct endpoint, speaking the same hublink session layer as the desktop app.
 
-Non-goals: direct TCP listeners in hublink; pairing Windows hubs as remote SSH backends (`client.sock` and `dial`/`pair`/`devices` are Linux and macOS only); putting `ui`-owned routes or local preferences into the cross-version backend contract.
+Non-goals: a TCP listener by default; pairing Windows hubs as remote SSH backends (`client.sock` and `dial`/`pair`/`devices` are Linux and macOS only); putting `ui`-owned routes or local preferences into the cross-version backend contract; a separate operation protocol for phones.
 
 ## Design
 
@@ -55,6 +56,23 @@ Hublink is divided into three layers so new transports plug in without changing 
   - `veldr devices [--instance NAME] [list | revoke <id>] [--json]`: lists or revokes paired devices via `socket-owner`.
 - **Sessions and auditing (`backend/kernel/hublink/server.ts`, `bridge.ts`)**: the hub allows at most 8 concurrent hublink sessions, with per-session limits on concurrent HTTP requests (64), WebSocket channels (32), forward streams (128) and reassembly memory (16 MiB). Requests and channels dispatch through the hub's regular router and guards (`backend/kernel/http/app.ts`, `guard.ts`) with `Peer.user` and `Peer.deviceClass` taken strictly from `paired_devices` (ignoring proxy identity headers, `sameHost: false`, never `client: 'desktop'`). Every `device.pair`, `device.revoke`, `hublink.session_open` and `hublink.session_close` event is audited with subject, device id, transport and desktop build.
 
+### WSS direct endpoint (`backend/kernel/hublink/wss.ts`)
+
+`veldr serve --wss-listen <host:port>` (off by default; the host is always written out, `0.0.0.0:8443` or `[::]:8443` for every interface, port `0` a free one) starts a TLS WebSocket listener whose only path, `/hublink`, upgrades to a single-pipe L0 transport (`kind: 'wss'`, `backend/shared/proto/hublink-transports/wss.ts`). Each connection goes to the hublink server as a relayed `client.sock` connection does: Noise IK is required, `socket-owner` never runs, an unknown device gets the pairing-only mode, and the session limits above apply; the listener takes at most 16 connections, handshaking or not. No HTTP route is served on the port (anything else is `404`).
+
+- **Certificate**: `--wss-cert` and `--wss-key` (PEM; both or neither) name a certificate the clients trust, which a browser needs (the mobile PWA verifies it as the system's). Without them the hub serves its own self-signed ECDSA P-256 certificate, kept with its key in `<data>/hub-wss.json` (mode `0600`) and certified again with the same key 30 days before its 365 days end, so its SPKI pin does not change; clients that cannot use the system's trust (the desktop app, a QR code) pin it as `sha256/<base64>`.
+- **Startup**: the endpoint binds after `client.sock` and before any machine connects; a bad address, a missing key or a taken port stops the hub. The log and the `--parent-stdio` ready line (`"wss": {"url", "spkiPin"}`) give the URL and the pin.
+
+### The mobile PWA (`mobile/src/transport`, `mobile/src/ops`)
+
+The phone uses the same session layer as the desktop app: over the WSS endpoint it runs Noise IK with its non-extractable WebCrypto X25519 key and the hub key it pinned when pairing (`noiseIk.ts`), then hublink's L1 multiplexer — the very `frame.ts` and `mux.ts` the hub runs, which use no Node API — as the initiator (`hublink.ts`). Its operations are requests and channels of the stream bridge (`bridge.ts`, the wire format of `backend/kernel/hublink/bridge.ts`) on the hub's own routes, so the hub serves them as it serves the desktop, behind its guards, the device's class `mobile` admitting only the attention, chat and terminal operations (`MOBILE_OPERATIONS_V1`, [08](08-web-access-and-security.md)):
+
+- the attention inbox: `GET /api/p/chat/states`, the chat states on `/ws`, `POST /api/m/{id}/p/chat/seen`;
+- chats: `GET /api/m/{id}/p/chat/chats` and `…/events`, and on `/api/p/chat/ws` `attach`, `command` `prompt`, and `permission` with the request's allow or reject option;
+- terminals: on `/api/v1/term` `sub`, `call terminal.list`, `attach`, input frames, `resize` and `detach`, output acknowledged as drawn.
+
+`mobile/src/ops/hubLink.ts` maps the versioned operation set onto them; `client.ts` keeps its bounded control and terminal queues (with a bounded number of operations in flight each) and never resends an approval, a chat message or terminal input whose outcome is unknown — after the session dropped, or when the hub answers a command `lost`.
+
 ### Restricted SSH pairing and owner recovery (P6)
 
 To grant a non-owner collaborator access without shell privileges on the hub account, an admin adds their SSH public key to the hub account's `authorized_keys` with:
@@ -89,7 +107,9 @@ The `backend` half is a versioned contract (`HUBLINK_API_VERSION`). `backend/scr
 
 ## Alternatives considered
 
-- **Running hublink over a hub-side TCP listener**: exposes an unauthenticated network port on servers and complicates firewall/NAT setups; `client.sock` over SSH reuses the user's existing SSH trust, keys and jump hosts with zero listening TCP sockets.
+- **Running hublink over a hub-side TCP listener by default**: exposes a network port on servers and complicates firewall/NAT setups; `client.sock` over SSH reuses the user's existing SSH trust, keys and jump hosts with zero listening TCP sockets. The WSS endpoint exists for devices without SSH (phones) and only when the operator turns it on; it serves nothing before Noise IK.
+- **A phone-specific operation protocol (JSON operations after the handshake) that the hub translates**: a second protocol and a second authorization path beside the routes; the phone instead speaks the desktop's session layer and the hub's own routes, gated by device class in one place.
+- **A new self-signed key on every start**: every pinned client would have to pair again; the key is kept and certified again instead.
 - **Letting `veldr dial` speak plain `client.sock` without `DIAL_RELAY_MAGIC`**: a restricted SSH key running `veldr dial` would inherit `socket-owner` privileges and could pair itself as `owner` admin; prepending `DIAL_RELAY_MAGIC` unconditionally in `dial` makes privilege separation structural.
 - **Reusing the desktop app's static `verifyKey` or passing cleartext vault keys over hublink**: a single static key across remote hubs would allow cross-hub replay; deriving `verifyKey` from each Noise IK handshake hash binds proofs and relays strictly to one authenticated session.
 - **Putting `ui` routes into the backend API contract**: local UI preferences and Web Apps belong to the client's local UI half and should evolve without breaking older remote backends.
@@ -103,8 +123,9 @@ The `backend` half is a versioned contract (`HUBLINK_API_VERSION`). `backend/scr
 - **Disabled user**: disabling a user in `access_users` immediately closes their open hublink sessions and `/ws` connections and denies new handshakes.
 - **Version mismatch**: disjoint `proto` or `api` version ranges in Noise `hello` close the handshake with `proto_mismatch` or `api_mismatch`.
 - **Capacity exceeded**: opening a 9th concurrent session fails with `max_sessions`; exceeding per-session concurrent request (64), channel (32), forward (128) or reassembly (16 MiB) caps cancels the excess stream (`too_many_requests`, `too_many_channels`, `too_many_forwards` or `overflow`); pairing past 32 devices fails `400 limit_exceeded`.
-- **Disallowed device class or grant**: `mobile` devices requesting `forward`, `vault`, `files`, `vscode`, `gui` or `access` receive `403 device_class_denied`; non-local HTTP port-forward creation continues to return `forward_local_only`, while remote desktop clients use `forward.stream` subject to `operate` grants on the target machine.
-- **Transport drop**: the hublink session ends cleanly, aborting in-flight requests, channels and forward streams; clients reconnect by running a fresh `veldr dial` handshake.
+- **Disallowed device class or grant**: `mobile` devices requesting anything outside the mobile set ([08](08-web-access-and-security.md#users-and-authorization)), such as `forward`, `vault`, `files`, `vscode`, `gui`, `collab`, `access`, a machine's terminal core or chat host lifecycle, or a path of no category, receive `403 device_class_denied`; non-local HTTP port-forward creation continues to return `forward_local_only`, while remote desktop clients use `forward.stream` subject to `operate` grants on the target machine.
+- **Transport drop**: the hublink session ends cleanly, aborting in-flight requests, channels and forward streams; clients reconnect by running a fresh `veldr dial` handshake (or WSS connection). The phone keeps the mutating operations whose outcome it cannot know as uncertain until its user resends or dismisses each.
+- **WSS endpoint misconfigured**: an address without a host, a certificate without its key or a taken port stop `veldr serve` at startup (exit `1`); a client pinning another key fails in TLS (`tls_pin_mismatch`) before any hublink byte.
 
 ## Security
 
@@ -116,5 +137,7 @@ See [SECURITY.md](../../SECURITY.md) for the complete remote-mode rows covering 
 - Hub identity, `paired_devices` store, 32-device cap, revocation hooks, `Access.setOnPairApproved`, owner recovery, and `/api/devices` routes: `backend/kernel/devices/devices.test.ts`.
 - `client.sock` permissions/path, `socket-owner` scope restriction, `DIAL_RELAY_MAGIC` isolation, max 8 sessions, per-session limits, user/grant enforcement, instant revoke & user-disable teardown, P6 unknown-device `mode: 'pairing'` + approval flow, remote `forward.stream` `operate` & `device_class` checks, and audit events: `backend/kernel/hublink/hublink.test.ts`.
 - CLI `dial`, `pair`, `devices` (including `hub_not_running` exit 3 and Windows exit 4): `backend/hosts/bun/remote-cli.test.ts`.
+- WSS endpoint (address, self-signed certificate kept `0600` and renewed with the same pin, a mobile device's session through it, pairing-only strangers, wrong pins, operator certificates): `backend/kernel/hublink/wss.test.ts`; `serve --wss-listen` itself (its only TCP listener, pairing on `client.sock`, a mobile session over WSS, the pin across restarts; extended): `backend/hosts/bun/serve.test.ts`.
+- The PWA's client stack against a real in-process hub (inbox, chat and terminal operations answered by the hub, other routes `device_class_denied`, pairing mode): `mobile/src/__tests__/hubSession.test.ts`; its queues and reconnect safety: `mobile/src/__tests__/mobileOpsSafety.test.ts`; against the built hub with a real terminal core over WSS: `e2e/tests/mobile.spec.ts` (`make e2e`).
 - Remote Variable Vault session-derived `verifyKey`, cross-session nonce isolation, wrong-purpose rejection and `sessionDerived` vectors: `backend/features/vault/hub.test.ts`, `backend/features/vault/store.test.ts`, `spec/vectors/vault-unlock/relay.json`.
 - Ownership boundary & backend API contract snapshot / breaking-change check: `backend/scripts/ownership.test.ts`, `backend/scripts/hub-api.test.ts`.

@@ -362,6 +362,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/p/collab/browser/:viewId/status', 'backend'),
   r('POST', '/api/p/collab/browser/:viewId/takeover', 'backend'),
   r('POST', '/api/p/collab/browser/:viewId/reauthorize', 'backend'),
+  r('GET', '/api/p/collab/desktop', 'backend', 'ws'),
 ];
 
 /** Every WebSocket-capable endpoint (explicit WS upgrades and HTTP+WS proxies). */

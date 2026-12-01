@@ -117,32 +117,36 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
 
   /** Checks unsaved changes for this tab's panes; returns true if transitioning
    * or closing may proceed. Brings this window forward when asking the user. */
-  const confirmTabUnsaved = useCallback(async (): Promise<boolean> => {
-    const panes = new Set(knownPanesRef.current);
-    const files = allUnsaved().filter((f) => f.m === m && panes.has(f.pane));
-    if (!files.length) return true;
-    window.focus();
-    const winPort = host().window;
-    if (winPort.canOpenTab) {
-      void winPort.openTab({ m, pane });
-    }
-    const machineLabel = useStore.getState().machines[m]?.label ?? m;
-    const answer = await quitDialog(
-      files.map((f) => ({
-        name: f.name,
-        place: [machineLabel, terminalPlace(f.m, f.pane)].filter(Boolean).join(' · '),
-      })),
-    );
-    if (answer === 'discard') return true;
-    if (answer === 'save') {
-      for (const f of files) if (!(await f.save())) return false;
-      return true;
-    }
-    if (typeof answer === 'object' && files[answer.show]) {
-      actions.focusPane(files[answer.show].m, files[answer.show].pane);
-    }
-    return false;
-  }, [m, pane]);
+  const confirmTabUnsaved = useCallback(
+    async (switching?: boolean): Promise<boolean> => {
+      const panes = new Set(knownPanesRef.current);
+      const files = allUnsaved().filter((f) => f.m === m && panes.has(f.pane));
+      if (!files.length) return true;
+      window.focus();
+      const winPort = host().window;
+      if (winPort.canOpenTab) {
+        void winPort.openTab({ m, pane });
+      }
+      const machineLabel = useStore.getState().machines[m]?.label ?? m;
+      const answer = await quitDialog(
+        files.map((f) => ({
+          name: f.name,
+          place: [machineLabel, terminalPlace(f.m, f.pane)].filter(Boolean).join(' · '),
+        })),
+        switching,
+      );
+      if (answer === 'discard') return true;
+      if (answer === 'save') {
+        for (const f of files) if (!(await f.save())) return false;
+        return true;
+      }
+      if (typeof answer === 'object' && files[answer.show]) {
+        actions.focusPane(files[answer.show].m, files[answer.show].pane);
+      }
+      return false;
+    },
+    [m, pane],
+  );
 
   /** Docks this tab back into the main window without closing it, confirming
    * any unsaved edits first so in-memory edits are never silently discarded. */
@@ -323,8 +327,10 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           h.closeConfirm.answerClose('asking');
           let ok = false;
           try {
-            ok = await confirmTabUnsaved();
-            if (ok && reason !== 'quit') {
+            ok = await confirmTabUnsaved(reason === 'switch');
+            // A quit keeps the tab; so does a hub switch, which replaces the
+            // main window too and may not happen (another window's page stays).
+            if (ok && reason !== 'quit' && reason !== 'switch') {
               await closeOwnedTab();
             }
           } catch (e) {
@@ -333,7 +339,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           }
           if (ok) {
             setLeaving(true);
-            sync.notifyClosed();
+            if (reason !== 'switch') sync.notifyClosed();
             h.closeConfirm.answerClose('close');
           } else {
             h.closeConfirm.answerClose('stay');

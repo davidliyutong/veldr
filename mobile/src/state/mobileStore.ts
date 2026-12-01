@@ -17,6 +17,9 @@ export interface AttentionInboxItem {
   readonly title: string;
   readonly body: string;
   readonly chatId?: string;
+  /** The chat's last sequence number this item shows: marking it seen tells
+   * the Hub the chat was seen up to it. */
+  readonly seq?: number;
   readonly terminal?: string;
   readonly approvalId?: string;
   readonly seen: boolean;

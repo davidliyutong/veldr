@@ -12,7 +12,7 @@ import { write, type Reader } from '#shared/lib/streamio.ts';
 import { Op, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Stream } from '#shared/proto/yamux.ts';
-import { Access, type Level } from '#kernel/access/index.ts';
+import { Access, type Grant, type Level } from '#kernel/access/index.ts';
 import { channelPair, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { toggles } from '#kernel/config/toggles.ts';
@@ -393,10 +393,12 @@ export class TestPage {
   private paused = false;
   private toPage!: Channel;
 
-  static async open(r: Rig): Promise<TestPage> {
+  /** Opens a page, of user when given (a paired session's). */
+  static async open(r: Rig, user?: string): Promise<TestPage> {
     const p = new TestPage();
     const { a, b } = channelPair();
     const res = await r.request('GET', '/api/p/chat/ws', {
+      user,
       upgrade: (open) => {
         p.toPage = b;
         const side: Channel = {
@@ -496,6 +498,8 @@ export class TestPage {
 export interface RigOptions {
   /** Every user's level (admin by default). */
   level?: Level;
+  /** The grants instead of level. */
+  grants?: readonly Grant[];
   /** How the hub gets the machines the Agent SDK: offline by default,
    * with a cache of its own. */
   sdk?: Partial<SdkProvisionOptions>;
@@ -511,6 +515,8 @@ export interface RigOptions {
 
 export interface Rig {
   hub: Hub;
+  /** The hub's grants, which a test changes while pages are open. */
+  access: Access;
   host: FakeChatHost;
   board: ChatSwitchboard;
   machines: Machines;
@@ -524,11 +530,12 @@ export interface Rig {
   request(
     method: string,
     path: string,
-    o?: { body?: string; origin?: string; upgrade?: Parameters<Hub['fetch']>[1]['upgrade'] },
+    o?: { body?: string; origin?: string; user?: string; upgrade?: Parameters<Hub['fetch']>[1]['upgrade'] },
   ): Promise<Response>;
   /** Calls a route: its status and its answer. */
   call(method: string, path: string, body?: string): Promise<[number, Record<string, unknown>]>;
-  page(): Promise<TestPage>;
+  /** A page, of user when given. */
+  page(user?: string): Promise<TestPage>;
   /** Runs the watches until stop. */
   start(): void;
   /** Connects or disconnects a machine. */
@@ -558,10 +565,11 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   });
   const store = new Settings('', { modules: [chatSettings, toggles([feature])] });
   const audit = memoryAudit();
+  const access = new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]);
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    access,
     logger: discard,
     machines,
     settings: store,
@@ -593,11 +601,13 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     return hub.fetch(new Request(`http://127.0.0.1:7780${path}`, { method, headers, body: r.body }), {
       remote: '127.0.0.1',
       desktop: false,
+      user: r.user,
       upgrade: r.upgrade,
     });
   };
   const r: Rig = {
     hub: hub,
+    access,
     host,
     board,
     machines,
@@ -611,8 +621,8 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       const res = await request(method, path, { body });
       return [res.status, (await res.json()) as Record<string, unknown>];
     },
-    async page() {
-      const p = await TestPage.open(r);
+    async page(user) {
+      const p = await TestPage.open(r, user);
       pages.push(p);
       return p;
     },

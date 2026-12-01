@@ -15,7 +15,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import type { WindowOpenHandlerResponse } from 'electron';
-import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse } from '../../backend/hosts/desktop/bridge';
+import {
+  desktopControlOverChannel,
+  serveChannel,
+  type ChannelHead,
+  type DesktopControlChannel,
+  type DesktopRpcEvent,
+  type DesktopRpcRequest,
+  type DesktopRpcResponse,
+} from '../../backend/hosts/desktop/bridge';
 import { APP_NAME, APP_SLUG } from '../../web/src/brand';
 import type { ViewRect } from '../../web/src/host/contract';
 import {
@@ -37,8 +45,18 @@ import {
   type CreateBrowserViewOptions,
   type TrackedBrowserViewHandle,
 } from './browserHost';
+import {
+  acceptServerSession,
+  createMemoryTransportPair,
+  generateX25519KeyPair,
+  openClientSession,
+  type Hello,
+  type HublinkSession,
+} from '../../backend/shared/proto/hublink/index';
 import { BROWSER_RPC_METHODS, BROWSER_TAKEOVER_EVENT, DesktopBrowserBridge } from './hubBridge';
 import { APP_ORIGIN } from './origin';
+import { BROWSER_CONTROL_CAPABILITY, BROWSER_CONTROL_PATH, RemoteBrowserLinks } from './remoteBrowser';
+import { HublinkStreamPort, openHublinkChannel as openHublinkChannelAt } from './remoteRouter';
 import { FaviconCache, ProfileWhitelist } from './webApps';
 
 // --- Lightweight DOM simulator to execute the real READ_BROWSER_EXTRACTOR_SCRIPT in node:vm ---
@@ -313,7 +331,7 @@ class FakeSession implements BrowserSessionLike {
 }
 
 class FakeHostWindow implements BrowserHostWindowLike {
-  readonly id = 'main';
+  constructor(readonly id = 'main') {}
   readonly sent: Array<{ channel: string; payload: unknown }> = [];
   isDestroyed() {
     return false;
@@ -329,8 +347,17 @@ class FakeHostWindow implements BrowserHostWindowLike {
   }
 }
 
-function makeHarness(opts: { withIsolatedWorld?: boolean; now?: () => number; waitPollIntervalMs?: number } = {}) {
-  const win = new FakeHostWindow();
+function makeHarness(
+  opts: {
+    withIsolatedWorld?: boolean;
+    now?: () => number;
+    waitPollIntervalMs?: number;
+    /** The hub each window shows (its views are that hub's); default: one main window of the local hub. */
+    windowHubs?: Record<string, string>;
+  } = {},
+) {
+  const windowHubs = new Map(Object.entries(opts.windowHubs ?? { main: 'local' }));
+  const windows = new Map([...windowHubs.keys()].map((id) => [id, new FakeHostWindow(id)]));
   const ses = new FakeSession();
   const views = new Map<string, FakeWebContents>();
   const createdList: FakeWebContents[] = [];
@@ -346,7 +373,7 @@ function makeHarness(opts: { withIsolatedWorld?: boolean; now?: () => number; wa
     appSlug: APP_SLUG,
     profiles,
     favicons,
-    getWindow: (id) => (id === 'main' ? win : undefined),
+    getWindow: (id) => windows.get(id),
     getSession: () => ses,
     createView: (_o: CreateBrowserViewOptions): BrowserWebContentsViewLike => {
       const wc = new FakeWebContents(opts.withIsolatedWorld ?? true);
@@ -360,10 +387,10 @@ function makeHarness(opts: { withIsolatedWorld?: boolean; now?: () => number; wa
     now: opts.now,
   });
 
-  const openView = (viewId: string, url: string, title = 'Example Page') => {
-    const res = host.create('main', { viewId, url });
+  const openView = (viewId: string, url: string, title = 'Example Page', windowId = 'main') => {
+    const res = host.create(windowId, { viewId, url });
     assert.equal(res.ok, true);
-    assert.equal(host.place('main', viewId, { x: 0, y: 0, width: 800, height: 600 }), true);
+    assert.equal(host.place(windowId, viewId, { x: 0, y: 0, width: 800, height: 600 }), true);
     const wc = createdList[createdList.length - 1]!;
     wc.url = url;
     wc.title = title;
@@ -379,9 +406,13 @@ function makeHarness(opts: { withIsolatedWorld?: boolean; now?: () => number; wa
     actionTimeoutMs: 2000,
     waitPollIntervalMs: opts.waitPollIntervalMs ?? 10,
   });
-  const bridge = new DesktopBrowserBridge({ extractor, cdp });
+  const hubOf = (viewId: string) => {
+    const view = host.getTrackedView(viewId);
+    return view ? windowHubs.get(view.windowId) : undefined;
+  };
+  const bridge = new DesktopBrowserBridge({ extractor, cdp, hubOf });
 
-  return { host, extractor, cdp, bridge, openView, views };
+  return { host, extractor, cdp, bridge, openView, views, windowHubs };
 }
 
 // ============================================================================
@@ -881,20 +912,23 @@ test('DesktopBrowserBridge dispatches list/read/act/takeover/reauthorize/cancel 
     const pushedEvents: DesktopRpcEvent[] = [];
     let rpcHandler: ((req: DesktopRpcRequest) => void) | undefined;
 
-    const detach = bridge.attachHublinkPeer({
-      onRpc(fn) {
-        rpcHandler = fn;
-        return () => {
-          rpcHandler = undefined;
-        };
+    const detach = bridge.attachHublinkPeer(
+      {
+        onRpc(fn) {
+          rpcHandler = fn;
+          return () => {
+            rpcHandler = undefined;
+          };
+        },
+        sendRpcResponse(res) {
+          responses.push(res);
+        },
+        sendRpcEvent(ev) {
+          pushedEvents.push(ev);
+        },
       },
-      sendRpcResponse(res) {
-        responses.push(res);
-      },
-      sendRpcEvent(ev) {
-        pushedEvents.push(ev);
-      },
-    });
+      'local',
+    );
 
     const invoke = async (id: string, method: string, params: Record<string, unknown> = {}) => {
       rpcHandler!({ id, method, params });
@@ -935,6 +969,307 @@ test('DesktopBrowserBridge dispatches list/read/act/takeover/reauthorize/cancel 
 
     detach();
   } finally {
+    bridge.dispose();
+    cdp.dispose();
+    host.dispose();
+  }
+});
+
+test("DesktopBrowserBridge gives each hub the views of its own windows only: another hub's view is one it does not know", async () => {
+  const { bridge, cdp, openView, host } = makeHarness({
+    windowHubs: { main: 'local', 'detached:a': 'hub-a', 'detached:b': 'hub-b' },
+  });
+  type Peer = {
+    responses: DesktopRpcResponse[];
+    events: DesktopRpcEvent[];
+    call(id: string, method: string, params?: Record<string, unknown>): Promise<DesktopRpcResponse>;
+  };
+  const peer = (hubId: string, local = false): Peer => {
+    const responses: DesktopRpcResponse[] = [];
+    const events: DesktopRpcEvent[] = [];
+    let handler: ((req: DesktopRpcRequest) => void) | undefined;
+    const rpcPeer = {
+      onRpc(fn: (req: DesktopRpcRequest) => void) {
+        handler = fn;
+        return () => (handler = undefined);
+      },
+      sendRpcResponse: (res: DesktopRpcResponse) => void responses.push(res),
+      sendRpcEvent: (ev: DesktopRpcEvent) => void events.push(ev),
+    };
+    if (local) bridge.attachLocalHub(rpcPeer, hubId);
+    else bridge.attachHublinkPeer(rpcPeer, hubId);
+    return {
+      responses,
+      events,
+      async call(id, method, params = {}) {
+        handler!({ id, method, params });
+        for (let i = 0; i < 100; i++) {
+          const found = responses.find((r) => r.id === id);
+          if (found) return found;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        throw new Error(`timed out waiting for RPC ${id}`);
+      },
+    };
+  };
+  try {
+    const page = (wc: ReturnType<typeof openView>, text: string) => {
+      wc.isolatedWorldHandler = () => ({ title: text, url: wc.url, text, headings: [], links: [], elements: [] });
+      wc.debugger.handler = (method) => (method === 'Page.captureScreenshot' ? { data: Buffer.from('shot').toString('base64') } : {});
+      return wc;
+    };
+    const wcLocal = page(openView('bv_local', 'https://local.example.com/', 'Local', 'main'), 'local page');
+    page(openView('bv_a', 'https://a.example.com/', 'A', 'detached:a'), 'hub a page');
+    const wcB = page(openView('bv_b', 'https://b.example.com/', 'B', 'detached:b'), 'hub b page');
+    const local = peer('local', true);
+    const a = peer('hub-a');
+    const b = peer('hub-b');
+
+    // Listing: each hub its own.
+    const ids = (r: DesktopRpcResponse) => (r.result as { views: Array<{ viewId: string }> }).views.map((v) => v.viewId);
+    assert.deepEqual(ids(await local.call('l1', BROWSER_RPC_METHODS.list)), ['bv_local']);
+    assert.deepEqual(ids(await a.call('a1', BROWSER_RPC_METHODS.list)), ['bv_a']);
+    assert.deepEqual(ids(await b.call('b1', BROWSER_RPC_METHODS.list)), ['bv_b']);
+
+    // Reading: its own view; another hub's (or the local hub's) is not found.
+    assert.equal(((await a.call('a2', BROWSER_RPC_METHODS.read, { viewId: 'bv_a' })).result as { text: string }).text, 'hub a page');
+    for (const viewId of ['bv_b', 'bv_local', 'bv_none']) {
+      assert.deepEqual((await a.call(`a3-${viewId}`, BROWSER_RPC_METHODS.read, { viewId })).result, {
+        status: 'unavailable',
+        code: 'not_found',
+        message: 'browser view is not tracked by BrowserHost',
+      });
+    }
+    assert.equal(((await local.call('l2', BROWSER_RPC_METHODS.read, { viewId: 'bv_a' })).result as { code: string }).code, 'not_found');
+
+    // Driving another hub's view: refused before the debugger attaches.
+    const act = await a.call('a4', BROWSER_RPC_METHODS.act, { viewId: 'bv_local', action: 'screenshot' });
+    assert.deepEqual(act.result, {
+      status: 'error',
+      code: 'not_found',
+      message: 'browser view is not tracked by BrowserHost',
+      viewId: 'bv_local',
+      action: 'screenshot',
+    });
+    assert.deepEqual(wcLocal.debugger.attachVersions, []);
+    assert.equal(
+      ((await a.call('a5', BROWSER_RPC_METHODS.act, { viewId: 'bv_a', action: 'screenshot' })).result as { status: string }).status,
+      'ok',
+    );
+
+    // Locking or unlocking another hub's view: nothing happens to it.
+    assert.deepEqual((await a.call('a6', BROWSER_RPC_METHODS.takeover, { viewId: 'bv_b' })).result, {
+      status: 'unavailable',
+      code: 'not_found',
+      viewId: 'bv_b',
+      takenOver: false,
+    });
+    assert.equal(cdp.takeoverStatus('bv_b').takenOver, false);
+    await b.call('b2', BROWSER_RPC_METHODS.takeover, { viewId: 'bv_b' });
+    assert.equal(cdp.takeoverStatus('bv_b').takenOver, true);
+    await a.call('a7', BROWSER_RPC_METHODS.reauthorize, { viewId: 'bv_b' });
+    assert.equal(cdp.takeoverStatus('bv_b').takenOver, true, "another hub cannot lift the user's takeover");
+    assert.equal(
+      ((await a.call('a8', BROWSER_RPC_METHODS.takeoverStatus, { viewId: 'bv_b' })).result as { takenOver: boolean }).takenOver,
+      false,
+    );
+
+    // Takeover events go to the view's hub only.
+    for (const p of [local, a, b]) p.events.length = 0;
+    await b.call('b3', BROWSER_RPC_METHODS.reauthorize, { viewId: 'bv_b' });
+    cdp.takeOver('bv_b', 'user_input');
+    assert.deepEqual(
+      b.events.map((e) => e.data.kind),
+      ['takeover_cleared', 'user_takeover'],
+    );
+    assert.deepEqual([...local.events, ...a.events], []);
+    assert.equal(wcB.debugger.attached, false);
+
+    // A view closing with its window: its hub hears it, no other.
+    for (const p of [local, a, b]) p.events.length = 0;
+    host.destroyWindow('detached:a');
+    assert.deepEqual(
+      a.events.map((e) => [e.data.kind, e.data.viewId]),
+      [['view_closed', 'bv_a']],
+    );
+    assert.deepEqual([...local.events, ...b.events], []);
+  } finally {
+    bridge.dispose();
+    cdp.dispose();
+    host.dispose();
+  }
+});
+
+/** A paired remote hub over a real hublink session (memory transport, Noise
+ * IK, mux): it serves BROWSER_CONTROL_PATH as its `GET
+ * /api/p/collab/desktop` route does, taking the channel as the hub's
+ * DesktopControlChannel (desktopControlOverChannel), and refuses any other
+ * channel; call() is a browser call of the hub's, events what the app pushed. */
+async function remoteHub(caps: string[] = [BROWSER_CONTROL_CAPABILITY]) {
+  const clientKeys = generateX25519KeyPair();
+  const serverKeys = generateX25519KeyPair();
+  const { client, server } = createMemoryTransportPair();
+  const hello: Hello = { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, caps, build: 'desktop-test' };
+  let control: DesktopControlChannel | undefined;
+  const events: DesktopRpcEvent[] = [];
+  const [desktopSession, hubSession] = await Promise.all([
+    openClientSession(client, { hello, staticKeyPair: clientKeys, serverStaticPubKey: serverKeys.publicKey }),
+    acceptServerSession(server, {
+      hello,
+      staticKeyPair: serverKeys,
+      lookupDevice: () => ({ status: 'ok', deviceId: 'dev_desktop' }),
+      mux: {
+        onStream(stream) {
+          const envelope = JSON.parse(Buffer.from(stream.openPayload).toString('utf8')) as { t: string; head: ChannelHead };
+          if (stream.kind !== 'channel' || envelope.t !== 'channel') return;
+          void serveChannel(new HublinkStreamPort(stream), envelope.head, async (req, upgrade) => {
+            if (new URL(req.url).pathname !== BROWSER_CONTROL_PATH) return new Response(null, { status: 404 });
+            return upgrade((ch) => {
+              const adopted = desktopControlOverChannel(ch);
+              control = adopted.control;
+              control.onEvent((ev) => events.push(ev));
+              return adopted.handlers;
+            });
+          });
+        },
+      },
+    }),
+  ]);
+  let seq = 0;
+  const call = (method: string, params: Record<string, unknown> = {}) =>
+    new Promise<DesktopRpcResponse>((resolve, reject) => {
+      if (!control?.connected) return reject(new Error('no desktop'));
+      const id = `hub-${++seq}`;
+      const off = control.onRpcResponse((res) => {
+        if (res.id !== id) return;
+        off();
+        resolve(res);
+      });
+      control.sendRpc({ id, method, params });
+    });
+  return { desktopSession, hubSession, connected: () => Boolean(control?.connected), call, events };
+}
+
+const eventually = async (ok: () => boolean, what: string) => {
+  for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(ok(), what);
+};
+
+test("a remote hub's browser calls reach the app over a real hublink session, for the views of its own windows only", async () => {
+  const { bridge, cdp, openView, host } = makeHarness({
+    windowHubs: { main: 'hub-a', 'detached:local': 'local', 'detached:b': 'hub-b' },
+  });
+  const hub = await remoteHub();
+  const links = new RemoteBrowserLinks({ bridge });
+  const result = async (method: string, params: Record<string, unknown> = {}) => {
+    const res = await hub.call(method, params);
+    assert.equal(res.ok, true);
+    return res.result as Record<string, unknown>;
+  };
+  try {
+    const page = (wc: ReturnType<typeof openView>, text: string) => {
+      wc.isolatedWorldHandler = () => ({ title: text, url: wc.url, text, headings: [text], links: [], elements: [] });
+      wc.debugger.handler = (method) => (method === 'Page.captureScreenshot' ? { data: Buffer.from('shot').toString('base64') } : {});
+      return wc;
+    };
+    const wcA = page(openView('bv_a', 'https://docs.example.com/a', 'Docs A', 'main'), 'hub a docs');
+    const wcLocal = page(openView('bv_local', 'https://local.example.com/', 'Local', 'detached:local'), 'local page');
+    page(openView('bv_b', 'https://b.example.com/', 'B', 'detached:b'), 'hub b page');
+
+    // The session is up: the app opens hub-a's control channel on it.
+    assert.equal(hub.connected(), false);
+    links.connect('hub-a', hub.desktopSession);
+    await eventually(() => hub.connected(), 'the hub has the app as its desktop');
+    assert.equal(links.has('hub-a'), true);
+
+    // list_browser: hub-a's views only.
+    const listed = await result(BROWSER_RPC_METHODS.list);
+    assert.deepEqual(
+      (listed.views as Array<{ viewId: string }>).map((v) => v.viewId),
+      ['bv_a'],
+    );
+
+    // read_browser: extraction of its own view; another hub's view is not found.
+    const read = await result(BROWSER_RPC_METHODS.read, { viewId: 'bv_a' });
+    assert.equal(read.status, 'ok');
+    assert.equal(read.text, 'hub a docs');
+    for (const viewId of ['bv_local', 'bv_b']) {
+      const other = await result(BROWSER_RPC_METHODS.read, { viewId });
+      assert.deepEqual([other.status, other.code], ['unavailable', 'not_found']);
+    }
+
+    // browser_act (the call the hub makes once an action is approved): its
+    // own view only; the local hub's view is never attached to.
+    const shot = await result(BROWSER_RPC_METHODS.act, { viewId: 'bv_a', action: 'screenshot', params: {} });
+    assert.equal(shot.status, 'ok');
+    assert.equal(wcA.debugger.attached, false, 'detached after the action');
+    const refused = await result(BROWSER_RPC_METHODS.act, { viewId: 'bv_local', action: 'screenshot', params: {} });
+    assert.deepEqual([refused.status, refused.code], ['error', 'not_found']);
+    assert.deepEqual(wcLocal.debugger.attachVersions, []);
+    const lockOther = await result(BROWSER_RPC_METHODS.takeover, { viewId: 'bv_local' });
+    assert.equal(lockOther.status, 'unavailable');
+    assert.equal(cdp.takeoverStatus('bv_local').takenOver, false, "the hub cannot lock another hub's view");
+
+    // The user takes over hub-a's view: the hub hears it over hublink, and
+    // its next action is refused; another hub's takeover is not its to hear.
+    cdp.takeOver('bv_b', 'user_input');
+    cdp.takeOver('bv_a', 'user_input');
+    await eventually(() => hub.events.length > 0, 'the takeover reaches the hub');
+    assert.deepEqual(
+      hub.events.map((e) => [e.event, e.data.kind, e.data.viewId, e.data.reason]),
+      [[BROWSER_TAKEOVER_EVENT, 'user_takeover', 'bv_a', 'user_input']],
+    );
+    const locked = await result(BROWSER_RPC_METHODS.act, { viewId: 'bv_a', action: 'snapshot', params: {} });
+    assert.equal(locked.status, 'user_takeover');
+    assert.equal((await result(BROWSER_RPC_METHODS.takeoverStatus, { viewId: 'bv_a' })).takenOver, true);
+    assert.equal((await result(BROWSER_RPC_METHODS.reauthorize, { viewId: 'bv_a' })).takenOver, false);
+
+    // The session goes: the channel closes on both sides.
+    hub.hubSession.close('bye');
+    await eventually(() => !hub.connected() && !links.has('hub-a'), 'the channel closes with its session');
+  } finally {
+    links.dispose();
+    hub.desktopSession.close('done');
+    hub.hubSession.close('done');
+    bridge.dispose();
+    cdp.dispose();
+    host.dispose();
+  }
+});
+
+test('a hub without the capability gets no channel; one that refuses it gets it detached, once', async () => {
+  const { bridge, cdp, host } = makeHarness({ windowHubs: { main: 'hub-a' } });
+  const earlier = await remoteHub([]);
+  const plain = new RemoteBrowserLinks({
+    bridge,
+    open: () => {
+      throw new Error('opened a channel on a hub without the capability');
+    },
+  });
+  plain.connect('hub-a', earlier.desktopSession);
+  assert.equal(plain.has('hub-a'), false);
+  earlier.desktopSession.close('done');
+  earlier.hubSession.close('done');
+  const { desktopSession, hubSession } = await remoteHub();
+  let opened = 0;
+  const links = new RemoteBrowserLinks({
+    bridge,
+    // A hub that refuses the channel (as it does a user below operate).
+    open: (session: HublinkSession, _path, on) => {
+      opened++;
+      return openHublinkChannelAt(session, '/api/p/collab/none', on);
+    },
+  });
+  try {
+    links.connect('hub-a', desktopSession);
+    assert.equal(links.has('hub-a'), true);
+    await eventually(() => !links.has('hub-a'), 'refused and detached');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(opened, 1, 'not retried within the session');
+  } finally {
+    links.dispose();
+    desktopSession.close('done');
+    hubSession.close('done');
     bridge.dispose();
     cdp.dispose();
     host.dispose();
@@ -1068,8 +1403,8 @@ test('DesktopBrowserBridge attachLocalHub and attachHublinkPeer delegate class-i
     const localPeer = new ClassRpcPeer();
     const remotePeer = new ClassRpcPeer();
     assert.equal(Object.hasOwn(localPeer, 'onRpc'), false);
-    const detachLocal = bridge.attachLocalHub(localPeer);
-    const detachRemote = bridge.attachHublinkPeer(remotePeer);
+    const detachLocal = bridge.attachLocalHub(localPeer, 'local');
+    const detachRemote = bridge.attachHublinkPeer(remotePeer, 'hub-b');
 
     localPeer.handler!({ id: 'cls-local-1', method: BROWSER_RPC_METHODS.list, params: {} });
     remotePeer.handler!({ id: 'cls-remote-1', method: BROWSER_RPC_METHODS.list, params: {} });

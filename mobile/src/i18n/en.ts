@@ -10,6 +10,7 @@ export const en = {
   'status.reconnecting': 'Reconnecting…',
   'status.disconnected': 'Disconnected',
   'status.revoked': 'Revoked',
+  'status.notPaired': 'This Hub does not know this phone yet: confirm its pairing on the Hub first.',
   'status.transport.rtc': 'WebRTC P2P',
   'status.transport.wss': 'Direct WSS',
   'status.noiseVerified': 'Noise IK verified',

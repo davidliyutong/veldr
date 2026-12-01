@@ -19,8 +19,9 @@
   padding: 16px;
   border: 2px dashed var(--accent);
   border-radius: var(--radius);
-  background: var(--accent-soft);
-  backdrop-filter: blur(2px);
+  /* The accent's tint on an opaque sidebar rather than a blur: a
+     backdrop-filter breaks see-through windows (24-design-tokens.md#materials). */
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--ds-color-sidebar);
   color: var(--fg);
   text-align: center;
   pointer-events: none;

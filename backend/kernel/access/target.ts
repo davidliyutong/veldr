@@ -1,12 +1,15 @@
 // Maps an HTTP request's path and method to its target resource tags and
 // backend operation category for tag-based grant evaluation and device-class
-// policy enforcement.
+// policy enforcement. Every route the hub serves has a category
+// (kernel/ownership.ts's table, checked by target.test.ts); a path without
+// one is refused to mobile clients (types.ts deviceClassAllows).
 import type { Access, Operation } from './index.ts';
 
 export interface RequestTarget {
   /** Resource tags carried by the request target (empty for global hub routes). */
   tags: string[];
-  /** Backend operation category for device-class gating (undefined = allowed on all classes). */
+  /** Backend operation category for device-class gating (undefined: a path
+   * no route serves, which only desktop clients reach, to its 404). */
   operation?: Operation;
   /** Whether a GET/HEAD to this path is allowed for tag-scoped users who hold
    * at least one grant on some resource (to load UI shell / capabilities / ws). */
@@ -30,11 +33,20 @@ const PLUGIN_OPS: Record<string, Operation> = {
   providers: 'ai',
   whiteboard: 'whiteboard',
   databases: 'databases',
+  collab: 'collab',
   transfers: 'files',
 };
 
-function pluginOperation(plugin: string): Operation | undefined {
-  return PLUGIN_OPS[plugin];
+/** The routes of a plugin below /api/m/:id/p/<plugin>/<sub> whose category
+ * is not the plugin's: the chat host's lifecycle (stopping it ends every
+ * chat's agent on the machine) is the machine's management, as the terminal
+ * core's is. */
+const PLUGIN_SUB_OPS: Record<string, Operation> = {
+  'chat/host': 'machines',
+};
+
+function pluginOperation(plugin: string, sub?: string): Operation | undefined {
+  return (sub !== undefined ? PLUGIN_SUB_OPS[`${plugin}/${sub}`] : undefined) ?? PLUGIN_OPS[plugin];
 }
 
 function dedupe(lists: readonly (readonly string[])[]): string[] {
@@ -46,14 +58,16 @@ function dedupe(lists: readonly (readonly string[])[]): string[] {
 /** Resolves the resource tags and operation category of a request. */
 export function requestTarget(method: string, path: string, access: Access): RequestTarget {
   const isRead = method === 'GET' || method === 'HEAD';
+  // The hub's shell is read by every client; writing it is not the shell's.
+  const shell: Operation | undefined = isRead ? 'hub' : undefined;
 
-  // Machine-scoped plugin route: /api/m/:id/p/:plugin(/...)
-  const mp = /^\/api\/m\/([^/]+)\/p\/([^/]+)(?:\/|$)/.exec(path);
+  // Machine-scoped plugin route: /api/m/:id/p/:plugin(/:sub(/...))
+  const mp = /^\/api\/m\/([^/]+)\/p\/([^/]+)(?:\/([^/]+))?(?:\/|$)/.exec(path);
   if (mp) {
-    const [, machineId, plugin] = mp;
+    const [, machineId, plugin, sub] = mp;
     return {
       tags: dedupe([access.tagsFor('machine', machineId), access.tagsFor('plugin', plugin)]),
-      operation: pluginOperation(plugin),
+      operation: pluginOperation(plugin, sub),
       isBootstrapRead: false,
     };
   }
@@ -72,9 +86,19 @@ export function requestTarget(method: string, path: string, access: Access): Req
     } else if (sub === 'gui') {
       operation = 'gui';
       extra.push(access.tagsFor('plugin', 'gui'));
-    } else if (sub === 'hc' || sub === 'privacy') {
-      operation = 'terminal';
-    } else if (sub === undefined || sub === 'label' || sub === 'target' || sub === 'enabled' || sub === 'auth') {
+    } else if (
+      sub === undefined ||
+      sub === 'label' ||
+      sub === 'target' ||
+      sub === 'enabled' ||
+      sub === 'auth' ||
+      // The terminal core's status and lifecycle (start, stop, restart: a
+      // stop ends every program of the core) and macOS's privacy grants are
+      // the machine's management; the terminals' own operations are the
+      // terminal protocol's (/api/v1/term).
+      sub === 'hc' ||
+      sub === 'privacy'
+    ) {
       operation = 'machines';
     }
     return {
@@ -112,13 +136,15 @@ export function requestTarget(method: string, path: string, access: Access): Req
     return {
       tags: access.tagsFor('plugin', plugin),
       operation: pluginOperation(plugin),
-      isBootstrapRead: false,
+      // The chat page's WebSocket serves every machine's chats and checks each
+      // attach and command against its machine (caller.ts), as /api/v1/term.
+      isBootstrapRead: isRead && path === '/api/p/chat/ws',
     };
   }
 
   // Access API & paired devices
   if (path === '/api/access/capabilities') {
-    return { tags: [], isBootstrapRead: isRead };
+    return { tags: [], operation: shell, isBootstrapRead: isRead };
   }
   if (path === '/api/access' || path.startsWith('/api/access/') || path === '/api/devices' || path.startsWith('/api/devices/')) {
     return { tags: [], operation: 'access', isBootstrapRead: false };
@@ -126,14 +152,14 @@ export function requestTarget(method: string, path: string, access: Access): Req
 
   // Core Hub endpoints
   if (path === '/api/config' || path === '/api/ui/config' || path === '/api/backend/config' || path === '/ws' || path === '/api/ui/ws') {
-    return { tags: [], isBootstrapRead: isRead };
+    return { tags: [], operation: shell, isBootstrapRead: isRead };
   }
   if (path === '/api/v1/term') {
     return { tags: [], operation: 'terminal', isBootstrapRead: isRead };
   }
   if (path === '/api/machines' && isRead) {
     // Machine list discovery is allowed for mobile clients and tag-scoped users.
-    return { tags: [], isBootstrapRead: true };
+    return { tags: [], operation: shell, isBootstrapRead: true };
   }
   if (path === '/api/machines' || path.startsWith('/api/machines/') || path === '/api/ssh/hosts') {
     return { tags: [], operation: 'machines', isBootstrapRead: false };
@@ -146,7 +172,11 @@ export function requestTarget(method: string, path: string, access: Access): Req
     path.startsWith('/api/backend/settings/') ||
     path === '/api/keybindings'
   ) {
-    return { tags: [], operation: isRead ? undefined : 'settings', isBootstrapRead: isRead };
+    return { tags: [], operation: shell ?? 'settings', isBootstrapRead: isRead };
+  }
+  if (path === '/api/web-apps') {
+    // The desktop app's web apps: a preference of its UI, as its settings.
+    return { tags: [], operation: 'settings', isBootstrapRead: false };
   }
   if (path === '/api/gui') {
     return { tags: [], operation: 'gui', isBootstrapRead: false };
@@ -157,7 +187,7 @@ export function requestTarget(method: string, path: string, access: Access): Req
 
   // Static web UI assets outside /api/
   if (!path.startsWith('/api/')) {
-    return { tags: [], isBootstrapRead: isRead };
+    return { tags: [], operation: shell, isBootstrapRead: isRead };
   }
 
   return { tags: [], isBootstrapRead: false };

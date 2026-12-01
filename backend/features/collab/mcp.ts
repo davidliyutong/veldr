@@ -344,11 +344,14 @@ function isObject(v: unknown): v is Record<string, unknown> {
 }
 
 /** Handles one MCP JSON-RPC 2.0 request against CollabService. Returns null
- * for notifications (no `id`). */
+ * for notifications (no `id`). ctx.principal is the caller as its
+ * authenticated transport names it (the hub's HTTP route or a node's agent
+ * connection, hub.ts): a tool call acts as the session only when the session
+ * is bound to it. */
 export async function handleMcpJsonRpc(
   service: CollabService,
   raw: unknown,
-  ctx: { sessionId?: string; verifiedNodeId?: string; client: Client; signal?: AbortSignal },
+  ctx: { sessionId?: string; principal: string; verifiedNodeId?: string; client: Client; signal?: AbortSignal },
 ): Promise<JsonRpcResponse | null> {
   if (!isObject(raw) || raw.jsonrpc !== '2.0' || typeof raw.method !== 'string') {
     return {
@@ -406,6 +409,7 @@ export async function handleMcpJsonRpc(
     try {
       const result = await service.callTool(sessionId, toolName, toolArgs, {
         client: ctx.client,
+        principal: ctx.principal,
         verifiedNodeId: ctx.verifiedNodeId,
         signal: ctx.signal,
       });

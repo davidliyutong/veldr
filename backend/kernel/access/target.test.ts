@@ -1,0 +1,114 @@
+// Every route the hub serves has an operation category, and mobile clients
+// reach exactly the routes of their operation set (docs/features/08,
+// SECURITY.md): the routes are kernel/ownership.ts's table, which
+// scripts/ownership.ts keeps equal to the composed hub's.
+import { describe, expect, test } from 'bun:test';
+import { ROUTE_OWNERSHIP } from '../ownership.ts';
+import { Access, deviceClassAllows, OPERATIONS } from './index.ts';
+import { requestTarget } from './target.ts';
+
+/** A path the pattern matches: each parameter and wildcard one segment. */
+const concrete = (pattern: string) =>
+  pattern
+    .split('/')
+    .map((s) => (s.startsWith(':') || s === '*' ? 'x' : s))
+    .join('/');
+
+const targets = () => {
+  const access = new Access();
+  return ROUTE_OWNERSHIP.map((r) => ({
+    route: `${r.method} ${r.path}`,
+    target: requestTarget(r.method === 'ALL' ? 'GET' : r.method, concrete(r.path), access),
+  }));
+};
+
+describe('request categories', () => {
+  test('every route has one', () => {
+    const unclassified = targets()
+      .filter((t) => t.target.operation === undefined)
+      .map((t) => t.route);
+    expect(unclassified).toEqual([]);
+  });
+
+  test('mobile clients reach the shell, the attention inbox, chats and the terminal protocol only', () => {
+    const mobile = targets()
+      .filter((t) => deviceClassAllows('mobile', t.target.operation))
+      .map((t) => t.route)
+      .sort();
+    expect(mobile).toEqual(
+      [
+        'GET /*',
+        'HEAD /*',
+        'GET /ws',
+        'GET /api/ui/ws',
+        'GET /api/config',
+        'GET /api/ui/config',
+        'GET /api/backend/config',
+        'GET /api/settings',
+        'GET /api/ui/settings',
+        'GET /api/backend/settings',
+        'GET /api/keybindings',
+        'GET /api/access/capabilities',
+        'GET /api/machines',
+        'GET /api/v1/term',
+        'GET /api/m/:id/p/agents/resolve',
+        'GET /api/m/:id/p/agents/tail',
+        'GET /api/p/chat/hosts',
+        'GET /api/p/chat/states',
+        'GET /api/p/chat/ws',
+        'GET /api/m/:id/p/chat/agents',
+        'POST /api/m/:id/p/chat/agents',
+        'GET /api/m/:id/p/chat/chats',
+        'POST /api/m/:id/p/chat/sessions',
+        'POST /api/m/:id/p/chat/new',
+        'POST /api/m/:id/p/chat/close',
+        'DELETE /api/m/:id/p/chat/chat',
+        'POST /api/m/:id/p/chat/archive',
+        'POST /api/m/:id/p/chat/unarchive',
+        'POST /api/m/:id/p/chat/seen',
+        'POST /api/m/:id/p/chat/handoff',
+        'POST /api/m/:id/p/chat/trust',
+        'POST /api/m/:id/p/chat/untrust',
+        'GET /api/m/:id/p/chat/trusted',
+        'POST /api/m/:id/p/chat/trusted',
+        'GET /api/m/:id/p/chat/models',
+        'POST /api/m/:id/p/chat/models',
+        'POST /api/m/:id/p/chat/fork',
+        'POST /api/m/:id/p/chat/switch',
+        'GET /api/m/:id/p/chat/export',
+        'GET /api/m/:id/p/chat/events',
+      ].sort(),
+    );
+  });
+
+  test("the terminal core's and chat host's lifecycle and Collaboration are not the mobile set's", () => {
+    const access = new Access();
+    const op = (method: string, path: string) => requestTarget(method, path, access).operation;
+    expect(op('GET', '/api/m/local/hc')).toBe('machines');
+    for (const action of ['start', 'stop', 'restart']) expect(op('POST', `/api/m/local/hc/${action}`)).toBe('machines');
+    expect(op('GET', '/api/m/local/privacy')).toBe('machines');
+    expect(op('POST', '/api/m/local/p/chat/host/stop')).toBe('machines');
+    expect(op('GET', '/api/v1/term')).toBe('terminal');
+    for (const path of ['/api/p/collab', '/api/p/collab/mcp', '/api/p/collab/sessions', '/api/p/collab/config/publish'])
+      expect(op('POST', path)).toBe('collab');
+    for (const o of ['machines', 'collab'] as const) expect(deviceClassAllows('mobile', o)).toBe(false);
+  });
+
+  test('a path without a category fails closed for mobile clients only', () => {
+    const access = new Access();
+    for (const [method, path] of [
+      ['GET', '/api/nothing'],
+      ['POST', '/api/p/unknownplugin/do'],
+      ['POST', '/api/m/local/p/unknownplugin/do'],
+      ['GET', '/api/m/local/unknown'],
+      ['POST', '/api/config'],
+      ['POST', '/ws'],
+    ]) {
+      const t = requestTarget(method, path, access);
+      expect(t.operation).toBeUndefined();
+      expect(deviceClassAllows('mobile', t.operation)).toBe(false);
+      expect(deviceClassAllows('desktop', t.operation)).toBe(true);
+    }
+    for (const o of OPERATIONS) expect(deviceClassAllows('desktop', o)).toBe(true);
+  });
+});

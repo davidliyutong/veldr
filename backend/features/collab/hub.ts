@@ -1,15 +1,21 @@
 // Agent Collaboration feature on the hub (P8, docs/features/47-agent-collab.md):
-//   - MCP JSON-RPC 2.0 endpoint (/api/p/collab/mcp) exposing all 25 tools (§9.3)
+//   - MCP JSON-RPC 2.0 endpoint (/api/p/collab/mcp) exposing all 25 tools (§9.3),
+//     and the same for nodes relaying their agents' calls (agent op collab.mcp);
+//     each agent session is bound to the authenticated caller that registered it
 //   - Per-workspace toggles for Collaboration MCP and Managed Config (default OFF)
 //   - Workspace scoping, permission intersection, strict (session, object, action) approvals (§9.2)
 //   - SQLite mailbox (16 KiB/msg, 500/mailbox, 7-day retention) & wake controller (§9.4)
 //   - Git-backed managed config publishing & atomic node activation (§9.4)
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
+import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
 import type { Client, Ctx } from '#kernel/http/env.ts';
+import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
+import { Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
 import { ManagedConfigRepo } from './managedConfig.ts';
 import { handleMcpJsonRpc } from './mcp.ts';
@@ -18,10 +24,14 @@ import { CollabService, type NodeSummary } from './service.ts';
 import { COLLAB_APPROVAL_TIMEOUT, COLLAB_MANAGED_CONFIG_DEFAULT, COLLAB_MCP_DEFAULT, COLLAB_WAIT_TIMEOUT, settings } from './settings.ts';
 import { CollabStore } from './store.ts';
 import {
+  DESKTOP_PRINCIPAL,
+  devicePrincipal,
   FIRST_WAVE_AGENT_KINDS,
+  nodePrincipal,
   type BrowserCdpBridge,
   type BrowserExtractorBridge,
   type ChatBridge,
+  type CollabPrincipal,
   type TerminalBridge,
   validCollabId,
 } from './types.ts';
@@ -46,14 +56,99 @@ async function parseJson<S extends z.ZodType>(c: Ctx, schema: S, limit = MAX_SMA
 }
 
 /** Resolves whether a request may reach a connected Desktop browser bridge:
- * built-in desktop app (`client === 'desktop'`), paired remote desktop hublink
- * session (`env.deviceId` with `deviceClass === 'desktop'`), or a Node-relayed
- * agent MCP call (`X-Collab-Node`). Plain WebUI browsers remain `'browser'`. */
-function effectiveBrowserClient(c: Ctx, nodeHeader = ''): Client {
+ * built-in desktop app (`client === 'desktop'`) or a paired remote desktop
+ * hublink session (`env.deviceId` with `deviceClass === 'desktop'`). Every
+ * other client remains `'browser'`. (A node-relayed agent call arrives over
+ * the node's connection instead: serveNodeMcp.) */
+function effectiveBrowserClient(c: Ctx): Client {
   if (c.var.client === 'desktop') return 'desktop';
   if (c.env.deviceId && c.var.deviceClass === 'desktop') return 'desktop';
-  if (nodeHeader) return 'desktop';
   return 'browser';
+}
+
+/** Who an HTTP request comes from, as its authenticated transport names it:
+ * the desktop app's built-in windows or a paired hublink device; undefined
+ * for neither. */
+function principalOf(c: Ctx): CollabPrincipal | undefined {
+  if (c.var.client === 'desktop') return DESKTOP_PRINCIPAL;
+  if (c.env.deviceId) return devicePrincipal(c.env.deviceId);
+  return undefined;
+}
+
+function requirePrincipal(c: Ctx): CollabPrincipal {
+  const principal = principalOf(c);
+  if (!principal) throw new Fail('unauthenticated', 401, 'collaboration sessions need an authenticated client');
+  return principal;
+}
+
+/** The header a node relay once named itself with: a node's identity is its
+ * agent connection's, so an HTTP request claiming one is refused. */
+const NODE_HEADER = 'x-collab-node';
+
+/** How long a node relay has to send its request, and the hub to write its
+ * answer. */
+const NODE_REQUEST_MS = 30_000;
+const NODE_REPLY_MS = 10_000;
+
+/** What a node relay sends after the hub took its stream (op collab.mcp). */
+interface NodeMcpRequest {
+  /** The agent's session id. */
+  session?: unknown;
+  /** The MCP JSON-RPC 2.0 request. */
+  rpc?: unknown;
+}
+
+function within<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Fail('timeout', 504, 'timed out')), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Answers one MCP request a node relayed for an agent it runs, over the
+ * node's own agent connection: the caller is that node (nodeId, the hub's
+ * machine of the connection), which may act only as the sessions bound to
+ * it. The relay going away ends a wait. */
+async function serveNodeMcp(
+  service: CollabService,
+  nodeId: string,
+  conn: AgentStream,
+  audit: (fields: AuditFields) => void,
+): Promise<void> {
+  const { stream, reader } = conn;
+  const gone = new AbortController();
+  try {
+    await writeLine(stream, { ok: true });
+    const req = await within(readLine<NodeMcpRequest>(reader), NODE_REQUEST_MS);
+    if (!req || typeof req !== 'object') return;
+    const sessionId = typeof req.session === 'string' ? req.session : '';
+    void reader.chunk().then(
+      () => gone.abort(),
+      () => gone.abort(),
+    );
+    const response = await handleMcpJsonRpc(service, req.rpc, {
+      sessionId,
+      principal: nodePrincipal(nodeId),
+      verifiedNodeId: nodeId,
+      client: 'desktop',
+      signal: gone.signal,
+    });
+    const result = response?.result as { isError?: boolean } | undefined;
+    audit({
+      machine: nodeId,
+      ...(sessionId ? { session: sessionId } : {}),
+      status: response?.error || result?.isError ? 'error' : 'ok',
+    });
+    await within(writeLine(stream, response), NODE_REPLY_MS);
+  } catch {
+    // the stream broke
+  } finally {
+    gone.abort();
+    closeStream(stream);
+  }
 }
 
 export interface CollabOptions {
@@ -72,6 +167,9 @@ export interface CollabOptions {
   chats?: ChatBridge | (() => ChatBridge | undefined);
   browser?: BrowserExtractorBridge;
   browserCdp?: BrowserCdpBridge;
+  /** Adopts a paired desktop's browser control channel (compose.ts: the
+   * desktop browser bridge's adoptChannel). */
+  desktopControl?: (ch: Channel, owner: { user: string; deviceId: string }) => ChannelHandlers;
   forbiddenBrowserOrigins?: readonly string[];
   /** Overrides node config activation push (tests). */
   pushConfigToNode?: NonNullable<ConstructorParameters<typeof CollabService>[0]['pushConfigToNode']>;
@@ -216,8 +314,15 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // 1. Overall snapshot
       api.get('/', (c) => c.json(service.snapshot()));
 
-      // 2. MCP JSON-RPC 2.0 endpoint
+      // 2. MCP JSON-RPC 2.0 endpoint. The caller is the authenticated client
+      // (principalOf), which acts only as the sessions bound to it; a node's
+      // identity is never taken from a header (agents' calls a node relays
+      // arrive over its agent connection: serveNodeMcp).
       api.post('/mcp', ctx.mutating('mcp'), async (c) => {
+        if (c.req.header(NODE_HEADER) !== undefined) {
+          throw new Fail('node_identity_refused', 403, "a node's identity is its agent connection's, not a header's");
+        }
+        const principal = requirePrincipal(c);
         const bytes = await readBody(c.req.raw, 512 * 1024);
         let raw: unknown;
         try {
@@ -226,15 +331,19 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
           return c.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
         }
         const sessionHeader = c.req.header('x-collab-session') ?? '';
-        const nodeHeader = c.req.header('x-collab-node') ?? '';
         const response = await handleMcpJsonRpc(service, raw, {
           sessionId: sessionHeader,
-          ...(nodeHeader ? { verifiedNodeId: nodeHeader } : {}),
-          client: effectiveBrowserClient(c, nodeHeader),
+          principal,
+          client: effectiveBrowserClient(c),
           signal: c.req.raw.signal,
         });
         if (response === null) return c.body(null, 204);
         return c.json(response);
+      });
+
+      // Agents' MCP calls a node relays, over the node's own connection.
+      ctx.agentStream(Op.CollabMcp, (m, conn) => {
+        void serveNodeMcp(service, m.id, conn, (fields) => ctx.audit.log(null, 'collab.mcp', fields));
       });
 
       // 3. Workspaces list & toggle update
@@ -273,9 +382,11 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         tier: z.enum(['restricted', 'standard', 'full_access']).optional(),
         crossWorkspace: z.enum(['always_ask', 'full_access']).optional(),
       });
+      // The session is bound to the client that registers it.
       api.post('/sessions', ctx.mutating('session_register'), async (c) => {
+        const principal = requirePrincipal(c);
         const b = await parseJson(c, registerSessionBody);
-        const session = service.registerSession(b);
+        const session = service.registerSession({ ...b, principal });
         c.var.audit.session = session.sessionId;
         c.var.audit.agent_kind = session.agentKind;
         return c.json({ session });
@@ -431,6 +542,21 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
         return c.json(status);
+      });
+
+      // 10. A paired desktop app's browser control channel over its hublink
+      // session (docs/features/48): the agents' browser calls reach the
+      // browser views of this hub's windows in that app.
+      api.get('/desktop', ctx.writable, (c) => {
+        if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
+        const deviceId = c.env.deviceId;
+        if (!deviceId || c.var.deviceClass !== 'desktop') {
+          throw new Fail('forbidden', 403, 'only a paired desktop app attaches its browser');
+        }
+        const adopt = opts.desktopControl;
+        if (!adopt) throw new Fail('unavailable', 503, 'desktop browser control is unavailable');
+        ctx.audit.log(c.var.who, 'collab.desktop_attach', { device: deviceId });
+        return c.env.upgrade((ch) => adopt(ch, { user: c.var.who.user ?? '', deviceId }));
       });
 
       // Background retention pruning & graceful shutdown.

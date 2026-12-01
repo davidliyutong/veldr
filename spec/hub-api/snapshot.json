@@ -3,6 +3,7 @@
   "api": 1,
   "proto": 1,
   "capabilities": [
+    "browser.control",
     "forward.stream",
     "pairing.request",
     "vault.proof"
@@ -860,6 +861,11 @@
     },
     {
       "method": "GET",
+      "path": "/api/p/collab/desktop",
+      "kind": "ws"
+    },
+    {
+      "method": "GET",
       "path": "/api/p/collab/mailbox/:sessionId",
       "kind": "http"
     },
@@ -1549,6 +1555,7 @@
     "already_downloading",
     "already_exists",
     "already_resolved",
+    "ambiguous_row",
     "api_mismatch",
     "app_generic",
     "app_too_long",
@@ -1639,6 +1646,7 @@
     "no_passphrase",
     "no_primary_key",
     "no_terminals",
+    "node_identity_refused",
     "node_push_unavailable",
     "non_transferable_data",
     "not_configured",
@@ -1677,8 +1685,10 @@
     "scope",
     "service_unavailable",
     "session_closed",
+    "session_exists",
     "session_node_mismatch",
     "session_not_found",
+    "session_principal_mismatch",
     "ssh_login_unsupported",
     "starting",
     "stat",
@@ -1692,6 +1702,7 @@
     "too_many_questions",
     "too_many_sessions",
     "transport",
+    "unauthenticated",
     "unavailable",
     "unknown",
     "unknown_action",

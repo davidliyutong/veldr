@@ -97,7 +97,9 @@ export interface DesktopEnroll {
 }
 
 export type CloseAnswer = 'asking' | 'close' | 'stay';
-export type CloseReason = 'close' | 'quit';
+/** Why the shell asks a page about its unsaved changes: its window closes,
+ * the app quits, or a hub switch replaces the window (the desktop shell). */
+export type CloseReason = 'close' | 'quit' | 'switch';
 export type SwipeKey = 'Meta' | 'Alt';
 export type VerifyKind = 'touchid' | 'hello' | null;
 
@@ -767,7 +769,7 @@ const openedFoldersSchema: Schema<OpenedFolders> = {
 const closeReasonSchema: Schema<CloseReason | undefined> = {
   description: 'close reason',
   decode(raw) {
-    return raw === undefined || raw === 'close' || raw === 'quit' ? ok(raw) : fail('invalid close reason');
+    return raw === undefined || raw === 'close' || raw === 'quit' || raw === 'switch' ? ok(raw) : fail('invalid close reason');
   },
 };
 

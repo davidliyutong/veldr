@@ -23,8 +23,10 @@ export {
 } from './queues.ts';
 
 export {
+  DEFAULT_CONTROL_MAX_IN_FLIGHT,
   DEFAULT_CONTROL_QUEUE_MAX_BYTES,
   DEFAULT_CONTROL_QUEUE_MAX_ITEMS,
+  DEFAULT_TERMINAL_MAX_IN_FLIGHT,
   DEFAULT_TERMINAL_QUEUE_MAX_BYTES,
   DEFAULT_TERMINAL_QUEUE_MAX_ITEMS,
   MobileActionUncertainError,
@@ -33,6 +35,7 @@ export {
   type MobileOpsClientOptions,
   type MobileWireEvent,
   type MobileWireReply,
-  type MobileWireRequest,
   type TrackedAction,
 } from './client.ts';
+
+export { HubOpError, HubOpsLink, LinkLostError, type HubOpsLinkOptions, type MobileOpEvent, type MobileOpLink } from './hubLink.ts';

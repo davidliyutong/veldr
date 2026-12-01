@@ -50,7 +50,7 @@ import { readSmall, writeAtomic, type Prepared, type SafeStorage } from './unloc
 export const DEVICE_KEY_FILE = 'device-key.json';
 export const HUBS_FILE = 'hubs.json';
 export const MAX_PAIRED_HUBS = CONTRACT_LIMITS.maxHubs;
-export const CLIENT_HUBLINK_CAPS = ['forward.stream', 'pairing.request', 'vault.proof'] as const;
+export const CLIENT_HUBLINK_CAPS = ['forward.stream', 'pairing.request', 'vault.proof', 'browser.control'] as const;
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;

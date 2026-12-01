@@ -612,6 +612,65 @@ describe('detached tab windows', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('answers a hub switch about its unsaved edits without closing its tab or leaving the main window', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let request: ((reason?: 'close' | 'quit' | 'switch') => void) | undefined;
+    const answers: string[] = [];
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: (fn: (reason?: 'close' | 'quit' | 'switch') => void) => {
+        request = fn;
+        return () => (request = undefined);
+      },
+      answerClose: (a: string) => answers.push(a),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: { onOpen: () => () => {} },
+    };
+    const getLayout = setLiveLayout(twoTabLayout());
+    // The main window's records of detached windows, which a 'closed' message drops.
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    const stopMain = initMainWindowSync({ onDock: () => {} });
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+    expect(Object.values(useDetachedTabs.getState().records).length).toBe(1);
+    setUnsaved('local', 't1', { name: 'draft.txt', save: vi.fn(async () => true) });
+
+    // Cancel: stays, the tab and its unsaved edit kept.
+    await act(async () => request?.('switch'));
+    await flush();
+    let dlg = useDialog.getState().current;
+    expect(dlg?.kind === 'unsaved' && dlg.switching).toBe(true);
+    await act(async () => {
+      if (dlg?.kind === 'unsaved') {
+        useDialog.setState({ current: undefined });
+        dlg.resolve('cancel');
+      }
+    });
+    await flush();
+    expect(answers).toEqual(['asking', 'stay']);
+
+    // Don't Save: lets go, but keeps the tab (the switch may still not
+    // happen) and does not tell the main window it closed.
+    answers.length = 0;
+    await act(async () => request?.('switch'));
+    await flush();
+    dlg = useDialog.getState().current;
+    await act(async () => {
+      if (dlg?.kind === 'unsaved') {
+        useDialog.setState({ current: undefined });
+        dlg.resolve('discard');
+      }
+    });
+    await flush();
+    expect(answers).toEqual(['asking', 'close']);
+    expect(getLayout().workspaces[0].tabs.length).toBe(2);
+    expect(Object.values(useDetachedTabs.getState().records).length).toBe(1);
+    stopMain();
+  });
+
   it('fixes main-window current(), onTabsKey, tabDrag slot mapping, and switchTab when tabs are detached (P0-3, P1-16)', () => {
     const getLayout = setLiveLayout(threeTabLayout());
     // Detach tab 0 (t1); ws.selected is 0 in layout, tabs 1 (t2) and 2 (t3) remain visible.

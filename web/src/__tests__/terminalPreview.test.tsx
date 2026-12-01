@@ -353,6 +353,78 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
   });
 
+  // The pill gives way to the curtain as soon as it is pressed: the rest of
+  // the press is followed on the window, never on the pill.
+  describe('pull pill', () => {
+    const LAYER_H = 400;
+    const pointer = (type: string, clientY: number) =>
+      new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 7, clientY });
+    const mode = () => useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode ?? 'cli';
+
+    async function renderPressed(y = 10) {
+      const fetchTail = vi.fn(() => new Promise<never>(() => {}));
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        const h = this.classList.contains('tp-layer') ? LAYER_H : 0;
+        return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: h, width: 0, height: h, toJSON: () => ({}) } as DOMRect;
+      });
+      await act(async () => {
+        root.render(
+          createElement(TerminalPreviewCurtain, { m: 'm', terminal: 't1', focused: true, shown: true, sourceOptions: { fetchTail } }),
+        );
+      });
+      const pill = host.querySelector('.tp-pull-pill')!;
+      expect(pill).not.toBeNull();
+      await act(async () => {
+        pill.dispatchEvent(pointer('pointerdown', y));
+      });
+      // Pressed: the pill is gone, the curtain follows the pointer.
+      expect(host.querySelector('.tp-pull-pill')).toBeNull();
+      expect(host.querySelector('.tp-curtain')).not.toBeNull();
+    }
+
+    afterEach(() => vi.restoreAllMocks());
+
+    it('opens the split curtain on a click', async () => {
+      await renderPressed();
+      await act(async () => {
+        window.dispatchEvent(pointer('pointerup', 11));
+      });
+      expect(mode()).toBe('split');
+      const curtain = host.querySelector('.tp-curtain');
+      expect(curtain?.getAttribute('data-curtain-mode')).toBe('split');
+      // Its wheel and clicks are its own, not the terminal's (vt/pane.ts).
+      expect(curtain?.hasAttribute('data-term-overlay')).toBe(true);
+    });
+
+    it('follows a drag and snaps where it is let go', async () => {
+      await renderPressed(10);
+      await act(async () => {
+        window.dispatchEvent(pointer('pointermove', 10 + 0.5 * LAYER_H));
+      });
+      expect(host.querySelector<HTMLElement>('.tp-curtain')!.style.height).toBe('50%');
+      await act(async () => {
+        window.dispatchEvent(pointer('pointermove', 10 + 0.95 * LAYER_H));
+        window.dispatchEvent(pointer('pointerup', 10 + 0.95 * LAYER_H));
+      });
+      expect(mode()).toBe('fullscreen');
+    });
+
+    it('comes back when the press is cancelled', async () => {
+      await renderPressed();
+      await act(async () => {
+        window.dispatchEvent(pointer('pointercancel', 10));
+      });
+      expect(mode()).toBe('cli');
+      expect(host.querySelector('.tp-pull-pill')).not.toBeNull();
+      expect(host.querySelector('.tp-curtain')).toBeNull();
+      // Its listeners are gone with the press: a later release changes nothing.
+      await act(async () => {
+        window.dispatchEvent(pointer('pointerup', 10));
+      });
+      expect(mode()).toBe('cli');
+    });
+  });
+
   it('auto-slides up to cli and focuses terminal when agent enters blocked state', async () => {
     const fetchTail = vi.fn(() => new Promise<never>(() => {}));
     useTerminalPreviewState.getState().setMode('m', 't1', 'fullscreen');

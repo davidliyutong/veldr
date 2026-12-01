@@ -103,18 +103,19 @@ function ConfirmDialog({ req }: { req: Extract<DialogRequest, { kind: 'confirm' 
   );
 }
 
-/** Before the app closes: the files with unsaved changes, each with where
- * it is (machine, workspace, tab) and Show, which keeps the app open and
- * shows it; Save All, Don't Save or Cancel. */
+/** Before the app closes (or a hub switch replaces its window): the files
+ * with unsaved changes, each with where it is (machine, workspace, tab) and
+ * Show, which keeps the app open and shows it; Save All, Don't Save or
+ * Cancel. */
 function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' }> }) {
   const done = (v: UnsavedAnswer) => {
     closeDialog(req);
     req.resolve(v);
   };
   return (
-    <Frame title={t('unsaved.quitTitle')} onCancel={() => done('cancel')}>
+    <Frame title={t(req.switching ? 'unsaved.switchTitle' : 'unsaved.quitTitle')} onCancel={() => done('cancel')}>
       <div className="dialog-body">
-        {t('unsaved.quitMessage', { n: req.files.length })}
+        {t(req.switching ? 'unsaved.switchMessage' : 'unsaved.quitMessage', { n: req.files.length })}
         <ul className="unsaved-list">
           {req.files.map((f, i) => (
             <li key={i} className="unsaved-file">

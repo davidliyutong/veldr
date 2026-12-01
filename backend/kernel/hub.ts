@@ -5,6 +5,7 @@ import { Hono, type MiddlewareHandler } from 'hono';
 import type { Logger } from '#shared/lib/log.ts';
 import { writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Access } from './access/index.ts';
+import { Caller } from './access/caller.ts';
 import { call, open } from './agent.ts';
 import type { Audit } from './audit.ts';
 import type { Store as Settings } from './config/settings/index.ts';
@@ -139,6 +140,7 @@ export function createHub(o: HubOptions): Hub {
       admin: (event) =>
         http.mutating((c) => [prefix, c.var.event ?? event].filter(Boolean).join('.'), f.toggle === false ? {} : { plugin: f.id }, 'admin'),
       writable: http.writable,
+      caller: (c) => new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass),
       forget: (machine) => forget(machine),
       broadcast: (data, machine = '') => pages.broadcast({ t: 'plugin', plugin: f.id, m: machine, data }),
       call: (m, proto, action, params, opts) => call(m, proto, action, params, opts),

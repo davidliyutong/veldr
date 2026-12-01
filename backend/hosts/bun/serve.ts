@@ -2,24 +2,29 @@
 // NO TCP port and serves no browser WebUI: it listens exclusively on
 // `client.sock` (mode 0600 inside the Doc 40 runtime directory, Linux & macOS)
 // for paired hublink clients (`<slug> dial` over SSH, local `pair`/`devices`
-// socket-owner commands) and optional opt-in P7 transports (WebRTC / WSS
-// direct endpoint when explicitly enabled, never on by default).
+// socket-owner commands). `--wss-listen` adds the WSS direct endpoint
+// (kernel/hublink/wss.ts) for paired devices on the network, the mobile PWA
+// among them; it is never on by default.
 //
 // With --parent-stdio a launcher (e.g. end-to-end tests) owns it: the hub
-// writes a JSON ready line with `{event:"ready", socket, hubId, pubkey}` on
-// stdout after binding `client.sock` and stops when stdin closes. The desktop
-// app's built-in hub runs via `<slug> desktop` (desktop.ts) instead.
+// writes a JSON ready line with `{event:"ready", socket, hubId, pubkey}` (and
+// `wss: {url, spkiPin}` with the WSS endpoint) on stdout after binding
+// `client.sock` and stops when stdin closes. The desktop app's built-in hub
+// runs via `<slug> desktop` (desktop.ts) instead.
 import { parseArgs } from 'node:util';
+import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { HUB_BIN, NAME, validInstance } from '#shared/lib/brand.ts';
 import { stderrLogger, type Logger } from '#shared/lib/log.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { parseDuration } from '#shared/lib/gotime.ts';
 import { downloadURLRefusal } from '#shared/lib/urls.ts';
 import { noAudit } from '#kernel/audit.ts';
+import { besideSettings, settingsPath } from '#kernel/config/paths.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { clientSocketPath } from '#kernel/hublink/socket-owner.ts';
+import { parseListenAddress, startWssEndpoint, type WssEndpoint } from '#kernel/hublink/wss.ts';
 import { validTarget, MAX_TARGET_LEN } from '#kernel/machines/spec.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
 import { composeHub, hubFeatures } from '#hosts/common/compose.ts';
@@ -32,6 +37,9 @@ import { bunPty } from './pty.ts';
 export const OPTIONS = {
   'parent-stdio': { type: 'boolean', default: false },
   'audit-log': { type: 'string', default: '' },
+  'wss-listen': { type: 'string', default: '' },
+  'wss-cert': { type: 'string', default: '' },
+  'wss-key': { type: 'string', default: '' },
   instance: { type: 'string', default: '' },
   'node-instance': { type: 'string' },
   'code-server-idle': { type: 'string', default: '20m' },
@@ -66,6 +74,23 @@ export function urlFlagsRefusal(f: Partial<Record<(typeof URL_FLAGS)[number], un
   return '';
 }
 
+/** Why the WSS endpoint's flags are refused, "" when they are not: an
+ * address to listen on (`host:port`, the host written out), and a
+ * certificate with its key or neither (the hub's self-signed one). */
+export function wssFlagsRefusal(f: { 'wss-listen'?: string; 'wss-cert'?: string; 'wss-key'?: string }): string {
+  const listen = f['wss-listen'] ?? '';
+  const cert = f['wss-cert'] ?? '';
+  const key = f['wss-key'] ?? '';
+  if (!listen) return cert || key ? '--wss-cert and --wss-key need --wss-listen' : '';
+  try {
+    parseListenAddress(listen);
+  } catch (e) {
+    return `--wss-listen ${JSON.stringify(listen)}: ${(e as Error).message}`;
+  }
+  if (!cert !== !key) return '--wss-cert and --wss-key go together';
+  return '';
+}
+
 function fatal(logger: Logger, msg: string): never {
   logger(msg);
   process.exit(1);
@@ -88,6 +113,8 @@ export async function serve(argv: string[]): Promise<void> {
   if (!validInstance(nodeInstance)) fatal(logger, '--node-instance must be lowercase letters, digits and dashes');
   const badURL = urlFlagsRefusal(f);
   if (badURL) fatal(logger, badURL);
+  const badWss = wssFlagsRefusal(f);
+  if (badWss) fatal(logger, badWss);
   for (const t of f.ssh)
     if (!validTarget(t))
       fatal(
@@ -176,8 +203,8 @@ export async function serve(argv: string[]): Promise<void> {
   }
 
   // Bind client.sock before connecting to machines: a failed launch must not
-  // start agents. No TCP listener is bound by default; P7 opt-in WSS direct
-  // endpoints are enabled only explicitly.
+  // start agents. No TCP listener is bound by default; the WSS direct
+  // endpoint only with --wss-listen.
   let clientSock = '';
   if (process.platform !== 'win32') {
     clientSock = clientSocketPath(nodeInstance);
@@ -187,16 +214,45 @@ export async function serve(argv: string[]): Promise<void> {
       fatal(logger, `client.sock (${clientSock}): ${(e as Error).message}`);
     }
   }
+  let wss: WssEndpoint | undefined;
+  if (f['wss-listen']) {
+    // The self-signed certificate is the namespace's, beside its identity;
+    // without a data directory, a new one each start.
+    let selfSignedFile = '';
+    try {
+      selfSignedFile = besideSettings(settingsPath(userHomeDir(), nodeInstance), 'hub-wss');
+    } catch {
+      selfSignedFile = '';
+    }
+    try {
+      wss = await startWssEndpoint(hublink, {
+        listen: f['wss-listen'],
+        ...(f['wss-cert'] ? { certFile: f['wss-cert'], keyFile: f['wss-key'] } : {}),
+        selfSignedFile,
+        logger,
+      });
+    } catch (e) {
+      fatal(logger, `--wss-listen ${f['wss-listen']}: ${(e as Error).message}`);
+    }
+    logger(`WSS endpoint ${wss.url} (${wss.selfSigned ? 'self-signed certificate' : `certificate ${f['wss-cert']}`}, pin ${wss.spkiPin})`);
+  }
 
   const running = run(stop.signal);
   logger(`${NAME} ${VERSION} listening on ${clientSock || 'no local socket'} (${specs.length} machines)`);
   if (f['parent-stdio']) {
     process.stdout.write(
-      JSON.stringify({ event: 'ready', socket: clientSock, hubId: identity.hubId, pubkey: identity.publicKeyHex }) + '\n',
+      JSON.stringify({
+        event: 'ready',
+        socket: clientSock,
+        hubId: identity.hubId,
+        pubkey: identity.publicKeyHex,
+        ...(wss ? { wss: { url: wss.url, spkiPin: wss.spkiPin } } : {}),
+      }) + '\n',
     );
   }
 
   await new Promise<void>((r) => (stop.signal.aborted ? r() : stop.signal.addEventListener('abort', () => r(), { once: true })));
+  await wss?.close();
   await running;
   await audit?.close();
   process.exit(0);

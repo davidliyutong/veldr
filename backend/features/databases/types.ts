@@ -186,6 +186,12 @@ export class ConflictFail extends Fail {
   }
 }
 
+/** Returned with HTTP 409 when a single-row update or delete matched more than
+ * one row: the driver rolls the write back, so nothing changed. */
+export function ambiguousRowFail(rows: number): Fail {
+  return new Fail('ambiguous_row', 409, `the row's key matched ${rows} rows; nothing was changed`);
+}
+
 const cleanString = (max: number) => z.string().max(max).regex(NO_CTRL_RE, 'control characters are not allowed');
 
 export const hostSchema = cleanString(MAX_HOST_LEN)

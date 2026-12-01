@@ -16,7 +16,7 @@ import { collabFeature } from './hub.ts';
 import { COLLAB_TOOLS, handleMcpJsonRpc } from './mcp.ts';
 import { buildCollabTerminalBridge } from '#hosts/common/collab-bridge.ts';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '#shared/proto/agentproto/index.ts';
-import type { BrowserExtractorBridge, ChatBridge, TerminalBridge, TerminalInfo } from './types.ts';
+import { DESKTOP_PRINCIPAL, type BrowserExtractorBridge, type ChatBridge, type TerminalBridge, type TerminalInfo } from './types.ts';
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -261,7 +261,14 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     const { service, req, mcp } = makeTestHub({ terminals });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
     service.store.bindObject({
       objectId: 't_user',
       objectKind: 'terminal',
@@ -383,8 +390,22 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     const { service, req, mcp } = makeTestHub({ terminals, chats });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
-    service.registerSession({ sessionId: 's2', nodeId: 'local', workspaceId: 'ws1', agentKind: 'codex', cwd: '/repo' });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's2',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'codex',
+      cwd: '/repo',
+    });
     service.setSessionWake('s2', true);
 
     // 1. Trigger a wake (running) + a 2nd wake (queued)
@@ -440,6 +461,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
 
     service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
       sessionId: 'agent_a',
       nodeId: 'local',
       workspaceId: 'ws1',
@@ -448,6 +470,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       tier: 'standard',
     });
     service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
       sessionId: 'agent_b',
       nodeId: 'local',
       workspaceId: 'ws1',
@@ -528,18 +551,27 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     // 1. Default bridge: unavailable in desktop when offline, unsupported in WebUI!
     const h1 = makeTestHub();
     h1.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    h1.service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'kimi', cwd: '/repo' });
+    h1.service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'kimi',
+      cwd: '/repo',
+    });
 
     const offlineDesktop = await h1.mcp('s1', 'read_browser', { viewId: 'v1' }, { desktop: true });
     expect(offlineDesktop.isError).toBe(false);
     expect(offlineDesktop.body).toMatchObject({ status: 'unavailable', code: 'unavailable' });
 
-    const webuiBrowser = await h1.mcp('s1', 'read_browser', { viewId: 'v1' }, { desktop: false });
-    expect(webuiBrowser.isError).toBe(false);
-    expect(webuiBrowser.body).toMatchObject({ status: 'unsupported', code: 'unsupported' });
+    // A client that is no desktop app (no such client reaches the MCP route:
+    // mobile devices are refused Collaboration) gets unsupported.
+    const asBrowser = { client: 'browser' as const, principal: DESKTOP_PRINCIPAL };
+    const webuiBrowser = await h1.service.callTool('s1', 'read_browser', { viewId: 'v1' }, asBrowser);
+    expect(webuiBrowser).toMatchObject({ status: 'unsupported', code: 'unsupported' });
 
-    const webuiList = await h1.mcp('s1', 'list_browser', {}, { desktop: false });
-    expect(webuiList.body).toMatchObject({ status: 'unsupported', code: 'unsupported', views: [] });
+    const webuiList = await h1.service.callTool('s1', 'list_browser', {}, asBrowser);
+    expect(webuiList).toMatchObject({ status: 'unsupported', code: 'unsupported', views: [] });
 
     // 2. Attached desktop extractor bridge: strips form values, hidden content & auth data!
     const bridge: BrowserExtractorBridge = {
@@ -572,7 +604,14 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     };
     const h2 = makeTestHub({ browser: bridge });
     h2.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    h2.service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+    h2.service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
 
     const listed = await h2.mcp('s1', 'list_browser');
     expect(listed.body.status).toBe('ok');
@@ -667,10 +706,9 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     // JSON-RPC error cases
     const h = makeTestHub();
-    expect(
-      (await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', id: 1, method: 'unknown/method' }, { client: 'desktop' }))?.error?.code,
-    ).toBe(-32601);
-    expect(await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', method: 'notifications/initialized' }, { client: 'desktop' })).toBeNull();
+    const asDesktop = { client: 'desktop' as const, principal: DESKTOP_PRINCIPAL };
+    expect((await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', id: 1, method: 'unknown/method' }, asDesktop))?.error?.code).toBe(-32601);
+    expect(await handleMcpJsonRpc(h.service, { jsonrpc: '2.0', method: 'notifications/initialized' }, asDesktop)).toBeNull();
   });
 
   test('buildCollabTerminalBridge skips hidden terminals and strictly passes lines: 0 to herdr-core; viewers cannot mutate collab routes', async () => {
@@ -755,7 +793,14 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     const { service, req, mcp } = makeTestHub({ terminals });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    service.registerSession({ sessionId: 's1', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
 
     // Bind a terminal on node 'local' to verify node mismatch check against 'gpu'.
     service.store.bindObject({
@@ -840,8 +885,22 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     };
     const { service, mcp } = makeTestHub({ chats });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
-    service.registerSession({ sessionId: 'h_from', nodeId: 'local', workspaceId: 'ws1', agentKind: 'claude', cwd: '/repo' });
-    service.registerSession({ sessionId: 'h_to', nodeId: 'local', workspaceId: 'ws1', agentKind: 'codex', cwd: '/repo' });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 'h_from',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 'h_to',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'codex',
+      cwd: '/repo',
+    });
     service.setSessionWake('h_to', true);
 
     const first = await mcp('h_from', 'handoff', {

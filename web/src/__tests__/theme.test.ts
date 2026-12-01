@@ -185,6 +185,22 @@ describe('window materials', () => {
     expect(placed.filter((sel) => !kept.includes(sel))).toEqual([]);
   });
 
+  // Under a material, one element with a backdrop filter anywhere in a
+  // window makes Chromium on macOS composite the whole window without
+  // clearing its see-through parts between frames: scrolled terminals and
+  // panes leave ghosts of earlier frames and the material darkens.
+  it('use no backdrop filter', () => {
+    const files = fs
+      .readdirSync('src', { recursive: true })
+      .map((f) => f.replace(/\\/g, '/'))
+      .filter((f) => /\.(css|tsx?)$/.test(f) && !f.startsWith('__tests__/'));
+    expect(files.length).toBeGreaterThan(100);
+    const bad = files.filter((f) =>
+      /backdrop-filter\s*:|['"]backdrop-filter['"]|backdropFilter\s*[:=]/.test(fs.readFileSync(`src/${f}`, 'utf8')),
+    );
+    expect(bad).toEqual([]);
+  });
+
   // A float of its own (a portal) lies wherever its portal puts it, and
   // inside a see-through region (a status bar item's, a pane's) it would
   // take that region's films for its backgrounds. The root of each portal

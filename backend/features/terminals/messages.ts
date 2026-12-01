@@ -28,6 +28,10 @@ export const Code = {
   Connect: 'connect_failed',
   Lost: 'disconnected',
   Stopped: 'stopped',
+  /** The client's user may not see the machine's terminals (kernel/access):
+   * what the hub tells that client of the machine, whatever its backend
+   * does, until a grant lets it. */
+  Forbidden: 'forbidden',
 } as const;
 
 /** A text message from a client, as the Go hub read it into its struct:

@@ -6,7 +6,7 @@
 // (keepEdit), still asked about, until the pane comes back and takes it,
 // the pane leaves its machine's layout, or it is saved.
 import { useEffect, useRef } from 'react';
-import { setUnsaved, unsavedPanes, anyUnsaved } from './state/panes';
+import { setUnsaved, unsavedPanes, anyUnsaved, type UnsavedGuard } from './state/panes';
 import { useTerms } from './state/terms';
 import { useStore } from './state/store';
 import * as L from './term/layout';
@@ -131,8 +131,13 @@ export function useUnsaved(m: string, pane: string, dirty: boolean, name: string
 
 /** Before panes close: true to go on (nothing unsaved, saved, or Don't
  * Save), false to keep them (Cancel, or a save that failed). */
-export async function confirmUnsaved(m: string, panes: readonly string[]): Promise<boolean> {
-  const dirty = unsavedPanes(m, panes);
+export function confirmUnsaved(m: string, panes: readonly string[]): Promise<boolean> {
+  return askUnsaved(unsavedPanes(m, panes));
+}
+
+/** Asks about unsaved changes as closing their panes does: true to go on
+ * (none, saved, or Don't Save), false to stay (Cancel, or a save that failed). */
+export async function askUnsaved(dirty: readonly UnsavedGuard[]): Promise<boolean> {
   if (!dirty.length) return true;
   const answer = await saveChangesDialog({
     title: t('unsaved.title'),

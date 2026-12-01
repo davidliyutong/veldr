@@ -183,7 +183,7 @@ test('closing with unsaved changes: a count and an answer from the page, a reque
     { channel: channels.closeAnswer, value: 'close' },
   ]);
   let asked = 0;
-  const reasons: Array<'close' | 'quit' | undefined> = [];
+  const reasons: Array<'close' | 'quit' | 'switch' | undefined> = [];
   const off = shell.onCloseRequest((reason) => {
     asked++;
     reasons.push(reason);
@@ -191,11 +191,12 @@ test('closing with unsaved changes: a count and an answer from the page, a reque
   receive(channels.closeRequest, undefined);
   receive(channels.closeRequest, 'close');
   receive(channels.closeRequest, 'quit');
+  receive(channels.closeRequest, 'switch');
   receive(channels.closeRequest, 'payload');
   off();
   receive(channels.closeRequest, undefined);
-  assert.equal(asked, 3);
-  assert.deepEqual(reasons, [undefined, 'close', 'quit']);
+  assert.equal(asked, 4);
+  assert.deepEqual(reasons, [undefined, 'close', 'quit', 'switch']);
   sent.length = 0;
 });
 

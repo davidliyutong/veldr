@@ -14,8 +14,12 @@
 // sends a chat's commands with command under an id of its own (id), on a
 // subscription of that chat it has, answered by ack with that id, exactly
 // once, also when the subscription ends first; a chatproto Command's own id
-// is the hub's. A viewer's page (a user below operate) gets every command
-// refused (forbidden) and takes attaches.
+// is the hub's. What a page may do is its user's level on the chats of the
+// machine each message names, not the WebSocket's: below view an attach is
+// refused (forbidden), below operate its subscriptions read as a viewer's and
+// its commands are refused (forbidden). When the grants change, a
+// subscription the page may no longer view ends (forbidden), and one attached
+// in the other mode ends as lost, so that the page attaches again.
 //
 // The chats' states reach every page through the hub's event channel
 // (/ws) as {t: "plugin", plugin: "chat", m, data: StatesData}; a page that
@@ -27,7 +31,9 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 
 /** The hub's error codes, besides chatproto's and the machine's. */
 export const HubCode = {
-  /** The page's user is below operate; commands are refused. */
+  /** The page's user may not do it on the chat's machine: an attach (or a
+   * subscription, once the grants changed) below view, a command below
+   * operate. */
   Forbidden: 'forbidden',
   /** The chat's machine is not connected. */
   Offline: 'offline',
@@ -42,7 +48,8 @@ export const HubCode = {
   NotAttached: 'not_attached',
   /** The subscription's connection to the chat host ended (the host ended,
    * or dropped a connection that fell behind, or the connection broke)
-   * while the machine stays connected: the page attaches again with its
+   * while the machine stays connected, or the page's level on the machine
+   * changed between view and operate: the page attaches again with its
    * last sequence number. A command whose answer had not come is told so
    * too: it may have been carried out. */
   Lost: 'lost',

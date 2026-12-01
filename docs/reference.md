@@ -35,6 +35,9 @@ A flag given on the command line sets its setting ([settings](#settings)) for ev
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--audit-log` | – | Append security-relevant events (connections, mutating calls, uploads, VS Code and bridge use, the Agent SDK's installs on machines, denials) as JSON lines. |
+| `--wss-listen` | – | Serve the WSS direct endpoint on `host:port` (`[ipv6]:port`; the host is required, `0.0.0.0` or `[::]` for every interface; port `0` picks a free one): TLS WebSocket connections on `/hublink`, each a Noise IK hublink session of a paired device (an unknown device gets the pairing-only mode), for devices that do not come over SSH, such as the mobile PWA ([46](features/46-remote-mode.md#wss-direct-endpoint-backendkernelhublinkwssts)). Off by default: without it the hub binds no TCP port. |
+| `--wss-cert` | – | PEM certificate (chain) of the WSS endpoint, one its clients trust (a browser needs a system-trusted one); with `--wss-key`. Without both, the hub's self-signed certificate (`hub-wss.json`), which clients pin by the SPKI SHA-256 the hub logs. |
+| `--wss-key` | – | PEM private key of `--wss-cert`. |
 
 ### Machines
 
@@ -86,7 +89,7 @@ Boolean flags of settings also accept `on` and `off`. GUI settings apply to pane
 | --- | --- | --- |
 | `--agent-dir` | – | Directory of machine builds, the hub's first source of them: the release's `SHA256SUMS` with the archives (`veldr-<os>-<arch>[-musl].tar.gz`) or the executables in them (`veldr-<os>-<arch>[-musl]`), each checked against that `SHA256SUMS`, which must name the hub's own executable (offline sites, [deployment](deployment.md#air-gapped-networks)). |
 | `--ext-dir` | – | Directory containing `veldr-bridge.vsix`, used instead of the embedded one. |
-| `--parent-stdio` | `false` | Launcher lifecycle (tests and embedded supervisors): write `{"event":"ready","socket":"…","hubId":"…","pubkey":"…"}` to stdout after binding `<run>/client.sock`, and clean up when stdin closes (what stdin carries is not read). |
+| `--parent-stdio` | `false` | Launcher lifecycle (tests and embedded supervisors): write `{"event":"ready","socket":"…","hubId":"…","pubkey":"…"}` (with `"wss":{"url":"…","spkiPin":"sha256/…"}` when `--wss-listen` is given) to stdout after binding `<run>/client.sock`, and clean up when stdin closes (what stdin carries is not read). |
 
 ## `fetch-assets` flags
 
@@ -402,7 +405,7 @@ Headless hubs accept these endpoints over authenticated hublink sessions on `cli
 | --- | --- | --- |
 | `GET /ws` | – | Backend event channel (WebSocket): machines, agents, program windows, downloads, VS Code bridge, plugin events, and legacy settings/keybindings pushes. |
 | `GET /api/ui/ws` | – | UI-side event channel (WebSocket): `ping`/`pong`, `ui.settings`, `keybindings`, and `webApps` pushes only. |
-| `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)). |
+| `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)); opened with a grant on any machine, each message checked against the level on the machine it names, re-evaluated when the grants change. |
 | `GET /api/ui/config` | – | UI-side identity: `name`, `slug`, `version`, and `client` (`desktop`). |
 | `GET /api/backend/config` | – | Backend runtime info: `version`, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
 | `GET /api/config` | – | Combined config: name, slug, version, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `client` (`desktop`), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
@@ -461,8 +464,8 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 | `PUT /api/m/{id}/target` | writes | Replaces an SSH machine's target atomically with a new id at the same position in the order (keeping a custom label; forgets the old id in every feature including vault grants). |
 | `PUT /api/m/{id}/enabled` | writes | Enables or disables a machine. |
 | `GET /api/m/{id}/auth` | writes | Interactive ssh login (WebSocket, `?cols=&rows=`); `501 ssh_login_unsupported` on Windows. |
-| `GET /api/m/{id}/hc` | – | Terminal core: installed, running, version. |
-| `POST /api/m/{id}/hc/{action}` | writes | `start`, `stop` or `restart` the terminal core. |
+| `GET /api/m/{id}/hc` | – | Terminal core: installed, running, version. The machine's management (category `machines`): refused to mobile devices. |
+| `POST /api/m/{id}/hc/{action}` | writes | `start`, `stop` or `restart` the terminal core. The machine's management (category `machines`): refused to mobile devices (`403 device_class_denied`). |
 | `GET /api/m/{id}/privacy` | – | macOS Full Disk Access of the agent (`files`) and the terminal core (`terminals`): `granted`, `denied` or `unknown`; `hc` is the terminal core's executable. Starts no terminal core. |
 
 ### Files
@@ -556,7 +559,7 @@ The chat plugin ([37](features/37-agent-chats.md)). GETs never start a machine's
 | `POST /api/m/{id}/p/chat/host/stop` | writes | Stops the chat host; `409 busy` while a chat works. |
 | `GET /api/p/chat/hosts` | – | Every machine's chat host and its active sessions, starting none. |
 | `GET /api/p/chat/states` | – | Every machine's chat states as last read, with revisions continued on `/ws`. |
-| `GET /api/p/chat/ws` | – | The chat WebSocket, one per page ([architecture](architecture.md#chats-backendsharedprotochatproto-backendfeatureschat)): subscriptions (≤ 64, 32 per machine; cold attaches accept `tail` and `around` for local-first windowing) and commands; viewers are refused commands. |
+| `GET /api/p/chat/ws` | – | The chat WebSocket, one per page ([architecture](architecture.md#chats-backendsharedprotochatproto-backendfeatureschat)): subscriptions (≤ 64, 32 per machine; cold attaches accept `tail` and `around` for local-first windowing) and commands; opened with a grant on any machine, each attach refused `forbidden` below `view` and each command below `operate` on the machine it names, re-evaluated when the grants change. |
 
 ### Variable vault
 
@@ -630,7 +633,7 @@ Semantics (sessions, proofs, unlock entries, approvals, exemptions) are in [30](
 
 ### Database viewer
 
-Gated by `plugins.databases.enabled` (default off; returns `404 plugin_disabled` while off). All routes are backend-owned (`owner: 'backend'`) and excluded from mobile v1 device classes. Read endpoints require `view`; connection management, session closes, tests and row writes require `operate` and are audited without logging passwords or row contents. Every SQL value is bound as a driver parameter with schema-whitelisted quoted identifiers; MongoDB fields forbid `$` prefixes and wrap values in explicit operators. Updates and deletes verify original row snapshots atomically, returning `409 conflict` with `current` on concurrent change.
+Gated by `plugins.databases.enabled` (default off; returns `404 plugin_disabled` while off). All routes are backend-owned (`owner: 'backend'`) and excluded from mobile v1 device classes. Read endpoints require `view`; connection management, session closes, tests and row writes require `operate` and are audited without logging passwords or row contents. Every SQL value is bound as a driver parameter with schema-whitelisted quoted identifiers; MongoDB fields forbid `$` prefixes and wrap values in explicit operators. Updates and deletes verify original row snapshots atomically, returning `409 conflict` with `current` on concurrent change. A row is addressed by a key that is unique and never NULL, and a `key` naming other columns or holding NULL is refused (`400`): the primary key (MongoDB's `_id`); on SQLite only a primary key whose columns are all NOT NULL (always so in a `WITHOUT ROWID` table) or the rowid's alias (`INTEGER PRIMARY KEY`), since an ordinary table's other primary keys may hold NULL in several rows, and otherwise the rowid as the synthetic column `__rowid__`. A table without such a key is not edited row by row (`400 no_primary_key`), and an update or delete that would change more than one row is rolled back (`409 ambiguous_row`).
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
@@ -654,16 +657,16 @@ Gated by `plugins.databases.enabled` (default off; returns `404 plugin_disabled`
 
 ### Agent collaboration
 
-The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `backend`-owned; mutations require at least `operate` access and are audited as `collab.*`. Per-workspace Collaboration MCP and Managed Config toggles default to off.
+The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `backend`-owned (operation category `collab`, refused to mobile devices with `403 device_class_denied`); mutations require at least `operate` access and are audited as `collab.*`. Per-workspace Collaboration MCP and Managed Config toggles default to off.
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
 | `GET /api/p/collab` | – | Overall snapshot: `hubId`, supported first-wave agent kinds, workspaces, active sessions, pending approvals and questions, managed config releases, and node activations. |
-| `POST /api/p/collab/mcp` | writes | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`) exposing all 27 workspace-scoped collaboration and browser CDP tools (`X-Collab-Session` header or `_meta.sessionId`; optional fail-closed `X-Collab-Node` header for Node-relayed calls). |
+| `POST /api/p/collab/mcp` | writes | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`) exposing all 27 workspace-scoped collaboration and browser CDP tools (`X-Collab-Session` header or `_meta.sessionId`). A call acts only as a session bound to its caller (`session_principal_mismatch` otherwise); a caller of no authenticated identity gets `401 unauthenticated`, and a request carrying `X-Collab-Node` gets `403 node_identity_refused` (nodes relay their agents' calls over their own agent connection, op `collab.mcp`). |
 | `GET /api/p/collab/workspaces` | – | Lists per-workspace Collaboration MCP, Managed Config, and cross-workspace access states. |
 | `PUT /api/p/collab/workspaces/{node}/{workspace}` | writes | Updates per-workspace `mcpEnabled`, `managedConfigEnabled`, and `crossWorkspaceMode` (`always_ask` \| `full_access`); turning `mcpEnabled` off immediately cancels all pending wakes, approvals, questions, and waits for that workspace. |
 | `GET /api/p/collab/sessions` | – | Lists active collaboration agent sessions (`?node=&workspace=`). |
-| `POST /api/p/collab/sessions` | writes | Registers an agent session bound to `(hubId, nodeId, workspaceId)` for a first-wave agent kind (`claude`, `codex`, `agy`, `kimi`, `grok`). |
+| `POST /api/p/collab/sessions` | writes | Registers an agent session bound to `(hubId, nodeId, workspaceId)` for a first-wave agent kind (`claude`, `codex`, `agy`, `kimi`, `grok`), and to the calling client (the desktop app's built-in windows or the paired device), which alone may call tools as it; registering another caller's session id is refused (`409 session_exists`). |
 | `DELETE /api/p/collab/sessions/{sessionId}` | writes | Ends a collaboration agent session and cancels its pending wakes and approvals. |
 | `PUT /api/p/collab/sessions/{sessionId}/wake` | writes | Enables or disables per-recipient automatic wake opt-in (`{enabled}`). |
 | `PUT /api/p/collab/sessions/{sessionId}/permissions` | writes | Updates a managed chat session's permission `tier` (`restricted` \| `standard` \| `full_access`) or `crossWorkspace` mode (`always_ask` \| `full_access`). |
@@ -678,6 +681,7 @@ The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `ba
 | `GET /api/p/collab/browser/{viewId}/status` | – | Returns desktop CDP takeover lock and active automation status for tracked browser view `{viewId}` ([48](features/48-agent-browser-cdp.md)). |
 | `POST /api/p/collab/browser/{viewId}/takeover` | writes | Explicit user takeover of browser view `{viewId}`: aborts any in-flight agent CDP operation, cancels pending `browser_act:*` approvals, detaches `webContents.debugger`, and locks out agent automation until re-authorized. |
 | `POST /api/p/collab/browser/{viewId}/reauthorize` | writes | Explicitly clears a user takeover lockout on browser view `{viewId}` so future per-action approved `browser_act` calls may run again. |
+| `GET /api/p/collab/desktop` | writes | WebSocket: a paired `desktop` device's browser control channel over its hublink session (hello capability `browser.control`); the hub's `read_browser`, `list_browser`, `browser_act` and takeover calls reach the browser views of this hub's windows in that app ([48](features/48-agent-browser-cdp.md)). Other callers get `403 forbidden`; audited as `collab.desktop_attach`. |
 
 ## Environment variables
 
@@ -778,6 +782,7 @@ On the hub host, in the data directory of the hub's namespace (`--node-instance`
 | `databases-credentials.json` | Encrypted database credentials per `connId` (`{version: 1, entries: {<id>: {v: 1, salt, nonce, ciphertext}}}`, AES-256-GCM + HKDF-SHA256 with endpoint-bound AAD, 0600); never returned by database routes and blocked from generic local-machine file routes at all levels (`403 forbidden`, `denied.hub_file`). |
 | `databases.key` | 32-byte Hub private key sealing `databases-credentials.json` (0600, symlinks refused, blocked from generic local-machine file routes at all levels). |
 | `hub-identity.json` | Stable random DNS-safe `hubId` and X25519 static keypair for Noise IK hublink sessions (0600, atomic write, symlinks refused, [46](features/46-remote-mode.md)); blocked from generic local-machine file routes at all authorization levels (`403 forbidden`, `denied.hub_file`). |
+| `hub-wss.json` | The WSS endpoint's self-signed ECDSA P-256 certificate and its private key, written on the first `--wss-listen` without `--wss-cert` (0600, atomic write) and certified again with the same key 30 days before it expires, so its SPKI pin stays ([46](features/46-remote-mode.md)); blocked from generic local-machine file routes like `hub-identity.json`. |
 | `hub-<host>[-<id>].db` (with `-wal`, `-shm`) | The hub's SQLite database ([38](features/38-sqlite-state.md)), one per host of a shared home, opened by the hub of the namespace on this host: authorization (`access_users`, `access_grants`, `access_resource_tags`, `access_pending_pair_requests`; a new database grants every user `admin`, [08](features/08-web-access-and-security.md#users-and-authorization)), paired hublink devices (`paired_devices`, max 32, deleted immediately on revoke, [46](features/46-remote-mode.md)), the vault's access log (last 1000 releases, 500 other records; never values), the AI usage history (30 days of windows' use, alert periods), the Hub AI Assistant's long-term daily usage aggregates (`ai_usage_daily`) and review explanation cache (`ai_review_cache`: 30-day TTL, ≤ 1024 MiB, a viewer's review writes none; [43](features/43-ai-assistant.md)), and the Whiteboard plugin's scenes and multi-workspace bindings (`whiteboards`, `whiteboard_workspaces`: ≤ 16 MiB per save, ≤ 500 boards, optimistic concurrency versions). The hub removes this host's `core-<host>[-<id>].db` beside it, if there is one, when it starts, without reading it. |
 
 Also on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance, `h-<hash>` for one longer than 16 characters; Linux and macOS; owned by you, 0700), code-server downloads with `.sha256` sidecars (`~/Library/Caches/veldr/code-server`, `~/.cache/veldr/code-server`, `%LocalAppData%\veldr\code-server`), SHA-256-verified local AI model weights (`~/Library/Caches/veldr/models`, `~/.cache/veldr/models`, `%LocalAppData%\veldr\models`, 0700) and Hub-downloaded AI runtime binaries (`~/Library/Caches/veldr/ai-runtime/<version>/<platform>`, `~/.cache/veldr/ai-runtime/<version>/<platform>`, `%LocalAppData%\veldr\ai-runtime\<version>\<platform>`, 0700; managed by the Hub via `/api/p/ai/runtime*`) in the user cache directory, and what the hub fetched from its release (`~/.veldr/cache/machine/`: `SHA256SUMS-<version>` and the archives machines needed, `veldr-<platform>-<digest>.tar.gz`, checked when read, removed unused for 14 days).

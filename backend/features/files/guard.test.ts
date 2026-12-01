@@ -40,6 +40,7 @@ function makeLocalFixture() {
   const providersPath = join(dataDir, 'ai-providers.json');
   const credsPath = join(dataDir, 'ai-credentials.json');
   const identityPath = join(dataDir, 'hub-identity.json');
+  const wssPath = join(dataDir, 'hub-wss.json');
   const vaultPath = join(dataDir, 'vault.json');
   const dbPath = join(dataDir, 'hub-local.db');
   const userFile = join(proj, 'hello.txt');
@@ -51,11 +52,12 @@ function makeLocalFixture() {
     identityPath,
     '{"version":1,"hubId":"0123456789abcdef0123456789abcdef","publicKey":"aa","privateKey":"hub-priv-secret-999"}\n',
   );
+  writeFileSync(wssPath, '{"version":1,"keyPem":"-----BEGIN PRIVATE KEY-----\\nhub-priv-secret-wss\\n","certPem":""}\n');
   writeFileSync(vaultPath, '{"version":1,"sealed":"cipher"}\n');
   writeFileSync(dbPath, 'sqlite-bytes');
   writeFileSync(userFile, 'hello world');
 
-  return { root, home, dataDir, proj, uploads, settingsPath, providersPath, credsPath, identityPath, vaultPath, dbPath, userFile };
+  return { root, home, dataDir, proj, uploads, settingsPath, providersPath, credsPath, identityPath, wssPath, vaultPath, dbPath, userFile };
 }
 
 async function startFixtureHub(o: {
@@ -370,8 +372,8 @@ describe('hub state file API permission boundary', () => {
         remoteMachine: true,
       });
 
-      // Even admin never reads, downloads, writes, or deletes ai-credentials.json or hub-identity.json via generic file routes.
-      for (const secretFile of [fx.credsPath, fx.identityPath]) {
+      // Even admin never reads, downloads, writes, or deletes ai-credentials.json, hub-identity.json or hub-wss.json via generic file routes.
+      for (const secretFile of [fx.credsPath, fx.identityPath, fx.wssPath]) {
         const readRes = await h.req('GET', `/api/m/local/file?path=${enc(secretFile)}`);
         expect([secretFile, readRes.status]).toEqual([secretFile, 403]);
         expect(await readRes.text()).not.toContain('hub-priv-secret');

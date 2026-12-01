@@ -46,6 +46,20 @@ export {
   type OpenMobileNoiseSessionOptions,
 } from './noiseIk.ts';
 
+export { openMobileHublinkSession, type MobileHublinkSession } from './hublink.ts';
+
+export {
+  ABNORMAL_CLOSE,
+  BridgeError,
+  hubHost,
+  hublinkChannel,
+  hublinkRequest,
+  type ChannelHandlers,
+  type HubRequest,
+  type HubResponse,
+  type HublinkChannel,
+} from './bridge.ts';
+
 export {
   connectBrowserWssTransport,
   validateBrowserWssUrl,

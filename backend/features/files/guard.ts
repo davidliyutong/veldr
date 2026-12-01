@@ -3,9 +3,10 @@
 // /upload and /api/m/local/p/files/*) must enforce the same permission
 // boundary as provider/hub admin routes.
 //
-//   - ai-credentials.json (plaintext API keys) and hub-identity.json (Hub
-//     X25519 static private key) are never readable or writable through generic
-//     file APIs at any level.
+//   - ai-credentials.json (plaintext API keys), hub-identity.json (Hub
+//     X25519 static private key) and hub-wss.json (the WSS endpoint's TLS
+//     private key) are never readable or writable through generic file APIs
+//     at any level.
 //   - Non-admin users (view, operate) cannot read, download, list, search,
 //     write, upload or mutate anything inside the hub's state directory
 //     (ai-credentials.json, hub-identity.json, ai-providers.json, vault.json,
@@ -31,6 +32,7 @@ const HUB_SECRET_FILES: ReadonlySet<string> = new Set([
   'databases-credentials.json',
   'databases.key',
   'hub-identity.json',
+  'hub-wss.json',
 ]);
 
 const CASE_INSENSITIVE = process.platform === 'darwin' || process.platform === 'win32';

@@ -300,9 +300,13 @@ export interface MobileNoiseSession {
   readonly api: number;
   readonly caps: readonly string[];
   readonly peerBuild: string;
+  /** `pairing` when the Hub does not know the device yet: it then takes only
+   * a pair request, and every route is refused. */
+  readonly mode: 'normal' | 'pairing';
   readonly pinnedHubPubkey: Uint8Array;
   readonly handshakeHash: Uint8Array;
-  /** Per-lane AEAD-encrypted L0-compatible transport ready for upper framing / mobile ops. */
+  /** Per-lane AEAD-encrypted L0-compatible transport, carrying hublink's L1
+   * frames (`./hublink.ts`). */
   readonly transport: Transport;
   close(reason?: string): void;
 }
@@ -641,6 +645,7 @@ export async function openMobileNoiseSession(l0: Transport, opts: OpenMobileNois
     api: reply.api,
     caps: reply.caps,
     peerBuild: reply.build,
+    mode: reply.mode ?? 'normal',
     pinnedHubPubkey: rs,
     handshakeHash,
     transport: wrapped.transport,
