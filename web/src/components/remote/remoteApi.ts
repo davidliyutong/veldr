@@ -303,10 +303,11 @@ export function fetchCloudPair(sid: string): Promise<ApiResult<CloudPairStatus>>
 
 export function confirmCloudPair(
   sid: string,
-  opts: { user?: string; expectedDevicePubkey?: string } = {},
+  opts: { user?: string; deviceClass?: DeviceClass; expectedDevicePubkey?: string } = {},
 ): Promise<ApiResult<CloudPairConfirmed>> {
-  const body: { user?: string; expectedDevicePubkey?: string } = {};
+  const body: { user?: string; deviceClass?: DeviceClass; expectedDevicePubkey?: string } = {};
   if (opts.user !== undefined) body.user = opts.user;
+  if (opts.deviceClass !== undefined) body.deviceClass = opts.deviceClass;
   if (opts.expectedDevicePubkey !== undefined) body.expectedDevicePubkey = opts.expectedDevicePubkey;
   return apiResult<CloudPairConfirmed>(`${cloudPairUrl(sid)}/confirm`, jsonInit('POST', body));
 }

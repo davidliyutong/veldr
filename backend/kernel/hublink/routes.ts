@@ -33,6 +33,7 @@ const cloudPairStartSchema = z.object({
 
 const cloudPairConfirmSchema = z.object({
   user: z.string().min(1).max(128).optional(),
+  deviceClass: z.enum(DEVICE_CLASSES).optional(),
   expectedDevicePubkey: z.string().min(1).max(256).optional(),
 });
 

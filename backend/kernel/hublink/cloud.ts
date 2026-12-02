@@ -9,12 +9,12 @@
 //   - Device-code login flow (start + AbortController-backed background poll)
 //     emitting `/ws` `{ t: 'access', kind: 'remote' }` updates on transitions.
 //   - Hub registration (`PUT /v1/hubs/:hubId`), signaling ticket exchange, and
-//     auto-reconnecting signaling WebSocket (`/v1/signal/:hubId?ticket=...`).
+//     auto-reconnecting signaling WebSocket (`/v1/signal/:hubId`, `X-Signaling-Ticket`).
 //   - Lazy Go/Pion WebRTC L0 helper (`RtcHelperManager`) handling incoming SDP
 //     offers, ICE candidates and in-process ICE restarts, handing opened `rtc`
 //     Transports straight into `HublinkServer.acceptTransport` for Noise IK.
-//   - Bidirectional device revocation (Cloud signaling -> close RTC sessions;
-//     local PairedDevices revoke -> best-effort Cloud revoke).
+//   - Bidirectional device revocation (Cloud signaling -> close RTC sessions +
+//     local PairedDevices revoke; local PairedDevices revoke -> best-effort Cloud revoke).
 //   - Cloud QR pairing lifecycle (`startCloudPair`, `getCloudPair`,
 //     `confirmCloudPair` with local rollback on Cloud confirm failure).
 //
@@ -45,7 +45,7 @@ import { isDeviceClass, OWNER_USER, validUserId, type Access, type DeviceClass }
 import type { Audit } from '../audit.ts';
 import { normalizeX25519Pubkey, pubkeyHexToBytes, type HubIdentity, type PairedDevice, type PairedDevices } from '../devices/index.ts';
 import { Fail } from '../fail.ts';
-import { cloudSignalingWsUrl, cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
+import { cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
 import {
   RemoteErrorCode,
   type CloudLoginPending,
@@ -69,7 +69,11 @@ export interface CloudWebSocketLike {
   onclose: ((ev: { code?: number; reason?: string }) => void) | null;
 }
 
-export type CloudWebSocketFactory = (url: string) => CloudWebSocketLike;
+export interface CloudWebSocketOptions {
+  readonly headers?: Record<string, string>;
+}
+
+export type CloudWebSocketFactory = (url: string, options?: CloudWebSocketOptions) => CloudWebSocketLike;
 
 /** Minimal RTC helper interface satisfied directly by RtcHelperManager (injectable in tests). */
 export interface CloudRtcHelper {
@@ -152,7 +156,7 @@ export interface HubCloudActions {
   getCloudPair(sessionId: string): Promise<CloudPairStatusResult>;
   confirmCloudPair(
     sessionId: string,
-    opts?: { user?: string; expectedDevicePubkey?: string; confirmedBy?: string },
+    opts?: { user?: string; deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string },
   ): Promise<ConfirmCloudPairResult>;
 }
 
@@ -253,8 +257,17 @@ function rawDataToString(data: RawData): string {
   return Buffer.from(data).toString('utf8');
 }
 
-function defaultWebSocketFactory(url: string): CloudWebSocketLike {
-  const ws = new WsWebSocket(url);
+function hubSignalingWsUrl(baseUrl: string, hubId: string): string {
+  const norm = normalizeCloudUrl(baseUrl);
+  const u = new URL(norm);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  const prefix = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
+  u.pathname = `${prefix}/v1/signal/${encodeURIComponent(hubId)}`;
+  return u.toString();
+}
+
+function defaultWebSocketFactory(url: string, options?: CloudWebSocketOptions): CloudWebSocketLike {
+  const ws = options?.headers ? new WsWebSocket(url, { headers: options.headers }) : new WsWebSocket(url);
   const adapter: CloudWebSocketLike = {
     get readyState() {
       return ws.readyState;
@@ -815,7 +828,7 @@ export class HubCloudConnector implements HubCloudActions {
    * local registration cleanly if Cloud confirmation fails. */
   async confirmCloudPair(
     sessionId: string,
-    opts: { user?: string; expectedDevicePubkey?: string; confirmedBy?: string } = {},
+    opts: { user?: string; deviceClass?: DeviceClass; expectedDevicePubkey?: string; confirmedBy?: string } = {},
   ): Promise<ConfirmCloudPairResult> {
     if (this.closed) throw new Fail('unavailable', 503, 'hub is shutting down');
     const sid = this.validateSessionId(sessionId);
@@ -858,15 +871,20 @@ export class HubCloudConnector implements HubCloudActions {
         }
       }
 
+      if (opts.deviceClass !== undefined && !isDeviceClass(opts.deviceClass)) {
+        throw new Fail('invalid', 400, 'invalid device class');
+      }
+
       const cachedMeta = this.pendingPairs.get(sid);
+      const expectedClass: DeviceClass = cachedMeta?.deviceClass ?? opts.deviceClass ?? 'mobile';
+      if (session.claimedDeviceClass && session.claimedDeviceClass !== expectedClass) {
+        throw new Fail('conflict', 409, 'claimed device class does not match the pairing session');
+      }
+
       const userId = (opts.user ?? cachedMeta?.user ?? OWNER_USER).trim();
       if (!validUserId(userId)) throw new Fail('invalid', 400, 'invalid user id');
       this.o.access.ensurePairingUser(userId);
 
-      const deviceClass: DeviceClass =
-        session.claimedDeviceClass && isDeviceClass(session.claimedDeviceClass)
-          ? session.claimedDeviceClass
-          : (cachedMeta?.deviceClass ?? 'mobile');
       const deviceName = session.claimedDeviceName?.trim() || 'Mobile PWA';
 
       // Snapshot any existing local device record so rollback restores it cleanly on failure.
@@ -875,7 +893,7 @@ export class HubCloudConnector implements HubCloudActions {
         pubkey: claimedHex,
         name: deviceName,
         user: userId,
-        deviceClass,
+        deviceClass: expectedClass,
       });
 
       let confirmedRes: {
@@ -1300,10 +1318,10 @@ export class HubCloudConnector implements HubCloudActions {
       };
     }
 
-    const wsUrl = cloudSignalingWsUrl(url, this.o.identity.hubId, ticket);
+    const wsUrl = hubSignalingWsUrl(url, this.o.identity.hubId);
     let ws: CloudWebSocketLike;
     try {
-      ws = this.createWs(wsUrl);
+      ws = this.createWs(wsUrl, { headers: { 'X-Signaling-Ticket': ticket } });
     } catch (e) {
       this.o.logger(`cloud signaling socket: ${(e as Error).message}`);
       this.lastError = RemoteErrorCode.CloudUnreachable;
@@ -1487,6 +1505,9 @@ export class HubCloudConnector implements HubCloudActions {
         const reason = typeof msg.reason === 'string' ? msg.reason : 'device_revoked';
         if (deviceId) {
           this.closeRtcPeersForCloudDevice(deviceId, reason);
+          if (reason === 'device_revoked') {
+            this.revokeLocalDeviceForCloudDevice(deviceId);
+          }
         } else {
           this.closeAllRtcPeers(reason);
         }
@@ -1758,6 +1779,63 @@ export class HubCloudConnector implements HubCloudActions {
   private closeAllRtcPeers(reason: string): void {
     for (const peer of [...this.rtcPeers.values()]) {
       this.closeRtcPeer(peer, reason);
+    }
+  }
+
+  private revokeLocalDeviceForCloudDevice(cloudDeviceId: string): void {
+    const map = this.creds?.cloudDevices;
+    if (!map) return;
+    const matchingPubkeys: string[] = [];
+    for (const [pubkeyHex, mappedId] of Object.entries(map)) {
+      if (mappedId === cloudDeviceId) matchingPubkeys.push(pubkeyHex);
+    }
+    if (matchingPubkeys.length === 0) return;
+
+    let revokedAny = false;
+    for (const pubkeyHex of matchingPubkeys) {
+      const localDev = this.o.devices.findByPubkey(pubkeyHex);
+      if (!localDev) continue;
+      // Suppress handleLocalDeviceRevoked so we do not echo a redundant revoke HTTP call back to Cloud.
+      this.rollingBackDevices.add(localDev.id);
+      try {
+        const { disconnected } = this.o.devices.revoke(localDev.id);
+        revokedAny = true;
+        this.o.audit.log(null, 'device.revoke', {
+          subject: localDev.user,
+          device: localDev.id,
+          device_class: localDev.deviceClass,
+          disconnected,
+          cloud_device_id: cloudDeviceId,
+          via: 'cloud_revocation',
+        });
+      } catch (e) {
+        this.o.logger(`cloud device local revoke (${localDev.id}): ${(e as Error).message}`);
+      } finally {
+        this.rollingBackDevices.delete(localDev.id);
+      }
+    }
+
+    if (this.creds?.cloudDevices) {
+      const nextMap = { ...this.creds.cloudDevices };
+      let changed = false;
+      for (const pubkeyHex of matchingPubkeys) {
+        if (pubkeyHex in nextMap) {
+          delete nextMap[pubkeyHex];
+          changed = true;
+        }
+      }
+      if (changed) {
+        const { cloudDevices: _drop, ...baseCreds } = this.creds;
+        try {
+          this.saveCredentials(Object.keys(nextMap).length > 0 ? { ...baseCreds, cloudDevices: nextMap } : baseCreds);
+        } catch (e) {
+          this.o.logger(`cloud credentials save: ${(e as Error).message}`);
+        }
+      }
+    }
+
+    if (revokedAny) {
+      this.o.onStateChange();
     }
   }
 

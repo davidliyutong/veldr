@@ -1232,6 +1232,7 @@ export const zhCN: Messages = {
   'remote.pair.cloud.qr': '云端配对二维码',
   'remote.pair.cloud.copyPayload': '复制配对数据',
   'remote.pair.cloud.claimed': '{device} 已扫描二维码。',
+  'remote.pair.cloud.classMismatch': '该设备声称的类型为{claimed}，与当前{expected}配对会话不匹配。如有需要，请取消并重新发起配对。',
   'remote.pair.cloud.unknownDevice': '移动设备',
   'remote.pair.cloud.result.expired': '云端配对会话已过期。',
   'remote.pair.cloud.result.cancelled': '云端配对会话已取消。',
