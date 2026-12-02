@@ -399,6 +399,7 @@ export const WS_EVENTS: readonly WsEventOwnership[] = [
   ev('theme', 'in', 'backend', '/ws'),
   ev('download.watch', 'in', 'backend', '/ws'),
   ev('download.cancel', 'in', 'backend', '/ws'),
+  ev('files.watch', 'in', 'backend', '/ws'),
 
   // /ws outbound (hub -> client).
   ev('pong', 'out', 'backend', '/ws'),

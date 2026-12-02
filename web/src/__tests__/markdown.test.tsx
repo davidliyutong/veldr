@@ -140,6 +140,21 @@ afterEach(() => {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Renders and waits until the lazy renderer has produced its content. */
+/** Answers the image files a document names (the media cache reads them,
+ * MachineImage) with a few bytes; the paths asked for. */
+function stubImages(): string[] {
+  const asked: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: string) => {
+      const u = new URL(input, 'http://hub');
+      asked.push(`${u.pathname}?path=${encodeURIComponent(u.searchParams.get('path') ?? '')}`);
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { ETag: 'W/"3-1"' } });
+    }),
+  );
+  return asked;
+}
+
 async function show(props: MarkdownProps) {
   await act(async () => {
     root.render(createElement(Markdown, props));
@@ -298,6 +313,7 @@ describe('Markdown', () => {
   });
 
   it('resolves HTML <img> relative URLs, raster data URLs and safe dimensions while degrading remote images to links', async () => {
+    const asked = stubImages();
     expect(parseImageDimension('200')).toEqual({ attr: 200 });
     expect(parseImageDimension('200px')).toEqual({ attr: 200 });
     expect(parseImageDimension('50%')).toEqual({ pct: '50%' });
@@ -322,13 +338,15 @@ describe('Markdown', () => {
     });
     const imgs = [...host.querySelectorAll('img')];
     expect(imgs).toHaveLength(3);
-    expect(imgs[0].getAttribute('src')).toBe('/api/m/box/file?path=%2Fhome%2Fu%2Fdocs%2Frel.png');
+    // The document's own images are read through the media cache.
+    expect(asked).toEqual(['/api/m/box/file?path=%2Fhome%2Fu%2Fdocs%2Frel.png', '/api/m/box/file?path=%2Fhome%2Fu%2Fpct.png']);
+    await vi.waitFor(() => expect(imgs[0].getAttribute('src')).toMatch(/^blob:/));
     expect(imgs[0].getAttribute('alt')).toBe('Rel');
     expect(imgs[0].getAttribute('title')).toBe('Preview');
     expect(imgs[0].getAttribute('width')).toBe('200');
     expect(imgs[0].getAttribute('height')).toBe('100');
     expect(imgs[0].getAttribute('data-align')).toBe('center');
-    expect(imgs[1].getAttribute('src')).toBe('/api/m/box/file?path=%2Fhome%2Fu%2Fpct.png');
+    expect(imgs[1].getAttribute('src')).toMatch(/^blob:/);
     expect(imgs[1].style.width).toBe('50%');
     expect(imgs[1].getAttribute('data-align')).toBe('right');
     expect(imgs[2].getAttribute('src')).toBe('data:image/png;base64,AAAA');
@@ -467,6 +485,7 @@ describe('Markdown', () => {
   });
 
   it('loads only images that are the document’s own', async () => {
+    const asked = stubImages();
     await show({
       text: ['![a](https://x.example/y.png)', '', '![b](/api/m/x/hc/stop)', '', '![c](pic.png)', '', '![d](data:image/svg+xml,x)'].join(
         '\n',
@@ -475,7 +494,7 @@ describe('Markdown', () => {
     });
     const imgs = host.querySelectorAll('img');
     expect(imgs.length).toBe(1);
-    expect(imgs[0].getAttribute('src')).toBe('/api/m/box/file?path=%2Fhome%2Fu%2Fpic.png');
+    expect(asked).toEqual(['/api/m/box/file?path=%2Fhome%2Fu%2Fpic.png']);
     const remote = [...host.querySelectorAll('a')].find((a) => a.getAttribute('href') === 'https://x.example/y.png')!;
     expect(remote.textContent).toBe('a');
     expect(remote.getAttribute('rel')).toBe('noopener noreferrer');

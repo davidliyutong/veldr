@@ -868,7 +868,10 @@ describe('EditorPane', () => {
 
   it('shows media as Quick Look does, without the text editor', async () => {
     await render('/home/u/cat.png');
-    expect(host.querySelector('img')?.getAttribute('src')).toContain('cat.png');
+    // The image is read into the media cache (lib/mediaCache.ts) and shown
+    // from its object URL.
+    expect(host.querySelector('img')?.getAttribute('alt')).toBe('/home/u/cat.png');
+    expect(host.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/);
     expect(host.querySelector('.files-editor-host')).toBeNull();
   });
 
@@ -1184,7 +1187,8 @@ describe('EditorPane', () => {
       expect(preview.querySelector('details summary')?.textContent).toBe('Summary');
       expect([...preview.querySelectorAll('kbd')].map((k) => k.textContent)).toEqual(['Cmd', 'S']);
       const img = preview.querySelector('img')!;
-      expect(img.getAttribute('src')).toBe('/api/m/m/file?path=%2Fhome%2Fu%2Fdocs%2Fdiagram.png');
+      // Read through the media cache (MachineImage): its object URL.
+      await vi.waitFor(() => expect(img.getAttribute('src')).toMatch(/^blob:/));
       expect(img.getAttribute('width')).toBe('200');
       expect(img.getAttribute('onerror')).toBeNull();
       expect(preview.querySelector('script')).toBeNull();

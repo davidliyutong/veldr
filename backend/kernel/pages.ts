@@ -5,6 +5,7 @@
 // type t; what arrives is dispatched by t to whoever handles it.
 import type { Logger } from '#shared/lib/log.ts';
 import type { Access, AccessChangeEvent, Level } from './access/index.ts';
+import type { Caller } from './access/caller.ts';
 import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
 import type { Client } from './http/env.ts';
@@ -18,6 +19,10 @@ export interface Page {
    * reconnects, no theme changes. */
   readonly level: Level;
   readonly who: Who;
+  /** Its level on each machine now, as a request to the machine's routes
+   * gets it (access/caller.ts): what a message naming a machine may do.
+   * Without it, no such message is served. */
+  readonly caller?: Caller;
   send(msg: object): void;
   close(): void;
 }
@@ -27,6 +32,7 @@ export interface PageInfo {
   client: Client;
   level: Level;
   who: Who;
+  caller?: Caller;
 }
 
 export interface PagesOptions {
@@ -47,6 +53,7 @@ class PageImpl implements Page {
   readonly client: Client;
   private _level: Level;
   readonly who: Who;
+  readonly caller?: Caller;
   /** When the user last used this page (ms); 0 before it reported. */
   active = 0;
   activeSeq = 0;
@@ -59,6 +66,7 @@ class PageImpl implements Page {
     this.client = info.client;
     this._level = info.level;
     this.who = info.who;
+    this.caller = info.caller;
     this.pages = pages;
   }
 

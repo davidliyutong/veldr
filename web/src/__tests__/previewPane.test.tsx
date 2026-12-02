@@ -16,6 +16,8 @@ import { useStore } from '../state/store';
 import type { MachineState, MachineStatus } from '../lib/machine';
 import { t } from '../i18n';
 import { settle } from './fakeTerms';
+import { definePlugins } from '../plugins/registry';
+import type { PluginDef } from '../plugins/api';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -86,6 +88,54 @@ describe('PreviewPane binary transition', () => {
     await flush();
     expect(host.querySelector('.error')?.textContent).toBe(t('preview.binary'));
     expect(host.textContent).not.toContain('plain cached text');
+  });
+
+  // A text file shown again is shown at once and only asked whether it
+  // changed (If-None-Match: 304); a change the pane follows
+  // (PluginDef.followFile) loads it again.
+  it('asks whether a text shown again changed, and loads it again when it does', async () => {
+    let listener: ((s: { exists: boolean; size: number; mtime: number }) => void) | undefined;
+    definePlugins([
+      {
+        id: 'watcher',
+        title: 'watcher',
+        enableSetting: null,
+        followFile: ((_m: string, _p: string, l: typeof listener) => ((listener = l), () => {})) as PluginDef['followFile'],
+      } as unknown as PluginDef,
+    ]);
+    let file = { text: 'one', mtime: 1 };
+    const asked: Array<string | undefined> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const inm = (init?.headers as Record<string, string>)['If-None-Match'];
+        asked.push(inm);
+        const etag = `W/"${file.text.length.toString(16)}-${file.mtime.toString(16)}"`;
+        if (inm === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
+        return new Response(file.text, { status: 200, headers: { ETag: etag } });
+      }),
+    );
+    try {
+      const mount = async () => {
+        await act(async () => root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:p2', path: '/srv/notes.txt' })));
+        await flush();
+      };
+      await mount();
+      expect(host.textContent).toContain('one');
+      await act(async () => root.render(createElement('div')));
+      await mount();
+      expect(host.textContent).toContain('one');
+      expect(asked).toEqual([undefined, 'W/"3-1"']);
+      // The file changes: told (its first state, then the new one).
+      await act(async () => listener!({ exists: true, size: 3, mtime: 1 }));
+      file = { text: 'two!', mtime: 2 };
+      await act(async () => listener!({ exists: true, size: 4, mtime: 2 }));
+      await flush();
+      expect(host.textContent).toContain('two!');
+      expect(asked).toHaveLength(3);
+    } finally {
+      definePlugins([]);
+    }
   });
 });
 

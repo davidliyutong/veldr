@@ -9,7 +9,7 @@ import type { PluginView } from '../../term/layout';
 import { t } from '../../i18n';
 import { FilesPanel } from './FilesPanel';
 import { EditorPane } from './EditorPane';
-import { useFileGone } from './gone';
+import { followFile, useFileGone, watchMessage } from './gone';
 import { openFolder, revealEntries } from './ops';
 import { FileProperties } from './PropertiesDialog';
 import { ScratchPane } from './ScratchPane';
@@ -39,6 +39,10 @@ export const filesPlugin: PluginDef = {
   settings: { section: 'files' },
   // The previews' titles too, with the editors' checks (gone.ts).
   useFileGone: goneNote,
+  // What the previews show, followed as the editors' files are (gone.ts).
+  followFile: (m, path, listener) => followFile(m, path, listener),
+  // The hub's watches of the files the page follows (gone.ts).
+  onMessage: watchMessage,
   // A link to a folder expands it in the tree instead of an editor.
   openFolder,
   panels: [{ id: 'files', title: 'files.title', icon: Files, component: FilesPanel, command: 'view.panel.files' }],

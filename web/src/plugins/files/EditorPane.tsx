@@ -36,7 +36,7 @@ import {
   WrapText,
 } from 'lucide-react';
 import { plainFailure } from '../../lib/api';
-import { FileCode, fileUrl } from '../../lib/files';
+import { FileCode, fileUrl, versionOf } from '../../lib/files';
 import { canDownload, startDownload } from '../../download';
 import { APP_SLUG } from '../../brand';
 import { loadPref, savePref, useStore } from '../../state/store';
@@ -56,7 +56,7 @@ import { CursorStatus } from './CursorStatus';
 import { copyText, keepEditor, loadRevealable, openEditor, reveal, revealEntries } from './ops';
 import { lineChanges, quickDiff, type LineChange } from './quickDiff';
 import { useDecorationVersion } from './decorations';
-import { noteFile } from './gone';
+import { followFile, isPushed, noteFile } from './gone';
 import { startPolling } from './poller';
 import { parentOf } from './tree';
 import {
@@ -203,13 +203,7 @@ export function applyText(monaco: Monaco, model: TextModel, text: string, edit: 
   model.pushStackElement();
 }
 
-/** The version in a file response's ETag (W/"<size hex>-<mtime hex>",
- * backend/features/files serve.ts; the mtime of a file changed before 1970
- * is below 0, "-" before its digits). */
-export function versionOf(etag: string | null): Version | undefined {
-  const m = /^W\/"([0-9a-f]+)-(-?[0-9a-f]+)"$/i.exec(etag ?? '');
-  return m ? { size: parseInt(m[1], 16), mtime: parseInt(m[2], 16) } : undefined;
-}
+export { versionOf } from '../../lib/files';
 
 /** What the editor found in a file of machine m: text to edit, none there
  * yet, or why it shows a note instead. A file that is not text, or too large
@@ -1183,19 +1177,28 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     }
   }, [m, path, machineStatus]);
 
-  // A change on disk: polled only while this pane is visible on screen (hidden
-  // kept tabs pause polling and revalidate once when shown again).
+  // A change on disk, followed only while this pane is visible on screen
+  // (hidden kept tabs revalidate once when shown again): told by the hub's
+  // watch of the file once it settled (gone.ts followFile), which then
+  // takes the place of the pane's own polling; polled where the hub does
+  // not watch it (a node of an earlier release, a network file system).
   useEffect(() => {
     if (!paneShown || !isTextReady) return;
     let live = true;
+    const unfollow = followFile(m, path, (s) => {
+      const v = version.current;
+      const same = v ? s.exists && s.size === v.size && s.mtime === v.mtime : !s.exists;
+      if (live && !same) void checkDisk().catch(() => {});
+    });
     const stop = startPolling(CHECK_MS, async () => {
-      if (live) await checkDisk();
+      if (live && !isPushed(m, path)) await checkDisk();
     });
     return () => {
       live = false;
       stop();
+      unfollow();
     };
-  }, [paneShown, isTextReady, checkDisk]);
+  }, [paneShown, isTextReady, checkDisk, m, path]);
 
   const changed = useQuickDiff(m, path, ed, isTextReady && showEditor, editorTick);
   const openChanges = quickDiff()?.openChanges;

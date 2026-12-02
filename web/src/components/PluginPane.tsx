@@ -104,18 +104,26 @@ export function ViewTitle(p: TitleProps & { view: L.PluginView }) {
   );
 }
 
-/** The plugin that is on and says whether files are gone
- * (PluginDef.useFileGone), re-rendered when plugins are turned on or off.
- * Triggers loading the lazy files plugin when a preview pane mounts before
- * the Files panel or an editor has loaded it. */
-function useFileGoneSource(): PluginDef | undefined {
+/** The plugin that is on with what has looks for (PluginDef.useFileGone,
+ * followFile), re-rendered when plugins are turned on or off. Triggers
+ * loading the lazy files plugin when a preview pane mounts before the Files
+ * panel or an editor has loaded it. */
+function useFileSource(has: (p: PluginDef) => boolean): PluginDef | undefined {
   const active = useActivePlugins();
-  const source = active.find((x) => x.useFileGone);
+  const source = active.find(has);
   const pendingFiles = !source && active.some((x) => x.id === 'files' && isPluginPending('files'));
   useEffect(() => {
     if (pendingFiles) void ensurePluginLoaded('files').catch((err) => console.warn('plugin files: failed to load', err));
   }, [pendingFiles]);
   return source;
+}
+
+const useFileGoneSource = () => useFileSource((x) => !!x.useFileGone);
+
+/** How the app's panes follow a file they show: the followFile of the
+ * plugin that is on with one (the file explorer's); undefined with none. */
+export function useFollowFile(): PluginDef['followFile'] {
+  return useFileSource((x) => !!x.followFile)?.followFile;
 }
 
 /** The title of an app's pane that shows a file of machine m (a preview)

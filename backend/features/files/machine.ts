@@ -12,11 +12,11 @@ import { rm, stat as statAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
 import { Pending } from '#shared/lib/wait.ts';
-import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { ChunkReader, MAX_HEADER_LINE, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { refusal } from '#machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream } from '#machine/feature.ts';
 import { renameNoReplace } from '#machine/sys/fs.ts';
-import { MAX_UPLOAD, MAX_WRITE, filesProtocol, type Entry, type FindResult, type Result, type Usage } from './protocol.ts';
+import { MAX_UPLOAD, MAX_WRITE, filesProtocol, watchCommand, type Entry, type FindResult, type Result, type Usage } from './protocol.ts';
 import { Guard, codeOf, errCode, holds, within } from './machine/guard.ts';
 import { Revealer, revealCommand } from './machine/reveal.ts';
 import {
@@ -38,6 +38,7 @@ import { findFiles, type FindOptions } from './machine/find.ts';
 import { trash } from './machine/trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './machine/tree.ts';
 import { measure, type UsageOptions } from './machine/usage.ts';
+import { DirWatches, WatchSession, type DirWatchesOptions } from './machine/watch.ts';
 
 const { basename, dirname, extname, join } = posix;
 
@@ -76,7 +77,13 @@ export interface FilesOptions {
   maxMeasuring?: number;
   /** Override files.usage implementation (tests). */
   measure?: (o: UsageOptions) => Promise<Usage>;
+  /** How files.watch watches directories (tests). */
+  watch?: DirWatchesOptions;
 }
+
+/** Bounds the event lines a watch stream holds while the hub does not
+ * read them: past it the stream ends (the hub opens it again). */
+export const MAX_WATCH_BACKLOG = 1024;
 
 /** Bounds concurrent walks (files.find, files.usage) on one machine node. */
 class FindGate {
@@ -153,6 +160,8 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const usageGate = new FindGate(o.maxMeasuring ?? 2, 'folder measurement', 'folder measurements');
     const runMeasure = o.measure ?? measure;
     const guardOf = (ctx: ActionContext) => new Guard({ home: ctx.home, base: ctx.base, expand: ctx.expand });
+    // Shared by every watch stream of the agent (machine/watch.ts).
+    const dirWatches = new DirWatches(o.watch);
 
     /** Runs f on every path: the paths it made, and the codes of those it
      * failed on. One path that fails alone fails the action. */
@@ -207,6 +216,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
 
     return {
       housekeep: (now) => pruneStaged(env.base, now, o.stagingRetentionMs ?? STAGING_RETENTION_MS),
+      close: () => dirWatches.close(),
       actions: {
         stat: (p, ctx) => stater.stat(p.paths, (x) => ctx.expand(x), ctx.signal),
 
@@ -389,6 +399,45 @@ export const filesMachine = (o: FilesOptions = {}) =>
             return answer(s, saveErr(err));
           }
           return answer(s, { paths: [e.path], entry: e });
+        },
+
+        watch: async (_p, ctx, s) => {
+          // The reply, then command lines from the hub and event lines to
+          // it until either side closes the stream; nothing the stream
+          // watched outlives it.
+          await s.reply();
+          let backlog = 0;
+          let chain = Promise.resolve();
+          const stop = () => void s.stream.destroy();
+          const session = new WatchSession({
+            dirs: dirWatches,
+            expand: (x) => ctx.expand(x),
+            stat: async (x) => (await stater.stat([x], (y) => ctx.expand(y), ctx.signal))[0],
+            send: (ev) => {
+              if (++backlog > MAX_WATCH_BACKLOG) return stop();
+              chain = chain
+                .then(() => writeLine(s.stream, ev))
+                .then(
+                  () => void backlog--,
+                  () => void stop(),
+                );
+            },
+          });
+          ctx.signal.addEventListener('abort', stop, { once: true });
+          try {
+            for (;;) {
+              const raw = JSON.parse(await s.reader.line(MAX_HEADER_LINE)) as unknown;
+              const cmd = watchCommand.safeParse(raw);
+              if (!cmd.success) break;
+              for (const x of cmd.data.remove ?? []) session.remove(x);
+              for (const x of cmd.data.add ?? []) void session.add(x);
+            }
+          } catch {
+            // The stream ended, or the hub wrote what is no command.
+          } finally {
+            ctx.signal.removeEventListener('abort', stop);
+            session.close();
+          }
         },
 
         reveal: async (p, ctx) => {

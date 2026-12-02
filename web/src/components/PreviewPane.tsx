@@ -21,7 +21,9 @@ import { Code } from '../highlight/Code';
 import { languageOf } from '../highlight/languages';
 import { isMarkdownPath } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
-import { FileBack } from './PluginPane';
+import { FileBack, useFollowFile } from './PluginPane';
+import { PdfView } from './PdfView';
+import { useMedia } from '../lib/mediaCache';
 import { PathBar } from './PathBar';
 import { FileIcon } from '../fileIcons';
 import { join, normalizeDir } from '../lib/paths';
@@ -38,10 +40,16 @@ export function dirname(p: string) {
 /** Whether a path is shown by MediaView (an image, video, audio or PDF). */
 export const isMediaPath = (path: string) => mediaExt.test(path);
 
-/** An image, video, audio file or PDF of a machine, as large as fits. A
- * video's box is the body's from its first frame (.preview-video), its
- * picture inside: the sizes the element reports while a slow machine sends
- * it (300×150, then the picture's) move nothing. */
+/** An image, video, audio file or PDF of a machine, as large as fits.
+ * Images and PDFs come from the media cache (lib/mediaCache.ts), shown at
+ * once when the pane is shown again and read again when their file
+ * changes (the pane follows it while shown, PluginDef.followFile); a PDF is
+ * drawn by pdf.js (PdfView), which keeps the reader's place when it does.
+ * Video and audio stream from the file's URL, loaded again when it
+ * changes. A video's box is the body's from its first frame
+ * (.preview-video), its picture inside: the sizes the element reports
+ * while a slow machine sends it (300×150, then the picture's) move
+ * nothing. */
 export function MediaView({ m, path, shown = true }: { m: string; path: string; shown?: boolean }) {
   const [videoError, setVideoError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -49,6 +57,9 @@ export function MediaView({ m, path, shown = true }: { m: string; path: string; 
   const audioRef = useRef<HTMLAudioElement>(null);
   const machineStatus = useStore((s) => s.machines[m]?.status);
   const prevMachine = useRef({ m, status: machineStatus });
+  const follow = useFollowFile();
+  const media = useMedia(m, path, { shown, reload: reloadKey, follow });
+  const streamed = videoExt.test(path) || audioExt.test(path);
   useEffect(() => setVideoError(false), [path, reloadKey]);
   useEffect(() => {
     const prev = prevMachine.current;
@@ -64,10 +75,31 @@ export function MediaView({ m, path, shown = true }: { m: string; path: string; 
       audioRef.current?.pause();
     }
   }, [shown]);
+  // A video or audio file written again while shown is loaded again.
+  useEffect(() => {
+    if (!streamed || !shown || !follow) return;
+    let seen: string | undefined;
+    return follow(m, path, (s) => {
+      if (!s.exists) return;
+      const v = `${s.size}-${s.mtime}`;
+      if (seen !== undefined && seen !== v) setReloadKey((n) => n + 1);
+      seen = v;
+    });
+  }, [m, path, streamed, shown, follow]);
   const url = fileUrl(m, path);
+  const failed = media?.status === 'error' && <div className="error pad">{media.error}</div>;
   return (
     <>
-      {imageExt.test(path) && <img key={reloadKey} src={url} alt={path} />}
+      {imageExt.test(path) &&
+        media &&
+        (failed ||
+          (media.status === 'loading' ? (
+            <div className="pad muted">{t('preview.loading')}</div>
+          ) : media.status === 'direct' ? (
+            <img src={`${url}&v=${encodeURIComponent(media.version ?? '')}`} alt={path} />
+          ) : (
+            <img src={media.url} alt={path} />
+          )))}
       {videoExt.test(path) &&
         (videoError ? (
           <div className="pad muted">{t('preview.videoUnsupported')}</div>
@@ -86,18 +118,34 @@ export function MediaView({ m, path, shown = true }: { m: string; path: string; 
           />
         ))}
       {audioExt.test(path) && <audio key={reloadKey} ref={audioRef} src={url} controls autoPlay={shown} />}
-      {/\.pdf$/i.test(path) && <iframe key={reloadKey} className="pdf-frame" src={url} title={path} />}
+      {/\.pdf$/i.test(path) &&
+        media &&
+        (failed || (
+          <PdfView
+            blob={media.status === 'ready' ? media.blob : undefined}
+            url={media.status === 'direct' ? url : undefined}
+            version={media.version}
+            title={path}
+          />
+        ))}
     </>
   );
 }
 
 /** The text or directory entries previews showed last, by machine and path
- * (at most KEPT_SHOWN): a preview shown again while its file is gone (a tab
- * switch draws it afresh) keeps showing them, as an editor keeps a deleted
+ * (at most KEPT_SHOWN), with the ETag the text was read with: a preview
+ * shown again (a tab switch draws it afresh) shows them at once and asks
+ * whether the file changed (If-None-Match: 304 keeps them), and one shown
+ * while its file is gone keeps showing them, as an editor keeps a deleted
  * file's text, rather than an error. */
-const shownLast = new Map<string, { text?: string; dirEntries?: RemoteStat[] }>();
+interface Shown {
+  text?: string;
+  etag?: string;
+  dirEntries?: RemoteStat[];
+}
+const shownLast = new Map<string, Shown>();
 const KEPT_SHOWN = 32;
-function keepShown(key: string, shown: { text?: string; dirEntries?: RemoteStat[] }) {
+function keepShown(key: string, shown: Shown) {
   shownLast.delete(key);
   shownLast.set(key, shown);
   for (const k of shownLast.keys()) {
@@ -150,6 +198,20 @@ export function PreviewPane({
 
   useEffect(() => registerPane(m, pane, { focus: () => containerRef.current?.focus() }), [m, pane]);
 
+  // A text file or directory shown is followed (PluginDef.followFile; media
+  // follow their own, MediaView): changed and settled, it is read again
+  // (a directory: what it holds changed).
+  const follow = useFollowFile();
+  useEffect(() => {
+    if (isMedia || !shown || !follow) return;
+    let seen: string | undefined;
+    return follow(m, path, (s) => {
+      const v = s.exists ? `${s.size}:${s.mtime}:${s.rev ?? ''}` : 'gone';
+      if (seen !== undefined && seen !== v && s.exists) setLoads((n) => n + 1);
+      seen = v;
+    });
+  }, [m, path, isMedia, shown, follow]);
+
   useEffect(() => {
     if (!shown) return;
     const ac = new AbortController();
@@ -165,7 +227,11 @@ export function PreviewPane({
       // list as a directory when the hub reports 400 is a directory.
       if (!isMedia) {
         try {
-          const r = await request(url, { headers: { Range: 'bytes=0-2097151' }, signal: ac.signal });
+          const headers: Record<string, string> = { Range: 'bytes=0-2097151' };
+          if (last?.text !== undefined && last.etag) headers['If-None-Match'] = last.etag;
+          const r = await request(url, { headers, cache: 'no-store', signal: ac.signal });
+          // Not changed since it was shown.
+          if (r.status === 304) return;
           if (!r.ok && plainFailure(r).code === FileCode.IsDir) {
             const d = await listDir(m, path, ac.signal);
             if (ac.signal.aborted) return;
@@ -195,7 +261,7 @@ export function PreviewPane({
           const next = new TextDecoder().decode(buf);
           setDirEntries(undefined);
           setText(next);
-          keepShown(key, { text: next });
+          keepShown(key, { text: next, etag: r.headers.get('ETag') ?? undefined });
         } catch (e) {
           if (!ac.signal.aborted) setError(errorText(e));
         }

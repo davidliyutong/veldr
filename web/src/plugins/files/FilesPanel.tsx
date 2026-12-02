@@ -40,6 +40,7 @@ import {
   navRows,
   parentOf,
   poll,
+  followDirs,
   refresh,
   revealVisiblePath,
   rowIds,
@@ -241,6 +242,9 @@ export function FilesPanel() {
   // are checked for changes, one poll at a time. Refresh immediately when
   // the shown machine returns from offline/reboot/disable.
   useEffect(() => startPolling(POLL_MS, poll), []);
+  // The hub's watches of the shown directories tell their changes sooner,
+  // and spare their polls (tree.ts followDirs).
+  useEffect(() => followDirs(), []);
   const prevMachine = useRef({ m, status: machineStatus });
   useEffect(() => {
     const prev = prevMachine.current;

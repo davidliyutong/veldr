@@ -16,6 +16,7 @@ import { settingValue, useSettings } from '../../settings';
 import { selectAll, selectOnly, selectRange, selectToggle, type NavRow } from '../../components/tree/selection';
 import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
 import { explorerRefreshed } from './decorations';
+import { followFile, isPushed } from './gone';
 
 /** A directory's listing; error is why the last listing failed (the
  * entries listed before are kept), failures how many failed in a row. */
@@ -756,6 +757,49 @@ export async function loadDir(path: string, mtime?: number) {
   }
 }
 
+/** Follows the shown directories (gone.ts followFile): what changes in one
+ * the hub watches lists it again once it settled, and poll leaves it out.
+ * Returns what stops following them all. */
+export function followDirs(): () => void {
+  const following = new Map<string, () => void>();
+  let m: string | undefined;
+  const sync = () => {
+    const s = useTree.getState();
+    const want = new Set(s.m ? polledDirs(s) : []);
+    if (s.m !== m) {
+      for (const off of following.values()) off();
+      following.clear();
+      m = s.m;
+    }
+    for (const [p, off] of following) {
+      if (want.has(p)) continue;
+      off();
+      following.delete(p);
+    }
+    if (!m) return;
+    const tm = m;
+    for (const p of want) {
+      if (following.has(p)) continue;
+      let seen: string | undefined;
+      following.set(
+        p,
+        followFile(tm, p, (st) => {
+          const v = st.exists ? `${st.size}:${st.mtime}:${st.rev ?? ''}` : 'gone';
+          if (seen !== undefined && seen !== v && st.exists && useTree.getState().m === tm) void loadDir(p, st.mtime);
+          seen = v;
+        }),
+      );
+    }
+  };
+  sync();
+  const unsubscribe = useTree.subscribe(sync);
+  return () => {
+    unsubscribe();
+    for (const off of following.values()) off();
+    following.clear();
+  };
+}
+
 /** Lists the directories again whose entries a change touched. */
 export function reloadDirs(paths: Iterable<string>) {
   const s = useTree.getState();
@@ -843,10 +887,12 @@ export function polledDirs(s: Pick<TreeState, 'root' | 'expanded' | 'dirs' | 'hi
  * older than the time). A directory gone is dropped; one whose state is
  * not known (a mount that does not answer) stays as it is. A failed stat
  * rejects (the poller waits longer); it ends when the listings it started
- * do. */
+ * do. Directories the hub watches for the page (followDirs) are left to
+ * their watch, after the first check. */
 export async function poll() {
   const s = useTree.getState();
-  const paths = polledDirs(s);
+  const m = s.m;
+  const paths = polledDirs(s).filter((p) => !m || !(p in s.mtimes) || !isPushed(m, p));
   if (!s.m || !paths.length) return;
   const gen = generation;
   const entries: Entry[] = await filesApi.stat(s.m, paths);

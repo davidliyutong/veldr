@@ -83,8 +83,62 @@ function bundledLicenses(): Plugin {
           `\n## AI service marks (Lobe Icons, @lobehub/icons-static-svg 1.102.0, MIT)\n\n${read('./src/assets/ai-logos/LICENSE')}\n` +
           `\n## Third-party notices of monaco-editor\n\n${read('./node_modules/monaco-editor/ThirdPartyNotices.txt')}\n` +
           `\n## Third-party notices of the code grammars (tm-grammars ${grammarsVersion()}, through Shiki)\n\n${read('./node_modules/tm-grammars/NOTICE')}\n` +
-          `\n## Excalidraw bundled fonts (@excalidraw/excalidraw, OFL-1.1 / MIT)\n\nExcalifont, Virgil, Cascadia Code, Assistant, Comic Shanns, Liberation Sans, Lilita One, Nunito, and Xiaolai font subsets bundled from @excalidraw/excalidraw for offline whiteboard rendering.\n`;
+          `\n## Excalidraw bundled fonts (@excalidraw/excalidraw, OFL-1.1 / MIT)\n\nExcalifont, Virgil, Cascadia Code, Assistant, Comic Shanns, Liberation Sans, Lilita One, Nunito, and Xiaolai font subsets bundled from @excalidraw/excalidraw for offline whiteboard rendering.\n` +
+          pdfjsLicenses(read);
       },
+    },
+  };
+}
+
+// pdf.js (src/pdf/pdfjs.ts) fetches data while it reads a PDF: CMaps for
+// CJK fonts, the 14 standard fonts, WebAssembly image decoders and an ICC
+// profile. They are served from the UI's own origin under
+// assets/pdfjs/ (PDFJS_ASSETS), copied from pdfjs-dist into the build and
+// served by Vite in development; the scripting sandbox's QuickJS is left
+// out (the UI runs no PDF scripts). Their licenses go to licenses.md.
+const PDFJS_DIRS = ['cmaps', 'standard_fonts', 'wasm', 'iccs'] as const;
+const pdfjsRoot = () => resolve(fileURLToPath(new URL('./node_modules/pdfjs-dist', import.meta.url)));
+const pdfjsShipped = (name: string) => !/^LICENSE/.test(name) && !/^quickjs/.test(name);
+
+function pdfjsLicenses(read: (path: string) => string): string {
+  const version = (JSON.parse(read('./node_modules/pdfjs-dist/package.json')) as { version: string }).version;
+  let out = `\n## Data files of pdf.js (pdfjs-dist ${version}): CMaps, standard fonts, WebAssembly decoders, ICC profile\n`;
+  for (const dir of PDFJS_DIRS) {
+    for (const name of readdirSync(join(pdfjsRoot(), dir)).sort()) {
+      if (!/^LICENSE/.test(name) || /QUICKJS/.test(name)) continue;
+      out += `\n### ${dir}/${name}\n\n${read(`./node_modules/pdfjs-dist/${dir}/${name}`)}\n`;
+    }
+  }
+  return out;
+}
+
+function pdfjsAssets(): Plugin {
+  const urlPrefix = '/assets/pdfjs/';
+  return {
+    name: 'pdfjs-assets',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url?.split('?')[0] ?? '';
+        if (!rawUrl.startsWith(urlPrefix)) return next();
+        const [dir, name, ...rest] = rawUrl.slice(urlPrefix.length).split('/');
+        if (rest.length || !name || !(PDFJS_DIRS as readonly string[]).includes(dir) || !pdfjsShipped(name) || !/^[\w.-]+$/.test(name))
+          return next();
+        try {
+          const data = readFileSync(join(pdfjsRoot(), dir, name));
+          res.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream');
+          res.end(data);
+        } catch {
+          next();
+        }
+      });
+    },
+    generateBundle() {
+      for (const dir of PDFJS_DIRS) {
+        for (const name of readdirSync(join(pdfjsRoot(), dir)).sort()) {
+          if (!pdfjsShipped(name)) continue;
+          this.emitFile({ type: 'asset', fileName: `assets/pdfjs/${dir}/${name}`, source: readFileSync(join(pdfjsRoot(), dir, name)) });
+        }
+      }
     },
   };
 }
@@ -298,6 +352,7 @@ export default defineConfig({
     bundledLicenses(),
     excalidrawAssets(),
     excalidrawPatches(),
+    pdfjsAssets(),
     katexWoff2(),
     monacoWithoutMaps(),
     preloadWasm(),

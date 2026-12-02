@@ -175,7 +175,10 @@ export function createHub(o: HubOptions): Hub {
   // The pages' event channel (pages.ts).
   http.app.get('/ws', (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-    return c.env.upgrade((ch) => pages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who }), { compress: true });
+    const caller = new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass);
+    return c.env.upgrade((ch) => pages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who, caller }), {
+      compress: true,
+    });
   });
 
   o.machines.setStreamHandler((m, conn, h) => {

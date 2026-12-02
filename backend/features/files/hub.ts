@@ -52,6 +52,9 @@ import {
 } from './protocol.ts';
 import { FILE_CSP, TransferFail, attachment, failCode, serveFile, serveFileDirect } from './serve.ts';
 import { excludeProblem, settings } from './settings.ts';
+import { FileWatches, WatchUnsupported, type WatchMessage, type Watcher } from './watch.ts';
+import { atLeast } from '#kernel/access/index.ts';
+import type { Page } from '#kernel/pages.ts';
 
 /** How long a stat or a listing may take (a machine that does not answer). */
 const STAT_MS = 20_000;
@@ -445,6 +448,61 @@ export const filesFeature = (o: FilesOptions = {}) =>
     setup(ctx) {
       const api = ctx.machineApi;
       const platform = o.platform ?? process.platform;
+
+      // The paths pages follow (watch.ts): what the machines' nodes tell of
+      // them goes to the pages that follow each, checked as a stat of them
+      // would be (the page's level on the machine for the explorer, the
+      // hub's own files) when they ask and whenever something is sent.
+      const watches = new FileWatches({
+        ready: (id) => ctx.machines.get(id)?.ready ?? false,
+        open: async (id, signal) => {
+          const m = ctx.machines.get(id);
+          if (!m) throw new Error('unknown machine');
+          try {
+            return (await open(m, filesProtocol, 'watch', {}, { signal })).conn;
+          } catch (e) {
+            // A node of an earlier release does not know the action.
+            if (e instanceof Fail && e.code === 'bad_params' && e.message.includes('unknown action')) throw new WatchUnsupported(e.message);
+            throw e;
+          }
+        },
+      });
+      const watchers = new WeakMap<Page, Watcher>();
+      const watcherOf = (p: Page): Watcher => {
+        let w = watchers.get(p);
+        if (!w)
+          watchers.set(
+            p,
+            (w = {
+              send: (m: string, data: WatchMessage) => p.send({ t: 'plugin', plugin: 'files', m, data }),
+              may: (m: string, path?: string) => {
+                const machine = ctx.machines.get(m);
+                if (!machine || !p.caller || !ctx.enabledFor(p.client)) return false;
+                const level = p.caller.machineLevel(m, 'files', 'files');
+                if (!level || !atLeast(level, 'view')) return false;
+                return (
+                  path === undefined ||
+                  !isLocalHubPathDenied({ machine, level, action: HubFileAction.Read, paths: [path], settingsPath: ctx.settings.path })
+                );
+              },
+            }),
+          );
+        return w;
+      };
+      ctx.pages.on('files.watch', (p, msg) => {
+        if (typeof msg.m !== 'string' || !Array.isArray(msg.paths)) return;
+        watches.set(watcherOf(p), msg.m, msg.paths);
+      });
+      ctx.pages.onOpen((p) => () => {
+        const w = watchers.get(p);
+        if (w) watches.drop(w);
+      });
+      ctx.machines.subscribe({ state: (st) => watches.machineChanged(st.id) });
+      ctx.onForget((m) => watches.forget(m));
+      ctx.service('watches', async (signal) => {
+        await new Promise((r) => signal.addEventListener('abort', r, { once: true }));
+        watches.close();
+      });
 
       // The state of paths (1 to MAX_STAT), which the explorer polls for the
       // directories it shows. A POST for the length of its paths (more than

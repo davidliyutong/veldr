@@ -43,6 +43,7 @@
 - **程序窗口**：远端 Linux 机器上程序打开的窗口（matplotlib、MuJoCo、Isaac Sim）会在独立的应用窗口里显示；有 GPU 时用 GPU 绘制，画面变化时以视频传输。
 兼容的 GUI helper 支持双向文本剪贴板同步和中文输入法。
 - **快速查看**：在终端里 ⌘/Ctrl+点击或右键路径，即可在旁边分屏预览图片、视频、音频、PDF、代码（约 125 种语言）或 Markdown（包括 Mermaid 图表）；文件夹则在文件资源管理器的树中展开。
+  预览会跟随文件变化：LaTeX 或 Typst 重新编译写出的 PDF、重新生成的图表，写完后自动重新显示，PDF 停留在你正在读的那一页；再次显示的预览直接取自缓存，不再从机器上重新读取（[06](docs/features/06-quick-look-and-files.md)）。
 - **每个终端里都有 `veldr`**：应用在任何机器上启动的终端，`PATH` 里最先找到的就是 `veldr`。
   像 VS Code 的 `code FILE` 一样，`veldr open FILE`（或直接 `veldr FILE`，相对于 shell 的当前目录，`-g FILE:LINE` 指定位置）会在你的窗口的编辑器中打开文件，文件夹则在文件资源管理器中展开（[49](docs/features/49-terminal-command.md)）。
 - **公式**：鼠标停在 agent 输出的 LaTeX 公式上，即可看到排版后的公式并复制源码。

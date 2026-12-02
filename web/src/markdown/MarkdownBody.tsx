@@ -42,6 +42,7 @@ import { renderMath } from '../terminal/mathRender';
 import { openWebLink } from '../terminal/openLink';
 import { t, type MessageKey } from '../i18n';
 import { imageSource, isSafeResolvedImage, parseImageDimension, relativePath, safeLink, type MarkdownBase } from './links';
+import { MachineImage } from '../components/MachineImage';
 import { CodeBlock } from './CodeBlock';
 import { displayMath } from './math';
 import { ID_PREFIX } from './sanitize';
@@ -407,6 +408,12 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
   const rawAlign = (rest as { align?: unknown }).align;
   const rawSource = typeof src === 'string' ? (resolveImage ? resolveImage(src, base) : imageSource(src, base)) : undefined;
   const source = rawSource !== undefined && (!resolveImage || isSafeResolvedImage(rawSource)) ? rawSource : undefined;
+  // An image beside the text's file: from the media cache, followed while
+  // drawn (MachineImage).
+  const own =
+    source !== undefined && !resolveImage && base && typeof src === 'string' && !/^(?:blob|data):/i.test(src.trim())
+      ? relativePath(src, base.dir)
+      : undefined;
   if (source !== undefined) {
     const w = parseImageDimension(width);
     const h = parseImageDimension(height);
@@ -417,6 +424,19 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
       if (w.pct) style.width = w.pct;
       if (h.pct) style.height = h.pct;
     }
+    if (base && own !== undefined)
+      return (
+        <MachineImage
+          m={base.m}
+          path={own}
+          alt={alt ?? ''}
+          title={title}
+          width={w.attr}
+          height={h.attr}
+          style={style}
+          data-align={safeAlign}
+        />
+      );
     return (
       <img src={source} alt={alt ?? ''} title={title} width={w.attr} height={h.attr} style={style} data-align={safeAlign} loading="lazy" />
     );

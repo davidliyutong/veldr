@@ -255,6 +255,16 @@ export interface ViewStatusDef {
   openTarget?(target: Extract<NotificationTarget, { kind: 'chat' }>): void | Promise<void>;
 }
 
+/** A followed file's state (PluginDef.followFile): there or not, its size
+ * and modification time (Unix ms), and for a directory the hub watches the
+ * changes it saw inside it. */
+export interface FollowedState {
+  exists: boolean;
+  size: number;
+  mtime: number;
+  rev?: number;
+}
+
 export interface PluginDef {
   /** As the hub's plugin (backend/kernel/feature.ts): lower-case letters and digits. */
   id: string;
@@ -297,6 +307,13 @@ export interface PluginDef {
    * what the first plugin that is on with one says (the file explorer's);
    * with none on, nothing is marked. */
   useFileGone?(m: string, path: string): string | undefined;
+  /** Follows a file of machine m for a pane that shows it (a preview of an
+   * image, a PDF, a video): listener hears its state (there or not, size
+   * and modification time) once known and each time it changed and
+   * settled, until the returned function is called. The app's panes use
+   * the first plugin that is on with one (the file explorer's); with none
+   * on, they follow nothing. */
+  followFile?(m: string, path: string, listener: (s: FollowedState) => void): () => void;
   /** A path of machine m that a text named (a link in a pane): when it is
    * a folder, the plugin shows it (the file explorer expands it in its
    * tree) and resolves true; false when it is no folder or its state is

@@ -24,7 +24,7 @@ import { Fail } from '#shared/lib/fail.ts';
 import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { discard } from '#shared/lib/log.ts';
-import { ChunkWriter, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { ChunkWriter, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { call, open } from '#kernel/agent.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
@@ -873,4 +873,36 @@ describe('reveal', () => {
     },
     30_000,
   );
+});
+
+describe('watch', () => {
+  // Through the wire as the hub drives it: command lines in, the paths'
+  // states out; closing the stream ends what it watched.
+  test('paths added are told, a change is told, the stream’s end closes the watches', async () => {
+    const live = new Map<string, (name: string | null) => void>();
+    const f = await files({
+      watch: {
+        platform: 'darwin',
+        throttleMs: 0,
+        watch: (dir, onEvent) => {
+          live.set(dir, onEvent);
+          return { close: () => live.delete(dir) };
+        },
+      },
+    });
+    const { conn } = await open(machineOf(f.r.session), filesProtocol, 'watch', {});
+    const p = join(f.home, 'paper.pdf');
+    write(p, '%PDF-1');
+    await writeLine(conn.stream, { add: [p, '~/missing.png'] });
+    const first = [await readLine<Entry>(conn.reader), await readLine<Entry>(conn.reader)];
+    expect(first).toEqual(expect.arrayContaining([loaded(p), { path: '~/missing.png', exists: false, size: 0, mtime: 0 }]));
+    write(p, '%PDF-1.7 longer');
+    live.get(f.home)!('paper.pdf');
+    expect(await readLine<Entry>(conn.reader)).toEqual(loaded(p));
+    await writeLine(conn.stream, { remove: ['~/missing.png'] });
+    expect(live.size).toBe(1);
+    conn.reader.release();
+    closeStream(conn.stream);
+    await until(() => live.size === 0, 'the watches closed');
+  });
 });

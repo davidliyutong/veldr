@@ -7,7 +7,7 @@
 // stopping a turn, read-only), the empty state, the list's earlier items,
 // and events of shapes no parser makes.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, createElement, createRef, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
@@ -216,6 +216,19 @@ describe('the conversation view’s messages', () => {
   });
 
   it('uses unified compact Markdown in Agent Native View: hides HTML comments, renders safe HTML & alerts, resolves relative links/images, and strips XSS', async () => {
+    // The image beside the transcript's directory is read through the media
+    // cache (MachineImage).
+    const asked: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        asked.push(input);
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { ETag: 'W/"3-1"' } });
+      }),
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
     const s = new FakeSource();
     const onOpenFile = vi.fn();
     s.emit(
@@ -260,7 +273,8 @@ describe('the conversation view’s messages', () => {
     expect(md.querySelector('mark')?.textContent).toBe('result');
     expect(md.querySelector('table td')?.textContent).toBe('Val');
     const img = md.querySelector('img')!;
-    expect(img.getAttribute('src')).toBe('/api/m/box/file?path=%2Fhome%2Fu%2Fproj%2Fplot.png');
+    await vi.waitFor(() => expect(img.getAttribute('src')).toMatch(/^blob:/));
+    expect(asked[0]).toMatch(/^\/api\/m\/box\/file\?path=%2Fhome%2Fu%2Fproj%2Fplot\.png&/);
     expect(img.getAttribute('width')).toBe('240');
     expect(img.getAttribute('onerror')).toBeNull();
     const docLink = [...md.querySelectorAll('a')].find((a) => a.textContent === 'Open doc')!;

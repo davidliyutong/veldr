@@ -20,6 +20,21 @@ export function fileUrl(m: string, path: string): string {
   return `/api/m/${encodeURIComponent(m)}/file?${new URLSearchParams({ path })}`;
 }
 
+/** A file's size and modification time (Unix ms): its version, as the
+ * hub's ETag says it. */
+export interface FileVersion {
+  size: number;
+  mtime: number;
+}
+
+/** The version in a file response's ETag (W/"<size hex>-<mtime hex>",
+ * backend/features/files serve.ts; the mtime of a file changed before 1970
+ * is below 0, "-" before its digits). */
+export function versionOf(etag: string | null): FileVersion | undefined {
+  const m = /^W\/"([0-9a-f]+)-(-?[0-9a-f]+)"$/i.exec(etag ?? '');
+  return m ? { size: parseInt(m[1], 16), mtime: parseInt(m[2], 16) } : undefined;
+}
+
 /** The first n bytes of a file of machine m (fewer when it is shorter),
  * asked for as a range so that a large file is not sent whole and read no
  * further than n bytes should the answer hold more; undefined when the file

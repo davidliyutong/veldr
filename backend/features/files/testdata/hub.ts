@@ -5,7 +5,7 @@ import type { Channel } from '#kernel/channel.ts';
 import { isBreakable } from '#kernel/http/breakable.ts';
 import { abortable } from '#hosts/bun/abortable.ts';
 import type { Hub } from '#kernel/hub.ts';
-import { agentDialer, localSpec, running, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import { agentDialer, localSpec, running, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
 import type { Level } from '#kernel/access/index.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
@@ -27,7 +27,7 @@ export interface FilesHubOptions {
 }
 
 export interface FilesHub {
-  tc: TestHub;
+  tc: ReturnType<typeof testHub>;
   machines: Machines;
   dial: ReturnType<typeof agentDialer>;
   downloads: Downloads;

@@ -202,7 +202,8 @@ describe('the chat pane', () => {
       expect(q('.conv-agent img')).not.toBeNull();
     });
     const img = q<HTMLImageElement>('.conv-agent img')!;
-    expect(img.getAttribute('src')).toBe('/api/m/m/file?path=%2Fhome%2Fu%2Fproj%2Fchart.png');
+    // Read through the media cache (MachineImage): its object URL.
+    await vi.waitFor(() => expect(img.getAttribute('src')).toMatch(/^blob:/));
     expect(img.getAttribute('width')).toBe('180');
     expect(host.textContent).not.toContain('hidden');
     expect(q('.conv-agent script')).toBeNull();

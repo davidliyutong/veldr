@@ -54,6 +54,33 @@ const paths = z.array(z.string());
 /** A change of large trees (a copy, a removal) answers after its work. */
 const CHANGE_MS = 10 * 60_000;
 
+/** Bounds the paths one watch stream follows (the agent's limit). */
+export const MAX_WATCH = 256;
+/** Bounds the length of a watched path. */
+export const MAX_WATCH_PATH = 4096;
+
+/** A line the hub writes on a watch stream: paths to start and to stop
+ * following, as the clients name them (absolute, or ~ and relative to the
+ * home directory). */
+export const watchCommand = z.object({
+  add: z.array(z.string().min(1).max(MAX_WATCH_PATH)).max(MAX_WATCH).optional(),
+  remove: z.array(z.string().max(MAX_WATCH_PATH)).max(MAX_WATCH).optional(),
+});
+export type WatchCommand = z.infer<typeof watchCommand>;
+
+/** Why a path is not followed by a watch: the clients poll its stat
+ * instead. unsupported: no file watch for it (a network file system, a
+ * system without inotify watches left); limit: too many paths. */
+export const WatchError = { Unsupported: 'unsupported', Limit: 'limit' } as const;
+
+/** A line the agent writes on a watch stream: a path's state (as the stat
+ * action's) when it is added and each time it changes (appears, goes, or
+ * its size or modification time changes; for a directory, also when
+ * anything in it changes, which rev counts); with error, why it is not
+ * followed (WatchError). */
+export const watchEvent = entry.extend({ rev: z.number().optional() });
+export type WatchEvent = z.infer<typeof watchEvent>;
+
 export const findMatch = z.object({
   path: z.string(),
   rel: z.string(),
@@ -174,6 +201,13 @@ export const filesProtocol = defineProtocol('files', {
   /** Shows path in the system's file manager (the hub asks only for its
    * own machine, for a client on its host). */
   reveal: { params: z.object({ path }), result, timeoutMs: 30_000 },
+  /** Follows paths for the hub's clients (machine/watch.ts): after the
+   * reply the hub writes watchCommand lines and the agent writes watchEvent
+   * lines, a path's state once it is added and again whenever it changes,
+   * coalesced and throttled. Read-only, as the stat. Everything it watches
+   * ends when the stream closes. A node of an earlier release refuses the
+   * action (bad_params): the hub's clients poll the stat then. Streams. */
+  watch: { params: z.object({}), result: z.object({}), stream: true },
 });
 
 /** The actions that change paths and take their parameters as JSON. */
