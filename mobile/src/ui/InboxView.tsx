@@ -1,18 +1,30 @@
 import { useState } from 'react';
-import { Check, CheckCircle2, MessageSquare, Terminal as TerminalIcon, X } from 'lucide-react';
+import { Bell, BellOff, Check, CheckCircle2, MessageSquare, Terminal as TerminalIcon, X } from 'lucide-react';
 import { t } from '../i18n/index.ts';
+import type { LocalNotificationPermission } from '../push/localNotify.ts';
 import type { AttentionInboxItem } from '../state/mobileStore.ts';
 
 export interface InboxViewProps {
   readonly items: readonly AttentionInboxItem[];
   readonly connected: boolean;
-  readonly onOpenChat: (chatId: string) => void;
-  readonly onOpenTerminal: (terminal: string) => void;
+  readonly notificationPermission?: LocalNotificationPermission;
+  readonly onEnableNotifications?: () => void;
+  readonly onOpenChat: (chatId: string, machineId?: string) => void;
+  readonly onOpenTerminal: (terminal: string, machineId?: string) => void;
   readonly onMarkSeen: (id: string) => void;
   readonly onQuickApproval: (item: AttentionInboxItem, decision: 'approve' | 'deny') => void;
 }
 
-export function InboxView({ items, connected, onOpenChat, onOpenTerminal, onMarkSeen, onQuickApproval }: InboxViewProps) {
+export function InboxView({
+  items,
+  connected,
+  notificationPermission,
+  onEnableNotifications,
+  onOpenChat,
+  onOpenTerminal,
+  onMarkSeen,
+  onQuickApproval,
+}: InboxViewProps) {
   const [filter, setFilter] = useState<'all' | 'blocked' | 'done'>('all');
 
   const visible = items.filter((item) => {
@@ -38,24 +50,47 @@ export function InboxView({ items, connected, onOpenChat, onOpenTerminal, onMark
         </div>
       </div>
 
+      {notificationPermission === 'default' && onEnableNotifications && (
+        <div className="notify-prompt-bar">
+          <div className="notify-prompt-text">
+            <Bell size={14} />
+            <span>{t('inbox.notifyPrompt')}</span>
+          </div>
+          <button type="button" className="btn sm primary" onClick={onEnableNotifications}>
+            {t('inbox.notifyEnable')}
+          </button>
+        </div>
+      )}
+      {notificationPermission === 'denied' && (
+        <div className="card-subtitle notify-denied-note">
+          <BellOff size={12} />
+          <span>{t('push.denied')}</span>
+        </div>
+      )}
+
       {visible.length === 0 ? (
         <div className="empty-state">{t('inbox.empty')}</div>
       ) : (
         visible.map((item) => {
           const urgent = !item.seen && (item.kind === 'blocked' || item.kind === 'approval');
+          const isChat = Boolean(item.chatId);
           return (
             <article key={item.id} className={`card ${urgent ? 'urgent' : ''}`}>
               <div className="card-head">
                 <div className="card-title">
                   <span className={`status-dot ${item.kind}`} />
                   <span>{item.displayAgent}</span>
+                  <span className="pill source-pill">
+                    {isChat ? <MessageSquare size={10} /> : <TerminalIcon size={10} />}
+                    {isChat ? t('workspaces.sourceChat') : t('workspaces.sourceTerminal')}
+                  </span>
                 </div>
                 <span className={`pill ${urgent ? 'danger' : item.kind === 'done' ? 'ok' : ''}`}>{t(`inbox.status.${item.kind}`)}</span>
               </div>
               <div className="card-subtitle">
                 {item.machineLabel} · {item.title}
               </div>
-              {item.body && <div className="card-body">{item.body}</div>}
+              {item.body && <div className="card-body mono">{item.body}</div>}
               <div className="btn-row">
                 {item.kind === 'approval' && item.approvalId && (
                   <>
@@ -70,18 +105,18 @@ export function InboxView({ items, connected, onOpenChat, onOpenTerminal, onMark
                   </>
                 )}
                 {item.chatId && (
-                  <button type="button" className="btn sm" onClick={() => onOpenChat(item.chatId!)}>
+                  <button type="button" className="btn sm primary" onClick={() => onOpenChat(item.chatId!, item.machineId)}>
                     <MessageSquare size={13} />
                     {t('inbox.openChat')}
                   </button>
                 )}
                 {item.terminal && (
-                  <button type="button" className="btn sm" onClick={() => onOpenTerminal(item.terminal!)}>
+                  <button type="button" className="btn sm primary" onClick={() => onOpenTerminal(item.terminal!, item.machineId)}>
                     <TerminalIcon size={13} />
                     {t('inbox.openTerminal')}
                   </button>
                 )}
-                {!item.seen && (
+                {!item.seen && item.kind === 'done' && (
                   <button type="button" className="btn sm" onClick={() => onMarkSeen(item.id)}>
                     <CheckCircle2 size={13} />
                     {t('inbox.markSeen')}

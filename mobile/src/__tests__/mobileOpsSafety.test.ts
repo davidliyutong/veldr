@@ -15,20 +15,26 @@ describe('Versioned Mobile v1 Operation Set Allowlist', () => {
   it('allows strictly v1 inbox, chat read/write/approval, and terminal subscribe/input ops', () => {
     expect(MOBILE_OP_SET_VERSION).toBe(1);
     const allowed = [
+      'machines.list',
       'inbox.list',
       'inbox.subscribe',
       'inbox.markSeen',
       'chat.list',
       'chat.read',
       'chat.subscribe',
+      'chat.unsubscribe',
       'chat.send',
       'chat.approve',
       'chat.deny',
+      'chat.answer',
+      'chat.cancel',
+      'terminal.layout',
       'terminal.list',
       'terminal.subscribe',
       'terminal.unsubscribe',
       'terminal.input',
       'terminal.resize',
+      'terminal.focus',
     ];
     for (const op of allowed) {
       expect(isAllowedMobileOp(op)).toBe(true);

@@ -10,6 +10,7 @@ export {
   type MobileAllowedOp,
   type MobileChatOp,
   type MobileInboxOp,
+  type MobileMachineOp,
   type MobileMutatingCategory,
   type MobileTerminalOp,
 } from './allowlist.ts';
@@ -38,4 +39,12 @@ export {
   type TrackedAction,
 } from './client.ts';
 
-export { HubOpError, HubOpsLink, LinkLostError, type HubOpsLinkOptions, type MobileOpEvent, type MobileOpLink } from './hubLink.ts';
+export {
+  HubOpError,
+  HubOpsLink,
+  LinkLostError,
+  type HubOpsLinkOptions,
+  type MobileOpEvent,
+  type MobileOpEventName,
+  type MobileOpLink,
+} from './hubLink.ts';

@@ -1,38 +1,62 @@
 // Versioned Mobile v1 Operation Set & strict allowlist (PLAN.md §8.4).
 //
 // Mobile v1 strictly permits ONLY:
+//   - Machine discovery (`machines.list`)
 //   - Attention Inbox (`inbox.*`)
-//   - Chat read/write & approvals (`chat.*`)
-//   - Terminal subscribe & input (`terminal.*`)
+//   - Chat read/write, approvals, questions & cancel (`chat.*`)
+//   - Terminal layout/list/subscribe/focus/input/resize (`terminal.*`)
 //
 // Explicitly FORBIDS files, vault, VS Code, GUI windows, port forwarding, and
 // generic HTTP forwarding (default-deny allowlist).
 
 export const MOBILE_OP_SET_VERSION = 1;
 
+export type MobileMachineOp = 'machines.list';
 export type MobileInboxOp = 'inbox.list' | 'inbox.subscribe' | 'inbox.markSeen';
-export type MobileChatOp = 'chat.list' | 'chat.read' | 'chat.subscribe' | 'chat.send' | 'chat.approve' | 'chat.deny';
-export type MobileTerminalOp = 'terminal.list' | 'terminal.subscribe' | 'terminal.unsubscribe' | 'terminal.input' | 'terminal.resize';
+export type MobileChatOp =
+  | 'chat.list'
+  | 'chat.read'
+  | 'chat.subscribe'
+  | 'chat.unsubscribe'
+  | 'chat.send'
+  | 'chat.approve'
+  | 'chat.deny'
+  | 'chat.answer'
+  | 'chat.cancel';
+export type MobileTerminalOp =
+  | 'terminal.layout'
+  | 'terminal.list'
+  | 'terminal.subscribe'
+  | 'terminal.unsubscribe'
+  | 'terminal.input'
+  | 'terminal.resize'
+  | 'terminal.focus';
 
-export type MobileAllowedOp = MobileInboxOp | MobileChatOp | MobileTerminalOp;
+export type MobileAllowedOp = MobileMachineOp | MobileInboxOp | MobileChatOp | MobileTerminalOp;
 
 export type MobileMutatingCategory = 'approval' | 'chat' | 'terminal';
 
 export const MOBILE_V1_ALLOWED_OPS: ReadonlySet<string> = new Set<MobileAllowedOp>([
+  'machines.list',
   'inbox.list',
   'inbox.subscribe',
   'inbox.markSeen',
   'chat.list',
   'chat.read',
   'chat.subscribe',
+  'chat.unsubscribe',
   'chat.send',
   'chat.approve',
   'chat.deny',
+  'chat.answer',
+  'chat.cancel',
+  'terminal.layout',
   'terminal.list',
   'terminal.subscribe',
   'terminal.unsubscribe',
   'terminal.input',
   'terminal.resize',
+  'terminal.focus',
 ]);
 
 /** Explicitly named restricted feature domains blocked on mobile v1. */
@@ -108,6 +132,7 @@ export function mutatingCategoryOf(op: MobileAllowedOp): MobileMutatingCategory 
   switch (op) {
     case 'chat.approve':
     case 'chat.deny':
+    case 'chat.answer':
       return 'approval';
     case 'chat.send':
       return 'chat';

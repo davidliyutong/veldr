@@ -96,6 +96,13 @@ export class MobileActionUncertainError extends Error {
   }
 }
 
+function inferUncertainOp(item: UncertainActionRecord): MobileAllowedOp {
+  if (item.kind === 'chat') return 'chat.send';
+  if (item.kind === 'terminal') return 'terminal.input';
+  if (typeof item.payload.questionId === 'string') return 'chat.answer';
+  return item.payload.decision === 'deny' ? 'chat.deny' : 'chat.approve';
+}
+
 export class MobileOpsClient {
   private readonly controlQueue: BoundedQueue<OutboundEntry>;
   private readonly terminalQueue: BoundedQueue<OutboundEntry>;
@@ -137,6 +144,7 @@ export class MobileOpsClient {
     if (opts?.initialUncertain) {
       for (const item of opts.initialUncertain) {
         this.uncertain.set(item.id, item);
+        this.uncertainMeta.set(item.id, { op: inferUncertainOp(item) });
       }
     }
   }
@@ -173,15 +181,7 @@ export class MobileOpsClient {
     this.uncertainMeta.clear();
     for (const item of items) {
       this.uncertain.set(item.id, item);
-      const op: MobileAllowedOp =
-        item.kind === 'chat'
-          ? 'chat.send'
-          : item.kind === 'terminal'
-            ? 'terminal.input'
-            : item.payload.decision === 'deny'
-              ? 'chat.deny'
-              : 'chat.approve';
-      this.uncertainMeta.set(item.id, { op });
+      this.uncertainMeta.set(item.id, { op: inferUncertainOp(item) });
     }
   }
 
@@ -238,7 +238,7 @@ export class MobileOpsClient {
       id,
       op,
       category,
-      targetId: meta?.targetId ?? String(params.chatId ?? params.terminal ?? params.approvalId ?? ''),
+      targetId: meta?.targetId ?? String(params.chatId ?? params.terminal ?? params.approvalId ?? params.questionId ?? ''),
       summary: meta?.summary ?? this.defaultSummary(op, params),
       params: { ...params },
       createdAt,
@@ -274,8 +274,16 @@ export class MobileOpsClient {
 
   // ---- Convenience typed v1 mobile operations ----
 
+  listMachines() {
+    return this.invoke('machines.list', {});
+  }
+
   listInbox(machineId?: string) {
     return this.invoke('inbox.list', machineId ? { machineId } : {});
+  }
+
+  subscribeInbox() {
+    return this.invoke('inbox.subscribe', {});
   }
 
   /** Marks the chat seen up to seq (the sequence number of its last event shown). */
@@ -283,8 +291,33 @@ export class MobileOpsClient {
     return this.invoke('inbox.markSeen', { machineId, chatId, seq }, { targetId: chatId });
   }
 
-  sendChatMessage(chatId: string, text: string, machineId: string) {
-    return this.invoke('chat.send', { machineId, chatId, text }, { targetId: chatId, summary: text.slice(0, 80) });
+  listChats(machineId: string) {
+    return this.invoke('chat.list', { machineId });
+  }
+
+  subscribeChat(machineId: string, chatId: string, opts?: { readonly from?: number; readonly tail?: number }) {
+    return this.invoke(
+      'chat.subscribe',
+      {
+        machineId,
+        chatId,
+        ...(opts?.from !== undefined ? { from: opts.from } : {}),
+        ...(opts?.tail !== undefined ? { tail: opts.tail } : {}),
+      },
+      { targetId: chatId },
+    );
+  }
+
+  unsubscribeChat(machineId: string, chatId: string) {
+    return this.invoke('chat.unsubscribe', { machineId, chatId }, { targetId: chatId });
+  }
+
+  sendChatMessage(chatId: string, text: string, machineId: string, clientId?: string) {
+    return this.invoke(
+      'chat.send',
+      { machineId, chatId, text, ...(clientId ? { clientId } : {}) },
+      { targetId: chatId, summary: text.slice(0, 80) },
+    );
   }
 
   submitApproval(input: {
@@ -292,12 +325,18 @@ export class MobileOpsClient {
     readonly chatId: string;
     readonly approvalId: string;
     readonly decision: 'approve' | 'deny';
+    readonly optionId?: string;
     readonly summary?: string;
   }) {
     const op: MobileAllowedOp = input.decision === 'approve' ? 'chat.approve' : 'chat.deny';
     return this.invoke(
       op,
-      { machineId: input.machineId, chatId: input.chatId, approvalId: input.approvalId },
+      {
+        machineId: input.machineId,
+        chatId: input.chatId,
+        approvalId: input.approvalId,
+        ...(input.optionId ? { optionId: input.optionId } : {}),
+      },
       {
         targetId: input.approvalId,
         summary: input.summary ?? `${input.decision}: ${input.approvalId}`,
@@ -305,12 +344,59 @@ export class MobileOpsClient {
     );
   }
 
+  answerQuestion(input: {
+    readonly machineId: string;
+    readonly chatId: string;
+    readonly questionId: string;
+    readonly answers?: Record<string, string[]>;
+    readonly cancelled?: boolean;
+    readonly summary?: string;
+  }) {
+    return this.invoke(
+      'chat.answer',
+      {
+        machineId: input.machineId,
+        chatId: input.chatId,
+        questionId: input.questionId,
+        ...(input.cancelled ? { cancelled: true } : { answers: input.answers ?? {} }),
+      },
+      {
+        targetId: input.questionId,
+        summary: input.summary ?? `answer: ${input.questionId}`,
+      },
+    );
+  }
+
+  cancelChat(machineId: string, chatId: string) {
+    return this.invoke('chat.cancel', { machineId, chatId }, { targetId: chatId });
+  }
+
+  getLayout(machineId: string) {
+    return this.invoke('terminal.layout', { machineId });
+  }
+
   listTerminals(machineId: string) {
     return this.invoke('terminal.list', { machineId });
   }
 
-  subscribeTerminal(machineId: string, terminal: string, size?: { readonly cols: number; readonly rows: number }) {
+  subscribeTerminal(
+    machineId: string,
+    terminal: string,
+    size?: { readonly cols: number; readonly rows: number; readonly history?: number },
+  ) {
     return this.invoke('terminal.subscribe', { machineId, terminal, ...(size ?? {}) }, { targetId: terminal });
+  }
+
+  unsubscribeTerminal(machineId: string, terminal: string) {
+    return this.invoke('terminal.unsubscribe', { machineId, terminal }, { targetId: terminal });
+  }
+
+  resizeTerminal(machineId: string, terminal: string, cols: number, rows: number) {
+    return this.invoke('terminal.resize', { machineId, terminal, cols, rows }, { targetId: terminal });
+  }
+
+  focusTerminal(machineId: string, terminal: string, focused = true) {
+    return this.invoke('terminal.focus', { machineId, terminal, focused }, { targetId: terminal });
   }
 
   sendTerminalInput(machineId: string, terminal: string, data: string) {
@@ -341,16 +427,7 @@ export class MobileOpsClient {
       throw new Error(`Uncertain action ${actionId} not found`);
     }
     const meta = this.uncertainMeta.get(actionId);
-    let op: MobileAllowedOp;
-    if (meta) {
-      op = meta.op;
-    } else if (rec.kind === 'chat') {
-      op = 'chat.send';
-    } else if (rec.kind === 'terminal') {
-      op = 'terminal.input';
-    } else {
-      op = rec.payload.decision === 'deny' ? 'chat.deny' : 'chat.approve';
-    }
+    const op = meta ? meta.op : inferUncertainOp(rec);
 
     this.uncertain.delete(actionId);
     this.uncertainMeta.delete(actionId);
@@ -432,7 +509,7 @@ export class MobileOpsClient {
       summary: action.summary,
       payload: {
         ...action.params,
-        ...(cat === 'approval' ? { decision: action.op === 'chat.deny' ? 'deny' : 'approve' } : {}),
+        ...(action.op === 'chat.approve' || action.op === 'chat.deny' ? { decision: action.op === 'chat.deny' ? 'deny' : 'approve' } : {}),
       },
       sentAt,
       disconnectedAt,
@@ -486,6 +563,9 @@ export class MobileOpsClient {
     if (op === 'terminal.input' && typeof params.data === 'string') return params.data.slice(0, 64);
     if ((op === 'chat.approve' || op === 'chat.deny') && typeof params.approvalId === 'string') {
       return `${op} (${params.approvalId})`;
+    }
+    if (op === 'chat.answer' && typeof params.questionId === 'string') {
+      return `${op} (${params.questionId})`;
     }
     return op;
   }

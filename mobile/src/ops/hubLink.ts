@@ -2,24 +2,28 @@
 // request or a message on one of the Hub's own routes, carried by the
 // phone's hublink session (`../transport/hublink.ts`, `../transport/bridge.ts`).
 // The Hub serves them as it serves the desktop, behind its guards, and the
-// paired device's class `mobile` admits only the attention, chat and terminal
-// operations (`backend/kernel/access`): a route outside them is refused
-// `device_class_denied` there, whatever the phone sends.
+// paired device's class `mobile` admits only the attention, chat, machine
+// discovery and terminal operations (`backend/kernel/access`): a route outside
+// them is refused `device_class_denied` there, whatever the phone sends.
 //
+//   machines.list        GET  /api/machines (read-only machine discovery)
 //   inbox.list           GET  /api/p/chat/states (the chats' states of every machine)
-//   inbox.subscribe      /ws: the chat states' messages, as inbox.update events
+//   inbox.subscribe      /ws: machines, chat states (inbox.update) and terminal agents (agent.update)
 //   inbox.markSeen       POST /api/m/{m}/p/chat/seen?chat=&seq=
 //   chat.list            GET  /api/m/{m}/p/chat/chats
 //   chat.read            GET  /api/m/{m}/p/chat/events?chat=&after=|before=&limit=
-//   chat.subscribe       /api/p/chat/ws attach: the chat's events, as chat.message
-//                        (the agent's text) and chat.approval (permissions) events
+//   chat.subscribe       /api/p/chat/ws attach: events as chat.event (plus chat.message / chat.approval)
+//   chat.unsubscribe     /api/p/chat/ws detach
 //   chat.send            /api/p/chat/ws command prompt
-//   chat.approve, .deny  /api/p/chat/ws command permission with the request's
-//                        allow or reject option
-//   terminal.list        /api/v1/term sub, call terminal.list
-//   terminal.subscribe   /api/v1/term attach: output as terminal.output events
+//   chat.approve, .deny  /api/p/chat/ws command permission with the chosen or matching allow/reject option
+//   chat.answer          /api/p/chat/ws command answer for a pending agent question
+//   chat.cancel          /api/p/chat/ws command cancel to stop an active turn
+//   terminal.layout      /api/v1/term sub, call doc.get { name: 'layout' }
+//   terminal.list        /api/v1/term sub, call terminal.list (also streams snapshot/event as terminal.update)
+//   terminal.subscribe   /api/v1/term attach: output as terminal.output, resize frames as terminal.resize
 //   terminal.input       /api/v1/term binary input frame of the attached stream
 //   terminal.resize      /api/v1/term resize
+//   terminal.focus       /api/v1/term focus (marks a finished terminal agent seen)
 //   terminal.unsubscribe /api/v1/term detach
 //
 // An operation either resolves with its result, or rejects with HubOpError
@@ -31,9 +35,21 @@ import { BridgeError, hubHost, hublinkChannel, hublinkRequest, type HublinkChann
 import type { MobileHublinkSession } from '../transport/hublink.ts';
 import { MOBILE_OP_SET_VERSION, type MobileAllowedOp } from './allowlist.ts';
 
+export type MobileOpEventName =
+  | 'machines.update'
+  | 'inbox.update'
+  | 'agent.update'
+  | 'chat.event'
+  | 'chat.message'
+  | 'chat.approval'
+  | 'terminal.update'
+  | 'terminal.output'
+  | 'terminal.resize'
+  | 'session.notice';
+
 export interface MobileOpEvent {
   readonly v: typeof MOBILE_OP_SET_VERSION;
-  readonly event: 'inbox.update' | 'chat.message' | 'chat.approval' | 'terminal.output' | 'session.notice';
+  readonly event: MobileOpEventName;
   readonly data: Record<string, unknown>;
 }
 
@@ -86,12 +102,22 @@ const DEFAULT_ANSWER_TIMEOUT_MS = 30_000;
 
 /** Binary frame kinds of the terminal protocol. */
 const FRAME_DATA = 0;
+const FRAME_RESIZE = 3;
+
+const LAYOUT_DOCUMENT = 'layout';
 
 type Params = Readonly<Record<string, unknown>>;
 
 function str(p: Params, key: string): string {
   const v = p[key];
   if (typeof v !== 'string' || v === '') throw new HubOpError('usage', `${key}: a non-empty string`);
+  return v;
+}
+
+function optStr(p: Params, key: string): string | undefined {
+  const v = p[key];
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v !== 'string') throw new HubOpError('usage', `${key}: a string`);
   return v;
 }
 
@@ -167,6 +193,8 @@ export class HubOpsLink implements MobileOpLink {
 
   private dispatch(op: MobileAllowedOp, p: Params): Promise<unknown> {
     switch (op) {
+      case 'machines.list':
+        return this.request('GET', '/api/machines');
       case 'inbox.list':
         return this.request('GET', '/api/p/chat/states');
       case 'inbox.subscribe':
@@ -189,13 +217,21 @@ export class HubOpsLink implements MobileOpLink {
         );
       }
       case 'chat.subscribe':
-        return this.chatChannel().subscribe(str(p, 'machineId'), str(p, 'chatId'), optInt(p, 'from', 0, Number.MAX_SAFE_INTEGER) ?? 0);
+        return this.chatChannel().subscribe(
+          str(p, 'machineId'),
+          str(p, 'chatId'),
+          optInt(p, 'from', 0, Number.MAX_SAFE_INTEGER) ?? 0,
+          optInt(p, 'tail', 1, 1000),
+        );
+      case 'chat.unsubscribe':
+        return this.chatChannel().unsubscribe(str(p, 'machineId'), str(p, 'chatId'));
       case 'chat.send': {
         const text = str(p, 'text');
+        const clientId = optStr(p, 'clientId');
         return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), (id) => ({
           op: 'prompt',
           content: [{ type: 'text', text }],
-          clientId: id,
+          clientId: clientId ?? id,
         }));
       }
       case 'chat.approve':
@@ -203,8 +239,29 @@ export class HubOpsLink implements MobileOpLink {
         const m = str(p, 'machineId');
         const chat = str(p, 'chatId');
         const request = str(p, 'approvalId');
+        const explicitOptionId = optStr(p, 'optionId');
         const ch = this.chatChannel();
-        return ch.command(m, chat, () => ch.permissionAnswer(m, chat, request, op === 'chat.approve'));
+        return ch.command(m, chat, () => ch.permissionAnswer(m, chat, request, op === 'chat.approve', explicitOptionId));
+      }
+      case 'chat.answer': {
+        const m = str(p, 'machineId');
+        const chat = str(p, 'chatId');
+        const request = str(p, 'questionId');
+        const cancelled = p.cancelled === true;
+        const rawAnswers = p.answers;
+        if (!cancelled && (!rawAnswers || typeof rawAnswers !== 'object' || Array.isArray(rawAnswers))) {
+          throw new HubOpError('usage', 'answers: a map of question id to selected answers');
+        }
+        return this.chatChannel().command(m, chat, () =>
+          cancelled ? { op: 'answer', request, cancelled: true } : { op: 'answer', request, answers: rawAnswers },
+        );
+      }
+      case 'chat.cancel':
+        return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({ op: 'cancel' }));
+      case 'terminal.layout': {
+        const m = str(p, 'machineId');
+        const t = this.termChannel();
+        return t.ready(m).then(() => t.call(m, 'doc.get', { name: LAYOUT_DOCUMENT }));
       }
       case 'terminal.list': {
         const m = str(p, 'machineId');
@@ -217,6 +274,7 @@ export class HubOpsLink implements MobileOpLink {
           str(p, 'terminal'),
           optInt(p, 'cols', 1, 1000) ?? 80,
           optInt(p, 'rows', 1, 1000) ?? 24,
+          optInt(p, 'history', 0, 5000) ?? 500,
         );
       case 'terminal.input':
         return this.termChannel().input(str(p, 'machineId'), str(p, 'terminal'), str(p, 'data'));
@@ -226,6 +284,8 @@ export class HubOpsLink implements MobileOpLink {
         if (cols === undefined || rows === undefined) throw new HubOpError('usage', 'cols and rows');
         return this.termChannel().resize(str(p, 'machineId'), str(p, 'terminal'), cols, rows);
       }
+      case 'terminal.focus':
+        return this.termChannel().focus(str(p, 'machineId'), str(p, 'terminal'), p.focused !== false);
       case 'terminal.unsubscribe':
         return this.termChannel().detach(str(p, 'machineId'), str(p, 'terminal'));
     }
@@ -283,14 +343,26 @@ export class HubOpsLink implements MobileOpLink {
       '/ws',
       (data) => {
         if (typeof data !== 'string') return;
-        let m: { t?: unknown; plugin?: unknown; m?: unknown; data?: unknown };
+        let m: { t?: unknown; plugin?: unknown; m?: unknown; data?: unknown; list?: unknown; state?: unknown };
         try {
           m = JSON.parse(data) as typeof m;
         } catch {
           return;
         }
+        if (m.t === 'machines' && Array.isArray(m.list)) {
+          this.emit('machines.update', { full: true, list: m.list });
+          return;
+        }
+        if (m.t === 'machine' && m.state && typeof m.state === 'object') {
+          this.emit('machines.update', { full: false, state: m.state });
+          return;
+        }
         if (m.t === 'plugin' && m.plugin === 'chat' && m.data && typeof m.data === 'object') {
           this.emit('inbox.update', { machineId: m.m, ...(m.data as Record<string, unknown>) });
+          return;
+        }
+        if (m.t === 'agent' && typeof m.m === 'string' && m.data && typeof m.data === 'object') {
+          this.emit('agent.update', { machineId: m.m, ...(m.data as Record<string, unknown>) });
         }
       },
       () => {
@@ -316,7 +388,7 @@ export class HubOpsLink implements MobileOpLink {
     return this.chat;
   }
 
-  emit(event: MobileOpEvent['event'], data: Record<string, unknown>): void {
+  emit(event: MobileOpEventName, data: Record<string, unknown>): void {
     const ev: MobileOpEvent = { v: MOBILE_OP_SET_VERSION, event, data };
     for (const fn of [...this.eventFns]) fn(ev);
   }
@@ -436,23 +508,29 @@ class TermChannel extends JsonChannel {
     return this.ask({ t: 'call', m, method, params });
   }
 
-  attach(m: string, terminal: string, cols: number, rows: number): Promise<unknown> {
+  attach(m: string, terminal: string, cols: number, rows: number, history: number): Promise<unknown> {
     const key = `${m}\u0000${terminal}`;
     const prev = this.byTerminal.get(key);
     if (prev) return prev.then((s) => ({ stream: s }));
+    let attachedCols = cols;
+    let attachedRows = rows;
     const attached = this.ready(m)
-      .then(() => this.ask({ t: 'attach', m, terminal, cols, rows }))
+      .then(() => this.ask({ t: 'attach', m, terminal, cols, rows, ...(history > 0 ? { history } : {}) }))
       .then((res) => {
-        const s = (res as { s?: unknown }).s;
+        const reply = res as { s?: unknown; cols?: unknown; rows?: unknown };
+        const s = reply.s;
         if (typeof s !== 'number') throw new HubOpError('protocol', 'attach answered without a stream');
+        if (typeof reply.cols === 'number' && reply.cols > 0) attachedCols = reply.cols;
+        if (typeof reply.rows === 'number' && reply.rows > 0) attachedRows = reply.rows;
         this.streams.set(s, { machine: m, terminal, decoder: new TextDecoder() });
+        void this.send(JSON.stringify({ t: 'focus', s, focused: true })).catch(() => {});
         return s;
       });
     this.byTerminal.set(key, attached);
     attached.catch(() => {
       if (this.byTerminal.get(key) === attached) this.byTerminal.delete(key);
     });
-    return attached.then((s) => ({ stream: s }));
+    return attached.then((s) => ({ stream: s, cols: attachedCols, rows: attachedRows }));
   }
 
   private stream(m: string, terminal: string): Promise<number> {
@@ -477,6 +555,10 @@ class TermChannel extends JsonChannel {
     return this.stream(m, terminal).then((s) => this.send(JSON.stringify({ t: 'resize', s, cols, rows })).then(() => ({})));
   }
 
+  focus(m: string, terminal: string, focused: boolean): Promise<unknown> {
+    return this.stream(m, terminal).then((s) => this.send(JSON.stringify({ t: 'focus', s, focused })).then(() => ({})));
+  }
+
   detach(m: string, terminal: string): Promise<unknown> {
     const key = `${m}\u0000${terminal}`;
     const s = this.byTerminal.get(key);
@@ -484,6 +566,7 @@ class TermChannel extends JsonChannel {
     this.byTerminal.delete(key);
     return s.then((id) => {
       this.streams.delete(id);
+      void this.send(JSON.stringify({ t: 'focus', s: id, focused: false })).catch(() => {});
       return this.send(JSON.stringify({ t: 'detach', s: id })).then(() => ({}));
     });
   }
@@ -503,14 +586,22 @@ class TermChannel extends JsonChannel {
       case 'backend': {
         const id = typeof m.m === 'string' ? m.m : '';
         const entry = this.machines.get(id);
-        if (!entry) return;
-        entry.state = typeof m.state === 'string' ? m.state : '';
-        entry.code = typeof m.code === 'string' ? m.code : '';
-        if (entry.state === 'ready' || entry.state === 'error') {
-          for (const w of [...entry.waiters])
-            settle(w, (x) => (entry.state === 'ready' ? x.resolve() : x.reject(new HubOpError(entry.code || 'unavailable'))));
-          entry.waiters.clear();
+        if (entry) {
+          entry.state = typeof m.state === 'string' ? m.state : '';
+          entry.code = typeof m.code === 'string' ? m.code : '';
+          if (entry.state === 'ready' || entry.state === 'error') {
+            for (const w of [...entry.waiters])
+              settle(w, (x) => (entry.state === 'ready' ? x.resolve() : x.reject(new HubOpError(entry.code || 'unavailable'))));
+            entry.waiters.clear();
+          }
         }
+        if (id) this.link.emit('terminal.update', { machineId: id, msg: m });
+        return;
+      }
+      case 'snapshot':
+      case 'event': {
+        const id = typeof m.m === 'string' ? m.m : '';
+        if (id) this.link.emit('terminal.update', { machineId: id, msg: m });
         return;
       }
       case 'res':
@@ -547,10 +638,19 @@ class TermChannel extends JsonChannel {
    * acknowledged, so the terminal core goes on sending. */
   private output(f: Uint8Array): void {
     if (f.byteLength < 5) return;
-    const s = new DataView(f.buffer, f.byteOffset, f.byteLength).getUint32(0, true);
+    const view = new DataView(f.buffer, f.byteOffset, f.byteLength);
+    const s = view.getUint32(0, true);
     const st = this.streams.get(s);
-    if (!st || f[4] !== FRAME_DATA) return;
+    if (!st) return;
+    const kind = f[4];
     const payload = f.subarray(5);
+    if (kind === FRAME_RESIZE && payload.byteLength === 4) {
+      const cols = payload[0]! | (payload[1]! << 8);
+      const rows = payload[2]! | (payload[3]! << 8);
+      this.link.emit('terminal.resize', { machineId: st.machine, terminal: st.terminal, cols, rows });
+      return;
+    }
+    if (kind !== FRAME_DATA) return;
     const chunk = st.decoder.decode(payload, { stream: true });
     if (payload.byteLength > 0) void this.send(JSON.stringify({ t: 'ack', s, n: payload.byteLength })).catch(() => {});
     if (chunk) this.link.emit('terminal.output', { machineId: st.machine, terminal: st.terminal, chunk });
@@ -571,6 +671,7 @@ class TermChannel extends JsonChannel {
 
 interface PermissionOption {
   readonly optionId: string;
+  readonly name?: string;
   readonly kind: string;
 }
 
@@ -594,7 +695,7 @@ class ChatChannel extends JsonChannel {
     return `${prefix}${++this.next}`;
   }
 
-  subscribe(machine: string, chat: string, from: number): Promise<unknown> {
+  subscribe(machine: string, chat: string, from: number, tail?: number): Promise<unknown> {
     const key = `${machine}\u0000${chat}`;
     const prev = this.subs.get(key);
     if (prev) return prev.attached;
@@ -613,7 +714,9 @@ class ChatChannel extends JsonChannel {
       if (this.subs.get(key)?.sub === sub) this.subs.delete(key);
       this.bySub.delete(sub);
     });
-    this.send(JSON.stringify({ op: 'attach', sub, m: machine, chat, from })).catch((e: Error) => {
+    const msg: Record<string, unknown> = { op: 'attach', sub, m: machine, chat, from };
+    if (tail !== undefined && from === 0) msg.tail = tail;
+    this.send(JSON.stringify(msg)).catch((e: Error) => {
       const w = this.attaching.get(sub);
       this.attaching.delete(sub);
       settle(w, (x) => x.reject(e));
@@ -621,10 +724,30 @@ class ChatChannel extends JsonChannel {
     return attached;
   }
 
-  /** The permission command answering request: its allow option, or its
-   * reject option (none: the permission is cancelled). */
-  permissionAnswer(machine: string, chat: string, request: string, allow: boolean): Record<string, unknown> {
+  unsubscribe(machine: string, chat: string): Promise<unknown> {
+    const key = `${machine}\u0000${chat}`;
+    const prev = this.subs.get(key);
+    if (!prev) return Promise.resolve({});
+    this.subs.delete(key);
+    this.bySub.delete(prev.sub);
+    const w = this.attaching.get(prev.sub);
+    if (w) {
+      this.attaching.delete(prev.sub);
+      settle(w, (x) => x.reject(new HubOpError('detached', 'unsubscribed')));
+    }
+    return this.send(JSON.stringify({ op: 'detach', sub: prev.sub }))
+      .then(() => ({}))
+      .catch(() => ({}));
+  }
+
+  /** The permission command answering request: an explicit optionId if given,
+   * else its allow option, or its reject option (none: the permission is cancelled). */
+  permissionAnswer(machine: string, chat: string, request: string, allow: boolean, explicitOptionId?: string): Record<string, unknown> {
     const opts = this.options.get(`${machine}\u0000${chat}\u0000${request}`) ?? [];
+    if (explicitOptionId) {
+      const matched = opts.find((o) => o.optionId === explicitOptionId);
+      if (matched || opts.length === 0) return { op: 'permission', request, option: explicitOptionId };
+    }
     const pick = (kinds: string[]) => kinds.map((k) => opts.find((o) => o.kind === k)).find((o) => o !== undefined);
     const chosen = allow ? pick(['allow_once', 'allow_always']) : pick(['reject_once', 'reject_always']);
     if (chosen) return { op: 'permission', request, option: chosen.optionId };
@@ -668,7 +791,15 @@ class ChatChannel extends JsonChannel {
       case 'attached': {
         const w = this.attaching.get(sub);
         this.attaching.delete(sub);
-        settle(w, (x) => x.resolve({ chat: m.chat ?? null, first: m.first ?? 0 }));
+        settle(w, (x) =>
+          x.resolve({
+            chat: m.chat ?? null,
+            first: m.first ?? 0,
+            ...(typeof m.replayFrom === 'number' ? { replayFrom: m.replayFrom } : {}),
+            ...(typeof m.replayTo === 'number' ? { replayTo: m.replayTo } : {}),
+            ...(m.hasLater === true ? { hasLater: true } : {}),
+          }),
+        );
         return;
       }
       case 'event': {
@@ -709,35 +840,45 @@ class ChatChannel extends JsonChannel {
 
   private event(machine: string, chat: string, ev: Record<string, unknown>): void {
     const id = typeof ev.id === 'string' ? ev.id : '';
-    switch (ev.t) {
-      case 'permission': {
-        const opts = Array.isArray(ev.options)
-          ? (ev.options as unknown[]).filter(
-              (o): o is PermissionOption =>
-                !!o && typeof (o as PermissionOption).optionId === 'string' && typeof (o as PermissionOption).kind === 'string',
-            )
-          : [];
-        this.options.set(`${machine}\u0000${chat}\u0000${id}`, opts);
-        this.link.emit('chat.approval', {
+    // Keep options map up-to-date before notifying listeners so approve/deny works immediately.
+    if (ev.t === 'permission') {
+      const opts = Array.isArray(ev.options)
+        ? (ev.options as unknown[]).filter(
+            (o): o is PermissionOption =>
+              !!o && typeof (o as PermissionOption).optionId === 'string' && typeof (o as PermissionOption).kind === 'string',
+          )
+        : [];
+      this.options.set(`${machine}\u0000${chat}\u0000${id}`, opts);
+      this.link.emit('chat.event', { machineId: machine, chatId: chat, ev });
+      this.link.emit('chat.approval', {
+        machineId: machine,
+        chatId: chat,
+        approvalId: id,
+        kind: ev.kind,
+        toolCall: ev.toolCall,
+        options: opts,
+      });
+      return;
+    }
+    if (ev.t === 'permission_done') {
+      this.options.delete(`${machine}\u0000${chat}\u0000${id}`);
+      this.link.emit('chat.event', { machineId: machine, chatId: chat, ev });
+      this.link.emit('chat.approval', { machineId: machine, chatId: chat, approvalId: id, done: true, outcome: ev.outcome });
+      return;
+    }
+    this.link.emit('chat.event', { machineId: machine, chatId: chat, ev });
+    if (ev.t === 'update') {
+      const u = ev.update as { sessionUpdate?: unknown; content?: { type?: unknown; text?: unknown } } | undefined;
+      if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
+        this.link.emit('chat.message', {
           machineId: machine,
           chatId: chat,
-          approvalId: id,
-          kind: ev.kind,
-          toolCall: ev.toolCall,
-          options: opts,
+          role: 'agent',
+          text: u.content.text,
+          item: ev.item,
+          live: ev.live === true,
+          seq: typeof ev.seq === 'number' ? ev.seq : undefined,
         });
-        return;
-      }
-      case 'permission_done':
-        this.options.delete(`${machine}\u0000${chat}\u0000${id}`);
-        this.link.emit('chat.approval', { machineId: machine, chatId: chat, approvalId: id, done: true, outcome: ev.outcome });
-        return;
-      case 'update': {
-        const u = ev.update as { sessionUpdate?: unknown; content?: { type?: unknown; text?: unknown } } | undefined;
-        if (u?.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && typeof u.content.text === 'string') {
-          this.link.emit('chat.message', { machineId: machine, chatId: chat, role: 'agent', text: u.content.text, item: ev.item });
-        }
-        return;
       }
     }
   }
