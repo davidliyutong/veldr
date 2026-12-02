@@ -176,6 +176,30 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
 
   let closed = false;
   let allLanesReady = false;
+  let offerSentOnWire = false;
+  let remoteDescSet = false;
+  let answerReceived = false;
+  const pendingLocalIce: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }> = [];
+  const pendingRemoteIce: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }> = [];
+  const localCandStats = { host: 0, srflx: 0, relay: 0 };
+  const remoteCandStats = { host: 0, srflx: 0, relay: 0 };
+  const hasTurn = iceServers.some((s) => Boolean(s.username && s.credential));
+
+  const countCandidateType = (cand: string, stats: { host: number; srflx: number; relay: number }) => {
+    const m = /\btyp\s+(host|srflx|relay)\b/i.exec(cand);
+    if (!m) return;
+    const kind = m[1]!.toLowerCase();
+    if (kind === 'host') stats.host++;
+    else if (kind === 'srflx') stats.srflx++;
+    else if (kind === 'relay') stats.relay++;
+  };
+
+  const formatDiag = (base: string): string => {
+    const iceState = pc.iceConnectionState ?? 'unknown';
+    const localSummary = `${localCandStats.host}h/${localCandStats.srflx}s/${localCandStats.relay}r`;
+    const remoteSummary = `${remoteCandStats.host}h/${remoteCandStats.srflx}s/${remoteCandStats.relay}r`;
+    return `${base} (ice=${iceState}, ans=${answerReceived ? 'yes' : 'no'}, turn=${hasTurn ? 'yes' : 'no'}, local=${localSummary}, remote=${remoteSummary})`;
+  };
   let leaseId: string | null = ticketRes.lease?.lease.id ?? null;
   const leaseToken: string | null = ticketRes.lease?.leaseToken ?? null;
   let leaseExpiresAt: number | null = ticketRes.lease?.lease.expiresAt ?? null;
@@ -386,21 +410,49 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     };
   }
 
-  pc.onicecandidate = (ev) => {
-    if (closed || !ev.candidate) return;
+  const emitLocalIce = (cand: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }) => {
     sendSignal({
       type: 'ice',
       sessionId,
+      candidate: cand.candidate,
+      sdpMid: cand.sdpMid,
+      sdpMLineIndex: cand.sdpMLineIndex,
+    });
+  };
+
+  const flushPendingLocalIce = () => {
+    for (const cand of pendingLocalIce.splice(0)) {
+      if (closed) break;
+      emitLocalIce(cand);
+    }
+  };
+
+  const applyRemoteIce = (cand: { candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }) => {
+    void pc.addIceCandidate(cand).catch(() => {
+      // Ignore stale trickle ICE candidates.
+    });
+  };
+
+  pc.onicecandidate = (ev) => {
+    if (closed || !ev.candidate || !ev.candidate.candidate) return;
+    countCandidateType(ev.candidate.candidate, localCandStats);
+    const cand = {
       candidate: ev.candidate.candidate,
       sdpMid: ev.candidate.sdpMid ?? null,
       sdpMLineIndex: ev.candidate.sdpMLineIndex ?? null,
-    });
+    };
+    if (!offerSentOnWire) {
+      if (pendingLocalIce.length < 128) pendingLocalIce.push(cand);
+      return;
+    }
+    emitLocalIce(cand);
   };
 
   pc.onconnectionstatechange = () => {
     const state = pc.connectionState;
     if (state === 'failed' || state === 'closed') {
-      tearDown(`rtc_connection_${state}`);
+      const reason = `rtc_connection_${state}`;
+      tearDown(!allLanesReady && state === 'failed' ? formatDiag(reason) : reason);
     }
   };
 
@@ -409,8 +461,12 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     sendSignal({ type: 'ice_restart', sessionId });
     const offer = await pc.createOffer({ iceRestart: true });
     if (!offer.sdp) throw new MobileTransportError('rtc_offer_failed', 'ICE restart offer missing SDP');
+    offerSentOnWire = false;
     await pc.setLocalDescription({ type: 'offer', sdp: offer.sdp });
+    if (closed) return;
     sendSignal({ type: 'offer', sessionId, sdp: offer.sdp });
+    offerSentOnWire = true;
+    flushPendingLocalIce();
   };
 
   const transport: BrowserWebRtcTransport = {
@@ -443,15 +499,18 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     },
   };
 
-  let offerSent = false;
+  let offerStarted = false;
   const sendInitialOffer = async () => {
-    if (offerSent || closed) return;
-    offerSent = true;
+    if (offerStarted || closed) return;
+    offerStarted = true;
     try {
       const offer = await pc.createOffer();
       if (!offer.sdp) throw new Error('Offer missing SDP');
       await pc.setLocalDescription({ type: 'offer', sdp: offer.sdp });
+      if (closed) return;
       sendSignal({ type: 'offer', sessionId, sdp: offer.sdp });
+      offerSentOnWire = true;
+      flushPendingLocalIce();
     } catch (err) {
       tearDown(`offer_failed:${err instanceof Error ? err.message : String(err)}`);
     }
@@ -481,22 +540,36 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     }
 
     if (msg.type === 'answer' && msg.sessionId === sessionId && typeof msg.sdp === 'string') {
-      void pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch((err) => {
-        tearDown(`set_remote_answer_failed:${err instanceof Error ? err.message : String(err)}`);
-      });
+      answerReceived = true;
+      void pc
+        .setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+        .then(() => {
+          if (closed) return;
+          remoteDescSet = true;
+          for (const cand of pendingRemoteIce.splice(0)) {
+            if (closed) break;
+            applyRemoteIce(cand);
+          }
+        })
+        .catch((err) => {
+          tearDown(`set_remote_answer_failed:${err instanceof Error ? err.message : String(err)}`);
+        });
       return;
     }
 
     if (msg.type === 'ice' && msg.sessionId === sessionId && typeof msg.candidate === 'string') {
-      void pc
-        .addIceCandidate({
-          candidate: msg.candidate,
-          sdpMid: typeof msg.sdpMid === 'string' ? msg.sdpMid : null,
-          sdpMLineIndex: typeof msg.sdpMLineIndex === 'number' ? msg.sdpMLineIndex : null,
-        })
-        .catch(() => {
-          // Ignore stale trickle ICE candidates.
-        });
+      if (!msg.candidate) return;
+      countCandidateType(msg.candidate, remoteCandStats);
+      const cand = {
+        candidate: msg.candidate,
+        sdpMid: typeof msg.sdpMid === 'string' ? msg.sdpMid : null,
+        sdpMLineIndex: typeof msg.sdpMLineIndex === 'number' ? msg.sdpMLineIndex : null,
+      };
+      if (!remoteDescSet) {
+        if (pendingRemoteIce.length < 128) pendingRemoteIce.push(cand);
+        return;
+      }
+      applyRemoteIce(cand);
       return;
     }
 
@@ -523,7 +596,7 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     rejectConnect = reject;
     if (connectTimeoutMs > 0) {
       connectTimer = setTimeout(() => {
-        if (!allLanesReady) tearDown('rtc_connect_timeout');
+        if (!allLanesReady) tearDown(formatDiag('rtc_connect_timeout'));
       }, connectTimeoutMs);
     }
   });

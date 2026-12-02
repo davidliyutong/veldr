@@ -19,11 +19,14 @@ export const MAX_TICKET_TTL_MS = 120_000;
 
 export const DEFAULT_TURN_TTL_SECONDS = 300;
 export const MAX_TURN_TTL_SECONDS = 600;
+export const DEFAULT_STUN_ONLY_TTL_SECONDS = 30;
 export const DEFAULT_CLOUDFLARE_STUN_URL = 'stun:stun.cloudflare.com:3478';
 
 const CF_TURN_API_ORIGIN = 'https://rtc.live.cloudflare.com';
 const CF_TURN_KEY_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const ICE_URI_SCHEME_RE = /^(?:stuns?|turns?):/i;
+/** Port 53 STUN/TURN UDP is frequently intercepted or blocked by DNS proxies and mobile carriers. */
+const BLOCKED_DNS_PORT_ICE_RE = /^[^?]+:53(?:\?|$)/i;
 const MAX_ICE_URLS = 16;
 
 interface TicketRow {
@@ -184,7 +187,7 @@ export async function generateCloudflareTurnCredentials(
     }
   }
 
-  const urls = normalizeIceUrls(collectedUrls);
+  const urls = normalizeIceUrls(collectedUrls).filter((u) => !BLOCKED_DNS_PORT_ICE_RE.test(u));
   if (urls.length === 0) {
     throw new CloudError(502, 'turn_provider_error', 'Cloudflare TURN API returned no usable ICE servers');
   }
@@ -219,6 +222,8 @@ async function resolveIceCredentials(
         ttlSeconds: input.ttlSeconds,
       });
     } catch (err) {
+      const code = err instanceof CloudError ? `${err.code} (${err.status}): ${err.message}` : String(err);
+      console.error(`[cloud] Cloudflare Realtime TURN credential fetch failed; falling back: ${code}`);
       // Fall back to coturn or STUN if Cloudflare Realtime TURN API is temporarily unavailable.
       if (!config.turnSharedSecret && stunOnly.length === 0 && input.throwIfEmpty) {
         throw err;
@@ -235,7 +240,7 @@ async function resolveIceCredentials(
   }
 
   if (stunOnly.length > 0) {
-    const ttlSeconds = clampTurnTtl(config, input.ttlSeconds);
+    const ttlSeconds = Math.min(clampTurnTtl(config, input.ttlSeconds), DEFAULT_STUN_ONLY_TTL_SECONDS);
     return {
       urls: stunOnly,
       username: '',

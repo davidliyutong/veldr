@@ -1700,8 +1700,12 @@ export class HubCloudConnector implements HubCloudActions {
         }
       });
 
-      // Attach ICE listener BEFORE setRemoteDescription / createAnswer so zero candidates are lost.
-      transport.onIceCandidate((cand) => {
+      // Attach ICE listener BEFORE setRemoteDescription / createAnswer so zero candidates are lost,
+      // and hold early candidates until the SDP answer has been sent on the wire so the remote peer
+      // never receives trickle ICE ahead of the answer.
+      let answerSent = false;
+      const pendingOutgoingIce: RtcIceCandidate[] = [];
+      const emitOutgoingIce = (cand: RtcIceCandidate) => {
         if (entry.closed || !cand.candidate) return;
         this.sendSignal({
           type: 'ice',
@@ -1711,6 +1715,14 @@ export class HubCloudConnector implements HubCloudActions {
           sdpMid: cand.sdpMid ?? null,
           sdpMLineIndex: cand.sdpMLineIndex ?? null,
         });
+      };
+      transport.onIceCandidate((cand) => {
+        if (entry.closed || !cand.candidate) return;
+        if (!answerSent) {
+          if (pendingOutgoingIce.length < MAX_PENDING_ICE) pendingOutgoingIce.push(cand);
+          return;
+        }
+        emitOutgoingIce(cand);
       });
 
       try {
@@ -1728,6 +1740,10 @@ export class HubCloudConnector implements HubCloudActions {
           sessionId,
           sdp: answer.sdp,
         });
+        answerSent = true;
+        for (const cand of pendingOutgoingIce.splice(0)) {
+          emitOutgoingIce(cand);
+        }
       } catch (e) {
         this.o.logger(`cloud rtc handshake (${fromPeerId}): ${(e as Error).message}`);
         this.closeRtcPeer(entry, 'sdp_failed');

@@ -495,4 +495,116 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
       }),
     ).toEqual([{ urls: ['stun:stun.cloudflare.com:3478'] }]);
   });
+
+  it('buffers local ICE until offer is sent and buffers remote ICE until setRemoteDescription(answer) resolves, with failure diagnostics', async () => {
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://api.example.test',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ticketId: 'tkt_ice',
+            ticket: 'one-time-ice-ticket',
+            hubId: 'hub_ice',
+            role: 'client',
+            deviceId: 'dev_ice',
+            expiresAt: Date.now() + 60_000,
+            turn: {
+              urls: ['stun:stun.cloudflare.com:3478', 'turn:turn.cloudflare.com:3478?transport=udp'],
+              username: 'u1',
+              credential: 'c1',
+              ttlSeconds: 300,
+              expiresAt: Date.now() + 300_000,
+            },
+          }),
+          { status: 201 },
+        ),
+    });
+
+    const mockWs = new MockWebSocket();
+    let resolveRemoteDesc!: () => void;
+    let pc!: MockPeerConnection;
+
+    const connectPromise = connectBrowserWebRtcTransport({
+      cloud,
+      hubId: 'hub_ice',
+      deviceId: 'dev_ice',
+      sessionId: 'rtc_order_test',
+      connectTimeoutMs: 5_000,
+      createWebSocket: () => mockWs,
+      createPeerConnection: (cfg) => {
+        pc = new MockPeerConnection(cfg);
+        pc.setLocalDescription = async () => {
+          // Simulate browser firing onicecandidate BEFORE setLocalDescription resolves & offer is sent!
+          pc.onicecandidate?.({
+            candidate: {
+              candidate: 'candidate:1 1 udp 2122252543 192.0.2.1 50000 typ host',
+              sdpMid: '0',
+              sdpMLineIndex: 0,
+            },
+          });
+          pc.onicecandidate?.({
+            candidate: {
+              candidate: 'candidate:2 1 udp 16777215 198.51.100.2 50001 typ relay raddr 0.0.0.0 rport 0',
+              sdpMid: '0',
+              sdpMLineIndex: 0,
+            },
+          });
+        };
+        pc.setRemoteDescription = async (desc) => {
+          pc.remoteDesc = desc;
+          await new Promise<void>((r) => {
+            resolveRemoteDesc = r;
+          });
+        };
+        return pc;
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    mockWs.open();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Verify `offer` was sent BEFORE any local `ice` frames!
+    const sentTypes = mockWs.sent.map((raw) => (JSON.parse(String(raw)) as { type: string }).type);
+    expect(sentTypes).toEqual(['offer', 'ice', 'ice']);
+
+    // Deliver remote ICE candidate BEFORE answer and another DURING pending setRemoteDescription(answer)
+    mockWs.deliver(
+      JSON.stringify({
+        type: 'ice',
+        sessionId: 'rtc_order_test',
+        candidate: 'candidate:10 1 udp 2122252543 203.0.113.5 60000 typ srflx',
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+      }),
+    );
+    mockWs.deliver(JSON.stringify({ type: 'answer', sessionId: 'rtc_order_test', sdp: 'v=0\r\ns=answer\r\n' }));
+    mockWs.deliver(
+      JSON.stringify({
+        type: 'ice',
+        sessionId: 'rtc_order_test',
+        candidate: 'candidate:11 1 udp 16777215 203.0.113.6 60001 typ relay',
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+      }),
+    );
+
+    // Neither remote candidate may be passed to pc.addIceCandidate before setRemoteDescription resolves!
+    expect(pc.remoteCandidates).toHaveLength(0);
+
+    resolveRemoteDesc();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Both buffered remote candidates MUST now have been flushed in order!
+    expect(pc.remoteCandidates).toHaveLength(2);
+
+    // Simulate ICE connection failure -> verify diagnostic summary surfaces cleanly
+    pc.iceConnectionState = 'failed';
+    pc.connectionState = 'failed';
+    pc.onconnectionstatechange?.({});
+
+    await expect(connectPromise).rejects.toThrow(
+      /rtc_connection_failed \(ice=failed, ans=yes, turn=yes, local=1h\/0s\/1r, remote=0h\/1s\/1r\)/,
+    );
+  });
 });

@@ -408,9 +408,13 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
         return new Response(
           JSON.stringify({
             iceServers: [
-              { urls: ['stun:stun.cloudflare.com:3478'] },
+              { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:53'] },
               {
-                urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:5349?transport=tcp'],
+                urls: [
+                  'turn:turn.cloudflare.com:3478?transport=udp',
+                  'turn:turn.cloudflare.com:53?transport=udp',
+                  'turns:turn.cloudflare.com:5349?transport=tcp',
+                ],
                 username: 'cf_user_1',
                 credential: 'cf_cred_1',
               },
