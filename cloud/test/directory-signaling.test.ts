@@ -286,6 +286,26 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
       deviceId: 'dev_mobile_1',
       reason: 'device_revoked',
     });
+    expect(hubConn.client.popJson()).toMatchObject({
+      type: 'revoked',
+      deviceId: 'dev_mobile_1',
+      reason: 'device_revoked',
+    });
+
+    // 5b. Even when a device has no active signaling WS (e.g. P2P WebRTC stayed open), Hub still receives `revoked`
+    const revokeNoWs = await wokenDO.fetch(
+      new Request('https://hub-signaling.internal/revoke-device', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'dev_mobile_p2p_only' }),
+      }),
+    );
+    expect(await revokeNoWs.json()).toMatchObject({ ok: true, revokedSockets: 0 });
+    expect(hubConn.client.popJson()).toMatchObject({
+      type: 'revoked',
+      deviceId: 'dev_mobile_p2p_only',
+      reason: 'device_revoked',
+    });
 
     // 6. Hub disconnect announces presence=false to remaining clients
     const client2 = await doHarness.connect({

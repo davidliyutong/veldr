@@ -83,7 +83,7 @@ export type OutboundSignalMessage =
       fromDeviceId: string | null;
       fromRole: SignalingRole;
     }
-  | { type: 'revoked'; reason: string }
+  | { type: 'revoked'; reason: string; deviceId?: string }
   | { type: 'error'; code: string; message: string };
 
 export interface SignalSocketSink {

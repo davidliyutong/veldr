@@ -267,6 +267,10 @@ export class HubSignalingDO {
       }
       count++;
     }
+    // Always notify the Hub even if the client's signaling WS already closed while P2P WebRTC stayed open.
+    if (hubSink) {
+      sendSignalJson(hubSink, { type: 'revoked', deviceId, reason: 'device_revoked' });
+    }
     return count;
   }
 

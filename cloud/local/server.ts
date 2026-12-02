@@ -228,6 +228,10 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
               });
             }
           }
+          // Always notify the Hub even if the client's signaling WS already closed while P2P WebRTC stayed open.
+          if (room.hub) {
+            sendSignalJson(room.hub, { type: 'revoked', deviceId, reason: 'device_revoked' });
+          }
         }
       },
       async revokeHub(hubId: string, reason = 'account_disabled') {
