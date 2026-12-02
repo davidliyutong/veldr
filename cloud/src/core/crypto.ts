@@ -1,7 +1,11 @@
+import { SESSION_TOKEN_PREFIX, SLUG } from '../brand';
 import type { SigningAlgorithm } from '../types';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
+
+/** PBKDF2 iterations: 100,000 is the maximum allowed by Cloudflare Workers WebCrypto. */
+export const PBKDF2_ITERATIONS = 100_000;
 
 /**
  * Copies a Uint8Array view into a plain ArrayBuffer-backed Uint8Array so
@@ -70,8 +74,28 @@ export function base64UrlDecode(str: string): Uint8Array<ArrayBuffer> {
   return base64Decode(padded);
 }
 
+const B62_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+/** Uniform random string using rejection sampling (no modulo bias). */
+export function randomString(length: number, alphabet = B62_ALPHABET): string {
+  const limit = 256 - (256 % alphabet.length);
+  let out = '';
+  while (out.length < length) {
+    for (const b of randomBytes(length * 2)) {
+      if (b < limit) out += alphabet[b % alphabet.length]!;
+      if (out.length === length) break;
+    }
+  }
+  return out;
+}
+
 export function randomToken(byteLength = 32): string {
   return base64UrlEncode(randomBytes(byteLength));
+}
+
+/** Opaque session token handed to clients; only its SHA-256 is stored in D1. */
+export function randomSessionToken(): string {
+  return `${SESSION_TOKEN_PREFIX}${randomString(36)}`;
 }
 
 export function randomId(prefix?: string): string {
@@ -79,35 +103,14 @@ export function randomId(prefix?: string): string {
   return prefix ? `${prefix}_${token}` : token;
 }
 
-/**
- * Generates an unbiased numeric OTP code of the requested digit count.
- */
-export function randomNumericCode(digits = 6): string {
-  const max = 10 ** digits;
-  const range = 0x100000000;
-  const limit = range - (range % max);
-  const buf = new Uint32Array(1);
-  while (true) {
-    crypto.getRandomValues(buf);
-    const val = buf[0]!;
-    if (val < limit) {
-      return String(val % max).padStart(digits, '0');
-    }
-  }
-}
-
-const USER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+// Unambiguous consonants for codes humans type (no vowels -> no accidental words).
+const USER_CODE_ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ';
 
 /**
  * Generates an unambiguous 8-character device verification code formatted XXXX-XXXX.
  */
 export function randomUserCode(): string {
-  const alphaLen = USER_CODE_ALPHABET.length; // 32 (exact power of 2 -> unbiased with & 31)
-  const raw = randomBytes(8);
-  let chars = '';
-  for (let i = 0; i < 8; i++) {
-    chars += USER_CODE_ALPHABET[raw[i]! % alphaLen]!;
-  }
+  const chars = randomString(8, USER_CODE_ALPHABET);
   return `${chars.slice(0, 4)}-${chars.slice(4)}`;
 }
 
@@ -161,6 +164,143 @@ export function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 export function timingSafeEqualString(a: string, b: string): boolean {
   return timingSafeEqualBytes(TEXT_ENCODER.encode(a), TEXT_ENCODER.encode(b));
+}
+
+// ---- Passwords: PBKDF2-SHA256 (100,000 iterations — Cloudflare Workers WebCrypto limit) ----
+
+async function derivePbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array<ArrayBuffer>> {
+  const key = await crypto.subtle.importKey('raw', toBuffer(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: toBuffer(salt), iterations }, key, 256);
+  return new Uint8Array(bits);
+}
+
+export async function hashPassword(password: string): Promise<string> {
+  const salt = randomBytes(16);
+  const hash = await derivePbkdf2(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${base64Encode(salt)}$${base64Encode(hash)}`;
+}
+
+// Dummy hash evaluated when a username does not exist to equalize login timing.
+const DUMMY_PASSWORD_HASH = 'pbkdf2$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+
+export async function verifyPassword(password: string, stored: string | null): Promise<boolean> {
+  if (!stored) {
+    await derivePbkdf2(password, new Uint8Array(16), PBKDF2_ITERATIONS);
+    return false;
+  }
+  const parts = stored.split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2') return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > 1_000_000) return false;
+  try {
+    const salt = base64Decode(parts[2]!);
+    const expected = base64Decode(parts[3]!);
+    const actual = await derivePbkdf2(password, salt, iterations);
+    return timingSafeEqualBytes(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyDummyPassword(password: string): Promise<void> {
+  await verifyPassword(password, DUMMY_PASSWORD_HASH);
+}
+
+// ---- Keys derived from APP_SECRET (domain-separated per purpose) ----
+
+const derivedKeyCache = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
+
+export function deriveAppKey(appSecret: string, purpose: 'enc' | 'jwt'): Promise<Uint8Array<ArrayBuffer>> {
+  const cacheKey = `${purpose}:${appSecret}`;
+  let existing = derivedKeyCache.get(cacheKey);
+  if (!existing) {
+    if (derivedKeyCache.size >= 64) derivedKeyCache.clear();
+    existing = sha256Bytes(`${SLUG}:${purpose}:${appSecret}`);
+    derivedKeyCache.set(cacheKey, existing);
+  }
+  return existing;
+}
+
+async function importAesKey(appSecret: string): Promise<CryptoKey> {
+  const raw = await deriveAppKey(appSecret, 'enc');
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+/**
+ * AES-256-GCM encryption at rest for sensitive secrets stored in D1
+ * (TOTP secrets, OIDC client_secret). Format: `v1.<iv_b64>.<ct_b64>`.
+ */
+export async function encryptSecret(appSecret: string, plaintext: string): Promise<string> {
+  const iv = randomBytes(12);
+  const key = await importAesKey(appSecret);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, toBuffer(plaintext));
+  return `v1.${base64Encode(iv)}.${base64Encode(new Uint8Array(ct))}`;
+}
+
+export async function decryptSecret(appSecret: string, ciphertext: string): Promise<string> {
+  const parts = ciphertext.split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') {
+    throw new Error('unknown_ciphertext_version');
+  }
+  const key = await importAesKey(appSecret);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64Decode(parts[1]!) }, key, base64Decode(parts[2]!));
+  return utf8Decode(new Uint8Array(pt));
+}
+
+// ---- Short-lived internal HS256 JWTs (e.g. OIDC state cookie) ----
+
+export interface InternalJwtPayload {
+  iat?: number;
+  exp?: number;
+  [key: string]: unknown;
+}
+
+export async function signHs256Jwt(
+  appSecret: string,
+  payload: Record<string, unknown>,
+  ttlSeconds: number,
+  nowMs = Date.now(),
+): Promise<string> {
+  const nowSec = Math.floor(nowMs / 1000);
+  const headerB64 = base64UrlEncode(utf8Encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const bodyB64 = base64UrlEncode(
+    utf8Encode(
+      JSON.stringify({
+        ...payload,
+        iat: nowSec,
+        exp: nowSec + ttlSeconds,
+      }),
+    ),
+  );
+  const signingInput = `${headerB64}.${bodyB64}`;
+  const key = await deriveAppKey(appSecret, 'jwt');
+  const sig = await hmacBytes(key, signingInput, 'SHA-256');
+  return `${signingInput}.${base64UrlEncode(sig)}`;
+}
+
+export async function verifyHs256Jwt<T extends InternalJwtPayload>(
+  appSecret: string,
+  token: string | undefined | null,
+  nowMs = Date.now(),
+): Promise<T | null> {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, bodyB64, sigB64] = parts as [string, string, string];
+  try {
+    const header = JSON.parse(utf8Decode(base64UrlDecode(headerB64))) as { alg?: string };
+    if (header.alg !== 'HS256') return null;
+    const key = await deriveAppKey(appSecret, 'jwt');
+    const expectedSig = await hmacBytes(key, `${headerB64}.${bodyB64}`, 'SHA-256');
+    const actualSig = base64UrlDecode(sigB64);
+    if (!timingSafeEqualBytes(actualSig, expectedSig)) return null;
+    const payload = JSON.parse(utf8Decode(base64UrlDecode(bodyB64))) as T;
+    const nowSec = Math.floor(nowMs / 1000);
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 /**

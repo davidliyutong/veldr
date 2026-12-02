@@ -1,10 +1,12 @@
-import { DEFAULT_VAPID_SUBJECT, DEVICE_VERIFY_URL } from '../src/brand';
+import { DEFAULT_VAPID_SUBJECT } from '../src/brand';
+import { adminCreateUser } from '../src/core/admin';
+import { createSession, setupFirstAdmin } from '../src/core/auth';
 import { generateVapidKeyPair } from '../src/core/push';
 import { applyLocalMigrations } from '../src/db/migrations';
 import { BunSqliteAdapter } from '../src/db/sqlite';
 import { HubSignalingDO, type SignalingDOState } from '../src/do/hubSignaling';
+import type { CloudConfig, CloudServiceContext, FetchLike, PublicUser, PushRelayPayload, UserRole } from '../src/types';
 import type { WorkerEnv } from '../src/worker';
-import type { CloudConfig, CloudServiceContext, FetchLike, OtpEmailMessage, PushRelayPayload } from '../src/types';
 
 export class FakeClock {
   private current: number;
@@ -29,9 +31,9 @@ export interface TestHarness {
   db: BunSqliteAdapter;
   clock: FakeClock;
   ctx: CloudServiceContext;
-  emails: OtpEmailMessage[];
   queuedPushes: PushRelayPayload[];
   revokedNotifications: Array<{ deviceId: string; hubIds: string[] }>;
+  revokedHubNotifications: Array<{ hubId: string; reason: string }>;
   close(): void;
 }
 
@@ -45,16 +47,16 @@ export async function createTestHarness(options?: {
   const clock = new FakeClock(options?.initialTimeMs);
   const vapid = options?.config?.vapid ?? (await generateVapidKeyPair(DEFAULT_VAPID_SUBJECT));
 
-  const emails: OtpEmailMessage[] = [];
   const queuedPushes: PushRelayPayload[] = [];
   const revokedNotifications: Array<{ deviceId: string; hubIds: string[] }> = [];
+  const revokedHubNotifications: Array<{ hubId: string; reason: string }> = [];
 
   const config: CloudConfig = {
-    otpPepper: 'test-otp-pepper-secret',
+    appSecret: 'test-app-secret-at-least-32-bytes-long',
+    bootstrapSecret: 'test-bootstrap-secret-1234',
     turnSharedSecret: 'test-turn-shared-secret',
     turnUrls: ['turn:turn.example.invalid:3478?transport=udp', 'turns:turn.example.invalid:5349?transport=tcp'],
     turnHmacAlgorithm: 'SHA-1',
-    deviceVerifyUrl: DEVICE_VERIFY_URL,
     secureCookies: true,
     allowInsecurePushEndpoints: false,
     ...options?.config,
@@ -70,9 +72,6 @@ export async function createTestHarness(options?: {
     config,
     now: clock.now,
     fetchImpl: options?.fetchImpl ?? defaultFetch,
-    sendOtpEmail: async (msg) => {
-      emails.push(msg);
-    },
     pushQueue: {
       async enqueue(payload) {
         queuedPushes.push(payload);
@@ -82,6 +81,9 @@ export async function createTestHarness(options?: {
       async revokeDevice(deviceId, hubIds) {
         revokedNotifications.push({ deviceId, hubIds });
       },
+      async revokeHub(hubId, reason = 'account_disabled') {
+        revokedHubNotifications.push({ hubId, reason });
+      },
     },
   };
 
@@ -89,13 +91,48 @@ export async function createTestHarness(options?: {
     db,
     clock,
     ctx,
-    emails,
     queuedPushes,
     revokedNotifications,
+    revokedHubNotifications,
     close() {
       db.close();
     },
   };
+}
+
+/** Creates the bootstrap admin user and returns `{ user, token, sessionId }`. */
+export async function createTestAdmin(
+  h: TestHarness,
+  opts?: { username?: string; password?: string; email?: string },
+): Promise<{ user: PublicUser; token: string; sessionId: string }> {
+  const created = await setupFirstAdmin(h.ctx, {
+    secret: h.ctx.config.bootstrapSecret ?? 'test-bootstrap-secret-1234',
+    username: opts?.username ?? 'admin',
+    password: opts?.password ?? 'admin-password-1234',
+    email: opts?.email ?? 'admin@example.com',
+    callerKey: '198.51.100.1',
+  });
+  return { user: created.user, token: created.token, sessionId: created.session.id };
+}
+
+/** Creates a user directly (without needing bootstrap) and an active web session token. */
+export async function createTestUser(
+  h: TestHarness,
+  opts?: { username?: string; password?: string; email?: string; role?: UserRole },
+): Promise<{ user: PublicUser; token: string; sessionId: string }> {
+  const user = await adminCreateUser(h.ctx, {
+    username: opts?.username ?? 'alice',
+    password: opts?.password ?? 'user-password-1234',
+    email: opts?.email ?? 'alice@example.com',
+    role: opts?.role ?? 'user',
+  });
+  const sess = await createSession(h.ctx, {
+    userId: user.id,
+    kind: 'web',
+    name: 'test-client',
+    mfaPending: false,
+  });
+  return { user, token: sess.token, sessionId: sess.session.id };
 }
 
 /**
@@ -132,7 +169,6 @@ export class MockHibernatableWebSocket {
   }
 
   serializeAttachment(value: unknown): void {
-    // Deep-clone via JSON just like Cloudflare Durable Object hibernation storage.
     this.serializedAttachment = JSON.stringify(value);
   }
 
@@ -219,8 +255,6 @@ export function createMockSignalingDOHarness(now: () => number): MockSignalingDO
         method: 'GET',
         headers: { Upgrade: 'websocket', ...headers },
       });
-      // Bun's standard Response rejects status 101 unless constructed with mock or caught;
-      // patch global Response only if needed? Wait: let's handle status 101 safely in tests!
       const response = await harness.doInstance.fetch(req);
       if (!lastPair) throw new Error('Expected WebSocketPair to be created');
       return { client: lastPair[0], server: lastPair[1], response };
@@ -232,8 +266,8 @@ export function createMockSignalingDOHarness(now: () => number): MockSignalingDO
 
 /**
  * Minimal D1Database shim backed by BunSqliteAdapter so Cloudflare Worker
- * entrypoints (`handleWorkerFetch`, `handleWorkerPushQueue`) can be verified
- * directly in offline bun tests.
+ * entrypoints (`handleWorkerFetch`, `handleWorkerPushQueue`, `handleWorkerScheduled`)
+ * can be verified directly in offline bun tests.
  */
 export function createD1Shim(sqlite: BunSqliteAdapter): D1Database {
   const makePrepared = (sql: string, bound: unknown[] = []) => {
@@ -318,7 +352,8 @@ export function createMockWorkerEnv(options: {
         queued.push(msg);
       },
     } as unknown as Queue<PushRelayPayload>,
-    OTP_PEPPER: 'worker-test-pepper',
+    APP_SECRET: 'worker-test-app-secret-at-least-32-bytes',
+    BOOTSTRAP_SECRET: 'worker-test-bootstrap-secret',
     TURN_SHARED_SECRET: 'worker-test-turn-secret',
     TURN_URLS: 'turns:turn.example.invalid:5349?transport=tcp',
     VAPID_SUBJECT: options.vapid?.subject ?? DEFAULT_VAPID_SUBJECT,

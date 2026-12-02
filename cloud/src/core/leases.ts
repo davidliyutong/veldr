@@ -1,8 +1,8 @@
 import { CloudError, type CloudServiceContext, type SessionLeaseRecord } from '../types';
-import { getAccountById } from './auth';
 import { randomId, randomToken, sha256Hex, timingSafeEqualString } from './crypto';
 import { getDeviceById } from './devices';
 import { getHubById } from './directory';
+import { getUserById } from './users';
 
 /** Cloud-discovered session authorization leases have a hard 5-minute max TTL (PLAN.md §8.3). */
 export const MAX_LEASE_TTL_MS = 5 * 60_000;
@@ -46,8 +46,8 @@ export async function assertCloudSessionAuthorized(
   ctx: CloudServiceContext,
   input: { accountId: string; hubId: string; deviceId: string; requirePairing?: boolean },
 ): Promise<void> {
-  const account = await getAccountById(ctx.db, input.accountId);
-  if (!account || account.disabled) {
+  const user = await getUserById(ctx.db, input.accountId);
+  if (!user || user.status !== 'active') {
     throw new CloudError(403, 'account_disabled', 'Account is disabled');
   }
 

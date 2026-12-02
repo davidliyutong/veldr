@@ -1,26 +1,29 @@
+// OpenID Connect relying party (Authorization Code + PKCE S256 + signed HttpOnly state cookie).
+// Configuration is read dynamically from the D1 `settings` table (`oidc`).
 import { OIDC_STATE_COOKIE_NAME } from '../brand';
-import {
-  CloudError,
-  type AccountRecord,
-  type CloudConfig,
-  type CloudServiceContext,
-  type FetchLike,
-  type OidcProviderConfig,
-  type SessionRecord,
-} from '../types';
-import { createAccountSession, getAccountById, mapAccountRow, normalizeEmail, parseCookies } from './auth';
+import type { SqlDatabase } from '../db/adapter';
+import { CloudError, type CloudServiceContext, type FetchLike, type OidcSettings, type PublicUser, type UserRow } from '../types';
+import { createSession, parseClientName, requireAppSecret } from './auth';
 import {
   base64UrlDecode,
+  decryptSecret,
+  hmacBytes,
   pkceCodeChallenge,
   randomId,
   randomToken,
-  sha256Hex,
+  signHs256Jwt,
+  timingSafeEqualBytes,
   timingSafeEqualString,
   toBuffer,
   utf8Decode,
+  verifyHs256Jwt,
+  type InternalJwtPayload,
 } from './crypto';
+import { getSettings, oidcReady } from './settings';
+import { getUserById, normalizeEmail, toPublicUser, uniqueUsername } from './users';
 
-export const OIDC_STATE_TTL_MS = 10 * 60_000;
+export const OIDC_STATE_TTL_SEC = 600;
+export const OIDC_COOKIE_PATH = '/api/auth/oidc';
 const OIDC_CLOCK_SKEW_SEC = 60;
 const DISCOVERY_CACHE_TTL_MS = 10 * 60_000;
 const JWKS_CACHE_TTL_MS = 5 * 60_000;
@@ -29,7 +32,10 @@ export interface OidcDiscoveryDocument {
   issuer: string;
   authorization_endpoint: string;
   token_endpoint: string;
+  userinfo_endpoint?: string;
   jwks_uri: string;
+  end_session_endpoint?: string;
+  id_token_signing_alg_values_supported?: string[];
 }
 
 export interface JwkKey extends JsonWebKey {
@@ -54,30 +60,16 @@ export interface VerifiedIdTokenClaims {
   email?: string;
   email_verified?: boolean;
   name?: string;
+  preferred_username?: string;
+  nickname?: string;
+  groups?: unknown;
 }
 
-interface OidcStateRow {
+interface OidcStatePayload extends InternalJwtPayload {
   state: string;
-  provider: string;
-  code_verifier: string;
   nonce: string;
-  redirect_uri: string;
-  link_account_id: string | null;
-  expires_at: number;
-  consumed_at: number | null;
-  created_at: number;
-}
-
-interface AccountRow {
-  id: string;
-  email: string;
-  email_verified: number;
-  display_name: string | null;
-  oidc_issuer: string | null;
-  oidc_subject: string | null;
-  disabled: number;
-  created_at: number;
-  updated_at: number;
+  verifier: string;
+  redirect: string;
 }
 
 const discoveryCache = new Map<string, { doc: OidcDiscoveryDocument; expiresAt: number }>();
@@ -88,51 +80,81 @@ export function clearOidcCaches(): void {
   jwksCache.clear();
 }
 
-function getProviderConfig(config: CloudConfig, providerId: string): OidcProviderConfig {
-  const provider = config.oidcProviders?.[providerId];
-  if (!provider) {
-    throw new CloudError(404, 'oidc_provider_not_found', `Unknown OIDC provider: ${providerId}`);
-  }
-  return provider;
+export function oidcCallbackUri(publicOrigin: string): string {
+  return `${publicOrigin.replace(/\/+$/, '')}/api/auth/oidc/callback`;
 }
 
-export function formatOidcStateCookie(stateHash: string, maxAgeSec: number, config: CloudConfig): string {
+/**
+ * Validates the OIDC post-login redirect target:
+ * - Safe relative paths (`/foo`, `/device?code=...`)
+ * - Full URLs whose origin matches `publicOrigin` OR is listed in `CORS_ALLOWED_ORIGINS`
+ *   (enabling same-site PWA bounce such as `https://m.example.com/` -> `cloud.example.com` -> `https://m.example.com/`).
+ * Anything else falls back to `/`.
+ */
+export function validateOidcRedirect(raw: string | undefined, publicOrigin: string, allowedOrigins?: string[]): string {
+  if (!raw) return '/';
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return '/';
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//') || raw.startsWith('/\\')) return '/';
+    return raw;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '/';
+    const normalizedPublic = new URL(publicOrigin).origin;
+    if (parsed.origin === normalizedPublic) {
+      return parsed.toString();
+    }
+    if (allowedOrigins?.includes(parsed.origin)) {
+      return parsed.toString();
+    }
+  } catch {
+    return '/';
+  }
+  return '/';
+}
+
+/** Host-only HttpOnly state cookie scoped strictly to `/api/auth/oidc`. */
+export function formatOidcStateCookie(jwt: string, maxAgeSec: number, secure: boolean): string {
   const parts = [
-    `${OIDC_STATE_COOKIE_NAME}=${encodeURIComponent(stateHash)}`,
-    'Path=/',
+    `${OIDC_STATE_COOKIE_NAME}=${encodeURIComponent(jwt)}`,
+    `Path=${OIDC_COOKIE_PATH}`,
     'HttpOnly',
     'SameSite=Lax',
     `Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`,
   ];
-  if (config.secureCookies) parts.push('Secure');
-  if (config.cookieDomain) parts.push(`Domain=${config.cookieDomain}`);
+  if (secure) parts.push('Secure');
   return parts.join('; ');
 }
 
-export async function discoverOidcProvider(
-  provider: OidcProviderConfig,
-  fetchImpl: FetchLike,
-  now: number,
-): Promise<OidcDiscoveryDocument> {
-  if (provider.authorizationEndpoint && provider.tokenEndpoint && provider.jwksUri) {
-    return {
-      issuer: provider.issuer,
-      authorization_endpoint: provider.authorizationEndpoint,
-      token_endpoint: provider.tokenEndpoint,
-      jwks_uri: provider.jwksUri,
-    };
+export function formatClearOidcStateCookie(secure: boolean): string {
+  return formatOidcStateCookie('', 0, secure);
+}
+
+export async function discoverOidc(issuer: string, fetchImpl: FetchLike, now: number, fresh = false): Promise<OidcDiscoveryDocument> {
+  const normalizedIssuer = issuer.replace(/\/+$/, '');
+  const discoveryUrl = `${normalizedIssuer}/.well-known/openid-configuration`;
+  if (!fresh) {
+    const cached = discoveryCache.get(discoveryUrl);
+    if (cached && cached.expiresAt > now) {
+      return cached.doc;
+    }
   }
 
-  const discoveryUrl = provider.discoveryUrl ?? `${provider.issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
-  const cached = discoveryCache.get(discoveryUrl);
-  if (cached && cached.expiresAt > now) {
-    return cached.doc;
+  let res: Response;
+  try {
+    res = await fetchImpl(discoveryUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+  } catch (err) {
+    throw new CloudError(
+      502,
+      'oidc_discovery_failed',
+      `OIDC discovery request failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
-  const res = await fetchImpl(discoveryUrl, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
   if (!res.ok) {
     throw new CloudError(502, 'oidc_discovery_failed', `OIDC discovery failed with status ${res.status}`);
   }
@@ -140,7 +162,7 @@ export async function discoverOidcProvider(
   if (!doc.issuer || !doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
     throw new CloudError(502, 'oidc_discovery_invalid', 'Incomplete OIDC discovery document');
   }
-  if (doc.issuer !== provider.issuer) {
+  if (doc.issuer.replace(/\/+$/, '') !== normalizedIssuer) {
     throw new CloudError(502, 'oidc_issuer_mismatch', 'OIDC discovery issuer does not match configured issuer');
   }
 
@@ -148,7 +170,12 @@ export async function discoverOidcProvider(
     issuer: doc.issuer,
     authorization_endpoint: doc.authorization_endpoint,
     token_endpoint: doc.token_endpoint,
+    ...(doc.userinfo_endpoint ? { userinfo_endpoint: doc.userinfo_endpoint } : {}),
     jwks_uri: doc.jwks_uri,
+    ...(doc.end_session_endpoint ? { end_session_endpoint: doc.end_session_endpoint } : {}),
+    ...(doc.id_token_signing_alg_values_supported
+      ? { id_token_signing_alg_values_supported: doc.id_token_signing_alg_values_supported }
+      : {}),
   };
   discoveryCache.set(discoveryUrl, { doc: fullDoc, expiresAt: now + DISCOVERY_CACHE_TTL_MS });
   return fullDoc;
@@ -198,13 +225,14 @@ async function verifyJwsWithJwk(alg: 'RS256' | 'ES256', jwk: JwkKey, signingInpu
 }
 
 /**
- * Verifies an OIDC ID Token (compact JWS) against the provider's JWKS and validates
- * issuer, audience, azp, expiration, iat/nbf, subject, and nonce claims.
+ * Verifies an OIDC ID Token (RS256/ES256 via JWKS with key rotation refresh,
+ * or HS256 using clientSecret when configured) and validates all OIDC Core 1.0 claims.
  */
 export async function verifyOidcIdToken(input: {
   idToken: string;
   issuer: string;
   clientId: string;
+  clientSecret?: string;
   expectedNonce: string;
   jwksUri: string;
   fetchImpl: FetchLike;
@@ -225,41 +253,67 @@ export async function verifyOidcIdToken(input: {
     throw new CloudError(401, 'oidc_invalid_token', 'Invalid ID token encoding');
   }
 
-  if (header.alg !== 'RS256' && header.alg !== 'ES256') {
+  const signingInput = `${headerB64}.${payloadB64}`;
+
+  if (header.alg === 'HS256') {
+    if (!input.clientSecret) {
+      throw new CloudError(401, 'oidc_unsupported_alg', 'HS256 ID token requires configured client_secret');
+    }
+    try {
+      const expectedSig = await hmacBytes(input.clientSecret, signingInput, 'SHA-256');
+      const actualSig = base64UrlDecode(sigB64);
+      if (!timingSafeEqualBytes(actualSig, expectedSig)) {
+        throw new CloudError(401, 'oidc_invalid_signature', 'ID token signature verification failed');
+      }
+    } catch (err) {
+      if (err instanceof CloudError) throw err;
+      throw new CloudError(401, 'oidc_invalid_signature', 'ID token signature verification failed');
+    }
+  } else if (header.alg === 'RS256' || header.alg === 'ES256') {
+    const alg = header.alg;
+    const pickKeys = (jwks: JwksDocument): JwkKey[] =>
+      jwks.keys.filter((k) => {
+        if (k.use && k.use !== 'sig') return false;
+        if (k.alg && k.alg !== alg) return false;
+        if (header.kid && k.kid && k.kid !== header.kid) return false;
+        return true;
+      });
+
+    let jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, false);
+    let candidates = pickKeys(jwks);
+    if (candidates.length === 0) {
+      jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, true);
+      candidates = pickKeys(jwks);
+    }
+    if (candidates.length === 0) {
+      throw new CloudError(401, 'oidc_unknown_kid', 'No matching JWKS verification key');
+    }
+
+    let verified = false;
+    for (const jwk of candidates) {
+      if (await verifyJwsWithJwk(alg, jwk, signingInput, sigB64)) {
+        verified = true;
+        break;
+      }
+    }
+    if (!verified) {
+      // Retry once after refreshing JWKS in case key material rotated under the same kid.
+      jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, true);
+      for (const jwk of pickKeys(jwks)) {
+        if (await verifyJwsWithJwk(alg, jwk, signingInput, sigB64)) {
+          verified = true;
+          break;
+        }
+      }
+    }
+    if (!verified) {
+      throw new CloudError(401, 'oidc_invalid_signature', 'ID token signature verification failed');
+    }
+  } else {
     throw new CloudError(401, 'oidc_unsupported_alg', `Unsupported ID token algorithm: ${String(header.alg)}`);
   }
 
-  const pickKeys = (jwks: JwksDocument): JwkKey[] =>
-    jwks.keys.filter((k) => {
-      if (k.use && k.use !== 'sig') return false;
-      if (k.alg && k.alg !== header.alg) return false;
-      if (header.kid && k.kid && k.kid !== header.kid) return false;
-      return true;
-    });
-
-  let jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, false);
-  let candidates = pickKeys(jwks);
-  if (candidates.length === 0) {
-    jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, true);
-    candidates = pickKeys(jwks);
-  }
-  if (candidates.length === 0) {
-    throw new CloudError(401, 'oidc_unknown_kid', 'No matching JWKS verification key');
-  }
-
-  const signingInput = `${headerB64}.${payloadB64}`;
-  let verified = false;
-  for (const jwk of candidates) {
-    if (await verifyJwsWithJwk(header.alg, jwk, signingInput, sigB64)) {
-      verified = true;
-      break;
-    }
-  }
-  if (!verified) {
-    throw new CloudError(401, 'oidc_invalid_signature', 'ID token signature verification failed');
-  }
-
-  // OpenID Connect Core 1.0 §3.1.3.7 claim checks
+  // OpenID Connect Core 1.0 §3.1.3.7 claim validation
   if (claims.iss !== input.issuer) {
     throw new CloudError(401, 'oidc_invalid_issuer', 'ID token issuer mismatch');
   }
@@ -292,243 +346,311 @@ export async function verifyOidcIdToken(input: {
   return claims;
 }
 
-/**
- * Starts an OIDC Authorization Code + PKCE (S256) flow, persisting state,
- * code_verifier, and nonce in D1/SQLite and returning a state-binding cookie.
- */
-export async function startOidcAuth(
+async function fetchUserinfo(
+  discovery: OidcDiscoveryDocument,
+  accessToken: string,
+  fetchImpl: FetchLike,
+): Promise<Record<string, unknown>> {
+  if (!discovery.userinfo_endpoint) return {};
+  try {
+    const res = await fetchImpl(discovery.userinfo_endpoint, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+    });
+    if (!res.ok) return {};
+    const parsed = (await res.json()) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function startOidcBrowserFlow(
   ctx: CloudServiceContext,
-  input: { providerId: string; linkAccountId?: string | null },
-): Promise<{ authorizationUrl: string; state: string; setCookie: string; expiresAt: number }> {
-  const now = ctx.now();
-  const provider = getProviderConfig(ctx.config, input.providerId);
-  const discovery = await discoverOidcProvider(provider, ctx.fetchImpl, now);
+  input: {
+    publicOrigin: string;
+    redirectParam?: string;
+  },
+): Promise<{ ok: true; authorizationUrl: string; stateCookieJwt: string } | { ok: false; errorCode: string }> {
+  const appSecret = requireAppSecret(ctx.config);
+  const { oidc } = await getSettings(ctx.db);
+  if (!oidcReady(oidc)) {
+    return { ok: false, errorCode: 'not_configured' };
+  }
 
-  const state = randomToken(32);
-  const nonce = randomToken(32);
-  const codeVerifier = randomToken(32);
-  const codeChallenge = await pkceCodeChallenge(codeVerifier);
-  const expiresAt = now + OIDC_STATE_TTL_MS;
+  let discovery: OidcDiscoveryDocument;
+  try {
+    discovery = await discoverOidc(oidc.issuer, ctx.fetchImpl, ctx.now());
+  } catch {
+    return { ok: false, errorCode: 'oidc_error' };
+  }
 
-  await ctx.db.run(
-    `INSERT INTO oidc_states (state, provider, code_verifier, nonce, redirect_uri, link_account_id, expires_at, consumed_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-    [state, provider.id, codeVerifier, nonce, provider.redirectUri, input.linkAccountId ?? null, expiresAt, now],
-  );
+  const state = randomToken(24);
+  const nonce = randomToken(24);
+  const verifier = randomToken(48);
+  const redirect = validateOidcRedirect(input.redirectParam, input.publicOrigin, ctx.config.allowedOrigins);
+  const stateCookieJwt = await signHs256Jwt(appSecret, { state, nonce, verifier, redirect }, OIDC_STATE_TTL_SEC, ctx.now());
 
   const authUrl = new URL(discovery.authorization_endpoint);
   authUrl.searchParams.set('response_type', 'code');
-  authUrl.searchParams.set('client_id', provider.clientId);
-  authUrl.searchParams.set('redirect_uri', provider.redirectUri);
-  authUrl.searchParams.set('scope', (provider.scopes ?? ['openid', 'email', 'profile']).join(' '));
+  authUrl.searchParams.set('client_id', oidc.client_id);
+  authUrl.searchParams.set('redirect_uri', oidcCallbackUri(input.publicOrigin));
+  authUrl.searchParams.set('scope', oidc.scopes || 'openid profile email');
   authUrl.searchParams.set('state', state);
   authUrl.searchParams.set('nonce', nonce);
-  authUrl.searchParams.set('code_challenge', codeChallenge);
+  authUrl.searchParams.set('code_challenge', await pkceCodeChallenge(verifier));
   authUrl.searchParams.set('code_challenge_method', 'S256');
 
-  const stateHash = await sha256Hex(state);
-  const setCookie = formatOidcStateCookie(stateHash, Math.floor(OIDC_STATE_TTL_MS / 1000), ctx.config);
-
   return {
+    ok: true,
     authorizationUrl: authUrl.toString(),
-    state,
-    setCookie,
-    expiresAt,
+    stateCookieJwt,
   };
 }
 
-/**
- * Handles an OIDC callback: validates & atomically consumes state (including
- * cookie binding), exchanges the authorization code with PKCE code_verifier,
- * validates the ID token against JWKS, links/creates the account, and issues a session.
- */
-export async function completeOidcCallback(
+export async function completeOidcBrowserCallback(
   ctx: CloudServiceContext,
   input: {
-    providerId: string;
-    code: string;
-    state: string;
-    cookieHeader: string | null;
+    publicOrigin: string;
+    code?: string;
+    state?: string;
+    error?: string;
+    stateCookieJwt?: string;
     userAgent?: string | null;
   },
-): Promise<{
-  account: AccountRecord;
-  session: SessionRecord;
-  token: string;
-  setCookies: string[];
-  claims: VerifiedIdTokenClaims;
-}> {
+): Promise<
+  | {
+      ok: true;
+      user: PublicUser;
+      token: string;
+      ttlSec: number;
+      mfaPending: boolean;
+      redirectTo: string;
+    }
+  | { ok: false; errorCode: string }
+> {
+  const appSecret = requireAppSecret(ctx.config);
   const now = ctx.now();
-  const provider = getProviderConfig(ctx.config, input.providerId);
-  if (!input.code || !input.state) {
-    throw new CloudError(400, 'oidc_missing_params', 'Missing OIDC code or state');
+
+  const st = await verifyHs256Jwt<OidcStatePayload>(appSecret, input.stateCookieJwt, now);
+  if (!st || !input.state || !timingSafeEqualString(st.state, input.state)) {
+    return { ok: false, errorCode: 'oidc_error' };
+  }
+  if (input.error || !input.code) {
+    return { ok: false, errorCode: 'access_denied' };
   }
 
-  // Enforce login-CSRF state cookie binding.
-  const cookies = parseCookies(input.cookieHeader);
-  const cookieStateHash = cookies[OIDC_STATE_COOKIE_NAME];
-  const expectedStateHash = await sha256Hex(input.state);
-  if (!cookieStateHash || !timingSafeEqualString(cookieStateHash, expectedStateHash)) {
-    throw new CloudError(401, 'oidc_state_cookie_mismatch', 'OIDC state cookie mismatch');
+  try {
+    const { oidc } = await getSettings(ctx.db);
+    if (!oidcReady(oidc)) {
+      return { ok: false, errorCode: 'not_configured' };
+    }
+
+    const discovery = await discoverOidc(oidc.issuer, ctx.fetchImpl, now);
+    const clientSecret = oidc.client_secret ? await decryptSecret(appSecret, oidc.client_secret) : '';
+
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: input.code,
+      redirect_uri: oidcCallbackUri(input.publicOrigin),
+      client_id: oidc.client_id,
+      code_verifier: st.verifier,
+    });
+    if (clientSecret) {
+      form.set('client_secret', clientSecret);
+    }
+
+    const tokenRes = await ctx.fetchImpl(discovery.token_endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: form.toString(),
+    });
+    const tokenJson = (await tokenRes.json().catch(() => ({}))) as { id_token?: string; access_token?: string };
+    if (!tokenRes.ok || !tokenJson.id_token || typeof tokenJson.id_token !== 'string') {
+      return { ok: false, errorCode: 'oidc_error' };
+    }
+
+    const idClaims = await verifyOidcIdToken({
+      idToken: tokenJson.id_token,
+      issuer: discovery.issuer,
+      clientId: oidc.client_id,
+      clientSecret,
+      expectedNonce: st.nonce,
+      jwksUri: discovery.jwks_uri,
+      fetchImpl: ctx.fetchImpl,
+      now,
+    });
+
+    const rawInfo = tokenJson.access_token ? await fetchUserinfo(discovery, tokenJson.access_token, ctx.fetchImpl) : {};
+    // Only trust userinfo if it belongs to the same subject (OIDC Core 1.0 §5.3.4).
+    const info = !rawInfo.sub || rawInfo.sub === idClaims.sub ? rawInfo : {};
+
+    // Verified ID-token email/email_verified take precedence over userinfo.
+    const emailRaw = typeof idClaims.email === 'string' ? idClaims.email : typeof info.email === 'string' ? info.email : undefined;
+    const emailVerified = typeof idClaims.email === 'string' ? idClaims.email_verified === true : info.email_verified === true;
+    const displayName = typeof idClaims.name === 'string' ? idClaims.name : typeof info.name === 'string' ? info.name : null;
+    const preferredUsername =
+      typeof idClaims.preferred_username === 'string'
+        ? idClaims.preferred_username
+        : typeof idClaims.nickname === 'string'
+          ? idClaims.nickname
+          : typeof info.preferred_username === 'string'
+            ? info.preferred_username
+            : typeof info.nickname === 'string'
+              ? info.nickname
+              : undefined;
+    const rawGroups = idClaims.groups ?? info.groups;
+    const groups = Array.isArray(rawGroups) ? rawGroups.map(String) : [];
+
+    const user = await upsertOidcUser(ctx.db, oidc, {
+      issuer: discovery.issuer,
+      subject: idClaims.sub,
+      email: emailRaw,
+      emailVerified,
+      displayName,
+      preferredUsername,
+      groups,
+      now,
+    });
+
+    if (user.status !== 'active') {
+      return { ok: false, errorCode: 'account_disabled' };
+    }
+
+    const mfaPending = user.totp_enabled === 1;
+    const created = await createSession(ctx, {
+      userId: user.id,
+      kind: 'web',
+      name: parseClientName(input.userAgent),
+      mfaPending,
+    });
+
+    let finalUser = user;
+    if (!mfaPending) {
+      await ctx.db.run('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?', [now, now, user.id]);
+      finalUser = (await getUserById(ctx.db, user.id)) ?? user;
+    }
+
+    const safeTarget = validateOidcRedirect(st.redirect, input.publicOrigin, ctx.config.allowedOrigins);
+    const redirectTo = mfaPending ? `/login?mfa=1&redirect=${encodeURIComponent(safeTarget)}` : safeTarget;
+
+    return {
+      ok: true,
+      user: toPublicUser(finalUser),
+      token: created.token,
+      ttlSec: created.ttlSec,
+      mfaPending,
+      redirectTo,
+    };
+  } catch (err) {
+    if (err instanceof CloudError) {
+      return { ok: false, errorCode: err.code };
+    }
+    return { ok: false, errorCode: 'oidc_error' };
   }
-
-  const stateRow = await ctx.db.first<OidcStateRow>('SELECT * FROM oidc_states WHERE state = ? AND provider = ?', [
-    input.state,
-    provider.id,
-  ]);
-  if (!stateRow) {
-    throw new CloudError(401, 'oidc_invalid_state', 'Unknown OIDC state');
-  }
-  if (stateRow.consumed_at !== null) {
-    throw new CloudError(401, 'oidc_state_replayed', 'OIDC state has already been used');
-  }
-  if (stateRow.expires_at <= now) {
-    throw new CloudError(410, 'oidc_state_expired', 'OIDC state has expired');
-  }
-
-  // Atomic single-use state consumption.
-  const consumeRes = await ctx.db.run(
-    'UPDATE oidc_states SET consumed_at = ? WHERE state = ? AND provider = ? AND consumed_at IS NULL AND expires_at > ?',
-    [now, input.state, provider.id, now],
-  );
-  if (consumeRes.changes !== 1) {
-    throw new CloudError(401, 'oidc_state_replayed', 'OIDC state has already been used');
-  }
-
-  const discovery = await discoverOidcProvider(provider, ctx.fetchImpl, now);
-
-  const form = new URLSearchParams();
-  form.set('grant_type', 'authorization_code');
-  form.set('code', input.code);
-  form.set('redirect_uri', stateRow.redirect_uri);
-  form.set('client_id', provider.clientId);
-  form.set('code_verifier', stateRow.code_verifier);
-  if (provider.clientSecret) {
-    form.set('client_secret', provider.clientSecret);
-  }
-
-  const tokenRes = await ctx.fetchImpl(discovery.token_endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Accept: 'application/json',
-    },
-    body: form.toString(),
-  });
-  if (!tokenRes.ok) {
-    throw new CloudError(502, 'oidc_token_exchange_failed', `OIDC token exchange failed with status ${tokenRes.status}`);
-  }
-  const tokenJson = (await tokenRes.json()) as { id_token?: string; access_token?: string };
-  if (!tokenJson.id_token || typeof tokenJson.id_token !== 'string') {
-    throw new CloudError(502, 'oidc_missing_id_token', 'OIDC token response missing id_token');
-  }
-
-  const claims = await verifyOidcIdToken({
-    idToken: tokenJson.id_token,
-    issuer: discovery.issuer,
-    clientId: provider.clientId,
-    expectedNonce: stateRow.nonce,
-    jwksUri: discovery.jwks_uri,
-    fetchImpl: ctx.fetchImpl,
-    now,
-  });
-
-  const account = await linkOrCreateOidcAccount(ctx, {
-    issuer: claims.iss,
-    subject: claims.sub,
-    email: claims.email,
-    emailVerified: claims.email_verified === true,
-    displayName: claims.name ?? null,
-    linkAccountId: stateRow.link_account_id,
-    now,
-  });
-
-  const created = await createAccountSession(ctx, {
-    accountId: account.id,
-    authMethod: 'oidc',
-    userAgent: input.userAgent,
-  });
-
-  return {
-    account,
-    session: created.session,
-    token: created.token,
-    setCookies: [created.setCookie, formatOidcStateCookie('', 0, ctx.config)],
-    claims,
-  };
 }
 
-async function linkOrCreateOidcAccount(
-  ctx: CloudServiceContext,
+export async function upsertOidcUser(
+  db: SqlDatabase,
+  oidc: OidcSettings,
   input: {
     issuer: string;
     subject: string;
     email?: string;
     emailVerified: boolean;
     displayName: string | null;
-    linkAccountId: string | null;
+    preferredUsername?: string;
+    groups: string[];
     now: number;
   },
-): Promise<AccountRecord> {
-  const existingBySub = await ctx.db.first<AccountRow>('SELECT * FROM accounts WHERE oidc_issuer = ? AND oidc_subject = ?', [
-    input.issuer,
-    input.subject,
-  ]);
+): Promise<UserRow> {
+  const normalizedEmail = input.email ? normalizeEmail(input.email) : null;
+  const makeAdmin = Boolean(oidc.admin_group && input.groups.includes(oidc.admin_group));
 
-  if (input.linkAccountId) {
-    if (existingBySub && existingBySub.id !== input.linkAccountId) {
-      throw new CloudError(409, 'oidc_subject_already_linked', 'OIDC identity is already linked to another account');
+  // 1. Existing user already bound to this (oidc_issuer, oidc_subject).
+  const bySub = await db.first<UserRow>('SELECT * FROM users WHERE oidc_issuer = ? AND oidc_subject = ?', [input.issuer, input.subject]);
+  if (bySub) {
+    if (bySub.status !== 'active') {
+      throw new CloudError(403, 'account_disabled', 'Account is disabled');
     }
-    const target = await getAccountById(ctx.db, input.linkAccountId);
-    if (!target || target.disabled) {
-      throw new CloudError(403, 'account_disabled', 'Target account is unavailable');
+    // Only backfill email if missing and verified (and not owned by another user).
+    let emailToSet = bySub.email;
+    if (!emailToSet && normalizedEmail && input.emailVerified) {
+      const collision = await db.first<{ id: string }>('SELECT id FROM users WHERE email = ? COLLATE NOCASE AND id != ?', [
+        normalizedEmail,
+        bySub.id,
+      ]);
+      if (!collision) emailToSet = normalizedEmail;
     }
-    await ctx.db.run('UPDATE accounts SET oidc_issuer = ?, oidc_subject = ?, updated_at = ? WHERE id = ?', [
+    await db.run(
+      `UPDATE users
+       SET email = ?,
+           display_name = COALESCE(?, display_name),
+           role = CASE WHEN ? = 1 THEN 'admin' ELSE role END,
+           updated_at = ?
+       WHERE id = ?`,
+      [emailToSet, input.displayName, makeAdmin ? 1 : 0, input.now, bySub.id],
+    );
+    return (await getUserById(db, bySub.id))!;
+  }
+
+  // 2. Existing user with matching email (requires allow_email_link AND email_verified === true!).
+  if (normalizedEmail) {
+    const byEmail = await db.first<UserRow>('SELECT * FROM users WHERE email = ? COLLATE NOCASE', [normalizedEmail]);
+    if (byEmail) {
+      if (byEmail.status !== 'active') {
+        throw new CloudError(403, 'account_disabled', 'Account is disabled');
+      }
+      if (!oidc.allow_email_link) {
+        throw new CloudError(403, 'email_link_disabled', 'Linking OIDC login to existing local accounts by email is disabled');
+      }
+      if (!input.emailVerified) {
+        throw new CloudError(403, 'oidc_email_unverified', 'Cannot link existing account with unverified OIDC email');
+      }
+      if (byEmail.oidc_subject && (byEmail.oidc_issuer !== input.issuer || byEmail.oidc_subject !== input.subject)) {
+        throw new CloudError(409, 'oidc_account_conflict', 'Account is already linked to a different OIDC identity');
+      }
+      await db.run(
+        `UPDATE users
+         SET oidc_issuer = ?,
+             oidc_subject = ?,
+             display_name = COALESCE(display_name, ?),
+             role = CASE WHEN ? = 1 THEN 'admin' ELSE role END,
+             updated_at = ?
+         WHERE id = ?`,
+        [input.issuer, input.subject, input.displayName, makeAdmin ? 1 : 0, input.now, byEmail.id],
+      );
+      return (await getUserById(db, byEmail.id))!;
+    }
+  }
+
+  // 3. Auto-register new OIDC user.
+  if (!oidc.auto_register) {
+    throw new CloudError(403, 'registration_disabled', 'Automatic registration for new OIDC users is disabled');
+  }
+
+  const wanted = input.preferredUsername ?? normalizedEmail?.split('@')[0] ?? input.subject;
+  const username = await uniqueUsername(db, wanted);
+  const id = randomId('usr');
+  await db.run(
+    `INSERT INTO users (
+       id, username, email, display_name, password_hash, oidc_issuer, oidc_subject,
+       role, status, totp_secret, totp_enabled, created_at, last_login_at, updated_at
+     ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'active', NULL, 0, ?, NULL, ?)`,
+    [
+      id,
+      username,
+      input.emailVerified ? normalizedEmail : null,
+      input.displayName,
       input.issuer,
       input.subject,
+      makeAdmin ? 'admin' : 'user',
       input.now,
-      target.id,
-    ]);
-    const refreshed = await getAccountById(ctx.db, target.id);
-    return refreshed!;
-  }
-
-  if (existingBySub) {
-    if (existingBySub.disabled === 1) {
-      throw new CloudError(403, 'account_disabled', 'Account is disabled');
-    }
-    return mapAccountRow(existingBySub);
-  }
-
-  if (!input.email) {
-    throw new CloudError(400, 'oidc_email_required', 'OIDC provider did not supply an email address');
-  }
-  const email = normalizeEmail(input.email);
-  const existingByEmail = await ctx.db.first<AccountRow>('SELECT * FROM accounts WHERE email = ?', [email]);
-  if (existingByEmail) {
-    if (existingByEmail.disabled === 1) {
-      throw new CloudError(403, 'account_disabled', 'Account is disabled');
-    }
-    if (!input.emailVerified) {
-      throw new CloudError(403, 'oidc_email_unverified', 'Cannot link existing account with unverified OIDC email');
-    }
-    if (existingByEmail.oidc_subject && (existingByEmail.oidc_issuer !== input.issuer || existingByEmail.oidc_subject !== input.subject)) {
-      throw new CloudError(409, 'oidc_account_conflict', 'Account is already linked to a different OIDC identity');
-    }
-    await ctx.db.run(
-      'UPDATE accounts SET oidc_issuer = ?, oidc_subject = ?, email_verified = 1, display_name = COALESCE(display_name, ?), updated_at = ? WHERE id = ?',
-      [input.issuer, input.subject, input.displayName, input.now, existingByEmail.id],
-    );
-    const updated = await getAccountById(ctx.db, existingByEmail.id);
-    return updated!;
-  }
-
-  const id = randomId('acc');
-  await ctx.db.run(
-    `INSERT INTO accounts (id, email, email_verified, display_name, oidc_issuer, oidc_subject, disabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-    [id, email, input.emailVerified ? 1 : 0, input.displayName, input.issuer, input.subject, input.now, input.now],
+      input.now,
+    ],
   );
-  const created = await getAccountById(ctx.db, id);
-  return created!;
+  return (await getUserById(db, id))!;
 }

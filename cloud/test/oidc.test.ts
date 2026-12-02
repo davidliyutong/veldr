@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { sendEmailOtp, verifyEmailOtp } from '../src/core/auth';
-import { base64UrlEncode, pkceCodeChallenge, toBuffer, utf8Encode } from '../src/core/crypto';
-import { clearOidcCaches, completeOidcCallback, startOidcAuth, verifyOidcIdToken } from '../src/core/oidc';
-import { handleCloudHttpRequest } from '../src/core/router';
-import type { FetchLike } from '../src/types';
-import { createTestHarness, type TestHarness } from './helpers';
+import { createMockOidcIdp } from '../local/mock-oidc';
+import { handleCloudHttpRequest } from '../src/app';
+import { OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME } from '../src/brand';
+import { adminUpdateSettings } from '../src/core/admin';
+import { base64UrlEncode, utf8Encode } from '../src/core/crypto';
+import { clearOidcCaches, validateOidcRedirect, verifyOidcIdToken } from '../src/core/oidc';
+import { totpCode } from '../src/core/totp';
+import { createTestHarness, createTestUser, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
 
@@ -17,334 +19,324 @@ afterEach(() => {
   harness = null;
 });
 
-async function signJwt(alg: 'RS256' | 'ES256', kid: string, privateKey: CryptoKey, claims: Record<string, unknown>): Promise<string> {
-  const header = base64UrlEncode(utf8Encode(JSON.stringify({ typ: 'JWT', alg, kid })));
-  const payload = base64UrlEncode(utf8Encode(JSON.stringify(claims)));
-  const signingInput = `${header}.${payload}`;
-  const sigBuf =
-    alg === 'RS256'
-      ? await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, toBuffer(signingInput))
-      : await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, toBuffer(signingInput));
-  return `${signingInput}.${base64UrlEncode(new Uint8Array(sigBuf))}`;
+function getSetCookies(res: Response): string[] {
+  const hdrs = res.headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof hdrs.getSetCookie === 'function') return hdrs.getSetCookie();
+  const single = res.headers.get('set-cookie');
+  return single ? [single] : [];
 }
 
-async function createMockOidcIdp(alg: 'RS256' | 'ES256') {
-  const kp =
-    alg === 'RS256'
-      ? ((await crypto.subtle.generateKey(
-          {
-            name: 'RSASSA-PKCS1-v1_5',
-            modulusLength: 2048,
-            publicExponent: new Uint8Array([1, 0, 1]),
-            hash: 'SHA-256',
-          },
-          true,
-          ['sign', 'verify'],
-        )) as CryptoKeyPair)
-      : ((await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])) as CryptoKeyPair);
-
-  const publicJwk = (await crypto.subtle.exportKey('jwk', kp.publicKey)) as Record<string, unknown>;
-  const kid = `kid-${alg.toLowerCase()}-1`;
-  const issuer = `https://idp-${alg.toLowerCase()}.example.invalid`;
-
-  return {
-    issuer,
-    kid,
-    privateKey: kp.privateKey,
-    jwks: {
-      keys: [{ ...publicJwk, kid, alg, use: 'sig' }],
-    },
-  };
+function cookiePairByName(res: Response, name: string): string {
+  const found = getSetCookies(res).find((c) => c.startsWith(`${name}=`));
+  return found ? found.split(';')[0]! : '';
 }
 
-describe('External OIDC discovery, PKCE (S256), state cookie & JWKS verification', () => {
-  test('validates RS256 OIDC login end-to-end with discovery, PKCE S256, state cookie, and subject linkage', async () => {
-    const idp = await createMockOidcIdp('RS256');
-    const clientId = 'cloud-client-123';
-    const redirectUri = 'https://api.example.test/v1/auth/oidc/corp/callback';
-
-    let seenChallenge = '';
-    let seenNonce = '';
-    let seenVerifier = '';
-    let tokenNowSec = 0;
-
-    const mockFetch: FetchLike = async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === `${idp.issuer}/.well-known/openid-configuration`) {
-        return new Response(
-          JSON.stringify({
-            issuer: idp.issuer,
-            authorization_endpoint: `${idp.issuer}/authorize`,
-            token_endpoint: `${idp.issuer}/token`,
-            jwks_uri: `${idp.issuer}/jwks.json`,
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url === `${idp.issuer}/jwks.json`) {
-        return new Response(JSON.stringify(idp.jwks), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url === `${idp.issuer}/token`) {
-        const params = new URLSearchParams(String(init?.body ?? ''));
-        seenVerifier = params.get('code_verifier') ?? '';
-        expect(await pkceCodeChallenge(seenVerifier)).toBe(seenChallenge);
-        expect(params.get('grant_type')).toBe('authorization_code');
-        expect(params.get('client_id')).toBe(clientId);
-        expect(params.get('redirect_uri')).toBe(redirectUri);
-
-        const idToken = await signJwt('RS256', idp.kid, idp.privateKey, {
-          iss: idp.issuer,
-          sub: 'oidc-sub-alice-42',
-          aud: clientId,
-          exp: tokenNowSec + 600,
-          iat: tokenNowSec,
-          nonce: seenNonce,
-          email: 'alice.oidc@example.com',
-          email_verified: true,
-          name: 'Alice OIDC',
-        });
-        return new Response(JSON.stringify({ id_token: idToken, access_token: 'mock-access' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    };
-
-    harness = await createTestHarness({
-      fetchImpl: mockFetch,
-      config: {
-        oidcProviders: {
-          corp: { id: 'corp', issuer: idp.issuer, clientId, redirectUri },
-        },
+describe('DB-configured OIDC SSO (PKCE S256, state cookie, JWKS RS256/ES256/HS256, cross-origin PWA redirect)', () => {
+  test('validates RS256 OIDC browser flow end-to-end with cross-origin PWA redirect, admin_group, and state cookie protection', async () => {
+    const idp = await createMockOidcIdp({
+      alg: 'RS256',
+      now: () => harness!.clock.now(),
+      defaultUser: {
+        sub: 'oidc-sub-alice-42',
+        email: 'alice.oidc@example.com',
+        email_verified: true,
+        name: 'Alice OIDC',
+        preferred_username: 'alice.oidc',
+        groups: ['engineering', 'cloud-admins'],
       },
     });
-    tokenNowSec = Math.floor(harness.clock.now() / 1000);
 
-    // 1. Start OIDC auth via HTTP router
-    const startRes = await handleCloudHttpRequest(new Request('https://api.example.test/v1/auth/oidc/corp/start'), harness.ctx);
-    expect(startRes.status).toBe(200);
-    const stateCookie = (startRes.headers.get('set-cookie') ?? '').split(';')[0]!;
-    const started = (await startRes.json()) as { authorizationUrl: string; state: string };
+    harness = await createTestHarness({
+      fetchImpl: idp.createFetch(),
+      config: {
+        publicUrl: 'https://cloud.example.test',
+        cookieDomain: 'example.test',
+        allowedOrigins: ['https://m.example.test'],
+      },
+    });
 
-    const authUrl = new URL(started.authorizationUrl);
-    expect(authUrl.searchParams.get('code_challenge_method')).toBe('S256');
-    seenChallenge = authUrl.searchParams.get('code_challenge') ?? '';
-    seenNonce = authUrl.searchParams.get('nonce') ?? '';
-    expect(seenChallenge.length).toBeGreaterThan(20);
-    expect(seenNonce.length).toBeGreaterThan(20);
+    await adminUpdateSettings(harness.ctx, {
+      publicOrigin: 'https://cloud.example.test',
+      oidc: {
+        enabled: true,
+        issuer: idp.issuer,
+        client_id: idp.clientId,
+        client_secret: idp.clientSecret,
+        button_label: 'Corp SSO',
+        admin_group: 'cloud-admins',
+        auto_register: true,
+        allow_email_link: true,
+      },
+    });
 
-    // Missing state cookie must fail (login CSRF protection).
-    const noCookieRes = await handleCloudHttpRequest(
-      new Request(`https://api.example.test/v1/auth/oidc/corp/callback?code=auth-code-1&state=${started.state}`),
+    // 1. Start OIDC with same-site Mobile PWA redirect (in CORS_ALLOWED_ORIGINS!)
+    const startRes = await handleCloudHttpRequest(
+      new Request('https://cloud.example.test/api/auth/oidc/start?redirect=https%3A%2F%2Fm.example.test%2F%3Ftab%3Dhubs'),
       harness.ctx,
     );
-    expect(noCookieRes.status).toBe(401);
-    expect(((await noCookieRes.json()) as { error: string }).error).toBe('oidc_state_cookie_mismatch');
+    expect(startRes.status).toBe(302);
+    const authorizeUrl = startRes.headers.get('location')!;
+    expect(authorizeUrl).toContain(`${idp.issuer}/authorize`);
+    const parsedAuth = new URL(authorizeUrl);
+    expect(parsedAuth.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(parsedAuth.searchParams.get('redirect_uri')).toBe('https://cloud.example.test/api/auth/oidc/callback');
 
-    // Valid callback with state cookie succeeds.
-    const cbRes = await handleCloudHttpRequest(
-      new Request(`https://api.example.test/v1/auth/oidc/corp/callback?code=auth-code-1&state=${started.state}`, {
-        headers: { Cookie: stateCookie },
-      }),
+    const stateCookieHeader = getSetCookies(startRes).find((c) => c.startsWith(`${OIDC_STATE_COOKIE_NAME}=`))!;
+    expect(stateCookieHeader).toContain('HttpOnly');
+    expect(stateCookieHeader).toContain('Path=/api/auth/oidc');
+    expect(stateCookieHeader).not.toContain('Domain='); // host-only state cookie!
+    const stateCookiePair = stateCookieHeader.split(';')[0]!;
+
+    // 2. Hit Mock IdP /authorize to obtain authorization code
+    const idpAuthRes = await idp.handleRequest(new Request(authorizeUrl));
+    expect(idpAuthRes.status).toBe(302);
+    const callbackUrl = idpAuthRes.headers.get('location')!;
+
+    // 3. Missing state cookie must fail (login CSRF protection)
+    const noCookieCb = await handleCloudHttpRequest(new Request(callbackUrl), harness.ctx);
+    expect(noCookieCb.status).toBe(302);
+    expect(noCookieCb.headers.get('location')).toBe('/login?error=oidc_error');
+
+    // 4. Valid callback with state cookie creates user, promotes via admin_group, sets session cookie, redirects back to m.example.test!
+    const cbRes = await handleCloudHttpRequest(new Request(callbackUrl, { headers: { Cookie: stateCookiePair } }), harness.ctx);
+    expect(cbRes.status).toBe(302);
+    expect(cbRes.headers.get('location')).toBe('https://m.example.test/?tab=hubs');
+
+    const sessionCookiePair = cookiePairByName(cbRes, SESSION_COOKIE_NAME);
+    expect(sessionCookiePair).toContain(`${SESSION_COOKIE_NAME}=`);
+    const clearedState = getSetCookies(cbRes).find((c) => c.startsWith(`${OIDC_STATE_COOKIE_NAME}=`));
+    expect(clearedState).toContain('Max-Age=0');
+
+    // Verify authenticated user has admin role and oidc_linked: true
+    const meRes = await handleCloudHttpRequest(
+      new Request('https://cloud.example.test/api/auth/me', { headers: { Cookie: sessionCookiePair } }),
       harness.ctx,
     );
-    expect(cbRes.status).toBe(200);
-    expect(seenVerifier.length).toBeGreaterThan(20);
-    const cbBody = (await cbRes.json()) as {
-      account: { id: string; email: string; oidcIssuer: string; oidcSubject: string };
-      session: { authMethod: string };
-    };
-    expect(cbBody.account.email).toBe('alice.oidc@example.com');
-    expect(cbBody.account.oidcIssuer).toBe(idp.issuer);
-    expect(cbBody.account.oidcSubject).toBe('oidc-sub-alice-42');
-    expect(cbBody.session.authMethod).toBe('oidc');
-
-    // Replaying the same state must fail.
-    const replayRes = await handleCloudHttpRequest(
-      new Request(`https://api.example.test/v1/auth/oidc/corp/callback?code=auth-code-1&state=${started.state}`, {
-        headers: { Cookie: stateCookie },
-      }),
-      harness.ctx,
-    );
-    expect(replayRes.status).toBe(401);
-    expect(((await replayRes.json()) as { error: string }).error).toBe('oidc_state_replayed');
+    expect(meRes.status).toBe(200);
+    expect(await meRes.json()).toMatchObject({
+      mfa_pending: false,
+      user: {
+        username: 'alice.oidc',
+        email: 'alice.oidc@example.com',
+        role: 'admin',
+        oidc_linked: true,
+        has_password: false,
+      },
+    });
   });
 
-  test('validates ES256 JWKS, rejects tampered/wrong-claim/alg=none tokens, and supports key rotation', async () => {
-    const idp1 = await createMockOidcIdp('ES256');
-    const idp2 = await createMockOidcIdp('ES256');
-    const rotatedKid = 'kid-es256-rotated';
-    let currentJwks = idp1.jwks;
-    const jwksUri = `${idp1.issuer}/jwks.json`;
-
-    const mockFetch: FetchLike = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === jwksUri) {
-        return new Response(JSON.stringify(currentJwks), { status: 200 });
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    };
-
+  test('validates ES256 JWKS, HS256 client_secret tokens, rejects alg=none/bad claims, and supports key rotation', async () => {
+    const idp = await createMockOidcIdp({ alg: 'ES256', now: () => 1_760_000_000_000 });
+    const fetchImpl = idp.createFetch();
     const now = 1_760_000_000_000;
     const nowSec = Math.floor(now / 1000);
+    const jwksUri = `${idp.issuer}/jwks.json`;
+
     const baseClaims = {
-      iss: idp1.issuer,
+      iss: idp.issuer,
       sub: 'user-es256',
-      aud: 'client-es256',
+      aud: idp.clientId,
       exp: nowSec + 300,
       iat: nowSec,
       nonce: 'nonce-xyz',
     };
 
     // Valid ES256 token passes
-    const validToken = await signJwt('ES256', idp1.kid, idp1.privateKey, baseClaims);
+    const validToken = await idp.signIdToken(baseClaims);
     const claims = await verifyOidcIdToken({
       idToken: validToken,
-      issuer: idp1.issuer,
-      clientId: 'client-es256',
+      issuer: idp.issuer,
+      clientId: idp.clientId,
       expectedNonce: 'nonce-xyz',
       jwksUri,
-      fetchImpl: mockFetch,
+      fetchImpl,
       now,
     });
     expect(claims.sub).toBe('user-es256');
 
-    // alg: none rejected
+    // Valid HS256 token passes when clientSecret is supplied
+    const hsToken = await idp.signIdToken(baseClaims, 'HS256');
+    const hsClaims = await verifyOidcIdToken({
+      idToken: hsToken,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      clientSecret: idp.clientSecret,
+      expectedNonce: 'nonce-xyz',
+      jwksUri,
+      fetchImpl,
+      now,
+    });
+    expect(hsClaims.sub).toBe('user-es256');
+
+    // alg=none rejected
     const noneToken = `${base64UrlEncode(utf8Encode(JSON.stringify({ alg: 'none' })))}.${base64UrlEncode(utf8Encode(JSON.stringify(baseClaims)))}.`;
     await expect(
       verifyOidcIdToken({
         idToken: noneToken,
-        issuer: idp1.issuer,
-        clientId: 'client-es256',
+        issuer: idp.issuer,
+        clientId: idp.clientId,
         expectedNonce: 'nonce-xyz',
         jwksUri,
-        fetchImpl: mockFetch,
+        fetchImpl,
         now,
       }),
     ).rejects.toMatchObject({ code: 'oidc_unsupported_alg' });
 
     // Wrong nonce rejected
-    const badNonce = await signJwt('ES256', idp1.kid, idp1.privateKey, { ...baseClaims, nonce: 'wrong-nonce' });
+    const badNonce = await idp.signIdToken({ ...baseClaims, nonce: 'wrong' });
     await expect(
       verifyOidcIdToken({
         idToken: badNonce,
-        issuer: idp1.issuer,
-        clientId: 'client-es256',
+        issuer: idp.issuer,
+        clientId: idp.clientId,
         expectedNonce: 'nonce-xyz',
         jwksUri,
-        fetchImpl: mockFetch,
+        fetchImpl,
         now,
       }),
     ).rejects.toMatchObject({ code: 'oidc_invalid_nonce' });
 
     // Expired token rejected
-    const expired = await signJwt('ES256', idp1.kid, idp1.privateKey, { ...baseClaims, exp: nowSec - 120 });
+    const expired = await idp.signIdToken({ ...baseClaims, exp: nowSec - 120 });
     await expect(
       verifyOidcIdToken({
         idToken: expired,
-        issuer: idp1.issuer,
-        clientId: 'client-es256',
+        issuer: idp.issuer,
+        clientId: idp.clientId,
         expectedNonce: 'nonce-xyz',
         jwksUri,
-        fetchImpl: mockFetch,
+        fetchImpl,
         now,
       }),
     ).rejects.toMatchObject({ code: 'oidc_token_expired' });
 
     // Wrong audience rejected
-    const badAud = await signJwt('ES256', idp1.kid, idp1.privateKey, { ...baseClaims, aud: 'other-client' });
+    const badAud = await idp.signIdToken({ ...baseClaims, aud: 'other-client' });
     await expect(
       verifyOidcIdToken({
         idToken: badAud,
-        issuer: idp1.issuer,
-        clientId: 'client-es256',
+        issuer: idp.issuer,
+        clientId: idp.clientId,
         expectedNonce: 'nonce-xyz',
         jwksUri,
-        fetchImpl: mockFetch,
+        fetchImpl,
         now,
       }),
     ).rejects.toMatchObject({ code: 'oidc_invalid_audience' });
 
-    // Key rotation: unknown kid triggers JWKS refresh and succeeds with rotated key!
-    currentJwks = {
-      keys: [{ ...idp2.jwks.keys[0]!, kid: rotatedKid }],
-    };
-    const rotatedToken = await signJwt('ES256', rotatedKid, idp2.privateKey, baseClaims);
+    // Key rotation triggers JWKS refresh and verifies the rotated key
+    await idp.rotateKey();
+    const rotated = await idp.signIdToken(baseClaims);
     const rotatedClaims = await verifyOidcIdToken({
-      idToken: rotatedToken,
-      issuer: idp1.issuer,
-      clientId: 'client-es256',
+      idToken: rotated,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
       expectedNonce: 'nonce-xyz',
       jwksUri,
-      fetchImpl: mockFetch,
+      fetchImpl,
       now,
     });
     expect(rotatedClaims.sub).toBe('user-es256');
   });
 
-  test('blocks unverified email hijack of existing account during OIDC login', async () => {
-    const idp = await createMockOidcIdp('ES256');
-    let nextNonce = '';
-    let nowSec = 0;
-
-    const mockFetch: FetchLike = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === `${idp.issuer}/jwks.json`) return new Response(JSON.stringify(idp.jwks), { status: 200 });
-      if (url === `${idp.issuer}/token`) {
-        const idToken = await signJwt('ES256', idp.kid, idp.privateKey, {
-          iss: idp.issuer,
-          sub: 'attacker-sub',
-          aud: 'client-1',
-          exp: nowSec + 300,
-          nonce: nextNonce,
-          email: 'victim@example.com',
-          email_verified: false,
-        });
-        return new Response(JSON.stringify({ id_token: idToken }), { status: 200 });
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    };
-
-    harness = await createTestHarness({
-      fetchImpl: mockFetch,
-      config: {
-        oidcProviders: {
-          ext: {
-            id: 'ext',
-            issuer: idp.issuer,
-            clientId: 'client-1',
-            redirectUri: 'https://api.example.test/v1/auth/oidc/ext/callback',
-            authorizationEndpoint: `${idp.issuer}/authorize`,
-            tokenEndpoint: `${idp.issuer}/token`,
-            jwksUri: `${idp.issuer}/jwks.json`,
-          },
-        },
+  test('blocks unverified email hijack, enforces allow_email_link/auto_register, handles TOTP MFA redirect, and blocks open redirects', async () => {
+    const idp = await createMockOidcIdp({
+      alg: 'ES256',
+      now: () => harness!.clock.now(),
+      defaultUser: {
+        sub: 'attacker-sub',
+        email: 'victim@example.com',
+        email_verified: false,
       },
     });
-    nowSec = Math.floor(harness.clock.now() / 1000);
-
-    // Pre-existing OTP account for victim@example.com
-    await sendEmailOtp(harness.ctx, { email: 'victim@example.com', callerKey: '198.51.100.20' });
-    await verifyEmailOtp(harness.ctx, { email: 'victim@example.com', code: harness.emails[0]!.code });
-
-    const started = await startOidcAuth(harness.ctx, { providerId: 'ext' });
-    nextNonce = new URL(started.authorizationUrl).searchParams.get('nonce')!;
-    const stateCookie = started.setCookie.split(';')[0]!;
-
-    await expect(
-      completeOidcCallback(harness.ctx, {
-        providerId: 'ext',
-        code: 'c1',
-        state: started.state,
-        cookieHeader: stateCookie,
-      }),
-    ).rejects.toMatchObject({
-      status: 403,
-      code: 'oidc_email_unverified',
+    harness = await createTestHarness({
+      fetchImpl: idp.createFetch(),
+      config: { publicUrl: 'https://cloud.example.test', allowedOrigins: ['https://m.example.test'] },
     });
+
+    // Verify redirect validator blocks open redirects while allowing safe relative and allowed origins
+    expect(validateOidcRedirect('/settings', 'https://cloud.example.test', ['https://m.example.test'])).toBe('/settings');
+    expect(validateOidcRedirect('https://m.example.test/hubs', 'https://cloud.example.test', ['https://m.example.test'])).toBe(
+      'https://m.example.test/hubs',
+    );
+    expect(validateOidcRedirect('https://evil.example/steal', 'https://cloud.example.test', ['https://m.example.test'])).toBe('/');
+    expect(validateOidcRedirect('//evil.example/steal', 'https://cloud.example.test', ['https://m.example.test'])).toBe('/');
+    expect(validateOidcRedirect('/\\evil.example', 'https://cloud.example.test', ['https://m.example.test'])).toBe('/');
+
+    // Pre-existing local user with email victim@example.com
+    const victim = await createTestUser(harness, { username: 'victim', email: 'victim@example.com' });
+
+    await adminUpdateSettings(harness.ctx, {
+      publicOrigin: 'https://cloud.example.test',
+      oidc: {
+        enabled: true,
+        issuer: idp.issuer,
+        client_id: idp.clientId,
+        auto_register: true,
+        allow_email_link: true,
+      },
+    });
+
+    async function runOidcRoundTrip(redirect?: string): Promise<Response> {
+      const startUrl = `https://cloud.example.test/api/auth/oidc/start${redirect ? `?redirect=${encodeURIComponent(redirect)}` : ''}`;
+      const start = await handleCloudHttpRequest(new Request(startUrl), harness!.ctx);
+      const stateCookie = cookiePairByName(start, OIDC_STATE_COOKIE_NAME);
+      const idpRes = await idp.handleRequest(new Request(start.headers.get('location')!));
+      return handleCloudHttpRequest(new Request(idpRes.headers.get('location')!, { headers: { Cookie: stateCookie } }), harness!.ctx);
+    }
+
+    // 1. Unverified email hijack blocked
+    const hijackRes = await runOidcRoundTrip();
+    expect(hijackRes.status).toBe(302);
+    expect(hijackRes.headers.get('location')).toBe('/login?error=oidc_email_unverified');
+
+    // 2. allow_email_link=false blocks even verified email linking
+    idp.defaultUser = { sub: 'legit-sub', email: 'victim@example.com', email_verified: true };
+    await adminUpdateSettings(harness.ctx, {
+      publicOrigin: 'https://cloud.example.test',
+      oidc: { allow_email_link: false },
+    });
+    const noLinkRes = await runOidcRoundTrip();
+    expect(noLinkRes.headers.get('location')).toBe('/login?error=email_link_disabled');
+
+    // 3. auto_register=false blocks brand-new OIDC user
+    idp.defaultUser = { sub: 'new-stranger', email: 'stranger@example.com', email_verified: true };
+    await adminUpdateSettings(harness.ctx, {
+      publicOrigin: 'https://cloud.example.test',
+      oidc: { auto_register: false, allow_email_link: true },
+    });
+    const noRegRes = await runOidcRoundTrip();
+    expect(noRegRes.headers.get('location')).toBe('/login?error=registration_disabled');
+
+    // 4. Verified email links existing account with TOTP enabled -> redirects to /login?mfa=1&redirect=...
+    const setupRes = await handleCloudHttpRequest(
+      new Request('https://cloud.example.test/api/auth/totp/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${victim.token}` },
+      }),
+      harness.ctx,
+    );
+    const { secret } = (await setupRes.json()) as { secret: string };
+    const code = await totpCode(secret, Math.floor(harness.clock.now() / 30_000));
+    await handleCloudHttpRequest(
+      new Request('https://cloud.example.test/api/auth/totp/enable', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${victim.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      }),
+      harness.ctx,
+    );
+
+    idp.defaultUser = { sub: 'victim-linked-sub', email: 'victim@example.com', email_verified: true };
+    const mfaRedirectRes = await runOidcRoundTrip('https://m.example.test/');
+    expect(mfaRedirectRes.status).toBe(302);
+    expect(mfaRedirectRes.headers.get('location')).toBe('/login?mfa=1&redirect=https%3A%2F%2Fm.example.test%2F');
+
+    const pendingCookie = cookiePairByName(mfaRedirectRes, SESSION_COOKIE_NAME);
+    const mePending = await handleCloudHttpRequest(
+      new Request('https://cloud.example.test/api/auth/me', { headers: { Cookie: pendingCookie } }),
+      harness.ctx,
+    );
+    expect(await mePending.json()).toMatchObject({ mfa_pending: true, user: { id: victim.user.id, oidc_linked: true } });
   });
 });

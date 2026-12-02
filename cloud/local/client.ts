@@ -95,16 +95,20 @@ class WsMessageQueue {
 async function apiJson<T = Record<string, unknown>>(
   baseUrl: string,
   path: string,
-  init: { method?: string; token?: string; body?: unknown } = {},
+  init: { method?: string; token?: string; cookie?: string; body?: unknown } = {},
 ): Promise<{ status: number; headers: Headers; data: T }> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (init.token) headers.Authorization = `Bearer ${init.token}`;
+  if (init.cookie) headers.Cookie = init.cookie;
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(`${baseUrl}${path}`, {
     method: init.method ?? 'GET',
     headers,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
+  if (res.status === 204) {
+    return { status: res.status, headers: res.headers, data: {} as T };
+  }
   const data = (await res.json()) as T;
   return { status: res.status, headers: res.headers, data };
 }
@@ -114,8 +118,8 @@ function assert(cond: unknown, message: string): asserts cond {
 }
 
 /**
- * Exercises the full P7b lifecycle against a local debug signaling server:
- * 1. Email OTP login + Headless CLI device-code login
+ * Exercises the full Veldr Cloud lifecycle against a local server:
+ * 1. First-run bootstrap admin setup + password login + device-code CLI login
  * 2. Hub registration & opt-in publishing to directory
  * 3. QR pairing with Ed25519 Proof-of-Possession + operator confirmation
  * 4. Push subscription + opaque HPKE ciphertext relay + eventId deduplication
@@ -126,47 +130,60 @@ function assert(cond: unknown, message: string): asserts cond {
 export async function runLocalDebugFlow(options: {
   baseUrl: string;
   wsBaseUrl: string;
-  getLastOtp: (email: string) => Promise<string>;
+  bootstrapSecret: string;
 }): Promise<DebugFlowSummary> {
-  const email = 'debug-user@example.com';
+  const username = 'debugadmin';
+  const password = 'debug-password-1234';
+  const email = 'debug-admin@example.com';
 
-  // 1a. Email OTP login
-  const sendRes = await apiJson(options.baseUrl, '/v1/auth/otp/send', {
-    method: 'POST',
-    body: { email },
-  });
-  assert(sendRes.status === 200, `OTP send failed (${sendRes.status})`);
-  const otpCode = await options.getLastOtp(email);
+  // 1a. Verify /api/info & bootstrap first admin
+  const infoBefore = await apiJson<{ setup_required: boolean }>(options.baseUrl, '/api/info');
+  assert(infoBefore.status === 200 && infoBefore.data.setup_required === true, 'Expected setup_required=true before setup');
 
-  const verifyRes = await apiJson<{ account: { id: string }; token: string }>(options.baseUrl, '/v1/auth/otp/verify', {
+  const setupRes = await apiJson<{ user: { id: string; role: string } }>(options.baseUrl, '/api/setup', {
     method: 'POST',
-    body: { email, code: otpCode },
+    body: { secret: options.bootstrapSecret, username, password, email },
   });
-  assert(verifyRes.status === 200, `OTP verify failed (${verifyRes.status})`);
-  const setCookie = verifyRes.headers.get('set-cookie') ?? '';
-  assert(setCookie.includes('HttpOnly') && setCookie.includes('Secure'), 'Expected Secure HttpOnly session cookie');
-  const accountId = verifyRes.data.account.id;
-  const webToken = verifyRes.data.token;
+  assert(setupRes.status === 201 && setupRes.data.user.role === 'admin', `Setup failed (${setupRes.status})`);
 
-  // 1b. Headless CLI device-code login
-  const dcStart = await apiJson<{ deviceCode: string; userCode: string }>(options.baseUrl, '/v1/auth/device-code/start', {
+  // 1b. Password login (verifying HttpOnly cookie session)
+  const loginRes = await apiJson<{ user: { id: string }; mfa_required: boolean }>(options.baseUrl, '/api/auth/login', {
     method: 'POST',
-    body: { clientName: 'debug-cli', deviceClass: 'desktop' },
+    body: { username: email, password },
   });
-  assert(dcStart.status === 200, `Device-code start failed (${dcStart.status})`);
+  assert(loginRes.status === 200 && !loginRes.data.mfa_required, `Login failed (${loginRes.status})`);
+  const setCookie = loginRes.headers.get('set-cookie') ?? '';
+  assert(setCookie.includes('HttpOnly') && setCookie.includes('SameSite=Lax'), 'Expected HttpOnly SameSite=Lax session cookie');
+  const webCookie = setCookie.split(';')[0]!;
+  const accountId = loginRes.data.user.id;
 
-  const dcApprove = await apiJson(options.baseUrl, '/v1/auth/device-code/approve', {
-    method: 'POST',
-    token: webToken,
-    body: { userCode: dcStart.data.userCode, approve: true },
-  });
-  assert(dcApprove.status === 200, `Device-code approve failed (${dcApprove.status})`);
+  // 1c. Headless CLI/Hub device-code login
+  const dcStart = await apiJson<{ device_code: string; user_code: string; verification_url: string }>(
+    options.baseUrl,
+    '/api/device-code/start',
+    {
+      method: 'POST',
+      body: { client_name: 'debug-cli', device_class: 'desktop' },
+    },
+  );
+  assert(dcStart.status === 200 && dcStart.data.verification_url.endsWith('/device'), `Device-code start failed (${dcStart.status})`);
 
-  const dcPoll = await apiJson<{ token: string }>(options.baseUrl, '/v1/auth/device-code/poll', {
-    method: 'POST',
-    body: { deviceCode: dcStart.data.deviceCode },
+  const dcInfo = await apiJson<{ status: string }>(options.baseUrl, `/api/device-code/${dcStart.data.user_code}`, {
+    cookie: webCookie,
   });
-  assert(dcPoll.status === 200 && dcPoll.data.token, `Device-code poll failed (${dcPoll.status})`);
+  assert(dcInfo.status === 200 && dcInfo.data.status === 'pending', `Device-code info failed (${dcInfo.status})`);
+
+  const dcApprove = await apiJson(options.baseUrl, `/api/device-code/${dcStart.data.user_code}/approve`, {
+    method: 'POST',
+    cookie: webCookie,
+  });
+  assert(dcApprove.status === 204, `Device-code approve failed (${dcApprove.status})`);
+
+  const dcPoll = await apiJson<{ token: string; user: { id: string } }>(options.baseUrl, '/api/device-code/poll', {
+    method: 'POST',
+    body: { device_code: dcStart.data.device_code },
+  });
+  assert(dcPoll.status === 200 && dcPoll.data.token && dcPoll.data.user.id === accountId, `Device-code poll failed (${dcPoll.status})`);
   const cliToken = dcPoll.data.token;
 
   // 2. Register Hub (default unpublished) -> opt-in publish -> verify discovery
@@ -174,7 +191,7 @@ export async function runLocalDebugFlow(options: {
   const regHub = await apiJson<{ hub: { hubId: string; published: boolean } }>(options.baseUrl, '/v1/hubs', {
     method: 'POST',
     token: cliToken,
-    body: { name: 'Debug Workstation Hub', hubPubkey, version: '0.1.0-debug' },
+    body: { name: 'Debug Workstation Hub', hubPubkey, version: '0.2.0-debug' },
   });
   assert(regHub.status === 201 && !regHub.data.hub.published, 'Hub should default to unpublished');
   const hubId = regHub.data.hub.hubId;
@@ -190,7 +207,7 @@ export async function runLocalDebugFlow(options: {
   assert(pubHub.status === 200 && pubHub.data.hub.published, 'Hub publish failed');
 
   const dirRes = await apiJson<{ hubs: Array<{ hubId: string }> }>(options.baseUrl, '/v1/directory/hubs', {
-    token: webToken,
+    cookie: webCookie,
   });
   assert(dirRes.status === 200 && dirRes.data.hubs.some((h) => h.hubId === hubId), 'Published Hub missing from directory');
 
@@ -220,7 +237,7 @@ export async function runLocalDebugFlow(options: {
 
   const claimRes = await apiJson(options.baseUrl, `/v1/pairing/sessions/${qr.sessionId}/claim`, {
     method: 'POST',
-    token: webToken,
+    cookie: webCookie,
     body: {
       credential: qr.credential,
       deviceName: 'Debug Phone',
@@ -233,13 +250,20 @@ export async function runLocalDebugFlow(options: {
   });
   assert(claimRes.status === 200, `Pairing claim failed (${claimRes.status})`);
 
-  const confirmRes = await apiJson<{ pairing: { deviceId: string } }>(options.baseUrl, `/v1/pairing/sessions/${qr.sessionId}/confirm`, {
-    method: 'POST',
-    token: cliToken,
-    body: { confirmedBy: 'debug-operator' },
-  });
-  assert(confirmRes.status === 200, `Pairing confirm failed (${confirmRes.status})`);
-  const deviceId = confirmRes.data.pairing.deviceId;
+  const confirmRes = await apiJson<{ pairing: { deviceId: string }; device: { id: string } }>(
+    options.baseUrl,
+    `/v1/pairing/sessions/${qr.sessionId}/confirm`,
+    {
+      method: 'POST',
+      token: cliToken,
+      body: { confirmedBy: 'debug-operator' },
+    },
+  );
+  assert(
+    confirmRes.status === 200 && confirmRes.data.device.id === confirmRes.data.pairing.deviceId,
+    `Pairing confirm failed (${confirmRes.status})`,
+  );
+  const deviceId = confirmRes.data.device.id;
 
   // 4. Push subscription & opaque HPKE ciphertext relay + deduplication
   const pushKeyPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])) as CryptoKeyPair;
@@ -248,7 +272,7 @@ export async function runLocalDebugFlow(options: {
 
   const subRes = await apiJson<{ subscription: { routingId: string } }>(options.baseUrl, '/v1/push/subscriptions', {
     method: 'POST',
-    token: webToken,
+    cookie: webCookie,
     body: {
       deviceId,
       hubId,
@@ -288,7 +312,7 @@ export async function runLocalDebugFlow(options: {
     turn: { username: string; credential: string };
   }>(options.baseUrl, '/v1/signal/tickets', {
     method: 'POST',
-    token: webToken,
+    cookie: webCookie,
     body: { hubId, role: 'client', deviceId, requirePairing: true },
   });
   assert(clientTkt.status === 201 && clientTkt.data.lease, 'Client ticket failed');
@@ -341,7 +365,7 @@ export async function runLocalDebugFlow(options: {
   // 7. Cloud revoke device -> immediately closes WS & blocks tickets, lease renewals, and push!
   const revokeRes = await apiJson(options.baseUrl, `/v1/devices/${deviceId}/revoke`, {
     method: 'POST',
-    token: webToken,
+    cookie: webCookie,
   });
   assert(revokeRes.status === 200, 'Device revoke failed');
 
@@ -350,7 +374,7 @@ export async function runLocalDebugFlow(options: {
 
   const revokedTicket = await apiJson<{ error: string }>(options.baseUrl, '/v1/signal/tickets', {
     method: 'POST',
-    token: webToken,
+    cookie: webCookie,
     body: { hubId, role: 'client', deviceId },
   });
   assert(revokedTicket.status === 403 && revokedTicket.data.error === 'device_revoked', 'Revoked device ticket must fail');
@@ -392,21 +416,17 @@ export async function runLocalDebugFlow(options: {
 
 if (import.meta.main) {
   const urlFlagIdx = process.argv.indexOf('--url');
+  const secretFlagIdx = process.argv.indexOf('--bootstrap-secret');
   const externalUrl = urlFlagIdx >= 0 ? process.argv[urlFlagIdx + 1] : undefined;
 
   if (externalUrl) {
+    const bootstrapSecret = (secretFlagIdx >= 0 ? process.argv[secretFlagIdx + 1] : undefined) ?? process.env.BOOTSTRAP_SECRET ?? '';
+    if (!bootstrapSecret) {
+      throw new Error('Pass --bootstrap-secret <secret> or set BOOTSTRAP_SECRET when targeting an external server');
+    }
     const baseUrl = externalUrl.replace(/\/+$/, '');
     const wsBaseUrl = baseUrl.replace(/^http/, 'ws');
-    const summary = await runLocalDebugFlow({
-      baseUrl,
-      wsBaseUrl,
-      async getLastOtp(email) {
-        const res = await fetch(`${baseUrl}/_debug/last-otp?email=${encodeURIComponent(email)}`);
-        if (!res.ok) throw new Error(`Failed to fetch debug OTP (${res.status})`);
-        const data = (await res.json()) as { code: string };
-        return data.code;
-      },
-    });
+    const summary = await runLocalDebugFlow({ baseUrl, wsBaseUrl, bootstrapSecret });
     console.log(JSON.stringify(summary, null, 2));
   } else {
     const handle = await startLocalCloudServer({ port: 0, enableDebugEndpoints: false });
@@ -414,11 +434,7 @@ if (import.meta.main) {
       const summary = await runLocalDebugFlow({
         baseUrl: handle.url,
         wsBaseUrl: handle.wsUrl,
-        async getLastOtp(email) {
-          const found = [...handle.capturedEmails].reverse().find((e) => e.email === email);
-          if (!found) throw new Error(`No OTP captured for ${email}`);
-          return found.code;
-        },
+        bootstrapSecret: handle.bootstrapSecret!,
       });
       console.log(JSON.stringify(summary, null, 2));
     } finally {

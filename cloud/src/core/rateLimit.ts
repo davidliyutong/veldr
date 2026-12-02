@@ -2,9 +2,9 @@ import type { SqlDatabase } from '../db/adapter';
 import { CloudError, type CloudConfig, type RateLimitPolicy } from '../types';
 
 export const DEFAULT_RATE_LIMITS: RateLimitPolicy = {
-  otpSendPerEmail: { limit: 5, windowMs: 15 * 60_000 },
-  otpSendPerCaller: { limit: 20, windowMs: 15 * 60_000 },
-  otpVerifyPerEmail: { limit: 10, windowMs: 15 * 60_000 },
+  setupPerCaller: { limit: 15, windowMs: 15 * 60_000 },
+  loginPerCaller: { limit: 30, windowMs: 15 * 60_000 },
+  loginPerIdentity: { limit: 10, windowMs: 15 * 60_000 },
   deviceCodeStartPerCaller: { limit: 15, windowMs: 15 * 60_000 },
   deviceCodePollPerCode: { limit: 60, windowMs: 10 * 60_000 },
   ticketIssuePerAccount: { limit: 60, windowMs: 60_000 },
@@ -79,10 +79,11 @@ export async function assertRateLimit(
   windowMs: number,
   now: number,
   errorCode = 'rate_limited',
+  status = 429,
 ): Promise<RateLimitResult> {
   const res = await checkRateLimit(db, bucketKey, limit, windowMs, now);
   if (!res.allowed) {
-    throw new CloudError(429, errorCode, 'Too many requests', {
+    throw new CloudError(status, errorCode, 'Too many requests', {
       retryAfterSec: res.retryAfterSec,
       resetAt: res.resetAt,
     });

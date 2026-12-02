@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { sendEmailOtp, verifyEmailOtp } from '../src/core/auth';
 import { base64UrlEncode, randomBytes, toBuffer, utf8Encode } from '../src/core/crypto';
 import { MAX_ACTIVE_DEVICES_PER_ACCOUNT, registerDevice, revokeDevice } from '../src/core/devices';
 import { registerHub } from '../src/core/directory';
@@ -10,7 +9,7 @@ import {
   createPairingSession,
   MAX_PAIRING_TTL_MS,
 } from '../src/core/pairing';
-import { createTestHarness, type TestHarness } from './helpers';
+import { createTestHarness, createTestUser, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
 
@@ -20,16 +19,15 @@ afterEach(() => {
 });
 
 async function setupAccountAndHub(h: TestHarness) {
-  await sendEmailOtp(h.ctx, { email: 'pair@example.com', callerKey: '198.51.100.30' });
-  const auth = await verifyEmailOtp(h.ctx, { email: 'pair@example.com', code: h.emails.at(-1)!.code });
+  const auth = await createTestUser(h, { username: 'pairuser', email: 'pair@example.com' });
   const hubPubkey = base64UrlEncode(randomBytes(32));
   const hub = await registerHub(h.ctx, {
-    accountId: auth.account.id,
+    accountId: auth.user.id,
     name: 'Studio Hub',
     hubPubkey,
     published: true,
   });
-  return { accountId: auth.account.id, hub };
+  return { accountId: auth.user.id, hub };
 }
 
 async function makeEd25519Identity() {

@@ -33,7 +33,7 @@ interface PushSubscriptionRow {
 
 interface PushSubJoinRow extends PushSubscriptionRow {
   device_revoked_at: number | null;
-  account_disabled: number;
+  user_status: string;
 }
 
 function mapPushSubscriptionRow(row: PushSubscriptionRow): PushSubscriptionRecord {
@@ -274,17 +274,17 @@ export async function enqueuePushRelay(
   );
 
   const sub = await ctx.db.first<PushSubJoinRow>(
-    `SELECT ps.*, d.revoked_at AS device_revoked_at, a.disabled AS account_disabled
+    `SELECT ps.*, d.revoked_at AS device_revoked_at, u.status AS user_status
      FROM push_subscriptions ps
      JOIN devices d ON d.id = ps.device_id
-     JOIN accounts a ON a.id = ps.account_id
+     JOIN users u ON u.id = ps.account_id
      WHERE ps.routing_id = ?`,
     [payload.routingId],
   );
   if (!sub || sub.account_id !== input.accountId) {
     throw new CloudError(404, 'push_subscription_not_found', 'Push routingId not found');
   }
-  if (sub.account_disabled === 1) {
+  if (sub.user_status !== 'active') {
     throw new CloudError(403, 'account_disabled', 'Account is disabled');
   }
   if (sub.device_revoked_at !== null) {
@@ -467,15 +467,15 @@ export interface PushDeliveryOutcome {
 export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRelayPayload): Promise<PushDeliveryOutcome> {
   const now = ctx.now();
   const sub = await ctx.db.first<PushSubJoinRow>(
-    `SELECT ps.*, d.revoked_at AS device_revoked_at, a.disabled AS account_disabled
+    `SELECT ps.*, d.revoked_at AS device_revoked_at, u.status AS user_status
      FROM push_subscriptions ps
      JOIN devices d ON d.id = ps.device_id
-     JOIN accounts a ON a.id = ps.account_id
+     JOIN users u ON u.id = ps.account_id
      WHERE ps.routing_id = ?`,
     [payload.routingId],
   );
 
-  if (!sub || sub.disabled_at !== null || sub.device_revoked_at !== null || sub.account_disabled === 1) {
+  if (!sub || sub.disabled_at !== null || sub.device_revoked_at !== null || sub.user_status !== 'active') {
     await ctx.db.run(
       `UPDATE push_deliveries SET status = 'rejected_revoked', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`,
       [payload.routingId, payload.eventId],

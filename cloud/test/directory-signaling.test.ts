@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { sendEmailOtp, verifyEmailOtp } from '../src/core/auth';
 import { base64UrlEncode, randomBytes } from '../src/core/crypto';
 import { registerDevice, revokeDevice } from '../src/core/devices';
 import { listPublishedDirectoryHubs, registerHub, setHubPublished } from '../src/core/directory';
@@ -19,7 +18,7 @@ import {
   DO_HEADER_ROLE,
 } from '../src/do/hubSignaling';
 import { handleWorkerFetch } from '../src/worker';
-import { createMockSignalingDOHarness, createMockWorkerEnv, createTestHarness, type TestHarness } from './helpers';
+import { createMockSignalingDOHarness, createMockWorkerEnv, createTestHarness, createTestUser, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
 
@@ -29,10 +28,9 @@ afterEach(() => {
 });
 
 async function setupUserHubDevice(h: TestHarness) {
-  await sendEmailOtp(h.ctx, { email: 'signal@example.com', callerKey: '198.51.100.40' });
-  const auth = await verifyEmailOtp(h.ctx, { email: 'signal@example.com', code: h.emails.at(-1)!.code });
+  const auth = await createTestUser(h, { username: 'signaluser', email: 'signal@example.com' });
   const hub = await registerHub(h.ctx, {
-    accountId: auth.account.id,
+    accountId: auth.user.id,
     name: 'GPU Server Hub',
     hubPubkey: base64UrlEncode(randomBytes(32)),
     endpoints: [
@@ -41,12 +39,12 @@ async function setupUserHubDevice(h: TestHarness) {
     ],
   });
   const device = await registerDevice(h.ctx, {
-    accountId: auth.account.id,
+    accountId: auth.user.id,
     name: 'Laptop',
     pubkey: base64UrlEncode(randomBytes(32)),
     deviceClass: 'desktop',
   });
-  return { auth, hub, device };
+  return { auth: { account: auth.user, token: auth.token }, hub, device };
 }
 
 describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO', () => {

@@ -1,9 +1,10 @@
-import { DEFAULT_VAPID_SUBJECT, DEVICE_VERIFY_URL } from './brand';
+import { createCloudApp, errorResponse } from './app';
+import { DEFAULT_VAPID_SUBJECT } from './brand';
 import { setHubOnlinePresence } from './core/directory';
 import { deliverPushJob } from './core/push';
-import { errorResponse, handleCloudHttpRequest } from './core/router';
 import { redeemSignalingTicket } from './core/signaling';
 import { D1SqlAdapter } from './db/adapter';
+import { pruneExpiredRecords } from './db/retention';
 import {
   DO_HEADER_DEVICE_CLASS,
   DO_HEADER_DEVICE_ID,
@@ -13,49 +14,35 @@ import {
   DO_HEADER_ROLE,
   HubSignalingDO,
 } from './do/hubSignaling';
-import {
-  CloudError,
-  type CloudConfig,
-  type CloudServiceContext,
-  type FetchLike,
-  type OidcProviderConfig,
-  type OtpEmailMessage,
-  type PushRelayPayload,
-  type VapidConfig,
-} from './types';
+import { CloudError, type CloudConfig, type CloudServiceContext, type FetchLike, type PushRelayPayload, type VapidConfig } from './types';
 
 export { HubSignalingDO };
 
 export interface WorkerEnv {
   DB: D1Database;
   HUB_SIGNALING: DurableObjectNamespace;
-  PUSH_QUEUE: Queue<PushRelayPayload>;
-  OTP_PEPPER: string;
-  TURN_SHARED_SECRET: string;
-  TURN_URLS?: string;
-  TURN_HMAC_ALG?: 'SHA-1' | 'SHA-256';
-  DEVICE_VERIFY_URL?: string;
+  PUSH_QUEUE?: Queue<PushRelayPayload>;
+  ASSETS?: Fetcher;
+  APP_SECRET: string;
+  BOOTSTRAP_SECRET?: string;
+  PUBLIC_URL?: string;
   COOKIE_DOMAIN?: string;
   CORS_ALLOWED_ORIGINS?: string;
-  OIDC_PROVIDERS_JSON?: string;
+  TURN_SHARED_SECRET?: string;
+  TURN_URLS?: string;
+  TURN_HMAC_ALG?: 'SHA-1' | 'SHA-256';
   VAPID_SUBJECT?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY_JWK?: string;
-  EMAIL_WEBHOOK_URL?: string;
-  EMAIL_WEBHOOK_TOKEN?: string;
 }
 
 export interface WorkerTestOverrides {
   now?: () => number;
   fetchImpl?: FetchLike;
-  sendOtpEmail?: (msg: OtpEmailMessage) => Promise<void>;
+  waitUntil?: (p: Promise<unknown>) => void;
 }
 
-function parseOidcProviders(raw?: string): Record<string, OidcProviderConfig> | undefined {
-  if (!raw?.trim()) return undefined;
-  const parsed = JSON.parse(raw) as Record<string, OidcProviderConfig>;
-  return parsed;
-}
+const workerApp = createCloudApp();
 
 function parseVapidConfig(env: WorkerEnv): VapidConfig | undefined {
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY_JWK) return undefined;
@@ -77,37 +64,16 @@ export function buildWorkerConfig(env: WorkerEnv): CloudConfig {
     .filter(Boolean);
 
   return {
-    otpPepper: env.OTP_PEPPER,
-    turnSharedSecret: env.TURN_SHARED_SECRET,
+    appSecret: env.APP_SECRET || '',
+    bootstrapSecret: env.BOOTSTRAP_SECRET || undefined,
+    publicUrl: env.PUBLIC_URL || undefined,
+    turnSharedSecret: env.TURN_SHARED_SECRET || undefined,
     turnUrls,
     turnHmacAlgorithm: env.TURN_HMAC_ALG === 'SHA-256' ? 'SHA-256' : 'SHA-1',
-    deviceVerifyUrl: env.DEVICE_VERIFY_URL || DEVICE_VERIFY_URL,
-    secureCookies: true,
     cookieDomain: env.COOKIE_DOMAIN || undefined,
     allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : undefined,
-    oidcProviders: parseOidcProviders(env.OIDC_PROVIDERS_JSON),
     vapid: parseVapidConfig(env),
     allowInsecurePushEndpoints: false,
-  };
-}
-
-function createEmailSender(env: WorkerEnv, fetchImpl: FetchLike): (msg: OtpEmailMessage) => Promise<void> {
-  return async (msg) => {
-    if (!env.EMAIL_WEBHOOK_URL) {
-      throw new CloudError(500, 'email_delivery_not_configured', 'OTP email delivery webhook is not configured');
-    }
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (env.EMAIL_WEBHOOK_TOKEN) {
-      headers.Authorization = `Bearer ${env.EMAIL_WEBHOOK_TOKEN}`;
-    }
-    const res = await fetchImpl(env.EMAIL_WEBHOOK_URL, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(msg),
-    });
-    if (!res.ok) {
-      throw new CloudError(502, 'email_delivery_failed', `OTP email delivery failed (${res.status})`);
-    }
   };
 }
 
@@ -116,15 +82,27 @@ export function buildWorkerServiceContext(env: WorkerEnv, overrides?: WorkerTest
   const db = new D1SqlAdapter(env.DB);
   const config = buildWorkerConfig(env);
 
-  return {
+  const serviceCtx: CloudServiceContext = {
     db,
     config,
     now: overrides?.now ?? (() => Date.now()),
     fetchImpl,
-    sendOtpEmail: overrides?.sendOtpEmail ?? createEmailSender(env, fetchImpl),
     pushQueue: {
       async enqueue(payload: PushRelayPayload) {
-        await env.PUSH_QUEUE.send(payload);
+        if (env.PUSH_QUEUE) {
+          await env.PUSH_QUEUE.send(payload);
+          return;
+        }
+        // Fallback for self-hosted Workers deployments without Cloudflare Queues enabled.
+        const delivery = deliverPushJob(serviceCtx, payload).then(
+          () => undefined,
+          () => undefined,
+        );
+        if (overrides?.waitUntil) {
+          overrides.waitUntil(delivery);
+        } else {
+          await delivery;
+        }
       },
     },
     signalingNotifier: {
@@ -140,6 +118,14 @@ export function buildWorkerServiceContext(env: WorkerEnv, overrides?: WorkerTest
           }),
         );
       },
+      async revokeHub(hubId: string, reason = 'account_disabled') {
+        const stub = env.HUB_SIGNALING.get(env.HUB_SIGNALING.idFromName(hubId));
+        await stub.fetch('https://hub-signaling.internal/revoke-hub', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason }),
+        });
+      },
       async getHubStatus(hubId: string) {
         const stub = env.HUB_SIGNALING.get(env.HUB_SIGNALING.idFromName(hubId));
         const res = await stub.fetch('https://hub-signaling.internal/status', { method: 'GET' });
@@ -149,6 +135,8 @@ export function buildWorkerServiceContext(env: WorkerEnv, overrides?: WorkerTest
       },
     },
   };
+
+  return serviceCtx;
 }
 
 async function handleSignalingUpgrade(request: Request, env: WorkerEnv, serviceCtx: CloudServiceContext, hubId: string): Promise<Response> {
@@ -183,16 +171,31 @@ async function handleSignalingUpgrade(request: Request, env: WorkerEnv, serviceC
   );
 }
 
-export async function handleWorkerFetch(request: Request, env: WorkerEnv, overrides?: WorkerTestOverrides): Promise<Response> {
-  const serviceCtx = buildWorkerServiceContext(env, overrides);
+function isWorkerApiPath(pathname: string): boolean {
+  return pathname === '/health' || pathname === '/api' || pathname.startsWith('/api/') || pathname === '/v1' || pathname.startsWith('/v1/');
+}
+
+export async function handleWorkerFetch(
+  request: Request,
+  env: WorkerEnv,
+  overrides?: WorkerTestOverrides,
+  executionCtx?: ExecutionContext,
+): Promise<Response> {
+  const waitUntil = overrides?.waitUntil ?? (executionCtx ? (p: Promise<unknown>) => executionCtx.waitUntil(p) : undefined);
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+
+  if (env.ASSETS && !isWorkerApiPath(path)) {
+    return env.ASSETS.fetch(request);
+  }
+
+  const serviceCtx = buildWorkerServiceContext(env, { ...overrides, waitUntil });
   try {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
     const signalMatch = /^\/v1\/signal\/([A-Za-z0-9_-]+)$/.exec(path);
     if (request.method === 'GET' && signalMatch) {
       return await handleSignalingUpgrade(request, env, serviceCtx, signalMatch[1]!);
     }
-    return await handleCloudHttpRequest(request, serviceCtx);
+    return await workerApp.fetch(request, { ctx: serviceCtx, waitUntil }, executionCtx);
   } catch (err) {
     return errorResponse(request, serviceCtx, err);
   }
@@ -218,12 +221,22 @@ export async function handleWorkerPushQueue(
   }
 }
 
+export async function handleWorkerScheduled(env: WorkerEnv, overrides?: WorkerTestOverrides): Promise<void> {
+  const db = new D1SqlAdapter(env.DB);
+  const now = overrides?.now ? overrides.now() : Date.now();
+  await pruneExpiredRecords(db, now);
+}
+
 export default {
-  async fetch(request: Request, env: WorkerEnv, _ctx: ExecutionContext): Promise<Response> {
-    return handleWorkerFetch(request, env);
+  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
+    return handleWorkerFetch(request, env, undefined, ctx);
   },
 
   async queue(batch: MessageBatch<PushRelayPayload>, env: WorkerEnv, _ctx: ExecutionContext): Promise<void> {
     await handleWorkerPushQueue(batch, env);
+  },
+
+  async scheduled(_event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(handleWorkerScheduled(env));
   },
 };

@@ -2,20 +2,26 @@ import { DOMAIN, ENV_PREFIX, NAME, SLUG } from '../../backend/shared/lib/brand';
 
 export { DOMAIN, ENV_PREFIX, NAME, SLUG };
 
-/** Production cloud API hostname. */
-export const API_HOST = `api.${DOMAIN}`;
+/** Cloud service version. */
+export const CLOUD_VERSION = '0.2.0';
 
-/** Production cloud API base URL. */
-export const API_BASE_URL = `https://${API_HOST}`;
+/** Default site display name for cloud deployments. */
+export const DEFAULT_SITE_NAME = `${NAME.charAt(0).toUpperCase()}${NAME.slice(1)} Cloud`;
 
-/** Default app verification URL base for headless CLI device-code login. */
-export const DEVICE_VERIFY_URL = `https://${DOMAIN}/device`;
+/** Canonical default cloud hostname (`cloud.<DOMAIN>`). */
+export const CLOUD_HOST = `cloud.${DOMAIN}`;
 
-/** Session cookie name (Secure, HttpOnly, SameSite=Lax). */
+/** Default cloud base URL. */
+export const CLOUD_BASE_URL = `https://${CLOUD_HOST}`;
+
+/** Session cookie name (HttpOnly, SameSite=Lax, Secure on HTTPS). */
 export const SESSION_COOKIE_NAME = `${SLUG}_session`;
 
-/** Short-lived OIDC state binding cookie name. */
+/** Short-lived host-only OIDC state cookie name. */
 export const OIDC_STATE_COOKIE_NAME = `${SLUG}_oidc`;
+
+/** Opaque session token prefix. */
+export const SESSION_TOKEN_PREFIX = `${SLUG}_`;
 
 /** Canonical domain-separation tag for QR pairing proof-of-possession signatures. */
 export const PAIR_POP_DOMAIN = `${SLUG}-pair-pop-v1`;

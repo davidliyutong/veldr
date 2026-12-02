@@ -7,12 +7,12 @@ import {
   type SignalingRole,
   type TurnCredentials,
 } from '../types';
-import { getAccountById } from './auth';
 import { hmacBase64, randomId, randomToken, sha256Hex, timingSafeEqualString } from './crypto';
 import { getDeviceById } from './devices';
 import { getHubById } from './directory';
 import { assertCloudSessionAuthorized, issueSessionLease, MAX_LEASE_TTL_MS } from './leases';
 import { assertRateLimit, resolveRateLimits } from './rateLimit';
+import { getUserById } from './users';
 
 export const DEFAULT_TICKET_TTL_MS = 60_000;
 export const MAX_TICKET_TTL_MS = 120_000;
@@ -97,6 +97,7 @@ export async function verifyTurnCredentials(
   config: CloudConfig,
   input: { username: string; credential: string; now: number },
 ): Promise<boolean> {
+  if (!config.turnSharedSecret) return false;
   const colonIdx = input.username.indexOf(':');
   if (colonIdx <= 0) return false;
   const expSec = Number(input.username.slice(0, colonIdx));
@@ -166,8 +167,8 @@ export async function issueSignalingTicket(
       requirePairing: input.requirePairing,
     });
   } else {
-    const account = await getAccountById(ctx.db, input.accountId);
-    if (!account || account.disabled) {
+    const user = await getUserById(ctx.db, input.accountId);
+    if (!user || user.status !== 'active') {
       throw new CloudError(403, 'account_disabled', 'Account is disabled');
     }
     const hub = await getHubById(ctx.db, input.hubId);
@@ -192,10 +193,13 @@ export async function issueSignalingTicket(
     [ticketId, ticketHash, input.accountId, input.hubId, deviceId, input.role, leaseBundle?.lease.id ?? null, expiresAt, now],
   );
 
-  const turn = await generateTurnCredentials(ctx.config, {
-    subject: deviceId ? `${input.hubId}:${deviceId}` : `${input.hubId}:hub`,
-    now,
-  });
+  const turn: TurnCredentials =
+    ctx.config.turnSharedSecret || ctx.config.turnUrls.length > 0
+      ? await generateTurnCredentials(ctx.config, {
+          subject: deviceId ? `${input.hubId}:${deviceId}` : `${input.hubId}:hub`,
+          now,
+        })
+      : { urls: [], username: '', credential: '', ttlSeconds: 0, expiresAt: now };
 
   return {
     ticketId,

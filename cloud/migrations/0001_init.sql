@@ -1,52 +1,76 @@
--- P7b Cloud Account, Hub Directory, QR Pairing, Signaling, Leases, and Push Relay
+-- Veldr Cloud: Account, Admin, OIDC, TOTP, Device-Code, Hub Directory, QR Pairing, Signaling, Leases, and Push Relay
 -- Compatible with Cloudflare D1 (SQLite) and local bun:sqlite.
 
 PRAGMA foreign_keys = ON;
 
--- Accounts, including external OIDC subject linkage.
-CREATE TABLE IF NOT EXISTS accounts (
-  id TEXT PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE,
-  email_verified INTEGER NOT NULL DEFAULT 0,
-  display_name TEXT,
-  oidc_issuer TEXT,
-  oidc_subject TEXT,
-  disabled INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
+-- Runtime settings edited by admins (site metadata, external OIDC IdP configuration).
+-- Sensitive values (e.g. OIDC client_secret) are AES-GCM encrypted using APP_SECRET before storage.
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_oidc_subject
-  ON accounts (oidc_issuer, oidc_subject)
-  WHERE oidc_issuer IS NOT NULL AND oidc_subject IS NOT NULL;
-
--- Short-lived, single-use email OTPs (stored only as keyed hash).
-CREATE TABLE IF NOT EXISTS email_otps (
+-- Users (local password + optional TOTP MFA, and/or external OIDC subject linkage).
+CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
-  email TEXT NOT NULL,
-  code_hash TEXT NOT NULL,
-  salt TEXT NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  max_attempts INTEGER NOT NULL DEFAULT 5,
-  expires_at INTEGER NOT NULL,
-  consumed_at INTEGER,
-  created_at INTEGER NOT NULL
+  username TEXT NOT NULL,
+  email TEXT,
+  display_name TEXT,
+  password_hash TEXT,
+  oidc_issuer TEXT,
+  oidc_subject TEXT,
+  role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+  totp_secret TEXT,
+  totp_enabled INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  last_login_at INTEGER,
+  updated_at INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_email_otps_email_created
-  ON email_otps (email, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_email_otps_expires
-  ON email_otps (expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username
+  ON users (username COLLATE NOCASE);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email
+  ON users (email COLLATE NOCASE)
+  WHERE email IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc_subject
+  ON users (oidc_issuer, oidc_subject)
+  WHERE oidc_issuer IS NOT NULL AND oidc_subject IS NOT NULL;
 
--- Headless CLI device-code login flow (short-lived, single-use).
+-- Sessions backing HttpOnly cookie sessions ('web') and Hub/CLI bearer tokens ('cli').
+-- `id` is the SHA-256 hex digest of the opaque random token; raw tokens are never stored.
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('web', 'cli')),
+  name TEXT,
+  device_id TEXT,
+  mfa_pending INTEGER NOT NULL DEFAULT 0,
+  mfa_failures INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user
+  ON sessions (user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires
+  ON sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_device
+  ON sessions (device_id)
+  WHERE device_id IS NOT NULL;
+
+-- Headless Hub/CLI device-code login flow (RFC 8628 semantics, short-lived, single-use).
 CREATE TABLE IF NOT EXISTS device_codes (
   device_code_hash TEXT PRIMARY KEY,
   user_code TEXT NOT NULL UNIQUE,
   client_name TEXT NOT NULL,
   device_class TEXT NOT NULL DEFAULT 'desktop' CHECK (device_class IN ('desktop', 'mobile')),
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'denied', 'consumed', 'expired')),
-  account_id TEXT REFERENCES accounts (id) ON DELETE CASCADE,
-  poll_interval_ms INTEGER NOT NULL DEFAULT 5000,
+  user_id TEXT REFERENCES users (id) ON DELETE CASCADE,
+  poll_interval_ms INTEGER NOT NULL DEFAULT 3000,
   last_polled_at INTEGER,
   poll_count INTEGER NOT NULL DEFAULT 0,
   expires_at INTEGER NOT NULL,
@@ -57,46 +81,14 @@ CREATE TABLE IF NOT EXISTS device_codes (
 
 CREATE INDEX IF NOT EXISTS idx_device_codes_expires
   ON device_codes (expires_at);
+CREATE INDEX IF NOT EXISTS idx_device_codes_user
+  ON device_codes (user_id)
+  WHERE user_id IS NOT NULL;
 
--- OIDC authorization state & PKCE verifier storage (short-lived, single-use).
-CREATE TABLE IF NOT EXISTS oidc_states (
-  state TEXT PRIMARY KEY,
-  provider TEXT NOT NULL,
-  code_verifier TEXT NOT NULL,
-  nonce TEXT NOT NULL,
-  redirect_uri TEXT NOT NULL,
-  link_account_id TEXT REFERENCES accounts (id) ON DELETE CASCADE,
-  expires_at INTEGER NOT NULL,
-  consumed_at INTEGER,
-  created_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_oidc_states_expires
-  ON oidc_states (expires_at);
-
--- Account sessions backing Secure, HttpOnly cookie sessions & CLI bearer tokens.
-CREATE TABLE IF NOT EXISTS account_sessions (
-  id TEXT PRIMARY KEY,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  device_id TEXT,
-  auth_method TEXT NOT NULL CHECK (auth_method IN ('email_otp', 'device_code', 'oidc')),
-  user_agent TEXT,
-  expires_at INTEGER NOT NULL,
-  revoked_at INTEGER,
-  last_seen_at INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_account_sessions_account
-  ON account_sessions (account_id);
-CREATE INDEX IF NOT EXISTS idx_account_sessions_expires
-  ON account_sessions (expires_at);
-
--- Registered client devices per account (desktop | mobile).
+-- Registered client devices per user (desktop | mobile).
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   pubkey TEXT NOT NULL,
   signing_pubkey TEXT NOT NULL,
@@ -115,7 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_devices_account
 -- Published Hub directory (opt-in via published = 1).
 CREATE TABLE IF NOT EXISTS hub_directory (
   hub_id TEXT PRIMARY KEY,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   hub_pubkey TEXT NOT NULL,
   published INTEGER NOT NULL DEFAULT 0,
@@ -134,7 +126,7 @@ CREATE INDEX IF NOT EXISTS idx_hub_directory_account_published
 CREATE TABLE IF NOT EXISTS pairing_sessions (
   id TEXT PRIMARY KEY,
   hub_id TEXT NOT NULL REFERENCES hub_directory (hub_id) ON DELETE CASCADE,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   hub_pubkey TEXT NOT NULL,
   credential_hash TEXT NOT NULL UNIQUE,
   challenge TEXT NOT NULL,
@@ -164,7 +156,7 @@ CREATE INDEX IF NOT EXISTS idx_pairing_sessions_expires
 CREATE TABLE IF NOT EXISTS hub_device_pairings (
   hub_id TEXT NOT NULL REFERENCES hub_directory (hub_id) ON DELETE CASCADE,
   device_id TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   pairing_session_id TEXT REFERENCES pairing_sessions (id) ON DELETE SET NULL,
   device_pubkey TEXT NOT NULL,
   hub_pubkey TEXT NOT NULL,
@@ -180,7 +172,7 @@ CREATE INDEX IF NOT EXISTS idx_hub_device_pairings_device
 -- Short-lived cloud discovery session authorization leases (strictly max 5 min TTL).
 CREATE TABLE IF NOT EXISTS session_leases (
   id TEXT PRIMARY KEY,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   hub_id TEXT NOT NULL REFERENCES hub_directory (hub_id) ON DELETE CASCADE,
   device_id TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
   token_hash TEXT NOT NULL UNIQUE,
@@ -200,7 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_session_leases_expires
 CREATE TABLE IF NOT EXISTS signaling_tickets (
   id TEXT PRIMARY KEY,
   ticket_hash TEXT NOT NULL UNIQUE,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   hub_id TEXT NOT NULL REFERENCES hub_directory (hub_id) ON DELETE CASCADE,
   device_id TEXT REFERENCES devices (id) ON DELETE CASCADE,
   role TEXT NOT NULL CHECK (role IN ('client', 'hub')),
@@ -218,7 +210,7 @@ CREATE INDEX IF NOT EXISTS idx_signaling_tickets_expires
 -- Web Push subscriptions keyed by opaque routing_id (Hub never sees raw endpoint).
 CREATE TABLE IF NOT EXISTS push_subscriptions (
   routing_id TEXT PRIMARY KEY,
-  account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
   device_id TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
   hub_id TEXT REFERENCES hub_directory (hub_id) ON DELETE CASCADE,
   endpoint TEXT NOT NULL,
@@ -247,7 +239,7 @@ CREATE TABLE IF NOT EXISTS push_deliveries (
 CREATE INDEX IF NOT EXISTS idx_push_deliveries_expires
   ON push_deliveries (expires_at);
 
--- Fixed-window rate limit buckets (OTP send/verify, device-code poll, ticket issuance).
+-- Fixed-window rate limit buckets (login, setup, device-code start/poll, ticket issuance, push relay).
 CREATE TABLE IF NOT EXISTS rate_limits (
   bucket_key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,

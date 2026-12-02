@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { sendEmailOtp, verifyEmailOtp } from '../src/core/auth';
 import { base64UrlDecode, base64UrlEncode, randomBytes, toBuffer, utf8Decode } from '../src/core/crypto';
 import { registerDevice, revokeDevice } from '../src/core/devices';
 import { registerHub } from '../src/core/directory';
@@ -12,7 +11,7 @@ import {
 } from '../src/core/push';
 import { handleWorkerPushQueue } from '../src/worker';
 import type { FetchLike, PushRelayPayload } from '../src/types';
-import { createMockWorkerEnv, createTestHarness, type TestHarness } from './helpers';
+import { createMockWorkerEnv, createTestHarness, createTestUser, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
 
@@ -47,16 +46,16 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
     const vapid = await generateVapidKeyPair('mailto:push@example.invalid');
     harness = await createTestHarness({ fetchImpl: mockPushFetch, config: { vapid } });
 
-    await sendEmailOtp(harness.ctx, { email: 'push@example.com', callerKey: '198.51.100.60' });
-    const auth = await verifyEmailOtp(harness.ctx, { email: 'push@example.com', code: harness.emails[0]!.code });
+    const auth = await createTestUser(harness, { username: 'pushuser', email: 'push@example.com' });
+    const accountId = auth.user.id;
     const hub = await registerHub(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       name: 'Push Hub',
       hubPubkey: base64UrlEncode(randomBytes(32)),
       published: true,
     });
     const device = await registerDevice(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       name: 'Android PWA',
       pubkey: base64UrlEncode(randomBytes(32)),
       deviceClass: 'mobile',
@@ -67,7 +66,7 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
     // Rejects loopback/SSRF push endpoint when allowInsecurePushEndpoints is false.
     await expect(
       registerPushSubscription(harness.ctx, {
-        accountId: auth.account.id,
+        accountId,
         deviceId: device.id,
         hubId: hub.hubId,
         endpoint: 'https://127.0.0.1:8443/push',
@@ -76,7 +75,7 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
     ).rejects.toMatchObject({ status: 400, code: 'invalid_push_endpoint' });
 
     const sub = await registerPushSubscription(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       deviceId: device.id,
       hubId: hub.hubId,
       endpoint: 'https://webpush.example.invalid/wpush/v2/sub-abc',
@@ -88,7 +87,7 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
     // Rejects any plaintext field (title/body/preview/message) at ingestion boundary!
     await expect(
       enqueuePushRelay(harness.ctx, {
-        accountId: auth.account.id,
+        accountId,
         rawPayload: {
           routingId: sub.routingId,
           eventId: 'evt-leak-attempt',
@@ -100,7 +99,7 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
 
     // Valid opaque relay enqueues job
     const first = await enqueuePushRelay(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       rawPayload: {
         routingId: sub.routingId,
         eventId: 'evt-100',
@@ -117,7 +116,7 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
 
     // Duplicate eventId is deduplicated cleanly and NOT re-enqueued!
     const dup = await enqueuePushRelay(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       rawPayload: {
         routingId: sub.routingId,
         eventId: 'evt-100',
@@ -190,16 +189,16 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
     const vapid = await generateVapidKeyPair('mailto:push@example.invalid');
     harness = await createTestHarness({ fetchImpl: mockFetch, config: { vapid } });
 
-    await sendEmailOtp(harness.ctx, { email: 'qpush@example.com', callerKey: '198.51.100.61' });
-    const auth = await verifyEmailOtp(harness.ctx, { email: 'qpush@example.com', code: harness.emails[0]!.code });
+    const auth = await createTestUser(harness, { username: 'qpushuser', email: 'qpush@example.com' });
+    const accountId = auth.user.id;
     const devA = await registerDevice(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       name: 'Phone A',
       pubkey: base64UrlEncode(randomBytes(32)),
       deviceClass: 'mobile',
     });
     const devB = await registerDevice(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       name: 'Phone B',
       pubkey: base64UrlEncode(randomBytes(32)),
       deviceClass: 'mobile',
@@ -207,13 +206,13 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
     const keysA = await makePushSubscriberKeys();
     const keysB = await makePushSubscriberKeys();
     const subA = await registerPushSubscription(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       deviceId: devA.id,
       endpoint: 'https://push.example.invalid/send/a',
       keys: { p256dh: keysA.p256dh, auth: keysA.auth },
     });
     const subB = await registerPushSubscription(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       deviceId: devB.id,
       endpoint: 'https://push.example.invalid/send/b',
       keys: { p256dh: keysB.p256dh, auth: keysB.auth },
@@ -221,10 +220,10 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
 
     // Enqueue for devA, then revoke devA BEFORE delivery!
     await enqueuePushRelay(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       rawPayload: { routingId: subA.routingId, eventId: 'evt-rev-in-flight', ciphertext: base64UrlEncode(randomBytes(24)) },
     });
-    await revokeDevice(harness.ctx, { accountId: auth.account.id, deviceId: devA.id });
+    await revokeDevice(harness.ctx, { accountId, deviceId: devA.id });
 
     const revokedOutcome = await deliverPushJob(harness.ctx, harness.queuedPushes[0]!);
     expect(revokedOutcome).toEqual({ status: 'rejected_revoked', retryable: false });
@@ -232,7 +231,7 @@ describe('Zero-knowledge Push Relay (opaque HPKE ciphertext, eventId dedup, RFC 
 
     // Worker Queue consumer: 503 triggers retry(), 410 disables subscription and acks!
     await enqueuePushRelay(harness.ctx, {
-      accountId: auth.account.id,
+      accountId,
       rawPayload: { routingId: subB.routingId, eventId: 'evt-b-1', ciphertext: base64UrlEncode(randomBytes(24)) },
     });
     const { env } = createMockWorkerEnv({ sqlite: harness.db, now: harness.clock.now, vapid });

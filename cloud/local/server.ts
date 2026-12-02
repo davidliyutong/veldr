@@ -1,20 +1,17 @@
+import { existsSync, statSync } from 'node:fs';
+import { join, normalize, resolve } from 'node:path';
 import type { Server, ServerWebSocket } from 'bun';
-import { DEFAULT_VAPID_SUBJECT, DEVICE_VERIFY_URL, NAME } from '../src/brand';
+import { createCloudApp, errorResponse } from '../src/app';
+import { DEFAULT_VAPID_SUBJECT, NAME } from '../src/brand';
+import { randomString } from '../src/core/crypto';
 import { setHubOnlinePresence } from '../src/core/directory';
 import { deliverPushJob, generateVapidKeyPair } from '../src/core/push';
-import { errorResponse, handleCloudHttpRequest } from '../src/core/router';
 import { redeemSignalingTicket } from '../src/core/signaling';
 import { routeSignalMessage, sendSignalJson, type SignalingPeerAttachment, type SignalSocketSink } from '../src/core/signalingProtocol';
-import { applyLocalMigrations } from '../src/db/migrations';
+import { hasActiveAdmin } from '../src/core/users';
+import { applyLocalMigrations, pruneExpiredRecords } from '../src/db/migrations';
 import { BunSqliteAdapter } from '../src/db/sqlite';
-import {
-  CloudError,
-  type CloudConfig,
-  type CloudServiceContext,
-  type FetchLike,
-  type OtpEmailMessage,
-  type PushRelayPayload,
-} from '../src/types';
+import { CloudError, type CloudConfig, type CloudServiceContext, type FetchLike, type PushRelayPayload } from '../src/types';
 
 export interface CapturedPushRequest {
   url: string;
@@ -30,16 +27,16 @@ export interface LocalCloudServerOptions {
   port?: number;
   /** SQLite file path or ':memory:' (default). */
   dbPath?: string;
+  /** Directory containing built SPA assets (defaults to `cloud/web/dist` if present). */
+  webDistDir?: string | null;
   /** Optional config overrides. */
   config?: Partial<CloudConfig>;
   /** Injectable clock for deterministic testing. */
   now?: () => number;
-  /** Custom fetch for OIDC / Web Push delivery (defaults to local capture sink). */
+  /** Custom fetch for OIDC / Web Push delivery (defaults to local capture sink for push, real fetch for loopback OIDC). */
   fetchImpl?: FetchLike;
-  /** Enable local-only /_debug/last-otp helper for standalone CLI debugging (default false). */
+  /** Enable local-only /_debug/pushes helper (default false). */
   enableDebugEndpoints?: boolean;
-  /** Print OTP codes to stdout when running as a standalone local dev server. */
-  logOtpToConsole?: boolean;
 }
 
 export interface LocalCloudServerHandle {
@@ -48,7 +45,8 @@ export interface LocalCloudServerHandle {
   wsUrl: string;
   db: BunSqliteAdapter;
   ctx: CloudServiceContext;
-  capturedEmails: OtpEmailMessage[];
+  appSecret: string;
+  bootstrapSecret: string | undefined;
   capturedPushes: CapturedPushRequest[];
   pendingPushJobs: Promise<void>[];
   flushPushQueue(): Promise<void>;
@@ -59,6 +57,8 @@ interface HubRoom {
   hub: ServerWebSocket<SignalingPeerAttachment> | null;
   clients: Map<string, ServerWebSocket<SignalingPeerAttachment>>;
 }
+
+const DEFAULT_LOCAL_CORS_ORIGINS = ['http://127.0.0.1:5175', 'http://127.0.0.1:5174', 'http://localhost:5175', 'http://localhost:5174'];
 
 function wrapBunWs(ws: ServerWebSocket<SignalingPeerAttachment>): SignalSocketSink {
   return {
@@ -72,12 +72,41 @@ function wrapBunWs(ws: ServerWebSocket<SignalingPeerAttachment>): SignalSocketSi
   };
 }
 
+function isApiPath(pathname: string): boolean {
+  return pathname === '/health' || pathname === '/api' || pathname.startsWith('/api/') || pathname === '/v1' || pathname.startsWith('/v1/');
+}
+
+function serveStaticSpa(webDistDir: string, pathname: string): Response | null {
+  if (!existsSync(webDistDir)) return null;
+  const rel = normalize(pathname)
+    .replace(/^(\.\.[/\\])+/, '')
+    .replace(/^\/+/, '');
+  const candidate = resolve(webDistDir, rel || 'index.html');
+  if (candidate.startsWith(webDistDir) && existsSync(candidate) && statSync(candidate).isFile()) {
+    const file = Bun.file(candidate);
+    const headers = new Headers();
+    if (pathname.startsWith('/assets/')) {
+      headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    } else if (rel === '' || rel === 'index.html') {
+      headers.set('Cache-Control', 'no-cache');
+    }
+    return new Response(file, { headers });
+  }
+
+  // SPA fallback to index.html for client-side routes.
+  const indexPath = join(webDistDir, 'index.html');
+  if (existsSync(indexPath) && statSync(indexPath).isFile()) {
+    return new Response(Bun.file(indexPath), {
+      headers: { 'Cache-Control': 'no-cache' },
+    });
+  }
+  return null;
+}
+
 /**
- * Starts the local debug signaling, account, directory, pairing, lease, and push
- * relay server on Bun against local SQLite (`bun:sqlite`).
- *
- * Uses the exact same `src/core/` logic and HTTP/WS protocols as the Cloudflare
- * Worker so everything can be verified locally before Worker deployment.
+ * Starts the local Veldr Cloud server on Bun + SQLite (`bun:sqlite`) running
+ * the exact same Hono app (`src/app.ts`) and signaling protocol as the
+ * Cloudflare Worker, plus optional static serving of `cloud/web/dist`.
  */
 export async function startLocalCloudServer(options: LocalCloudServerOptions = {}): Promise<LocalCloudServerHandle> {
   const db = new BunSqliteAdapter(options.dbPath ?? ':memory:');
@@ -86,7 +115,16 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
   const nowFn = options.now ?? (() => Date.now());
   const vapid = options.config?.vapid ?? (await generateVapidKeyPair(DEFAULT_VAPID_SUBJECT));
 
-  const capturedEmails: OtpEmailMessage[] = [];
+  const appSecret = options.config?.appSecret || process.env.APP_SECRET || randomString(48);
+  const adminExists = await hasActiveAdmin(db);
+  const bootstrapSecret = options.config?.bootstrapSecret ?? process.env.BOOTSTRAP_SECRET ?? (adminExists ? undefined : randomString(24));
+
+  const envCors = (process.env.CORS_ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const mergedAllowedOrigins = Array.from(new Set([...DEFAULT_LOCAL_CORS_ORIGINS, ...envCors, ...(options.config?.allowedOrigins ?? [])]));
+
   const capturedPushes: CapturedPushRequest[] = [];
   const pendingPushJobs: Promise<void>[] = [];
   const rooms = new Map<string, HubRoom>();
@@ -102,6 +140,16 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
 
   const defaultLocalFetch: FetchLike = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    // Allow real loopback requests (e.g. local mock OIDC server on 127.0.0.1 / localhost).
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
+        return fetch(input, init);
+      }
+    } catch {
+      // fall through to local push capture sink
+    }
+
     const headers: Record<string, string> = {};
     if (init?.headers) {
       if (init.headers instanceof Headers) {
@@ -131,14 +179,15 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
   };
 
   const config: CloudConfig = {
-    otpPepper: 'local-debug-otp-pepper',
-    turnSharedSecret: 'local-debug-turn-secret',
+    turnSharedSecret: process.env.TURN_SHARED_SECRET || 'local-debug-turn-secret',
     turnUrls: ['turn:127.0.0.1:3478?transport=udp', 'turns:127.0.0.1:5349?transport=tcp'],
     turnHmacAlgorithm: 'SHA-1',
-    deviceVerifyUrl: DEVICE_VERIFY_URL,
-    secureCookies: true,
+    secureCookies: false,
     allowInsecurePushEndpoints: false,
     ...options.config,
+    appSecret: options.config?.appSecret ?? appSecret,
+    bootstrapSecret: options.config?.bootstrapSecret ?? bootstrapSecret,
+    allowedOrigins: mergedAllowedOrigins,
     vapid,
   };
 
@@ -147,12 +196,6 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
     config,
     now: nowFn,
     fetchImpl: options.fetchImpl ?? defaultLocalFetch,
-    sendOtpEmail: async (msg) => {
-      capturedEmails.push(msg);
-      if (options.logOtpToConsole) {
-        console.log(`[${NAME}-cloud:local] OTP for ${msg.email}: ${msg.code}`);
-      }
-    },
     pushQueue: {
       async enqueue(payload: PushRelayPayload) {
         const job = deliverPushJob(ctx, payload).then(
@@ -187,6 +230,21 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
           }
         }
       },
+      async revokeHub(hubId: string, reason = 'account_disabled') {
+        const room = rooms.get(hubId);
+        if (!room) return;
+        if (room.hub) {
+          sendSignalJson(room.hub, { type: 'revoked', reason });
+          room.hub.close(4003, reason);
+          room.hub = null;
+        }
+        for (const [peerId, ws] of room.clients.entries()) {
+          sendSignalJson(ws, { type: 'revoked', reason });
+          ws.close(4003, reason);
+          room.clients.delete(peerId);
+        }
+        rooms.delete(hubId);
+      },
       async getHubStatus(hubId: string) {
         const room = rooms.get(hubId);
         return {
@@ -197,6 +255,8 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
     },
   };
 
+  const app = createCloudApp();
+  const webDistDir = options.webDistDir === null ? null : resolve(options.webDistDir ?? new URL('../web/dist', import.meta.url).pathname);
   const hostname = options.hostname ?? '127.0.0.1';
   const port = options.port ?? 0;
 
@@ -207,35 +267,16 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
       const url = new URL(request.url);
       const path = url.pathname.replace(/\/+$/, '') || '/';
 
-      // Local-only standalone CLI debug helper (never exposed in Worker).
-      if (options.enableDebugEndpoints && request.method === 'GET' && path === '/_debug/last-otp') {
-        const email = (url.searchParams.get('email') ?? '').trim().toLowerCase();
-        const found = [...capturedEmails].reverse().find((e) => e.email === email);
-        if (!found) {
-          return new Response(JSON.stringify({ error: 'otp_not_found' }), {
-            status: 404,
-            headers: { 'Content-Type': 'application/json' },
-          });
-        }
-        return new Response(JSON.stringify(found), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-
       if (options.enableDebugEndpoints && request.method === 'GET' && path === '/_debug/pushes') {
-        return new Response(
-          JSON.stringify({
-            count: capturedPushes.length,
-            pushes: capturedPushes.map((p) => ({
-              url: p.url,
-              headers: p.headers,
-              bodyLength: p.body.byteLength,
-              receivedAt: p.receivedAt,
-            })),
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        return Response.json({
+          count: capturedPushes.length,
+          pushes: capturedPushes.map((p) => ({
+            url: p.url,
+            headers: p.headers,
+            bodyLength: p.body.byteLength,
+            receivedAt: p.receivedAt,
+          })),
+        });
       }
 
       // Signaling WebSocket upgrade: /v1/signal/:hubId
@@ -268,7 +309,18 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
         }
       }
 
-      return handleCloudHttpRequest(request, ctx);
+      // Serve portal SPA static files for non-API GET/HEAD paths when cloud/web/dist exists.
+      if (webDistDir && (request.method === 'GET' || request.method === 'HEAD') && !isApiPath(path)) {
+        const staticRes = serveStaticSpa(webDistDir, url.pathname);
+        if (staticRes) return staticRes;
+      }
+
+      return app.fetch(request, {
+        ctx,
+        waitUntil: (p) => {
+          void p.catch((err) => console.error(`[${NAME}-cloud:local] background task failed:`, err));
+        },
+      });
     },
     websocket: {
       open(ws) {
@@ -384,7 +436,8 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
     wsUrl,
     db,
     ctx,
-    capturedEmails,
+    appSecret,
+    bootstrapSecret,
     capturedPushes,
     pendingPushJobs,
     async flushPushQueue() {
@@ -407,15 +460,25 @@ if (import.meta.main) {
   const port = Number(process.env.PORT ?? 8787);
   const dbPath = process.env.CLOUD_DB_PATH ?? ':memory:';
   const handle = await startLocalCloudServer({
-    hostname: '127.0.0.1',
+    hostname: process.env.HOST ?? '127.0.0.1',
     port,
     dbPath,
     enableDebugEndpoints: true,
-    logOtpToConsole: true,
   });
   console.log(`[${NAME}-cloud:local] listening on ${handle.url} (ws: ${handle.wsUrl}, db: ${dbPath})`);
+  if (!(await hasActiveAdmin(handle.db)) && handle.bootstrapSecret) {
+    console.log(`\n  No admin yet. Open ${handle.url}/setup with BOOTSTRAP_SECRET:\n\n      ${handle.bootstrapSecret}\n`);
+  }
+
+  const pruneTimer = setInterval(() => {
+    void pruneExpiredRecords(handle.db, Date.now()).catch((err) => {
+      console.error(`[${NAME}-cloud:local] retention sweep failed:`, err);
+    });
+  }, 15 * 60_000);
+  pruneTimer.unref();
 
   const shutdown = async () => {
+    clearInterval(pruneTimer);
     await handle.close();
     process.exit(0);
   };

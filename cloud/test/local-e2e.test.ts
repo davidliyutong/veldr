@@ -1,25 +1,28 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { runLocalDebugFlow } from '../local/client';
+import { startMockOidcServer } from '../local/mock-oidc';
 import { startLocalCloudServer } from '../local/server';
+import { OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME } from '../src/brand';
 
-describe('Local debug signaling server & client full end-to-end flow', () => {
-  test('exercises OTP, device-code, Hub publish, QR pairing PoP, push relay, WS SDP/ICE, lease renewal, and cloud revoke', async () => {
+describe('Local Cloud server, static SPA, mock OIDC IdP & client full end-to-end flow', () => {
+  test('exercises bootstrap, password login, device-code, Hub publish, QR pairing PoP, push relay, WS SDP/ICE, lease renewal, and cloud revoke', async () => {
     const server = await startLocalCloudServer({
       hostname: '127.0.0.1',
       port: 0,
       dbPath: ':memory:',
+      webDistDir: null,
       enableDebugEndpoints: false,
     });
 
     try {
+      expect(server.bootstrapSecret).toBeTruthy();
       const summary = await runLocalDebugFlow({
         baseUrl: server.url,
         wsBaseUrl: server.wsUrl,
-        async getLastOtp(email) {
-          const found = [...server.capturedEmails].reverse().find((e) => e.email === email);
-          if (!found) throw new Error(`OTP not captured for ${email}`);
-          return found.code;
-        },
+        bootstrapSecret: server.bootstrapSecret!,
       });
 
       expect(summary.sdpOfferRelayed).toBe(true);
@@ -40,6 +43,107 @@ describe('Local debug signaling server & client full end-to-end flow', () => {
       expect(server.capturedPushes[0]!.headers.authorization).toMatch(/^vapid t=.+, k=.+$/);
     } finally {
       await server.close();
+    }
+  });
+
+  test('serves static SPA assets with fallback, allows local dev CORS origins, and integrates with loopback mock OIDC IdP', async () => {
+    const tmpWeb = mkdtempSync(join(tmpdir(), 'veldr-cloud-web-'));
+    writeFileSync(join(tmpWeb, 'index.html'), '<!doctype html><html><body>cloud-portal-spa</body></html>');
+
+    const oidcServer = await startMockOidcServer({
+      hostname: '127.0.0.1',
+      port: 0,
+      alg: 'RS256',
+      defaultUser: {
+        sub: 'local-oidc-sub-1',
+        email: 'local.oidc@example.com',
+        email_verified: true,
+        name: 'Local OIDC Dev',
+        preferred_username: 'localdev',
+      },
+    });
+    const server = await startLocalCloudServer({
+      hostname: '127.0.0.1',
+      port: 0,
+      dbPath: ':memory:',
+      webDistDir: tmpWeb,
+    });
+
+    try {
+      // Static SPA served with fallback on client routes
+      const spaRes = await fetch(`${server.url}/settings`);
+      expect(spaRes.status).toBe(200);
+      expect(await spaRes.text()).toContain('cloud-portal-spa');
+
+      // Local dev CORS allows 127.0.0.1:5175 and 127.0.0.1:5174
+      const corsRes = await fetch(`${server.url}/api/info`, {
+        headers: { Origin: 'http://127.0.0.1:5175' },
+      });
+      expect(corsRes.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:5175');
+
+      // Bootstrap admin -> configure OIDC pointing at live loopback mock OIDC server
+      const setupRes = await fetch(`${server.url}/api/setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          secret: server.bootstrapSecret,
+          username: 'localadmin',
+          password: 'local-admin-password',
+        }),
+      });
+      expect(setupRes.status).toBe(201);
+      const adminCookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+      expect(setupRes.headers.get('set-cookie')).not.toContain('Secure'); // HTTP local dev!
+
+      const putSettings = await fetch(`${server.url}/api/admin/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          oidc: {
+            enabled: true,
+            issuer: oidcServer.url,
+            client_id: oidcServer.clientId,
+            client_secret: oidcServer.clientSecret,
+          },
+        }),
+      });
+      expect(putSettings.status).toBe(200);
+
+      // Full HTTP redirect flow against live loopback mock OIDC IdP!
+      const startRes = await fetch(`${server.url}/api/auth/oidc/start?redirect=${encodeURIComponent('http://127.0.0.1:5175/')}`, {
+        redirect: 'manual',
+      });
+      expect(startRes.status).toBe(302);
+      const stateCookie = (startRes.headers.get('set-cookie') ?? '')
+        .split(',')
+        .find((c) => c.trim().startsWith(`${OIDC_STATE_COOKIE_NAME}=`))!
+        .trim()
+        .split(';')[0]!;
+
+      const idpRes = await fetch(startRes.headers.get('location')!, { redirect: 'manual' });
+      expect(idpRes.status).toBe(302);
+
+      const cbRes = await fetch(idpRes.headers.get('location')!, {
+        redirect: 'manual',
+        headers: { Cookie: stateCookie },
+      });
+      expect(cbRes.status).toBe(302);
+      expect(cbRes.headers.get('location')).toBe('http://127.0.0.1:5175/');
+
+      const hdrs = cbRes.headers as Headers & { getSetCookie?: () => string[] };
+      const cookies = typeof hdrs.getSetCookie === 'function' ? hdrs.getSetCookie() : [cbRes.headers.get('set-cookie') ?? ''];
+      const sessionPair = cookies.find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`))!.split(';')[0]!;
+
+      const meRes = await fetch(`${server.url}/api/auth/me`, { headers: { Cookie: sessionPair } });
+      expect(meRes.status).toBe(200);
+      expect(await meRes.json()).toMatchObject({
+        mfa_pending: false,
+        user: { username: 'localdev', email: 'local.oidc@example.com', oidc_linked: true },
+      });
+    } finally {
+      await server.close();
+      oidcServer.close();
+      rmSync(tmpWeb, { recursive: true, force: true });
     }
   });
 });

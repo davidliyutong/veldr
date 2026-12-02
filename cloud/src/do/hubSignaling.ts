@@ -123,6 +123,16 @@ export class HubSignalingDO {
       });
     }
 
+    if (request.method === 'POST' && url.pathname === '/revoke-hub') {
+      const body = (await request.json().catch(() => ({}))) as { reason?: string };
+      const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'account_disabled';
+      const revokedCount = this.disconnectAll(reason);
+      return new Response(JSON.stringify({ ok: true, revokedSockets: revokedCount }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     if (request.method === 'GET' && url.pathname === '/connect') {
       const upgrade = request.headers.get('upgrade');
       if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
@@ -214,6 +224,21 @@ export class HubSignalingDO {
     }
 
     return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+  }
+
+  disconnectAll(reason = 'account_disabled'): number {
+    const sockets = this.ctx.getWebSockets();
+    let count = 0;
+    for (const ws of sockets) {
+      sendSignalJson(ws, { type: 'revoked', reason });
+      try {
+        ws.close(4003, reason);
+      } catch {
+        // ignore
+      }
+      count++;
+    }
+    return count;
   }
 
   disconnectDevice(deviceId: string): number {

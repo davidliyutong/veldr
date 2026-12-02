@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { sendEmailOtp, verifyEmailOtp } from '../src/core/auth';
 import { base64UrlEncode, randomBytes } from '../src/core/crypto';
 import { registerDevice, revokeDevice } from '../src/core/devices';
 import { registerHub, setHubPublished } from '../src/core/directory';
 import { issueSessionLease, MAX_LEASE_TTL_MS, renewSessionLease, verifySessionLease } from '../src/core/leases';
 import { enqueuePushRelay, registerPushSubscription } from '../src/core/push';
 import { issueSignalingTicket, issueTurnCredentialsForAccount, redeemSignalingTicket } from '../src/core/signaling';
-import { createTestHarness, type TestHarness } from './helpers';
+import { createTestHarness, createTestUser, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
 
@@ -16,21 +15,20 @@ afterEach(() => {
 });
 
 async function setupFixture(h: TestHarness) {
-  await sendEmailOtp(h.ctx, { email: 'lease@example.com', callerKey: '198.51.100.50' });
-  const auth = await verifyEmailOtp(h.ctx, { email: 'lease@example.com', code: h.emails.at(-1)!.code });
+  const auth = await createTestUser(h, { username: 'leaseuser', email: 'lease@example.com' });
   const hub = await registerHub(h.ctx, {
-    accountId: auth.account.id,
+    accountId: auth.user.id,
     name: 'Cloud Hub',
     hubPubkey: base64UrlEncode(randomBytes(32)),
     published: true,
   });
   const device = await registerDevice(h.ctx, {
-    accountId: auth.account.id,
+    accountId: auth.user.id,
     name: 'iPhone',
     pubkey: base64UrlEncode(randomBytes(32)),
     deviceClass: 'mobile',
   });
-  return { accountId: auth.account.id, hub, device };
+  return { accountId: auth.user.id, hub, device };
 }
 
 describe('Short-lived 5-minute discovery leases & instant cloud revocation', () => {

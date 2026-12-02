@@ -267,7 +267,7 @@ export async function revokeDevice(
       params: [now, now, input.deviceId],
     },
     {
-      sql: 'UPDATE account_sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL',
+      sql: 'UPDATE sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL',
       params: [now, input.deviceId],
     },
   ]);

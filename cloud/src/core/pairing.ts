@@ -4,6 +4,7 @@ import {
   CloudError,
   type CloudServiceContext,
   type DeviceClass,
+  type DeviceRecord,
   type EndpointCandidate,
   type PairingSessionRecord,
   type SigningAlgorithm,
@@ -377,6 +378,7 @@ export async function confirmPairingSession(
   },
 ): Promise<{
   session: PairingSessionRecord;
+  device: DeviceRecord;
   pairing: {
     hubId: string;
     hubPubkey: string;
@@ -487,8 +489,10 @@ export async function confirmPairingSession(
 
   const updated = await ctx.db.first<PairingSessionRow>('SELECT * FROM pairing_sessions WHERE id = ?', [row.id]);
   const deviceId = updated!.confirmed_device_id!;
+  const device = (await getDeviceById(ctx.db, deviceId))!;
   return {
     session: mapPairingRow(updated!),
+    device,
     pairing: {
       hubId: row.hub_id,
       hubPubkey: row.hub_pubkey,
