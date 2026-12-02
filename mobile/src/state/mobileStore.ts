@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { CloudAccount } from '../auth/cloudClient.ts';
+import type { CloudUser } from '../auth/cloudClient.ts';
 import { getLocale, setLocale, type Locale } from '../i18n/index.ts';
 import type { HubPairingRecord, UncertainActionRecord } from '../storage/idb.ts';
 
@@ -48,7 +48,7 @@ export interface MobileAppState {
   locale: Locale;
   theme: 'dark' | 'light';
   tab: MobileTab;
-  account: CloudAccount | null;
+  account: CloudUser | null;
   pairings: readonly HubPairingRecord[];
   activeHubId: string | null;
   connectionStatus: ConnectionStatus;
@@ -67,7 +67,7 @@ export interface MobileAppState {
   setLocaleChoice: (locale: Locale) => void;
   toggleTheme: () => void;
   setTab: (tab: MobileTab) => void;
-  setAccount: (account: CloudAccount | null) => void;
+  setAccount: (account: CloudUser | null) => void;
   setPairings: (pairings: readonly HubPairingRecord[]) => void;
   setActiveHub: (hubId: string | null) => void;
   setConnection: (patch: {

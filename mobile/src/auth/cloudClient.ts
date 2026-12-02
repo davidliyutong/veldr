@@ -1,11 +1,13 @@
-// Cloud API client for the Mobile HTTPS PWA (PLAN.md §8.2, §8.3, §8.4).
+// Cloud API client for the Mobile HTTPS PWA.
 //
-// Security invariant:
-//   - Account sessions use `Secure`, `HttpOnly` cookies via `credentials: 'include'`
-//     against the Cloud Worker API (`cloud/src/core/router.ts`).
-//   - Session bearer tokens are NEVER written to localStorage or sessionStorage.
+// Security invariants:
+//   - Account sessions use same-site `Secure`, `HttpOnly` cookies via
+//     `credentials: 'include'` against the Cloud Worker API.
+//   - Session bearer tokens are NEVER read from responses or written to
+//     localStorage or sessionStorage.
+//   - Zero hardcoded Cloud URLs: callers pass the runtime-resolved `baseUrl`
+//     (or `''` for same-origin relative URLs such as the Vite dev proxy).
 
-import { CLOUD_API_BASE_URL } from '../brand.ts';
 import type { DirectEndpointRecord } from '../storage/idb.ts';
 import type { MobileSigningAlg } from '../storage/keys.ts';
 
@@ -23,23 +25,38 @@ export class CloudApiError extends Error {
   }
 }
 
-export interface CloudAccount {
-  readonly id: string;
-  readonly email: string;
-  readonly emailVerified: boolean;
-  readonly displayName: string | null;
+export interface CloudServerInfo {
+  readonly name: string;
+  readonly version: string;
+  readonly setup_required: boolean;
+  readonly oidc_enabled: boolean;
+  readonly oidc_button_label: string;
+  readonly public_url: string;
+  readonly vapid_public_key: string | null;
 }
 
-export interface CloudSessionInfo {
+export interface CloudUser {
   readonly id: string;
-  readonly accountId: string;
-  readonly deviceId: string | null;
-  readonly expiresAt: number;
+  readonly username: string;
+  readonly email: string | null;
+  readonly display_name: string | null;
+  readonly role: 'admin' | 'user';
+  readonly status: 'active' | 'disabled';
+  readonly totp_enabled: boolean;
+  readonly has_password: boolean;
+  readonly oidc_linked: boolean;
+  readonly created_at?: number;
+  readonly last_login_at?: number | null;
 }
 
-export interface CloudAuthSession {
-  readonly account: CloudAccount;
-  readonly session: CloudSessionInfo;
+export interface CloudLoginResult {
+  readonly user: CloudUser;
+  readonly mfa_required: boolean;
+}
+
+export interface CloudMeResult {
+  readonly user: CloudUser;
+  readonly mfa_pending: boolean;
 }
 
 export interface CloudDirectoryHub {
@@ -125,6 +142,10 @@ export interface CloudPushSubscription {
 }
 
 export interface CloudClientOptions {
+  /**
+   * Cloud API base URL (e.g. `https://cloud.example.com` or `http://127.0.0.1:8787`),
+   * or `''` for same-origin relative URLs.
+   */
   readonly baseUrl?: string;
   readonly fetchImpl?: FetchLike;
 }
@@ -134,17 +155,38 @@ export class MobileCloudClient {
   private readonly fetchImpl: FetchLike;
 
   constructor(opts?: CloudClientOptions) {
-    this.baseUrl = (opts?.baseUrl ?? CLOUD_API_BASE_URL).replace(/\/+$/, '');
+    this.baseUrl = (opts?.baseUrl ?? '').trim().replace(/\/+$/, '');
     this.fetchImpl = opts?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   }
 
-  /** Converts the HTTP(S) base URL to the corresponding WebSocket signaling URL. */
+  /**
+   * Converts the HTTP(S) base URL to the corresponding WebSocket signaling URL.
+   * When `baseUrl === ''` (same-origin relative mode), resolves against `window.location.origin`.
+   */
   signalingWebSocketUrl(hubId: string, ticket: string): string {
-    const parsed = new URL(this.baseUrl);
+    const rawOrigin =
+      this.baseUrl ||
+      (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+        ? window.location.origin
+        : typeof globalThis.location !== 'undefined' && globalThis.location?.origin && globalThis.location.origin !== 'null'
+          ? globalThis.location.origin
+          : '');
+    if (!rawOrigin) {
+      throw new Error('Cannot resolve relative signaling WebSocket URL without window.location.origin');
+    }
+    const parsed = new URL(rawOrigin);
     parsed.protocol = parsed.protocol === 'http:' ? 'ws:' : 'wss:';
-    parsed.pathname = `/v1/signal/${encodeURIComponent(hubId)}`;
+    const basePath = this.baseUrl ? parsed.pathname.replace(/\/+$/, '') : '';
+    parsed.pathname = `${basePath}/v1/signal/${encodeURIComponent(hubId)}`;
+    parsed.search = '';
+    parsed.hash = '';
     parsed.searchParams.set('ticket', ticket);
     return parsed.toString();
+  }
+
+  /** Builds the top-level browser redirect URL to start OIDC SSO login. */
+  oidcStartUrl(redirectUrl: string): string {
+    return `${this.baseUrl}/api/auth/oidc/start?redirect=${encodeURIComponent(redirectUrl)}`;
   }
 
   private async request<T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
@@ -156,20 +198,22 @@ export class MobileCloudClient {
 
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
-      // Always use Secure HttpOnly cookie auth (PLAN.md §8.4).
+      // Always use same-site HttpOnly cookie auth.
       credentials: 'include',
       headers,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
 
     let data: Record<string, unknown> = {};
-    try {
-      const parsed: unknown = await res.json();
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        data = parsed as Record<string, unknown>;
+    if (res.status !== 204) {
+      try {
+        const parsed: unknown = await res.json();
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          data = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON response handled below.
       }
-    } catch {
-      // Non-JSON response handled below.
     }
 
     if (!res.ok) {
@@ -181,27 +225,41 @@ export class MobileCloudClient {
     return data as unknown as T;
   }
 
-  // ---- Account Cookie Sessions ----
+  // ---- Server Metadata & Account Cookie Sessions ----
 
-  async sendEmailOtp(email: string): Promise<{ sent: true; expiresAt: number }> {
-    return this.request('POST', '/v1/auth/otp/send', { email });
+  async getInfo(): Promise<CloudServerInfo> {
+    return this.request<CloudServerInfo>('GET', '/api/info');
   }
 
   /**
-   * Verifies email OTP. Cloud sets the `Secure`, `HttpOnly` session cookie on the response.
-   * Deliberately discards any raw bearer token from JSON so cookies remain the sole auth credential.
+   * Signs in with username (or email) and password. Cloud sets the same-site
+   * `HttpOnly` session cookie on the response. Never persists any bearer token.
    */
-  async verifyEmailOtp(email: string, code: string): Promise<CloudAuthSession> {
-    const res = await this.request<{ account: CloudAccount; session: CloudSessionInfo }>('POST', '/v1/auth/otp/verify', {
-      email,
-      code,
+  async login(username: string, password: string): Promise<CloudLoginResult> {
+    const res = await this.request<{ user: CloudUser; mfa_required?: boolean }>('POST', '/api/auth/login', {
+      username,
+      password,
     });
-    return { account: res.account, session: res.session };
+    return {
+      user: res.user,
+      mfa_required: Boolean(res.mfa_required),
+    };
   }
 
-  async getSession(): Promise<CloudAuthSession | null> {
+  /** Completes a pending TOTP 2FA verification step on the active cookie session. */
+  async verifyMfa(code: string): Promise<{ readonly user: CloudUser }> {
+    const res = await this.request<{ user: CloudUser }>('POST', '/api/auth/mfa', { code });
+    return { user: res.user };
+  }
+
+  /** Returns the current authenticated user (and whether MFA is pending), or `null` when signed out. */
+  async getMe(): Promise<CloudMeResult | null> {
     try {
-      return await this.request<CloudAuthSession>('GET', '/v1/auth/session');
+      const res = await this.request<{ user: CloudUser; mfa_pending?: boolean }>('GET', '/api/auth/me');
+      return {
+        user: res.user,
+        mfa_pending: Boolean(res.mfa_pending),
+      };
     } catch (err) {
       if (err instanceof CloudApiError && (err.status === 401 || err.status === 403)) {
         return null;
@@ -211,7 +269,7 @@ export class MobileCloudClient {
   }
 
   async logout(): Promise<void> {
-    await this.request('POST', '/v1/auth/logout');
+    await this.request<void>('POST', '/api/auth/logout');
   }
 
   // ---- Directory & Devices ----

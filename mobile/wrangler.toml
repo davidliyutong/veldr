@@ -1,0 +1,24 @@
+# Cloudflare Workers Static Assets deployment template for the Mobile HTTPS PWA.
+#
+# Commit-safe open-source template: contains NO account_id and NO live routes.
+# Generate git-ignored `mobile/wrangler.local.toml` and `mobile/public/config.json`
+# with `scripts/mobile-cf-config.sh`, then build and deploy:
+#
+#   MOBILE_DOMAIN=m.veldr.app CLOUD_URL=https://cloud.veldr.app scripts/mobile-cf-config.sh
+#   pnpm -C mobile build
+#   wrangler deploy -c mobile/wrangler.local.toml
+#
+# Self-hosters can deploy on any same-site domain (e.g. mobile.xxx.yy paired with
+# https://cloud.xxx.yy), or omit CLOUD_URL for direct WSS-only pairing without Cloud.
+
+name = "veldr-mobile"
+compatibility_date = "2026-10-01"
+
+# routes = [{ pattern = "m.veldr.app", custom_domain = true }]
+# Example self-hosted custom domain:
+# routes = [{ pattern = "mobile.xxx.yy", custom_domain = true }]
+# workers_dev = false
+
+[assets]
+directory = "./dist"
+not_found_handling = "single-page-application"

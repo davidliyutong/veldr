@@ -30,6 +30,7 @@ const ERROR_TEXT: Readonly<Record<string, MessageKey>> = {
   [DirectPairingErrorCode.HubMismatch]: 'pair.error.hub_id_mismatch',
   [DirectPairingErrorCode.BadReply]: 'pair.error.bad_reply',
   [DirectPairingErrorCode.SignInRequired]: 'pair.error.sign_in_required',
+  [DirectPairingErrorCode.CloudUnavailable]: 'pair.error.cloud_unavailable',
   device_revoked: 'pair.error.device_revoked',
   device_unknown: 'pair.error.device_unknown',
   [DirectPairingErrorCode.HubKeyMismatch]: 'pair.error.hub_pubkey_mismatch',

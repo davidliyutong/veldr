@@ -74,6 +74,8 @@ export const DirectPairingErrorCode = {
   BadReply: 'bad_reply',
   /** A cloud (version 1) QR payload needs a signed-in cloud account. */
   SignInRequired: 'sign_in_required',
+  /** A cloud (version 1) QR payload cannot be claimed when Cloud is not configured. */
+  CloudUnavailable: 'cloud_unavailable',
   Failed: 'pairing_failed',
 } as const;
 export type DirectPairingErrorCode = (typeof DirectPairingErrorCode)[keyof typeof DirectPairingErrorCode];

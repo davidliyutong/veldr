@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Inbox, MessageSquare, Moon, Server, ShieldCheck, Sun, Terminal as TerminalIcon } from 'lucide-react';
 import {
+  CloudApiError,
   CloudPairingStage,
   DirectPairingError,
   DirectPairingErrorCode,
@@ -12,10 +13,13 @@ import {
   pairWithOffer,
   readPairingInput,
   waitForPairingConfirmation,
-  type CloudAccount,
+  type CloudDirectoryHub,
+  type CloudServerInfo,
+  type CloudUser,
   type ConnectWss,
 } from './auth/index.ts';
 import { APP_NAME } from './brand.ts';
+import { loadMobileRuntimeConfig, validateCloudUrl, type MobileRuntimeConfig } from './config.ts';
 import { t, type Locale } from './i18n/index.ts';
 import { BoundedQueueFullError, HubOpsLink, MobileActionUncertainError, MobileOpsClient } from './ops/index.ts';
 import { subscribeWebPush, unsubscribeWebPush } from './push/index.ts';
@@ -35,13 +39,22 @@ import { TerminalView } from './ui/TerminalView.tsx';
 import { UncertainBanner } from './ui/UncertainBanner.tsx';
 
 export interface MobileAppProps {
-  readonly cloud?: MobileCloudClient;
+  /**
+   * Injected Cloud API client, or `null` to run in direct WSS-only mode (Cloud disabled).
+   * When omitted (`undefined`), `App` resolves the Cloud URL via `loadMobileRuntimeConfig()`.
+   */
+  readonly cloud?: MobileCloudClient | null;
   readonly store?: MobileNamespaceStore;
+  /** Optional VAPID public key override (defaults to `vapid_public_key` returned by `GET /api/info`). */
   readonly vapidPublicKey?: string;
   readonly pairingPollIntervalMs?: number;
   readonly onOpsClientReady?: (client: MobileOpsClient) => void;
   /** Opens the transport to a Hub's WSS endpoint. Default: the browser's WebSocket. */
   readonly connectWss?: ConnectWss;
+  /** Top-level browser navigation hook used for OIDC SSO redirect (default: `window.location.assign`). */
+  readonly navigate?: (url: string) => void;
+  /** Runtime config loader override used when `cloud` prop is omitted (for tests). */
+  readonly loadConfig?: () => Promise<MobileRuntimeConfig>;
 }
 
 /** The isolated `(accountId, hubId)` namespace of the active Hub: the account
@@ -50,7 +63,7 @@ export interface MobileAppProps {
 function activeNamespace(s: {
   readonly pairings: readonly HubPairingRecord[];
   readonly activeHubId: string | null;
-  readonly account: CloudAccount | null;
+  readonly account: CloudUser | null;
 }): { readonly accountId: string; readonly hubId: string } | null {
   if (!s.activeHubId) return null;
   const accountId = s.pairings.find((p) => p.hubId === s.activeHubId)?.accountId ?? s.account?.id;
@@ -64,10 +77,36 @@ export function App({
   pairingPollIntervalMs,
   onOpsClientReady,
   connectWss: injectedConnectWss,
+  navigate,
+  loadConfig,
 }: MobileAppProps) {
-  const cloud = useMemo(() => injectedCloud ?? new MobileCloudClient(), [injectedCloud]);
+  const [runtimeCloud, setRuntimeCloud] = useState<MobileCloudClient | null>(null);
+  const cloud = injectedCloud !== undefined ? injectedCloud : runtimeCloud;
+
   const storage = useMemo(() => injectedStore ?? new MobileNamespaceStore(), [injectedStore]);
   const connectWss = useMemo<ConnectWss>(() => injectedConnectWss ?? ((url) => connectBrowserWssTransport({ url })), [injectedConnectWss]);
+
+  const [cloudInfo, setCloudInfo] = useState<CloudServerInfo | null>(null);
+  const [mfaPending, setMfaPending] = useState(false);
+  const [directoryHubs, setDirectoryHubs] = useState<readonly CloudDirectoryHub[]>([]);
+
+  // Resolve runtime config when no `cloud` prop was injected explicitly.
+  useEffect(() => {
+    if (injectedCloud !== undefined) return;
+    let active = true;
+    const loader = loadConfig ?? loadMobileRuntimeConfig;
+    void loader()
+      .then((cfg) => {
+        if (!active) return;
+        setRuntimeCloud(cfg.cloudUrl !== null ? new MobileCloudClient({ baseUrl: cfg.cloudUrl }) : null);
+      })
+      .catch(() => {
+        if (active) setRuntimeCloud(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [injectedCloud, loadConfig]);
 
   /** The pairings this phone shows, newest first: the Hubs paired directly
    * and those of the signed-in cloud account. */
@@ -176,8 +215,8 @@ export function App({
     };
   }, []);
 
-  // On mount: the Hubs paired directly need no account; then the cookie
-  // session of the cloud account, if any.
+  // On mount / cloud change: load direct pairings first, then query Cloud `/api/info`
+  // and `/api/auth/me` when Cloud is configured.
   useEffect(() => {
     let active = true;
     void (async () => {
@@ -186,13 +225,34 @@ export function App({
       setPairings(shown);
       if (!useMobileStore.getState().activeHubId && shown.length > 0) setActiveHub(shown[0]!.hubId);
 
-      const auth = await cloud.getSession().catch(() => null);
-      if (!active || !auth) return;
+      if (!cloud) {
+        setCloudInfo(null);
+        setMfaPending(false);
+        setDirectoryHubs([]);
+        return;
+      }
+
+      const [info, me] = await Promise.all([cloud.getInfo().catch(() => null), cloud.getMe().catch(() => null)]);
+      if (!active) return;
+      setCloudInfo(info);
+
+      if (!me) {
+        setMfaPending(false);
+        return;
+      }
+
+      if (me.mfa_pending) {
+        setMfaPending(true);
+        return;
+      }
+
+      setMfaPending(false);
       opsRef.current?.replaceUncertainActions([]);
-      setAccount(auth.account);
-      const saved = await loadPairings(auth.account.id);
+      setAccount(me.user);
+      const [saved, hubs] = await Promise.all([loadPairings(me.user.id), cloud.listDirectoryHubs().catch(() => [])]);
       if (!active) return;
       setPairings(saved);
+      setDirectoryHubs(hubs);
       if (saved.length > 0) {
         setActiveHub(saved[0]!.hubId);
       }
@@ -201,6 +261,24 @@ export function App({
       active = false;
     };
   }, [cloud, loadPairings, setAccount, setPairings, setActiveHub]);
+
+  // Keep published Cloud directory hubs in sync with the signed-in account.
+  useEffect(() => {
+    if (!cloud || !account || mfaPending) {
+      setDirectoryHubs([]);
+      return;
+    }
+    let active = true;
+    void cloud
+      .listDirectoryHubs()
+      .then((hubs) => {
+        if (active) setDirectoryHubs(hubs);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [cloud, account?.id, mfaPending]);
 
   const namespaceAccountId = activeNamespace({ pairings, activeHubId, account })?.accountId ?? null;
 
@@ -243,7 +321,7 @@ export function App({
       // A Hub paired directly is reached over its WSS endpoint alone; one
       // paired through the cloud needs the signed-in account.
       const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
-      if (!direct && !account) return;
+      if (!direct && (!account || !cloud)) return;
       disconnectActiveHub();
       if (pairing.hubId !== useMobileStore.getState().activeHubId) {
         opsRef.current?.replaceUncertainActions([]);
@@ -269,8 +347,8 @@ export function App({
             // The next endpoint; then, for a cloud pairing, Cloud-signaled WebRTC.
           }
         }
-        if (!l0 && direct) throw new Error(t('status.hubUnreachable'));
-        if (!l0) {
+        if (!l0 && (direct || !cloud)) throw new Error(t('status.hubUnreachable'));
+        if (!l0 && cloud) {
           const rtc = await connectBrowserWebRtcTransport({
             cloud,
             hubId: pairing.hubId,
@@ -288,7 +366,7 @@ export function App({
 
         // The same hublink session layer as the desktop's: Noise IK, then
         // hublink's multiplexer, the operations being the Hub's own routes.
-        const session = await openMobileHublinkSession(l0, {
+        const session = await openMobileHublinkSession(l0!, {
           staticKeyPair: {
             privateKey: deviceKeys.noisePrivateKey,
             publicKey: deviceKeys.noisePublicKeyRaw,
@@ -326,36 +404,83 @@ export function App({
     [account, cloud, storage, connectWss, disconnectActiveHub, setActiveHub, setConnection, setStatusMessage],
   );
 
-  const handleSendOtp = async (email: string) => {
-    await cloud.sendEmailOtp(email);
+  const finishCloudSignIn = useCallback(
+    async (user: CloudUser) => {
+      if (!cloud) return;
+      setMfaPending(false);
+      disconnectActiveHub();
+      opsRef.current?.replaceUncertainActions([]);
+      setAccount(user);
+      const [saved, hubs] = await Promise.all([loadPairings(user.id), cloud.listDirectoryHubs().catch(() => [])]);
+      setPairings(saved);
+      setDirectoryHubs(hubs);
+      if (saved.length > 0) setActiveHub(saved[0]!.hubId);
+    },
+    [cloud, disconnectActiveHub, loadPairings, setAccount, setPairings, setActiveHub],
+  );
+
+  const handleLogin = async (username: string, password: string) => {
+    if (!cloud) return;
+    const res = await cloud.login(username, password);
+    if (res.mfa_required) {
+      setMfaPending(true);
+      return;
+    }
+    await finishCloudSignIn(res.user);
   };
 
-  const handleVerifyOtp = async (email: string, code: string) => {
-    const auth = await cloud.verifyEmailOtp(email, code);
-    disconnectActiveHub();
-    opsRef.current?.replaceUncertainActions([]);
-    setAccount(auth.account);
-    const saved = await loadPairings(auth.account.id);
-    setPairings(saved);
-    if (saved.length > 0) setActiveHub(saved[0]!.hubId);
+  const handleVerifyMfa = async (code: string) => {
+    if (!cloud) return;
+    try {
+      const res = await cloud.verifyMfa(code);
+      await finishCloudSignIn(res.user);
+    } catch (err) {
+      if (err instanceof CloudApiError && err.status === 401) {
+        // Pending session expired or was revoked after too many failed TOTP attempts.
+        setMfaPending(false);
+      }
+      throw err;
+    }
   };
+
+  const handleOidcLogin = useCallback(() => {
+    if (!cloud) return;
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null' ? window.location.origin : '';
+    const target = cloud.oidcStartUrl(`${origin}/`);
+    if (navigate) {
+      navigate(target);
+    } else if (typeof window !== 'undefined' && window.location) {
+      window.location.assign(target);
+    }
+  }, [cloud, navigate]);
 
   const handleLogout = async () => {
     pairingAbortRef.current?.abort();
     pairingAbortRef.current = null;
     disconnectActiveHub();
     opsRef.current?.replaceUncertainActions([]);
-    try {
-      await cloud.logout();
-    } catch {
-      // ignore network error on logout
+    if (cloud) {
+      try {
+        await cloud.logout();
+      } catch {
+        // ignore network error on logout
+      }
     }
+    setMfaPending(false);
+    setDirectoryHubs([]);
     setAccount(null);
     // The Hubs paired directly stay.
     const direct = await loadPairings(null);
     setPairings(direct);
     if (direct.length > 0) setActiveHub(direct[0]!.hubId);
   };
+
+  const handleRefreshDirectoryHubs = useCallback(async () => {
+    if (!cloud || !useMobileStore.getState().account) return;
+    const hubs = await cloud.listDirectoryHubs().catch(() => []);
+    setDirectoryHubs(hubs);
+  }, [cloud]);
 
   /** Shows a Hub just paired as the active one. */
   const showPairedHub = async (hubId: string) => {
@@ -391,7 +516,12 @@ export function App({
         return;
       }
 
-      if (!account) throw new DirectPairingError(DirectPairingErrorCode.SignInRequired, 'a cloud QR payload needs a signed-in account');
+      if (!cloud) {
+        throw new DirectPairingError(DirectPairingErrorCode.CloudUnavailable, 'Cloud is not configured on this app');
+      }
+      if (!account) {
+        throw new DirectPairingError(DirectPairingErrorCode.SignInRequired, 'a cloud QR payload needs a signed-in account');
+      }
       const qr = input.qr;
       onProgress({ stage: CloudPairingStage.Claiming });
       const claimed = await claimQrPairing({
@@ -448,22 +578,32 @@ export function App({
     if (activeHubId === hubId) setActiveHub(updated[0]?.hubId ?? null);
   };
 
+  const effectiveVapidPublicKey = vapidPublicKey ?? cloudInfo?.vapid_public_key ?? null;
+
+  const cloudPublicUrl = useMemo(() => {
+    if (!cloud) return null;
+    const fromInfo = cloudInfo?.public_url ? validateCloudUrl(cloudInfo.public_url) : null;
+    if (fromInfo) return fromInfo;
+    const fromBase = cloud.baseUrl ? validateCloudUrl(cloud.baseUrl) : null;
+    return fromBase || null;
+  }, [cloud, cloudInfo]);
+
   // Web Push is relayed by the cloud: only for pairings of the signed-in account.
   const handleEnablePush = async (pairing: HubPairingRecord) => {
-    if (!account || !vapidPublicKey || pairing.accountId !== account.id) return;
+    if (!cloud || !account || !effectiveVapidPublicKey || pairing.accountId !== account.id) return;
     await subscribeWebPush({
       cloud,
       store: storage,
       accountId: account.id,
       hubId: pairing.hubId,
       deviceId: pairing.deviceId,
-      vapidPublicKey,
+      vapidPublicKey: effectiveVapidPublicKey,
     });
     setPairings(await loadPairings(account.id));
   };
 
   const handleDisablePush = async (pairing: HubPairingRecord) => {
-    if (!account || !pairing.pushRoutingId || pairing.accountId !== account.id) return;
+    if (!cloud || !account || !pairing.pushRoutingId || pairing.accountId !== account.id) return;
     await unsubscribeWebPush({
       cloud,
       store: storage,
@@ -642,15 +782,23 @@ export function App({
 
       {tab === 'hubs' && (
         <HubsView
+          cloudEnabled={cloud !== null}
+          cloudInfo={cloudInfo}
+          cloudPublicUrl={cloudPublicUrl}
           account={account}
+          mfaPending={mfaPending}
+          directoryHubs={directoryHubs}
           pairings={pairings}
           activeHubId={activeHubId}
           namespaceAccountId={namespaceAccountId}
           leaseExpiresAt={leaseExpiresAt}
           connected={isConnected}
-          onSendOtp={handleSendOtp}
-          onVerifyOtp={handleVerifyOtp}
+          pushConfigured={Boolean(effectiveVapidPublicKey)}
+          onLogin={handleLogin}
+          onVerifyMfa={handleVerifyMfa}
+          onOidcLogin={handleOidcLogin}
           onLogout={handleLogout}
+          onRefreshDirectoryHubs={handleRefreshDirectoryHubs}
           onPair={handlePair}
           onCancelPair={handleCancelPair}
           onSelectHub={(hubId) => {
