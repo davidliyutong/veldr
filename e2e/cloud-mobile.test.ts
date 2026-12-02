@@ -462,11 +462,12 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     expect(totpSetup.secret.length).toBeGreaterThan(10);
     expect(totpSetup.otpauth_url).toContain('otpauth://totp/');
 
-    const currentTotp = () => totpCode(totpSetup.secret, Math.floor(Date.now() / 30_000));
+    const baseStep = Math.floor(Date.now() / 30_000);
+    const enableCode = await totpCode(totpSetup.secret, baseStep - 1);
     const totpEnableRes = await adminFetch(`${cloud.url}/api/auth/totp/enable`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: await currentTotp() }),
+      body: JSON.stringify({ code: enableCode }),
     });
     expect(totpEnableRes.status).toBe(204);
 
@@ -495,8 +496,20 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     expect((mfaGateErr as CloudApiError).status).toBe(401);
     expect((mfaGateErr as CloudApiError).code).toBe('mfa_required');
 
-    // Complete MFA step via MobileCloudClient.verifyMfa.
-    const mfaVerified = await mobileCloud.verifyMfa(await currentTotp());
+    // Replaying the exact TOTP step used during enable MUST be refused (anti-replay totp_last_step).
+    let replayErr: unknown;
+    try {
+      await mobileCloud.verifyMfa(enableCode);
+    } catch (err) {
+      replayErr = err;
+    }
+    expect(replayErr).toBeInstanceOf(CloudApiError);
+    expect((replayErr as CloudApiError).status).toBe(400);
+    expect((replayErr as CloudApiError).code).toBe('invalid_code');
+
+    // Complete MFA step with a fresh newer TOTP step via MobileCloudClient.verifyMfa.
+    const nextCode = await totpCode(totpSetup.secret, Math.max(baseStep, Math.floor(Date.now() / 30_000)));
+    const mfaVerified = await mobileCloud.verifyMfa(nextCode);
     expect(mfaVerified.user.id).toBe(adminAccountId);
     const mobileMe = await mobileCloud.getMe();
     expect(mobileMe).toMatchObject({ mfa_pending: false, user: { id: adminAccountId, username: 'admin' } });
