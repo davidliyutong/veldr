@@ -495,6 +495,11 @@ export const zhCN: Messages = {
   'markdown.alert.important': '重要',
   'markdown.alert.warning': '警告',
   'markdown.alert.caution': '注意',
+  'markdown.mermaid.alt': 'Mermaid 图表',
+  'markdown.mermaid.showSource': '显示源码',
+  'markdown.mermaid.showDiagram': '显示图表',
+  'markdown.mermaid.error': '无法绘制此 Mermaid 图表，已显示其源码。',
+  'markdown.mermaid.tooLarge': '此 Mermaid 图表过大（超过 {max} 个字符），未绘制，已显示其源码。',
   'preview.videoUnsupported': '浏览器无法解码这个视频（可能是 HEVC/MKV 等编码）。可以下载，或在 VS Code 中打开。',
   'transfers.close': '关闭',
 

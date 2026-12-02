@@ -209,6 +209,19 @@ async function windowsOn(kind: string) {
   await send({ cmd: 'key', id: w.id, keycode: 38, down: true });
   await send({ cmd: 'key', id: w.id, keycode: 38 });
   expect(await out.next('key')).toBe('key 38');
+  // The display's Lock follows each key press's Caps Lock: the window
+  // manager presses and releases Caps Lock (66) before the key; a client's
+  // own Caps Lock key is dropped.
+  await send({ cmd: 'key', id: w.id, keycode: 66, down: true });
+  await send({ cmd: 'key', id: w.id, keycode: 66 });
+  await send({ cmd: 'key', id: w.id, keycode: 38, down: true, capsLock: true });
+  await send({ cmd: 'key', id: w.id, keycode: 38 });
+  expect(await out.next('key')).toBe('key 66');
+  expect(await out.next('key')).toBe('key 38 lock');
+  await send({ cmd: 'key', id: w.id, keycode: 38, down: true, capsLock: false });
+  await send({ cmd: 'key', id: w.id, keycode: 38 });
+  expect(await out.next('key')).toBe('key 66 lock');
+  expect(await out.next('key')).toBe('key 38');
 
   const caps = events.find((e) => e.ev === 'caps')?.caps;
   if (kind === GUIDisplay.Xvfb || process.env.GUI_TEST_HELPER) expect(caps).toEqual({ clipboard: true, unicode: true });

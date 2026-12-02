@@ -214,7 +214,7 @@ export class Usage {
 
   /** The providers on (["none"] for none), the Codex homes, and the
    * options of the machines' reads. */
-  options(): { providers: string[]; codexHomes: string[]; claudeKeychain: boolean; kimiRefresh: boolean } {
+  options(): { providers: string[]; codexHomes: string[]; claudeKeychain: boolean; kimiRefresh: boolean; antigravityCli: boolean } {
     const st = this.d.settings;
     const providers = PROVIDERS.filter((p) => st.bool(`usage.providers.${p}`));
     const homes = st.get('usage.codexHomes');
@@ -223,6 +223,7 @@ export class Usage {
       codexHomes: Array.isArray(homes) ? homes : [],
       claudeKeychain: st.bool('usage.claudeKeychain'),
       kimiRefresh: st.bool('usage.kimiRefresh'),
+      antigravityCli: st.bool('usage.antigravityCli'),
     };
   }
 
@@ -449,6 +450,9 @@ export class Usage {
       // that names its account (an id), skipped ones too.
       const fresh: [string, Account][] = [];
       const named: [string, Account][] = [];
+      // Machines where a provider's program is not running (not_running):
+      // its accounts there keep their last numbers and say why.
+      const notRunning: [string, string][] = [];
       for (const m of ready) {
         if (this.d.disabled?.(m)) {
           results.set(m, { status: 'disabled', at: this.sec() });
@@ -461,6 +465,7 @@ export class Usage {
           skip: skip.length ? [...skip] : undefined,
           skipLocal: local.get(m),
           kimiRefresh: o.kimiRefresh || undefined,
+          antigravityCli: o.antigravityCli || undefined,
           ...(force ? { force: true } : {}),
         };
         let accounts: Account[];
@@ -482,7 +487,8 @@ export class Usage {
         const ambiguous = new Set<string>();
         for (const a of accounts) {
           if (a.status === 'missing') {
-            if (a.code !== 'not_running' && a.code !== 'keychain') provs.add(a.provider);
+            if (a.code === 'not_running') notRunning.push([m, a.provider]);
+            else if (a.code !== 'keychain') provs.add(a.provider);
             continue;
           }
           if (a.status === 'error' || (!a.id && (a.status === 'stale' || a.status === 'unauth' || a.status === 'skipped'))) {
@@ -524,6 +530,11 @@ export class Usage {
         this.accounts.get(k)!.issues = issues.get(k);
         read.add(k);
       }
+      for (const [m, provider] of notRunning)
+        for (const [k, a] of this.accounts) {
+          if (read.has(k) || a.account.provider !== provider || !a.machines.includes(m)) continue;
+          a.issues = [...(a.issues ?? []).filter((i) => i.machine !== m), { machine: m, status: 'missing', code: 'not_running' }];
+        }
       // An account seen lists the machines that saw it, and keeps those it
       // was seen on that did not answer this poll (or were not asked).
       for (const [k, ms] of seen) {

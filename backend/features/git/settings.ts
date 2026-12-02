@@ -15,6 +15,11 @@ export const settings = defineModule({
     'git.changesView': enumOf(['list', 'tree'], { owner: 'ui', default: 'list', section, order: 20 }),
     /** Untracked files among the changes or in a group of their own. */
     'git.untrackedChanges': enumOf(['mixed', 'separate'], { owner: 'ui', default: 'mixed', section, order: 21 }),
+    /** Diffs collapse the lines that did not change (Monaco's
+     * hideUnchangedRegions); the diff's toolbar sets it. */
+    'git.diffCollapseUnchanged': bool({ owner: 'ui', default: true, section, order: 22 }),
+    /** Diffs inline rather than side by side; the diff's toolbar sets it. */
+    'git.diffInline': bool({ owner: 'ui', default: false, section, order: 23 }),
     /** Minutes between fetches of every remote while the panel shows a
      * repository (0: never). */
     'git.autoFetch': int({ owner: 'ui', default: 0, min: 0, max: 240, section, order: 30 }),

@@ -180,6 +180,8 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `git.mixedLineEndings` | `keep`, `unify`, `readOnly` | `"keep"` | – | – | `ui` |
 | `git.changesView` | `list`, `tree` | `"list"` | – | – | `ui` |
 | `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – | `ui` |
+| `git.diffCollapseUnchanged` | `true`, `false` | `true` | – | – | `ui` |
+| `git.diffInline` | `true`, `false` | `false` | – | – | `ui` |
 | `git.autoFetch` | integer, 0–240 | `0` | – | – | `ui` |
 | `git.confirmSync` | `true`, `false` | `false` | – | – | `ui` |
 | `git.graphPageSize` | integer, 50–1000 | `300` | – | – | `ui` |
@@ -203,6 +205,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `usage.codexHomes` | list of strings | `[]` | – | – | `backend` |
 | `usage.providers.grok` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.providers.antigravity` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.antigravityCli` | `true`, `false` | `false` | – | – | `backend` |
 | `usage.providers.kimi` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.kimiRefresh` | `true`, `false` | `true` | – | – | `backend` |
 | `usage.providers.deepseek` | `true`, `false` | `true` | – | – | `backend` |
@@ -827,7 +830,7 @@ Also on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>
 
 A release directory holds the hub, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses.md` and `licenses/` (`herdr-core/`, `herdr-detect/`, `encoder/`). These are not copied to SSH machines.
 
-In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), whether Git diffs fold unchanged regions and show inline (`git.diff.fold`, `git.diff.inline`), the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents), the last 30 whiteboards this client opened (`whiteboard.recent`; ids and times) and the whiteboard panel's workspace filter (`whiteboard.panel.hereOnly`). Settings and layouts are the hub's.
+In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents), the last 30 whiteboards this client opened (`whiteboard.recent`; ids and times) and the whiteboard panel's workspace filter (`whiteboard.panel.hereOnly`). Settings and layouts are the hub's.
 
 Desktop artifacts in `dist/desktop/` (`make desktop-app` unpacked, `make desktop-dist` installers):
 

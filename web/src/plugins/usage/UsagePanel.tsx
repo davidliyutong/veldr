@@ -656,7 +656,13 @@ function issueGroups(issues: NonNullable<UsageAccount['issues']>): [string, stri
   const by = new Map<string, string[]>();
   for (const i of issues) {
     const reason =
-      i.status === 'stale' ? t('usage.issue.expired') : i.status === 'unauth' ? t('usage.issue.unauth') : t('usage.issue.error');
+      i.status === 'stale'
+        ? t('usage.issue.expired')
+        : i.status === 'unauth'
+          ? t('usage.issue.unauth')
+          : i.code === 'not_running'
+            ? t('usage.issue.antigravityClosed')
+            : t('usage.issue.error');
     by.set(reason, [...(by.get(reason) ?? []), i.machine]);
   }
   return [...by.entries()];

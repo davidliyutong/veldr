@@ -81,11 +81,11 @@ describe('a viewed program window', () => {
       await read;
       await Promise.resolve();
       expect(ws.sent).toEqual([
-        { cmd: 'key', keycode: 37, down: true },
+        { cmd: 'key', keycode: 37, down: true, capsLock: false },
         { cmd: 'key', keycode: 37, down: false },
         { cmd: 'clipboard', text: '中文' },
-        { cmd: 'key', keycode: 37, down: true },
-        { cmd: 'key', keycode: 55, down: true },
+        { cmd: 'key', keycode: 37, down: true, capsLock: false },
+        { cmd: 'key', keycode: 55, down: true, capsLock: false },
         { cmd: 'key', keycode: 55, down: false },
         { cmd: 'key', keycode: 37, down: false },
       ]);
@@ -95,6 +95,40 @@ describe('a viewed program window', () => {
       if (prior) Object.defineProperty(navigator, 'clipboard', prior);
       else Reflect.deleteProperty(navigator, 'clipboard');
     }
+  });
+
+  // macOS may turn a Caps Lock press into an input source switch that leaves
+  // the lock as it was, and Chrome there reports the key as a keydown when
+  // the lock comes on and a keyup when it goes off: the key is not sent, each
+  // key press carries the lock's state.
+  it('keeps Caps Lock local and sends its state with each key press', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+    await new Promise((r) => setTimeout(r, 0));
+    const ws = FakeWS.last;
+    const key = (type: 'keydown' | 'keyup', code: string, modifierCapsLock: boolean) => {
+      const e = new KeyboardEvent(type, { code, modifierCapsLock, cancelable: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    // An input source switch: the key goes down and up, the lock stays off.
+    expect(key('keydown', 'CapsLock', true)).toBe(false);
+    expect(key('keyup', 'CapsLock', false)).toBe(false);
+    key('keydown', 'KeyA', false);
+    key('keyup', 'KeyA', false);
+    // The lock turned on.
+    key('keydown', 'CapsLock', true);
+    key('keydown', 'KeyA', true);
+    key('keyup', 'KeyA', true);
+    expect(ws.sent).toEqual([
+      { cmd: 'key', keycode: 38, down: true, capsLock: false },
+      { cmd: 'key', keycode: 38, down: false },
+      { cmd: 'key', keycode: 38, down: true, capsLock: true },
+      { cmd: 'key', keycode: 38, down: false },
+    ]);
+    s.dispose();
+    host.remove();
   });
 
   it('pauses on visibilitychange hidden and resumes when visible again', async () => {

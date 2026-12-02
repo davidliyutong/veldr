@@ -1,8 +1,10 @@
 // The composer of a chat (Claude-Code-inspired layout):
-// - Rounded input box with a left `+` menu (workspace files, images, Markdown
-//   preview toggle), an auto-growing Markdown textarea with valid leading
-//   slash-command highlighting, floating `/` command and `@` file menus above
-//   the box, and right-aligned Stop / Steer / Send controls; ArrowUp and
+// - Rounded input box: an auto-growing Markdown textarea across its full
+//   width with valid leading slash-command highlighting, and a toolbar
+//   below it with the `+` menu (workspace files, images, Markdown preview
+//   toggle) on the left and dictation / Stop / Steer / Send on the right (a
+//   text-only composer keeps its field and few actions in one row);
+//   floating `/` command and `@` file menus above the box; ArrowUp and
 //   ArrowDown recall the user's earlier prompts (inputHistory.ts).
 // - Bottom meta bar below the input box: project directory & Git branch on
 //   the left; combined Model + Effort selector (without "More models"),
@@ -1716,34 +1718,17 @@ export const Composer = memo(function Composer({
             ))}
           </div>
         )}
-        <div className="conv-input-row">
-          {!textOnly && (
-            <PlusMenu
-              buttonRef={plusBtnRef}
-              canBrowseFiles={canBrowseFiles}
-              canImages={caps.images}
-              preview={preview}
-              modLabel={modLabel}
-              disabled={viewOnly || pending}
-              onPickFiles={() => setFilePickerOpen(true)}
-              onPickImages={() => picker.current?.click()}
-              onTogglePreview={togglePreview}
-            />
-          )}
-          {caps.images && !textOnly && (
-            <input
-              ref={picker}
-              type="file"
-              accept={IMAGE_TYPES.join(',')}
-              multiple
-              hidden
-              tabIndex={-1}
-              onChange={(e) => {
-                addFiles(Array.from(e.target.files ?? []));
-                e.target.value = '';
-              }}
-            />
-          )}
+        <div
+          className="conv-input-row"
+          data-layout={textOnly ? 'inline' : 'stacked'}
+          onMouseDown={(e) => {
+            // The toolbar's blank space between its buttons is the field's,
+            // as it was when the field filled the row.
+            if (e.target !== e.currentTarget || e.button !== 0 || preview || viewOnly) return;
+            e.preventDefault();
+            inputRef.current?.focus();
+          }}
+        >
           <div className="conv-field" data-valid-slash={validSlashToken || undefined}>
             {preview && (
               <div className="conv-composer-preview" role="region" aria-label={t('conversation.markdown.previewLabel')}>
@@ -1803,6 +1788,33 @@ export const Composer = memo(function Composer({
               }}
             />
           </div>
+          {!textOnly && (
+            <PlusMenu
+              buttonRef={plusBtnRef}
+              canBrowseFiles={canBrowseFiles}
+              canImages={caps.images}
+              preview={preview}
+              modLabel={modLabel}
+              disabled={viewOnly || pending}
+              onPickFiles={() => setFilePickerOpen(true)}
+              onPickImages={() => picker.current?.click()}
+              onTogglePreview={togglePreview}
+            />
+          )}
+          {caps.images && !textOnly && (
+            <input
+              ref={picker}
+              type="file"
+              accept={IMAGE_TYPES.join(',')}
+              multiple
+              hidden
+              tabIndex={-1}
+              onChange={(e) => {
+                addFiles(Array.from(e.target.files ?? []));
+                e.target.value = '';
+              }}
+            />
+          )}
           <div className="conv-input-actions">
             {ComposerSpeech && (
               <ComposerSpeech
@@ -1822,11 +1834,12 @@ export const Composer = memo(function Composer({
                 type="button"
                 className="sm conv-stop"
                 title={t('conversation.stopHint', { agent })}
+                aria-label={t('conversation.stop')}
                 aria-keyshortcuts="Escape"
                 onClick={stop}
               >
                 <Square aria-hidden />
-                {t('conversation.stop')}
+                <span className="conv-action-label">{t('conversation.stop')}</span>
               </button>
             )}
             {showSteerAction && (
@@ -1835,11 +1848,12 @@ export const Composer = memo(function Composer({
                 className="ghost sm conv-steer"
                 data-delivery={caps.steer ? 'steer' : 'interrupt'}
                 title={t(caps.steer ? 'conversation.steerHint' : 'conversation.interruptSendHint', { key: `${modLabel}+Enter` })}
+                aria-label={t(caps.steer ? 'conversation.steer' : 'conversation.interruptSend')}
                 disabled={!canSteerNow}
                 onClick={() => send(caps.steer ? 'steer' : 'interrupt')}
               >
                 {caps.steer ? <Zap aria-hidden /> : <FastForward aria-hidden />}
-                <span>{t(caps.steer ? 'conversation.steer' : 'conversation.interruptSend')}</span>
+                <span className="conv-action-label">{t(caps.steer ? 'conversation.steer' : 'conversation.interruptSend')}</span>
               </button>
             )}
             <button

@@ -954,11 +954,35 @@ button.conv-path:hover .conv-path-name {
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
+/* The field on the box's full width, and a toolbar below it: the `+` menu
+   at its left, dictation, Stop, Steer and Send at its right. The layout is
+   the same at every length of the text, so nothing moves as the text wraps
+   or grows (the caret, focus and an IME composition stay put). */
 .conv-input-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'field field field'
+    'plus . actions';
+  align-items: center;
+  gap: 4px 6px;
   padding: 6px 8px;
+}
+/* A field of text alone (the terminal preview's, no `+` menu): one row, its
+   few actions beside it at its last line. */
+.conv-input-row[data-layout='inline'] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: 'field actions';
+  align-items: end;
+}
+.conv-input-row > .conv-field {
+  grid-area: field;
+}
+.conv-input-row > .conv-plus-btn {
+  grid-area: plus;
+}
+.conv-input-row > .conv-input-actions {
+  grid-area: actions;
 }
 .conv-input {
   position: relative;
@@ -969,10 +993,13 @@ button.conv-path:hover .conv-path-name {
   min-height: 28px;
   max-height: 40vh;
   margin: 0;
-  padding: 4px 4px;
+  /* The slash highlight behind the text (.conv-input-backdrop) has the
+     same padding. */
+  padding: var(--conv-input-pad);
   /* Hidden until the text passes the max-height (Composer.tsx grow), and
-     no scrollbar even then: one would narrow the text (and the slash
-     highlight behind it no longer lines up) and wrap it anew. */
+     no scrollbar even then (a wheel, the keys and a selection scroll it):
+     one would narrow the text (and the slash highlight behind it no longer
+     lines up) and wrap it anew. */
   overflow-y: hidden;
   scrollbar-width: none;
   resize: none;
@@ -1009,6 +1036,10 @@ button.conv-path:hover .conv-path-name {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+.conv-stop,
+.conv-steer {
+  white-space: nowrap;
 }
 button.conv-stop > .lucide {
   width: 10px;
@@ -1422,8 +1453,8 @@ button.conv-stop > .lucide {
   height: 12px;
 }
 .conv-field {
+  --conv-input-pad: 4px 6px;
   position: relative;
-  flex: 1;
   min-width: 0;
 }
 .conv-menu {
@@ -1768,5 +1799,19 @@ button.conv-stop > .lucide {
   }
   .conv-user-actions {
     opacity: 1;
+  }
+}
+
+/* A pane too narrow for the toolbar's labels: Stop and Steer by their icons
+   (and their names, aria-label and title). */
+@container (max-width: 300px) {
+  .conv-input-actions .conv-action-label {
+    display: none;
+  }
+  .conv-input-actions > .conv-stop,
+  .conv-input-actions > .conv-steer {
+    justify-content: center;
+    width: var(--ctl-sm);
+    padding: 0;
   }
 }

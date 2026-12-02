@@ -906,11 +906,16 @@ describe('nested repositories', () => {
       const ignoredNest = join(dir, 'ignored-nest');
       mkdirSync(ignoredNest);
       sh(ignoredNest, 'init', '-q', '-b', 'main');
+      // A linked worktree kept inside the repository (as .worktrees/ often is).
+      const wt = join(dir, '.worktrees', 'speedup');
+      sh(dir, 'worktree', 'add', '-q', '-b', 'speedup', wt);
 
       const info = await g.call('repo', { path: dir });
       expect(info.root).toBe(dir);
       expect(info.parents).toBeUndefined();
-      expect(info.nested).toEqual([ignoredNest, subDir, deep, indep].sort());
+      expect(info.nested).toEqual([ignoredNest, subDir, deep, indep, wt].sort());
+      // What each one's .git is, for the panel's list of repositories.
+      expect(info.nestedKinds).toEqual({ [ignoredNest]: 'repo', [subDir]: 'submodule', [deep]: 'repo', [indep]: 'repo', [wt]: 'worktree' });
 
       // Inside the submodule: it is the root, the parent its parent, its git
       // directory in the parent's .git/modules.

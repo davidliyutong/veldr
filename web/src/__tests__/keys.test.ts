@@ -15,6 +15,7 @@ import {
   feedStroke,
   handleKey,
   handleEditorKey,
+  installPageKeys,
   keyHint,
   REPEATING_COMMANDS,
   withKey,
@@ -243,6 +244,39 @@ describe('keybindings', () => {
     } finally {
       back.mockRestore();
       forward.mockRestore();
+    }
+  });
+
+  it("Cmd+[ and Cmd+] go back and forward from the settings tab's fields, which keep Ctrl+B", () => {
+    useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
+    const back = vi.spyOn(commands['pane.back'], 'run').mockImplementation(() => {});
+    const forward = vi.spyOn(commands['pane.forward'], 'run').mockImplementation(() => {});
+    const leave = vi.spyOn(commands['pane.leave'], 'run').mockImplementation(() => {});
+    const tab1 = vi.spyOn(commands['tab.select1'], 'run').mockImplementation(() => {});
+    const off = installPageKeys();
+    // The settings tab's search, which has the keyboard once the tab is shown.
+    const panel = document.createElement('div');
+    panel.className = 'settings-panel';
+    const search = document.createElement('input');
+    panel.append(search);
+    document.body.append(panel);
+    const press = (init: KeyboardEventInit) => {
+      const ev = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+      search.dispatchEvent(ev);
+      return ev;
+    };
+    try {
+      expect(press({ key: '[', code: 'BracketLeft', metaKey: true }).defaultPrevented).toBe(true);
+      expect(press({ key: ']', code: 'BracketRight', metaKey: true }).defaultPrevented).toBe(true);
+      expect(press({ key: '1', code: 'Digit1', metaKey: true }).defaultPrevented).toBe(true);
+      expect([back.mock.calls.length, forward.mock.calls.length, tab1.mock.calls.length]).toEqual([1, 1, 1]);
+      // Ctrl+B moves the caret back in a macOS field: no pane to leave here.
+      expect(press({ key: 'b', code: 'KeyB', ctrlKey: true }).defaultPrevented).toBe(false);
+      expect(leave).not.toHaveBeenCalled();
+    } finally {
+      off();
+      panel.remove();
+      for (const s of [back, forward, leave, tab1]) s.mockRestore();
     }
   });
 

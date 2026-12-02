@@ -3,6 +3,10 @@
 // The types are those of the machine side (backend/features/git/protocol.ts).
 import { answer, ApiError, failureOf, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
 
+/** A nested repository's own .git directory, a linked worktree, or a
+ * submodule in its parent's .git/modules. */
+export type NestedKind = 'repo' | 'worktree' | 'submodule';
+
 export interface RepoInfo {
   root: string;
   gitDir: string;
@@ -22,6 +26,8 @@ export interface RepoInfo {
   parents?: string[];
   /** Repositories nested inside this one (submodules and nested repos). */
   nested?: string[];
+  /** What each nested one's .git is (a node of an earlier release says nothing). */
+  nestedKinds?: Record<string, NestedKind>;
   /** The search for them stopped at its bounds: there may be more. */
   nestedTruncated?: boolean;
 }

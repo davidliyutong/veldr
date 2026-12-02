@@ -1,16 +1,20 @@
 // The Git plugin's diff pane ({view: {plugin: 'git', kind: 'diff', repo,
 // path, mode, …}}): a file's two versions in Monaco's diff editor, side by
-// side or inline, unchanged regions folded (as last chosen in this
-// browser, diffPrefs.ts), with the previous and next change. Modes:
+// side or inline, unchanged regions folded (the settings the toolbar sets,
+// diffPrefs.ts), with the previous and next change. Modes:
 // worktree (the index left, the working tree right, editable: Cmd/Ctrl+S
 // saves through the file explorer's save), staged
 // (HEAD left, the index right), commit (the parent left, the commit right)
 // and compare (one commit left, another right). Whole files and the
 // selected ranges (patch.ts) are staged, unstaged or discarded from its
-// toolbar.
+// toolbar; a change, or the selected part of changes, is staged or
+// unstaged from the toolbar Monaco shows beside it in the diff's gutter,
+// next to its Revert, side by side and inline (as VS Code's Source
+// Control has them).
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { saveHandlers } from '../saveKey';
+import { APP_SLUG } from '../../brand';
 import { ArrowDown, ArrowUp, Columns2, FileText, FoldVertical, Minus, Plus, RefreshCw, Rows2, Save, Undo2 } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { confirmDialog } from '../../dialog';
@@ -18,11 +22,20 @@ import { t } from '../../i18n';
 import type { PaneViewProps } from '../api';
 import { keepEdit, keptEdit, takeEdit, useUnsaved, type KeptEdit } from '../../unsaved';
 import { eolName, hasLoneCR, isMixed, restoreEols, unifiedEol, useMixedLineEndings, type MixedLineEndings } from '../../eol';
-import { createDiffEditor, setLanguage, type DiffEditor, type Monaco, type TextModel } from '../monaco';
+import {
+  addDiffGutterActions,
+  createDiffEditor,
+  setLanguage,
+  type DiffEditor,
+  type DiffGutterAction,
+  type DiffGutterArg,
+  type Monaco,
+  type TextModel,
+} from '../monaco';
 import { ConflictError, FilesError, filesApi, errorText as filesError } from '../files/api';
 import { gitApi, errorText, type Blob, type StatusFile } from './api';
 import { baseName, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
-import { rangePatch, type Direction, type LineRange, type Side } from './patch';
+import { changePatch, lineChangeOf, rangePatch, type Direction, type LineChange, type LineRange, type Side } from './patch';
 import { refresh, runGit, useRepo } from './state';
 import { useGitAiHooks, type GitDiffReviewContext } from './aiHooks';
 import { setDiffPref, useDiffPrefs } from './diffPrefs';
@@ -58,6 +71,48 @@ export function diffTitle(d: DiffView): string {
 }
 
 const EMPTY: Blob = { exists: false, text: '', size: 0 };
+
+/** The editor's options that follow the settings and the pane. */
+const viewOptions = (o: { inline: boolean; fold: boolean; gutter: boolean }) => ({
+  renderSideBySide: !o.inline,
+  hideUnchangedRegions: { enabled: o.fold },
+  renderGutterMenu: o.gutter,
+});
+
+/** The URI scheme of a diff's models: git-l the left side, git-r the right. */
+const scheme = (side: 'l' | 'r') => `git-${side}`;
+
+/** What the diff's gutter offers beside a change: the fragment of its
+ * models' URIs, which the gutter's commands show by. */
+type GutterAction = 'stage' | 'unstage';
+
+/** Stage in a diff of the working tree (not of an untracked file, which
+ * the index does not have: Stage File), Unstage in the index's. */
+export function gutterActionOf(d: DiffView): GutterAction | undefined {
+  if (d.mode === 'worktree') return d.untracked ? undefined : 'stage';
+  return d.mode === 'staged' ? 'unstage' : undefined;
+}
+
+/** The open diffs by their right side's URI, for the gutter's commands. */
+const gutterTargets = new Map<string, (what: GutterAction, arg: DiffGutterArg, selection: boolean) => void>();
+
+/** Stage and Unstage in the diff's gutter: beside each change, and beside
+ * the selected changes. */
+export function diffGutterActions(): DiffGutterAction[] {
+  const run = (what: GutterAction, selection: boolean) => (arg: DiffGutterArg) =>
+    gutterTargets.get(arg.modifiedUri.toString())?.(what, arg, selection);
+  const action = (what: GutterAction, selection: boolean): DiffGutterAction => ({
+    id: `${APP_SLUG}.git.${what}${selection ? 'Selection' : 'Change'}`,
+    title: t(`git.diff.${what}${selection ? 'Ranges' : 'Change'}`),
+    icon: what === 'stage' ? 'add' : 'remove',
+    menu: selection ? 'selection' : 'hunk',
+    modifiedUri: new RegExp(`^${scheme('r')}:.*#${what}$`),
+    // After Monaco's Revert, as VS Code's Source Control has it.
+    order: 10,
+    run: run(what, selection),
+  });
+  return [action('stage', false), action('unstage', false), action('stage', true), action('unstage', true)];
+}
 
 /** Both sides of a diff. */
 export async function loadSides(m: string, d: DiffView, signal?: AbortSignal): Promise<{ left: Blob; right: Blob }> {
@@ -154,12 +209,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const lastSide = useRef<Side>('modified');
   const savedAt = useRef(0);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
-  // How the diff is shown, as last chosen in any diff pane (diffPrefs.ts);
-  // the editor, made asynchronously, takes what holds once it is made.
-  const inline = useDiffPrefs((s) => s.inline);
-  const fold = useDiffPrefs((s) => s.fold);
-  const shown = useRef({ inline, fold });
-  shown.current = { inline, fold };
+  // How the diff is shown, as chosen for every diff (diffPrefs.ts); the
+  // editor, made asynchronously, takes what holds once it is made.
+  const { inline, fold } = useDiffPrefs();
   const [dirty, setDirty] = useState(false);
   const [changes, setChanges] = useState(0);
   const [diffVersion, setDiffVersion] = useState(0);
@@ -169,6 +221,11 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   // endings (eol.ts).
   const [texts, setTexts] = useState({ left: '', right: '' });
   const rules = mixedRules(eolMode, texts.left, texts.right);
+  // The gutter beside changes: its Stage and Unstage, and Revert in a
+  // writable side; a viewer has neither.
+  const gutter = !viewOnly;
+  const shown = useRef({ inline, fold, gutter });
+  shown.current = { inline, fold, gutter };
   /** The text a save writes: each line's own ending kept (keep), else as
    * the editor has it. */
   const toSave = (text: string, right: Blob) => (eolMode === 'keep' ? restoreEols(right.text, text) : text);
@@ -276,6 +333,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   );
   const saveRef = useRef(save);
   saveRef.current = save;
+  const gutterRef = useRef<(what: GutterAction, arg: DiffGutterArg, selection: boolean) => void>(() => {});
   const saveKeys = useMemo(() => saveHandlers(() => saveRef.current()), []);
   // Closing the pane with changes not saved asks first (unsaved.ts).
   useUnsaved(m, pane, dirty, baseName(d.path), () => saveRef.current());
@@ -288,27 +346,28 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     let created: { editor: DiffEditor; monaco: Monaco } | undefined;
     let sub: { dispose(): void } | undefined;
     let keys: Array<{ dispose(): void }> = [];
+    let target: string | undefined;
+    const onGutter = (what: GutterAction, arg: DiffGutterArg, selection: boolean) => gutterRef.current(what, arg, selection);
     setStatus({ kind: 'loading' });
     (async () => {
       const el = host.current;
       if (!el) return;
-      created = await createDiffEditor(el, {
-        readOnly: !editable,
-        originalEditable: false,
-        renderSideBySide: !shown.current.inline,
-        hideUnchangedRegions: { enabled: shown.current.fold },
-      });
+      created = await createDiffEditor(el, { readOnly: !editable, originalEditable: false, ...viewOptions(shown.current) });
       if (disposed) return created.editor.dispose();
+      void addDiffGutterActions(diffGutterActions());
       const { monaco, editor } = created;
-      const uri = (side: string) => monaco.Uri.from({ scheme: `git-${side}`, path: '/' + d.path, query: `m=${m}&pane=${pane}` });
+      const uri = (side: 'l' | 'r') =>
+        monaco.Uri.from({ scheme: scheme(side), path: '/' + d.path, query: `m=${m}&pane=${pane}`, fragment: gutterActionOf(d) ?? '' });
       const kept = takeEdit<KeptDiff>(m, pane, (k) => k.key === key);
       if (kept) savedAt.current = kept.savedAt;
       const original = kept?.original ?? monaco.editor.getModel(uri('l')) ?? monaco.editor.createModel('', undefined, uri('l'));
       const modified = kept?.modified ?? monaco.editor.getModel(uri('r')) ?? monaco.editor.createModel('', undefined, uri('r'));
       editor.setModel({ original, modified });
       ed.current = created;
+      target = modified.uri.toString();
+      gutterTargets.set(target, onGutter);
       // A choice made while the editor was being made.
-      editor.updateOptions({ renderSideBySide: !shown.current.inline, hideUnchangedRegions: { enabled: shown.current.fold } });
+      editor.updateOptions(viewOptions(shown.current));
       const chord = monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS;
       // The read-only left side saves the right side too.
       keys = [editor.getModifiedEditor(), editor.getOriginalEditor()].map((side) => side.onKeyDown((e) => saveKeys.editor(e, chord)));
@@ -332,6 +391,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     return () => {
       disposed = true;
       showAbort.current?.abort();
+      if (target && gutterTargets.get(target) === onGutter) gutterTargets.delete(target);
       const c = created ?? ed.current;
       ed.current = undefined;
       sub?.dispose();
@@ -381,8 +441,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   }, [m, key]);
 
   useEffect(() => {
-    ed.current?.editor.updateOptions({ renderSideBySide: !inline, hideUnchangedRegions: { enabled: fold } });
-  }, [inline, fold]);
+    ed.current?.editor.updateOptions(viewOptions({ inline, fold, gutter }));
+  }, [inline, fold, gutter]);
   useEffect(() => {
     ed.current?.editor.getModifiedEditor().updateOptions({ readOnly: !editable });
   }, [editable]);
@@ -432,19 +492,11 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     return false;
   };
 
-  /** The patch of the selected ranges: staging goes forward from the
-   * index; unstaging (from the index) and discarding (from the working
-   * tree) go backward from the right side. */
-  const patchFor = (direction: Direction): string | undefined => {
-    const c = ed.current;
-    if (!c) return undefined;
-    const side = lastSide.current;
-    const e = side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
+  /** The texts patches are made of. A file that mixes line endings (keep):
+   * the lines of its bytes, which Monaco's line numbers count alike (no
+   * lone CR); unsaved text as a save would write it. */
+  const patchTexts = (c: { editor: DiffEditor }) => {
     const model = c.editor.getModel()!;
-    const sel = selectedLines(e.getSelections() ?? []);
-    // A file that mixes line endings (keep): the lines of its bytes, which
-    // Monaco's line numbers count alike (no lone CR); unsaved text as a
-    // save would write it.
     const s = sides.current;
     const original = rules.bytes ? s.left.text : model.original.getValue();
     const modified = rules.bytes
@@ -452,13 +504,34 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         ? restoreEols(s.right.text, model.modified.getValue())
         : s.right.text
       : model.modified.getValue();
+    return { original, modified };
+  };
+
+  /** The patch of the selected ranges of a side (the one focused last):
+   * staging goes forward from the index; unstaging (from the index) and
+   * discarding (from the working tree) go backward from the right side. */
+  const patchFor = (direction: Direction, side = lastSide.current): string | undefined => {
+    const c = ed.current;
+    if (!c) return undefined;
+    const e = side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
+    const sel = selectedLines(e.getSelections() ?? []);
+    const { original, modified } = patchTexts(c);
     return rangePatch(d.path, original, modified, c.editor.getLineChanges() ?? [], sel, side, direction);
   };
 
-  const applyRanges = async (what: 'stage' | 'unstage' | 'discard') => {
+  /** The patch of one whole change, in the same directions. */
+  const changeFor = (change: LineChange, direction: Direction): string | undefined => {
+    const c = ed.current;
+    if (!c) return undefined;
+    const { original, modified } = patchTexts(c);
+    return changePatch(d.path, original, modified, change, direction);
+  };
+
+  /** Stages, unstages or discards what a patch of the sides holds. */
+  const applyPatch = async (what: 'stage' | 'unstage' | 'discard', patchOf: (direction: Direction) => string | undefined) => {
     if (!rules.ranges) return useStore.getState().toast(t('git.diff.eol.noRanges'));
     if (what === 'discard' && dirty) return useStore.getState().toast(t('git.diff.saveFirst'));
-    const patch = patchFor(what === 'stage' ? 'forward' : 'backward');
+    const patch = patchOf(what === 'stage' ? 'forward' : 'backward');
     if (!patch) return useStore.getState().toast(t('git.diff.noRanges'));
     if (what === 'discard') {
       const ok = await confirmDialog({
@@ -472,6 +545,13 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     if (!(await current())) return;
     if (await runGit(m, d.repo, 'applyPatch', { patch, cached: what !== 'discard' })) await show(what !== 'discard' && dirty);
   };
+
+  const applyRanges = (what: 'stage' | 'unstage' | 'discard', side?: Side) => applyPatch(what, (dir) => patchFor(dir, side));
+
+  // The gutter's Stage and Unstage: of the change it is beside, or of the
+  // selected ranges of the right side (the selection it is beside).
+  gutterRef.current = (what, arg, selection) =>
+    void (selection ? applyRanges(what, 'modified') : applyPatch(what, (dir) => changeFor(lineChangeOf(arg.mapping), dir)));
 
   const wholeFile = async (what: 'stage' | 'unstage') => {
     if (what === 'stage' && dirty && !(await save())) return;

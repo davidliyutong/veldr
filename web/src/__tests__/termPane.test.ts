@@ -66,7 +66,7 @@ import { vtFromBytes, type Vt } from '../vt/module';
 import { TermPane, type PaneOptions, type TermLink } from '../vt/pane';
 import { Terminal, newFrame } from '../vt/terminal';
 import { noteScroll } from '../vt/scrollMemory';
-import { hexColor } from '../vt/renderer';
+import { cssColor, hexColor } from '../vt/renderer';
 import { appearanceOf } from '../appearance';
 import { getPrefs } from '../prefs';
 import { setPrelude } from '../state/preludes';
@@ -326,6 +326,21 @@ describe('a terminal’s pane', () => {
       [true, true],
       [false, false],
     ]);
+  });
+
+  // A canvas is sized in whole CSS pixels, the host's box painted to the
+  // nearest device pixels: the strip between them is the terminal's color,
+  // not a hairline of the page's.
+  it('gives its host the background it draws, also one a program sets', async () => {
+    pane();
+    await loadEmulator();
+    link.handler!.output(enc(NEW_SHELL));
+    await settle(120);
+    const host = document.body.lastElementChild as HTMLElement;
+    expect(host.style.getPropertyValue('--term-bg')).toBe(cssColor(hexColor(appearanceOf(getPrefs()).colors.background)));
+    link.handler!.output(enc('\x1b]11;rgb:12/34/56\x1b\\'));
+    await settle(120);
+    expect(host.style.getPropertyValue('--term-bg')).toBe('#123456');
   });
 
   // The actions on selected text (selectionActions.ts: the AI assistant's

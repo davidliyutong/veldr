@@ -582,7 +582,8 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Markdown in review cards wraps; its code blocks and tables scroll sideways. */
+/* Markdown in review cards wraps; its code blocks scroll sideways, its
+   tables wrap as everywhere (markdown.css). */
 .ai-review-card-body .markdown {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -601,12 +602,6 @@
 
 .ai-review-card-body .markdown :not(pre) > code {
   white-space: break-spaces;
-}
-
-.ai-review-card-body .markdown table {
-  display: block;
-  max-width: 100%;
-  overflow-x: auto;
 }
 
 /* Local engines & pinned model manager */

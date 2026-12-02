@@ -9,11 +9,14 @@
 //   copy URL, Open in Browser / Open in OS Browser for probed http(s) ports,
 //   then change local port (409 port_in_use handling), rename, convert to
 //   manual and stop; a failed action's error is shown in its row.
-// - Adding a forward from the panel grants that port on this client.
+// - Adding a forward from the panel grants that port on this client; its
+//   machine is chosen in the app's searchable list (components/Picker.tsx),
+//   each machine with its status, as the rows show it.
 // - Non-same-host clients (`available === false`) get a read-only view.
 
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, Copy, ExternalLink, Globe, Lock, Network, Pencil, Pin, Plus, RefreshCw, Square, Wrench } from 'lucide-react';
+import { Picker, type PickerItem } from '../../components/Picker';
 import { host, hostCaps } from '../../host';
 import { t } from '../../i18n';
 import { machineStatusLabel } from '../../lib/machine';
@@ -120,6 +123,16 @@ export function ForwardsPanel() {
     if (eligible(machineId)) return machineId!;
     return remoteMachines[0]?.id ?? '';
   }, [pickedMachine, machineId, remoteMachines]);
+  const machineItems = useMemo<PickerItem[]>(
+    () =>
+      remoteMachines.map((m) => ({
+        value: m.id,
+        label: m.label,
+        description: machineStatusLabel(m),
+        icon: <span className={`mstatus ms-${m.status}`} aria-hidden />,
+      })),
+    [remoteMachines],
+  );
   const [addRemotePort, setAddRemotePort] = useState('');
   const [addLocalPort, setAddLocalPort] = useState('');
   const [addLabel, setAddLabel] = useState('');
@@ -580,13 +593,15 @@ export function ForwardsPanel() {
             <div className="muted small">{t('browser.forwardsPanel.noRemoteMachines')}</div>
           ) : (
             <>
-              <select value={addMachine} aria-label={t('browser.forwardsPanel.machine')} onChange={(e) => setPickedMachine(e.target.value)}>
-                {remoteMachines.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+              <Picker
+                className="forwards-add-machine"
+                items={machineItems}
+                value={addMachine}
+                keepOrder
+                label={t('browser.forwardsPanel.machine')}
+                aria-label={t('browser.forwardsPanel.machine')}
+                onChange={setPickedMachine}
+              />
               <div className="forwards-add-ports">
                 <input
                   className="input"

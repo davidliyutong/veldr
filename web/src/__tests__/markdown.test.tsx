@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 //
 // Rendered Markdown: what links and images may point to (the text is not
-// trusted), the elements it produces, code colors and formulas.
+// trusted), the elements it produces, code colors, formulas, Mermaid
+// diagrams (mermaid itself mocked: jsdom has no layout) and tables.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -10,12 +11,28 @@ import { createRoot, type Root } from 'react-dom/client';
 const renderMath = vi.fn(async (tex: string, display: boolean) => `<span class="katex-mock">${display ? 'D' : 'I'}:${tex}</span>`);
 vi.mock('../terminal/mathRender', () => ({ renderMath: (tex: string, display: boolean) => renderMath(tex, display) }));
 
+/** What mermaid makes of a source: HTML-serialized SVG, as its render does. */
+const fakeSvg = (id: string, text: string) =>
+  `<svg id="${id}" width="100%" xmlns="http://www.w3.org/2000/svg" style="max-width: 120.5px;" viewBox="0 0 120.5 80" ` +
+  `role="graphics-document document"><style>#${id} .node rect{fill:#333}</style><g><text>${text.length}</text>` +
+  `<foreignObject width="10" height="10"><div>a<br>b</div></foreignObject></g></svg>`;
+const mermaidRender = vi.fn(async (id: string, text: string) => ({ svg: fakeSvg(id, text), diagramType: 'flowchart-v2' }));
+const mermaidInitialize = vi.fn();
+vi.mock('mermaid', () => ({
+  default: {
+    initialize: (config: unknown) => mermaidInitialize(config),
+    render: (id: string, text: string) => mermaidRender(id, text),
+  },
+}));
+
 import { imageSource, isMarkdownPath, parseImageDimension, relativePath, safeLink } from '../markdown/links';
 import { Markdown, type MarkdownProps } from '../markdown/Markdown';
 import { parseFrontmatter } from '../markdown/MarkdownBody';
 import { displayMath } from '../markdown/math';
 import { StreamMarkdown } from '../markdown/StreamMarkdown';
-import { streamBlocks } from '../markdown/streaming';
+import { isOpenFence, streamBlocks } from '../markdown/streaming';
+import { MERMAID_MAX_EDGES, MERMAID_MAX_SOURCE, MERMAID_SETTLE_MS, svgImage } from '../markdown/mermaidRender';
+import { t } from '../i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -112,6 +129,8 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   renderMath.mockClear();
+  mermaidRender.mockClear();
+  mermaidInitialize.mockClear();
 });
 afterEach(() => {
   act(() => root.unmount());
@@ -708,5 +727,264 @@ describe('Markdown', () => {
     ]);
     // Real HTML comment containing a backticked `-->` still closes on that line.
     expect(streamBlocks('<!-- a `-->` rest\n\nNext paragraph')).toEqual(['<!-- a `-->` rest', 'Next paragraph']);
+  });
+});
+
+describe('Mermaid diagrams', () => {
+  const fence = (src: string) => '```mermaid\n' + src + '\n```';
+  const image = () => q('.md-mermaid-figure img') as HTMLImageElement | null;
+  /** The SVG an image shows. */
+  const svgOf = (img: HTMLImageElement) => decodeURIComponent(img.getAttribute('src')!.replace(/^data:image\/svg\+xml;charset=utf-8,/, ''));
+
+  it('draws a closed block as an image of its SVG, never as markup of the page', async () => {
+    const src = 'graph TD\n  A[Start] --> B{Ok?}';
+    await show({ text: fence(src) });
+    await until(() => image());
+    expect(mermaidRender).toHaveBeenCalledTimes(1);
+    expect(mermaidRender.mock.calls[0][1]).toBe(src);
+    expect(mermaidInitialize.mock.calls.at(-1)?.[0]).toMatchObject({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      htmlLabels: false,
+      suppressErrorRendering: true,
+      maxTextSize: MERMAID_MAX_SOURCE,
+      maxEdges: MERMAID_MAX_EDGES,
+      theme: 'base',
+    });
+    const img = image()!;
+    expect(img.getAttribute('src')).toMatch(/^data:image\/svg\+xml;charset=utf-8,/);
+    expect([img.getAttribute('width'), img.getAttribute('height')]).toEqual(['121', '80']);
+    expect(img.alt).toBe(t('markdown.mermaid.alt'));
+    // Well-formed XML at the size of its view box, without the page layout mermaid gave it.
+    const doc = new DOMParser().parseFromString(svgOf(img), 'image/svg+xml');
+    expect(doc.querySelector('parsererror')).toBeNull();
+    expect(doc.documentElement.localName).toBe('svg');
+    expect([doc.documentElement.getAttribute('width'), doc.documentElement.getAttribute('height')]).toEqual(['120.5', '80']);
+    expect(doc.documentElement.hasAttribute('style')).toBe(false);
+    // Nothing of the diagram in the page's DOM: no <svg> (but the icons), no <style>.
+    expect(host.querySelector('.md-mermaid svg:not(.lucide), .md-mermaid style')).toBeNull();
+    expect(q('.md-code-lang')?.textContent).toBe('mermaid');
+  });
+
+  it('shows its source a button away, and copies the source', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const src = 'graph LR\n  C1 --> C2';
+    await show({ text: fence(src) });
+    await until(() => image());
+    const toggle = q('.md-mermaid-toggle') as HTMLButtonElement;
+    expect(toggle.title).toBe(t('markdown.mermaid.showSource'));
+    act(() => toggle.click());
+    expect(image()).toBeNull();
+    expect(q('.md-mermaid pre')?.textContent).toBe(src);
+    expect((q('.md-mermaid-toggle') as HTMLButtonElement).title).toBe(t('markdown.mermaid.showDiagram'));
+    act(() => (q('.md-mermaid-toggle') as HTMLButtonElement).click());
+    expect(image()).not.toBeNull();
+    await act(async () => {
+      (q('.md-mermaid .md-code-copy') as HTMLButtonElement).click();
+    });
+    expect(writeText).toHaveBeenCalledWith(src);
+    expect(mermaidRender).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the image by the diagram’s accessible title', async () => {
+    mermaidRender.mockImplementationOnce(async (id: string, text: string) => ({
+      svg: fakeSvg(id, text).replace('<g>', '<title>Release flow</title><g>'),
+      diagramType: 'flowchart-v2',
+    }));
+    await show({ text: fence('graph TD\n  accTitle: Release flow\n  R1 --> R2') });
+    await until(() => image());
+    expect(image()!.alt).toBe('Release flow');
+  });
+
+  it('shows the source and a short note when the diagram does not parse', async () => {
+    mermaidRender.mockRejectedValueOnce(new Error("Parse error on line 2:\n...A-->\n-----^\nExpecting 'AMP', got 'EOF'"));
+    await show({ text: fence('graph TD\n  A-->') });
+    await until(() => q('.md-mermaid-note'));
+    const note = q('.md-mermaid-note')!;
+    expect(note.textContent).toBe(t('markdown.mermaid.error'));
+    expect(note.getAttribute('title')).toBe('Parse error on line 2:');
+    expect(q('.md-mermaid pre')?.textContent).toBe('graph TD\n  A-->');
+    expect(image()).toBeNull();
+    expect(q('.md-mermaid-toggle')).toBeNull();
+  });
+
+  it('refuses a source over the bound without loading mermaid', async () => {
+    const big = 'graph TD\n' + 'N1 --> N2\n'.repeat(Math.ceil(MERMAID_MAX_SOURCE / 10));
+    await show({ text: '```mermaid\n' + big + '```' });
+    await act(async () => {
+      await sleep(MERMAID_SETTLE_MS);
+    });
+    expect(mermaidRender).not.toHaveBeenCalled();
+    expect(q('.md-mermaid-note')?.textContent).toBe(t('markdown.mermaid.tooLarge', { max: MERMAID_MAX_SOURCE.toLocaleString() }));
+    expect(q('.md-mermaid pre')?.textContent).toBe(big.replace(/\n$/, ''));
+  });
+
+  it('while the text arrives, shows the source until the fence closes, then draws once', async () => {
+    const src = 'flowchart LR\n  S1 --> S2';
+    const stream = (text: string, live = true) =>
+      act(async () => {
+        root.render(createElement(StreamMarkdown, { text, live, variant: 'compact' }));
+      });
+    await stream('Intro\n\n```mermaid\nflowchart LR');
+    await until(() => q('.md-mermaid pre'));
+    await stream('Intro\n\n```mermaid\nflowchart LR\n  S1 -->');
+    await stream('Intro\n\n```mermaid\n' + src + '\n``');
+    await act(async () => {
+      await sleep(MERMAID_SETTLE_MS * 2);
+    });
+    expect(mermaidRender).not.toHaveBeenCalled();
+    expect(q('.md-mermaid-note')).toBeNull();
+    expect(q('.md-mermaid pre')?.textContent).toContain('S1 --> S2');
+
+    await stream('Intro\n\n```mermaid\n' + src + '\n```');
+    await until(() => image());
+    expect(mermaidRender).toHaveBeenCalledTimes(1);
+    expect(mermaidRender.mock.calls[0][1]).toBe(src);
+    await stream('Intro\n\n```mermaid\n' + src + '\n```\n\nAfter');
+    await stream('Intro\n\n```mermaid\n' + src + '\n```\n\nAfter all', false);
+    // The whole text draws the block anew, from the diagram already made.
+    expect(q('.md-stream')).toBeNull();
+    await until(() => image());
+    expect(mermaidRender).toHaveBeenCalledTimes(1);
+  });
+
+  it('draws an unclosed fence of a whole text, telling no error of it', async () => {
+    await show({ text: '```mermaid\ngraph TD\n  U1 --> U2' });
+    await until(() => image());
+    mermaidRender.mockRejectedValueOnce(new Error('Parse error on line 2:'));
+    await show({ text: '```mermaid\ngraph TD\n  U1 -->' });
+    await until(() => mermaidRender.mock.calls.length === 2);
+    await act(async () => {
+      await sleep(20);
+    });
+    expect(q('.md-mermaid-note')).toBeNull();
+  });
+
+  it('draws again, once, with the colors of a theme that changes', async () => {
+    const rootEl = document.documentElement;
+    rootEl.style.setProperty('--ds-accent', '#123456');
+    rootEl.style.setProperty('--ds-color-hover', 'var(--elsewhere)');
+    try {
+      await show({ text: fence('graph LR\n  T1 --> T2') });
+      await until(() => image());
+      expect(mermaidRender).toHaveBeenCalledTimes(1);
+      const inits = mermaidInitialize.mock.calls.length;
+      act(() => {
+        rootEl.dataset.theme = 'light';
+      });
+      await until(() => mermaidRender.mock.calls.length === 2);
+      await act(async () => {
+        await sleep(MERMAID_SETTLE_MS);
+      });
+      expect(mermaidRender).toHaveBeenCalledTimes(2);
+      expect(mermaidInitialize).toHaveBeenCalledTimes(inits + 1);
+      const vars = (mermaidInitialize.mock.calls.at(-1)?.[0] as { themeVariables: Record<string, unknown> }).themeVariables;
+      expect(vars.darkMode).toBe(false);
+      expect(vars.primaryBorderColor).toBe('#123456');
+      // What mermaid's colors cannot read is left to its theme.
+      expect(vars.primaryColor).toBeUndefined();
+      expect(image()).not.toBeNull();
+    } finally {
+      delete rootEl.dataset.theme;
+      rootEl.style.removeProperty('--ds-accent');
+      rootEl.style.removeProperty('--ds-color-hover');
+    }
+  });
+
+  it.each([
+    ['```mermaid\ngraph TD', true],
+    ['```mermaid', true],
+    ['```mermaid\ngraph TD\n```', false],
+    ['```mermaid\ngraph TD\n``', true],
+    ['````mermaid\ngraph TD\n```', true],
+    ['````mermaid\ngraph TD\n`````', false],
+    ['~~~mermaid\na\n~~~', false],
+    ['~~~mermaid\na\n```', true],
+    ['> ```mermaid\n> a\n> ```', false],
+    ['  ```mermaid\r\n  a\r\n  ```  ', false],
+    ['<pre><code class="language-mermaid">a</code></pre>', false],
+  ])('isOpenFence(%j) is %j', (segment, open) => expect(isOpenFence(segment)).toBe(open));
+
+  it('takes an SVG without a view box at its own size, and none without a size', () => {
+    const sized = svgImage('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><g></g></svg>');
+    expect(sized && [sized.width, sized.height]).toEqual([40, 30]);
+    expect(svgImage('<svg xmlns="http://www.w3.org/2000/svg" width="100%"><g></g></svg>')).toBeUndefined();
+    expect(svgImage('<p>no svg</p>')).toBeUndefined();
+  });
+});
+
+/** The rules of a stylesheet, comments left out. */
+function cssRules(css: string): Array<{ selector: string; body: string }> {
+  const text = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const out: Array<{ selector: string; body: string }> = [];
+  const re = /([^{}]+)\{([^{}]*)\}/g;
+  for (let m = re.exec(text); m; m = re.exec(text)) out.push({ selector: m[1].trim().replace(/\s+/g, ' '), body: m[2] });
+  return out;
+}
+
+// Node's file system, without its types in the browser project; the tests
+// run in the web UI's directory.
+const fsModule = 'node:fs';
+const fs = (await import(/* @vite-ignore */ fsModule)) as {
+  readFileSync(p: string, enc: 'utf8'): string;
+  readdirSync(p: string, o: { recursive: true }): string[];
+};
+
+describe('Markdown tables', () => {
+  const markdownCss = 'markdown/markdown.css';
+  const rules = cssRules(fs.readFileSync(`src/${markdownCss}`, 'utf8'));
+  const body = (selector: string) =>
+    rules
+      .filter((r) => r.selector === selector)
+      .map((r) => r.body)
+      .join('\n');
+
+  it('sit in a frame that scrolls sideways only as a last resort', async () => {
+    const long = 'a sentence long enough to wrap '.repeat(12);
+    await show({
+      text: `| Name | Note |\n| - | - |\n| x | ${long} \`a/very/long/path/to/a/file.ts\` https://example.com/${'p'.repeat(120)} |`,
+    });
+    expect(q('.md-table > table td:last-child code')?.textContent).toBe('a/very/long/path/to/a/file.ts');
+    expect(body('.markdown .md-table')).toMatch(/overflow-x:\s*auto/);
+  });
+
+  it('fit their width and wrap their cells, long words included', () => {
+    const table = body('.markdown table');
+    expect(table).toMatch(/width:\s*100%/);
+    expect(table).not.toMatch(/max-content/);
+    const cells = body('.markdown th, .markdown td');
+    expect(cells).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(cells).toMatch(/min-width:\s*\d/);
+    // A header's words, and inline code's runs between its breaks, set a
+    // column's narrowest width.
+    expect(body('.markdown th, .markdown :is(td, th) code')).toMatch(/overflow-wrap:\s*break-word/);
+  });
+
+  it('break inline code where it reads best, keeping its text', async () => {
+    const spans = ['web/src/markdown/MarkdownBody.tsx', 'sameMarkdownBodyProps', 'short.ts', '0123456789abcdef0123456789'];
+    await show({ text: `| Code |\n| - |\n${spans.map((s) => `| \`${s}\` |`).join('\n')}` });
+    const codes = [...host.querySelectorAll('td code')];
+    expect(codes.map((c) => c.textContent)).toEqual(spans);
+    expect(codes.map((c) => c.innerHTML)).toEqual([
+      'web/<wbr>src/<wbr>markdown/<wbr>Markdown<wbr>Body.<wbr>tsx',
+      'same<wbr>Markdown<wbr>Body<wbr>Props',
+      'short.ts',
+      '0123456789abcdef<wbr>0123456789',
+    ]);
+  });
+
+  it('wrap alike on every surface: no stylesheet keeps them on one line', () => {
+    const sheets = fs
+      .readdirSync('src', { recursive: true })
+      .map((f) => f.replace(/\\/g, '/'))
+      .filter((f) => f.endsWith('.css') && f !== markdownCss);
+    expect(sheets.length).toBeGreaterThan(0);
+    for (const file of sheets) {
+      for (const r of cssRules(fs.readFileSync(`src/${file}`, 'utf8'))) {
+        if (!/\.markdown\b[^,]*\b(?:table|th|td)\b/.test(r.selector)) continue;
+        expect(`${file}: ${r.selector} { ${r.body.trim()} }`).not.toMatch(/max-content|nowrap|display:\s*block/);
+      }
+    }
   });
 });

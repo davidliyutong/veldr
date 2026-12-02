@@ -1,13 +1,20 @@
 // Antigravity's model quotas: from its local language server
 // (GetUserStatus on 127.0.0.1, with the CSRF token of its command line),
-// else from `agy -p /usage --output-format json` when local Antigravity
-// state already exists under e.home (otherwise `agy` opens a browser OAuth
-// login flow). The language server is looked for among the agent's own
-// user's processes only (ps), and asked only on the loopback ports that
-// process listens on (/proc on Linux, lsof elsewhere). agy takes seconds
-// and a few hundred MB, so it runs at most every agyEveryMs (the polls in
-// between get its last answer), not again for agyBackoffMs after it failed,
-// in a process group of its own killed after agyMs and once it exited
+// which only reads. The language server is looked for among the agent's
+// own user's processes only (ps), and asked only on the loopback ports
+// that process listens on (/proc on Linux, lsof elsewhere).
+//
+// `agy -p /usage --output-format json` is not a reader: every run loads
+// the one sign-in all agy processes share (the keychain item gemini /
+// antigravity on macOS), renews it and writes it back when it is about to
+// end (which can put back an account another agy session just signed out
+// of), and when it cannot confirm it (a network error) starts Google's
+// sign-in in the browser. So agy runs only with antigravityCli (the
+// usage.antigravityCli setting, off by default), only for a manual refresh
+// (force), never while an Antigravity language server runs, and only when
+// local Antigravity state exists under e.home; polls in between get its
+// last answer within agyEveryMs. It takes seconds and a few hundred MB, in
+// a process group of its own killed after agyMs and once it exited
 // (run.ts).
 import { lstat, readdir, readFile, readlink, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
@@ -150,9 +157,10 @@ export async function antigravityAccounts(e: UsageEnv, o: LimitsOptions): Promis
   // skipLocal only suppresses the anonymous CLI fallback so a backed-off
   // anonymous entry never hides named language-server accounts above.
   if (skips(o, 'antigravity')) return [skipped({ provider: 'antigravity', status: 'skipped' })];
-  const a = await agyUsage(e, o, stamp);
-  if (a) return [a.id && skips(o, 'antigravity', a.id) ? skipped(a) : a];
+  // Antigravity runs but did not answer: agy is never run beside it.
   if (procs.length) return [{ provider: 'antigravity', status: 'error', code: 'no_answer' }];
+  const a = o.antigravityCli ? await agyUsage(e, o, stamp) : null;
+  if (a) return [a.id && skips(o, 'antigravity', a.id) ? skipped(a) : a];
   return [{ provider: 'antigravity', status: 'missing', code: 'not_running' }];
 }
 
@@ -345,25 +353,22 @@ async function lookPath(e: UsageEnv, name: string): Promise<string | null> {
   return null;
 }
 
-/** agy's answer: within agyEveryMs of a run that answered, or agyBackoffMs
- * of one that failed, that run's answer again instead of running agy
- * unless forced or auth state changed; null when there is no agy or no
- * Antigravity state under e.home (running agy in an uninitialized home
- * triggers an interactive browser OAuth flow). */
+/** agy's answer: a manual refresh (force) runs agy; a poll gets the last
+ * run's answer within agyEveryMs of a run that answered, or agyBackoffMs
+ * of one that failed, while the auth state is unchanged, else null; null
+ * too when there is no agy or no Antigravity state under e.home (agy in an
+ * uninitialized home starts a browser sign-in). */
 async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<Account | null> {
   if (!stamp) return null;
   const bin = await lookPath(e, 'agy');
   if (!bin) return null;
   const now = e.now();
   const last = e.memo.agy.get(bin);
-  if (
-    last &&
-    !o.force &&
-    last.stamp === stamp &&
-    now >= last.at &&
-    now - last.at < (last.a.status === 'ok' ? e.t.agyEveryMs : e.t.agyBackoffMs)
-  )
-    return copyAccount(last.a);
+  if (!o.force) {
+    const fresh =
+      last && last.stamp === stamp && now >= last.at && now - last.at < (last.a.status === 'ok' ? e.t.agyEveryMs : e.t.agyBackoffMs);
+    return fresh ? copyAccount(last.a) : null;
+  }
   let out = '';
   let ok = false;
   try {

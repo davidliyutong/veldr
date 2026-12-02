@@ -8,6 +8,7 @@
 import type { ComponentType, ReactNode } from 'react';
 import { create } from 'zustand';
 import type { Section } from '../../settings';
+import type { SettingsView } from '../../state/store';
 import type { PluginDef, SettingControlProps } from '../../plugins/api';
 import { sectionPlugin } from '../../plugins/registry';
 
@@ -17,6 +18,10 @@ export const MACHINE_PAGE = 'machine';
 export const PLUGINS_PAGE = 'plugins';
 /** The page the user's settings open at. */
 export const FIRST_PAGE = 'appearance';
+
+/** The page a view shows: the one asked for, else a machine's overview in
+ * its scope and the first page in the user's. */
+export const pageOf = (view: SettingsView) => view.page ?? (view.machine ? MACHINE_PAGE : FIRST_PAGE);
 
 /** What a core page is given. */
 export interface CorePageProps {

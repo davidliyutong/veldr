@@ -105,6 +105,10 @@ export function parseCommand(b: Buffer): GUICommand | null {
     if (typeof o.down !== 'boolean') return null;
     c.down = o.down;
   }
+  if (o.capsLock !== undefined) {
+    if (typeof o.capsLock !== 'boolean') return null;
+    c.capsLock = o.capsLock;
+  }
   if (o.codecs !== undefined) {
     if (!Array.isArray(o.codecs) || !o.codecs.every((x) => typeof x === 'string')) return null;
     c.codecs = o.codecs as string[];
@@ -178,6 +182,7 @@ export class GUI {
     const r = this.running;
     if (!r) return;
     this.running = null;
+    r.wm.releaseLock();
     r.wm.end();
     r.proc.end();
   }

@@ -2,7 +2,7 @@
 //
 // The Git panel (plugins/git/GitPanel.tsx) with the hub's routes stubbed:
 // VS Code's groups, their rows and actions, the commit box, the file
-// explorer's decorations, and view only.
+// explorer's decorations, the list of repositories, and view only.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -25,6 +25,8 @@ import { forgetRepos, repoKey, useGit } from '../plugins/git/state';
 import { useTree } from '../plugins/files/tree';
 import { forgetPanels } from '../plugins/git/memory';
 import { ago } from '../plugins/git/shared';
+import { kindOfInfo, repoItems } from '../plugins/git/pickers';
+import { pickerRows } from '../components/Picker';
 import type { StatusFile } from '../plugins/git/api';
 import { settle } from './fakeTerms';
 
@@ -124,6 +126,70 @@ describe('grouping', () => {
     expect(gitDecorations('other', `${ROOT}/out`)).toBeUndefined();
     useTree.setState({ m: undefined, dirs: {} });
     useGit.setState({ repos: {} });
+  });
+});
+
+// A workspace of many worktrees and nested repositories: each row names
+// its folder beside its path from the outermost repository (cut at its
+// start when long), grouped by what its .git is; the search matches both.
+describe('the list of repositories', () => {
+  const top = '/home-ldap/u/Projects/shake';
+  const at = (p: string) => `${top}/${p}`;
+  const roots = [top, at('.worktrees/speedup'), at('.worktrees/d'), at('mvtrack'), at('mvtrack/third_party/pym'), at('writing/latex')];
+  const kinds = {
+    [at('.worktrees/speedup')]: 'worktree',
+    [at('.worktrees/d')]: 'worktree',
+    [at('mvtrack')]: 'repo',
+    [at('mvtrack/third_party/pym')]: 'submodule',
+  } as const;
+
+  it('names each by its folder beside its path from the outermost, grouped by kind', () => {
+    const items = repoItems(roots, {
+      kinds,
+      home: '/home-ldap/u',
+      info: (r) => (r === top ? { branch: 'main', gitDir: `${top}/.git`, commonDir: `${top}/.git` } : undefined) as never,
+    });
+    expect(items.map((i) => [i.label, i.description, i.group])).toEqual([
+      ['shake', '~/Projects/shake · main', undefined],
+      ['speedup', '.worktrees/speedup', t('git.repos.worktrees')],
+      ['d', '.worktrees/d', t('git.repos.worktrees')],
+      ['mvtrack', 'mvtrack', t('git.repos.nested')],
+      ['pym', 'mvtrack/third_party/pym', t('git.repos.submodules')],
+      // A kind no reading told: with the outermost, no group.
+      ['latex', 'writing/latex', undefined],
+    ]);
+    expect(items.every((i) => i.clipStart && i.title?.startsWith(i.value))).toBe(true);
+    // Listed under their groups; the search matches a path and the absolute one.
+    expect(
+      pickerRows(items, '', { keepOrder: true }).map((r) => (r.kind === 'group' ? `[${r.label}]` : r.kind === 'item' ? r.item.label : '')),
+    ).toEqual([
+      'shake',
+      'latex',
+      `[${t('git.repos.worktrees')}]`,
+      'speedup',
+      'd',
+      `[${t('git.repos.nested')}]`,
+      'mvtrack',
+      `[${t('git.repos.submodules')}]`,
+      'pym',
+    ]);
+    const found = (q: string) => pickerRows(items, q, { keepOrder: true }).flatMap((r) => (r.kind === 'item' ? [r.item.label] : []));
+    expect(found('third')).toEqual(['pym']);
+    expect(found('home-ldap/u/Projects/shake/writing')).toEqual(['latex']);
+  });
+
+  it('puts the outermost first when the panel follows a nested one, and reads a kind from a repository’s own reading', () => {
+    const items = repoItems([at('mvtrack'), top, at('.worktrees/d')], {
+      info: (r) => (r === at('.worktrees/d') ? ({ gitDir: `${top}/.git/worktrees/d`, commonDir: `${top}/.git` } as never) : undefined),
+    });
+    expect(items.map((i) => [i.label, i.description])).toEqual([
+      ['shake', top],
+      ['mvtrack', 'mvtrack'],
+      ['d', '.worktrees/d'],
+    ]);
+    expect(items[2].group).toBe(t('git.repos.worktrees'));
+    expect(kindOfInfo({ gitDir: `${top}/.git/modules/pym`, commonDir: `${top}/.git/modules/pym` })).toBe('submodule');
+    expect(kindOfInfo({ gitDir: `${top}/.git`, commonDir: `${top}/.git` })).toBe('repo');
   });
 });
 

@@ -222,21 +222,35 @@ describe('two hubs of one display', () => {
     await until(() => fake.ended(), 'the window manager to end');
   });
 
+  // It turns off the Lock it set, which the next one assumes off.
   test('a newer node taking over, or the agent ending, ends the window manager', async () => {
     for (const how of ['hand over', 'close'] as const) {
       const fake = fakeHelper();
       const r = await guiRig({
         startWM: () => {
           fake.emit(Out.Ready, Buffer.from([0, 0, 10, 0, 6]));
+          fake.emit(Out.Window, windowMsg(5, 'helper window'));
           return fake.proc;
         },
       });
       const a = await attach(r);
       await a.role(true);
+      await until(() => a.events.some((e) => e.ev === 'window'), 'the window');
+      const keys = () => fake.got.filter((m) => m.t === In.Key).map((m) => [m.p[4], m.p[5]]);
+      await a.send({ cmd: 'key', id: 5, keycode: 38, down: true, capsLock: true });
+      await until(() => keys().length === 3, 'the Lock and the key');
       expect(fake.ended()).toBe(false);
       if (how === 'hand over') r.agent.drain({ pid: 1, version: 'next' } as never);
       else await r.agent.close();
       await until(() => fake.ended(), `the window manager to end (${how})`);
+      await until(() => keys().length === 5, `the Lock turned off (${how})`);
+      expect(keys()).toEqual([
+        [66, 1],
+        [66, 0],
+        [38, 1],
+        [66, 1],
+        [66, 0],
+      ]);
     }
   });
 
@@ -369,6 +383,14 @@ test('a command of a hub: unknown members are ignored, a member of the wrong typ
   const p = (o: unknown) => parseCommand(Buffer.from(JSON.stringify(o)));
   expect(p({ cmd: 'ack', id: 5, seq: 7, extra: 1 })).toEqual({ cmd: 'ack', id: 5, seq: 7 });
   expect(p({ cmd: 'watch', id: 5, codecs: ['avc1'] })).toEqual({ cmd: 'watch', id: 5, codecs: ['avc1'] });
+  expect(p({ cmd: 'key', id: 5, keycode: 38, down: true, capsLock: false })).toEqual({
+    cmd: 'key',
+    id: 5,
+    keycode: 38,
+    down: true,
+    capsLock: false,
+  });
+  expect(p({ cmd: 'key', id: 5, keycode: 38, down: true, capsLock: 1 })).toBeNull();
   expect(p({ cmd: 'ack', id: -1 })).toBeNull();
   expect(p({ cmd: 'ack', id: 1.5 })).toBeNull();
   expect(p({ cmd: 5 })).toBeNull();

@@ -347,7 +347,8 @@
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg);
+  /* The terminal's own background once drawn (vt/pane.ts paintHostBackground). */
+  background: var(--term-bg, var(--bg));
 }
 .term-host.bell {
   box-shadow: inset 0 0 0 2px var(--accent);

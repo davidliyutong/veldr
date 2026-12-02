@@ -4,7 +4,8 @@
 // highlights, rows with groups and the create row, placement within the
 // window, the button form (single and multiple choice) and pick() /
 // pickMany(): typing filters, the keys, Escape and presses outside,
-// disabled items, focus going back, and long lists drawn in part.
+// disabled items, focus going back, long lists drawn in part, and
+// descriptions cut at their start with a tooltip of their own.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, useState } from 'react';
@@ -318,6 +319,36 @@ describe('pick()', () => {
     expect(active()).toContain('main');
     await key('Escape');
     await expect(result!).resolves.toBeUndefined();
+  });
+
+  // A path is cut at its start (laid out right to left, its text left to
+  // right), so the end that tells it apart stays; the item's tooltip is
+  // its own, also when nothing is cut.
+  it('cuts a description at its start when told, and shows an item’s own tooltip', async () => {
+    await act(async () => {
+      void pick(anchor, {
+        items: [
+          {
+            value: '/w/.worktrees/speedup',
+            label: 'speedup',
+            description: '.worktrees/speedup',
+            clipStart: true,
+            title: '/w/.worktrees/speedup',
+          },
+          { value: 'main', label: 'main', description: 'origin/main' },
+        ],
+      });
+    });
+    const [path, plain] = [...document.body.querySelectorAll<HTMLElement>('.picker-row')];
+    const desc = path.querySelector('.picker-description')!;
+    expect(desc.classList.contains('clip-start')).toBe(true);
+    expect(desc.querySelector('bdi[dir="ltr"]')!.textContent).toBe('.worktrees/speedup');
+    expect(plain.querySelector('.picker-description')!.classList.contains('clip-start')).toBe(false);
+    path.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    expect(path.title).toBe('/w/.worktrees/speedup');
+    // The search matches the description, marked inside the cut text too.
+    await type('speedup');
+    expect(shownRows()).toEqual(['speedup.worktrees/speedup']);
   });
 
   it('opens at a point, and a second list cancels the first', async () => {

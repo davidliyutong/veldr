@@ -268,6 +268,7 @@ describe('wire', () => {
       { cmd: 'control', id: 0 },
       { cmd: 'watch', id: 7, codecs: [] },
       { cmd: 'key', id: 7, keycode: 38, down: false, x: 0 },
+      { cmd: 'key', id: 7, keycode: 38, down: true, capsLock: true },
       { cmd: 'text', id: 7, text: 'é', mode: 'paste' },
     ];
     for (const c of cases) expect(JSON.parse(marshalCommand(c))).toEqual(c);
@@ -279,7 +280,25 @@ describe('wire', () => {
   test('viewer commands', () => {
     expect(parseViewerCommand('{"cmd":"pointer","x":3,"y":4,"extra":1}')).toEqual({ cmd: 'pointer', id: 0, x: 3, y: 4 });
     expect(parseViewerCommand('{"cmd":"ack","seq":4294967295}')).toEqual({ cmd: 'ack', id: 0, seq: 4294967295 });
-    for (const bad of ['[]', '"x"', 'null', '{"cmd":3}', '{"seq":-1}', '{"x":1.5}', '{"down":"yes"}', '{"codecs":null}', 'not json'])
+    expect(parseViewerCommand('{"cmd":"key","keycode":38,"down":true,"capsLock":false}')).toEqual({
+      cmd: 'key',
+      id: 0,
+      keycode: 38,
+      down: true,
+      capsLock: false,
+    });
+    for (const bad of [
+      '[]',
+      '"x"',
+      'null',
+      '{"cmd":3}',
+      '{"seq":-1}',
+      '{"x":1.5}',
+      '{"down":"yes"}',
+      '{"capsLock":1}',
+      '{"codecs":null}',
+      'not json',
+    ])
       expect([bad, parseViewerCommand(bad)]).toEqual([bad, undefined]);
   });
 });

@@ -13,7 +13,7 @@ import { Terminal, newFrame } from '../vt/terminal';
 import { SharedAtlas, type Metrics } from '../vt/atlas';
 import { createRenderer, lookOf, type Overlay } from '../vt/renderer';
 import { SharedGLSlotRenderer, SharedWebGLHost, createSharedRenderer, getSharedWebGLHost, resetSharedWebGLHost } from '../vt/sharedCanvas';
-import { resetSlotTracker, slotTrackerFor } from '../vt/slotTracker';
+import { deviceRect, resetSlotTracker, sameSlotRect, slotTrackerFor } from '../vt/slotTracker';
 import { TermPane, type TermLink } from '../vt/pane';
 import { appearanceOf } from '../appearance';
 import { getPrefs } from '../prefs';
@@ -292,6 +292,37 @@ function makeSlotEl(doc: Document, initial: { left: number; top: number; width: 
   return { el, rect };
 }
 
+describe('device pixels of a slot', () => {
+  it('are the box with each edge rounded, as the browser paints it, not a rounded size', () => {
+    // 200.4 → 200 and 600.8 → 601: 401 wide, where a rounded width (400)
+    // would leave the host's last column to whatever is behind the canvas.
+    expect(deviceRect({ left: 100.2, top: 20.2, width: 200.2, height: 60.2, dpr: 2 })).toEqual({ x: 200, y: 40, width: 401, height: 121 });
+    expect(deviceRect({ left: 10, top: 20, width: 300, height: 200, dpr: 1 })).toEqual({ x: 10, y: 20, width: 300, height: 200 });
+    // Boxes side by side share their edge: no column between them, none drawn twice.
+    for (const [left, width, dpr] of [
+      [0.3, 100.3, 2],
+      [12.7, 333.5, 2],
+      [7.4, 50.4, 1.5],
+      [260.1953125, 431.1953125, 2],
+    ]) {
+      const a = deviceRect({ left, top: 0, width, height: 10, dpr });
+      const b = deviceRect({ left: left + width, top: 0, width: 80.3, height: 10, dpr });
+      expect(a.x + a.width).toBe(b.x);
+    }
+  });
+
+  it('change when an edge moves to another device pixel, though position and size round alike', () => {
+    const a = { left: 10.1, top: 0, width: 20.1, height: 10, dpr: 2 };
+    // 20.2 and 20.4 both round to 20, 40.2 to 40, but the right edge goes from 60 to 61.
+    const b = { ...a, left: 10.2 };
+    expect(sameSlotRect(a, b)).toBe(false);
+    expect(sameSlotRect(a, { ...a, left: 10.12 })).toBe(true);
+    expect(sameSlotRect(a, { ...a, dpr: 1 })).toBe(false);
+    expect(sameSlotRect(null, null)).toBe(true);
+    expect(sameSlotRect(a, null)).toBe(false);
+  });
+});
+
 describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
   let glContexts: FakeGLRecord[];
   let allowWebGL2: boolean;
@@ -418,6 +449,23 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     tB.dispose();
     rA.dispose();
     rB.dispose();
+  });
+
+  it('composites a slot at fractional CSS pixels over every device pixel its host is painted at', () => {
+    Object.defineProperty(window, 'devicePixelRatio', { value: 2, configurable: true });
+    const slot = makeSlotEl(document, { left: 100.2, top: 20.2, width: 200.2, height: 60.2 });
+    const r = createSharedRenderer(slot.el)!;
+    r.setMetrics(METRICS_A);
+    const term = makeTerm(20, 6);
+    const frame = newFrame(20, 6);
+    term.update(frame);
+    const glRec = glContexts[0];
+    glRec.compositeDraws.length = 0;
+    r.render(frame, LOOK, OV);
+    // The canvas is 1200 device pixels high: the slot's 40..161 from the top.
+    expect(glRec.compositeDraws.at(-1)).toMatchObject({ viewport: [200, 1200 - 161, 401, 121], scissor: [200, 1200 - 161, 401, 121] });
+    term.dispose();
+    r.dispose();
   });
 
   it('isolates dirty updates: modifying 1 terminal updates only its dirty rows and preserves sibling FBOs without redraw', () => {

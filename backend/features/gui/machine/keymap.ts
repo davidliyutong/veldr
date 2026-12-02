@@ -10,10 +10,12 @@
 /** Max UTF-8 bytes of one IME text commit sent to a remote window. */
 export const MAX_IME_TEXT_BYTES = 16 << 10;
 
-/** X11 evdev+8 keycodes used for synthetic paste (Ctrl+V) and ASCII Shift. */
+/** X11 evdev+8 keycodes used for synthetic paste (Ctrl+V), ASCII Shift and
+ * the display's Caps Lock (each press and release toggles its Lock). */
 export const X11_CTRL_L_KEYCODE = 29 + 8; // 37
 export const X11_SHIFT_L_KEYCODE = 42 + 8; // 50
 export const X11_KEY_V_KEYCODE = 47 + 8; // 55
+export const X11_CAPS_LOCK_KEYCODE = 58 + 8; // 66
 
 /** Standard X11 KeySyms for control whitespace characters. */
 export const XK_BACKSPACE = 0xff08;

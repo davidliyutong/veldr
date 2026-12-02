@@ -504,6 +504,11 @@ export const en = {
   'markdown.alert.important': 'Important',
   'markdown.alert.warning': 'Warning',
   'markdown.alert.caution': 'Caution',
+  'markdown.mermaid.alt': 'Mermaid diagram',
+  'markdown.mermaid.showSource': 'Show source',
+  'markdown.mermaid.showDiagram': 'Show diagram',
+  'markdown.mermaid.error': 'This Mermaid diagram could not be drawn; its source is shown.',
+  'markdown.mermaid.tooLarge': 'This Mermaid diagram is too large to draw (over {max} characters); its source is shown.',
   'preview.videoUnsupported': 'The browser cannot decode this video (e.g. HEVC or MKV). Download it or open it in VS Code.',
   'transfers.close': 'Close',
 

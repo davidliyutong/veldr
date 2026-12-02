@@ -36,17 +36,33 @@ export interface SlotHandle {
   dispose(): void;
 }
 
-/** True when two slot rects represent the same physical viewport rectangle. */
+/** A slot's rectangle in device pixels. */
+export interface DeviceRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** The device pixels the browser paints a slot's element at: it snaps each
+ * edge of a box to the nearest device pixel, so the size is the distance
+ * between the rounded edges. Rounding the size itself instead falls a pixel
+ * short whenever the fractions of the position and the size add up past a
+ * half (a split at 0.5 of an odd width, a pane between two splits), and
+ * whatever is behind the slot shows through that strip as a hairline. */
+export function deviceRect(r: SlotRect): DeviceRect {
+  const x = Math.round(r.left * r.dpr);
+  const y = Math.round(r.top * r.dpr);
+  return { x, y, width: Math.round((r.left + r.width) * r.dpr) - x, height: Math.round((r.top + r.height) * r.dpr) - y };
+}
+
+/** True when two slot rects cover the same device pixels. */
 export function sameSlotRect(a: SlotRect | null, b: SlotRect | null): boolean {
   if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.dpr === b.dpr &&
-    Math.round(a.left * a.dpr) === Math.round(b.left * b.dpr) &&
-    Math.round(a.top * a.dpr) === Math.round(b.top * b.dpr) &&
-    Math.round(a.width * a.dpr) === Math.round(b.width * b.dpr) &&
-    Math.round(a.height * a.dpr) === Math.round(b.height * b.dpr)
-  );
+  if (!a || !b || a.dpr !== b.dpr) return false;
+  const da = deviceRect(a);
+  const db = deviceRect(b);
+  return da.x === db.x && da.y === db.y && da.width === db.width && da.height === db.height;
 }
 
 /** Measures an element's viewport rect; null if disconnected or collapsed (< 1px). */

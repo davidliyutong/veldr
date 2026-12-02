@@ -29,6 +29,7 @@ import { BatchReviewButton } from './BatchReview';
 import { CommitButton } from './CommitButton';
 import { DictationHud } from './DictationHud';
 import { DiffHunkOverlay, DiffToolbarReview } from './DiffReview';
+import { resetDiffReviews } from './diffReviews';
 import { dictationComposerSent, useDictation } from './dictation';
 import { attachEditorDictation, useEditorDictationTargets } from './editorDictation';
 import { createInlineCompleteManager } from './inlineComplete';
@@ -251,6 +252,8 @@ export function AiHostBridge() {
       for (const off of offSelection) off();
       inlineMgr.dispose();
       offGit();
+      // Reviews of diffs that went on while their panes were away end with the plugin.
+      resetDiffReviews();
       offConv();
       useAi.getState().closeOverlay();
       useDictation.getState().cancel();

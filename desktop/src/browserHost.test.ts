@@ -28,7 +28,7 @@ import {
 } from './browserHost';
 import { APP_HOST, APP_ORIGIN } from './origin';
 import { BROWSER_PARTITION, POPUP_LIMIT, POPUP_WINDOW_MS, WEBAUTHN_DENY_POLICY } from './policy';
-import { FREEZE_AFTER_MS, MAX_KEPT_APP_TABS, MAX_UNFROZEN_HIDDEN, UNLOAD_AFTER_MS } from './viewLifecycle';
+import { FREEZE_AFTER_MS, MAX_KEPT_APP_TABS, MAX_UNFROZEN_HIDDEN, UNLOAD_AFTER_MS, scaleBounds } from './viewLifecycle';
 import { FaviconCache, ProfileWhitelist } from './webApps';
 
 const BASE_UA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${APP_NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
@@ -350,6 +350,17 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
     },
   };
 }
+
+test('scaled bounds round each edge, so a view in a pane at a fractional position ends where its pane does', () => {
+  // 125.375 → 125 and 375.75 → 376: 251 wide, where a rounded width (250)
+  // would stop a DIP short of the pane's divider.
+  assert.deepEqual(scaleBounds({ x: 100.3, y: 40.2, width: 200.3, height: 100.3 }, 1.25), { x: 125, y: 50, width: 251, height: 126 });
+  // Views side by side meet: no DIP between them, none covered twice.
+  const left = scaleBounds({ x: 0, y: 0, width: 333.5, height: 10 }, 1.5);
+  const right = scaleBounds({ x: 333.5, y: 0, width: 333.5, height: 10 }, 1.5);
+  assert.equal(left.x + left.width, right.x);
+  assert.deepEqual(scaleBounds({ x: 10, y: 20, width: 300, height: 200 }, Number.NaN), { x: 10, y: 20, width: 300, height: 200 });
+});
 
 test('view registry lazily creates WebContentsView on first show, scales bounds, and enforces safeWebUrl', async () => {
   const f = await createFixture();
@@ -769,11 +780,23 @@ test('uniform session policy & one user agent per session across persist:browser
     // No request headers are rewritten, and WebAuthn is left alone unless asked.
     assert.equal(ses.headersReceived, undefined, part);
 
-    // Permissions: fullscreen ONLY.
+    // Permissions: full screen and clipboard writes (a site's Copy button) only; never clipboard reads.
     let granted = false;
-    ses.permReqHandler!({}, 'fullscreen', (ok) => (granted = ok));
-    assert.equal(granted, true, part);
-    for (const denied of ['media', 'notifications', 'geolocation', 'clipboard-read', 'fileSystem', 'hid']) {
+    for (const allowed of ['fullscreen', 'clipboard-sanitized-write']) {
+      granted = false;
+      ses.permReqHandler!({}, allowed, (ok) => (granted = ok));
+      assert.equal(granted, true, `${part}:${allowed}`);
+      assert.equal(ses.permCheckHandler!({}, allowed), true, `${part}:${allowed}`);
+    }
+    for (const denied of [
+      'media',
+      'notifications',
+      'geolocation',
+      'clipboard-read',
+      'deprecated-sync-clipboard-read',
+      'fileSystem',
+      'hid',
+    ]) {
       granted = true;
       ses.permReqHandler!({}, denied, (ok) => (granted = ok));
       assert.equal(granted, false, `${part}:${denied}`);

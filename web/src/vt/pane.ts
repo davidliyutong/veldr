@@ -18,7 +18,7 @@ import { displayColors, sameAppearanceVisual, type Appearance } from '../appeara
 import { isCjkText } from '../terminal/fonts';
 import { loadVt, type Vt } from './module';
 import { Terminal, WIDE_HEAD, newFrame, type Frame, type Row } from './terminal';
-import { createRenderer, replaceCanvas, lookOf, hexColor, type Cells, type Look, type Overlay, type Renderer } from './renderer';
+import { createRenderer, replaceCanvas, lookOf, cssColor, hexColor, type Cells, type Look, type Overlay, type Renderer } from './renderer';
 import { measureCell, sameMetrics, type Metrics } from './atlas';
 import { slotTrackerFor } from './slotTracker';
 import { keyInput, isMac, modsOf, mouseButton, textInput, wheelLines } from './input';
@@ -373,6 +373,8 @@ export class TermPane {
   private readonly measureCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   /** Rendering with Canvas 2D was asked for (no WebGL2, standalone modal, or unrecoverable context loss). */
   private preferCanvas = false;
+  /** The terminal's background the host was given last (paintHostBackground). */
+  private hostBg = -1;
   /** True when this pane lazily created its own fallback 2D <canvas>. */
   private ownCanvas = false;
   /** Ends the pane's event listeners. */
@@ -1117,12 +1119,25 @@ export class TermPane {
     this.overlay.focused = this.focused;
     this.overlay.blinkOn = this.blinkOn;
     r.render(this.frame, this.look, this.overlay);
+    this.paintHostBackground(this.frame.colors.bg);
     if ('contextLost' in r && (r as { contextLost: boolean }).contextLost) {
       this.fallbackToCanvas();
     }
     this.ack();
     this.placeTextarea();
     this.reportScroll();
+  }
+
+  /** Gives the host the terminal's own background (--term-bg), which a
+   * program may change: a canvas is sized in whole CSS pixels while the
+   * host's box, in a pane at a fractional position, is painted to the
+   * nearest device pixels, and the strip between them would otherwise show
+   * the page's background as a hairline. Transparent hosts (the shared
+   * canvas's, see-through windows') keep no background (workspace.css). */
+  private paintHostBackground(bg: number) {
+    if (bg === this.hostBg) return;
+    this.hostBg = bg;
+    this.host.style.setProperty('--term-bg', cssColor(bg));
   }
 
   /** Returns the credit of the output drawn. */

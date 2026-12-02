@@ -5,22 +5,81 @@
 // refs when opened and stay fast with thousands of them (only the rows in
 // view are drawn). With them, what acts on a chosen remote: Fetch From…,
 // Pull From…, Push To… and publishing a branch, which asks for the remote
-// when there are several; and the question before a pull or push that
-// the setting git.confirmSync asks.
+// when there are several; the question before a pull or push that the
+// setting git.confirmSync asks; and the rows of the panel's list of
+// repositories.
 
-import { Cloud, GitBranch, GitBranchPlus, GitCommitHorizontal, Plus, Tag as TagIcon } from 'lucide-react';
+import { Cloud, FolderGit2, GitBranch, GitBranchPlus, GitCommitHorizontal, GitFork, Package, Plus, Tag as TagIcon } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
 import { settingValue } from '../../settings';
 import { pick, type PickAnchor, type PickerItem } from '../../components/Picker';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
-import { gitApi, errorText, type Branch, type RepoInfo, type Tag } from './api';
+import { gitApi, errorText, type Branch, type NestedKind, type RepoInfo, type Tag } from './api';
 import { ago } from './shared';
-import { checkoutRemote, createBranch } from './ops';
+import { baseName, checkoutRemote, createBranch } from './ops';
 import { badRefName } from './prompt';
 import { runGit } from './state';
 
 const toast = (e: unknown) => useStore.getState().toast(errorText(e), undefined, undefined, 'error');
+
+const inside = (p: string, dir: string) => p.startsWith(dir === '/' ? '/' : dir + '/');
+
+/** What a repository's own reading says it is: a linked worktree's git
+ * directory is not the common one, a submodule's is in its parent's
+ * .git/modules. */
+export function kindOfInfo(info: Pick<RepoInfo, 'gitDir' | 'commonDir'>): NestedKind {
+  if (info.gitDir !== info.commonDir) return 'worktree';
+  return info.gitDir.split('/').includes('modules') ? 'submodule' : 'repo';
+}
+
+const KIND_GROUP: Record<NestedKind, 'git.repos.nested' | 'git.repos.submodules' | 'git.repos.worktrees'> = {
+  repo: 'git.repos.nested',
+  submodule: 'git.repos.submodules',
+  worktree: 'git.repos.worktrees',
+};
+
+/** The rows of the panel's list of repositories (the one it follows, those
+ * it is nested in, those nested in them). Each is named by its folder,
+ * which a narrow list never cuts first, beside its path from the outermost
+ * one (that one's own with ~ for home), cut at its start when long so the
+ * end that tells them apart stays, and its branch when the panel read it;
+ * the full path is its tooltip, and the search matches name and path. The
+ * outermost comes first; the others are grouped by what their .git is
+ * (nested repositories, submodules, worktrees), as kinds (from the
+ * outermost's reading) or their own reading say; one of neither is listed
+ * after the outermost. */
+export function repoItems(
+  roots: readonly string[],
+  o: { kinds?: Readonly<Record<string, NestedKind>>; info?: (root: string) => RepoInfo | undefined; home?: string } = {},
+): PickerItem[] {
+  const top = roots.find((r) => roots.every((x) => x === r || inside(x, r))) ?? roots[0];
+  const home = o.home && o.home !== '/' ? o.home.replace(/\/+$/, '') : undefined;
+  const where = (r: string) =>
+    r !== top && top && inside(r, top)
+      ? r.slice(top === '/' ? 1 : top.length + 1)
+      : home && (r === home || inside(r, home))
+        ? '~' + r.slice(home.length)
+        : r;
+  const rows = roots.map((r) => {
+    const info = o.info?.(r);
+    const kind = r === top ? undefined : (o.kinds?.[r] ?? (info?.gitDir ? kindOfInfo(info) : undefined));
+    const branch = info?.branch;
+    return {
+      value: r,
+      label: baseName(r),
+      description: [where(r), branch].filter(Boolean).join(' · '),
+      clipStart: true,
+      title: branch ? `${r}\n${branch}` : r,
+      keywords: [r, branch].filter(Boolean).join(' '),
+      icon: kind === 'worktree' ? <GitFork /> : kind === 'submodule' ? <Package /> : <FolderGit2 />,
+      group: kind && t(KIND_GROUP[kind]),
+    };
+  });
+  // The outermost first: the list puts the rows of no group with it, then
+  // each group (Picker's groups keep the order of their first row).
+  return [...rows.filter((x) => x.value === top), ...rows.filter((x) => x.value !== top)];
+}
 
 /** A remote branch's remote: the longest of the remotes its name starts
  * with (a remote's name may have a /), else what is before the first /. */

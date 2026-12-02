@@ -29,6 +29,7 @@ import {
   DEFAULT_BROWSER_USER_AGENT_MODE,
   detachedWindowPreferences,
   disabledBrowserFeatures,
+  GUEST_PERMISSIONS,
   guestMayNavigate,
   hostResolver,
   isBrowserPartition,
@@ -315,13 +316,19 @@ test("a guest never navigates to the app's own host or reserved subdomains", () 
   for (const bad of ['', 'not an origin']) assert.equal(guestMayNavigate('https://example.com/', bad), false, bad);
 });
 
-test('a guest gets no permission but full screen', () => {
+test('a guest gets full screen and clipboard writes, and never reads the clipboard', () => {
+  // What a browser grants every page without asking: a site's Copy button
+  // (navigator.clipboard.writeText / write() of sanitized formats).
+  assert.deepEqual([...GUEST_PERMISSIONS].sort(), ['clipboard-sanitized-write', 'fullscreen']);
+  assert.equal(allowGuestPermission('fullscreen'), true);
+  assert.equal(allowGuestPermission('clipboard-sanitized-write'), true);
   for (const permission of [
     'media',
     'geolocation',
     'notifications',
+    // readText(), read() and writes of unsanitized custom formats; execCommand('paste').
     'clipboard-read',
-    'clipboard-sanitized-write',
+    'deprecated-sync-clipboard-read',
     'midi',
     'pointerLock',
     'openExternal',
@@ -333,7 +340,6 @@ test('a guest gets no permission but full screen', () => {
   ]) {
     assert.equal(allowGuestPermission(permission), false, permission);
   }
-  assert.equal(allowGuestPermission('fullscreen'), true);
 });
 
 test('a guest opens a few popups at a time, and more once time has passed', () => {

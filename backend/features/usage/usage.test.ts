@@ -272,13 +272,27 @@ test('settings', () => {
   expect([t.st.string('usage.refresh'), t.st.get('usage.thresholds')]).toEqual(['adaptive', ['80', '95']]);
   expect(() => t.st.set('usage.thresholds', '', ['80', '101'])).toThrow();
   t.st.set('usage.thresholds', '', ['50']);
-  expect(t.u.options()).toEqual({ providers: [...PROVIDERS], codexHomes: [], claudeKeychain: true, kimiRefresh: true });
+  // agy is never run for Antigravity's quotas unless the user turns it on.
+  expect(t.u.options()).toEqual({
+    providers: [...PROVIDERS],
+    codexHomes: [],
+    claudeKeychain: true,
+    kimiRefresh: true,
+    antigravityCli: false,
+  });
   t.st.set('usage.providers.deepseek', '', false);
   t.st.set('usage.claudeKeychain', '', false);
   t.st.set('usage.kimiRefresh', '', false);
+  t.st.set('usage.antigravityCli', '', true);
   t.st.set('usage.codexHomes', '', ['~/work-codex']);
   const others = PROVIDERS.filter((p) => p !== 'deepseek');
-  expect(t.u.options()).toEqual({ providers: others, codexHomes: ['~/work-codex'], claudeKeychain: false, kimiRefresh: false });
+  expect(t.u.options()).toEqual({
+    providers: others,
+    codexHomes: ['~/work-codex'],
+    claudeKeychain: false,
+    kimiRefresh: false,
+    antigravityCli: true,
+  });
   t.st.set('usage.kimiRefresh', '', true);
   expect([t.u.options().kimiRefresh, t.u.options().providers]).toEqual([true, others]);
   // Every provider off: none is read.
@@ -779,6 +793,52 @@ test('account switches evict stale accounts immediately and refresh forces probi
   t.clock.now += HOUR;
   await t.poll();
   expect(forces).toEqual([undefined, undefined]);
+});
+
+// Antigravity closed on a machine (not_running): its accounts there keep
+// their last numbers and say why they were not read, until read again;
+// usage.antigravityCli reaches the machines only when on.
+test('an account whose program is not running there says so, and agy is asked for only when turned on', async () => {
+  const t = testUsage({ ready: ['local', 'box'] });
+  const named = () =>
+    acc({ provider: 'antigravity', id: 'a1', email: 'a1@example.com', status: 'ok', asOf: t.sec(), windows: [win('weekly', 30)] });
+  let local: Account[] = [named()];
+  let box: Account[] = [named()];
+  const cli: (boolean | undefined)[] = [];
+  t.f.limits = (m, p) => {
+    cli.push(p.antigravityCli);
+    return m === 'local' ? local : box;
+  };
+  await t.poll();
+  expect(cli).toEqual([undefined, undefined]);
+  expect(find(t.snap(), 'antigravity:a1')?.issues).toBeUndefined();
+
+  // Closed on both: kept with its last numbers, each machine saying why.
+  local = [acc({ provider: 'antigravity', status: 'missing', code: 'not_running' })];
+  box = local;
+  t.clock.now += HOUR;
+  await t.poll();
+  const a = find(t.snap(), 'antigravity:a1');
+  expect([a?.windows.length, a?.machines]).toEqual([1, ['local', 'box']]);
+  expect(a?.issues).toEqual([
+    { machine: 'local', status: 'missing', code: 'not_running' },
+    { machine: 'box', status: 'missing', code: 'not_running' },
+  ]);
+  // Asked again while closed: one note per machine.
+  t.clock.now += HOUR;
+  await t.poll();
+  expect(find(t.snap(), 'antigravity:a1')?.issues).toHaveLength(2);
+
+  // Opened again on box: read there, and the notes go; local, which
+  // answered without it, is no longer listed.
+  box = [named()];
+  t.st.set('usage.antigravityCli', '', true);
+  cli.length = 0;
+  t.clock.now += HOUR;
+  await t.poll();
+  expect(find(t.snap(), 'antigravity:a1')?.issues).toBeUndefined();
+  expect(find(t.snap(), 'antigravity:a1')?.machines).toEqual(['box']);
+  expect(cli).toEqual([true, true]);
 });
 
 // An unnamed stale/unauth/error response (e.g. expired token before profile

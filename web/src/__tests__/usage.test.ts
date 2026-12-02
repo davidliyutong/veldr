@@ -11,6 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { storage } from '../brand';
+import { t } from '../i18n';
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import type { MachineState } from '../lib/machine';
@@ -560,6 +561,19 @@ describe('usage panel and status item', () => {
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(calls).toContain('PUT /api/settings');
+    useUsage.setState({ snapshot: undefined });
+  });
+
+  it('says why Antigravity was not read where its app or IDE is closed', async () => {
+    const a = account('antigravity:a1', [20], {
+      issues: [{ machine: 'local', status: 'missing', code: 'not_running' }],
+    });
+    applySnapshot({ ...snapshot([a]), updatedAt: now + 2 });
+    setView({ tab: 'antigravity' });
+    await act(async () => root.render(createElement(UsagePanel)));
+    const note = host.querySelector('.usage-issues')?.textContent ?? '';
+    expect(note).toContain('local');
+    expect(note).toContain(t('usage.issue.antigravityClosed'));
     useUsage.setState({ snapshot: undefined });
   });
 

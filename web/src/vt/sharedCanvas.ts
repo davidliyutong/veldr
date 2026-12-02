@@ -28,7 +28,7 @@ import {
   type MetricPartition,
   type Metrics,
 } from './atlas';
-import { slotTrackerFor, type SlotHandle, type SlotRect, type SlotTracker } from './slotTracker';
+import { deviceRect, slotTrackerFor, type SlotHandle, type SlotRect, type SlotTracker } from './slotTracker';
 import {
   F_BOLD,
   F_FAINT,
@@ -516,11 +516,9 @@ export class SharedWebGLHost {
     for (const slot of this.slots) {
       const rect = slot.slotRect;
       if (!slot.visible || !rect || !slot.fboTex || slot.fboW <= 0 || slot.fboH <= 0) continue;
-      const dpr = rect.dpr;
-      const dstX = Math.round(rect.left * dpr);
-      const dstTop = Math.round(rect.top * dpr);
-      const dstW = Math.round(rect.width * dpr);
-      const dstH = Math.round(rect.height * dpr);
+      // Exactly the pixels the browser paints the transparent host at: a
+      // pixel short and the page behind the canvas shows as a hairline.
+      const { x: dstX, y: dstTop, width: dstW, height: dstH } = deviceRect(rect);
       const dstBottom = canvasH - (dstTop + dstH);
 
       const sx = Math.max(0, dstX);

@@ -574,3 +574,73 @@ describe('helper clipboard & Chinese IME protocol', () => {
     expect(sent[0]![4]).toBe(In.ClipboardSet);
   });
 });
+
+// The display's Lock follows the Caps Lock of each key press, not the Caps
+// Lock key, which on macOS may only switch the input source; typed text is
+// not changed by it.
+describe('Caps Lock', () => {
+  test('follows key presses, drops the key itself, is off for text and at the end', () => {
+    const { wm, sent } = wmWith(640, 480);
+    const ctrl = testClient(1, 'ctrl');
+    ctrl.c.control = true;
+    wm.clients.push(ctrl.c);
+    wm.onHelper({
+      t: Out.Ready,
+      shm: true,
+      width: 1920,
+      height: 1080,
+      caps: HelperCaps.Clipboard | HelperCaps.UnicodeKeymap,
+      freeKeycodes: [200],
+    });
+    const key = (keycode: number, down: boolean, capsLock?: boolean) => wm.command(ctrl.c, { cmd: 'key', id: 1, keycode, down, capsLock });
+    // Keys as [keycode, down], other messages by type.
+    const out = () => sent.splice(0).map((b) => (b[4] === In.Key ? [b[9], b[10]] : b[4]));
+
+    key(38, true, false);
+    key(38, false);
+    expect(out()).toEqual([
+      [38, 1],
+      [38, 0],
+    ]);
+    // The Caps Lock key of a client (an input source switch on macOS).
+    key(66, true, true);
+    key(66, false);
+    expect(out()).toEqual([]);
+    key(38, true, true);
+    key(38, false, false); // a release does not set it
+    key(38, true, true);
+    expect(out()).toEqual([
+      [66, 1],
+      [66, 0],
+      [38, 1],
+      [38, 0],
+      [38, 1],
+    ]);
+    key(38, false);
+    out();
+
+    // Committed text is typed with the Lock off.
+    wm.command(ctrl.c, { cmd: 'text', id: 1, text: 'a', mode: 'keysym' });
+    expect(out()).toEqual([[66, 1], [66, 0], In.KeySymMap, [200, 1], [200, 0]]);
+    key(38, true, true);
+    expect(out()).toEqual([
+      [66, 1],
+      [66, 0],
+      [38, 1],
+    ]);
+
+    // A viewer's key sets nothing.
+    const viewer = testClient(2, 'viewer');
+    wm.clients.push(viewer.c);
+    wm.command(viewer.c, { cmd: 'key', id: 1, keycode: 38, down: true, capsLock: false });
+    expect(out()).toEqual([]);
+
+    // Ending, the window manager turns it off once.
+    wm.releaseLock();
+    wm.releaseLock();
+    expect(out()).toEqual([
+      [66, 1],
+      [66, 0],
+    ]);
+  });
+});

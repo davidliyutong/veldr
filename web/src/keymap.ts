@@ -257,8 +257,9 @@ const OWN_KEYS = '.monaco-editor, input, textarea, iframe, [contenteditable]';
  * chords of EVERYWHERE_COMMANDS go on from editors and fields
  * (handleFieldChord), and Ctrl+B (leave), Go Back/Forward and Go to Tab
  * 1…9 reach the app from editors and pane inputs before they consume the
- * keys (handleEditorKey); in the bubble phase every key left elsewhere goes
- * to handleKey. Returns a function that removes them. */
+ * keys (handleEditorKey), and all but Ctrl+B from the settings tab's fields;
+ * in the bubble phase every key left elsewhere goes to handleKey. Returns a
+ * function that removes them. */
 export function installPageKeys(target: Window = window): () => void {
   const onCaptureKey = (ev: KeyboardEvent) => {
     if (handleDialogKey(ev)) return;
@@ -268,6 +269,8 @@ export function installPageKeys(target: Window = window): () => void {
     if (el.closest('.pane-header') || el.closest('.inline-edit')) return;
     if (el.closest('.pane, .monaco-editor') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
       handleEditorKey(ev);
+    } else if (el.closest('.settings-panel') && el.closest(OWN_KEYS)) {
+      handleEditorKey(ev, SETTINGS_FIELD_COMMANDS);
     }
   };
   const onKey = (ev: KeyboardEvent) => {
@@ -319,16 +322,25 @@ const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
   'tab.select9',
 ]);
 
+/** The keys the settings tab's fields (its search, which has the keyboard
+ * once the tab is shown, and its rows' fields) give up: Go Back and Go
+ * Forward, so the settings tab is a place they leave and come back to, and
+ * Go to Tab 1…9. Ctrl+B leaves a pane, and there is none: the fields keep
+ * it (a caret moved back on macOS). */
+const SETTINGS_FIELD_COMMANDS: ReadonlySet<string> = new Set(
+  [...EDITOR_COMMANDS].filter((c) => c !== 'pane.leave' && c !== BrowserCommand.FocusAddress),
+);
+
 /** Runs one of EDITOR_COMMANDS when `ev` matches a single-stroke binding for
  * it in the terminal context (used in capture phase inside Monaco editors
  * and pane inputs, so the key reaches the app before the editor consumes
- * it). */
-export function handleEditorKey(ev: KeyboardEvent): boolean {
+ * it); `only` narrows the commands (the settings tab's fields). */
+export function handleEditorKey(ev: KeyboardEvent, only: ReadonlySet<string> = EDITOR_COMMANDS): boolean {
   if (ev.type !== 'keydown' || modifierKeys.has(ev.key)) return false;
   if (keyContext() === 'dialog') return false;
   const stroke = strokeOf(ev);
   if (!stroke) return false;
-  const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && EDITOR_COMMANDS.has(b.command));
+  const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && only.has(b.command));
   if (!match) return false;
   if (match.command === BrowserCommand.FocusAddress && !commandEnabled(match.command)) return false;
   ev.preventDefault();

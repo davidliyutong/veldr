@@ -81,6 +81,7 @@ export const en = {
   'usage.issue.expired': 'its sign-in expired',
   'usage.issue.unauth': 'the service refused its sign-in',
   'usage.issue.error': 'the request failed',
+  'usage.issue.antigravityClosed': 'Antigravity’s app or IDE is not open there, and its quotas are read only from them',
   'usage.hint.kimiExpired':
     'Kimi Code’s sign-in expired. Run it once on that machine, or turn on “Renew Kimi Code’s sign-in” in the settings.',
   'usage.hint.kimiBusy': 'Kimi Code was renewing its sign-in; the next refresh reads the new one.',
@@ -271,6 +272,9 @@ export const en = {
   'settings.usage.claudeKeychain': 'Claude credentials from the macOS keychain',
   'settings.usage.claudeKeychain.desc':
     'Where Claude Code keeps its sign-in in the keychain, read it there (read only). macOS may ask to allow it on the local machine.',
+  'settings.usage.antigravityCli': 'Read Antigravity’s quotas with agy on a manual refresh',
+  'settings.usage.antigravityCli.desc':
+    'Antigravity’s quotas are read from its open app or IDE, which changes nothing. On: when neither is open, Refresh runs “agy -p /usage” instead. agy is not read only: it renews the sign-in that every agy session shares and saves it back, and when it cannot confirm that sign-in it opens Google’s sign-in in the browser, so it can change the account Antigravity uses. Off: agy is never run.',
   'settings.usage.kimiRefresh': 'Renew Kimi Code’s sign-in',
   'settings.usage.kimiRefresh.desc':
     'Kimi Code’s sign-in lasts about 15 minutes and Kimi Code renews it only while it runs. When it has ended, renew it on that machine as Kimi Code does, under Kimi Code’s lock, writing the new tokens back to its credential file. Off: Kimi Code’s numbers come only from machines where it ran lately.',

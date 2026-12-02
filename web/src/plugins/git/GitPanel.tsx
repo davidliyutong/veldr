@@ -54,7 +54,7 @@ import {
 } from '../../components/tree';
 import { FileIcon } from '../../fileIcons';
 import { Picker } from '../../components/Picker';
-import { confirmSync, fetchFrom, pickBranch, pullFrom, pushTo } from './pickers';
+import { confirmSync, fetchFrom, pickBranch, pullFrom, pushTo, repoItems } from './pickers';
 import { followedDir, recentDirectory } from '../files/FilesPanel';
 import { current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
@@ -313,7 +313,11 @@ export function GitPanel() {
           className="git-repo-pick"
           aria-label={t('git.repository')}
           label={t('git.repository')}
-          items={allRoots.map((r) => ({ value: r, label: baseName(r), description: r, icon: <FolderGit2 /> }))}
+          items={repoItems(allRoots, {
+            kinds: Object.assign({}, ...allRoots.map((r) => reposMap[repoKey(m, r)]?.info?.nestedKinds)),
+            info: (r) => reposMap[repoKey(m, r)]?.info,
+            home,
+          })}
           value={root}
           keepOrder
           onChange={setPicked}

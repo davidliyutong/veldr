@@ -489,6 +489,12 @@
   padding: 8px 10px 10px;
   border-top: 1px solid var(--line);
 }
+/* The machine (components/Picker.tsx): as wide as the form. */
+.forwards-add-machine.picker-button {
+  width: 100%;
+  min-width: 0;
+  color: var(--fg);
+}
 .forwards-add-ports,
 .forwards-add-last {
   display: flex;

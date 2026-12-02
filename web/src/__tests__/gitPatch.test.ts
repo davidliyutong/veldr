@@ -1,10 +1,20 @@
-// Patches of selected ranges (plugins/git/patch.ts). The shared vectors
-// (spec/vectors/git/range-patches.json) are what the machine side's git
-// apply takes.
+// Patches of selected ranges and of whole changes (plugins/git/patch.ts).
+// The shared vectors (spec/vectors/git/range-patches.json) are what the
+// machine side's git apply takes.
 
 import { describe, expect, it } from 'vitest';
 import rangeVectors from '../../../spec/vectors/git/range-patches.json';
-import { quotePath, rangePatch, selectChanges, type Direction, type LineChange, type LineRange, type Side } from '../plugins/git/patch';
+import {
+  changePatch,
+  lineChangeOf,
+  quotePath,
+  rangePatch,
+  selectChanges,
+  type Direction,
+  type LineChange,
+  type LineRange,
+  type Side,
+} from '../plugins/git/patch';
 import { selectedLines } from '../plugins/git/DiffPane';
 
 interface Vector {
@@ -52,6 +62,44 @@ describe('selectChanges', () => {
   it('takes a deletion when the selection touches a line next to it', () => {
     expect(selectChanges(changes, [{ startLine: 16, endLine: 16 }], 'modified', 'forward')).toHaveLength(1);
     expect(selectChanges(changes, [{ startLine: 17, endLine: 20 }], 'modified', 'forward')).toHaveLength(0);
+  });
+});
+
+// The diff gutter's Stage and Unstage of a change: Monaco's line ranges
+// (end exclusive, empty before their start) as the diff's line changes,
+// and the patch of the whole change, as a selection touching all of it
+// from the original side makes it.
+describe('changes from the gutter', () => {
+  const r = (start: number, endExclusive: number) => ({ startLineNumber: start, endLineNumberExclusive: endExclusive });
+  it('reads Monaco’s ranges as line changes', () => {
+    expect(lineChangeOf({ original: r(2, 4), modified: r(2, 3) })).toEqual(lc(2, 3, 2, 2));
+    // Lines added after line 3, before the first line, and lines removed.
+    expect(lineChangeOf({ original: r(4, 4), modified: r(4, 6) })).toEqual(lc(3, 0, 4, 5));
+    expect(lineChangeOf({ original: r(1, 1), modified: r(1, 2) })).toEqual(lc(0, 0, 1, 1));
+    expect(lineChangeOf({ original: r(5, 7), modified: r(5, 5) })).toEqual(lc(5, 6, 4, 0));
+  });
+  it('patches the whole change, forward and backward', () => {
+    for (const v of vectors) {
+      for (const c of v.changes) {
+        const sp = (s: number, e: number) => (e === 0 ? { startLine: s, endLine: s } : { startLine: s, endLine: e });
+        const whole = rangePatch(
+          v.path,
+          v.original,
+          v.modified,
+          [c],
+          [sp(c.originalStartLineNumber, c.originalEndLineNumber)],
+          'original',
+          v.direction,
+        );
+        expect(changePatch(v.path, v.original, v.modified, c, v.direction)).toBe(whole);
+      }
+    }
+    expect(changePatch('f', 'a\nb\n', 'a\nB\n', lc(2, 2, 2, 2), 'forward')).toBe(
+      'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n',
+    );
+    expect(changePatch('f', 'a\n', 'a\nb\n', lc(1, 0, 2, 2), 'backward')).toBe(
+      'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,1 @@\n a\n-b\n',
+    );
   });
 });
 

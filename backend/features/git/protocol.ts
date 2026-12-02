@@ -112,6 +112,9 @@ export const repoResult = z.looseObject({
   remoteUrls: z.record(z.string(), z.string()).optional(),
   parents: strings,
   nested: strings,
+  /** What each nested repository's .git is (nodes of earlier releases
+   * leave it out). */
+  nestedKinds: z.record(z.string(), z.enum(['repo', 'worktree', 'submodule'])).optional(),
   /** The search for nested repositories stopped at one of its bounds:
    * there may be more than nested lists. */
   nestedTruncated: flag,

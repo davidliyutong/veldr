@@ -18,7 +18,9 @@ import * as L from '../term/layout';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
-import { useKeys } from '../keybindings';
+import registry from '../../../spec/generated/registry.json';
+import { useKeys, type Binding } from '../keybindings';
+import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { flushNativeViews, resetNativeViews } from '../lib/nativeViews';
 import { browserMessage, forwardGranted } from '../plugins/browser/api';
 import { useFrames } from '../plugins/browser/frames';
@@ -182,6 +184,23 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
       });
     });
     expect(document.activeElement).toBe(addr);
+  });
+
+  it("leaves a page its copy, cut, paste, select-all, undo and redo keys under the desktop app's default bindings", () => {
+    // A stroke the main process intercepts never reaches the page, so these
+    // must stay the page's (the Edit menu's roles on macOS, Chromium's own
+    // editing keys on Windows and Linux).
+    const editKeys: Record<'mac' | 'windows' | 'linux', string[]> = {
+      mac: ['cmd+c', 'cmd+x', 'cmd+v', 'cmd+a', 'cmd+z', 'cmd+shift+z'],
+      windows: ['ctrl+c', 'ctrl+x', 'ctrl+v', 'ctrl+a', 'ctrl+z', 'ctrl+y', 'ctrl+shift+z', 'ctrl+insert', 'shift+insert', 'shift+delete'],
+      linux: ['ctrl+c', 'ctrl+x', 'ctrl+v', 'ctrl+a', 'ctrl+z', 'ctrl+y', 'ctrl+shift+z', 'ctrl+insert', 'shift+insert', 'shift+delete'],
+    };
+    const defaults = registry.keybindings as Record<string, Binding[]>;
+    for (const [platform, keys] of Object.entries(editKeys)) {
+      const strokes = collectBrowserShortcuts(defaults[platform]);
+      expect(strokes.length, platform).toBeGreaterThan(0);
+      for (const k of keys) expect(strokes, `${platform}: ${k}`).not.toContain(k);
+    }
   });
 
   it('opens detached Developer Tools from the overflow menu', async () => {

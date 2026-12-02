@@ -56,7 +56,7 @@ Non-goals: arbitrary docking of panes; floating panes.
 
 ### Pane history
 
-**Go Back** and **Go Forward** (`pane.back`, `pane.forward`, `web/src/paneHistory.ts`) move through the panes focused, as a browser through pages, in the page only; their keys, along with `tab.select1`–`tab.select9` (`Cmd+1`–`9` on macOS, `Alt+1`–`9` on Windows and Linux), work in Monaco editors and pane inputs too (`handleEditorKey` in `keymap.ts`).
+**Go Back** and **Go Forward** (`pane.back`, `pane.forward`, `web/src/paneHistory.ts`) move through the places shown, as a browser through pages, in the page only: the panes focused and the settings tab's pages (each page and scope a place, a search typed not), so Go Back from the settings tab shows the tab shown before it and Go Forward the settings page again. A move made in steps (a pane of another machine, a tab chosen from the settings tab) is one place, where it ends (`followShown` and `moveTo` in `actions.ts`); panes closed since and the settings tab's pages once the tab is closed are passed over. Their keys, along with `tab.select1`–`tab.select9` (`Cmd+1`–`9` on macOS, `Alt+1`–`9` on Windows and Linux), work in Monaco editors and pane inputs too (`handleEditorKey` in `keymap.ts`), and in the settings tab's fields, its search among them, which has the keyboard once the tab is shown (Ctrl+B, Leave Pane, stays theirs there).
 
 ### Headers, menus, palette
 

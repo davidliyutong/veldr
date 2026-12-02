@@ -122,15 +122,28 @@ svg.picker-icon {
   gap: 8px;
   min-width: 0;
 }
+/* The label keeps its width while the description shrinks, and is cut
+   only when it alone is wider than the row. */
 .picker-label {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  max-width: 100%;
   min-width: 0;
 }
 .picker-description {
-  flex: 0 10 auto;
+  flex: 0 1 auto;
   min-width: 0;
   color: var(--fg-dim);
   font-size: var(--fs-md);
+}
+/* Cut at its start: laid out right to left, so the ellipsis is on the
+   left and the end stays; the text inside reads left to right. */
+.picker-description.clip-start {
+  direction: rtl;
+  text-align: left;
+}
+.picker-description.clip-start > bdi {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 .picker-detail {
   color: var(--fg-dim);

@@ -1,39 +1,53 @@
-// How the diff pane (DiffPane.tsx) shows a file, as last chosen in any
-// diff pane: unchanged regions folded (Monaco's hideUnchangedRegions) and
-// inline or side by side. Kept per client (state/store.ts loadPref and
-// savePref: git.diff.fold, git.diff.inline), as the explorer's word-wrap
-// toggle is: every open diff follows a change, and diffs opened later,
-// also after a restart, start with it.
+// How diffs (DiffPane.tsx) show a file: unchanged regions collapsed
+// (Monaco's hideUnchangedRegions) and inline or side by side. The settings
+// git.diffCollapseUnchanged and git.diffInline, which the diff toolbar's
+// buttons set: UI-owned (owner 'ui'), they are kept by the client's own hub
+// (the desktop app's built-in one), so one choice holds in every window,
+// remote hubs' too, and after a restart, and open diffs follow a change
+// as it is pushed (ui.settings); browser storage would keep one choice per
+// origin (each remote hub's windows have their own). A change the hub
+// refuses (a viewer's) holds in this window until it reloads.
 
 import { create } from 'zustand';
-import { loadPref, savePref } from '../../state/store';
+import { setSetting, useSettings } from '../../settings';
 
 export interface DiffPrefs {
-  /** Unchanged regions folded (true by default). */
+  /** Unchanged regions collapsed (true by default). */
   fold: boolean;
   /** Inline rather than side by side (false by default). */
   inline: boolean;
 }
 
+export const DIFF_FOLD = 'git.diffCollapseUnchanged';
+export const DIFF_INLINE = 'git.diffInline';
+
+const SETTING: Record<keyof DiffPrefs, string> = { fold: DIFF_FOLD, inline: DIFF_INLINE };
 const DEFAULTS: DiffPrefs = { fold: true, inline: false };
 
-function read(): DiffPrefs {
-  const get = (k: keyof DiffPrefs) => {
-    const v = loadPref<unknown>(`git.diff.${k}`, DEFAULTS[k]);
-    return typeof v === 'boolean' ? v : DEFAULTS[k];
-  };
-  return { fold: get('fold'), inline: get('inline') };
+/** Choices the hub did not keep, for this window. */
+const useRefused = create<Partial<DiffPrefs>>(() => ({}));
+
+function pick(k: keyof DiffPrefs, value: unknown, refused: Partial<DiffPrefs>): boolean {
+  return refused[k] ?? (typeof value === 'boolean' ? value : DEFAULTS[k]);
 }
 
-export const useDiffPrefs = create<DiffPrefs>(read);
+/** How diffs show files now. */
+export function useDiffPrefs(): DiffPrefs {
+  const fold = useSettings((s) => s.values[DIFF_FOLD]?.value);
+  const inline = useSettings((s) => s.values[DIFF_INLINE]?.value);
+  const refused = useRefused();
+  return { fold: pick('fold', fold, refused), inline: pick('inline', inline, refused) };
+}
 
-/** Chooses how diffs are shown, in every diff pane, and keeps it. */
+/** Chooses how every diff shows files, and keeps it. */
 export function setDiffPref<K extends keyof DiffPrefs>(k: K, v: DiffPrefs[K]) {
-  savePref(`git.diff.${k}`, v);
-  useDiffPrefs.setState({ [k]: v } as Pick<DiffPrefs, K>);
+  useRefused.setState({ [k]: v } as Pick<DiffPrefs, K>);
+  void setSetting(SETTING[k], v).then((err) => {
+    if (!err && useRefused.getState()[k] === v) useRefused.setState({ [k]: undefined });
+  });
 }
 
-/** Reads what this browser keeps again (as a new start does; tests). */
-export function reloadDiffPrefs() {
-  useDiffPrefs.setState(read());
+/** Forgets the choices the hub refused (tests). */
+export function resetDiffPrefs() {
+  useRefused.setState({ fold: undefined, inline: undefined });
 }

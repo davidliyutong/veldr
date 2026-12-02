@@ -33,6 +33,11 @@ const MAX_WATCHED = 4000;
 
 type Obj = Record<string, unknown>;
 
+/** What a nested repository's .git is: a directory of its own (repo), a
+ * linked worktree of another repository's, or a submodule's in its
+ * parent's .git/modules. */
+export type NestedKind = 'repo' | 'worktree' | 'submodule';
+
 /** v without the members of keys that are empty ("", 0, false, an empty
  * list or object, none). */
 export function omitEmpty<T extends Obj>(v: T, keys: readonly (keyof T)[]): T {
@@ -125,8 +130,9 @@ export async function repoInfo(ctx: GitContext, dir: string | undefined): Promis
   info.parents = parents;
   const nested = await nestedRepos(info.root as string);
   info.nested = nested.repos;
+  info.nestedKinds = nested.kinds;
   info.nestedTruncated = nested.truncated;
-  return omitEmpty(info, ['parents', 'nested', 'nestedTruncated']);
+  return omitEmpty(info, ['parents', 'nested', 'nestedKinds', 'nestedTruncated']);
 }
 
 /** The repository's branch, HEAD, upstream, operation in progress and
@@ -189,20 +195,20 @@ async function infoOf(r: Repo): Promise<Obj> {
  * MAX_SCAN_DIRS directories, MAX_NESTED_REPOS repositories; truncated when
  * the last two stopped it with more to look at), never through a link nor
  * into SKIPPED_DIRS, so deep or huge trees and link loops neither hang the
- * search nor leave root; in lexical order. */
-export async function nestedRepos(root: string): Promise<{ repos: string[]; truncated: boolean }> {
-  const out = new Set<string>();
+ * search nor leave root; in lexical order, with what each one's .git is. */
+export async function nestedRepos(root: string): Promise<{ repos: string[]; kinds: Record<string, NestedKind>; truncated: boolean }> {
+  const out = new Map<string, NestedKind>();
   let truncated = false;
-  /** Adds a repository; false when it is one too many. */
-  const add = (p: string) => {
-    if (out.has(p)) return true;
+  /** Adds a repository (none when kind is undefined); false when it is one too many. */
+  const add = (p: string, kind: NestedKind | undefined) => {
+    if (!kind || out.has(p)) return true;
     if (out.size >= MAX_NESTED_REPOS) return !(truncated = true);
-    out.add(p);
+    out.set(p, kind);
     return true;
   };
   for (const p of await gitmodulesPaths(root)) {
     const cand = posix.join(root, p);
-    if ((await noLinkOnPath(root, p)) && (await isGitRoot(cand)) && !add(cand)) break;
+    if ((await noLinkOnPath(root, p)) && !add(cand, await gitRootKind(cand))) break;
   }
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   let scanned = 0;
@@ -220,7 +226,7 @@ export async function nestedRepos(root: string): Promise<{ repos: string[]; trun
           if (scanned >= MAX_SCAN_DIRS) return !(truncated = true);
           scanned++;
           const sub = posix.join(cur.dir, e.name);
-          if ((await isGitRoot(sub)) && !add(sub)) return false;
+          if (!add(sub, await gitRootKind(sub))) return false;
           if (cur.depth + 1 < MAX_NESTED_DEPTH) queue.push({ dir: sub, depth: cur.depth + 1 });
           return true;
         },
@@ -230,7 +236,8 @@ export async function nestedRepos(root: string): Promise<{ repos: string[]; trun
   } finally {
     void reader.end();
   }
-  return { repos: [...out].sort(), truncated };
+  const repos = [...out.keys()].sort();
+  return { repos, kinds: Object.fromEntries(repos.map((r) => [r, out.get(r)!])), truncated };
 }
 
 /** The submodules' paths of root/.gitmodules, read without following a
@@ -282,17 +289,18 @@ async function noLinkOnPath(root: string, rel: string): Promise<boolean> {
   return true;
 }
 
-/** Whether dir has a .git directory, not a link, with HEAD, or a gitdir
- * file naming a git directory with HEAD. */
-async function isGitRoot(dir: string): Promise<boolean> {
+/** What dir's .git is when dir is a repository's root (a .git directory,
+ * not a link, with HEAD, or a gitdir file naming a git directory with
+ * HEAD), else undefined. */
+async function gitRootKind(dir: string): Promise<NestedKind | undefined> {
   const dot = posix.join(dir, '.git');
   let st;
   try {
     st = await lstat(dot);
   } catch {
-    return false;
+    return undefined;
   }
-  if (st.isSymbolicLink()) return false;
+  if (st.isSymbolicLink()) return undefined;
   const exists = async (p: string, follow: boolean) => {
     try {
       if (follow) await stat(p);
@@ -302,10 +310,15 @@ async function isGitRoot(dir: string): Promise<boolean> {
       return false;
     }
   };
-  if (st.isDirectory()) return exists(posix.join(dot, 'HEAD'), false);
-  if (!st.isFile()) return false;
-  const { gitDir } = await gitDirs(dir);
-  return gitDir !== '' && (await exists(posix.join(gitDir, 'HEAD'), true));
+  if (st.isDirectory()) return (await exists(posix.join(dot, 'HEAD'), false)) ? 'repo' : undefined;
+  if (!st.isFile()) return undefined;
+  const { gitDir, common } = await gitDirs(dir);
+  if (gitDir === '' || !(await exists(posix.join(gitDir, 'HEAD'), true))) return undefined;
+  // A linked worktree's git directory names the common one; a submodule's
+  // is in its parent's .git/modules; another .git file (git init
+  // --separate-git-dir) is a repository of its own.
+  if (common !== gitDir) return 'worktree';
+  return gitDir.split('/').includes('modules') ? 'submodule' : 'repo';
 }
 
 // ---- status ----

@@ -51,6 +51,7 @@ import {
 import {
   MAX_IME_TEXT_BYTES,
   UnicodeKeycodePool,
+  X11_CAPS_LOCK_KEYCODE,
   X11_CTRL_L_KEYCODE,
   X11_KEY_V_KEYCODE,
   X11_SHIFT_L_KEYCODE,
@@ -375,6 +376,14 @@ export class WindowManager {
   helperCaps = 0;
   /** Transient X11 keycode pool for dynamic Unicode KeySym injection. */
   readonly keymap = new UnicodeKeycodePool();
+  /** The display's Lock as this window manager set it (off on a new
+   * display, and when an earlier window manager ended: releaseLock). Only
+   * it presses Caps Lock on the display: a client's own Caps Lock key is
+   * dropped, each key press says whether Caps Lock is on where it was typed
+   * (capsLock), and text is typed with the Lock off. */
+  private capsLock = false;
+  /** The window the Lock was last set in. */
+  private capsLockWin = 0;
   private clipboardSeq = 0;
   private clipboardRequest?: { seq: number; client: Client };
   private lastClipboardSent?: { text: string; at: number };
@@ -846,7 +855,9 @@ export class WindowManager {
         return;
       case 'key': {
         const k = c.keycode ?? 0;
-        if (k >= 8 && k <= 255) this.send(input.key(m.id, k, !!c.down));
+        if (k < 8 || k > 255 || k === X11_CAPS_LOCK_KEYCODE) return;
+        if (c.down && c.capsLock !== undefined) this.setCapsLock(m.id, c.capsLock);
+        this.send(input.key(m.id, k, !!c.down));
         return;
       }
       case 'text': {
@@ -872,6 +883,26 @@ export class WindowManager {
     this.send(input.clipboardSet(seq, text));
   }
 
+  /** Sets the display's Lock by a press and release of Caps Lock, which
+   * toggles it on the display's US layout, typed in window win: the helper
+   * sends keys to a window it manages. */
+  private setCapsLock(win: number, on: boolean): void {
+    if (this.capsLock === on) return;
+    this.send(input.key(win, X11_CAPS_LOCK_KEYCODE, true));
+    this.send(input.key(win, X11_CAPS_LOCK_KEYCODE, false));
+    this.capsLock = on;
+    this.capsLockWin = win;
+  }
+
+  /** Turns the display's Lock off before an orderly end, so that the next
+   * window manager on the display finds it as it assumes. Without a window
+   * left to type in it stays. */
+  releaseLock(): void {
+    if (!this.capsLock) return;
+    const win = this.wins.has(this.capsLockWin) ? this.capsLockWin : this.wins.keys().next().value;
+    if (win !== undefined) this.setCapsLock(win, false);
+  }
+
   private sendClipboardPaste(winId: number, text: string): void {
     this.setRemoteClipboard(text);
     this.send(input.key(winId, X11_CTRL_L_KEYCODE, true));
@@ -886,10 +917,13 @@ export class WindowManager {
    * - omitted mode allows paste fallback when only Clipboard is available
    * - when neither the selected mode nor KeySyms can be used: physical ASCII */
   private injectText(winId: number, text: string, mode?: GUITextMode): void {
-    if (mode === 'paste' && this.hasClipboard) {
+    if (this.hasClipboard && (mode === 'paste' || (mode === undefined && !this.hasUnicode))) {
       this.sendClipboardPaste(winId, text);
       return;
     }
+    // The text is typed as it is: the Lock would change the case of its
+    // letters. The next key press sets it again.
+    this.setCapsLock(winId, false);
     if (this.hasUnicode) {
       for (const ks of textToKeysyms(text)) {
         const { keycode, remap } = this.keymap.allocate(ks);
@@ -897,10 +931,6 @@ export class WindowManager {
         this.send(input.key(winId, keycode, true));
         this.send(input.key(winId, keycode, false));
       }
-      return;
-    }
-    if (mode === undefined && this.hasClipboard) {
-      this.sendClipboardPaste(winId, text);
       return;
     }
     // Explicit keysym mode must not touch the clipboard, even on a clipboard-only helper.

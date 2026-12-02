@@ -33,14 +33,19 @@ export interface LifecycleWebContentsLike {
 }
 
 /** Scales renderer CSS pixel coordinates by the window's zoom/scale factor into
- * integer DIP bounds for Electron `View.setBounds`. */
+ * integer DIP bounds for Electron `View.setBounds`. Each edge is rounded, as
+ * the page snaps its boxes' edges, not the size: a rounded size puts the far
+ * edge up to a whole DIP off the slot's (a pane at a fractional position),
+ * a strip of the page beside the view or the view over the pane's divider. */
 export function scaleBounds(rect: ViewRect, scaleFactor: number): ViewRect {
   const s = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  const x = Math.round(rect.x * s);
+  const y = Math.round(rect.y * s);
   return {
-    x: Math.round(rect.x * s),
-    y: Math.round(rect.y * s),
-    width: Math.max(0, Math.round(rect.width * s)),
-    height: Math.max(0, Math.round(rect.height * s)),
+    x,
+    y,
+    width: Math.max(0, Math.round((rect.x + rect.width) * s) - x),
+    height: Math.max(0, Math.round((rect.y + rect.height) * s) - y),
   };
 }
 

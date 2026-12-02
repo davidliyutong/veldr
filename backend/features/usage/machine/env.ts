@@ -287,6 +287,9 @@ export interface LimitsOptions {
    * or provider:home for a Codex home other than the default. */
   skipLocal?: string[];
   kimiRefresh?: boolean;
+  /** Antigravity's quotas from `agy -p /usage` when no language server
+   * runs, on a manual refresh only (antigravity.ts says why). */
+  antigravityCli?: boolean;
   /** Manual refresh: bypasses short-lived machine caches (shared limits,
    * Antigravity LS/CLI memos, Codex log memo) so account switches show at
    * once. */

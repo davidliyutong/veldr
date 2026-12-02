@@ -462,9 +462,11 @@ describe('TerminalPreviewCurtain component behavior', () => {
 
     const input = sendInput(host);
     const sendBtn = sendButton(host);
-    // The chat's composer, text only: no `+` menu of files, images or preview.
+    // The chat's composer, text only: no `+` menu of files, images or
+    // preview, so its field and Send share one row.
     expect(sendBar(host)?.querySelector('.conv-composer')).not.toBeNull();
     expect(sendBar(host)?.querySelector('.conv-plus-btn')).toBeNull();
+    expect(sendBar(host)?.querySelector<HTMLElement>('.conv-input-row')?.dataset.layout).toBe('inline');
     expect(input.getAttribute('aria-label')).toBe('Send to terminal');
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;

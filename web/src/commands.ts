@@ -4,7 +4,7 @@
 // keymap.ts looks both up. The app imports this module at its start
 // (App.tsx), which defines the table.
 
-import { actions, attentionList, current, spotOpen } from './actions';
+import { actions, attentionList, current, placeOpen } from './actions';
 import { hasClosed } from './closedPanes';
 import { closeDetachedWindow, DETACHED_ALLOWED_COMMANDS, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from './detachedWindow';
 import { fullDiskAccessAvailable, openFullDiskAccess } from './fullDiskAccess';
@@ -379,8 +379,8 @@ export const commands: Record<string, CommandDef> = {
   'pane.focusDown': { enabled: () => paneCount() > 1, run: () => actions.focusDirection('down') },
   'pane.focusNext': { enabled: () => paneCount() > 1, run: () => actions.cyclePane(1) },
   'pane.focusPrevious': { enabled: () => paneCount() > 1, run: () => actions.cyclePane(-1) },
-  'pane.back': { enabled: () => canGo(-1, spotOpen), run: () => actions.goPane(-1) },
-  'pane.forward': { enabled: () => canGo(1, spotOpen), run: () => actions.goPane(1) },
+  'pane.back': { enabled: () => canGo(-1, placeOpen), run: () => actions.goPane(-1) },
+  'pane.forward': { enabled: () => canGo(1, placeOpen), run: () => actions.goPane(1) },
   'pane.undoClose': { enabled: () => changes() && hasClosed(), run: () => actions.undoClose() },
 
   'find.open': {

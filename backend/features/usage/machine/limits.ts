@@ -3,7 +3,9 @@
 // balances. Credentials are read from the CLIs' own files at each poll,
 // sent only to their provider's fixed host, never returned, logged or
 // written (Kimi Code's renewal, kimi.ts, writes its own file back as Kimi
-// Code does); an expired token is not sent at all.
+// Code does; agy, which renews its own sign-in, runs only on a manual
+// refresh with antigravityCli, antigravity.ts); an expired token is not
+// sent at all.
 //
 //   - Claude: ~/.claude/.credentials.json ($CLAUDE_CONFIG_DIR), or on macOS
 //     the keychain item Claude Code keeps them in; /api/oauth/usage.

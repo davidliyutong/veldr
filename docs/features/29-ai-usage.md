@@ -24,11 +24,19 @@ Coding agents run on several machines, signed in (often to the same account) to 
 | Claude      | `~/.claude/.credentials.json` (`$CLAUDE_CONFIG_DIR`); on macOS the keychain item when the file has none (`usage.claudeKeychain`) | `api.anthropic.com/api/oauth/usage`                                                                             |
 | Codex       | `auth.json` of `$CODEX_HOME` or `~/.codex`, plus `usage.codexHomes`                                                              | `chatgpt.com/backend-api/wham/usage`, else the newest session log (`stale`)                                     |
 | Grok        | `$GROK_HOME` or `~/.grok/auth.json`                                                                                              | `cli-chat-proxy.grok.com` billing and settings; the credit period named by its length                           |
-| Antigravity | none: the user's running `language_server` processes; local state under `~/.gemini/antigravity*` for the CLI fallback            | `GetUserStatus` on their loopback port, else `agy -p /usage` when local state exists (`machine/antigravity.ts`) |
+| Antigravity | none: the user's running `language_server` processes (the Antigravity app's and IDE's)                                           | `GetUserStatus` on their loopback port; `agy -p /usage` only as below (`machine/antigravity.ts`)                |
 | Kimi Code   | `$KIMI_CODE_HOME` or `~/.kimi-code/credentials/`                                                                                 | `api.kimi.com/coding/v1/usages` (`machine/kimi.ts`)                                                             |
 | DeepSeek    | the panel's key file, `DEEPSEEK_API_KEY`, or Claude Code's settings pointing at `deepseek.com`                                   | `api.deepseek.com/user/balance` (balances only)                                                                 |
 
-OpenCode has only spend. URLs are fixed in `machine/env.ts`. Tokens are read at each poll, sent only to their provider's host and never returned; an expired one is not sent. Requests honor `HTTPS_PROXY`/`NO_PROXY` and follow no redirect; programs (`security`, `ps`, `lsof`, `agy`) run in process groups of their own (`machine/run.ts`), the slow and large `agy` seldom. Each provider has its settings group (`usage.providers.<id>` and its options) under **Providers** on the plugin's settings page (`SettingsPage.tsx`, [27](27-plugins.md)).
+OpenCode has only spend. URLs are fixed in `machine/env.ts`. Tokens are read at each poll, sent only to their provider's host and never returned; an expired one is not sent. Requests honor `HTTPS_PROXY`/`NO_PROXY` and follow no redirect; programs (`security`, `ps`, `lsof`, `agy`) run in process groups of their own (`machine/run.ts`), `agy` only as below. Each provider has its settings group (`usage.providers.<id>` and its options) under **Providers** on the plugin's settings page (`SettingsPage.tsx`, [27](27-plugins.md)).
+
+### Antigravity's quotas, read only
+
+Antigravity's quotas are read only from a running Antigravity app or IDE: its language server answers `GetUserStatus` about the account it is signed in with and changes nothing. The agy CLI runs its language server inside its own process, with a CSRF token only its children get, so an agy session is not asked.
+
+`agy -p /usage` is not a reader. Every run loads the one sign-in all agy processes share (on macOS the keychain item `gemini` / `antigravity`), renews the access token when it is about to end and writes it back, and when it cannot confirm the sign-in (a network error during the renewal) it starts Google's sign-in in the browser. A write-back from a process that loaded an older account puts that account back, and a sign-in the user completes in that browser page signs agy in with whatever account was picked: either changes the account every agy session (and the next probe) uses. Agy's log of each run (`~/.gemini/antigravity-cli/log/cli-*.log`) records them: `token refreshed`, `Print mode: triggering interactive OAuth`, and the account in `applyAuthResult`.
+
+So `agy` runs only with `usage.antigravityCli` on (off by default), only for a manual refresh (`force`), never while an Antigravity language server runs (one that does not answer is `no_answer`), and only when local Antigravity state exists under `~/.gemini/antigravity*` (in a fresh home agy would start the sign-in). The polls within 10 minutes of that run get its answer while the state files (`cli.log`, `antigravity_state.pbtxt`, `jetski_state.pbtxt`, `onboarding.json`) are unchanged; a failure stands for 30 minutes. Otherwise the machine answers `missing` with `not_running`: the hub keeps the account's last numbers and lists the machine among its issues, which the panel shows as "Antigravity's app or IDE is not open there". The trade-off: without the setting, a machine where only the agy CLI runs shows no fresh Antigravity numbers.
 
 ### Renewing Kimi Code's sign-in
 
@@ -90,7 +98,9 @@ With `usage.alerts` on, the hub (`alerts.ts`) fires after a poll for a window re
 - **Credentials copied to the hub**: tokens would leave their machines; the agents already run where the CLIs do.
 - **Refreshing every CLI's expired tokens**: writing their files races the CLIs and can sign them out. Kimi Code is the exception (above).
 - **Browser cookies**: reads another program's secrets.
-- **Every machine asked for every account, or `agy` at every poll**: against the providers' rate limits, or seconds and hundreds of MB per run, for slow-changing numbers.
+- **Every machine asked for every account**: against the providers' rate limits, for slow-changing numbers.
+- **`agy -p /usage` whenever no language server answers**: it renews and writes back the sign-in all agy sessions share and can open Google's sign-in from a background poll, which can switch the account (above); seconds and hundreds of MB per run besides.
+- **Asking an agy session's own language server**: its port is on loopback, but its CSRF token is only in the environment of agy's children.
 - **`sqlite3`, `opencode db` or a reader of our own**: often missing, a large runtime taking the database's locks, or new code to fuzz.
 - **Reading only rows added since the last read**: tokens are written into existing rows.
 - **Each page deciding alerts from its snapshots**: pages raced, re-fired on jitter and forgot on reload.
@@ -101,7 +111,8 @@ With `usage.alerts` on, the hub (`alerts.ts`) fires after a poll for a window re
 - A provider changes its response: an unreadable answer is `bad_response`, the last numbers stay.
 - Expired token: `stale` with `token_expired` and a hint to run the CLI; nothing is sent.
 - 429: the account is skipped until its `Retry-After`.
-- `agy` fails: `agy_failed`, last numbers stay, retried after a backoff.
+- Antigravity's app or IDE not open: `not_running`; its accounts keep their last numbers and list the machine among their issues.
+- `agy` fails (with `usage.antigravityCli`, on a manual refresh): `agy_failed`, last numbers stay.
 - A redirect: not followed (`http_3xx`), so credentials reach only the fixed hosts.
 - Unreadable log or database, or a machine offline: last numbers stay; the spend names the machine.
 - macOS keychain over ssh: `security` cannot prompt; the provider counts as missing.
@@ -111,11 +122,11 @@ With `usage.alerts` on, the hub (`alerts.ts`) fires after a poll for a window re
 
 [SECURITY.md](../../SECURITY.md)'s AI usage rows are the threat model (credential files, hosts asked, the language server, Kimi Code's renewal, the DeepSeek key file, databases, transcripts); resources and retention: [deployment](../deployment.md#remote-resources).
 
-Invariants: tokens are sent only to their provider's fixed host, never redirected, never returned to the hub; the only credential written is Kimi Code's, in place and under its lock, and only with `usage.kimiRefresh` on; foreign databases are read by bounded, read-only code that never holds their writer up.
+Invariants: tokens are sent only to their provider's fixed host, never redirected, never returned to the hub; the only credential written is Kimi Code's, in place and under its lock, and only with `usage.kimiRefresh` on; no background poll runs a program that renews or switches a sign-in (`agy` runs only on a manual refresh with `usage.antigravityCli` on); foreign databases are read by bounded, read-only code that never holds their writer up.
 
 ## Testing
 
 - The hub: `backend/features/usage/usage.test.ts`, `alerts.test.ts`, `store.test.ts`, `hub.test.ts` (scheduling, merging, the cost cache, alerts across restarts, route guards).
-- The machine side: `machine.test.ts` (the actions through the wire, no token in a reply) and `machine/*.test.ts`: providers against fake loopback servers and faked programs, Kimi's renewal byte for byte, the cache, real SQLite databases with damage and FIFOs, a session's numbers matching the spend's.
+- The machine side: `machine.test.ts` (the actions through the wire, no token in a reply) and `machine/*.test.ts`: providers against fake loopback servers and faked programs, Kimi's renewal byte for byte, `agy` run only on a manual refresh with `usage.antigravityCli` and never beside a language server (`antigravity.test.ts`), the cache, real SQLite databases with damage and FIFOs, a session's numbers matching the spend's.
 - `backend/scripts/pricecheck.test.ts`; `web/src/__tests__/usage.test.ts`, `usagePanelCost.test.tsx`, `usageSettings.test.ts`, `hoverOpen.test.ts`, `usageSession.test.tsx`.
 - `e2e/tests/usage.spec.ts`: a log's cost in the panel, and OpenCode's database read by the compiled executable.

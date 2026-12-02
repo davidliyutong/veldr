@@ -275,6 +275,8 @@ test('settings', () => {
     'git.mixedLineEndings': 'keep',
     'git.changesView': 'list',
     'git.untrackedChanges': 'mixed',
+    'git.diffCollapseUnchanged': true,
+    'git.diffInline': false,
     'git.autoFetch': 0,
     'git.confirmSync': false,
     'git.graphPageSize': 300,
@@ -283,6 +285,7 @@ test('settings', () => {
     ['git.mixedLineEndings', 'lf'],
     ['git.autoFetch', -1],
     ['git.graphPageSize', 10],
+    ['git.diffCollapseUnchanged', 'yes'],
   ] as const)
     expect(() => st.set(k, '', bad)).toThrow();
   st.set('git.graphPageSize', '', 500);

@@ -275,6 +275,9 @@
   background: var(--bg-2);
   border: 1px solid var(--ds-color-border);
   border-radius: 0.32em;
+  /* A span broken over lines keeps its box on each line. */
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 .markdown kbd {
   display: inline-block;
@@ -340,6 +343,11 @@
   font-family: var(--mono);
   text-transform: lowercase;
 }
+.markdown .md-code-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
 .markdown .md-code pre {
   margin: 0;
   padding: 0.75em 0.95em;
@@ -355,6 +363,11 @@
   background: none;
   font-size: inherit;
 }
+/* Tables fit the width they have: cells wrap their text, long words and
+   URLs included, down to a floor per column (and a header's longest word,
+   and inline code's longest run between its breaks, MarkdownBody.tsx
+   codeBreaks); only a table whose columns cannot fit at that floor scrolls
+   sideways. */
 .markdown .md-table {
   overflow-x: auto;
   border: 1px solid var(--ds-color-border-strong);
@@ -362,8 +375,8 @@
 }
 .markdown table {
   border-collapse: collapse;
-  width: max-content;
-  min-width: 100%;
+  table-layout: auto;
+  width: 100%;
 }
 .markdown table caption {
   padding: 0.45em 0.85em;
@@ -374,10 +387,17 @@
 }
 .markdown th,
 .markdown td {
+  min-width: 6em;
   padding: 0.45em 0.85em;
   border-bottom: 1px solid var(--ds-color-border);
   border-right: 1px solid var(--ds-color-border);
   text-align: left;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.markdown th,
+.markdown :is(td, th) code {
+  overflow-wrap: break-word;
 }
 .markdown th[align='left' i],
 .markdown td[align='left' i] {
@@ -421,6 +441,33 @@
 .markdown .md-math-display {
   overflow-x: auto;
   padding: 0.25em 0;
+}
+/* A Mermaid diagram, drawn as an image in a code block's frame
+   (MermaidBlock.tsx): at its own size, scaled down to the width there is. */
+.markdown .md-mermaid-figure {
+  display: flex;
+  justify-content: center;
+  padding: 0.85em 0.95em;
+  overflow-x: auto;
+}
+.markdown .md-mermaid-figure img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0;
+}
+.markdown .md-mermaid-note {
+  display: flex;
+  align-items: center;
+  gap: 0.45em;
+  padding: 0.4em 0.95em;
+  font-size: 0.85em;
+  color: var(--ds-color-warning);
+  border-top: 1px solid var(--ds-color-border);
+}
+.markdown .md-mermaid-note svg {
+  width: 1em;
+  height: 1em;
+  flex: none;
 }
 .markdown .md-math-source code {
   color: var(--ds-color-muted);

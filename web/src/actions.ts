@@ -19,7 +19,7 @@ import {
 } from './detachedWindow';
 import { isLive, type OpenFile, type TerminalRecord } from './term/protocol';
 import { terms, useTerms } from './state/terms';
-import { useStore } from './state/store';
+import { useStore, type SettingsView } from './state/store';
 import { saveWorkspacePresets } from './state/workspacePresets';
 import { withView, unsavedPanes } from './state/panes';
 import { settingValue } from './settings';
@@ -39,7 +39,8 @@ import { reloadFrame, setStopped } from './codeFrames';
 import { closingGroup, rememberClosed, rememberWorkspace, takeClosed, undoMs, type ClosedRecord } from './closedPanes';
 import { clearMulti, nameList } from './state/multiSelect';
 import { confirmUnsaved } from './unsaved';
-import { go, paneOpen, type Spot } from './paneHistory';
+import { go, isSettingsSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from './paneHistory';
+import { pageOf } from './components/settings/pages';
 import { t } from './i18n';
 import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from './lib/api';
 import { confirmCheckDialog, confirmDialog, editWorkspaceDialog, newWorkspaceDialog } from './dialog';
@@ -147,9 +148,66 @@ export function workspaceStatus(m: string, ws: L.Workspace, records?: Record<str
 /** Each pane's share of its tab, from the split tree. */
 export const paneRects = L.paneRects;
 
-/** The shown machine's selected workspace and tab, and the focused pane. */
-/** Whether a pane of the history is still open. */
-export const spotOpen = (s: Spot) => paneOpen(useTerms.getState().machines[s.m]?.layout, s.pane);
+/** Whether a place of the history is still there: a pane still open, a
+ * page of the settings tab while the tab is open. */
+export const placeOpen = (p: Place) =>
+  isSettingsSpot(p) ? !!useStore.getState().settingsTab : paneOpen(useTerms.getState().machines[p.m]?.layout, p.pane);
+
+/** The settings tab's view as a place of the history: the page it shows. */
+const settingsSpot = (view: SettingsView): SettingsSpot => ({
+  settings: pageOf(view),
+  ...(view.machine ? { machine: view.machine } : {}),
+});
+
+/** The place shown, as the history keeps it: the settings tab's page while
+ * the settings tab is shown, else the focused pane of the tab shown. */
+function shownPlace(): Place | undefined {
+  const tab = useStore.getState().settingsTab;
+  if (tab?.active) return settingsSpot(tab.view);
+  const c = current();
+  return c?.focused ? { m: c.m, pane: c.focused } : undefined;
+}
+
+let moving = 0;
+
+/** Records the place shown for Go Back and Go Forward (paneHistory.ts), as
+ * what the main window shows changes (App.tsx): a move made in steps is
+ * recorded where it ends (moveTo). */
+function noteShown() {
+  if (moving || isDetachedWindow()) return;
+  const p = shownPlace();
+  if (p) noteFocus(p);
+}
+
+/** Records the places the main window shows as they change: the machine
+ * shown, its layout (another tab, another pane focused) and the settings
+ * tab (shown, hidden, another page or scope). */
+export function followShown(): () => void {
+  const offStore = useStore.subscribe((s, prev) => {
+    if (s.machineId !== prev.machineId || s.settingsTab !== prev.settingsTab) noteShown();
+  });
+  const offTerms = useTerms.subscribe((st, prev) => {
+    const m = useStore.getState().machineId;
+    if (m && st.machines[m]?.layout !== prev.machines[m]?.layout) noteShown();
+  });
+  return () => {
+    offStore();
+    offTerms();
+  };
+}
+
+/** Makes a move in steps (another machine, its tab, the settings tab
+ * hidden) and records only where it ends: the places shown on the way
+ * were never seen, and one recorded would be a step back to nowhere. */
+function moveTo(steps: () => void) {
+  moving++;
+  try {
+    steps();
+  } finally {
+    moving--;
+  }
+  noteShown();
+}
 
 /** Updates focus to `key` in `layout`: in a detached window, updates only
  * that tab's focused pane without mutating `layout.selected` or `ws.selected`
@@ -173,6 +231,7 @@ async function ensureVaultReady() {
   if (isPluginOn('vault')) await ensurePluginLoaded('vault').catch(() => {});
 }
 
+/** The shown machine's selected workspace and tab, and the focused pane. */
 export function current() {
   if (isDetachedWindow()) {
     const det = getDetachedCurrent();
@@ -985,15 +1044,19 @@ export const actions = {
   },
 
   selectWorkspace(m: string, ws: string) {
-    useStore.getState().selectMachine(m);
-    terms.subscribe(m);
-    terms.mutate(m, (l) => L.selectWorkspace(l, ws));
-    showLayoutTab();
+    moveTo(() => {
+      useStore.getState().selectMachine(m);
+      terms.subscribe(m);
+      terms.mutate(m, (l) => L.selectWorkspace(l, ws));
+      showLayoutTab();
+    });
   },
 
   selectTab(m: string, ws: string, index: number) {
-    terms.mutate(m, (l) => L.selectTab(l, ws, index));
-    showLayoutTab();
+    moveTo(() => {
+      terms.mutate(m, (l) => L.selectTab(l, ws, index));
+      showLayoutTab();
+    });
   },
 
   /** Selects a pane's machine, workspace and tab and gives it the focus.
@@ -1018,10 +1081,12 @@ export const actions = {
         return;
       }
     }
-    useStore.getState().selectMachine(m);
-    terms.subscribe(m);
-    terms.mutate(m, (l) => focusPaneInLayout(l, pane));
-    focusDom(m, pane);
+    moveTo(() => {
+      useStore.getState().selectMachine(m);
+      terms.subscribe(m);
+      terms.mutate(m, (l) => focusPaneInLayout(l, pane));
+      focusDom(m, pane);
+    });
   },
 
   focusDirection(dir: L.Direction) {
@@ -1032,10 +1097,13 @@ export const actions = {
     if (next) actions.focusPane(c.m, next);
   },
 
-  /** Goes back (-1) or forward (1) through the panes focused (paneHistory.ts). */
+  /** Goes back (-1) or forward (1) through the places shown: the panes
+   * focused and the settings tab's pages (paneHistory.ts). */
   goPane(step: -1 | 1) {
-    const s = go(step, spotOpen);
-    if (s) actions.focusPane(s.m, s.pane);
+    const p = go(step, placeOpen);
+    if (!p) return;
+    if (isSettingsSpot(p)) useStore.getState().openSettings({ page: p.settings, machine: p.machine });
+    else actions.focusPane(p.m, p.pane);
   },
 
   cyclePane(step: number) {

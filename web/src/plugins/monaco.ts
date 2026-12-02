@@ -354,7 +354,66 @@ export async function createEditor(
   return { monaco, editor };
 }
 
-/** A diff editor in el (original left, modified right). */
+/** A change's lines on one side of a diff, as Monaco's diff gutter gives
+ * them (LineRange): startLineNumber up to, not including,
+ * endLineNumberExclusive; an empty range is a place before its start. */
+export interface DiffGutterLines {
+  startLineNumber: number;
+  endLineNumberExclusive: number;
+}
+
+/** What a command of the diff gutter is run with: the change (or the
+ * selected part of changes) and the models' URIs. */
+export interface DiffGutterArg {
+  mapping: { original: DiffGutterLines; modified: DiffGutterLines };
+  originalUri: MonacoNs.Uri;
+  modifiedUri: MonacoNs.Uri;
+}
+
+/** A command of Monaco's diff gutter: the toolbar beside each change, where
+ * Monaco puts Revert Block (→ side by side, a discard icon inline), or the
+ * one beside selected changes (Revert Selection). It shows in the diff
+ * editors whose modified model's URI matches, while their option
+ * renderGutterMenu is on. */
+export interface DiffGutterAction {
+  id: string;
+  title: string;
+  /** A codicon's id (add, remove). */
+  icon: string;
+  menu: 'hunk' | 'selection';
+  modifiedUri: RegExp;
+  /** Its place in the toolbar (Monaco's Revert is 5). */
+  order: number;
+  run(arg: DiffGutterArg): void;
+}
+
+const gutterActions = new Set<string>();
+
+/** Adds commands to the diff gutter, once each. Monaco's API has no menus:
+ * these are Monaco's own registry and context keys (monacoMenus.d.ts), the
+ * modules its editor uses. */
+export async function addDiffGutterActions(actions: readonly DiffGutterAction[]): Promise<void> {
+  const [monaco, { MenuId, MenuRegistry }, { ContextKeyExpr }] = await Promise.all([
+    loadMonaco(),
+    import('monaco-editor/platform/actions/common/actions'),
+    import('monaco-editor/platform/contextkey/common/contextkey'),
+  ]);
+  for (const a of actions) {
+    if (gutterActions.has(a.id)) continue;
+    gutterActions.add(a.id);
+    monaco.editor.registerCommand(a.id, (_accessor, arg: DiffGutterArg) => a.run(arg));
+    MenuRegistry.appendMenuItem(a.menu === 'hunk' ? MenuId.DiffEditorHunkToolbar : MenuId.DiffEditorSelectionToolbar, {
+      command: { id: a.id, title: a.title, icon: { id: a.icon } },
+      when: ContextKeyExpr.regex('diffEditorModifiedUri', a.modifiedUri),
+      group: 'primary',
+      order: a.order,
+    });
+  }
+}
+
+/** A diff editor in el (original left, modified right); whether it
+ * collapses unchanged regions and shows the sides inline is the caller's
+ * (the Git plugin's settings). */
 export async function createDiffEditor(
   el: HTMLElement,
   opts: MonacoNs.editor.IStandaloneDiffEditorConstructionOptions = {},
@@ -365,7 +424,6 @@ export async function createDiffEditor(
     ...unicodeOptions(),
     ...fontOptions(),
     theme: themeName(),
-    hideUnchangedRegions: { enabled: true },
     ...opts,
   });
   followFont(editor);

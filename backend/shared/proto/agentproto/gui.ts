@@ -189,6 +189,9 @@ export interface GUICommand {
   button?: number;
   down?: boolean;
   keycode?: number;
+  /** A key press: whether Caps Lock was on where it was typed. The node
+   * sets the display's Lock to it before the key. */
+  capsLock?: boolean;
   dx?: number;
   dy?: number;
   codecs?: string[];

@@ -49,12 +49,11 @@ import { PluginBoundary } from './components/PluginBoundary';
 import { openMenu, type MenuEntry } from './contextMenu';
 import './plugins';
 import './commands';
-import { actions, current, workspaceTitle } from './actions';
+import { actions, followShown, workspaceTitle } from './actions';
 import { initMainWindowSync } from './detachedWindow';
 import { loadWebApps } from './plugins/browser/webApps';
 import { BROWSER_PLUGIN } from './plugins/browser/view';
 import { SCRATCH_STORAGE } from './plugins/files/view';
-import { noteFocus } from './paneHistory';
 import { followSwipe } from './swipe';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from './bootstrap';
 
@@ -103,16 +102,10 @@ function followTerms() {
   show(useStore.getState().machineId);
   // The machines followed before are followed again once connected.
   const offFollowed = rememberFollowed(() => terms);
-  // The panes focused, for Go Back and Go Forward.
-  const noteFocused = () => {
-    const c = current();
-    if (c?.focused) noteFocus({ m: c.m, pane: c.focused });
-  };
+  // The places shown, for Go Back and Go Forward.
+  const offShown = followShown();
   const offStore = useStore.subscribe((s, prev) => {
-    if (s.machineId !== prev.machineId) {
-      show(s.machineId);
-      noteFocused();
-    }
+    if (s.machineId !== prev.machineId) show(s.machineId);
     // Machines removed from the hub are no longer followed.
     for (const m of prev.order) if (!s.machines[m] && prev.machines[m]) terms.forget(m);
   });
@@ -123,11 +116,11 @@ function followTerms() {
     if (layout && layout !== (m ? prev.machines[m]?.layout : undefined)) {
       s.setWorkspace(L.selectedWorkspace(layout)?.id);
       noteFocusedTerminal(m!, layout);
-      noteFocused();
     }
   });
   return () => {
     offOpen();
+    offShown();
     offStore();
     offTerms();
     offFollowed();

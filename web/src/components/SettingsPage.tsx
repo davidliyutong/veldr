@@ -61,16 +61,7 @@ import { fullDiskAccessAvailable, localMachine } from '../fullDiskAccess';
 import { PluginHeader, PluginsPage } from './settings/PluginsPage';
 import { Performance } from './settings/Performance';
 import { Picker, type PickerItem } from './Picker';
-import {
-  FIRST_PAGE,
-  KEYS_PAGE,
-  MACHINE_PAGE,
-  PLUGINS_PAGE,
-  settingsPages,
-  useCoreControls,
-  useCorePages,
-  type Page,
-} from './settings/pages';
+import { KEYS_PAGE, MACHINE_PAGE, PLUGINS_PAGE, pageOf, settingsPages, useCoreControls, useCorePages, type Page } from './settings/pages';
 import { ensurePluginLoaded, pluginSwitch, sectionPlugin, usePluginList } from '../plugins/registry';
 import type { PluginSettingsDef } from '../plugins/api';
 
@@ -160,10 +151,6 @@ export function SettingsPage() {
   const view = useStore((s) => s.settingsTab?.view);
   return view ? <SettingsBody view={view} /> : null;
 }
-
-/** The page a view shows: the one asked for, else a machine's overview in
- * its scope and the first page in the user's. */
-const pageOf = (view: SettingsView) => view.page ?? (view.machine ? MACHINE_PAGE : FIRST_PAGE);
 
 function SettingsBody({ view }: { view: SettingsView }) {
   const setView = useStore((s) => s.setSettingsView);

@@ -832,6 +832,72 @@ describe('the field’s height', () => {
   });
 });
 
+const fsModule = 'node:fs';
+const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string, enc: 'utf8'): string };
+/** The declarations of the top-level rule of selector in a stylesheet. */
+function ruleBody(file: string, selector: string): string {
+  const css = fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const re = /([^{}]+)\{([^{}]*)\}/g;
+  for (let m = re.exec(css); m; m = re.exec(css)) if (m[1].trim() === selector) return m[2].replace(/\s+/g, ' ');
+  throw new Error(`no rule ${selector} in ${file}`);
+}
+
+// The field spans the box's width on a row of its own, above a toolbar of
+// the `+` menu (left) and the actions (right), so the actions never narrow
+// the text; a text-only field keeps its few actions beside it. The keyboard
+// goes in that order. No native scrollbar shows (a wheel, the keys and a
+// selection still scroll the field), and the slash highlight behind the
+// text has the field's padding.
+describe('the box’s layout', () => {
+  it('puts the field above a toolbar of the `+` menu and the actions, a text-only field beside its actions', async () => {
+    await renderComposer({
+      source: new FakeSource(),
+      working: true,
+      chat: { config: [], commands: [], capabilities: caps({ queue: true, cancelQueued: true, steer: true }) },
+    });
+    const row = q('.conv-input-row')!;
+    expect(row.dataset.layout).toBe('stacked');
+    const shown = Array.from(row.children).filter((c) => !(c as HTMLElement).hidden);
+    expect(shown.map((c) => c.className)).toEqual(['conv-field', 'conv-plus-btn', 'conv-input-actions']);
+    // Stop and Steer keep their names where a narrow pane shows their icons only.
+    expect(q('.conv-stop')!.getAttribute('aria-label')).toBe(t('conversation.stop'));
+    expect(q('.conv-stop .conv-action-label')!.textContent).toBe(t('conversation.stop'));
+    expect(q('.conv-steer')!.getAttribute('aria-label')).toBe(t('conversation.steer'));
+    expect(q('.conv-steer .conv-action-label')!.textContent).toBe(t('conversation.steer'));
+    // A press on the toolbar's blank space puts the caret in the field; one
+    // on a button is the button's.
+    const blank = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => void row.dispatchEvent(blank));
+    expect(blank.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(field());
+    field().blur();
+    const onButton = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => void q('.conv-plus-btn')!.dispatchEvent(onButton));
+    expect(onButton.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(field());
+
+    await act(async () => root.render(createElement('div')));
+    await renderComposer({ source: new FakeSource(), textOnly: true });
+    const inline = q('.conv-input-row')!;
+    expect(inline.dataset.layout).toBe('inline');
+    expect(Array.from(inline.children).map((c) => c.className)).toEqual(['conv-field', 'conv-input-actions']);
+  });
+
+  it('shows no scrollbar, and lines the slash highlight up with the text (its stylesheets)', () => {
+    const conv = 'src/conversation/conversation.css';
+    const composer = 'src/conversation/composer.css';
+    expect(ruleBody(conv, '.conv-input-row')).toMatch(/grid-template-areas: 'field field field' 'plus \. actions'/);
+    expect(ruleBody(conv, ".conv-input-row[data-layout='inline']")).toMatch(/grid-template-areas: 'field actions'/);
+    expect(ruleBody(conv, '.conv-input-row > .conv-field')).toMatch(/grid-area: field/);
+    const input = ruleBody(conv, '.conv-input');
+    expect(input).toMatch(/scrollbar-width: none/);
+    expect(ruleBody(conv, '.conv-input::-webkit-scrollbar')).toMatch(/display: none/);
+    expect(ruleBody(conv, '.conv-field')).toMatch(/--conv-input-pad: /);
+    expect(input).toMatch(/padding: var\(--conv-input-pad\)/);
+    expect(ruleBody(composer, '.conv-input-backdrop')).toMatch(/padding: var\(--conv-input-pad\)/);
+  });
+});
+
 // ArrowUp recalls the user's earlier prompts of the chat (conversation/
 // inputHistory.ts) where it would not move the caret, ArrowDown goes back
 // to the draft; the keys stay the field's with a modifier, in an IME

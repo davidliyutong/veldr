@@ -2,9 +2,10 @@
 // (e2e/tests/gui.spec.ts, backend/features/gui/integration.test.ts and the
 // machine matrix's gui payload): on the display of $DISPLAY (with
 // $XAUTHORITY) it shows a red window titled "e2e window" and prints what it
-// receives, one line each: mapped, button <n> <x> <y>, key <keycode>,
-// delete. With --clipboard-ime it also copies, pastes and prints Unicode
-// keysyms. With -anim it is 640×360 and repaints itself in another color 60
+// receives, one line each: mapped, button <n> <x> <y>, key <keycode>
+// (key <keycode> lock while the Lock modifier is on), delete. With
+// --clipboard-ime it also copies, pastes and prints Unicode keysyms. With
+// -anim it is 640×360 and repaints itself in another color 60
 // times a second (a window that keeps changing, sent as video).
 //
 // A minimal X11 client of its own, speaking the core protocol over the
@@ -285,6 +286,8 @@ const u32s = (...v: number[]) => {
 const XA_ATOM = 4;
 const XA_STRING = 31;
 const XA_WM_NAME = 39;
+// The Lock modifier in an event's state (SETofKEYBUTMASK).
+const LOCK_MASK = 2;
 const remoteCopy = '远端复制𠮷';
 
 async function clipboardAndIme(x: X, win: number, utf8: number) {
@@ -433,7 +436,7 @@ async function main(): Promise<void> {
         out(`button ${e[1]} ${e.readInt16LE(24)} ${e.readInt16LE(26)}`);
         break;
       case 2: // KeyPress
-        out(`key ${e[1]}`);
+        out(`key ${e[1]}${e.readUInt16LE(28) & LOCK_MASK ? ' lock' : ''}`);
         break;
       case 33: // ClientMessage
         if (e.readUInt32LE(12) === del) {

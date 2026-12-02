@@ -7,10 +7,9 @@ import { memo, useMemo } from 'react';
 import { Markdown, type MarkdownProps } from './Markdown';
 import { streamBlocks } from './streaming';
 
+/** `live` (MarkdownProps) also splits the text into memoized blocks, so only
+ * the last arriving block re-renders on each increment. */
 export interface StreamMarkdownProps extends MarkdownProps {
-  /** When true, splits Markdown into memoized blocks so only the last
-   * arriving block re-renders on each increment. */
-  live?: boolean;
   /** Optional class name added alongside `.md-stream` on the live wrapper. */
   streamClassName?: string;
 }
@@ -26,7 +25,7 @@ export function StreamMarkdown({ text, live, streamClassName, ...rest }: StreamM
   return (
     <div className={cls} data-live>
       {blocks.map((b, i) => (
-        <StreamBlock key={i} text={b} {...rest} />
+        <StreamBlock key={i} text={b} live {...rest} />
       ))}
     </div>
   );

@@ -4,7 +4,9 @@
 // headers, per-item icons, descriptions and details, disabled items, an
 // optional row that creates what the query names, and single or multiple
 // choice (check boxes, select all shown, clear). Long lists stay fast:
-// only the rows in view are drawn (lib/windowed.ts).
+// only the rows in view are drawn (lib/windowed.ts). A row too narrow for
+// its text cuts the description first, the label only once that is gone;
+// a description may be cut at its start (a path, whose end tells it apart).
 //
 // Two forms: <Picker>, a button showing the current value(s) that opens
 // the list below it (where a <select> would be), and pick() / pickMany(),
@@ -32,6 +34,12 @@ export interface PickerItem<V extends string = string> {
   label: string;
   /** Muted text after the label (a branch's upstream, a path). */
   description?: string;
+  /** Cut a description too long at its start, keeping its end (a path's
+   * last folders), rather than at its end. */
+  clipStart?: boolean;
+  /** The row's tooltip (else, when the row is cut, its label and
+   * description in full). */
+  title?: string;
   /** A second line (a commit's subject). */
   detail?: string;
   icon?: ReactNode;
@@ -449,6 +457,7 @@ function PickerList<V extends string>(p: ListProps<V>) {
                   onMouseEnter={(e) => {
                     // A label or description cut by an ellipsis is the row's tooltip in full.
                     const el = e.currentTarget;
+                    if (r.kind === 'item' && r.item.title) return void (el.title = r.item.title);
                     const cut = [...el.querySelectorAll<HTMLElement>('.ellipsis')].some((x) => x.scrollWidth > x.clientWidth);
                     if (!cut || r.kind !== 'item') return el.removeAttribute('title');
                     el.title = [r.item.label, r.item.description].filter(Boolean).join(' · ') + (r.item.detail ? `\n${r.item.detail}` : '');
@@ -470,8 +479,15 @@ function PickerList<V extends string>(p: ListProps<V>) {
                             <Highlight text={r.item.label} ranges={r.ranges} />
                           </span>
                           {r.item.description && (
-                            <span className="picker-description ellipsis">
-                              <Highlight text={r.item.description} ranges={r.descriptionRanges} />
+                            <span className={`picker-description ellipsis${r.item.clipStart ? ' clip-start' : ''}`}>
+                              {r.item.clipStart ? (
+                                // Laid out right to left so that the start overflows; the text itself left to right.
+                                <bdi dir="ltr">
+                                  <Highlight text={r.item.description} ranges={r.descriptionRanges} />
+                                </bdi>
+                              ) : (
+                                <Highlight text={r.item.description} ranges={r.descriptionRanges} />
+                              )}
                             </span>
                           )}
                         </span>

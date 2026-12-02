@@ -8,7 +8,8 @@
 // - Actions: copy URL, change local port (incl. 409 port_in_use), rename,
 //   convert auto -> manual, stop, plus Open in Browser / Open in OS Browser
 //   for probed http(s) ports only.
-// - Adding a forward grants that port on the client.
+// - Adding a forward grants that port on the client; its machine is chosen in
+//   the app's searchable list (components/Picker.tsx), not a native select.
 // - Read-only banner and disabled mutations when `available === false`.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,7 +20,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { t } from '../i18n';
 import { createDesktopHost, setHostForTest, type RemoteForward, type RemoteForwardsChangedEvent } from '../host';
-import type { MachineState } from '../lib/machine';
+import { machineStatusLabel, type MachineState } from '../lib/machine';
 import { useStore } from '../state/store';
 import { ForwardsPanel, groupForwardsByHub } from '../plugins/browser/ForwardsPanel';
 import { forwardGranted, resetGrants, useForwards, type Forward } from '../plugins/browser/api';
@@ -39,6 +40,19 @@ async function mountPanel() {
   await flush();
   return hostEl;
 }
+
+/** The add form's machine: the app's picker button, and the list it opens. */
+const machineButton = (el: HTMLElement) => el.querySelector<HTMLButtonElement>('[data-testid="forwards-add-form"] .picker-button')!;
+const machineRows = () =>
+  [...document.body.querySelectorAll<HTMLElement>('.picker .picker-row')].map((r) => ({
+    label: r.querySelector('.picker-label')?.textContent,
+    description: r.querySelector('.picker-description')?.textContent,
+    status: r.querySelector('.mstatus')?.className,
+  }));
+const keyOn = (target: Element | null, key: string) =>
+  act(async () => {
+    target?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  });
 
 function setInput(el: HTMLInputElement, value: string) {
   act(() => {
@@ -259,27 +273,39 @@ describe('Port Forwards right panel', () => {
       setForward: (port) => json({ m: 'b', port, local: port, mode: 'manual', created: '', connections: 0 }),
     });
     const el = await mountPanel();
-    const select = () => el.querySelector<HTMLSelectElement>('[data-testid="forwards-add-form"] select')!;
+    const chosen = () => machineButton(el).textContent;
+    expect(el.querySelector('select')).toBeNull();
+    expect(machineButton(el).getAttribute('aria-label')).toBe(t('browser.forwardsPanel.machine'));
 
     // Until the user chooses, the form follows the main view's machine.
-    expect(select().value).toBe('a');
+    expect(chosen()).toBe('Box A');
     act(() => useStore.getState().selectMachine('b'));
     await flush();
-    expect(select().value).toBe('b');
+    expect(chosen()).toBe('Box B');
     act(() => useStore.getState().selectMachine('a'));
     await flush();
-    expect(select().value).toBe('a');
+    expect(chosen()).toBe('Box A');
+
+    // Chosen with the keyboard: an arrow opens the list at the machine shown,
+    // each machine with its status, and Enter chooses.
+    machineButton(el).focus();
+    await keyOn(machineButton(el), 'ArrowDown');
+    expect(machineButton(el).getAttribute('aria-expanded')).toBe('true');
+    expect(machineRows()).toEqual([
+      { label: 'Box A', description: t('machine.ready'), status: 'mstatus ms-ready' },
+      { label: 'Box B', description: machineStatusLabel(useStore.getState().machines.b), status: 'mstatus ms-offline' },
+    ]);
+    expect(document.body.querySelector('.picker-row.active .picker-label')?.textContent).toBe('Box A');
+    await keyOn(document.activeElement, 'ArrowDown');
+    await keyOn(document.activeElement, 'Enter');
+    expect(document.body.querySelector('.picker')).toBeNull();
+    expect(document.activeElement).toBe(machineButton(el));
 
     // The user's choice stays, also when the main view's state changes.
-    act(() => {
-      select().value = 'b';
-      select().dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await flush();
-    expect(select().value).toBe('b');
+    expect(chosen()).toBe('Box B');
     act(() => useStore.getState().selectMachine('a'));
     await flush();
-    expect(select().value).toBe('b');
+    expect(chosen()).toBe('Box B');
 
     const form = el.querySelector<HTMLFormElement>('[data-testid="forwards-add-form"]')!;
     setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.remotePort')}"]`)!, '9000');
@@ -289,7 +315,7 @@ describe('Port Forwards right panel', () => {
     await flush();
     expect(calls.some((c) => c.method === 'PUT' && c.url === '/api/m/b/p/browser/forwards/9000')).toBe(true);
     expect(forwardGranted('b', 9000)).toBe(true);
-    expect(select().value).toBe('b');
+    expect(chosen()).toBe('Box B');
   });
 
   it('shows a read-only view and hides mutating actions when forwards are unavailable (non-same-host client)', async () => {
@@ -389,8 +415,9 @@ describe('Port Forwards right panel', () => {
     const headings = [...el.querySelectorAll('.forwards-group-head')].map((n) => n.textContent);
     expect(headings).toEqual(['GPU Cluster', 'Lab Server']);
     // Remote mode allows selecting the remote Hub's own `local` machine in Add Forward form.
-    const opts = [...el.querySelectorAll<HTMLOptionElement>('[data-testid="forwards-add-form"] select option')].map((o) => o.value);
-    expect(opts).toEqual(['local', 'b']);
+    await click(machineButton(el));
+    expect(machineRows().map((r) => r.label)).toEqual(['Lab Host', 'GPU Node']);
+    await keyOn(document.activeElement, 'Escape');
   });
 
   it('routes browserApi.{forwards,ensure,set,stop} through host().forwards in remote mode for local and ssh machines and updates on onChanged', async () => {

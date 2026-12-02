@@ -55,6 +55,10 @@ export interface MarkdownProps {
   hardBreaks?: boolean;
   /** Whether fenced code blocks offer the copy button. Defaults to `true`. */
   codeCopy?: boolean;
+  /** Whether the text is still arriving (a chat's message as it streams): a
+   * Mermaid diagram whose fence is still open shows its source until the
+   * fence closes. */
+  live?: boolean;
   className?: string;
 }
 
@@ -71,6 +75,7 @@ export const Markdown = memo(
     mathDelimiters,
     hardBreaks,
     codeCopy,
+    live,
     className,
   }: MarkdownProps) {
     const variantClass = variant === 'compact' ? 'markdown-compact' : 'markdown-document';
@@ -90,6 +95,7 @@ export const Markdown = memo(
             mathDelimiters={mathDelimiters}
             hardBreaks={hardBreaks}
             codeCopy={codeCopy}
+            live={live}
           />
         </Suspense>
       </div>

@@ -187,12 +187,14 @@
   color: var(--fg);
 }
 
-/* ---- Valid slash-command highlight backdrop ---- */
+/* ---- Valid slash-command highlight backdrop ----
+   Behind the field's text with the field's padding (--conv-input-pad of
+   .conv-field) and width (neither has a scrollbar), so it wraps alike. */
 .conv-input-backdrop {
   position: absolute;
   inset: 0;
   z-index: 0;
-  padding: 4px 4px;
+  padding: var(--conv-input-pad);
   overflow: hidden;
   pointer-events: none;
   color: transparent;

@@ -101,8 +101,8 @@ describe('routing', () => {
     expect(t.next()).toMatchObject({ cmd: 'refresh', id: 7 });
     // Input is passed on only when allowed.
     t.r.command(7, fast.v, { cmd: 'key', id: 0, keycode: 38, down: true }, false);
-    t.r.command(7, fast.v, { cmd: 'key', id: 99, keycode: 39, down: true }, true);
-    expect(t.next()).toEqual({ cmd: 'key', id: 7, keycode: 39, down: true });
+    t.r.command(7, fast.v, { cmd: 'key', id: 99, keycode: 39, down: true, capsLock: true }, true);
+    expect(t.next()).toEqual({ cmd: 'key', id: 7, keycode: 39, down: true, capsLock: true });
     expect(t.cmds).toEqual([]);
   });
 

@@ -80,6 +80,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'usage.issue.expired': '登录已过期',
   'usage.issue.unauth': '服务拒绝了登录凭据',
   'usage.issue.error': '请求失败',
+  'usage.issue.antigravityClosed': '那里没有打开 Antigravity 应用或 IDE，而它的额度只从它们读取',
   'usage.hint.kimiExpired': 'Kimi Code 的登录已过期。在那台机器上运行一次，或在设置里打开“续期 Kimi Code 的登录”。',
   'usage.hint.kimiBusy': 'Kimi Code 正在续期登录；下次刷新会读到新的令牌。',
   'usage.interval': '刷新间隔',
@@ -262,6 +263,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.usage.codexHomes.desc': '$CODEX_HOME 或 ~/.codex 之外的 Codex 目录，每个账号一个（机器上的路径）。',
   'settings.usage.claudeKeychain': '从 macOS 钥匙串读取 Claude 凭据',
   'settings.usage.claudeKeychain.desc': 'Claude Code 把登录信息存在钥匙串时，从那里读取（只读）。在本机上 macOS 可能会询问是否允许。',
+  'settings.usage.antigravityCli': '手动刷新时用 agy 读取 Antigravity 的额度',
+  'settings.usage.antigravityCli.desc':
+    'Antigravity 的额度从打开着的 Antigravity 应用或 IDE 读取，不会改动任何东西。打开后：两者都没有打开时，点“刷新”会改为运行“agy -p /usage”。agy 并非只读：它会续期所有 agy 会话共用的登录并写回；无法确认这份登录时，它会在浏览器里打开 Google 登录页，因此可能改变 Antigravity 使用的账号。关闭时：从不运行 agy。',
   'settings.usage.kimiRefresh': '续期 Kimi Code 的登录',
   'settings.usage.kimiRefresh.desc':
     'Kimi Code 的登录约 15 分钟有效，它只在运行时续期。打开后，登录过期时在那台机器上按 Kimi Code 自己的方式、在它的锁下续期，并把新令牌写回它的凭据文件。关闭时，只有最近运行过 Kimi Code 的机器才能读到它的用量。',

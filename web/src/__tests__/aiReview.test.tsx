@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // Git hunk-by-hunk AI review: hunk identity (hunks.ts), the review cards'
-// view zones (DiffReview.tsx ReviewZones), and where the cache shows and
-// clears (DiffReview's toolbar and cards, BatchReview's header).
+// view zones (DiffReview.tsx ReviewZones), where the cache shows and
+// clears (DiffReview's toolbar and cards, BatchReview's header), and reviews
+// that go on while their pane is away (diffReviews.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, Fragment } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -22,7 +23,19 @@ import {
   ZONE_MIN_PX,
   type ZoneEditor,
 } from '../plugins/ai/DiffReview';
-import { computeRawLineChanges, extractReviewHunks, type ReviewHunk } from '../plugins/ai/hunks';
+import { computeRawLineChanges, extractReviewHunks, hunkKey, type ReviewHunk } from '../plugins/ai/hunks';
+import { aiApi, type ReviewRunResponse } from '../plugins/ai/api';
+import {
+  diffReview,
+  IDLE_MS,
+  MAX_IDLE,
+  resetDiffReviews,
+  reviewKey,
+  startReview,
+  updateDiffReview,
+  useDiffReviews,
+  watchDiffReview,
+} from '../plugins/ai/diffReviews';
 import { useAi } from '../plugins/ai/state';
 import { useProviders } from '../ai/providers';
 
@@ -206,6 +219,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  resetDiffReviews();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -606,5 +621,141 @@ describe('review cache visibility', () => {
     expect(deletes.map((d) => d.path).sort()).toEqual(['src/a.ts', 'src/b.ts']);
     expect(dialog().textContent).not.toContain('Cached ·');
     await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+  });
+});
+
+describe('reviews in the background', () => {
+  const texts = { left: 'a\nold\nc\n', right: 'a\nnew\nc\n' };
+  /** The hub: the cache holds nothing; a review waits until the test answers it. */
+  function hub() {
+    const pending: Array<{
+      body: { scope: string; files: Array<{ hunks: ReviewHunk[] }> };
+      signal: AbortSignal;
+      answer(summary: string): void;
+    }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      if (!init?.body) return filesResponse([]);
+      const body = JSON.parse(String(init.body));
+      const items = (status: string, summary?: string) =>
+        body.files[0].hunks.map((h: ReviewHunk) => ({
+          path: 'src/a.ts',
+          hunkId: h.hunkId,
+          contentHash: h.contentHash,
+          status,
+          ...(summary ? { summary, model: 'gpt-4.1-mini' } : { reason: 'cache_miss' }),
+        }));
+      if (body.cacheOnly) return reviewResponse(items('unavailable'));
+      return new Promise<Response>((resolve, reject) => {
+        const signal = init.signal as AbortSignal;
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        pending.push({ body, signal, answer: (summary) => resolve(reviewResponse(items('ok', summary))) });
+      });
+    });
+    return pending;
+  }
+  const mount = async (pane: string) => {
+    const f = fakeDiffEditor(texts);
+    const ctx = { ...ctxOf(f, texts), pane };
+    await act(async () =>
+      root.render(createElement(Fragment, null, createElement(DiffToolbarReview, { ctx }), createElement(DiffHunkOverlay, { ctx }))),
+    );
+    return f;
+  };
+  const reviewButton = () => host.querySelector('.ai-diff-review-btn') as HTMLButtonElement;
+  const remount = async () => {
+    await act(async () => root.unmount());
+    root = createRoot(host);
+  };
+
+  it('goes on while its pane is away and shows in a newly opened pane of the same diff', async () => {
+    const pending = hub();
+    await mount('p1');
+    await waitUntil(() => expect(reviewButton().disabled).toBe(false));
+    await act(async () => reviewButton().click());
+    await waitUntil(() => expect(pending).toHaveLength(1));
+    expect(pending[0]!.body.scope).toBe('file');
+    expect(reviewButton().textContent).toBe('Cancel');
+
+    // Another tab shows: the pane's components unmount, the review goes on.
+    await remount();
+    expect(pending[0]!.signal.aborted).toBe(false);
+    await act(async () => pending[0]!.answer('Explained while away'));
+    await flush();
+
+    // A new pane of the same file shows what it brought, without asking again.
+    const f = await mount('p2');
+    await waitUntil(() => expect(f.zones.size).toBe(1));
+    expect([...f.zones.values()][0]!.domNode.textContent).toContain('Explained while away');
+    expect(reviewButton().textContent).toBe('Review File');
+    expect(pending).toHaveLength(1);
+  });
+
+  it('shows a review still running when its pane comes back, and Cancel stops it', async () => {
+    const pending = hub();
+    await mount('p1');
+    await waitUntil(() => expect(reviewButton().disabled).toBe(false));
+    await act(async () => reviewButton().click());
+    await waitUntil(() => expect(pending).toHaveLength(1));
+    await remount();
+
+    const f = await mount('p1');
+    await waitUntil(() => expect(reviewButton().textContent).toBe('Cancel'));
+    await waitUntil(() => expect([...f.widgets.values()][0]!.getDomNode().textContent).toBe('Generating…'));
+    // One review of the file at a time: the pane does not start another.
+    expect(pending).toHaveLength(1);
+
+    await act(async () => reviewButton().click());
+    expect(pending[0]!.signal.aborted).toBe(true);
+    await waitUntil(() => expect(reviewButton().textContent).toBe('Review File'));
+    expect(f.zones.size).toBe(0);
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('runs one file review per diff, asks no hunk twice, and drops a diff idle for IDLE_MS', async () => {
+    vi.useFakeTimers();
+    const [h] = await extractReviewHunks({ path: 'src/a.ts', leftText: texts.left, rightText: texts.right });
+    let answer!: (r: ReviewRunResponse) => void;
+    const run = vi.spyOn(aiApi, 'runReview').mockImplementation(() => new Promise<ReviewRunResponse>((r) => (answer = r)));
+    const ctx = { machine: 'local', repo: '/repo', path: 'src/a.ts', mode: 'worktree' as const };
+    const key = reviewKey(ctx);
+    // The pane is not part of the diff's identity.
+    expect(key).toBe(reviewKey({ ...ctx, rev: undefined }));
+    const req = { ...ctx, language: 'en', scope: 'file' as const, hunks: [h!] };
+    const done = startReview(key, req);
+    void startReview(key, req);
+    void startReview(key, { ...req, scope: 'hunk' });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(diffReview(key)).toMatchObject({ fileBusy: true, loadingKeys: new Set([hunkKey(h!.hunkId, h!.contentHash)]) });
+
+    answer({
+      task: 'review',
+      provider: 'openai',
+      model: 'm',
+      promptVersion: 'v1',
+      durationMs: 1,
+      items: [{ path: 'src/a.ts', hunkId: h!.hunkId, contentHash: h!.contentHash, status: 'ok', summary: 'S' }],
+    });
+    await done;
+    expect(diffReview(key)).toMatchObject({ fileBusy: false, wrote: 1 });
+    expect(diffReview(key).expanded.has(hunkKey(h!.hunkId, h!.contentHash))).toBe(true);
+
+    // Kept while a pane shows it, and IDLE_MS after the last one left.
+    const leave = watchDiffReview(key);
+    vi.advanceTimersByTime(2 * IDLE_MS);
+    expect(diffReview(key).items).not.toEqual({});
+    leave();
+    vi.advanceTimersByTime(IDLE_MS - 1);
+    expect(key in useDiffReviews.getState().diffs).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(key in useDiffReviews.getState().diffs).toBe(false);
+
+    // Beyond MAX_IDLE idle diffs, the oldest go first.
+    for (let i = 0; i <= MAX_IDLE; i++) {
+      updateDiffReview(`d${i}`, (s) => ({ ...s, error: String(i) }));
+      vi.advanceTimersByTime(1);
+    }
+    const left = Object.keys(useDiffReviews.getState().diffs);
+    expect(left).toHaveLength(MAX_IDLE);
+    expect(left).not.toContain('d0');
   });
 });

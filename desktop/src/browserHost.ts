@@ -2,7 +2,7 @@
 // - Registry of WebContentsView keyed by (windowId, viewId), lazily created on first show.
 // - Placement scaled by window zoom/scale factor (`place(viewId, rect | null)`).
 // - Uniform session policy across `persist:browser` and whitelisted `persist:profile-<id>`
-//   partitions (fullscreen permission only, system DNS/proxy, default cert checks, no preload,
+//   partitions (full screen and clipboard writes only, system DNS/proxy, default cert checks, no preload,
 //   one User-Agent per session for every page, frame, redirect and request; WebAuthn refused
 //   at once where Electron has no UI for it).
 // - Lifecycle tiers shared via `viewLifecycle.ts`: hidden -> freeze after 2 min -> unload
@@ -306,7 +306,8 @@ export class BrowserHost {
   }
 
   /** Ensures the session for `partition` has the uniform browser policy installed
-   * (fullscreen permission only, the partition's one User-Agent, WebAuthn refused
+   * (GUEST_PERMISSIONS only: full screen and clipboard writes, never reads; the
+   * partition's one User-Agent, WebAuthn refused
    * where Electron has no UI, download tracking, no preload, system DNS/proxy &
    * default Chromium certs). */
   configureSession(partition: string): BrowserSessionLike {

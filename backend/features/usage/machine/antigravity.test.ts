@@ -1,7 +1,9 @@
 // Antigravity: its language server found among the user's own processes
 // (fake ps and lsof), asked on loopback only, remembered while it answers;
-// agy as the fallback, at most every agyEveryMs, backed off after a
-// failure, its account from its log, its process group killed.
+// agy never by default, and with antigravityCli only on a manual refresh
+// (force) and never beside a language server, its answer kept for the
+// polls within agyEveryMs, backed off after a failure, its account from
+// its log, its process group killed.
 import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { extended } from '#shared/testdata/extended.ts';
 import { mkdirSync, readFileSync, renameSync, symlinkSync } from 'node:fs';
@@ -268,14 +270,37 @@ function agyHome(out: string | null, { state = true }: { state?: boolean } = {})
   return { home, e, runs: () => count(runs), at: (t: number) => (now = t) };
 }
 
+/** A manual refresh with the CLI fallback turned on (usage.antigravityCli);
+ * the polls between refreshes pass antigravityCli without force. */
+const cli = { antigravityCli: true, force: true };
+const poll = { antigravityCli: true };
+
 describe('agy', () => {
+  test('never by default: neither a poll nor a manual refresh runs it', async () => {
+    const h = agyHome(agyOut);
+    for (const o of [{}, { force: true }, poll]) {
+      expect(await one(h.e, o)).toMatchObject({ status: 'missing', code: 'not_running' });
+    }
+    expect(h.runs()).toBe(0);
+  });
+
+  test('never beside a language server that runs but does not answer', async () => {
+    const h = agyHome(agyOut);
+    h.e.programs.ps = script(
+      join(h.home, 'bin/ps'),
+      `printf '  %s   345 /x/language_server_macos_arm --csrf_token tok antigravity\\n' ${h.e.uid}`,
+    );
+    expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_answer' });
+    expect(h.runs()).toBe(0);
+  });
+
   test('does not launch agy when no Antigravity state exists in HOME, avoiding browser OAuth prompts', async () => {
     const h = agyHome(agyOut, { state: false });
-    expect(await one(h.e)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(await one(h.e, cli)).toMatchObject({ status: 'missing', code: 'not_running' });
     expect(h.runs()).toBe(0);
-    // Once local Antigravity state appears (e.g. after the user signs in), the next poll runs agy.
+    // Once local Antigravity state appears (e.g. after the user signs in), a manual refresh runs agy.
     write(join(h.home, '.gemini/antigravity-cli/cache/onboarding.json'), '{"onboardingComplete":true}\n');
-    expect(await one(h.e)).toMatchObject({ status: 'ok', source: 'cli' });
+    expect(await one(h.e, cli)).toMatchObject({ status: 'ok', source: 'cli' });
     expect(h.runs()).toBe(1);
   });
 
@@ -283,43 +308,45 @@ describe('agy', () => {
     const h = agyHome(
       '{"email":"ag@example.com","models":[{"model":"Gemini 3 Flash","remainingFraction":0.9,"resetTime":"2026-11-16T17:00:00Z"}]}',
     );
-    const a = await one(h.e);
+    const a = await one(h.e, cli);
     expect(a).toMatchObject({ status: 'ok', source: 'cli', email: 'ag@example.com', id: hashId('ag@example.com') });
     expect(a.windows).toEqual([{ kind: 'model', label: 'Gemini 3 Flash', usedPct: 10, resetsAt: Date.UTC(2026, 10, 16, 17) / 1000 }]);
     const env = readFileSync(join(h.home, 'env'), 'utf8');
     expect(env).toContain('AGY_CLI_DISABLE_AUTO_UPDATE=true');
     expect(env).toContain('NO_COLOR=1');
     // Nothing runs and there is no agy: missing.
-    expect(await one(testEnv(tempHome()))).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(await one(testEnv(tempHome()), cli)).toMatchObject({ status: 'missing', code: 'not_running' });
   });
 
-  test('at most every agyEveryMs; the polls in between get its answer', async () => {
+  test('a manual refresh runs it; the polls within agyEveryMs get its answer, later ones none', async () => {
     const h = agyHome(agyOut);
-    const a = await one(h.e);
+    const a = await one(h.e, cli);
     expect(a).toMatchObject({ status: 'ok', asOf: testNowSec });
     expect(a.windows?.[0]).toMatchObject({ kind: 'weekly', usedPct: 50 });
     h.at(TEST_NOW + h.e.t.agyEveryMs - 1000);
-    expect((await one(h.e)).asOf).toBe(testNowSec);
+    expect((await one(h.e, poll)).asOf).toBe(testNowSec);
     expect(h.runs()).toBe(1);
     h.at(TEST_NOW + h.e.t.agyEveryMs);
-    expect((await one(h.e)).asOf).toBe((TEST_NOW + h.e.t.agyEveryMs) / 1000);
+    expect(await one(h.e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(h.runs()).toBe(1);
+    expect((await one(h.e, cli)).asOf).toBe((TEST_NOW + h.e.t.agyEveryMs) / 1000);
     expect(h.runs()).toBe(2);
   });
 
-  test('a failure is not run again for agyBackoffMs; a run cut short is not kept', async () => {
+  test('a failure stands for agyBackoffMs; a run cut short is not kept', async () => {
     const h = agyHome(null);
-    for (let i = 0; i < 3; i++) {
+    expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'agy_failed' });
+    for (let i = 1; i < 3; i++) {
       h.at(TEST_NOW + i * h.e.t.agyEveryMs);
-      expect(await one(h.e)).toMatchObject({ status: 'error', code: 'agy_failed' });
+      expect(await one(h.e, poll)).toMatchObject({ status: 'error', code: 'agy_failed' });
     }
-    expect(h.runs()).toBe(1);
     h.at(TEST_NOW + h.e.t.agyBackoffMs);
-    await one(h.e);
-    expect(h.runs()).toBe(2);
+    expect(await one(h.e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(h.runs()).toBe(1);
     const c = agyHome(agyOut);
     const ac = new AbortController();
     ac.abort();
-    await one({ ...c.e, signal: ac.signal });
+    await one({ ...c.e, signal: ac.signal }, cli);
     expect(c.e.memo.agy.size).toBe(0);
   });
 
@@ -330,14 +357,14 @@ describe('agy', () => {
       'I1116 18:36:40.004176 1 server_oauth.go:221] applyAuthResult: email=old@example.com, authMethod=consumer\n' +
         'I1116 18:36:40.004185 1 server_oauth.go:226] OAuth: authenticated successfully as AG@Example.com\n',
     );
-    const a = await one(h.e);
+    const a = await one(h.e, cli);
     expect(a).toMatchObject({ status: 'ok', email: 'AG@Example.com', id: hashId('ag@example.com') });
-    const b = await one(h.e, { skip: [`antigravity:${hashId('ag@example.com')}`] });
+    const b = await one(h.e, { ...poll, skip: [`antigravity:${hashId('ag@example.com')}`] });
     expect(b).toMatchObject({ status: 'skipped', id: a.id });
-    expect((await one(agyHome(agyOut).e)).id).toBeUndefined();
+    expect((await one(agyHome(agyOut).e, cli)).id).toBeUndefined();
     // This machine's account without an id: nothing runs.
     const c = agyHome(agyOut);
-    expect((await one(c.e, { skipLocal: ['antigravity'] })).status).toBe('skipped');
+    expect((await one(c.e, { ...cli, skipLocal: ['antigravity'] })).status).toBe('skipped');
     expect(c.runs()).toBe(0);
   });
 
@@ -357,21 +384,21 @@ describe('agy', () => {
     ]);
   });
 
-  test('invalidates agy memo when auth log changes or force is set', async () => {
+  test('a changed sign-in drops its answer until the next manual refresh', async () => {
     const h = agyHome(agyOut);
     const log = join(h.home, '.gemini/antigravity-cli/cli.log');
     write(log, 'OAuth: authenticated successfully as first@example.com\n');
-    expect((await one(h.e)).email).toBe('first@example.com');
-    expect(h.runs()).toBe(1);
-    // Within agyEveryMs, changing cli.log immediately busts the agy cache.
+    expect((await one(h.e, cli)).email).toBe('first@example.com');
     h.at(TEST_NOW + 10_000);
-    write(log, 'OAuth: authenticated successfully as second@example.com\nsecond-switch\n');
-    expect((await one(h.e)).email).toBe('second@example.com');
-    expect(h.runs()).toBe(2);
-    // Explicit force bypasses agyEveryMs even when cli.log has not changed.
+    expect((await one(h.e, poll)).email).toBe('first@example.com');
+    expect(h.runs()).toBe(1);
+    // Within agyEveryMs, a changed cli.log drops the remembered answer at once.
     h.at(TEST_NOW + 20_000);
-    expect((await one(h.e, { force: true })).email).toBe('second@example.com');
-    expect(h.runs()).toBe(3);
+    write(log, 'OAuth: authenticated successfully as second@example.com\nsecond-switch\n');
+    expect(await one(h.e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(h.runs()).toBe(1);
+    expect((await one(h.e, cli)).email).toBe('second@example.com');
+    expect(h.runs()).toBe(2);
   });
 
   test('agyEmail follows in-tree rotated cli.log symlinks, reads head on oversized logs, and keeps memo across agy’s own log rotation', async () => {
@@ -381,9 +408,9 @@ describe('agy', () => {
     const rotated = join(cliDir, 'log/cli-20261128_220500.log');
     write(rotated, 'I1128 22:05:00.502 1 server_oauth.go:226] OAuth: authenticated successfully as Symlink@Example.com\n');
     symlinkSync('log/cli-20261128_220500.log', join(cliDir, 'cli.log'));
-    const a = await one(h.e);
+    const a = await one(h.e, cli);
     expect(a).toMatchObject({ status: 'ok', email: 'Symlink@Example.com', id: hashId('symlink@example.com') });
-    expect(await one(h.e, { skip: [`antigravity:${hashId('symlink@example.com')}`] })).toMatchObject({
+    expect(await one(h.e, { ...poll, skip: [`antigravity:${hashId('symlink@example.com')}`] })).toMatchObject({
       status: 'skipped',
       id: a.id,
     });
@@ -398,10 +425,10 @@ describe('agy', () => {
         'x'.repeat(300 * 1024),
     );
     symlinkSync('log/cli-20261128_220501.log', join(bigDir, 'cli.log'));
-    expect((await one(hBig.e)).email).toBe('longsession@example.com');
+    expect((await one(hBig.e, cli)).email).toBe('longsession@example.com');
 
     // When agy itself rotates cli.log during a run, the post-run stamp is memoized so
-    // the next poll within agyEveryMs reuses the cached answer instead of re-running agy.
+    // the polls within agyEveryMs get the answer without agy running again.
     const home = tempHome();
     const runs = join(home, 'runs');
     const agyDir = join(home, '.gemini/antigravity-cli');
@@ -419,12 +446,12 @@ echo '${agyOut}'`,
     );
     let now = TEST_NOW;
     const e = testEnv(home, { env: { PATH: `${join(home, 'agybin')}:/usr/bin:/bin` }, now: () => now });
-    expect((await one(e)).email).toBe('rotate@example.com');
+    expect((await one(e, cli)).email).toBe('rotate@example.com');
     expect(count(runs)).toBe(1);
     now += 60_000;
-    expect((await one(e)).email).toBe('rotate@example.com');
+    expect((await one(e, poll)).email).toBe('rotate@example.com');
     expect(count(runs)).toBe(1);
-    // An external account switch after the run still busts the memo immediately.
+    // An external account switch after the run drops the answer at once.
     write(
       join(agyDir, 'log/cli-switched.log'),
       'I1128 22:06:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as switched@example.com\n',
@@ -432,8 +459,8 @@ echo '${agyOut}'`,
     symlinkSync('log/cli-switched.log', join(agyDir, 'cli.log.tmp'));
     renameSync(join(agyDir, 'cli.log.tmp'), join(agyDir, 'cli.log'));
     now += 10_000;
-    expect((await one(e)).email).toBe('rotate@example.com');
-    expect(count(runs)).toBe(2);
+    expect(await one(e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(count(runs)).toBe(1);
   });
 
   test('agyEmail refuses escaping symlinks, wrong-uid, and FIFO cli.log files', async () => {
@@ -443,7 +470,7 @@ echo '${agyOut}'`,
     write(outside, 'OAuth: authenticated successfully as leaked@example.com\n');
     mkdirSync(join(hLink.home, '.gemini/antigravity-cli'), { recursive: true });
     symlinkSync(outside, join(hLink.home, '.gemini/antigravity-cli/cli.log'));
-    expect((await one(hLink.e)).email).toBeUndefined();
+    expect((await one(hLink.e, cli)).email).toBeUndefined();
 
     // Sibling prefix-collision directory escape (../antigravity-cli-evil/x.log) must be refused.
     const hPrefix = agyHome(agyOut);
@@ -451,7 +478,7 @@ echo '${agyOut}'`,
     write(evilSibling, 'OAuth: authenticated successfully as sibling@example.com\n');
     mkdirSync(join(hPrefix.home, '.gemini/antigravity-cli'), { recursive: true });
     symlinkSync('../antigravity-cli-evil/x.log', join(hPrefix.home, '.gemini/antigravity-cli/cli.log'));
-    expect((await one(hPrefix.e)).email).toBeUndefined();
+    expect((await one(hPrefix.e, cli)).email).toBeUndefined();
 
     // Intermediate symlinked log/ directory escaping .gemini/antigravity-cli must be refused.
     const hEscapeDir = agyHome(agyOut);
@@ -460,24 +487,24 @@ echo '${agyOut}'`,
     mkdirSync(join(hEscapeDir.home, '.gemini/antigravity-cli'), { recursive: true });
     symlinkSync(externalDir, join(hEscapeDir.home, '.gemini/antigravity-cli/log'));
     symlinkSync('log/cli-1.log', join(hEscapeDir.home, '.gemini/antigravity-cli/cli.log'));
-    expect((await one(hEscapeDir.e)).email).toBeUndefined();
+    expect((await one(hEscapeDir.e, cli)).email).toBeUndefined();
 
     // Wrong-uid cli.log (regular and symlinked) must be ignored.
     const hUid = agyHome(agyOut);
     write(join(hUid.home, '.gemini/antigravity-cli/cli.log'), 'OAuth: authenticated successfully as other@example.com\n');
     const otherUidEnv = { ...hUid.e, uid: (process.getuid?.() ?? 0) + 999 };
-    expect((await one(otherUidEnv)).email).toBeUndefined();
+    expect((await one(otherUidEnv, cli)).email).toBeUndefined();
 
     const hLinkUid = agyHome(agyOut);
     write(join(hLinkUid.home, '.gemini/antigravity-cli/log/cli-1.log'), 'OAuth: authenticated successfully as other-link@example.com\n');
     symlinkSync('log/cli-1.log', join(hLinkUid.home, '.gemini/antigravity-cli/cli.log'));
-    expect((await one({ ...hLinkUid.e, uid: (process.getuid?.() ?? 0) + 999 })).email).toBeUndefined();
+    expect((await one({ ...hLinkUid.e, uid: (process.getuid?.() ?? 0) + 999 }, cli)).email).toBeUndefined();
 
     // FIFO at cli.log (directly or via in-tree symlink) must not block (O_NONBLOCK + isFile check).
     const hFifo = agyHome(agyOut);
     mkdirSync(join(hFifo.home, '.gemini/antigravity-cli/log'), { recursive: true });
     if (Bun.spawnSync(['mkfifo', join(hFifo.home, '.gemini/antigravity-cli/cli.log')]).exitCode === 0) {
-      const a = await one(hFifo.e);
+      const a = await one(hFifo.e, cli);
       expect(a.status).toBe('ok');
       expect(a.email).toBeUndefined();
     }
@@ -485,7 +512,7 @@ echo '${agyOut}'`,
     mkdirSync(join(hLinkFifo.home, '.gemini/antigravity-cli/log'), { recursive: true });
     if (Bun.spawnSync(['mkfifo', join(hLinkFifo.home, '.gemini/antigravity-cli/log/pipe.log')]).exitCode === 0) {
       symlinkSync('log/pipe.log', join(hLinkFifo.home, '.gemini/antigravity-cli/cli.log'));
-      const a = await one(hLinkFifo.e);
+      const a = await one(hLinkFifo.e, cli);
       expect(a.status).toBe('ok');
       expect(a.email).toBeUndefined();
     }

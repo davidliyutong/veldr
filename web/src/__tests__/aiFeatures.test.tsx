@@ -65,6 +65,7 @@ import { BatchReviewButton, chunkReviewFiles, loadBatchBlobPair } from '../plugi
 import { DictationHud } from '../plugins/ai/DictationHud';
 import { useDictation } from '../plugins/ai/dictation';
 import { DiffHunkOverlay, DiffToolbarReview } from '../plugins/ai/DiffReview';
+import { resetDiffReviews } from '../plugins/ai/diffReviews';
 import { extractReviewHunks } from '../plugins/ai/hunks';
 import { AiHostBridge } from '../plugins/ai/HostBridge';
 import { pointAnchor, selectionMenuItems, type SelectionSurface } from '../selectionActions';
@@ -173,6 +174,7 @@ afterEach(async () => {
     root.unmount();
   });
   host.remove();
+  resetDiffReviews();
   vi.restoreAllMocks();
 });
 

@@ -10,6 +10,8 @@
 //   entries for the file, which it clears) and each card's "Cached · age"
 //   badge; every card names the provider and model that wrote it. "Review
 //   File" sends ONLY cache misses.
+// - Reviews run in diffReviews.ts, not in the pane's components: they go on
+//   while the pane is not shown and show in any pane of the same diff.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
@@ -22,31 +24,15 @@ import { consumeDiffJump, useGitAiHooks, type GitDiffReviewContext } from '../gi
 import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel, type ReviewItemResult } from './api';
 import { chunkReviewFiles, extractReviewHunks, hunkKey, type ReviewHunk } from './hunks';
 import { useAi } from './state';
+import { cancelDiffReview, diffReview, reviewKey, startReview, updateDiffReview, useDiffReview, watchDiffReview } from './diffReviews';
 
-interface FileReviewStore {
-  /** Keyed strictly by hunkKey(hunkId, contentHash). */
-  items: Record<string, ReviewItemResult>;
-  loadingKeys: Set<string>;
-  fileBusy: boolean;
-  error?: string;
-}
-
-const emptyStore = (): FileReviewStore => ({
-  items: {},
-  loadingKeys: new Set(),
-  fileBusy: false,
-  error: undefined,
-});
-
-const fileKey = (c: GitDiffReviewContext) =>
-  `${c.machine}\0${c.pane ?? ''}\0${c.repo}\0${c.path}\0${c.mode}\0${c.rev ?? ''}\0${c.rev2 ?? ''}\0${c.parent ?? ''}`;
+/** A pane's toolbar and overlay: one bus per pane and diff. */
+const fileKey = (c: GitDiffReviewContext) => `${c.pane ?? ''}\0${reviewKey(c)}`;
 
 /** Shared controller map per mounted DiffPane key so toolbar and overlay stay in sync. */
 interface ReviewBus {
   reviewFile: () => void;
   clearFile: () => void;
-  cancel: () => void;
-  fileBusy: boolean;
   /** The file's cached explanations on the hub (what clearFile removes). */
   cacheCount: number;
   hunkCount: number;
@@ -122,6 +108,7 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
   const viewOnly = useStore((s) => s.viewOnly);
   const reviewTask = useAi((s) => s.status?.tasks.review);
   const bus = useBus(fileKey(ctx));
+  const busy = useDiffReview(reviewKey(ctx)).fileBusy;
 
   if (ctx.binary || ctx.tooLarge) {
     return (
@@ -133,7 +120,6 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
   if (!ctx.ready) return null;
 
   const ready = reviewTask?.ready ?? false;
-  const busy = bus?.fileBusy ?? false;
   const setup = !busy && !ready && fixedInSettings(reviewTask?.reason ?? 'not_configured');
   const disabled = !setup && (!bus || bus.hunkCount === 0 || (!busy && !ready));
   const title = busy ? t('ai.cancel') : !ready ? notReadyTitle('review', reviewTask?.reason) : t('ai.review.fileHint');
@@ -149,7 +135,7 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
         disabled={disabled && !busy}
         title={title}
         aria-label={title}
-        onClick={() => (setup ? openTaskSettings('review') : busy ? bus?.cancel() : bus?.reviewFile())}
+        onClick={() => (setup ? openTaskSettings('review') : busy ? cancelDiffReview(reviewKey(ctx)) : bus?.reviewFile())}
       >
         {busy ? <Square size={11} /> : <Sparkles size={12} />}
         <span>{t(busy ? 'ai.cancel' : 'ai.review.file')}</span>
@@ -455,11 +441,14 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   const reviewTask = useAi((s) => s.status?.tasks.review);
   const pendingJump = useGitAiHooks((s) => s.pendingJump);
   const key = fileKey(ctx);
+  // The diff's reviews (diffReviews.ts): they outlive this component and
+  // show in every pane of the diff.
+  const rkey = reviewKey(ctx);
+  const state = useDiffReview(rkey);
+  const expanded = state.expanded;
   const lang = locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 
   const [hunks, setHunks] = useState<ReviewHunk[]>([]);
-  const [state, setState] = useState<FileReviewStore>(emptyStore);
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [copiedKey, setCopiedKey] = useState<string>();
   // The hub's cached explanations of this file (undefined: not known), read
   // again after each review and clear (cacheTick).
@@ -467,34 +456,29 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   const [cacheTick, setCacheTick] = useState(0);
   const refreshCacheCount = useCallback(() => setCacheTick((n) => n + 1), []);
 
-  const abortsRef = useRef<Set<AbortController>>(new Set());
   const keyRef = useRef(key);
   keyRef.current = key;
   const hunksRef = useRef<ReviewHunk[]>([]);
   hunksRef.current = hunks;
-  const stateRef = useRef<FileReviewStore>(state);
-  stateRef.current = state;
   // Measured zone heights by hunk key, kept across re-renders and zone re-creation.
   const zoneHeights = useRef(new Map<string, number>());
 
-  const abortAll = useCallback(() => {
-    for (const ac of abortsRef.current) ac.abort();
-    abortsRef.current.clear();
-  }, []);
+  const setExpanded = useCallback(
+    (fn: (prev: ReadonlySet<string>) => ReadonlySet<string>) => updateDiffReview(rkey, (s) => ({ ...s, expanded: fn(s.expanded) })),
+    [rkey],
+  );
 
-  // Reset per-file state & abort in-flight reviews whenever the reused DiffPane switches files/modes.
+  // The pane shows this diff: its reviews are kept while it does.
+  useEffect(() => watchDiffReview(rkey), [rkey]);
+
+  // A reused DiffPane switched files or modes: what this pane holds of the
+  // previous one goes (its reviews go on, diffReviews.ts).
   useEffect(() => {
-    abortAll();
     setHunks([]);
-    setState(emptyStore());
-    setExpanded(new Set());
     setCopiedKey(undefined);
     setCacheCount(undefined);
     zoneHeights.current.clear();
-    return () => {
-      abortAll();
-    };
-  }, [key, abortAll]);
+  }, [key]);
 
   // Extract hunks from the editor's two models (what it shows, unsaved edits
   // included) whenever the diff updates: the same algorithm as batch review.
@@ -511,29 +495,19 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       setHunks(list);
       // Drop any cached/expanded entries whose (hunkId, contentHash) no longer matches current snapshot.
       const valid = new Set(list.map((h) => hunkKey(h.hunkId, h.contentHash)));
-      setState((prev) => {
-        const nextItems: Record<string, ReviewItemResult> = {};
-        let dropped = false;
-        for (const [k, item] of Object.entries(prev.items)) {
-          if (valid.has(k)) nextItems[k] = item;
-          else dropped = true;
-        }
-        return dropped ? { ...prev, items: nextItems } : prev;
-      });
-      setExpanded((prev) => {
-        let changed = false;
-        const next = new Set<string>();
-        for (const k of prev) {
-          if (valid.has(k)) next.add(k);
-          else changed = true;
-        }
-        return changed ? next : prev;
-      });
+      const s = diffReview(rkey);
+      const stale = Object.keys(s.items).some((k) => !valid.has(k)) || [...s.expanded].some((k) => !valid.has(k));
+      if (!stale) return;
+      updateDiffReview(rkey, (prev) => ({
+        ...prev,
+        items: Object.fromEntries(Object.entries(prev.items).filter(([k]) => valid.has(k))),
+        expanded: new Set([...prev.expanded].filter((k) => valid.has(k))),
+      }));
     });
     return () => {
       cancelled = true;
     };
-  }, [ctx.ready, ctx.binary, ctx.tooLarge, ctx.editor, ctx.path, ctx.leftText, ctx.rightText, ctx.diffVersion]);
+  }, [rkey, ctx.ready, ctx.binary, ctx.tooLarge, ctx.editor, ctx.path, ctx.leftText, ctx.rightText, ctx.diffVersion]);
 
   // The hunk set's identity: a diff update that keeps every hunk asks nothing again.
   const hunkSig = useMemo(() => hunks.map((h) => hunkKey(h.hunkId, h.contentHash)).join('\n'), [hunks]);
@@ -567,32 +541,29 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         }
         if (ac.signal.aborted || keyRef.current !== reqKey) return;
         const valid = new Set(hunksRef.current.map((h) => hunkKey(h.hunkId, h.contentHash)));
+        const have = diffReview(rkey).items;
         const hits: Record<string, ReviewItemResult> = {};
-        const openKeys: string[] = [];
         for (const it of allItems) {
           const hk = hunkKey(it.hunkId, it.contentHash);
-          if (it.status === 'cached' && it.summary && valid.has(hk) && !stateRef.current.items[hk]?.summary) {
-            hits[hk] = it;
-            openKeys.push(hk);
-          }
+          if (it.status === 'cached' && it.summary && valid.has(hk) && !have[hk]?.summary) hits[hk] = it;
         }
-        if (openKeys.length > 0) {
-          setState((prev) => ({ ...prev, items: { ...prev.items, ...hits } }));
-          setExpanded((prev) => {
-            const next = new Set(prev);
-            for (const k of openKeys) next.add(k);
-            return next;
-          });
+        if (Object.keys(hits).length > 0) {
+          updateDiffReview(rkey, (prev) => ({
+            ...prev,
+            items: { ...prev.items, ...hits },
+            expanded: new Set([...prev.expanded, ...Object.keys(hits)]),
+          }));
         }
       } catch (e) {
         if (ac.signal.aborted || keyRef.current !== reqKey) return;
         if (e instanceof AiError && (e.code === 'not_configured' || e.code === 'not_implemented' || e.code === 'plugin_disabled')) return;
-        setState((prev) => ({ ...prev, error: aiErrorText(e) }));
+        updateDiffReview(rkey, (prev) => ({ ...prev, error: aiErrorText(e) }));
       }
     })();
     return () => ac.abort();
   }, [
     key,
+    rkey,
     ctx.ready,
     ctx.machine,
     ctx.repo,
@@ -607,7 +578,9 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     reviewTask?.reason,
   ]);
 
-  // The hub's count of this file's cached explanations (every language, model and earlier version).
+  // The hub's count of this file's cached explanations (every language, model
+  // and earlier version), read again when a review wrote some (also one that
+  // ended while the pane was not shown).
   useEffect(() => {
     if (!ctx.ready || ctx.binary || ctx.tooLarge) return;
     const reqKey = key;
@@ -622,7 +595,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         if (!ac.signal.aborted && keyRef.current === reqKey) setCacheCount(undefined);
       });
     return () => ac.abort();
-  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, ctx.machine, ctx.repo, ctx.path, cacheTick]);
+  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, ctx.machine, ctx.repo, ctx.path, cacheTick, state.wrote]);
 
   // Jump to a clicked hunk opened from BatchReview and expand it if cached.
   useEffect(() => {
@@ -645,121 +618,60 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       const hk = hunkKey(targetHunk.hunkId, targetHunk.contentHash);
       setExpanded((prev) => new Set([...prev, hk]));
     }
-  }, [ctx.ready, ctx.editor, ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, hunks, pendingJump]);
+  }, [ctx.ready, ctx.editor, ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, hunks, pendingJump, setExpanded]);
 
+  /** Explains hunks of this diff (diffReviews.ts: it goes on while the pane is away). */
   const runForHunks = useCallback(
-    async (targets: ReviewHunk[], scope: 'hunk' | 'file') => {
-      if (targets.length === 0) return;
-      const reqKey = keyRef.current;
-      const ac = new AbortController();
-      abortsRef.current.add(ac);
-      const keys = targets.map((h) => hunkKey(h.hunkId, h.contentHash));
-      setState((prev) => ({
-        ...prev,
-        fileBusy: prev.fileBusy || scope === 'file',
-        error: undefined,
-        loadingKeys: new Set([...prev.loadingKeys, ...keys]),
-      }));
-      try {
-        const chunks = chunkReviewFiles([{ path: ctx.path, mode: ctx.mode, rev: ctx.rev, rev2: ctx.rev2, hunks: targets }]);
-        let wroteFresh = false;
-        for (const chunk of chunks) {
-          if (ac.signal.aborted || keyRef.current !== reqKey) return;
-          const res = await aiApi.runReview(
-            {
-              machine: ctx.machine,
-              repo: ctx.repo,
-              language: lang,
-              scope,
-              files: chunk,
-            },
-            ac.signal,
-          );
-          if (ac.signal.aborted || keyRef.current !== reqKey) return;
-          const currentValid = new Set(hunksRef.current.map((h) => hunkKey(h.hunkId, h.contentHash)));
-          const updates: Record<string, ReviewItemResult> = {};
-          const openNow: string[] = [];
-          for (const it of res.items) {
-            const hk = hunkKey(it.hunkId, it.contentHash);
-            // Attach strictly to hunks whose (hunkId, contentHash) still matches the active snapshot.
-            if (!currentValid.has(hk)) continue;
-            updates[hk] = it;
-            if (it.summary) openNow.push(hk);
-          }
-          if (Object.keys(updates).length > 0) {
-            setState((prev) => ({ ...prev, items: { ...prev.items, ...updates } }));
-          }
-          if (openNow.length > 0) {
-            setExpanded((prev) => {
-              const next = new Set(prev);
-              for (const k of openNow) next.add(k);
-              return next;
-            });
-          }
-          // A fresh explanation was written to the hub's cache (not a viewer's).
-          if (res.items.some((it) => it.status === 'ok')) wroteFresh = true;
-        }
-        if (wroteFresh) refreshCacheCount();
-      } catch (e) {
-        if (ac.signal.aborted || keyRef.current !== reqKey) return;
-        setState((prev) => ({ ...prev, error: aiErrorText(e) }));
-      } finally {
-        abortsRef.current.delete(ac);
-        if (keyRef.current === reqKey) {
-          setState((prev) => {
-            const nextLoad = new Set(prev.loadingKeys);
-            for (const k of keys) nextLoad.delete(k);
-            return {
-              ...prev,
-              fileBusy: scope === 'file' ? false : prev.fileBusy,
-              loadingKeys: nextLoad,
-            };
-          });
-        }
-      }
-    },
-    [ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, lang, refreshCacheCount],
+    (targets: ReviewHunk[], scope: 'hunk' | 'file') =>
+      startReview(rkey, {
+        machine: ctx.machine,
+        repo: ctx.repo,
+        path: ctx.path,
+        mode: ctx.mode,
+        rev: ctx.rev,
+        rev2: ctx.rev2,
+        language: lang,
+        scope,
+        hunks: targets,
+      }),
+    [rkey, ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, lang],
   );
 
   const clearHunk = useCallback(
     async (hunk: ReviewHunk, regenerate: boolean) => {
       const hk = hunkKey(hunk.hunkId, hunk.contentHash);
-      const reqKey = keyRef.current;
       if (!viewOnly) {
         try {
           await aiApi.clearCache({ scope: 'hunk', machine: ctx.machine, repo: ctx.repo, path: ctx.path, hunkDigest: hunk.contentHash });
           refreshCacheCount();
         } catch (e) {
-          if (keyRef.current === reqKey) setState((prev) => ({ ...prev, error: aiErrorText(e) }));
+          updateDiffReview(rkey, (prev) => ({ ...prev, error: aiErrorText(e) }));
           return;
         }
       }
-      setState((prev) => {
-        const nextItems = { ...prev.items };
-        delete nextItems[hk];
-        return { ...prev, items: nextItems };
+      updateDiffReview(rkey, (prev) => {
+        const items = { ...prev.items };
+        delete items[hk];
+        return { ...prev, items };
       });
       if (regenerate) void runForHunks([hunk], 'hunk');
     },
-    [ctx.machine, ctx.repo, ctx.path, viewOnly, runForHunks, refreshCacheCount],
+    [rkey, ctx.machine, ctx.repo, ctx.path, viewOnly, runForHunks, refreshCacheCount],
   );
 
   const reviewFile = useCallback(() => {
     const eligible = hunksRef.current.filter((h) => !h.tooLarge);
     if (eligible.length === 0) return;
     // Batch-review sends ONLY cache-missed eligible hunks.
-    const missed = eligible.filter((h) => !stateRef.current.items[hunkKey(h.hunkId, h.contentHash)]?.summary);
+    const have = diffReview(rkey).items;
+    const missed = eligible.filter((h) => !have[hunkKey(h.hunkId, h.contentHash)]?.summary);
     if (missed.length === 0) {
       // All hunks are already cached: expand them so the action gives immediate feedback.
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        for (const h of eligible) next.add(hunkKey(h.hunkId, h.contentHash));
-        return next;
-      });
+      setExpanded((prev) => new Set([...prev, ...eligible.map((h) => hunkKey(h.hunkId, h.contentHash))]));
       return;
     }
     void runForHunks(missed, 'file');
-  }, [runForHunks]);
+  }, [rkey, runForHunks, setExpanded]);
 
   const clearFile = useCallback(() => {
     if (viewOnly) return;
@@ -767,20 +679,14 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     void aiApi
       .clearCache({ scope: 'file', machine: ctx.machine, repo: ctx.repo, path: ctx.path })
       .then((res) => {
+        updateDiffReview(rkey, (prev) => ({ ...prev, items: {}, expanded: new Set(), error: undefined }));
         if (keyRef.current !== reqKey) return;
-        setState((prev) => ({ ...prev, items: {}, error: undefined }));
-        setExpanded(new Set());
         setCacheCount(0);
         refreshCacheCount();
         useStore.getState().toast(t('ai.review.cacheCleared', { n: res.removed }));
       })
-      .catch((e) => setState((prev) => ({ ...prev, error: aiErrorText(e) })));
-  }, [ctx.machine, ctx.repo, ctx.path, viewOnly, refreshCacheCount]);
-
-  const cancel = useCallback(() => {
-    abortAll();
-    setState((prev) => ({ ...prev, fileBusy: false, loadingKeys: new Set() }));
-  }, [abortAll]);
+      .catch((e) => updateDiffReview(rkey, (prev) => ({ ...prev, error: aiErrorText(e) })));
+  }, [rkey, ctx.machine, ctx.repo, ctx.path, viewOnly, refreshCacheCount]);
 
   // The file's cached explanations: the hub's count, at least those shown
   // here as stored (until the count is read again after a review).
@@ -795,8 +701,6 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     buses.set(key, {
       reviewFile,
       clearFile,
-      cancel,
-      fileBusy: state.fileBusy,
       cacheCount: shownCacheCount,
       hunkCount: hunks.filter((h) => !h.tooLarge).length,
     });
@@ -805,14 +709,14 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       buses.delete(key);
       notifyBuses();
     };
-  }, [key, reviewFile, clearFile, cancel, state.fileBusy, shownCacheCount, hunks]);
+  }, [key, reviewFile, clearFile, shownCacheCount, hunks]);
 
   const triggerHunkAction = useCallback(
     (h: ReviewHunk) => {
       const hk = hunkKey(h.hunkId, h.contentHash);
-      if (h.tooLarge || stateRef.current.loadingKeys.has(hk)) return;
-      const item = stateRef.current.items[hk];
-      if (item?.summary) {
+      const s = diffReview(rkey);
+      if (h.tooLarge || s.loadingKeys.has(hk)) return;
+      if (s.items[hk]?.summary) {
         setExpanded((prev) => {
           const next = new Set(prev);
           if (next.has(hk)) next.delete(hk);
@@ -823,7 +727,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         void runForHunks([h], 'hunk');
       }
     },
-    [reviewTask?.ready, runForHunks],
+    [rkey, reviewTask?.ready, runForHunks, setExpanded],
   );
 
   // Attach per-hunk gutter glyphs (createDecorationsCollection) and content widget chips.
@@ -1029,7 +933,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
                 type="button"
                 className="icon"
                 aria-label={t('ai.close')}
-                onClick={() => setState((p) => ({ ...p, error: undefined }))}
+                onClick={() => updateDiffReview(rkey, (p) => ({ ...p, error: undefined }))}
               >
                 <X size={12} />
               </button>

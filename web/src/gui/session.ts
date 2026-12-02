@@ -52,6 +52,9 @@ const ENC_VIDEO_KEY = 4;
 const WHEEL_STEP = 50;
 // Browser buttons (0 main, 1 middle, 2 secondary, 3 back, 4 forward) to X.
 const BUTTONS = [1, 2, 3, 8, 9];
+// The lock key that stays local: each key press carries its state instead
+// (bindInput).
+const CAPS_LOCK = 'CapsLock';
 const BACKOFF_MIN_MS = 500;
 
 export class GuiSession {
@@ -480,6 +483,13 @@ export class GuiSession {
     );
     const key = (down: boolean) => (e: KeyboardEvent) => {
       if (!this.control) return;
+      // Caps Lock is not sent as a key: on macOS a short press may only
+      // switch the input source, leaving the lock as it was, and Chrome there
+      // reports the key as a keydown when the lock comes on and a keyup when
+      // it goes off, so a lock toggled on the display drifts from this one.
+      // Each key press carries the lock's state instead, and the machine sets
+      // the display's Lock to it before the key.
+      if (e.code === CAPS_LOCK) return;
       // Keep IME composition events isolated from physical X11 keycodes.
       // Release any key the program was already holding when composition started.
       const composing = down ? this.ime?.shouldIgnoreKeyDown(e) : this.ime?.shouldIgnoreKeyUp(e);
@@ -497,6 +507,7 @@ export class GuiSession {
       e.preventDefault();
       if (down) this.clipboard.recordInput();
       else this.clipboard.recordRelease();
+      const capsLock = e.getModifierState(CAPS_LOCK);
       // Before forwarding Ctrl+V / Shift+Insert, sync local clipboard to X11 CLIPBOARD when available.
       if (down && this.clipboard.canSyncClipboard() && isRemotePasteShortcut(e) && typeof navigator.clipboard?.readText === 'function') {
         if (e.repeat) return;
@@ -509,8 +520,8 @@ export class GuiSession {
           // Clipboard permissions may take longer than the physical modifier is held.
           const modifierHeld = this.pressed.has(`${modifier}Left`) || this.pressed.has(`${modifier}Right`);
           const modifierCode = xKeycode(`${modifier}Left`);
-          if (!modifierHeld) this.input({ cmd: 'key', keycode: modifierCode, down: true });
-          this.input({ cmd: 'key', keycode, down: true });
+          if (!modifierHeld) this.input({ cmd: 'key', keycode: modifierCode, down: true, capsLock });
+          this.input({ cmd: 'key', keycode, down: true, capsLock });
           this.input({ cmd: 'key', keycode, down: false });
           if (!modifierHeld) this.input({ cmd: 'key', keycode: modifierCode, down: false });
         });
@@ -518,7 +529,7 @@ export class GuiSession {
       }
       if (down) this.pressed.add(e.code);
       else this.pressed.delete(e.code);
-      this.input({ cmd: 'key', keycode, down });
+      this.input(down ? { cmd: 'key', keycode, down, capsLock } : { cmd: 'key', keycode, down });
     };
     this.listen(window, 'keydown', key(true));
     this.listen(window, 'keyup', key(false));

@@ -134,6 +134,7 @@ const viewerCommand = z.object({
   button: int.optional(),
   down: z.boolean().optional(),
   keycode: int.optional(),
+  capsLock: z.boolean().optional(),
   dx: int.optional(),
   dy: int.optional(),
   codecs: z.array(z.string()).optional(),
@@ -158,6 +159,7 @@ export function parseViewerCommand(text: string): GUICommand | undefined {
   const c: GUICommand = { cmd: r.data.cmd ?? '', id: r.data.id ?? 0 };
   for (const k of ['seq', 'x', 'y', 'button', 'keycode', 'dx', 'dy'] as const) if (r.data[k] !== undefined) c[k] = r.data[k];
   if (r.data.down !== undefined) c.down = r.data.down;
+  if (r.data.capsLock !== undefined) c.capsLock = r.data.capsLock;
   if (r.data.codecs !== undefined) c.codecs = r.data.codecs;
   if (r.data.text !== undefined) c.text = r.data.text;
   if (r.data.mode !== undefined) c.mode = r.data.mode;

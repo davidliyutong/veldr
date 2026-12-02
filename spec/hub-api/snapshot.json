@@ -1563,6 +1563,7 @@
       ],
       "viewerCommandFields": [
         "button",
+        "capsLock",
         "cmd",
         "codecs",
         "down",

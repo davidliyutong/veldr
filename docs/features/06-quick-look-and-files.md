@@ -6,7 +6,7 @@ Agents on remote machines produce plots, videos and logs whose paths scroll by i
 
 ## Goals / non-goals
 
-Goals: ⌘/Ctrl-click a path or URL in a pane, also one wrapped over rows; preview images, video (with seeking), audio, PDF, text, Markdown and directories; paste or drop files into a pane as paths, uploading them when they are not on its machine; download paths, folders as zip archives; follow transfers in panels.
+Goals: ⌘/Ctrl-click a path or URL in a pane, also one wrapped over rows; preview images, video (with seeking), audio, PDF, text, Markdown (tables that fit the pane, Mermaid diagrams) and directories; paste or drop files into a pane as paths, uploading them when they are not on its machine; download paths, folders as zip archives; follow transfers in panels.
 
 Non-goals: browsing, changing and editing files ([28](28-file-explorer.md), VS Code panes).
 
@@ -20,6 +20,13 @@ Non-goals: browsing, changing and editing files ([28](28-file-explorer.md), VS C
 ### Preview
 
 `web/src/components/PreviewPane.tsx`: a pane of the layout document (`{"preview": {"id", "path"}}`, [22](22-terminal-protocol.md)) that splits, moves and survives reloads like any pane; stepping to a sibling or into a directory changes the document, so every client follows. `GET /api/m/{id}/file` streams through the agent with HTTP ranges and ETags, so a video seeks without downloading everything. A video takes the pane's body from its first frame, its picture inside scaled down as an image's (`MediaView`, `.preview-video`): the element reports 300×150 until the metadata arrive, then the picture's size, and a box that followed those jumped while a slow machine sent the video. Text is highlighted, Markdown rendered (`web/src/markdown`). A file deleted or moved away is struck through and its last content stays.
+
+### Markdown
+
+`web/src/markdown` renders Markdown wherever the UI shows it: this preview, the editor's ([28](28-file-explorer.md)), chats and transcripts ([35](35-agent-native-view.md), [37](37-agent-chats.md)) and the AI assistant's results ([43](43-ai-assistant.md)). Its packages load with the first text shown.
+
+- **Tables** fit the width they have: cells wrap, long words and URLs too, down to a floor per column, a header's longest word and inline code's longest run between its breaks (`codeBreaks`: after the separators of paths and names, between camelCase words, within any longer run); only a table whose columns cannot fit at that floor scrolls sideways.
+- **Mermaid diagrams**: a ```` ```mermaid ```` block is drawn by mermaid (`mermaidRender.ts`, `MermaidBlock.tsx`), chunks of their own loaded with the first diagram (the copy of mermaid the whiteboard's Excalidraw already ships, [51](51-whiteboard.md), so the bundle carries it once). mermaid runs in its strict mode with SVG text labels, and the SVG it makes becomes the `data:` URL of an image, never markup of the page. Its colors are the design tokens of the theme in use ([24](24-design-tokens.md)); a change of theme or accent draws it again. While a chat's message arrives, a block whose fence is still open shows its source and is drawn once the fence closes, not on every token; an edited source is drawn again once it stops changing; results are kept by source and theme, so a block mounted again (the message once complete, a list scrolled back) shows its diagram at once. A button switches between the diagram and its source; the copy button copies the source. A source that does not parse shows as code with a short note (the parser's message in its tooltip), as does one too large to draw, which mermaid never sees.
 
 ### Downloads
 
@@ -43,18 +50,24 @@ Non-goals: browsing, changing and editing files ([28](28-file-explorer.md), VS C
 | `zip`/`tar` on the machine, or an archive in a temporary file | Not installed everywhere; disk and retention, nothing arrives until done. |
 | Zipping or fetching downloads in the page | Holds everything in the page's memory. |
 | Download events to every page | Other pages, viewers' too, would learn names and could cancel. |
+| Mermaid's SVG put into the page | Its `<style>` would apply to the whole page and its links would navigate it; an SVG as an image runs nothing, loads nothing and links nowhere. |
+| mermaid's `sandbox` level | It draws in a `data:` frame, which the UI's CSP (`frame-src 'self'`) refuses. |
+| Drawing a diagram as each token arrives | Work on every token, and a diagram flickering between drafts and errors. |
+| Tables at their content's width, scrolling sideways | A long cell made a line as wide as its text. |
 
 ## Failure modes
 
 - A machine that disconnects mid-download: no end mark, the browser reports a failure.
 - A hub restarted, or a page away too long: running downloads end as `lost`.
 - A pane directory that cannot take an upload: the file goes to the upload directory, with a note.
+- mermaid's chunks cannot load, or a diagram does not parse: its source shows as code with a note; the next block tries again.
+- A Mermaid fence never closed: drawn once the text is whole, without an error note (a text cut short is not the diagram's fault).
 
 ## Security
 
-Rows of [SECURITY.md](../../SECURITY.md): served files carry `nosniff` and a sandboxing CSP, HTML as `text/plain`, so a file cannot run script on the app's origin; the Markdown renderer sanitizes with an allowlist (`web/src/markdown/sanitize.ts`) and turns remote images into links; uploads (at most 4 GiB, refused below `operate`) never replace a file or follow a link; downloads are audited and their events go only to the watching page.
+Rows of [SECURITY.md](../../SECURITY.md): served files carry `nosniff` and a sandboxing CSP, HTML as `text/plain`, so a file cannot run script on the app's origin; the Markdown renderer sanitizes with an allowlist (`web/src/markdown/sanitize.ts`) and turns remote images into links, and draws Mermaid diagrams in mermaid's strict mode as images of their SVG, within bounds of size and edges; uploads (at most 4 GiB, refused below `operate`) never replace a file or follow a link; downloads are audited and their events go only to the watching page.
 
 ## Testing
 
 - `backend/features/files/`: `serve.test.ts`, `names.test.ts`, `transfers.test.ts` (ranges, content types, names, transfers, cancels); `backend/machine/fsops.test.ts` (archives, the end mark).
-- `web/src/__tests__/`: `core.test.ts`, `terminalLinks.test.ts` (detection, where a path opens), `vt.test.ts` (hyperlinks), `previewPane.test.tsx`, `drop.test.ts`, `transfers.test.ts`, `download.test.ts`.
+- `web/src/__tests__/`: `markdown.test.tsx` (the renderer; Mermaid blocks with mermaid mocked: the image, the source button, errors, the size bound, streaming, the theme; tables and inline code wrapping), `core.test.ts`, `terminalLinks.test.ts` (detection, where a path opens), `vt.test.ts` (hyperlinks), `previewPane.test.tsx`, `drop.test.ts`, `transfers.test.ts`, `download.test.ts`.

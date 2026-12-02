@@ -109,6 +109,10 @@ export const settings = defineModule({
         const own: [string, Setting][] = [[`usage.providers.${p}`, bool({ owner: 'backend', default: true, section, group, order })]];
         if (p === 'claude') own.push(['usage.claudeKeychain', bool({ owner: 'backend', default: true, section, group, order: order + 1 })]);
         if (p === 'codex') own.push(['usage.codexHomes', stringList({ owner: 'backend', default: [], section, group, order: order + 1 })]);
+        // agy is not a reader: it renews, and can switch, the sign-in it
+        // shares (machine/antigravity.ts).
+        if (p === 'antigravity')
+          own.push(['usage.antigravityCli', bool({ owner: 'backend', default: false, section, group, order: order + 1 })]);
         if (p === 'kimi') own.push(['usage.kimiRefresh', bool({ owner: 'backend', default: true, section, group, order: order + 1 })]);
         return own;
       }),

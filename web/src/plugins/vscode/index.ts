@@ -5,7 +5,7 @@
 // refuses its routes (backend/features/vscode), so code-server is neither
 // fetched nor started. The layout keeps VS Code panes ({code: …}) whether
 // it is on or off. Controlled by plugins.vscode.enabled (off by default).
-import { actions, current, spotOpen } from '../../actions';
+import { actions, current, placeOpen } from '../../actions';
 import { canGo } from '../../paneHistory';
 import { useStore } from '../../state/store';
 import * as L from '../../term/layout';
@@ -35,8 +35,8 @@ export const vscodePlugin: PluginDef = {
         const c = actions.focusedContext();
         if (!c) return;
         // On a VS Code pane it hides VS Code again, as its own cmd+j hides
-        // its panel: the pane focused before it (Pane Back) is shown.
-        if (codePaneFocused() && canGo(-1, spotOpen)) return actions.goPane(-1);
+        // its panel: what was shown before it (Go Back) is shown again.
+        if (codePaneFocused() && canGo(-1, placeOpen)) return actions.goPane(-1);
         void actions.openCode(c.m, c.cwd);
       },
     },

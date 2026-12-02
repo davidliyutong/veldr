@@ -15,13 +15,17 @@
 //    leads;
 //  - an image (Markdown or HTML <img>) loads only from a raster base64 data
 //    URL, a blob or a file next to the document; a remote one becomes a link;
-//  - formulas go through KaTeX with trust off (terminal/mathRender.ts).
+//  - formulas go through KaTeX with trust off (terminal/mathRender.ts);
+//  - a ```mermaid block is drawn by mermaid in strict mode as an image of its
+//    SVG, never as markup of the page (mermaidRender.ts).
 
 import {
   cloneElement,
   createContext,
   isValidElement,
+  lazy,
   memo,
+  Suspense,
   useContext,
   useEffect,
   useMemo,
@@ -33,15 +37,22 @@ import {
 } from 'react';
 import type ReactMarkdown from 'react-markdown';
 import type { Components, Options } from 'react-markdown';
-import { AlertTriangle, Check, Copy, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
-import { Code } from '../highlight/Code';
-import { languageByAlias } from '../highlight/languages';
+import { AlertTriangle, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
 import { renderMath } from '../terminal/mathRender';
 import { openWebLink } from '../terminal/openLink';
 import { t, type MessageKey } from '../i18n';
 import { imageSource, isSafeResolvedImage, parseImageDimension, relativePath, safeLink, type MarkdownBase } from './links';
+import { CodeBlock } from './CodeBlock';
 import { displayMath } from './math';
 import { ID_PREFIX } from './sanitize';
+import { isOpenFence } from './streaming';
+
+/** The fence info string that names a Mermaid diagram. */
+const MERMAID_INFO = /^mermaid$/i;
+
+/** A Mermaid block, loaded with the first one: its code, and its chunk's list
+ * of mermaid's chunks, stay out of the main bundle. */
+const MermaidBlock = lazy(() => import('./MermaidBlock').then((m) => ({ default: m.MermaidBlock })));
 
 /** Layout and typographic density of rendered Markdown. */
 export type MarkdownVariant = 'document' | 'compact';
@@ -224,43 +235,15 @@ const MathView = memo(function MathView({ tex, display }: { tex: string; display
   );
 });
 
-const CodeBlock = memo(function CodeBlock({ text, info, copyable }: { text: string; info: string; copyable: boolean }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const id = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(id);
-  }, [copied]);
-  const copy = () => {
-    void navigator.clipboard
-      ?.writeText(text)
-      .then(() => setCopied(true))
-      .catch(() => {});
-  };
-  return (
-    <div className="md-code">
-      {(info || copyable) && (
-        <div className="md-code-head">
-          <span className="md-code-lang">{info}</span>
-          {copyable && (
-            <button
-              type="button"
-              className="icon md-code-copy"
-              title={copied ? t('markdown.copied') : t('markdown.copy')}
-              aria-label={t('markdown.copy')}
-              onClick={copy}
-            >
-              {copied ? <Check /> : <Copy />}
-            </button>
-          )}
-        </div>
-      )}
-      <Code text={text} lang={languageByAlias(info)} />
-    </div>
-  );
-});
+type NodeWithPos = { position?: { start?: { offset?: number }; end?: { offset?: number } } };
 
-type NodeWithPos = { position?: { start?: { offset?: number } } };
+/** The Markdown source a node was made of, if the parser said where. */
+function sourceOf(source: string, node: unknown): string | undefined {
+  const pos = (node as NodeWithPos | undefined)?.position;
+  const start = pos?.start?.offset;
+  const end = pos?.end?.offset;
+  return start !== undefined && end !== undefined ? source.slice(start, end) : undefined;
+}
 
 /** Scrolls to the element a `#fragment` link names inside the document. */
 function jumpTo(from: HTMLElement, fragment: string) {
@@ -289,12 +272,18 @@ interface MarkdownContextValue {
   headingAnchors: boolean;
   codeCopy: boolean;
   slugs: SlugTracker;
+  /** The text the renderer parsed, which nodes' positions point into. */
+  source: string;
+  /** Whether the text is still arriving. */
+  live: boolean;
 }
 
 const DEFAULT_CONTEXT: MarkdownContextValue = {
   headingAnchors: true,
   codeCopy: true,
   slugs: { seenOffsets: new Map(), slugCounts: new Map() },
+  source: '',
+  live: false,
 };
 
 const MarkdownContext = createContext<MarkdownContextValue>(DEFAULT_CONTEXT);
@@ -444,21 +433,67 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
   return <span>{alt}</span>;
 }
 
-function MdPre({ node: _node, children }: ComponentProps<'pre'> & { node?: unknown }) {
-  const { codeCopy } = useContext(MarkdownContext);
+function MdPre({ node, children }: ComponentProps<'pre'> & { node?: unknown }) {
+  const { codeCopy, source, live } = useContext(MarkdownContext);
   const child = (Array.isArray(children) ? children[0] : children) as
     ReactElement<{ className?: string; children?: ReactNode }> | undefined;
   const cls = isValidElement(child) ? (child.props.className ?? '') : '';
   const text = textOf(isValidElement(child) ? child.props.children : children).replace(/\n$/, '');
   if (/\blanguage-math\b/.test(cls)) return <MathView tex={text} display />;
-  return <CodeBlock text={text} info={/\blanguage-(\S+)/.exec(cls)?.[1] ?? ''} copyable={codeCopy} />;
+  const info = /\blanguage-(\S+)/.exec(cls)?.[1] ?? '';
+  if (MERMAID_INFO.test(info)) {
+    // A fence still open may be cut short: drawn only once the text is whole
+    // or the fence closes, and its errors are not told.
+    const segment = sourceOf(source, node);
+    const open = segment !== undefined && isOpenFence(segment);
+    return (
+      <Suspense fallback={<CodeBlock text={text} info={info} copyable={codeCopy} />}>
+        <MermaidBlock text={text} info={info} pending={open && live} quiet={open} copyable={codeCopy} />
+      </Suspense>
+    );
+  }
+  return <CodeBlock text={text} info={info} copyable={codeCopy} />;
+}
+
+/** The longest run of inline code without a place to break it. */
+const MAX_CODE_RUN = 16;
+/** Characters inline code may break after: those of paths, URLs and names. */
+const CODE_BREAK_AFTER = /[/\\.,:;=&?#_-]/;
+const LOWER = /\p{Ll}/u;
+const UPPER = /\p{Lu}/u;
+const SPACE = /\s/;
+
+/** Inline code with places to break it (<wbr>) where it reads best broken:
+ * after the separators of paths, URLs and names, between the words of a
+ * camelCase name, and within any longer run. A narrow table cell wraps its
+ * code there rather than between any two letters (markdown.css). The text
+ * (and what is copied of it) is unchanged. */
+function codeBreaks(text: string): ReactNode {
+  const chars = Array.from(text);
+  if (chars.length <= MAX_CODE_RUN) return text;
+  const out: ReactNode[] = [];
+  let run = '';
+  let length = 0;
+  const cut = (key: number) => {
+    out.push(run, <wbr key={key} />);
+    run = '';
+    length = 0;
+  };
+  chars.forEach((c, i) => {
+    if (run && ((UPPER.test(c) && LOWER.test(chars[i - 1])) || length >= MAX_CODE_RUN)) cut(i);
+    run += c;
+    length = SPACE.test(c) ? 0 : length + 1;
+    if (CODE_BREAK_AFTER.test(c) && i < chars.length - 1) cut(-i - 1);
+  });
+  if (run) out.push(run);
+  return out;
 }
 
 function MdCode({ node: _node, className, children }: ComponentProps<'code'> & { node?: unknown }) {
   if (/\blanguage-math\b/.test(className ?? '')) {
     return <MathView tex={textOf(children)} display={/\bmath-display\b/.test(className ?? '')} />;
   }
-  return <code className={className}>{children}</code>;
+  return <code className={className}>{typeof children === 'string' && !className ? codeBreaks(children) : children}</code>;
 }
 
 function MdInput({ node: _node, type, checked }: ComponentProps<'input'> & { node?: unknown }) {
@@ -503,6 +538,7 @@ export interface MarkdownBodyProps {
   mathDelimiters?: boolean;
   hardBreaks?: boolean;
   codeCopy?: boolean;
+  live?: boolean;
 }
 
 export function sameMarkdownBodyProps(a: MarkdownBodyProps, b: MarkdownBodyProps): boolean {
@@ -518,7 +554,8 @@ export function sameMarkdownBodyProps(a: MarkdownBodyProps, b: MarkdownBodyProps
     a.headingAnchors === b.headingAnchors &&
     a.mathDelimiters === b.mathDelimiters &&
     a.hardBreaks === b.hardBreaks &&
-    a.codeCopy === b.codeCopy
+    a.codeCopy === b.codeCopy &&
+    a.live === b.live
   );
 }
 
@@ -573,6 +610,7 @@ export function markdownBody(
     mathDelimiters,
     hardBreaks,
     codeCopy = true,
+    live = false,
   }: MarkdownBodyProps) {
     const showFrontmatter = frontmatter ?? variant !== 'compact';
     const useMathDelimiters = mathDelimiters ?? variant === 'compact';
@@ -585,8 +623,8 @@ export function markdownBody(
     // Reset deduplicated heading slugs whenever body changes without recreating component types.
     const slugs = useMemo<SlugTracker>(() => ({ seenOffsets: new Map(), slugCounts: new Map() }), [body]);
     const ctx = useMemo<MarkdownContextValue>(
-      () => ({ base, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs }),
-      [base?.m, base?.dir, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs],
+      () => ({ base, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, source: body, live }),
+      [base?.m, base?.dir, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, body, live],
     );
     const rendered = useMemo(() => renderCached(body, useHardBreaks), [body, useHardBreaks]);
     return (

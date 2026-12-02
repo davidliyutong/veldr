@@ -300,10 +300,20 @@ export function popupGate(now: () => number = Date.now): () => boolean {
 
 // A page shown in a browser pane is any web page, not the app: camera,
 // microphone, location, notifications, clipboard reads, passkeys and the rest
-// would be granted to it without a prompt, since the app has none, so nothing
-// is granted across any browser profile except a video going full screen.
+// would be granted to it without a prompt, since the app has none, so a
+// browser profile grants only what a browser grants every page without
+// asking: a video going full screen, and writing to the clipboard
+// (`clipboard-sanitized-write`: navigator.clipboard.writeText and write() of
+// plain text, HTML and PNG, which Chromium sanitizes), which every site's
+// Copy button needs. Chromium lets it write only from a focused document, in
+// a cross-origin frame only when its embedder delegates `clipboard-write`.
+// Reading stays refused: `clipboard-read` (readText(), read(), and writes of
+// unsanitized custom formats) and `deprecated-sync-clipboard-read`
+// (execCommand('paste')); the user pastes with the keyboard or the Edit menu.
+export const GUEST_PERMISSIONS: ReadonlySet<string> = new Set(['fullscreen', 'clipboard-sanitized-write']);
+
 export function allowGuestPermission(permission: string): boolean {
-  return permission === 'fullscreen';
+  return GUEST_PERMISSIONS.has(permission);
 }
 
 /** The user agents a browser session may have (WEB_APP_USER_AGENTS of
