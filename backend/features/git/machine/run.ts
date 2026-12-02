@@ -4,8 +4,9 @@
 // can prompt, a process group to kill), with an environment that never
 // points git at another repository, configuration or program and never
 // asks for credentials or an editor. Each run has a timeout after which its
-// process group is killed, and its output is bounded; at most MAX_RUNS run
-// at once on a machine. Reads run no file system monitor and start no
+// process group is killed, and its output is bounded (kept, or passed on as
+// git prints it to a sink that holds git back while it is full); at most
+// MAX_RUNS run at once on a machine. Reads run no file system monitor and start no
 // maintenance.
 //
 // The process is spawned with node:child_process rather than execa: a run
@@ -16,6 +17,7 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { posix } from 'node:path';
+import type { Writable } from 'node:stream';
 import { Fail } from '#shared/lib/fail.ts';
 
 /** How long a run may take, and how long it waits for a free slot. */
@@ -32,9 +34,19 @@ export interface GitTiming {
   /** How long a summaries read may take for all its repositories: those
    * not counted by then fail with timeout (within the hub's READ_MS). */
   summariesMs: number;
+  /** A file's bytes sent on as git prints them (raw): as fast as the hub
+   * takes them, a large file over a slow link. */
+  rawMs: number;
 }
 
-export const GIT_TIMING: GitTiming = { readMs: 15_000, changeMs: 120_000, slotWaitMs: 3000, waitDelayMs: 2000, summariesMs: 20_000 };
+export const GIT_TIMING: GitTiming = {
+  readMs: 15_000,
+  changeMs: 120_000,
+  slotWaitMs: 3000,
+  waitDelayMs: 2000,
+  summariesMs: 20_000,
+  rawMs: 120_000,
+};
 
 /** Bounds what a run of git may print. */
 export const MAX_OUTPUT = 32 << 20;
@@ -55,6 +67,10 @@ export interface Run {
   keep?: boolean;
   /** Exit codes that are not failures (diff's 1). */
   ok?: number[];
+  /** Takes the output as git prints it instead of keeping it (a file's
+   * bytes sent on to the hub, raw): git waits while the sink is full (its
+   * write said false) until it drains. limit bounds what it is given. */
+  sink?: Writable;
 }
 
 /** What a run printed; cut: the output stopped at the run's limit. */
@@ -333,7 +349,12 @@ function spawnGit(
         // gone
       }
     };
-    const onAbort = () => killGroup();
+    const onAbort = () => {
+      killGroup();
+      // Held back by a sink no one reads any more: what git printed is
+      // dropped, so the run ends now.
+      if (rn.sink) child.stdout?.destroy();
+    };
     signal.addEventListener('abort', onAbort, { once: true });
     const settle = () => {
       if (settled || !exit) return;
@@ -354,17 +375,24 @@ function spawnGit(
       if (res.code === 0 || rn.ok?.includes(res.code)) return resolve(res);
       reject(classify(rn.args[0] ?? '', res));
     };
+    const take = (b: Buffer) => {
+      if (!rn.sink) return void out.push(b);
+      if (rn.sink.write(b)) return;
+      // Full: git waits (its pipe fills) until the sink drains.
+      child.stdout!.pause();
+      rn.sink.once('drain', () => child.stdout?.resume());
+    };
     child.stdout!.on('data', (b: Buffer) => {
       if (over) return;
       if (outLen + b.length > limit) {
         // What fits is kept: a run with keep returns the first limit bytes.
-        out.push(b.subarray(0, limit - outLen));
+        take(b.subarray(0, limit - outLen));
         outLen = limit;
         over = true;
         killGroup();
         return;
       }
-      out.push(b);
+      take(b);
       outLen += b.length;
     });
     child.stderr!.on('data', (b: Buffer) => {

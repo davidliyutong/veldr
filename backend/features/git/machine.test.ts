@@ -2,17 +2,18 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
-import { AgentError } from '#kernel/machines/transport/session.ts';
+import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
 import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS } from './machine/read.ts';
 import { MAX_SCAN_DIRS, MAX_SUMMARIES, folderEntries } from './machine/repos.ts';
 import { openRepo } from './machine/repo.ts';
 import { MAX_STATUS } from './machine/check.ts';
 import { runsOf } from './machine/write.ts';
 import { gitRig, hasGit, script, setupEnv, write, type GitRig } from './machine/testing.ts';
-import type { Params, Write } from './protocol.ts';
+import { MAX_RAW, rawFollows, type Params, type Write } from './protocol.ts';
 import vectors from '../../../spec/vectors/git/range-patches.json';
 
 let g: GitRig | undefined;
@@ -572,6 +573,102 @@ describe('the reads', () => {
         text: '',
         size: (8 << 20) + 10,
       });
+    },
+    SLOW,
+  );
+});
+
+describe("a file's bytes (raw)", () => {
+  const sha256 = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+  /** A repository whose d/pic.png is v1 in HEAD (its second commit) and
+   * v2 in the index and the working tree; larger than a stream's window
+   * (git is held back while the hub has not taken them). */
+  const picture = (rig: GitRig) => {
+    const dir = rig.newRepo();
+    const v1 = randomBytes(3 << 20);
+    const v2 = Buffer.concat([v1.subarray(0, 1000), Buffer.from([0, 1, 2])]);
+    write(join(dir, 'd/pic.png'), v1);
+    rig.sh(dir, 'add', '.');
+    rig.sh(dir, 'commit', '-q', '-m', 'pic');
+    write(join(dir, 'd/pic.png'), v2);
+    rig.sh(dir, 'add', '.');
+    return { dir, v1, v2, head: rig.sh(dir, 'rev-parse', 'HEAD') };
+  };
+  /** A raw read's reply and what follows it. */
+  const raw = async (rig: GitRig, p: Params) => {
+    const { result, conn } = await rig.open('raw', p);
+    try {
+      return { result, bytes: rawFollows(result, p.hash) ? await conn.reader.exactly(result.size) : await conn.reader.chunk() };
+    } finally {
+      conn.reader.release();
+      closeStream(conn.stream);
+    }
+  };
+
+  // The index's, HEAD's, a revision's and its parent's, as git has them,
+  // with the blob's id and size; nothing for a file the version does not
+  // have or a directory; the reply only for the blob the caller holds;
+  // never the working tree's (the file route's), a path out of the
+  // repository or an option for a revision. The JSON read of a binary
+  // file has the contents' digest.
+  it('the versions of a file', async () => {
+    g = await gitRig();
+    const { dir, v1, v2, head } = picture(g);
+    const oid = g.sh(dir, 'rev-parse', 'HEAD:d/pic.png');
+    const p = { repo: dir, path: 'd/pic.png' };
+    let r = await raw(g, { ...p, source: 'head' });
+    expect(r.result).toEqual({ exists: true, oid, size: v1.length });
+    expect(r.bytes!.equals(v1)).toBe(true);
+    r = await raw(g, { ...p, source: 'index' });
+    expect([r.result.oid, r.bytes!.equals(v2)]).toEqual([g.sh(dir, 'rev-parse', ':0:d/pic.png'), true]);
+    expect((await raw(g, { ...p, source: head })).bytes!.equals(v1)).toBe(true);
+    expect((await raw(g, { ...p, source: head, parent: 1 })).result).toEqual({ exists: false, size: 0 });
+    r = await raw(g, { ...p, source: 'head', hash: oid });
+    expect([r.result, r.bytes]).toEqual([{ exists: true, oid, size: v1.length }, null]);
+    expect((await raw(g, { repo: dir, path: 'd', source: 'head' })).result).toEqual({ exists: false, size: 0 });
+    expect((await raw(g, { repo: dir, path: 'd/', source: 'head' })).result).toEqual({ exists: false, size: 0 });
+    // An empty file: its reply, nothing after it.
+    write(join(dir, 'empty.bin'), '');
+    g.sh(dir, 'add', 'empty.bin');
+    r = await raw(g, { repo: dir, path: 'empty.bin', source: 'index' });
+    expect([r.result.size, r.bytes!.length]).toEqual([0, 0]);
+    expect(await g.fails('raw', { ...p, source: 'worktree' })).toBe('bad_params');
+    expect(await g.fails('raw', { repo: dir, path: '../x', source: 'head' })).toBe('bad_params');
+    expect(await g.fails('raw', { ...p, source: '--output=/tmp/x' })).toBe('bad_ref');
+
+    const blob = (source: string) => g!.call('blob', { ...p, source });
+    expect(await blob('head')).toMatchObject({ exists: true, binary: true, size: v1.length, digest: sha256(v1) });
+    expect(await blob('index')).toMatchObject({ binary: true, digest: sha256(v2) });
+    expect(await blob('worktree')).toMatchObject({ binary: true, digest: sha256(v2) });
+  });
+
+  // A client that goes away mid-file ends git's run at once: the only
+  // slot is free for the next read.
+  extendedGit('ends with the stream', async () => {
+    g = await gitRig({ maxRuns: 1 });
+    const { dir } = picture(g);
+    const { result, conn } = await g.open('raw', { repo: dir, path: 'd/pic.png', source: 'head' });
+    expect(result.exists).toBe(true);
+    await conn.reader.chunk();
+    conn.reader.release();
+    conn.stream.destroy();
+    const t0 = Date.now();
+    expect((await g.call('status', { repo: dir })).files).toEqual([expect.objectContaining({ path: 'd/pic.png' })]);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  extendedGit(
+    'a file over the limit is too large, its size told, nothing sent',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      writeFileSync(join(dir, 'big.pdf'), Buffer.alloc(MAX_RAW + 1, 'a'));
+      g.sh(dir, 'add', 'big.pdf');
+      const r = await raw(g, { repo: dir, path: 'big.pdf', source: 'index' });
+      expect([r.result, r.bytes]).toEqual([
+        { exists: true, oid: g.sh(dir, 'rev-parse', ':0:big.pdf'), size: MAX_RAW + 1, tooLarge: true },
+        null,
+      ]);
     },
     SLOW,
   );

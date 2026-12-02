@@ -7,13 +7,23 @@
 // acted on and how they ended, git.<action>.done. What the machine
 // answers passes to the page as it is, and so do its failures' codes
 // (not_a_repo, auth_required, conflicts, diverged, git_failed, bad_ref,
-// busy, timeout…).
+// busy, timeout…). raw answers with a file's bytes of the index, HEAD or a
+// revision (the diff pane's previews of images and PDFs), as the file
+// route answers with the working tree's: typed by its name, never sniffed,
+// its ETag its object id. A file of the hub's own state on its host is
+// refused to blob and raw as the file routes refuse it (files/guard.ts).
+import { posix } from 'node:path';
 import { defineFeature } from '#kernel/feature.ts';
-import { Fail } from '#kernel/fail.ts';
+import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
+import { breakableResponse } from '#kernel/http/breakable.ts';
 import type { Ctx } from '#kernel/http/env.ts';
+import { closeStream } from '#kernel/machines/transport/session.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';
-import { BODY_READS, gitProtocol, params, READS, WRITES, type BodyRead, type Params, type Read } from './protocol.ts';
+import { agentBody } from '#features/files/body.ts';
+import { HubFileAction, isLocalHubPathDenied } from '#features/files/guard.ts';
+import { FILE_CSP, contentType } from '#features/files/serve.ts';
+import { BODY_READS, gitProtocol, MAX_RAW, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from './protocol.ts';
 import { settings } from './settings.ts';
 
 /** Bounds a change's JSON (a patch or a commit message with the rest). */
@@ -149,6 +159,11 @@ const answer = (c: Ctx, result: unknown) => {
   return c.json(result as object);
 };
 
+/** A blob's ETag: its object id, which names its contents. */
+export const blobTag = (oid: string): string => `"${oid}"`;
+/** The object id an If-None-Match names (one blobTag). */
+const TAG = /^"([0-9a-f]{40}|[0-9a-f]{64})"$/;
+
 export const gitFeature = (o: GitOptions = {}) =>
   defineFeature({
     id: 'git',
@@ -156,6 +171,26 @@ export const gitFeature = (o: GitOptions = {}) =>
     setup(ctx) {
       const cache = new CoalesceCache<unknown>({ ttlMs: 0, maxEntries: GIT_CACHE_MAX, now: o.now });
       ctx.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
+
+      /** Refuses a file of the hub's own state on its host (its path from
+       * the repository's top level), as the file routes do. */
+      const hubState = (c: Ctx, p: Params) => {
+        if (!p.repo || !p.path) return;
+        const path = posix.join(p.repo, p.path);
+        const m = c.var.machine;
+        if (
+          isLocalHubPathDenied({
+            machine: m,
+            level: c.var.level,
+            action: HubFileAction.Read,
+            paths: [path],
+            settingsPath: ctx.settings.path,
+          })
+        ) {
+          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path });
+          throw forbidden();
+        }
+      };
 
       /** A read, shared with the same read within its TTL. */
       const cached = async (c: Ctx, action: Read | BodyRead, p: Params) => {
@@ -166,7 +201,47 @@ export const gitFeature = (o: GitOptions = {}) =>
         );
         return answer(c, res);
       };
-      for (const action of READS) ctx.machineApi.get(`/${action}`, (c) => cached(c, action, queryParams(new URL(c.req.url).searchParams)));
+      for (const action of READS)
+        ctx.machineApi.get(`/${action}`, (c) => {
+          const p = queryParams(new URL(c.req.url).searchParams);
+          if (action === 'blob') hubState(c, p);
+          return cached(c, action, p);
+        });
+
+      // A file's bytes of the index, HEAD or a revision, at most MAX_RAW
+      // (413 above), not kept: 304 when the client holds that blob.
+      ctx.machineApi.get('/raw', async (c) => {
+        const p = queryParams(new URL(c.req.url).searchParams);
+        hubState(c, p);
+        const known = TAG.exec(c.req.header('If-None-Match') ?? '')?.[1];
+        const signal = c.req.raw.signal;
+        const { result, conn } = await ctx.open(
+          c.var.machine,
+          gitProtocol,
+          'raw',
+          { repo: p.repo, path: p.path, source: p.source, parent: p.parent, ...(known ? { hash: known } : {}) },
+          { signal },
+        );
+        const follows = rawFollows(result, known);
+        if (!follows) {
+          conn.reader.release();
+          closeStream(conn.stream);
+        }
+        if (!result.exists || !result.oid) throw new Fail('not_found', 404, 'the file is not in this version');
+        if (result.tooLarge) throw new Fail('too_large', 413, `the file is larger than ${MAX_RAW} bytes`);
+        const type = contentType(p.path ?? '');
+        const headers = new Headers({
+          ETag: blobTag(result.oid),
+          'Cache-Control': 'no-cache',
+          'Content-Type': type,
+          'X-Content-Type-Options': 'nosniff',
+        });
+        // The browser's PDF viewer refuses sandboxed documents.
+        if (type !== 'application/pdf') headers.set('Content-Security-Policy', FILE_CSP);
+        if (!follows) return new Response(null, { status: 304, headers });
+        headers.set('Content-Length', String(result.size));
+        return breakableResponse(agentBody(conn, { length: result.size }, { request: signal }), { status: 200, headers });
+      });
       for (const action of BODY_READS) ctx.machineApi.post(`/${action}`, async (c) => cached(c, action, changeParams(await changeBody(c))));
 
       for (const action of WRITES)

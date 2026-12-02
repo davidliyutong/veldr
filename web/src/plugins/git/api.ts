@@ -149,6 +149,9 @@ export interface Blob {
   text: string;
   size: number;
   mtime?: number;
+  /** A binary file's contents' SHA-256 (a node of an earlier release says
+   * nothing). */
+  digest?: string;
 }
 
 export interface Branch {
@@ -299,6 +302,14 @@ export const gitApi = {
     get<Shown>(m, 'show', { repo, rev, parent: o.parent, rev2: o.rev2, noFiles: o.noFiles }, o.signal),
   blob: (m: string, repo: string, path: string, source: Source, parent?: number, signal?: AbortSignal) =>
     get<Blob>(m, 'blob', { repo, path, source, parent }, signal),
+  /** The URL of a file's bytes in the index, HEAD or a revision (not the
+   * working tree: the file route), typed by its name, its ETag the blob's
+   * id; the hub refuses one over 64 MiB (413). */
+  rawUrl: (m: string, repo: string, path: string, source: Exclude<Source, 'worktree'>, parent?: number) => {
+    const q = new URLSearchParams({ repo, path, source });
+    if (parent) q.set('parent', String(parent));
+    return `${base(m)}/raw?${q}`;
+  },
   branches: (m: string, repo: string, signal?: AbortSignal) => get<Branch[]>(m, 'branches', { repo }, signal),
   tags: (m: string, repo: string, signal?: AbortSignal) => get<Tag[]>(m, 'tags', { repo }, signal),
   stashes: (m: string, repo: string, signal?: AbortSignal) => get<Stash[]>(m, 'stashes', { repo }, signal),

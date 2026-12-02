@@ -2,14 +2,17 @@
 // records, the parameters that reach a machine (a fake of the machine's
 // plugin op) and what passes back to the page; and its settings.
 import { afterEach, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { write } from '#shared/lib/streamio.ts';
-import { MAX_INLINE, Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { MAX_INLINE, Op, readBody, writeLine, type Header, type Info, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Level } from '#kernel/access/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
-import { auditFields, gitFeature, MAX_BODY, queryParams } from './hub.ts';
-import { BODY_READS, gitProtocol, READ_MS, READS, WRITE_MS, WRITES } from './protocol.ts';
+import { agentDialer, checkGuarded, localSpec, running, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { auditFields, blobTag, gitFeature, MAX_BODY, queryParams } from './hub.ts';
+import { BODY_READS, gitProtocol, MAX_RAW, READ_MS, READS, STREAM_READS, WRITE_MS, WRITES } from './protocol.ts';
 import { settings } from './settings.ts';
 
 const ON = { 'plugins.git.enabled': true };
@@ -17,8 +20,10 @@ const offlineHub = (level: Level = 'admin') =>
   testHub({ features: [gitFeature()], machines: testMachines([sshSpec('x', 'x', 'x', false)]), level, settings: { ...ON } });
 
 const stops: Array<() => Promise<void>> = [];
+const dirs: string[] = [];
 afterEach(async () => {
   for (const s of stops.splice(0)) await s();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 interface Call {
@@ -26,8 +31,13 @@ interface Call {
   params: Record<string, unknown>;
 }
 
-/** A hub whose machine x answers the git actions with reply. */
-async function withMachine(reply: (action: string, params: Record<string, unknown>) => Reply) {
+/** A hub whose machine x (with local, the hub's own machine "local" of
+ * that information) answers the git actions with reply, and a streaming
+ * action's reply with the bytes of bytes after it. */
+async function withMachine(
+  reply: (action: string, params: Record<string, unknown>) => Reply,
+  o: { level?: Level; local?: Info; bytes?: (action: string, params: Record<string, unknown>) => Buffer | undefined } = {},
+) {
   const calls: Call[] = [];
   const serve = async (h: Header, conn: AgentStream) => {
     try {
@@ -41,15 +51,20 @@ async function withMachine(reply: (action: string, params: Record<string, unknow
         await writeLine(conn.stream, { ok: true, plugin_length: body.length });
         await write(conn.stream, body);
       } else await writeLine(conn.stream, rep);
+      const after = o.bytes?.(h.action ?? '', params);
+      if (after) await write(conn.stream, after);
     } finally {
       conn.reader.release();
       closeStream(conn.stream);
     }
   };
-  const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
-  const tc = testHub({ features: [gitFeature()], machines, settings: { ...ON } });
+  const id = o.local ? 'local' : 'x';
+  const machines = o.local
+    ? testMachines([localSpec()], { dial: agentDialer({ serve, info: o.local }) })
+    : testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
+  const tc = testHub({ features: [gitFeature()], machines, settings: { ...ON }, level: o.level });
   stops.push(running(tc.hub));
-  await waitFor('x ready', () => machines.get('x')!.ready);
+  await waitFor(`${id} ready`, () => machines.get(id)!.ready);
   return { tc, calls };
 }
 
@@ -64,10 +79,13 @@ test('routes', async () => {
   const reads = offlineHub('view')
     .hub.http.app.routes.filter((r) => r.method === 'GET' && r.path.startsWith('/api/m/:id/p/git/'))
     .map((r) => r.path.slice('/api/m/:id/p/git/'.length));
-  expect([...new Set(reads)].sort()).toEqual([...READS].sort());
-  expect(new Set([...READS, ...BODY_READS, ...WRITES]).size).toBe(READS.length + BODY_READS.length + WRITES.length);
+  expect([...new Set(reads)].sort()).toEqual([...READS, ...STREAM_READS].sort());
+  expect(new Set([...READS, ...STREAM_READS, ...BODY_READS, ...WRITES]).size).toBe(
+    READS.length + STREAM_READS.length + BODY_READS.length + WRITES.length,
+  );
   // Each is an action of the machine's side, with its time limit.
-  for (const a of [...READS, ...BODY_READS]) expect([a, gitProtocol.actions[a].timeoutMs]).toEqual([a, READ_MS]);
+  for (const a of [...READS, ...STREAM_READS, ...BODY_READS]) expect([a, gitProtocol.actions[a].timeoutMs]).toEqual([a, READ_MS]);
+  expect(gitProtocol.actions.raw.stream).toBe(true);
   for (const a of WRITES) expect([a, gitProtocol.actions[a].timeoutMs]).toEqual([a, WRITE_MS]);
 });
 
@@ -244,6 +262,102 @@ test('through the machine', async () => {
   tc.settings['plugins.git.enabled'] = false;
   res = await tc.request('GET', '/api/m/x/p/git/status?repo=/r');
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([404, 'plugin_disabled']);
+});
+
+// raw answers with a file's bytes of a version, as the file route answers
+// with the working tree's: typed by its name (never HTML, PDFs without the
+// sandbox their viewer refuses), never sniffed, its ETag the blob's id, 304
+// for the blob the client holds (the machine sends nothing then), 404 for a
+// file the version does not have, 413 over MAX_RAW; open to viewers, as
+// every read. The query's parameters reach the machine; a hash only from
+// If-None-Match.
+test('raw', async () => {
+  const oid = 'ab'.repeat(20);
+  const bytes = Buffer.from('%PDF-1.7\n\u0000\u00ffbinary\n%%EOF\n', 'latin1');
+  const big = Buffer.alloc(300 << 10, 7);
+  const { tc, calls } = await withMachine(
+    (_a, p) => {
+      switch (p.path) {
+        case 'gone.png':
+          return { ok: true, plugin: { exists: false, size: 0 } };
+        case 'huge.pdf':
+          return { ok: true, plugin: { exists: true, oid, size: MAX_RAW + 1, tooLarge: true } };
+        case 'big.png':
+          return { ok: true, plugin: { exists: true, oid, size: big.length } };
+      }
+      return { ok: true, plugin: { exists: true, oid, size: bytes.length } };
+    },
+    {
+      level: 'view',
+      bytes: (_a, p) => (p.hash === oid || p.path === 'gone.png' || p.path === 'huge.pdf' ? undefined : p.path === 'big.png' ? big : bytes),
+    },
+  );
+  let res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=d/a.pdf&source=abc1234&parent=1');
+  expect(res.status).toBe(200);
+  expect(Buffer.from(await res.arrayBuffer())).toEqual(bytes);
+  const headers = ['Content-Type', 'Content-Length', 'ETag', 'X-Content-Type-Options', 'Content-Security-Policy'];
+  expect(Object.fromEntries(headers.map((h) => [h, res.headers.get(h)]))).toEqual({
+    'Content-Type': 'application/pdf',
+    'Content-Length': String(bytes.length),
+    ETag: blobTag(oid),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': null,
+  });
+  // Larger than the stream's window: it comes whole.
+  res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=big.png&source=index');
+  expect([res.status, res.headers.get('Content-Type'), Buffer.from(await res.arrayBuffer()).equals(big)]).toEqual([200, 'image/png', true]);
+  // An HTML file is text, sandboxed.
+  res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=x.html&source=head');
+  expect([res.headers.get('Content-Type'), res.headers.get('Content-Security-Policy')?.includes('sandbox')]).toEqual([
+    'text/plain; charset=utf-8',
+    true,
+  ]);
+  await res.arrayBuffer();
+  // The client holds it: 304, nothing follows.
+  res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=a.pdf&source=head', { headers: { 'If-None-Match': blobTag(oid) } });
+  expect([res.status, res.headers.get('ETag'), await res.text()]).toEqual([304, blobTag(oid), '']);
+  // Anything else in If-None-Match, and a hash in the query, are not passed on.
+  res = await tc.request('GET', `/api/m/x/p/git/raw?repo=/r&path=a.pdf&source=head&hash=${oid}`, {
+    headers: { 'If-None-Match': 'W/"1-2"' },
+  });
+  expect(res.status).toBe(200);
+  await res.arrayBuffer();
+  res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=gone.png&source=head');
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([404, 'not_found']);
+  res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=huge.pdf&source=head');
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+  expect(calls.map((c) => c.action)).toEqual(Array(7).fill('raw'));
+  expect(calls[0].params).toEqual({ repo: '/r', path: 'd/a.pdf', source: 'abc1234', parent: 1 });
+  expect(calls[3].params).toEqual({ repo: '/r', path: 'a.pdf', source: 'head', hash: oid });
+  expect(calls[4].params).toEqual({ repo: '/r', path: 'a.pdf', source: 'head' });
+});
+
+// A file of the hub's own state on its host is refused to blob and raw as
+// the file routes refuse it (files/guard.ts): to a viewer anything in the
+// state directory, to everyone its secrets; the machine is not asked.
+test('the hub state on its host', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'git-hub-guard-'));
+  dirs.push(home);
+  const data = join(home, '.hubstate');
+  mkdirSync(data);
+  for (const f of ['settings.json', 'hub-identity.json']) writeFileSync(join(data, f), '{}');
+  const local = { ...TEST_INFO, home, data_dir: data, upload_dir: join(home, 'up') };
+  const reply = (): Reply => ({ ok: true, plugin: { exists: false, text: '', size: 0 } });
+  type Hub = Awaited<ReturnType<typeof withMachine>>['tc'];
+  const read = async (tc: Hub, action: string, path: string) =>
+    (await tc.request('GET', `/api/m/local/p/git/${action}?repo=${encodeURIComponent(home)}&path=${encodeURIComponent(path)}&source=head`))
+      .status;
+  const viewer = await withMachine(reply, { level: 'view', local });
+  for (const action of ['blob', 'raw']) {
+    expect([action, await read(viewer.tc, action, '.hubstate/settings.json')]).toEqual([action, 403]);
+    expect([action, await read(viewer.tc, action, '.hubstate/hub-identity.json')]).toEqual([action, 403]);
+    expect([action, await read(viewer.tc, action, 'proj/a.png')]).toEqual([action, action === 'raw' ? 404 : 200]);
+  }
+  expect(viewer.calls.map((c) => c.params.path)).toEqual(['proj/a.png', 'proj/a.png']);
+  expect(viewer.tc.audit.records().filter((r) => r.event === 'denied.hub_file').length).toBe(4);
+  const admin = await withMachine(reply, { local });
+  expect(await read(admin.tc, 'raw', '.hubstate/hub-identity.json')).toBe(403);
+  expect(await read(admin.tc, 'raw', '.hubstate/settings.json')).toBe(404);
 });
 
 // The results are typed as the agent writes them (lists are lists, never

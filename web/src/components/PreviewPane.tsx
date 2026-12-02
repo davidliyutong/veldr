@@ -22,7 +22,7 @@ import { languageOf } from '../highlight/languages';
 import { isMarkdownPath } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
 import { FileBack, useFollowFile } from './PluginPane';
-import { PdfView } from './PdfView';
+import { PdfView, type PdfViewProps } from './PdfView';
 import { useMedia } from '../lib/mediaCache';
 import { PathBar } from './PathBar';
 import { FileIcon } from '../fileIcons';
@@ -45,12 +45,30 @@ export const isMediaPath = (path: string) => mediaExt.test(path);
  * once when the pane is shown again and read again when their file
  * changes (the pane follows it while shown, PluginDef.followFile); a PDF is
  * drawn by pdf.js (PdfView), which keeps the reader's place when it does.
+ * With src, an image's or PDF's bytes come from that URL instead (a
+ * version of the file in its repository, the Git plugin's diff), which is
+ * not followed; a change of reload (not its first value) verifies them
+ * (the diff read its sides again). pdf passes PdfView's own options on.
  * Video and audio stream from the file's URL, loaded again when it
  * changes. A video's box is the body's from its first frame
  * (.preview-video), its picture inside: the sizes the element reports
  * while a slow machine sends it (300×150, then the picture's) move
  * nothing. */
-export function MediaView({ m, path, shown = true }: { m: string; path: string; shown?: boolean }) {
+export function MediaView({
+  m,
+  path,
+  shown = true,
+  src,
+  reload = 0,
+  pdf,
+}: {
+  m: string;
+  path: string;
+  shown?: boolean;
+  src?: string;
+  reload?: number;
+  pdf?: Pick<PdfViewProps, 'scroll'>;
+}) {
   const [videoError, setVideoError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -58,7 +76,9 @@ export function MediaView({ m, path, shown = true }: { m: string; path: string; 
   const machineStatus = useStore((s) => s.machines[m]?.status);
   const prevMachine = useRef({ m, status: machineStatus });
   const follow = useFollowFile();
-  const media = useMedia(m, path, { shown, reload: reloadKey, follow });
+  // What reload counts from: a pane mounted later reads from the cache.
+  const reloaded = useRef(reload);
+  const media = useMedia(m, path, { shown, reload: reloadKey + reload - reloaded.current, follow: src ? undefined : follow, src });
   const streamed = videoExt.test(path) || audioExt.test(path);
   useEffect(() => setVideoError(false), [path, reloadKey]);
   useEffect(() => {
@@ -86,7 +106,7 @@ export function MediaView({ m, path, shown = true }: { m: string; path: string; 
       seen = v;
     });
   }, [m, path, streamed, shown, follow]);
-  const url = fileUrl(m, path);
+  const url = src ?? fileUrl(m, path);
   const failed = media?.status === 'error' && <div className="error pad">{media.error}</div>;
   return (
     <>
@@ -126,6 +146,7 @@ export function MediaView({ m, path, shown = true }: { m: string; path: string; 
             url={media.status === 'direct' ? url : undefined}
             version={media.version}
             title={path}
+            {...pdf}
           />
         ))}
     </>

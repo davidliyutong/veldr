@@ -10,17 +10,47 @@
 // drawn (or after SWAP_MS): the reader stays where they were and sees no
 // blank pane, as LaTeX Workshop's viewer keeps its place across rebuilds.
 // A version pdf.js cannot read leaves the one shown in place.
+//
+// Views joined by a ScrollLink (the Git diff's two versions of a PDF side by
+// side) scroll together: where one is scrolled to, as a fraction of how far
+// it can go down and across, the others go; one shown later (the other
+// version, inline) starts where the last one was.
 
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Search, X, ZoomIn, ZoomOut, MoveHorizontal } from 'lucide-react';
 import { t } from '../i18n';
 import { isCommandKey } from '../keymap';
 import { documentOptions, loadPdfJs, pdfL10n, type PdfJs } from '../pdf/pdfjs';
+import { PDF_VIEW_CLASS } from '../pdf/scope';
 import { findCount } from './FindBar';
 
 /** How long a new version waits for its page in view to be drawn before it
  * is shown anyway. */
 export const SWAP_MS = 1000;
+
+/** PDF views whose scrolling follows one another's; a view shown later
+ * (the other version, inline) starts where the last one was. */
+export class ScrollLink {
+  private readonly views = new Set<(top: number, left: number) => void>();
+  /** Where a view went last (fractions of its range). */
+  last?: { top: number; left: number };
+
+  /** Joins a view, which go moves when another one scrolls: moved tells
+   * the others where it went (fractions of its range), leave parts it. */
+  join(go: (top: number, left: number) => void): { moved(top: number, left: number): void; leave(): void } {
+    this.views.add(go);
+    return {
+      moved: (top, left) => {
+        this.last = { top, left };
+        for (const v of this.views) if (v !== go) v(top, left);
+      },
+      leave: () => this.views.delete(go),
+    };
+  }
+}
+
+/** Where n is within max, from 0 to 1. */
+const fraction = (n: number, max: number) => (max > 0 ? Math.min(1, n / max) : 0);
 
 type Viewer = InstanceType<PdfJs['viewer']['PDFViewer']>;
 type Bus = InstanceType<PdfJs['viewer']['EventBus']>;
@@ -87,8 +117,19 @@ function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean): Gen {
   return g;
 }
 
-export function PdfView({ blob, url, version, title }: { blob?: Blob; url?: string; version?: string; title: string }) {
+export interface PdfViewProps {
+  blob?: Blob;
+  url?: string;
+  version?: string;
+  title: string;
+  /** The views it scrolls with. */
+  scroll?: ScrollLink;
+}
+
+export function PdfView({ blob, url, version, title, scroll }: PdfViewProps) {
   const host = useRef<HTMLDivElement>(null);
+  const link = useRef(scroll);
+  link.current = scroll;
   const [pdf, setPdf] = useState<PdfJs>();
   const gen = useRef<Gen | undefined>(undefined);
   const [failed, setFailed] = useState(false);
@@ -174,6 +215,10 @@ export function PdfView({ blob, url, version, title }: { blob?: Blob; url?: stri
         if (cancelled) return;
         g.box.scrollTop = place.top;
         g.box.scrollLeft = place.left;
+      } else if (link.current?.last) {
+        const { top, left } = link.current.last;
+        g.box.scrollTop = Math.round(top * (g.box.scrollHeight - g.box.clientHeight));
+        g.box.scrollLeft = Math.round(left * (g.box.scrollWidth - g.box.clientWidth));
       }
       g.box.classList.remove('pdf-next');
       gen.current = g;
@@ -198,6 +243,42 @@ export function PdfView({ blob, url, version, title }: { blob?: Blob; url?: stri
       next?.destroy();
     };
   }, [pdf, blob, url, version]);
+
+  // Scrolling with the linked views: the box shown tells where the reader
+  // went; a place another view told is taken, and the scroll it causes is
+  // not told back.
+  useEffect(() => {
+    const parent = host.current;
+    if (!scroll || !parent) return;
+    let applied: { top: number; left: number } | undefined;
+    const member = scroll.join((top, left) => {
+      const box = gen.current?.box;
+      if (!box) return;
+      const y = Math.round(top * (box.scrollHeight - box.clientHeight));
+      const x = Math.round(left * (box.scrollWidth - box.clientWidth));
+      if (Math.abs(box.scrollTop - y) <= 1 && Math.abs(box.scrollLeft - x) <= 1) return;
+      applied = { top: y, left: x };
+      box.scrollTop = y;
+      box.scrollLeft = x;
+    });
+    const onScroll = (e: Event) => {
+      const box = gen.current?.box;
+      if (!box || e.target !== box) return;
+      const own = !applied || Math.abs(box.scrollTop - applied.top) > 1 || Math.abs(box.scrollLeft - applied.left) > 1;
+      applied = undefined;
+      if (own)
+        member.moved(
+          fraction(box.scrollTop, box.scrollHeight - box.clientHeight),
+          fraction(box.scrollLeft, box.scrollWidth - box.clientWidth),
+        );
+    };
+    // Scrolling does not bubble: caught on its way down to the box.
+    parent.addEventListener('scroll', onScroll, true);
+    return () => {
+      parent.removeEventListener('scroll', onScroll, true);
+      member.leave();
+    };
+  }, [scroll]);
 
   const v = () => gen.current?.viewer;
   const go = (n: number) => {
@@ -240,7 +321,7 @@ export function PdfView({ blob, url, version, title }: { blob?: Blob; url?: stri
 
   return (
     <div
-      className="pdf-view"
+      className={PDF_VIEW_CLASS}
       onKeyDown={(e) => {
         if (isCommandKey(e.nativeEvent, 'find.open') || ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f')) {
           e.preventDefault();

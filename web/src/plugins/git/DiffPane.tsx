@@ -10,7 +10,9 @@
 // toolbar; a change, or the selected part of changes, is staged or
 // unstaged from the toolbar Monaco shows beside it in the diff's gutter,
 // next to its Revert, side by side and inline (as VS Code's Source
-// Control has them).
+// Control has them). A binary file is not compared as text: images and PDFs
+// are shown as each version has them, any other binary file by its sizes
+// (BinaryDiff.tsx); the whole file is staged, unstaged or discarded.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { saveHandlers } from '../saveKey';
@@ -34,7 +36,8 @@ import {
 } from '../monaco';
 import { ConflictError, FilesError, filesApi, errorText as filesError } from '../files/api';
 import { gitApi, errorText, type Blob, type StatusFile } from './api';
-import { baseName, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
+import { baseName, discard, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
+import { BinaryNote, MediaDiff, binaryKind, type SideSpec, type Sides } from './BinaryDiff';
 import { changePatch, lineChangeOf, rangePatch, type Direction, type LineChange, type LineRange, type Side } from './patch';
 import { refresh, runGit, useRepo } from './state';
 import { useGitAiHooks, type GitDiffReviewContext } from './aiHooks';
@@ -114,40 +117,35 @@ export function diffGutterActions(): DiffGutterAction[] {
   return [action('stage', false), action('unstage', false), action('stage', true), action('unstage', true)];
 }
 
-/** Both sides of a diff. */
-export async function loadSides(m: string, d: DiffView, signal?: AbortSignal): Promise<{ left: Blob; right: Blob }> {
+/** Where a diff's sides are read from: the index and the working tree
+ * (nothing left of an untracked file), HEAD and the index, a commit's
+ * parent and the commit, or two commits; the left side by the path it had
+ * before a rename. */
+export function sideSpecs(d: DiffView): { left?: SideSpec; right: SideSpec } {
   const left = d.orig ?? d.path;
   switch (d.mode) {
-    case 'worktree': {
-      const [l, r] = await Promise.all([
-        d.untracked ? EMPTY : gitApi.blob(m, d.repo, d.path, 'index', undefined, signal),
-        gitApi.blob(m, d.repo, d.path, 'worktree', undefined, signal),
-      ]);
-      // A conflicted file has no entry of its own in the index: HEAD's.
-      return { left: l.exists || d.untracked ? l : await gitApi.blob(m, d.repo, d.path, 'head', undefined, signal), right: r };
-    }
-    case 'staged': {
-      const [l, r] = await Promise.all([
-        gitApi.blob(m, d.repo, left, 'head', undefined, signal),
-        gitApi.blob(m, d.repo, d.path, 'index', undefined, signal),
-      ]);
-      return { left: l, right: r };
-    }
-    case 'commit': {
-      const [l, r] = await Promise.all([
-        gitApi.blob(m, d.repo, left, d.rev!, d.parent ?? 1, signal),
-        gitApi.blob(m, d.repo, d.path, d.rev!, undefined, signal),
-      ]);
-      return { left: l, right: r };
-    }
-    default: {
-      const [l, r] = await Promise.all([
-        gitApi.blob(m, d.repo, left, d.rev!, undefined, signal),
-        gitApi.blob(m, d.repo, d.path, d.rev2!, undefined, signal),
-      ]);
-      return { left: l, right: r };
-    }
+    case 'worktree':
+      return { left: d.untracked ? undefined : { path: d.path, source: 'index' }, right: { path: d.path, source: 'worktree' } };
+    case 'staged':
+      return { left: { path: left, source: 'head' }, right: { path: d.path, source: 'index' } };
+    case 'commit':
+      return { left: { path: left, source: d.rev!, parent: d.parent ?? 1 }, right: { path: d.path, source: d.rev! } };
+    default:
+      return { left: { path: left, source: d.rev! }, right: { path: d.path, source: d.rev2! } };
   }
+}
+
+/** Both sides of a diff, with where they were read from. */
+export async function loadSides(m: string, d: DiffView, signal?: AbortSignal): Promise<Sides> {
+  const specs = sideSpecs(d);
+  const read = (s: SideSpec | undefined) => (s ? gitApi.blob(m, d.repo, s.path, s.source, s.parent, signal) : Promise.resolve(EMPTY));
+  const [left, right] = await Promise.all([read(specs.left), read(specs.right)]);
+  if (d.mode === 'worktree' && specs.left && !left.exists) {
+    // A conflicted file has no entry of its own in the index: HEAD's.
+    const head: SideSpec = { path: d.path, source: 'head' };
+    return { left: await read(head), right, leftSpec: head, rightSpec: specs.right };
+  }
+  return { left, right, leftSpec: specs.left, rightSpec: specs.right };
 }
 
 /** What a diff of the working tree or the index follows: the repository's
@@ -168,7 +166,14 @@ export function selectedLines(sels: { startLineNumber: number; endLineNumber: nu
   }));
 }
 
-type Status = { kind: 'loading' } | { kind: 'ready' } | { kind: 'binary' | 'tooLarge' } | { kind: 'error'; message: string };
+/** What the pane shows: the texts in the editor (ready), images or PDFs
+ * (media) or another binary file's sizes (binary), both sides with them. */
+type Status =
+  | { kind: 'loading' }
+  | { kind: 'ready' }
+  | { kind: 'media' | 'binary'; sides: Sides }
+  | { kind: 'tooLarge' }
+  | { kind: 'error'; message: string };
 
 /** What a diff of files that mix line endings (eol.ts) can do, by the
  * setting git.mixedLineEndings: keep saves each line's own ending and
@@ -215,6 +220,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const [dirty, setDirty] = useState(false);
   const [changes, setChanges] = useState(0);
   const [diffVersion, setDiffVersion] = useState(0);
+  // Bumped whenever the sides are read again: the media shown are verified.
+  const [mediaReload, setMediaReload] = useState(0);
   const DiffToolbarAction = useGitAiHooks((s) => s.diffToolbarAction);
   const DiffOverlay = useGitAiHooks((s) => s.diffOverlay);
   // The sides' texts as read (the files' bytes): whether they mix line
@@ -256,7 +263,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       showAbort.current = ac;
       const call = ++shows.current;
       const stale = () => call !== shows.current || keyNow.current !== key || ac.signal.aborted;
-      let s: { left: Blob; right: Blob };
+      let s: Sides;
       try {
         s = await loadSides(m, d, ac.signal);
       } catch (e) {
@@ -264,7 +271,11 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         return;
       }
       if (stale()) return;
-      if (s.left.binary || s.right.binary) return setStatus({ kind: 'binary' });
+      const kind = binaryKind(s);
+      if (kind) {
+        setMediaReload((n) => n + 1);
+        return setStatus({ kind, sides: s });
+      }
       if (s.left.tooLarge || s.right.tooLarge) return setStatus({ kind: 'tooLarge' });
       // Unsaved text keeps the right side it was edited from (its size
       // and modification time): saving it then refuses to overwrite what
@@ -362,6 +373,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       if (kept) savedAt.current = kept.savedAt;
       const original = kept?.original ?? monaco.editor.getModel(uri('l')) ?? monaco.editor.createModel('', undefined, uri('l'));
       const modified = kept?.modified ?? monaco.editor.getModel(uri('r')) ?? monaco.editor.createModel('', undefined, uri('r'));
+      // A model as made holds nothing unsaved: a diff that never shows text
+      // (a binary file, a failed read) is not kept as unsaved edits.
+      if (!kept) savedAt.current = modified.getAlternativeVersionId();
       editor.setModel({ original, modified });
       ed.current = created;
       target = modified.uri.toString();
@@ -463,7 +477,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     seen.current = { key, follows };
     // A new file is shown by the editor's own effect.
     if (!prev || prev.key !== key || prev.follows === undefined || follows === undefined || prev.follows === follows) return;
-    if (status.kind === 'ready') void show(dirty);
+    if (status.kind !== 'loading' && status.kind !== 'error') void show(dirty);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, follows]);
 
@@ -560,9 +574,18 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     if (await runGit(m, d.repo, what, { paths })) await show(dirty);
   };
 
+  /** Discards the working tree's changes of the whole file (a binary
+   * file's, which has no ranges), after asking. */
+  const discardFile = () => {
+    const f = st?.status?.files.find((x) => x.path === d.path);
+    void discard(m, d.repo, [f ?? { path: d.path, x: '.', y: 'M', kind: d.untracked ? 'untracked' : 'changed' }]);
+  };
+
   const go = (dir: 'next' | 'previous') => ed.current?.editor.goToDiff(dir);
   const name = baseName(d.path);
   const canRanges = !viewOnly && status.kind === 'ready' && changes > 0 && rules.ranges;
+  // A binary file: no text, so no changes to go through, fold or stage.
+  const binary = status.kind === 'media' || status.kind === 'binary';
 
   const reviewCtx: GitDiffReviewContext = useMemo(
     () => ({
@@ -575,7 +598,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       rev2: d.rev2,
       orig: d.orig,
       parent: d.parent,
-      binary: status.kind === 'binary',
+      binary,
       tooLarge: status.kind === 'tooLarge',
       ready: status.kind === 'ready',
       inline,
@@ -586,7 +609,24 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       editor: ed.current?.editor,
       diffVersion,
     }),
-    [m, pane, d.repo, d.path, d.mode, d.rev, d.rev2, d.orig, d.parent, status.kind, inline, fold, texts.left, texts.right, diffVersion],
+    [
+      m,
+      pane,
+      d.repo,
+      d.path,
+      d.mode,
+      d.rev,
+      d.rev2,
+      d.orig,
+      d.parent,
+      status.kind,
+      binary,
+      inline,
+      fold,
+      texts.left,
+      texts.right,
+      diffVersion,
+    ],
   );
 
   return (
@@ -610,30 +650,38 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         )}
         <span className="spacer" />
         {DiffToolbarAction && <DiffToolbarAction ctx={reviewCtx} />}
-        <span className="muted small">{t('git.diff.changes', { n: changes })}</span>
-        <button className="icon" title={t('git.diff.previous')} aria-label={t('git.diff.previous')} onClick={() => go('previous')}>
-          <ArrowUp />
-        </button>
-        <button className="icon" title={t('git.diff.next')} aria-label={t('git.diff.next')} onClick={() => go('next')}>
-          <ArrowDown />
-        </button>
-        <button
-          className={`icon${inline ? ' on' : ''}`}
-          title={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
-          aria-label={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
-          onClick={() => setDiffPref('inline', !inline)}
-        >
-          {inline ? <Columns2 /> : <Rows2 />}
-        </button>
-        <button
-          className={`icon${fold ? ' on' : ''}`}
-          title={t('git.diff.fold')}
-          aria-label={t('git.diff.fold')}
-          aria-pressed={fold}
-          onClick={() => setDiffPref('fold', !fold)}
-        >
-          <FoldVertical />
-        </button>
+        {!binary && (
+          <>
+            <span className="muted small">{t('git.diff.changes', { n: changes })}</span>
+            <button className="icon" title={t('git.diff.previous')} aria-label={t('git.diff.previous')} onClick={() => go('previous')}>
+              <ArrowUp />
+            </button>
+            <button className="icon" title={t('git.diff.next')} aria-label={t('git.diff.next')} onClick={() => go('next')}>
+              <ArrowDown />
+            </button>
+          </>
+        )}
+        {status.kind !== 'binary' && (
+          <button
+            className={`icon${inline ? ' on' : ''}`}
+            title={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
+            aria-label={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
+            onClick={() => setDiffPref('inline', !inline)}
+          >
+            {inline ? <Columns2 /> : <Rows2 />}
+          </button>
+        )}
+        {!binary && (
+          <button
+            className={`icon${fold ? ' on' : ''}`}
+            title={t('git.diff.fold')}
+            aria-label={t('git.diff.fold')}
+            aria-pressed={fold}
+            onClick={() => setDiffPref('fold', !fold)}
+          >
+            <FoldVertical />
+          </button>
+        )}
         <button className="icon" title={t('git.diff.reload')} aria-label={t('git.diff.reload')} onClick={() => void show(false)}>
           <RefreshCw />
         </button>
@@ -647,7 +695,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
             <FileText />
           </button>
         )}
-        {editable && (
+        {editable && !binary && (
           <button className="icon" title={t('git.diff.save')} aria-label={t('git.diff.save')} disabled={!dirty} onClick={() => void save()}>
             <Save />
           </button>
@@ -660,21 +708,31 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
               <button className="btn" onClick={() => void wholeFile('stage')}>
                 <Plus /> {t('git.diff.stageFile')}
               </button>
-              <button className="btn" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('stage')}>
-                {t('git.diff.stageRanges')}
-              </button>
-              <button className="btn" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('discard')}>
-                <Undo2 /> {t('git.diff.discardRanges.button')}
-              </button>
+              {binary ? (
+                <button className="btn" onClick={discardFile}>
+                  <Undo2 /> {t('git.diff.discardFile')}
+                </button>
+              ) : (
+                <>
+                  <button className="btn" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('stage')}>
+                    {t('git.diff.stageRanges')}
+                  </button>
+                  <button className="btn" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('discard')}>
+                    <Undo2 /> {t('git.diff.discardRanges.button')}
+                  </button>
+                </>
+              )}
             </>
           ) : (
             <>
               <button className="btn" onClick={() => void wholeFile('unstage')}>
                 <Minus /> {t('git.diff.unstageFile')}
               </button>
-              <button className="btn" disabled={!canRanges} onClick={() => void applyRanges('unstage')}>
-                {t('git.diff.unstageRanges')}
-              </button>
+              {!binary && (
+                <button className="btn" disabled={!canRanges} onClick={() => void applyRanges('unstage')}>
+                  {t('git.diff.unstageRanges')}
+                </button>
+              )}
             </>
           )}
         </div>
@@ -684,7 +742,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           {eolNote(eolMode, name, texts.left, texts.right, d.mode === 'worktree')}
         </div>
       )}
-      {status.kind === 'binary' && <div className="git-note muted">{t('git.diff.binary', { name })}</div>}
+      {status.kind === 'media' && <MediaDiff m={m} repo={d.repo} sides={status.sides} inline={inline} reload={mediaReload} />}
+      {status.kind === 'binary' && <BinaryNote name={name} sides={status.sides} />}
       {status.kind === 'tooLarge' && <div className="git-note muted">{t('git.diff.tooLarge', { name })}</div>}
       {status.kind === 'error' && <div className="git-note error">{status.message}</div>}
       {status.kind === 'loading' && <div className="git-note muted">{t('git.loading')}</div>}

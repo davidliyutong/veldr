@@ -269,6 +269,60 @@ describe('media cache', () => {
   });
 });
 
+// A version of a file in a repository (src, the Git plugin's raw route,
+// whose ETag names the blob): an entry apart from the file's own, read from
+// its URL, its version that ETag, verified (304 keeps it), replaced whole
+// by another version even when it does not look complete (a blob is never
+// half written), and never shown from its URL: one too large fails.
+describe('entries read from a URL of their own', () => {
+  const raw = (path: string) => `/api/m/m/p/git/raw?${new URLSearchParams({ repo: '/r', path, source: 'head' })}`;
+  let blobs: Record<string, { body: Uint8Array; tag: string }>;
+  beforeEach(() => {
+    blobs = {};
+    const fileFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const u = new URL(input, 'http://hub');
+        if (!u.pathname.endsWith('/raw')) return fileFetch(input, init);
+        const inm = (init?.headers as Record<string, string> | undefined)?.['If-None-Match'];
+        const path = u.searchParams.get('path')!;
+        calls.push({ path: `raw:${path}`, ...(inm ? { inm } : {}) });
+        const b = blobs[path];
+        if (!b) return new Response('{"error":"not_found"}', { status: 404 });
+        if (b.body.length > 8) return new Response('{"error":"too_large"}', { status: 413 });
+        if (inm === b.tag) return new Response(null, { status: 304, headers: { ETag: b.tag } });
+        return new Response(b.body.slice(), { headers: { ETag: b.tag } });
+      }),
+    );
+  });
+
+  it('a version kept by its URL, verified by its blob, never shown from its URL', async () => {
+    files['/r/fig.png'] = { body: enc('PNG-w'), mtime: 1 };
+    blobs['fig.png'] = { body: enc('PNG-h'), tag: '"aaa"' };
+    const file = acquire('m', '/r/fig.png', 'image/png');
+    const version = acquire('m', '/r/fig.png', 'image/png', raw('fig.png'));
+    expect(version).not.toBe(file);
+    await refresh(version);
+    expect(version.snap).toMatchObject({ status: 'ready', version: '"aaa"' });
+    expect(new TextDecoder().decode(await version.snap.blob!.arrayBuffer())).toBe('PNG-h');
+    await refresh(version, true);
+    expect(calls).toEqual([{ path: 'raw:fig.png' }, { path: 'raw:fig.png', inm: '"aaa"' }]);
+    expect(version.snap.version).toBe('"aaa"');
+    // Another version, no PNG's end in it: shown all the same.
+    blobs['fig.png'] = { body: enc('PNG-i'), tag: '"bbb"' };
+    await refresh(version, true);
+    expect(version.snap.version).toBe('"bbb"');
+    expect(new TextDecoder().decode(await version.snap.blob!.arrayBuffer())).toBe('PNG-i');
+    // Too large for the hub to send: it fails, its URL is not shown.
+    blobs['big.png'] = { body: enc('PNG-too-large'), tag: '"ccc"' };
+    const big = acquire('m', '/r/big.png', 'image/png', raw('big.png'));
+    await refresh(big);
+    expect(big.snap.status).toBe('error');
+    for (const e of [file, version, big]) release(e);
+  });
+});
+
 describe('complete files', () => {
   it('knows a PDF, PNG, GIF and JPEG cut short', () => {
     expect(looksComplete('application/pdf', PDF('x'))).toBe(true);

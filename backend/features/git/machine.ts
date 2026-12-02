@@ -9,10 +9,27 @@
 // killed, as it is when the hub gives up on the action; at most MAX_RUNS
 // run at once on the machine, another waits briefly and fails with busy.
 // repos searches below a directory without running git; summaries counts
-// the changes of several repositories within summariesMs (machine/repos.ts).
-import { defineMachine, type ActionContext, type Handlers } from '#machine/feature.ts';
-import { READS, WRITES, gitProtocol, type Params, type Read, type Write } from './protocol.ts';
-import { branches, diffStat, log, readBlob, repoInfo, show, stashes, status, tags, watch, type GitState } from './machine/read.ts';
+// the changes of several repositories within summariesMs (machine/repos.ts);
+// raw sends a file's bytes of the index or a revision as git prints them,
+// within rawMs.
+import { untilClosed } from '#machine/dispatch.ts';
+import { defineMachine, type ActionContext, type ActionStream, type Handlers } from '#machine/feature.ts';
+import { READS, WRITES, gitProtocol, rawFollows, type Params, type Read, type Write } from './protocol.ts';
+import {
+  branches,
+  diffStat,
+  log,
+  rawObject,
+  readBlob,
+  repoInfo,
+  sendBlob,
+  show,
+  stashes,
+  status,
+  tags,
+  watch,
+  type GitState,
+} from './machine/read.ts';
 import { openRepo, type GitContext, type Repo } from './machine/repo.ts';
 import { reposBelow, summaries } from './machine/repos.ts';
 import { GIT_TIMING, MAX_RUNS, Slots, execGit, findGit, type GitTiming } from './machine/run.ts';
@@ -53,7 +70,22 @@ export function gitMachine(o: GitMachineOptions = {}) {
       diffStat: (r) => diffStat(r),
       watch: (r) => watch(r.root),
     };
-    const actions: Record<string, (p: Params, ctx: ActionContext) => unknown> = {
+    const actions: Record<string, (p: Params, ctx: ActionContext, s: ActionStream) => unknown> = {
+      // The reply, then the file's bytes as git prints them, held back
+      // while the hub has not taken what it was sent; its runs end with the
+      // action and when the hub closes the stream (its client went away).
+      raw: async (p, ctx, s) => {
+        s.stream.on('error', () => {});
+        const ac = untilClosed(s, ctx.signal);
+        try {
+          const r = await openRepo(contextOf(ctx, ac.signal), p.repo, true);
+          const res = await rawObject(r, p);
+          await s.reply(res);
+          if (rawFollows(res, p.hash)) await sendBlob(r, res.oid!, res.size, s.stream, timing.rawMs);
+        } finally {
+          ac.abort();
+        }
+      },
       repo: (p, ctx) => repoInfo(contextOf(ctx), p.path),
       repos: (p, ctx) => reposBelow(contextOf(ctx), p),
       // Ends with the action or after summariesMs, whichever comes first.

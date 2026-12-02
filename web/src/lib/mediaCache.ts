@@ -31,6 +31,13 @@
 // is evicted, and REVOKE_DELAY_MS after a new copy replaced it (the panes
 // that show it have moved on by then). Video and audio are not cached:
 // they stream with range requests.
+//
+// An entry may also read its bytes from a URL of its own (src): a version
+// of a file in a repository (the Git plugin's raw route, whose ETag names
+// the blob), which the diff pane shows beside the working tree's. It is
+// kept by that URL, never followed, verified as any other (304 keeps it)
+// and taken whole as it comes (a blob is never half written); one the hub
+// refuses as too large is not read from its URL: it fails.
 
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../state/store';
@@ -128,6 +135,8 @@ export interface MediaEntry {
   key: string;
   m: string;
   path: string;
+  /** The URL its bytes come from instead of the file's. */
+  src?: string;
   type: string;
   snap: MediaSnapshot;
   etag?: string;
@@ -148,7 +157,7 @@ export interface MediaEntry {
 const entries = new Map<string, MediaEntry>();
 let total = 0;
 
-const keyOf = (m: string, path: string) => `${m}\n${path}`;
+const keyOf = (m: string, path: string, src?: string) => (src ? `${m}\n\0${src}` : `${m}\n${path}`);
 const versionKey = (v: { size: number; mtime: number }) => `${v.size}-${v.mtime}`;
 
 function set(e: MediaEntry, snap: MediaSnapshot) {
@@ -179,12 +188,26 @@ function trim() {
   }
 }
 
-/** The entry of path of machine m, taken by a pane until release. */
-export function acquire(m: string, path: string, type: string): MediaEntry {
-  const k = keyOf(m, path);
+/** The entry of path of machine m (read from src when given), taken by a
+ * pane until release. */
+export function acquire(m: string, path: string, type: string, src?: string): MediaEntry {
+  const k = keyOf(m, path, src);
   let e = entries.get(k);
   if (e) entries.delete(k);
-  else e = { key: k, m, path, type, snap: { status: 'loading' }, bytes: 0, verifiedAt: 0, users: 0, asked: 0, listeners: new Set() };
+  else
+    e = {
+      key: k,
+      m,
+      path,
+      ...(src ? { src } : {}),
+      type,
+      snap: { status: 'loading' },
+      bytes: 0,
+      verifiedAt: 0,
+      users: 0,
+      asked: 0,
+      listeners: new Set(),
+    };
   // Most recently shown last.
   entries.set(k, e);
   e.users++;
@@ -227,7 +250,7 @@ async function read(e: MediaEntry): Promise<void> {
   if (held && e.etag) headers['If-None-Match'] = e.etag;
   let r: Response;
   try {
-    r = await request(`${fileUrl(e.m, e.path)}&max_size=${mediaLimits.file}`, { cache: 'no-store', headers });
+    r = await request(e.src ?? `${fileUrl(e.m, e.path)}&max_size=${mediaLimits.file}`, { cache: 'no-store', headers });
   } catch (err) {
     if (!held && !e.dead) set(e, { status: 'error', error: t('preview.readFailed', { error: errorText(err) }) });
     return;
@@ -248,7 +271,7 @@ async function read(e: MediaEntry): Promise<void> {
     const v = versionOf(r.headers.get('ETag'));
     set(e, { status: 'direct', version: v ? versionKey(v) : (e.want ?? e.snap.version) });
   };
-  if (r.status === 413) return direct();
+  if (r.status === 413 && !e.src) return direct();
   if (!r.ok) {
     void r.body?.cancel().catch(() => {});
     // A copy shown stays (a file a build removes and writes again, a
@@ -256,7 +279,7 @@ async function read(e: MediaEntry): Promise<void> {
     if (!held) set(e, { status: 'error', error: t('preview.readFailed', { error: errorText(plainFailure(r)) }) });
     return;
   }
-  if (Number(r.headers.get('Content-Length') ?? 0) > mediaLimits.file) return direct();
+  if (Number(r.headers.get('Content-Length') ?? 0) > mediaLimits.file && !e.src) return direct();
   const etag = r.headers.get('ETag') ?? undefined;
   const v = versionOf(etag ?? null);
   let body: Uint8Array;
@@ -267,9 +290,10 @@ async function read(e: MediaEntry): Promise<void> {
     return;
   }
   if (e.dead) return;
-  if (body.byteLength > mediaLimits.file) return direct();
-  const version = v ? versionKey(v) : `0-${Date.now()}`;
-  if (held && !looksComplete(e.type, body)) {
+  if (body.byteLength > mediaLimits.file && !e.src) return direct();
+  // A blob's ETag names its version.
+  const version = v ? versionKey(v) : (etag ?? `0-${Date.now()}`);
+  if (held && !e.src && !looksComplete(e.type, body)) {
     // A build still writing it: the copy shown stays, and this version is
     // read again a few times.
     const inc = e.incomplete?.version === version ? e.incomplete : { version, count: 0 };
@@ -347,14 +371,19 @@ export function resetMediaCache() {
 
 type Follow = (m: string, path: string, listener: (s: { exists: boolean; size: number; mtime: number }) => void) => () => void;
 
-/** What a pane shows of image or PDF path of machine m: read once, then
- * from the cache, verified when shown (and when reload changes), and
- * read again when follow says it changed. undefined for a type the cache
- * does not keep. A React hook. */
-export function useMedia(m: string, path: string, o: { shown: boolean; reload: number; follow?: Follow }): MediaSnapshot | undefined {
+/** What a pane shows of image or PDF path of machine m (read from src
+ * when given): read once, then from the cache, verified when shown (and
+ * when reload changes), and read again when follow says it changed.
+ * undefined for a type the cache does not keep. A React hook. */
+export function useMedia(
+  m: string,
+  path: string,
+  o: { shown: boolean; reload: number; follow?: Follow; src?: string },
+): MediaSnapshot | undefined {
   const type = mediaType(path);
+  const { src } = o;
   const [snap, setSnap] = useState<MediaSnapshot | undefined>(() =>
-    type ? (entries.get(keyOf(m, path))?.snap ?? { status: 'loading' }) : undefined,
+    type ? (entries.get(keyOf(m, path, src))?.snap ?? { status: 'loading' }) : undefined,
   );
   const entry = useRef<MediaEntry | undefined>(undefined);
   useEffect(() => {
@@ -362,7 +391,7 @@ export function useMedia(m: string, path: string, o: { shown: boolean; reload: n
       setSnap(undefined);
       return;
     }
-    const e = acquire(m, path, type);
+    const e = acquire(m, path, type, src);
     entry.current = e;
     setSnap(e.snap);
     const off = subscribe(e, () => setSnap(e.snap));
@@ -371,17 +400,17 @@ export function useMedia(m: string, path: string, o: { shown: boolean; reload: n
       if (entry.current === e) entry.current = undefined;
       release(e);
     };
-  }, [m, path, type]);
+  }, [m, path, type, src]);
   // Shown (again), or asked to load again: verified.
   useEffect(() => {
     const e = entry.current;
     if (e && o.shown) void refresh(e, o.reload > 0);
-  }, [m, path, type, o.shown, o.reload]);
+  }, [m, path, type, src, o.shown, o.reload]);
   const { follow, shown } = o;
   useEffect(() => {
     const e = entry.current;
-    if (!e || !shown || !follow) return;
+    if (!e || !shown || !follow || src) return;
     return follow(m, path, (s) => noteState(e, s));
-  }, [m, path, type, shown, follow]);
+  }, [m, path, type, src, shown, follow]);
   return snap;
 }

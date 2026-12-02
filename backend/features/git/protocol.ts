@@ -42,7 +42,8 @@ export const params = z.object({
   parent: int,
   /** show: return only the commit's metadata, without its changed files. */
   noFiles: flag,
-  /** A blob's side: worktree, index, head or a revision. */
+  /** A blob's side: worktree, index, head or a revision (raw: not the
+   * working tree's, which the file route serves). */
   source: str,
   /** The log's page, branches (all when empty) and remote branches. */
   skip: int,
@@ -69,7 +70,9 @@ export const params = z.object({
   onto: str,
   op: str,
   mode: str,
-  // stashes: the entry's index and the commit stash@{index} must name
+  // stashes: the entry's index and the commit stash@{index} must name;
+  // raw: the object id of the version the caller holds (nothing follows
+  // the reply when it is the file's)
   index: int,
   hash: str,
   includeUntracked: flag,
@@ -199,7 +202,28 @@ export const blobResult = z.looseObject({
   text: z.string(),
   size: z.number(),
   mtime: int,
+  /** A binary file's contents' SHA-256 (hex): the diff pane says whether
+   * they changed (nodes of earlier releases leave it out). */
+  digest: str,
 });
+
+/** Bounds a file's bytes raw sends: the largest file the UI's media cache
+ * keeps (web/src/lib/mediaCache.ts MAX_MEDIA_FILE_BYTES). */
+export const MAX_RAW = 64 << 20;
+
+/** A file of the index, HEAD or a revision whose bytes raw sends: its
+ * object id and size; tooLarge over MAX_RAW. */
+export const rawResult = z.looseObject({
+  exists: z.boolean(),
+  oid: str,
+  size: z.number(),
+  tooLarge: flag,
+});
+export type RawResult = z.output<typeof rawResult>;
+
+/** Whether raw's bytes follow its reply: the file is there, within
+ * MAX_RAW, and not the version the caller holds (hash, its object id). */
+export const rawFollows = (r: RawResult, hash?: string): boolean => r.exists && !r.tooLarge && !!r.oid && r.oid !== hash;
 
 const branch = z.looseObject({
   name: z.string(),
@@ -255,6 +279,9 @@ export const WRITES = [
   'pull',
   'push',
 ] as const;
+/** The reads whose bytes follow their reply on the stream (raw), each a
+ * GET of its own that the hub does not keep. */
+export const STREAM_READS = ['raw'] as const;
 export type Read = (typeof READS)[number];
 export type BodyRead = (typeof BODY_READS)[number];
 export type Write = (typeof WRITES)[number];
@@ -282,5 +309,11 @@ export const gitProtocol = defineProtocol('git', {
   /** The changes of several repositories counted, each with a status that
    * leaves out what git ignores (the explorer's collapsed repositories). */
   summaries: read(list(summary)),
+  /** A file's bytes in the index, HEAD or a revision (the diff pane's
+   * previews of images and PDFs; the working tree's go through the file
+   * route): the reply (rawResult), then, when rawFollows, exactly size
+   * bytes, as git prints them. A node of an earlier release refuses it
+   * (bad_params "unknown action"). Streams. */
+  raw: { params, result: rawResult, stream: true, timeoutMs: READ_MS },
   ...(Object.fromEntries(WRITES.map((w) => [w, write])) as Record<Write, typeof write>),
 });

@@ -5,6 +5,7 @@ import { defineConfig, type Plugin } from 'vite';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import babel from '@rolldown/plugin-babel';
 import { APP_NAME } from './src/brand';
+import { scopePdfViewerCss } from './src/pdf/scope';
 import { EXCALIDRAW_ASSET_PATH } from './src/plugins/whiteboard/excalidrawAssets';
 import {
   localeOf,
@@ -259,6 +260,25 @@ function katexWoff2(): Plugin {
   };
 }
 
+// pdf.js's stylesheet, scoped to the PDF view (src/pdf/scope.ts): as it is
+// written it also styles the app's own classes (the left sidebar took the
+// look of pdf.js's sidebar) and the page's root. A version the scoping
+// cannot take fails the build here, not in the window.
+function pdfjsScopedCss(): Plugin {
+  return {
+    name: 'pdfjs-scoped-css',
+    enforce: 'pre',
+    transform(code, id) {
+      const [path, query = ''] = id.split('?');
+      // The stylesheet itself, not a module of its text or URL.
+      if (!/[\\/]pdfjs-dist[\\/]web[\\/]pdf_viewer\.css$/.test(path) || /(^|&)(raw|url)\b/.test(query)) return null;
+      const scoped = scopePdfViewerCss(code);
+      if (scoped === undefined) this.error(`${id}: pdf.js's stylesheet has a rule src/pdf/scope.ts cannot scope to the PDF view`);
+      return { code: scoped, map: null };
+    },
+  };
+}
+
 // Chunks made only of packages' code are shipped without source maps:
 // Monaco (src/plugins/monaco.ts), the code grammars and their highlighter
 // (src/highlight; a grammar is data), KaTeX. Their maps would be most of
@@ -353,6 +373,7 @@ export default defineConfig({
     excalidrawAssets(),
     excalidrawPatches(),
     pdfjsAssets(),
+    pdfjsScopedCss(),
     katexWoff2(),
     monacoWithoutMaps(),
     preloadWasm(),

@@ -10,10 +10,12 @@ import { constants } from 'node:fs';
 import { lstat, open, readlink, realpath, stat } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { posix } from 'node:path';
+import type { Writable } from 'node:stream';
 import { Fail } from '#shared/lib/fail.ts';
 import { DirNames, folders } from '#machine/sys/dirnames.ts';
 import { MAX_IGNORED, MAX_STATUS, badParams, cleanPath, remoteURLs } from './check.ts';
 import { MAX_OUTPUT } from './run.ts';
+import { MAX_RAW, type RawResult } from '../protocol.ts';
 import { Repo, gitDirs, progress, readSmall, text, type GitContext } from './repo.ts';
 import { MAX_SCAN_DIRS, SKIPPED_DIRS, folderEntries } from './repos.ts';
 
@@ -679,30 +681,32 @@ interface BlobParams {
   parent?: number;
 }
 
-const blob = (v: Obj): Obj => omitEmpty<Obj>({ exists: false, text: '', size: 0, ...v }, ['binary', 'tooLarge', 'mtime']);
+const blob = (v: Obj): Obj => omitEmpty<Obj>({ exists: false, text: '', size: 0, ...v }, ['binary', 'tooLarge', 'mtime', 'digest']);
+
+/** The name git reads the file rel of the index (stage 0), HEAD (no
+ * source) or a revision (with parent: its parent's) by. */
+async function objectName(r: Repo, rel: string, p: BlobParams): Promise<string> {
+  switch (p.source ?? '') {
+    case 'index':
+      return `:0:${rel}`;
+    case 'head':
+    case '':
+      return `HEAD:${rel}`;
+    default: {
+      let rev = await r.rev(p.source);
+      if ((p.parent ?? 0) > 0) rev += `^${p.parent}`;
+      return `${rev}:${rel}`;
+    }
+  }
+}
 
 /** A file's contents in the working tree, the index or a commit. */
 export async function readBlob(r: Repo, p: BlobParams): Promise<Obj> {
   const rel = cleanPath(p.path ?? '');
   // A directory (an untracked repository inside this one).
   if (rel.endsWith('/')) return blob({});
-  let obj: string;
-  switch (p.source ?? '') {
-    case 'worktree':
-      return await worktreeBlob(r.root, rel);
-    case 'index':
-      obj = `:0:${rel}`;
-      break;
-    case 'head':
-    case '':
-      obj = `HEAD:${rel}`;
-      break;
-    default: {
-      let rev = await r.rev(p.source);
-      if ((p.parent ?? 0) > 0) rev += `^${p.parent}`;
-      obj = `${rev}:${rel}`;
-    }
-  }
+  if (p.source === 'worktree') return await worktreeBlob(r.root, rel);
+  const obj = await objectName(r, rel, p);
   let res = await r.git({ args: ['cat-file', '-s', obj], ok: [128] });
   if (res.code !== 0) return blob({});
   const size = int(text(res.out).trim());
@@ -778,10 +782,41 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
 }
 
 /** A blob of b: text unless it has a NUL in its first 8000 bytes or is not
- * UTF-8. */
+ * UTF-8; a binary one with its digest. */
 function blobOf(b: Buffer, size: number, mtime: number): Obj {
-  if (b.subarray(0, 8000).includes(0) || !isUtf8(b)) return blob({ exists: true, binary: true, size, mtime });
+  if (b.subarray(0, 8000).includes(0) || !isUtf8(b))
+    return blob({ exists: true, binary: true, size, mtime, digest: createHash('sha256').update(b).digest('hex') });
   return blob({ exists: true, text: text(b), size, mtime });
+}
+
+// ---- raw ----
+
+const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+/** The blob raw sends of a file of the index, HEAD or a revision: its
+ * object id and size, tooLarge over MAX_RAW; not there for a directory, a
+ * submodule's commit or a path the version does not have. */
+export async function rawObject(r: Repo, p: BlobParams): Promise<RawResult> {
+  const rel = cleanPath(p.path ?? '');
+  if (p.source === 'worktree') throw badParams('raw reads the index, HEAD or a revision: the working tree is the file route');
+  const none = { exists: false, size: 0 };
+  if (rel.endsWith('/')) return none;
+  const obj = await objectName(r, rel, p);
+  let res = await r.git({ args: ['rev-parse', '--verify', '--quiet', obj], ok: [1, 128] });
+  const oid = text(res.out).trim();
+  if (res.code !== 0 || !OID.test(oid)) return none;
+  // The id read from stdin: it is hex, unlike a path, which may hold a newline.
+  res = await r.git({ args: ['cat-file', '--batch-check'], stdin: `${oid}\n` });
+  const [id, type, n] = text(res.out).trim().split(' ');
+  if (id !== oid || type !== 'blob') return none;
+  const size = int(n);
+  return size > MAX_RAW ? { exists: true, oid, size, tooLarge: true } : { exists: true, oid, size };
+}
+
+/** Sends the bytes of blob oid (size bytes) to sink as git prints them,
+ * within timeoutMs. */
+export async function sendBlob(r: Repo, oid: string, size: number, sink: Writable, timeoutMs: number): Promise<void> {
+  await r.git({ args: ['cat-file', 'blob', oid], limit: size, sink, timeoutMs });
 }
 
 // ---- refs ----

@@ -192,6 +192,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/m/:id/p/git/log', 'backend'),
   r('GET', '/api/m/:id/p/git/show', 'backend'),
   r('GET', '/api/m/:id/p/git/blob', 'backend'),
+  r('GET', '/api/m/:id/p/git/raw', 'backend'),
   r('GET', '/api/m/:id/p/git/branches', 'backend'),
   r('GET', '/api/m/:id/p/git/tags', 'backend'),
   r('GET', '/api/m/:id/p/git/stashes', 'backend'),

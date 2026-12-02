@@ -13,6 +13,8 @@
 // - Rich Conversation rendering with clean image placeholder blocks (no <img>)
 // - The pull pill and the bottom handle riding the curtain's edge, one of them
 //   always there; Switch Agent Preview Layout (agents.preview.cycle)
+// - The curtain and its pill stacked in the terminal host, under the app's
+//   overlays and other panes' menus
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1365,5 +1367,32 @@ describe('createTranscriptSource polling, backoff, terminal error stop, and disp
     expect(earlierSignal?.aborted).toBe(true);
     resolveEarlier({ tails: [{ kind: 'claude', session: S1, first: 0, next: 100, events: [] }] });
     expect(await pending).toBe(false);
+  });
+});
+
+// Node's file system, without its types in the browser project; the tests
+// run in the web UI's directory.
+const fsModule = 'node:fs';
+const { readFileSync } = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string, enc: 'utf8'): string };
+
+/** The declarations of a stylesheet's top-level rule for a selector. */
+function ruleBody(file: string, selector: string): string | undefined {
+  const text = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\})\\s*${esc}\\s*\\{([^{}]*)\\}`).exec(text)?.[1];
+}
+
+describe("the curtain and its pull pill in the page's stacking order", () => {
+  it("stay in the terminal host's stacking context, under the app's overlays and other panes' menus", () => {
+    // The layer goes over the terminal's own layers by a z-index…
+    expect(ruleBody('src/components/terminalPreview/terminalPreview.css', '.tp-layer')).toMatch(/z-index:\s*\d+/);
+    // …which a pane does not keep its own: it has style containment only,
+    // no stacking context (Monaco's fixed widgets go by the window)…
+    expect(ruleBody('src/styles/workspace.css', '.pane')).toMatch(/contain:\s*style;/);
+    // …so the terminal's host is the stacking context that does. Without it
+    // the pill was drawn over the page's overlays below its z-index: a GUI
+    // pane's menu, a browser pane's popover, the split handles, the
+    // sidebar's switcher and resizer.
+    expect(ruleBody('src/styles/workspace.css', '.term-host')).toMatch(/isolation:\s*isolate;/);
   });
 });
