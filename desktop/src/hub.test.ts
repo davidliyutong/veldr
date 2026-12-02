@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
@@ -17,12 +20,14 @@ import { muxChild } from '../../backend/hosts/desktop/mux';
 import { APP_SLUG } from '../../web/src/brand';
 import {
   channelHead,
+  ENV_PREFIX,
   HubHost,
   hubEnv,
   hubInstance,
   DesktopError,
   isChannelId,
   nodeInstance,
+  resolveRtcBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -515,4 +520,159 @@ test('HubHost.restart cancels a pending crash-backoff retry without forking a du
   assert.deepEqual(await (await host.fetch('/id')).json(), { id: 2 });
 
   await host.stop();
+});
+
+test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority across platforms and degrades gracefully', () => {
+  const rtcEnvKey = `${ENV_PREFIX}RTC_BIN`;
+  const envPath = `/custom/${APP_SLUG}-rtc`;
+  const macHubBin = `/Applications/App.app/Contents/Helpers/${APP_SLUG}`;
+  const macSibling = `/Applications/App.app/Contents/Helpers/${APP_SLUG}-rtc`;
+  const devPath = `/repo/dist/webrtc/${APP_SLUG}-rtc`;
+
+  // 1. Explicit env var wins when present and existing.
+  assert.equal(
+    resolveRtcBin({
+      env: { [rtcEnvKey]: `  ${envPath}  ` },
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      exists: (p) => p === envPath || p === macSibling || p === devPath,
+    }),
+    envPath,
+  );
+
+  // 2. Missing or blank env var falls through to bundled sibling next to hub executable.
+  assert.equal(
+    resolveRtcBin({
+      env: { [rtcEnvKey]: '/missing/rtc' },
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      exists: (p) => p === macSibling || p === devPath,
+    }),
+    macSibling,
+  );
+  assert.equal(
+    resolveRtcBin({
+      env: { [rtcEnvKey]: '   ' },
+      hubBin: `/opt/app/resources/bin/${APP_SLUG}`,
+      repoRoot: '/repo',
+      isPackaged: true,
+      platform: 'linux',
+      exists: (p) => p === `/opt/app/resources/bin/${APP_SLUG}-rtc`,
+    }),
+    `/opt/app/resources/bin/${APP_SLUG}-rtc`,
+  );
+
+  // 3. Windows uses .exe extension and win32 path semantics.
+  const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${APP_SLUG}.exe`;
+  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${APP_SLUG}-rtc.exe`;
+  const winDev = `C:\\repo\\dist\\webrtc\\${APP_SLUG}-rtc.exe`;
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: winHubBin,
+      repoRoot: 'C:\\repo',
+      isPackaged: true,
+      platform: 'win32',
+      exists: (p) => p === winSibling,
+    }),
+    winSibling,
+  );
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: winHubBin,
+      repoRoot: 'C:\\repo',
+      isPackaged: false,
+      platform: 'win32',
+      exists: (p) => p === winDev,
+    }),
+    winDev,
+  );
+
+  // 4. Dev fallback is used when unpackaged, but skipped when packaged.
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      exists: (p) => p === devPath,
+    }),
+    devPath,
+  );
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: true,
+      platform: 'darwin',
+      exists: (p) => p === devPath,
+    }),
+    undefined,
+  );
+
+  // 5. Returns undefined cleanly when absent everywhere.
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      exists: () => false,
+    }),
+    undefined,
+  );
+});
+
+test('resolveRtcBin checks real regular files on disk and HubHost forwards optional rtcBin in HubStart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-rtc-bin-'));
+  try {
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const binName = `${APP_SLUG}-rtc${ext}`;
+    const webrtcDir = join(dir, 'dist', 'webrtc');
+    mkdirSync(webrtcDir, { recursive: true });
+    // A directory at the candidate path must not be mistaken for a binary.
+    const fakeDirAsEnv = join(dir, 'not-a-file');
+    mkdirSync(fakeDirAsEnv);
+    assert.equal(
+      resolveRtcBin({
+        env: { [`${ENV_PREFIX}RTC_BIN`]: fakeDirAsEnv },
+        repoRoot: dir,
+        isPackaged: false,
+      }),
+      undefined,
+    );
+
+    const rtcPath = join(webrtcDir, binName);
+    writeFileSync(rtcPath, '#!/bin/sh\n');
+    const resolved = resolveRtcBin({ env: {}, repoRoot: dir, isPackaged: false });
+    assert.equal(resolved, rtcPath);
+
+    // HubHost forwards rtcBin in HubStart when found.
+    const withRtc = spawner(['ready']);
+    const startWithRtc: HubStart = { ...START, ...(resolved ? { rtcBin: resolved } : {}) };
+    const hostA = new HubHost({ spawner: withRtc.s, start: startWithRtc, lost: () => assert.fail('lost') });
+    await hostA.start();
+    assert.deepEqual(withRtc.children[0].got[0], { t: 'start', start: { ...START, rtcBin: rtcPath } });
+    await hostA.stop();
+
+    // HubHost starts cleanly without rtcBin when absent (graceful degradation).
+    const absent = resolveRtcBin({ env: {}, repoRoot: join(dir, 'empty'), isPackaged: false });
+    assert.equal(absent, undefined);
+    const withoutRtc = spawner(['ready']);
+    const startWithoutRtc: HubStart = { ...START, ...(absent ? { rtcBin: absent } : {}) };
+    const hostB = new HubHost({ spawner: withoutRtc.s, start: startWithoutRtc, lost: () => assert.fail('lost') });
+    await hostB.start();
+    assert.deepEqual(withoutRtc.children[0].got[0], { t: 'start', start: START });
+    await hostB.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

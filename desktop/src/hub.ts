@@ -10,6 +10,7 @@
 // the hub in its start message only.
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
@@ -109,6 +110,58 @@ export function hubEnv(env: NodeJS.ProcessEnv, home: string, platform: Platform)
     '/sbin',
   ];
   return { ...clean, PATH: paths.filter(Boolean).join(posix.delimiter) };
+}
+
+function isExistingFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export interface ResolveRtcBinOptions {
+  /** Environment variables (checked for `${ENV_PREFIX}RTC_BIN`). */
+  env?: NodeJS.ProcessEnv;
+  /** Path to the hub executable; checks for a sibling `<slug>-rtc[.exe]` beside it. */
+  hubBin?: string;
+  /** Repository root directory; checks `dist/webrtc/<slug>-rtc[.exe]` in development. */
+  repoRoot?: string;
+  /** Whether the desktop app is packaged (skips dev `dist/webrtc` fallback when true). */
+  isPackaged?: boolean;
+  /** Target platform (defaults to process.platform). */
+  platform?: Platform;
+  /** File-existence predicate (injectable for tests). */
+  exists?: (path: string) => boolean;
+}
+
+/** Resolves the optional Go/Pion WebRTC helper binary (`<slug>-rtc[.exe]`) in priority order:
+ * 1. `${ENV_PREFIX}RTC_BIN` environment variable (when non-empty and exists)
+ * 2. Bundled sibling `<slug>-rtc[.exe]` next to the hub executable
+ * 3. `dist/webrtc/<slug>-rtc[.exe]` in `repoRoot` (development only)
+ * Returns undefined when absent so Hub startup degrades gracefully without WebRTC. */
+export function resolveRtcBin(opts: ResolveRtcBinOptions = {}): string | undefined {
+  const platform = opts.platform ?? (process.platform as Platform);
+  const pathMod = platform === 'win32' ? win32 : posix;
+  const ext = platform === 'win32' ? '.exe' : '';
+  const binName = `${APP_SLUG}-rtc${ext}`;
+  const exists = opts.exists ?? isExistingFile;
+
+  const fromEnv = opts.env?.[`${ENV_PREFIX}RTC_BIN`]?.trim();
+  if (fromEnv && exists(fromEnv)) return fromEnv;
+
+  const hubBin = opts.hubBin?.trim();
+  if (hubBin) {
+    const sibling = pathMod.join(pathMod.dirname(hubBin), binName);
+    if (exists(sibling)) return sibling;
+  }
+
+  if (!opts.isPackaged && opts.repoRoot) {
+    const devCandidate = pathMod.join(opts.repoRoot, 'dist', 'webrtc', binName);
+    if (exists(devCandidate)) return devCandidate;
+  }
+
+  return undefined;
 }
 
 /** The spawned hub process as the host uses it. */

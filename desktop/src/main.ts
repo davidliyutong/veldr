@@ -75,6 +75,7 @@ import {
   ENV_PREFIX,
   isChannelId,
   nodeInstance,
+  resolveRtcBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -1596,11 +1597,19 @@ if (debugPort.kind === 'rejected') {
       // machine builds and code-server seed of a test run.
       const devPath = (name: string) => (dev ? process.env[`${ENV_PREFIX}${name}`] || undefined : undefined);
       const seed = devPath('SEED_DIR');
+      const hubBin = devPath('HUB_BIN') ?? resources.hub;
       const devMode = resolveDevMode({
         isPackaged: app.isPackaged,
         env: process.env,
         repoRoot,
-        defaultHubBin: devPath('HUB_BIN') ?? resources.hub,
+        defaultHubBin: hubBin,
+      });
+      const rtcBin = resolveRtcBin({
+        env: process.env,
+        hubBin,
+        repoRoot,
+        isPackaged: app.isPackaged,
+        platform,
       });
       const spawner: HubSpawner = {
         fork: () =>
@@ -1631,6 +1640,7 @@ if (debugPort.kind === 'rejected') {
           web: devPath('WEB_DIR'),
           agentDir: devPath('AGENT_DIR') ?? resources.machines,
           aiRuntimeDir: devPath('AI_RUNTIME_DIR') ?? resources.aiRuntime,
+          ...(rtcBin ? { rtcBin } : {}),
           seedDirs: seed ? [seed] : undefined,
         },
         lost: (error) => void fail(error),

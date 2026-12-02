@@ -24,6 +24,7 @@
 #   STAGE1_HUB_EXE=<file>   explicit Stage 1 hub binary (required when os=win
 #                           and STAGE1_ARCHIVES is used)
 #   STAGE1_AI_RUNTIME=<dir> explicit Hub-only local AI runtime directory
+#   STAGE1_RTC_BIN=<file>   explicit Go/Pion WebRTC helper binary (<slug>-rtc[.exe])
 #   SKIP_AI_RUNTIME=1       omit the Hub-only local AI runtime when unset
 #   SKIP_BUILD=1            package what `build` already staged
 set -euo pipefail
@@ -131,6 +132,40 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     chmod 755 "$stage/bin/$slug"
   fi
 
+  # Optional Go/Pion WebRTC helper binary (<slug>-rtc[.exe]) staged beside the
+  # hub binary so packaged apps support Cloud WebRTC automatically when built.
+  case "$os" in
+    mac) rtc_plat="darwin-$cpu"; rtc_ext="" ;;
+    win) rtc_plat="windows-$cpu"; rtc_ext=".exe" ;;
+    *) rtc_plat="linux-$cpu"; rtc_ext="" ;;
+  esac
+  rtc_name="$slug-rtc$rtc_ext"
+  host_cpu=$(node -p process.arch)
+  host_cpu=${host_cpu/x64/amd64}
+  if [[ -n "${STAGE1_RTC_BIN:-}" ]]; then
+    if [[ ! -f "$STAGE1_RTC_BIN" ]]; then
+      echo "STAGE1_RTC_BIN file not found: $STAGE1_RTC_BIN" >&2
+      exit 2
+    fi
+    echo "==> staging WebRTC helper from $STAGE1_RTC_BIN"
+    cp "$STAGE1_RTC_BIN" "$stage/bin/$rtc_name"
+  elif [[ -f "dist/webrtc/$slug-rtc-$rtc_plat$rtc_ext" ]]; then
+    echo "==> staging WebRTC helper from dist/webrtc/$slug-rtc-$rtc_plat$rtc_ext"
+    cp "dist/webrtc/$slug-rtc-$rtc_plat$rtc_ext" "$stage/bin/$rtc_name"
+  elif [[ -f "dist/webrtc/release/$slug-rtc-$rtc_plat.tar.gz" ]]; then
+    echo "==> staging WebRTC helper from dist/webrtc/release/$slug-rtc-$rtc_plat.tar.gz"
+    tar -xzf "dist/webrtc/release/$slug-rtc-$rtc_plat.tar.gz" -O "$rtc_name" > "$stage/bin/$rtc_name"
+  elif [[ -f "$archives_dir/$slug-rtc-$rtc_plat.tar.gz" ]]; then
+    echo "==> staging WebRTC helper from $archives_dir/$slug-rtc-$rtc_plat.tar.gz"
+    tar -xzf "$archives_dir/$slug-rtc-$rtc_plat.tar.gz" -O "$rtc_name" > "$stage/bin/$rtc_name"
+  elif [[ "$os" == "$host" && "$cpu" == "$host_cpu" && -f "dist/webrtc/$rtc_name" ]]; then
+    echo "==> staging WebRTC helper from dist/webrtc/$rtc_name"
+    cp "dist/webrtc/$rtc_name" "$stage/bin/$rtc_name"
+  fi
+  if [[ "$os" != win && -f "$stage/bin/$rtc_name" ]]; then
+    chmod 755 "$stage/bin/$rtc_name"
+  fi
+
   # Hub-only local AI runtime (llama.cpp + sherpa-onnx workers).
   # Precedence (unless SKIP_AI_RUNTIME=1 and STAGE1_AI_RUNTIME is unset):
   #   1. Explicit STAGE1_AI_RUNTIME=<dir> (fails if missing)
@@ -199,11 +234,16 @@ case "$mode" in
     hub_bin_var="${env_prefix}HUB_BIN"
     agent_dir_var="${env_prefix}AGENT_DIR"
     ai_runtime_var="${env_prefix}AI_RUNTIME_DIR"
+    rtc_bin_var="${env_prefix}RTC_BIN"
     hub_exe="$slug$([[ "$os" == win ]] && echo .exe || true)"
+    rtc_exe="$slug-rtc$([[ "$os" == win ]] && echo .exe || true)"
     export "${hub_bin_var}=${!hub_bin_var:-$PWD/$stage/bin/$hub_exe}"
     export "${agent_dir_var}=${!agent_dir_var:-$PWD/$stage/machines}"
     if [[ -d "$PWD/$stage/ai-runtime" ]]; then
       export "${ai_runtime_var}=${!ai_runtime_var:-$PWD/$stage/ai-runtime}"
+    fi
+    if [[ -f "$PWD/$stage/bin/$rtc_exe" ]]; then
+      export "${rtc_bin_var}=${!rtc_bin_var:-$PWD/$stage/bin/$rtc_exe}"
     fi
     pnpm -C desktop start
     ;;

@@ -61,6 +61,8 @@ function homepage() {
 
 const isMac = process.env.DESKTOP_OS === 'mac' || (!process.env.DESKTOP_OS && process.platform === 'darwin');
 const hasAiRuntime = existsSync(join(__dirname, `${STAGE}/ai-runtime`));
+const hasMacRtcBin = isMac && existsSync(join(__dirname, `${STAGE}/bin/${slug}-rtc`));
+const macRtcBinFile = hasMacRtcBin ? [{ from: `${STAGE}/bin/${slug}-rtc`, to: `Helpers/${slug}-rtc` }] : [];
 const nonMacBinResource = isMac ? [] : [{ from: `${STAGE}/bin`, to: 'bin' }];
 const nonMacAiRuntimeResource = !isMac && hasAiRuntime ? [{ from: `${STAGE}/ai-runtime`, to: 'ai-runtime' }] : [];
 // macOS treats Contents/Helpers/ as a nested code-only directory: every file
@@ -141,6 +143,7 @@ module.exports = {
     entitlementsInherit: 'entitlements.mac.plist',
     extraFiles: [
       { from: `${STAGE}/bin/${slug}`, to: `Helpers/${slug}` },
+      ...macRtcBinFile,
       ...macAiRuntimeFile,
       ...(withHelper
         ? [

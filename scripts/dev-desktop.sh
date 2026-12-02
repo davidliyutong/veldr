@@ -115,6 +115,7 @@ hub_source_var="${env_prefix}DEV_HUB_SOURCE"
 vite_url_var="${env_prefix}DEV_VITE_URL"
 agent_dir_var="${env_prefix}AGENT_DIR"
 ai_runtime_var="${env_prefix}AI_RUNTIME_DIR"
+rtc_bin_var="${env_prefix}RTC_BIN"
 
 export "${dev_var}=${!dev_var:-dev}"
 export "${hub_source_var}=1"
@@ -131,6 +132,16 @@ if [[ -z "${!ai_runtime_var:-}" ]]; then
       break
     fi
   done
+fi
+if [[ -z "${!rtc_bin_var:-}" ]]; then
+  rtc_ext=""
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) rtc_ext=".exe" ;;
+  esac
+  rtc_candidate="$PWD/dist/webrtc/${slug}-rtc${rtc_ext}"
+  if [[ -x "$rtc_candidate" || ( -n "$rtc_ext" && -f "$rtc_candidate" ) ]]; then
+    export "${rtc_bin_var}=$rtc_candidate"
+  fi
 fi
 
 electron_args=()
