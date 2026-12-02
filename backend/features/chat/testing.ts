@@ -83,7 +83,7 @@ export class FakeChatHost {
   readonly commands: chat.Command[] = [];
   readonly chats = new Map<string, chat.Chat>();
   readonly events = new Map<string, chat.Event[]>();
-  attachWindow?: (req: chat.Request) => { replayFrom?: number; replayTo?: number; hasLater?: boolean } | undefined;
+  attachWindow?: (req: chat.Request) => { replayFrom?: number; replayTo?: number; hasLater?: boolean; queued?: chat.Event[] } | undefined;
   states: chat.ChatState[] = [];
   readonly agents = new Map<string, boolean>();
   sessions: chat.Session[] = [];

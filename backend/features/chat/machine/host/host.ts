@@ -211,7 +211,19 @@ export interface HostOptions {
   /** Is told the host once it serves (tests). */
   onHost?: (h: Host) => void;
   subscriberLimits?: SubscriberLimits;
+  /** Replaces QUEUED_WINDOW_MAX (tests). */
+  queuedWindowMax?: number;
 }
+
+/** The most events a window of an attach (Op.Attach tail or around) spans
+ * when it is made to start at the oldest queued message still waiting; a
+ * message waiting from before that is sent with the attach's answer
+ * instead (Response.queued), its turn not replayed. */
+export const QUEUED_WINDOW_MAX = 2000;
+
+/** The most bytes of the queued events an attach's answer carries
+ * (Response.queued): those beyond are left out. */
+const QUEUED_HEAD_BYTES = chat.MAX_EVENTS_PAGE_BYTES;
 
 /** A chat the bounds may remove, and since when it is kept. */
 interface Removable {
@@ -991,7 +1003,7 @@ export class Host {
   private async attach(sock: Socket, r: Reader, req: Request): Promise<void> {
     const c = this.lookup(req.chat);
     const s = new Subscriber(sock, this.journal, this.opts.subscriberLimits ?? SUBSCRIBER_LIMITS);
-    let win: { fromSeq: number; toSeq: number; hasLater: boolean } | undefined;
+    let win: { fromSeq: number; toSeq: number; hasLater: boolean; queued?: chat.Event[] } | undefined;
     if (c && !c.deleted && !(req.from && req.from > 0) && ((req.tail && req.tail > 0) || (req.around && req.around > 0))) {
       await c.flush();
       if (sock.destroyed) return;
@@ -1003,6 +1015,18 @@ export class Host {
         } else {
           const tw = await this.journal.tailWindow(c.id, upTo, limit, chat.MAX_EVENTS_PAGE_BYTES);
           if (tw) win = { ...tw, hasLater: false };
+        }
+        // The page shows the queued messages still waiting (its composer's
+        // queue) rather than see them taken later as if sent on their own:
+        // a window starts at the oldest within QUEUED_WINDOW_MAX events of
+        // its end; the queued events of those before come with the answer.
+        if (win) {
+          const max = this.opts.queuedWindowMax ?? QUEUED_WINDOW_MAX;
+          const earlier = c.waitingQueued().filter((seq) => seq < win!.fromSeq && seq >= c.first);
+          const reach = earlier.filter((seq) => win!.toSeq - seq < max);
+          if (reach.length > 0) win.fromSeq = Math.min(...reach);
+          const beyond = earlier.filter((seq) => seq < win!.fromSeq);
+          if (beyond.length > 0) win.queued = fitBytes(await this.journal.eventsAt(c.id, beyond), QUEUED_HEAD_BYTES);
         }
         if (sock.destroyed) return;
       }
@@ -2151,4 +2175,16 @@ function dial(path: string): Promise<string> {
       resolve(e.code === 'ECONNREFUSED' || e.code === 'ENOENT' ? 'refused' : e.message);
     });
   });
+}
+
+/** The events, the oldest first, as many as fit in max bytes of JSON. */
+function fitBytes(evs: chat.Event[], max: number): chat.Event[] {
+  const out: chat.Event[] = [];
+  let n = 0;
+  for (const ev of evs) {
+    n += Buffer.byteLength(JSON.stringify(ev));
+    if (n > max) break;
+    out.push(ev);
+  }
+  return out;
 }

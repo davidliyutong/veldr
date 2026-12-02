@@ -466,6 +466,8 @@ async function walk(
       let base = previous ?? 0;
       if (fr.first >= 0) base = fr.first;
       fr.events.forEach((tev, k) => {
+        // The program's own queue: a chat has its own (queued events).
+        if (tev.t === Transcript.Queue) return;
         const ev = eventOf(tev);
         if (tev.at) ev.at = tev.at;
         if (ev.t === EventType.Turn) {

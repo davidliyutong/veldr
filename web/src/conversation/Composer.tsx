@@ -10,6 +10,18 @@
 //   the left; combined Model + Effort selector (without "More models"),
 //   permission mode selector, and circular SVG context-usage ring (hover
 //   details + click-to-compact) on the right.
+//
+// What every composer shares and what is a chat's: the field's interaction
+// is the same for every source (its look, the growing field, Enter and
+// Shift+Enter, IME composition, the Markdown keys, ArrowUp's history, the
+// draft kept by the source's id, dictation, a refusal said with the text
+// kept). What a chat's agent does with a message is the chat's alone, and
+// only what the chat states (its ChatInfo, `chat`, and its capabilities)
+// offers it: queueing or steering while a turn runs, Stop, sending held
+// until the turn ends, the queued messages, images, `@` files, `/` commands,
+// compact and the chat's options. A composer without a chat (the terminal
+// preview's, terminalComposer.ts) has no turn: each message goes to its
+// source at once, whatever its agent is doing.
 
 import {
   memo,
@@ -112,6 +124,9 @@ interface ComposerDraft {
 }
 
 const emptyDraft = (): ComposerDraft => ({ text: '', attachments: [], attachedFiles: [], mentions: [] });
+
+/** No messages queued (a composer without a chat has no queue). */
+const NO_QUEUED: readonly QueuedMessage[] = [];
 
 const isEmptyDraft = (d: ComposerDraft): boolean =>
   !d.text && d.attachments.length === 0 && d.attachedFiles.length === 0 && d.mentions.length === 0;
@@ -563,21 +578,24 @@ export interface ComposerHandle {
 export interface ComposerProps extends ComposerExtras {
   source: ChatSource;
   agent: string;
+  /** The chat as its host states it: with it alone the composer has a turn
+   * and offers what the chat's capabilities allow (the file's header). */
   chat?: ChatInfo;
   usage?: Usage;
-  queued: readonly QueuedMessage[];
-  /** A turn runs. */
-  working: boolean;
-  /** A permission or a question waits for the user. */
-  waiting: boolean;
+  /** A chat's: the messages queued for its agent. */
+  queued?: readonly QueuedMessage[];
+  /** A chat's: a turn runs (no turn without `chat`). */
+  working?: boolean;
+  /** A chat's: a permission or a question waits for the user. */
+  waiting?: boolean;
   state?: string;
   stateError?: ChatError;
   viewOnly: boolean;
   /** The machine allows full access (its setting chat.allowFullAccess):
    * without it, and read-only, the values that give it are not offered. */
-  allowFull: boolean;
-  /** Shows the card that waits for the user. */
-  onShowWaiting(): void;
+  allowFull?: boolean;
+  /** A chat's: shows the card that waits for the user. */
+  onShowWaiting?(): void;
   /** Whether the conversation has the user's message of that clientId (the
    * agent took it, or it is queued). */
   delivered?(clientId: string): boolean;
@@ -673,13 +691,13 @@ export const Composer = memo(function Composer({
   compactOptions,
   chat,
   usage,
-  queued,
-  working,
-  waiting,
+  queued: chatQueued = NO_QUEUED,
+  working: turnRuns = false,
+  waiting: turnWaits = false,
   state,
   stateError,
   viewOnly,
-  allowFull,
+  allowFull = false,
   onShowWaiting,
   delivered,
   inputRef,
@@ -692,6 +710,12 @@ export const Composer = memo(function Composer({
   label,
 }: ComposerProps) {
   const caps = chat?.capabilities ?? NO_CAPABILITIES;
+  // Only a chat has a turn and a queue: queueing, steering, Stop, sending
+  // held for the turn's end and the queued messages are never a composer's
+  // without one (the file's header).
+  const working = chat !== undefined && turnRuns;
+  const waiting = chat !== undefined && turnWaits;
+  const queued = chat !== undefined ? chatQueued : NO_QUEUED;
   const initialDraft = useRef<ComposerDraft | null>(null);
   if (initialDraft.current === null) initialDraft.current = draftOf(source);
   const draftRef = useRef<ComposerDraft>(initialDraft.current);
@@ -1141,6 +1165,8 @@ export const Composer = memo(function Composer({
     });
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    // A field of text alone takes a paste's text, as the field does.
+    if (textOnly) return;
     const raw = Array.from(e.clipboardData?.files ?? []);
     const list = raw.length
       ? raw

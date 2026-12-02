@@ -588,6 +588,9 @@ export class Sub {
               ...(res.replayFrom ? { replayFrom: res.replayFrom } : {}),
               ...(res.replayTo ? { replayTo: res.replayTo } : {}),
               ...(res.hasLater ? { hasLater: true } : {}),
+              ...(res.queued?.length
+                ? { queued: viewOnly ? res.queued.map((e) => chat.redactedEvent(e as unknown as chat.Event)) : res.queued }
+                : {}),
             }
           : undefined;
       if (!this.gone) pg.enqueue(attached(this.id, it, res.first ?? 0, win), this);

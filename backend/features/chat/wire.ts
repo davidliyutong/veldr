@@ -192,6 +192,9 @@ export interface AttachedWindow {
   replayFrom?: number;
   replayTo?: number;
   hasLater?: boolean;
+  /** The queued events of messages still waiting from before the window
+   * (chatproto Response.queued), as the host stored them. */
+  queued?: readonly unknown[];
 }
 
 export const attached = (sub: string, c: unknown, first: number, win?: AttachedWindow): string =>
@@ -203,6 +206,7 @@ export const attached = (sub: string, c: unknown, first: number, win?: AttachedW
     ...(win?.replayFrom ? { replayFrom: win.replayFrom } : {}),
     ...(win?.replayTo ? { replayTo: win.replayTo } : {}),
     ...(win?.hasLater ? { hasLater: true } : {}),
+    ...(win?.queued?.length ? { queued: win.queued } : {}),
   });
 export const detached = (sub: string, error: chat.ChatError): string => JSON.stringify({ t: T.Detached, sub, error });
 export const ack = (id: string, error?: chat.ChatError): string => JSON.stringify({ t: T.Ack, id, ...(error ? { error } : {}) });

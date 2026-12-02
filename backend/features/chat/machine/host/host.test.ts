@@ -169,6 +169,53 @@ describe('the chat host', () => {
     a.close();
   });
 
+  // A page that attaches with a window of the latest events while a message
+  // waits in the queue gets the window from that message's queued event on,
+  // within QUEUED_WINDOW_MAX events of its end, and the queued event with
+  // the answer past it: without either the composer would not show the
+  // message waiting, which the agent takes later as if sent on its own.
+  test('a tail window starts at the queued messages still waiting, or brings them past its bound', async () => {
+    const h = await host();
+    const { chat: c, s } = await h.newChat();
+    const a = await h.attach(c.id);
+    await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
+    await a.command({ op: 'prompt', content: text('first') });
+    await s.expect('prompt:first');
+    expect(await a.command({ op: 'prompt', content: text('second'), clientId: 'k2' })).toBeUndefined();
+    const q = await a.until((e) => e.t === 'queued');
+    for (let i = 1; i <= 6; i++) s.say(`m${i}`, `msg ${i}`);
+    await eventually('stored', () => h.chat(c.id).r.chat.seq === h.chat(c.id).madeSeq() && h.chat(c.id).r.chat.seq >= q.seq! + 6);
+    const total = h.chat(c.id).r.chat.seq;
+    const w = await h.attach(c.id, 0, { tail: 3 });
+    expect(w.head.replayFrom).toBe(q.seq);
+    expect(w.head.replayTo).toBe(total);
+    expect(w.head.queued).toBeUndefined();
+    expect(await w.event()).toMatchObject({ t: 'queued', state: 'queued', clientId: 'k2', content: text('second') });
+    w.close();
+    // Past the bound: the latest events only, the queued event with the answer.
+    h.host.opts.queuedWindowMax = total - q.seq!;
+    const far = await h.attach(c.id, 0, { tail: 3 });
+    expect(far.head.replayFrom).toBe(total - 2);
+    expect(far.head.queued).toEqual([
+      expect.objectContaining({ seq: q.seq, t: 'queued', state: 'queued', clientId: 'k2', content: text('second') }),
+    ]);
+    expect((await far.event()).seq).toBe(total - 2);
+    far.close();
+    // Just within it, the window reaches the message again.
+    h.host.opts.queuedWindowMax = total - q.seq! + 1;
+    const near = await h.attach(c.id, 0, { tail: 3 });
+    expect(near.head.replayFrom).toBe(q.seq);
+    expect(near.head.queued).toBeUndefined();
+    near.close();
+    // Taken, it waits no more: the window is the latest events again.
+    s.sink.event({ t: chat.EventType.Queued, message: q.message!, state: chat.QueuedState.Taken });
+    await eventually('taken', () => h.chat(c.id).queued.size === 0);
+    const after = await h.attach(c.id, 0, { tail: 3 });
+    expect(after.head.replayFrom).toBe(h.chat(c.id).r.chat.seq - 2);
+    after.close();
+    a.close();
+  });
+
   test('a permission: the first answer wins, and the answer reaches the agent', async () => {
     const h = await host();
     const { chat: c, s } = await h.newChat();

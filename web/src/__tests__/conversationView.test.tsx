@@ -799,6 +799,8 @@ describe('the conversation view’s composer', () => {
 
   it('stops the agent’s turn while it works, with its button or Escape', async () => {
     const s = new FakeSource();
+    // A chat's source says the chat first (ChatSource.subscribe).
+    s.emit({ seq: next(), t: 'info', chat: { state: 'idle' } });
     await show(s);
     expect(q('.conv-stop')).toBeNull();
     await key({ key: 'Escape' });

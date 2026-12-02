@@ -62,6 +62,10 @@ export const composerEn = {
   'conversation.starting': 'Starting {agent}…',
   'conversation.compacting': 'Compacting the conversation…',
   // Messages queued while a turn runs.
+  'conversation.agentQueue.label': 'Messages queued in {agent}',
+  'conversation.agentQueue.heading': 'Queued in {agent} ({n})',
+  'conversation.agentQueue.tag': 'Queued in {agent}',
+  'conversation.agentQueue.hint': '{agent} holds this message until it can take it; change it in the terminal.',
   'conversation.queued.label': 'Queued messages',
   'conversation.queued.heading': 'Queued messages ({n})',
   'conversation.queued.clearAll': 'Clear all',

@@ -2,7 +2,8 @@
 //
 // Protocol (PLAN.md §11.1):
 // 1. Recheck terminal state immediately before sending (live, not viewOnly,
-//    agent NOT in `blocked` confirmation state, pane handle registered, and
+//    agent NOT in `blocked` confirmation state, pane handle registered and
+//    attached so what it is sent reaches the program, and
 //    the screen not ending in a selection list or dialog, screenMenu.ts:
 //    Enter there picks its selected option, as with Codex's question near a
 //    rate limit, which switched the model).
@@ -24,7 +25,7 @@ export const ENTER_DELAY_MS = 250;
 
 const encoder = new TextEncoder();
 
-export type SendRejectReason = 'empty' | 'view_only' | 'not_live' | 'blocked' | 'menu' | 'no_handle' | 'aborted';
+export type SendRejectReason = 'empty' | 'view_only' | 'not_live' | 'blocked' | 'menu' | 'no_handle' | 'aborted' | 'failed';
 
 export interface SendToTerminalResult {
   ok: boolean;
@@ -49,6 +50,9 @@ export function checkTerminalSendState(
   if (agentStatus(record) === 'blocked') return { ok: false, reason: 'blocked' };
   const handle = paneHandle(m, terminal);
   if (!handle) return { ok: false, reason: 'no_handle' };
+  // A pane not attached (its connection gone, attaching again) drops what
+  // it is sent: refused, the draft kept, rather than lost.
+  if (handle.canSend?.() === false) return { ok: false, reason: 'failed' };
   if (screenShowsMenu(handle.screenText())) return { ok: false, reason: 'menu' };
   return { ok: true, handle };
 }

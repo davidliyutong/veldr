@@ -190,6 +190,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
       type: (text) => pane.type(text),
       paste: (text) => pane.paste(text),
       send: (bytes) => pane.send(bytes),
+      canSend: () => pane.canSend(),
       openFind: () => pane.openFind(),
       screenText: () => pane.screenText(),
     });

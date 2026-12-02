@@ -230,6 +230,21 @@
   "title": "回复问候语",
   "events": [
     {
+      "content": [
+        {
+          "text": "Reply with the word hi",
+          "type": "text"
+        }
+      ],
+      "key": "40b12afc086259d7",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -282,6 +297,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Reply with the word ok",
+          "type": "text"
+        }
+      ],
+      "key": "f92e4c88710f2282",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -321,6 +351,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Run `echo hi` with the Bash tool.",
+          "type": "text"
+        }
+      ],
+      "key": "6159bf4e9d9f38d5",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -402,6 +447,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Run `echo second` with the Bash tool.",
+          "type": "text"
+        }
+      ],
+      "key": "db81f9bab1b5396a",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -479,6 +539,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Run `echo third` with the Bash tool.",
+          "type": "text"
+        }
+      ],
+      "key": "eba3a1372290f961",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -560,6 +635,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Run `echo third` with the Bash tool once more.",
+          "type": "text"
+        }
+      ],
+      "key": "3a3d3306ca041750",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -637,6 +727,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Use the AskUserQuestion tool to ask me to pick red or blue. Then reply with just the color I picked.",
+          "type": "text"
+        }
+      ],
+      "key": "d0aea661325a70ca",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -733,6 +838,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Ask me again with the AskUserQuestion tool: red or blue?",
+          "type": "text"
+        }
+      ],
+      "key": "d7319b3a18b19ffe",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -825,6 +945,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Plan creating hello.txt containing 'hi' in the current directory. Keep the plan to one line, then call ExitPlanMode.",
+          "type": "text"
+        }
+      ],
+      "key": "7e91a5b847463d2f",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -1047,6 +1182,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Now create hello.txt as planned.",
+          "type": "text"
+        }
+      ],
+      "key": "c95967e20da99847",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -1126,6 +1276,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Run `touch one.txt` with the Bash tool.",
+          "type": "text"
+        }
+      ],
+      "key": "4862472325b9846c",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -1194,6 +1359,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Run `touch two.txt` with the Bash tool.",
+          "type": "text"
+        }
+      ],
+      "key": "7a96b0e5d011fc48",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -1275,6 +1455,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Run `touch three.txt` with the Bash tool.",
+          "type": "text"
+        }
+      ],
+      "key": "64b5d4401bde1e22",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -1343,6 +1538,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Run `touch three.txt` with the Bash tool once more.",
+          "type": "text"
+        }
+      ],
+      "key": "e9be91d1ee369189",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -1415,6 +1625,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Count from 1 to 300, one number per line, nothing else.",
+          "type": "text"
+        }
+      ],
+      "key": "87adf37aa02d1bb6",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -1467,6 +1692,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Count from 1 to 40, one number per line, nothing else.",
+          "type": "text"
+        }
+      ],
+      "key": "b929df21e91e62b3",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -1478,6 +1718,43 @@
         }
       ],
       "t": "user"
+    },
+    {
+      "content": [
+        {
+          "text": "When you are done, reply with the word NEXT.",
+          "type": "text"
+        }
+      ],
+      "key": "0eb1a37b5650f921",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "content": [
+        {
+          "text": "Then reply with the word PLAIN.",
+          "type": "text"
+        }
+      ],
+      "key": "d849246eab563526",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "content": [
+        {
+          "text": "Reply with the word CANCELLED.",
+          "type": "text"
+        }
+      ],
+      "key": "c14361f8f65ea2ac",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "t": "update",
@@ -1506,6 +1783,14 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -1547,6 +1832,14 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -1597,6 +1890,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Use the Agent tool (the Task tool) to start a general-purpose subagent that runs `echo sub` with the Bash tool and reports the output. Then tell me what it reported, in one line.",
+          "type": "text"
+        }
+      ],
+      "key": "12f3d7f42b831450",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -1680,6 +1988,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "/compact",
+          "type": "text"
+        }
+      ],
+      "key": "52e657bd1470bb75",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "method": "_veldr/compacted",
       "params": {
         "preTokens": 41753,
@@ -1700,6 +2023,21 @@
         "output": "Compacted "
       },
       "t": "notice"
+    },
+    {
+      "content": [
+        {
+          "text": "Use the Agent tool to start a general-purpose subagent that runs `touch sub.txt` with the Bash tool and reports whether it worked. Then tell me what it reported, in one line.",
+          "type": "text"
+        }
+      ],
+      "key": "19703162ec34f48d",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",
@@ -1794,6 +2132,21 @@
       "t": "turn"
     },
     {
+      "content": [
+        {
+          "text": "Run `sleep 6; echo done` with the Bash tool, then reply with the word finished.",
+          "type": "text"
+        }
+      ],
+      "key": "f20ea0bfe2298c10",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
+    },
+    {
       "state": "start",
       "t": "turn"
     },
@@ -1828,6 +2181,17 @@
       }
     },
     {
+      "content": [
+        {
+          "text": "Also say the word EXTRA.",
+          "type": "text"
+        }
+      ],
+      "key": "2271604424fd726f",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
       "t": "update",
       "update": {
         "content": [
@@ -1852,6 +2216,11 @@
         }
       ],
       "t": "user"
+    },
+    {
+      "key": "2271604424fd726f",
+      "state": "remove",
+      "t": "queue"
     },
     {
       "t": "update",
@@ -1880,6 +2249,21 @@
       "state": "end",
       "stopReason": "end_turn",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Run `touch cancel.txt` with the Bash tool.",
+          "type": "text"
+        }
+      ],
+      "key": "44c65418a8119d78",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",

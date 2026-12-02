@@ -384,6 +384,12 @@ export interface Response {
   /** Answers Op.Attach (when windowed by tail/around): highest seq included in
    * this subscription's initial replay. */
   replayTo?: number;
+  /** Answers Op.Attach (when windowed by tail/around): the stored queued
+   * events (EventType.Queued, QueuedState.Waiting) of messages still waiting
+   * that tell them from before replayFrom, the oldest first, which the
+   * client takes as it takes those it is replayed. A window starts at the
+   * oldest within the host's bound of its end instead. */
+  queued?: Event[];
   /** Answers Op.Events: stored events in ascending seq order. */
   events?: Event[];
   /** Answers Op.Events: highest seq stored in the chat's journal. */

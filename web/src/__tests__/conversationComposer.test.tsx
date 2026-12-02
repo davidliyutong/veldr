@@ -759,6 +759,41 @@ describe('a composer of another source', () => {
     await key({ key: 'ArrowUp' });
     expect(field().value).toBe('first');
   });
+
+  // A turn, its queue and what they offer are a chat's (what its ChatInfo
+  // states), never inferred from a working flag: a composer without a chat
+  // (the terminal preview's) sends each message at once.
+  it('without a chat has no turn: no queue, steering or Stop, and each message sent at once', async () => {
+    const s = new FakeSource('terminal:m\nt1');
+    const queued = [{ message: 'q1', content: [{ type: 'text' as const, text: 'held' }] }];
+    await renderComposer({ source: s, textOnly: true, working: true, waiting: true, queued });
+    expect(q('.conv-queued')).toBeNull();
+    expect(q('.conv-stop')).toBeNull();
+    expect(q('.conv-steer')).toBeNull();
+    expect(q('.conv-banner')).toBeNull();
+    const send = q<HTMLButtonElement>('.conv-send')!;
+    expect(send.getAttribute('aria-label')).toBe(t('conversation.send'));
+    await type('now');
+    expect(send.disabled).toBe(false);
+    const esc = await key({ key: 'Escape' });
+    expect(esc.defaultPrevented).toBe(false);
+    expect(s.cancel).not.toHaveBeenCalled();
+    await click(send);
+    // Sent without a delivery: nothing queued, nothing held for a turn.
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(s.send.mock.calls[0]).toEqual([[{ type: 'text', text: 'now' }], expect.any(String)]);
+    expect(field().value).toBe('');
+    // A chat's composer, its turn running, queues instead.
+    await act(async () => root.render(createElement('div')));
+    const c = new FakeSource();
+    await renderComposer({ source: c, working: true, queued, chat: { config: [], commands: [], capabilities: caps({ queue: true }) } });
+    expect(qa('.conv-queued-item')).toHaveLength(1);
+    expect(q('.conv-stop')).not.toBeNull();
+    expect(q('.conv-send')!.getAttribute('aria-label')).toBe(t('conversation.queue'));
+    await type('later');
+    await click(q('.conv-send'));
+    expect(c.send.mock.calls[0][2]).toBe('queue');
+  });
 });
 
 // The field grows with its text: measured at its one-row height with its
@@ -895,6 +930,26 @@ describe('the box’s layout', () => {
     expect(ruleBody(conv, '.conv-field')).toMatch(/--conv-input-pad: /);
     expect(input).toMatch(/padding: var\(--conv-input-pad\)/);
     expect(ruleBody(composer, '.conv-input-backdrop')).toMatch(/padding: var\(--conv-input-pad\)/);
+  });
+
+  // Send's icon is another element as a turn starts or ends (Queue's) or a
+  // message goes (the spinner's): a press on the icon whose element left
+  // the page before the release gets no click from the browser (Chromium),
+  // and the message was not sent. A press on an action's icon or label is
+  // the button's own.
+  it('takes a press on an action’s icon as the button’s, so a click lands while the icon changes', async () => {
+    expect(ruleBody('src/conversation/conversation.css', '.conv-input-actions button > *')).toMatch(/pointer-events: none/);
+    const s = new FakeSource();
+    s.emit(info({ state: 'working', capabilities: caps({ queue: true }) }));
+    await show(s);
+    const send = q<HTMLButtonElement>('.conv-send')!;
+    const icon = send.firstElementChild!;
+    expect(icon.tagName.toLowerCase()).toBe('svg');
+    // The turn ends: the same button, another icon element.
+    await emit(s, info({ state: 'idle', capabilities: caps({ queue: true }) }));
+    expect(q('.conv-send')).toBe(send);
+    expect(send.firstElementChild).not.toBe(icon);
+    expect(icon.isConnected).toBe(false);
   });
 });
 

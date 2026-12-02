@@ -257,6 +257,7 @@ export type ChatEventType =
   | 'question'
   | 'question_done'
   | 'queued'
+  | 'queue'
   | 'info'
   | 'ack';
 
@@ -341,6 +342,8 @@ export interface ChatEvent {
   /** queued (waiting): the agent has the message already, steered into
    * the running turn. */
   steered?: boolean;
+  /** queue: the digest of an entry's text, by which its removal names it. */
+  key?: string;
   /** turn: start, end or error; state: the chat's; queued: the message's
    * (QueuedState). */
   state?: string;
@@ -593,6 +596,18 @@ export interface QueuedMessage {
   steered?: boolean;
 }
 
+/** An entry of an agent's own queue of the messages sent while it works,
+ * as its transcript tells it (queue events; the terminal preview's): the
+ * user's has its text, the program's own (a task's notification) none. */
+export interface AgentQueued {
+  key?: string;
+  content?: ContentBlock[];
+  at?: string;
+}
+
+/** The operations of a queue event (agentproto QueueOp). */
+export const QUEUE_OPS = ['enqueue', 'dequeue', 'remove', 'clear'] as const;
+
 /** What the chat states (an info event's chat), each member checked. */
 export interface ChatInfo {
   title?: string;
@@ -646,6 +661,9 @@ export interface Conversation {
   stateError?: ChatError;
   /** Messages waiting for the agent, in the order sent. */
   queued?: QueuedMessage[];
+  /** The agent's own queue as its transcript tells it (queue events), in
+   * its order: what it took or dropped before is gone. */
+  agentQueue?: AgentQueued[];
   /** The host's ids of messages taken or withdrawn that were not waiting
    * here (queued on an earlier page): a page of earlier events no longer
    * has them waiting (join), the latest MAX_LIST.queued. */
@@ -744,7 +762,17 @@ const count = (v: unknown): number | undefined => (typeof v === 'number' && Numb
 /** The most of a list a machine sends the view keeps: configuration
  * options, their values, commands, limit windows, questions and their
  * options, permission options, queued messages. */
-const MAX_LIST = { config: 64, values: 256, commands: 500, limits: 16, questions: 16, options: 64, queued: 100, tasks: 64 } as const;
+const MAX_LIST = {
+  config: 64,
+  values: 256,
+  commands: 500,
+  limits: 16,
+  questions: 16,
+  options: 64,
+  queued: 100,
+  tasks: 64,
+  agentQueue: 256,
+} as const;
 
 const TASK_KINDS_SET: ReadonlySet<string> = new Set(['shell', 'subagent', 'monitor', 'workflow', 'other']);
 const TASK_STATUSES_SET: ReadonlySet<string> = new Set(['running', 'pending', 'completed', 'failed', 'stopped']);
@@ -1501,6 +1529,39 @@ function user(w: Work, ev: ChatEvent) {
   add(w, withAt(item, ev.at));
 }
 
+/** An operation on the agent's own queue (its transcript's): enqueue adds
+ * an entry at the end, dequeue takes the first (the next turn's prompt,
+ * whose user event follows), remove the one of its key (taken into the
+ * running turn, or dropped), clear every one. An operation on an entry it
+ * does not have (added before what was read) changes nothing. */
+function agentQueue(w: Work, ev: ChatEvent) {
+  const op = ev.state;
+  if (!(QUEUE_OPS as readonly (string | undefined)[]).includes(op)) return unknown(w);
+  const c = w.c;
+  const list = c.agentQueue ?? [];
+  if (op !== 'enqueue' && list.length === 0) return;
+  let next = list;
+  if (op === 'enqueue') {
+    const q: AgentQueued = {};
+    const key = nonEmpty(ev.key);
+    if (key) q.key = key;
+    const content = Array.isArray(ev.content) ? ev.content.filter(isBlock) : [];
+    if (content.length) q.content = content;
+    if (typeof ev.at === 'string' && ev.at) q.at = ev.at;
+    next = [...list, q].slice(-MAX_LIST.agentQueue);
+  } else if (op === 'dequeue') {
+    next = list.slice(1);
+  } else if (op === 'remove') {
+    const at = list.findIndex((q) => q.key !== undefined && q.key === ev.key);
+    if (at >= 0) next = list.filter((_, k) => k !== at);
+  } else {
+    next = [];
+  }
+  if (next === list) return;
+  c.agentQueue = next;
+  w.changed = true;
+}
+
 /** A message sent while a turn ran: waiting in the queue, then taken (a
  * prompt of the user's from then on) or withdrawn. */
 function queued(w: Work, ev: ChatEvent) {
@@ -1930,6 +1991,8 @@ function step(w: Work, ev: SourceEvent) {
       return questionDone(w, ev);
     case 'queued':
       return queued(w, ev);
+    case 'queue':
+      return agentQueue(w, ev);
     case 'info':
       return info(w, ev);
     case 'state':
@@ -2063,6 +2126,9 @@ function join(e: Conversation, s: Conversation): Conversation {
     out.queued = [...(e.queued ?? []).filter((q) => !gone.has(q.message)), ...(s.queued ?? [])].slice(-MAX_LIST.queued);
   }
   if (e.dequeued || s.dequeued) out.dequeued = [...new Set([...(e.dequeued ?? []), ...(s.dequeued ?? [])])].slice(-MAX_LIST.queued);
+  // The agent's queue as the later events left it: an earlier page's
+  // operations came before them.
+  if (s.agentQueue) out.agentQueue = s.agentQueue;
   const activity = s.turnSeen ? s.activity : (s.activity ?? e.activity);
   if (activity) out.activity = activity;
   if (s.live) {

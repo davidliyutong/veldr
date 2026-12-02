@@ -16,6 +16,7 @@ import { t } from '../i18n';
 import { selectScope } from '../selectionScope';
 import type { MarkdownBase } from '../markdown/links';
 import { transcriptContextMenu } from './transcriptMenu';
+import { AgentQueue } from './AgentQueue';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
 import { Composer, type ComposerHandle } from './Composer';
 import { spokenText } from './format';
@@ -1236,6 +1237,7 @@ export function Conversation({
       <div className="conv-sr" aria-live="polite">
         {spoken}
       </div>
+      {conv.agentQueue && <AgentQueue queue={conv.agentQueue} agent={agent} />}
       <BackgroundTasksBar
         tasks={activeTasks}
         agent={agent}

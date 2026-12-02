@@ -14,6 +14,8 @@ interface TailWireEvent {
   stopReason?: string;
   method?: string;
   params?: unknown;
+  /** queue: an entry's key (agentproto TranscriptEvent.key). */
+  key?: string;
 }
 
 interface TranscriptTailWire {
@@ -103,6 +105,7 @@ function toSourceEvent(ev: TailWireEvent, fallbackSeq: number, live: boolean): S
     ...(ev.stopReason !== undefined ? { stopReason: ev.stopReason } : {}),
     ...(ev.method !== undefined ? { method: ev.method } : {}),
     ...(ev.params !== undefined ? { params: ev.params } : {}),
+    ...(typeof ev.key === 'string' ? { key: ev.key } : {}),
     ...(live ? { live: true } : {}),
   } as SourceEvent;
 }

@@ -60,6 +60,17 @@
       }
     },
     {
+      "content": [
+        {
+          "text": "Also run them with the race detector.",
+          "type": "text"
+        }
+      ],
+      "key": "b973a0e000aead38",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
       "t": "update",
       "update": {
         "content": [
@@ -75,6 +86,11 @@
         "status": "completed",
         "toolCallId": "toolu_q01"
       }
+    },
+    {
+      "key": "b973a0e000aead38",
+      "state": "remove",
+      "t": "queue"
     },
     {
       "content": [
@@ -107,6 +123,22 @@
         "sessionUpdate": "usage_update",
         "used": 31202
       }
+    },
+    {
+      "content": [
+        {
+          "text": "And check this screenshot.",
+          "type": "text"
+        }
+      ],
+      "key": "2f249ba09d33aa5d",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "key": "2f249ba09d33aa5d",
+      "state": "remove",
+      "t": "queue"
     },
     {
       "content": [
@@ -157,6 +189,21 @@
     {
       "state": "end",
       "t": "turn"
+    },
+    {
+      "content": [
+        {
+          "text": "Thanks, commit it.",
+          "type": "text"
+        }
+      ],
+      "key": "78b9f19ee990ca23",
+      "state": "enqueue",
+      "t": "queue"
+    },
+    {
+      "state": "dequeue",
+      "t": "queue"
     },
     {
       "state": "start",

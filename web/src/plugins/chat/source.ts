@@ -111,6 +111,7 @@ function usageAfter(prev: Usage | undefined, u: Record<string, unknown>): Usage 
 /** In-memory snapshot saved when an idle source detaches its WS subscription. */
 interface DetachedSnapshot {
   latestInfo?: SourceEvent;
+  headQueued: Event[];
   stored: Event[];
   approxBytes: number;
   last: number;
@@ -129,6 +130,10 @@ export class ChatSourceImpl implements ChatSource {
   /** Latest chat metadata snapshot (`{ t: 'info', chat }`), kept apart from
    * numbered stored events so `stored` remains strictly ordered by ascending seq. */
   private latestInfo?: SourceEvent;
+  /** The queued events of messages still waiting from before the window the
+   * host replayed (AttachedWindow.queued), given after latestInfo: the
+   * composer shows them queued. */
+  private headQueued: Event[] = [];
   private stored: Event[] = [];
   private approxBytes = 0;
   private liveEvents: Event[] = [];
@@ -188,6 +193,7 @@ export class ChatSourceImpl implements ChatSource {
     this.id = chat;
     if (cached) {
       this.latestInfo = cached.latestInfo;
+      this.headQueued = cached.headQueued;
       this.stored = cached.stored;
       this.approxBytes = cached.approxBytes;
       this.last = cached.last;
@@ -227,6 +233,7 @@ export class ChatSourceImpl implements ChatSource {
     }
     return {
       latestInfo: this.latestInfo,
+      headQueued: this.headQueued,
       stored: this.stored,
       approxBytes: this.approxBytes,
       last: this.last,
@@ -306,6 +313,7 @@ export class ChatSourceImpl implements ChatSource {
     // flushReplay delivers the complete atomic batch.
     if (!this.replaying || this.pendingReset) {
       if (this.latestInfo) fn(this.latestInfo);
+      for (const ev of this.headQueued) fn(ev);
       for (const ev of this.stored) fn(ev);
       for (const ev of this.liveEvents) fn(ev);
     }
@@ -676,6 +684,7 @@ export class ChatSourceImpl implements ChatSource {
       // Another log than the one the source has, or one without the events
       // that follow what it has: from its start/tail.
       this.clearReplay();
+      this.headQueued = [];
       this.stored = [];
       this.approxBytes = 0;
       this.liveEvents = [];
@@ -722,6 +731,8 @@ export class ChatSourceImpl implements ChatSource {
 
     let target = 0;
     const totalSeq = seq ?? 0;
+    // A window of its own (cold): the messages waiting from before it.
+    if (this.last === 0) this.headQueued = win?.queued ?? [];
     if (win && (win.replayFrom !== undefined || win.replayTo !== undefined || win.hasLater)) {
       this.pagedSupported = true;
       if (this.last === 0) this.windowFirst = win.replayFrom ?? first;
@@ -740,17 +751,18 @@ export class ChatSourceImpl implements ChatSource {
     if (target > this.last) {
       this.replaying = true;
       this.replayTarget = target;
-      this.replayBuf.push(this.latestInfo);
+      this.replayBuf.push(this.latestInfo, ...this.headQueued);
       clearTimeout(this.replayTimer);
       this.replayTimer = setTimeout(() => this.flushReplay(false), REPLAY_PROGRESS_MS);
       this.notifyWindow();
     } else {
       this.initialLoading = false;
       if (this.replayBuf.length > 0) {
-        this.replayBuf.push(this.latestInfo);
+        this.replayBuf.push(this.latestInfo, ...this.headQueued);
         this.flushReplay(true);
       } else {
         this.emit(this.latestInfo);
+        for (const ev of this.headQueued) this.emit(ev);
         this.notifyWindow();
         this.resolveJumpWaiters();
       }
@@ -806,6 +818,7 @@ export class ChatSourceImpl implements ChatSource {
     this.pendingReset = false;
     this.forceColdAttach = false;
     this.upgradeLive = false;
+    this.headQueued = [];
     this.stored = [];
     this.approxBytes = 0;
     this.liveEvents = [];

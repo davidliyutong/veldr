@@ -303,8 +303,9 @@ export class Chat {
   /** Synchronous guard while startTurn awaits preparePromptHandoff before emitting User. */
   private turnStarting = false;
   pending = new Map<string, Pending>();
-  /** The messages the adapter queued and did not tell taken or cancelled. */
-  queued = new Set<string>();
+  /** The messages the adapter queued and did not tell taken or cancelled,
+   * each with the seq of the queued event that first told it waiting. */
+  queued = new Map<string, number>();
   /** A turn ended while some waited, and the next turn, which takes them,
    * is to start: the chat works meanwhile (until nextTimer gives up). */
   next = false;
@@ -1280,7 +1281,7 @@ export class Chat {
    * after from (or within optional window `win`), then every event from now on
    * (paused when browsing an earlier `around` window with newer stored events).
    * False for a chat that is no more. */
-  subscribe(s: Subscriber, from: number, win?: { fromSeq: number; toSeq: number; hasLater: boolean }): boolean {
+  subscribe(s: Subscriber, from: number, win?: { fromSeq: number; toSeq: number; hasLater: boolean; queued?: chat.Event[] }): boolean {
     if (this.deleted) return false;
     let replayAfter = from;
     let replayUpTo = this.r.chat.seq;
@@ -1304,6 +1305,7 @@ export class Chat {
         ...(replayFrom ? { replayFrom } : {}),
         ...(replayTo ? { replayTo } : {}),
         ...(hasLater ? { hasLater: true } : {}),
+        ...(win?.queued?.length ? { queued: win.queued } : {}),
       });
     } catch {
       return false;
@@ -2071,7 +2073,8 @@ export class Chat {
         this.emit(ev);
         return;
       case chat.EventType.Queued:
-        this.followQueued(ev);
+        // The seq the event gets (Chat.emit).
+        this.followQueued(ev, this.made.seq + 1);
         this.emit(ev);
         if (this.next && this.queued.size === 0 && !this.nextTaken) {
           // Every message that waited was withdrawn: no turn comes.
@@ -2111,14 +2114,21 @@ export class Chat {
 
   /** Follows the messages the adapter queued: waiting until it tells them
    * taken or cancelled. */
-  private followQueued(ev: chat.Event): void {
+  private followQueued(ev: chat.Event, seq: number): void {
     if (!ev.message) return;
     if (ev.state === chat.QueuedState.Waiting) {
-      if (this.queued.size < MAX_QUEUED) this.queued.add(ev.message);
+      if (this.queued.size < MAX_QUEUED && !this.queued.has(ev.message)) this.queued.set(ev.message, seq);
     } else if (ev.state === chat.QueuedState.Taken || ev.state === chat.QueuedState.Cancelled) {
       if (ev.state === chat.QueuedState.Taken && this.next) this.nextTaken = true;
       this.queued.delete(ev.message);
     }
+  }
+
+  /** The seqs of the queued events that told the messages still waiting,
+   * the oldest first: a page that attaches is given them (Host.attach),
+   * so it shows the messages waiting. */
+  waitingQueued(): number[] {
+    return [...this.queued.values()].sort((a, b) => a - b);
   }
 
   /** Logs, once for each kind, that an adapter's event was left out. */

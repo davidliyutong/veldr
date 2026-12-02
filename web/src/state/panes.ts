@@ -16,6 +16,9 @@ export interface PaneHandle extends ViewHandle {
   paste(text: string): void;
   /** Sends raw encoded bytes directly to the terminal stream. */
   send?(bytes: Uint8Array): void;
+  /** Whether what is sent now reaches the program (false: it would be
+   * dropped, the pane not attached). */
+  canSend?(): boolean;
   /** Opens find, with the selected text as the query. */
   openFind(): void;
   /** The rows on screen as text (tests and the debug handle). */

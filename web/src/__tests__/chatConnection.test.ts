@@ -28,7 +28,7 @@ import {
 import { clearSavedScrolls, setSavedScroll } from '../conversation/scrollState';
 import { liveKey, resetChats, useChats } from '../plugins/chat/state';
 import { MAX_CLIENT_MESSAGE, MAX_SUBS, MAX_SUBS_PER_MACHINE } from '../plugins/chat/protocol';
-import type { ChatEvent, SourceEvent } from '../conversation/model';
+import { emptyConversation, reduceAll, type ChatEvent, type SourceEvent } from '../conversation/model';
 import { useStore } from '../state/store';
 import { FakeChatHub } from './chatFake';
 
@@ -609,6 +609,39 @@ describe('the chat source', () => {
     hub.push({ t: 'event', sub: att.sub, ev: { seq: 20, t: 'user', content: [{ type: 'text', text: 'u20' }] } });
     expect(ts(seen)).toEqual(['info', 'user18', 'user19', 'user20']);
     expect(wins.at(-1)).toEqual({ loading: false, hasEarlier: true, hasLater: false });
+    source.stop();
+  });
+
+  // A message still waiting from before the window the host replayed comes
+  // with the answer (the host's Response.queued): given after the chat, it
+  // shows queued, to later subscribers too, until the agent takes it.
+  it('gives the queued messages waiting from before its window after the chat', async () => {
+    hub.auto = false;
+    const source = new ChatSourceImpl('m', A);
+    const seen: SourceEvent[] = [];
+    source.subscribe((ev) => seen.push(ev));
+    hub.open();
+    const att = hub.ops('attach')[0];
+    const waiting = { seq: 3, t: 'queued', message: 'q1', clientId: 'k1', state: 'queued', content: [{ type: 'text', text: 'later' }] };
+    hub.push({
+      t: 'attached',
+      sub: att.sub,
+      chat: { id: A, kind: 'claude', state: 'working', seq: 20 },
+      first: 1,
+      replayFrom: 19,
+      replayTo: 20,
+      queued: [waiting, { t: 'user' }],
+    });
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 19, t: 'user', content: [{ type: 'text', text: 'u19' }] } });
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 20, t: 'user', content: [{ type: 'text', text: 'u20' }] } });
+    expect(ts(seen)).toEqual(['info', 'queued3', 'user19', 'user20']);
+    const later: SourceEvent[] = [];
+    source.subscribe((ev) => later.push(ev));
+    expect(ts(later)).toEqual(['info', 'queued3', 'user19', 'user20']);
+    const conv = reduceAll(emptyConversation(), later);
+    expect(conv.queued?.map((q) => q.message)).toEqual(['q1']);
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 21, t: 'queued', message: 'q1', state: 'taken' } });
+    expect(reduceAll(emptyConversation(), seen).queued).toEqual([]);
     source.stop();
   });
 

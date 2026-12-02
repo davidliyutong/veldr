@@ -11,6 +11,7 @@ import {
   NOTICES,
   noticeMethod,
   PLAN_STATUSES,
+  QUEUE_OPS,
   reduce,
   TOOL_KINDS,
   TOOL_STATUSES,
@@ -28,6 +29,7 @@ import claudeSessionEvents from '../../../spec/vectors/transcript/claude-session
 import claudeUnknown from '../../../spec/vectors/transcript/claude-unknown.json';
 import claudeQueuedPrompts from '../../../spec/vectors/transcript/claude-queued-prompts.json';
 import claudeHeadless from '../../../spec/vectors/transcript/claude-headless.json';
+import claudeQueueOperations from '../../../spec/vectors/transcript/claude-queue-operations.json';
 
 interface Vector {
   note: string;
@@ -45,11 +47,12 @@ const vectors: Record<string, Vector> = {
   'claude-unknown.json': claudeUnknown,
   'claude-queued-prompts.json': claudeQueuedPrompts,
   'claude-headless.json': claudeHeadless,
+  'claude-queue-operations.json': claudeQueueOperations,
 } as Record<string, Vector>;
 
 // The types and kinds a transcript's events may have, each checked
 // against the model's own by the compiler.
-const EVENT_TYPES = ['update', 'user', 'turn', 'notice'] as const satisfies readonly ChatEventType[];
+const EVENT_TYPES = ['update', 'user', 'turn', 'notice', 'queue'] as const satisfies readonly ChatEventType[];
 const UPDATE_KINDS = [
   'agent_message_chunk',
   'agent_thought_chunk',
@@ -174,6 +177,16 @@ function checkEvent(ev: Json, where: string) {
       expect(METHODS, where).toContain(ev.method);
       if (ev.params !== undefined) expect(isObj(ev.params), where).toBe(true);
       break;
+    case 'queue':
+      expect(QUEUE_OPS, where).toContain(ev.state);
+      if (ev.key !== undefined) expect(ev.key, where).toMatch(/^[0-9a-f]{16}$/);
+      // An entry's removal names it; only an added one of the user's has its text.
+      if (ev.state === 'remove') expect(ev.key, where).toBeDefined();
+      if (ev.content !== undefined) {
+        expect(ev.state, where).toBe('enqueue');
+        for (const b of ev.content as unknown[]) checkBlock(b, where);
+      }
+      break;
   }
 }
 
@@ -205,6 +218,36 @@ describe('transcript vectors', () => {
       });
     });
   }
+  // The agent's own queue as its transcript tells it: what the user sent
+  // while it worked waits until the agent takes it (into the running turn,
+  // or as the next turn's prompt) or the user takes it back; the program's
+  // own entries (a task's notification) are kept for their place, unshown.
+  it('keep the agent’s queue: entries taken, removed or put back go', () => {
+    const shown = (evs: Record<string, unknown>[]) => {
+      let state = emptyConversation();
+      const after: string[][] = [];
+      for (const ev of evs) {
+        state = reduce(state, ev as unknown as ChatEvent);
+        if (ev.t === 'queue') after.push((state.agentQueue ?? []).map((q) => (q.content ? (q.content[0] as { text: string }).text : '·')));
+      }
+      return after;
+    };
+    expect(shown(claudeQueueOperations.events)).toEqual([
+      ['·'],
+      ['·', 'Also update the docs.'],
+      ['·', 'Also update the docs.', 'And keep the old flag.'],
+      ['·', 'And keep the old flag.'],
+      ['And keep the old flag.'],
+      [],
+      ['Never mind, keep it as is.'],
+      ['Never mind, keep it as is.', '·'],
+      [],
+    ]);
+    // A headless session's prompts go through the queue at once.
+    let state = emptyConversation();
+    for (const ev of claudeHeadless.events) state = reduce(state, ev as unknown as ChatEvent);
+    expect(state.agentQueue ?? []).toEqual([]);
+  });
   it('cover every kind of event a transcript gives', () => {
     const seen = new Set<string>();
     for (const v of Object.values(vectors))

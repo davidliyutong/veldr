@@ -2,9 +2,14 @@
 // (conversation/Composer.tsx) with a source of its own: a ChatSource that
 // takes the user's text and types it into the terminal's agent
 // (sendToTerminal.ts: bracketed paste, then Enter, the terminal's state
-// checked before each), and nothing else. Without a chat's capabilities the
-// composer offers no images, mentions, commands, queue, steering or stop,
-// and with textOnly no files or Markdown preview either. A refusal carries
+// checked before each), and nothing else. It shares the chat composer's
+// interaction, not a chat's semantics: it states no chat (ChatInfo), so the
+// composer has no turn, queue, steering or Stop and offers no images,
+// mentions or commands (and with textOnly no files or Markdown preview
+// either); each message goes to the terminal at once, whatever the agent is
+// doing, and the agent takes it as it takes what is typed (Claude Code, for
+// one, holds a message typed while it works in its own queue). A refusal,
+// or a write that failed, keeps the draft and carries
 // its own words and, where the terminal shows why (a confirmation, a list
 // on its screen), Show Terminal (ChatSource.send). Its id names the
 // terminal: the composer keeps the draft by it, and the input history the
@@ -84,7 +89,13 @@ export function createTerminalComposerSource(m: string, terminal: string, opts: 
       const ac = new AbortController();
       sending = ac;
       try {
-        const res = await sendToTerminal(m, terminal, textOf(content), { signal: ac.signal, enterDelayMs: opts.enterDelayMs?.() });
+        let res: Awaited<ReturnType<typeof sendToTerminal>>;
+        try {
+          res = await sendToTerminal(m, terminal, textOf(content), { signal: ac.signal, enterDelayMs: opts.enterDelayMs?.() });
+        } catch {
+          // The write itself failed: said as such, the draft kept.
+          throw new TerminalSendError('failed', sendErrorText('failed', opts.agent()));
+        }
         if (res.ok) return;
         const reason = res.reason ?? 'not_live';
         const inTerminal = reason === 'blocked' || reason === 'menu';

@@ -14,7 +14,17 @@ export const Transcript = {
   Turn: 'turn',
   /** Something that is no session update (method, params). */
   Notice: 'notice',
+  /** An operation on the agent's own queue of the messages typed while it
+   * works (Claude Code's queue-operation lines): state is the operation
+   * (QueueOp), key names the entry's text (a digest) and content is the
+   * text of one the user typed (none for the program's own entries). */
+  Queue: 'queue',
 } as const;
+
+/** The operations of Transcript.Queue: an entry added at the end; the
+ * first entry taken as the next turn's prompt; the entry of key taken into
+ * the running turn or dropped; every entry gone (put back into the input). */
+export const QueueOp = { Enqueue: 'enqueue', Dequeue: 'dequeue', Remove: 'remove', Clear: 'clear' } as const;
 
 export const Turn = { Start: 'start', End: 'end', Error: 'error' } as const;
 
@@ -79,6 +89,9 @@ export interface TranscriptEvent {
   stopReason?: string;
   method?: string;
   params?: unknown;
+  /** Transcript.Queue: the digest of an entry's text, by which its removal
+   * names it. */
+  key?: string;
 }
 
 /** One transcript requested by a tail call. */

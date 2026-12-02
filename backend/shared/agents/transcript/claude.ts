@@ -14,8 +14,9 @@
 // lines known not to be conversation, and counts what it could not read
 // (unknown) without forwarding it. A line is read as hostile (it holds what
 // the agent read): checked whole, decoded only in the members needed.
+import { createHash } from 'node:crypto';
 import { RE2JS } from 're2js';
-import { Notice, Transcript, Turn } from '#shared/proto/agentproto/index.ts';
+import { Notice, QueueOp, Transcript, Turn, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
 import { MAX_BLOCKS, MAX_ITEMS, MAX_TITLE, cutMiddle, cutText, imageBlock, setMeta, type LineOut, type Obj } from './events.ts';
 import { elements, member, memberString, pick, unquote, valid, wellFormed } from './json.ts';
 
@@ -207,12 +208,15 @@ export function parseClaude(line: string, o: LineOut): void {
     case 'attachment':
       claudeAttachment(line, o);
       return;
+    case 'queue-operation':
+      claudeQueue(line, o);
+      return;
     case '':
       // No object with a type: a line that could not be read.
       if (member(line, 'type') === null) o.unknown++;
       return;
     default:
-      // The program's own state (mode, api-request, queue-operation,
+      // The program's own state (mode, api-request,
       // file-history-snapshot, last-prompt, cost-state, …), and kinds of
       // lines newer versions add: no conversation.
       return;
@@ -501,6 +505,58 @@ function claudeAttachment(line: string, o: LineOut): void {
   }
   o.over ||= r.more;
   o.user(prompt);
+}
+
+/** An entry of Claude Code's queue that is the program's own: text that
+ * begins with a tag (a task's notification, another agent's or session's
+ * message, context a hook added), which the user's typing does not. */
+const PROGRAM_ENTRY = /^<[a-z][a-z0-9_-]*[\s>]/;
+
+/** The key of a queue entry's text (Transcript.Queue). */
+const queueKey = (s: string): string => createHash('sha256').update(s).digest('hex').slice(0, 16);
+
+/** A line of Claude Code's queue of the messages sent while it works (a
+ * queue-operation line): enqueue adds an entry at the end (its text, or none
+ * for one of images alone); dequeue takes the first as the next turn's
+ * prompt, whose user line follows; remove takes the entry of its text into
+ * the running turn (absorbed_mid_turn, a queued_command attachment follows)
+ * or as delivered to the agent; popAll puts every entry back into the
+ * input. The entries are the program's too (task notifications, other
+ * agents' messages): every one is told, so a reader's dequeue takes the
+ * entry that was first and a removal names its entry by the key of its
+ * text; only the user's carry the text. */
+function claudeQueue(line: string, o: LineOut): void {
+  if (!valid(line)) return;
+  const m = pick(line, 'operation', 'content', 'timestamp');
+  if (!m) return;
+  const l = new Lenient(m);
+  o.setTime(l.str('timestamp'));
+  const text = l.str('content');
+  const ev: TranscriptEvent = { t: Transcript.Queue, state: '' };
+  switch (l.str('operation')) {
+    case 'enqueue':
+      ev.state = QueueOp.Enqueue;
+      if (text !== '') {
+        ev.key = queueKey(text);
+        if (!PROGRAM_ENTRY.test(text.trimStart().slice(0, 64))) ev.content = [o.textBlock(text)];
+      }
+      break;
+    case 'dequeue':
+      ev.state = QueueOp.Dequeue;
+      break;
+    case 'remove':
+      if (text === '') return;
+      ev.state = QueueOp.Remove;
+      ev.key = queueKey(text);
+      break;
+    case 'popAll':
+      ev.state = QueueOp.Clear;
+      break;
+    default:
+      // An operation of a newer version: the program's own state.
+      return;
+  }
+  o.add(ev);
 }
 
 /** The text between <tag> and </tag> in s; null when s has no such tag. */

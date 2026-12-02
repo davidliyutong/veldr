@@ -46,10 +46,12 @@ import { clearDrafts } from '../conversation/Composer';
 import { useConversationAiHooks } from '../conversation/aiHooks';
 import { clearInputHistory } from '../conversation/inputHistory';
 import { terminalComposerId } from '../components/terminalPreview/terminalComposer';
+import { t } from '../i18n';
 import { useSettings } from '../settings';
 import { registerPane, type PaneHandle } from '../state/panes';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
+import { extended } from './extended';
 import { FakeHub, settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -642,6 +644,186 @@ describe('TerminalPreviewCurtain component behavior', () => {
     });
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
     expect(sendInput(host).value).toBe('');
+  });
+
+  // What the agent holds in its own queue (a message sent while it works,
+  // Claude Code's queue-operation lines) shows under the transcript, read
+  // only, until the agent takes it; its program's own entries do not show.
+  const queueTail = (first: number, next: number, events: unknown[]) => ({
+    tails: [{ kind: 'opencode', session: 'ses_live1234', file: 'f1', first, next, events }],
+  });
+  const heldTexts = () =>
+    Array.from(host.querySelectorAll<HTMLElement>('[data-agent-queued]')).map((e) => e.querySelector('.conv-queued-text')?.textContent);
+  async function showQueue(fetchTail: (url: string) => Promise<unknown>) {
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail: fetchTail as never, waitMs: 5000 },
+          enterDelayMs: 10,
+        }),
+      );
+    });
+    for (let i = 0; i < 4; i++) await act(settle);
+  }
+  const held = [
+    { seq: 0, t: 'user', content: [{ type: 'text', text: 'Inspect screenshot' }] },
+    { seq: 1, t: 'queue', state: 'enqueue', key: 'aaaaaaaaaaaaaaaa' },
+    { seq: 2, t: 'queue', state: 'enqueue', key: 'bbbbbbbbbbbbbbbb', content: [{ type: 'text', text: 'and the docs' }] },
+    { seq: 3, t: 'queue', state: 'enqueue', key: 'cccccccccccccccc', content: [{ type: 'text', text: 'and the tests' }] },
+  ];
+
+  it('shows the messages the agent holds in its own queue until it takes them', async () => {
+    const taken = { seq: 4, t: 'queue', state: 'remove', key: 'bbbbbbbbbbbbbbbb' };
+    await showQueue(async (url) => (url.includes('~0~b') ? queueTail(0, 5, [...held, taken]) : new Promise<never>(() => {})));
+    expect(heldTexts()).toEqual(['and the tests']);
+    const item = host.querySelector<HTMLElement>('[data-agent-queued]')!;
+    expect(item.querySelector('.conv-queued-tag')?.textContent).toBe(t('conversation.agentQueue.tag', { agent: 'OpenCode' }));
+    // Read-only, and not the send bar's: no edit, withdraw or steer.
+    expect(item.querySelector('button')).toBeNull();
+    expect(sendBar(host)!.querySelector('[data-agent-queued], .conv-queued')).toBeNull();
+  });
+
+  // As the transcript grows: live events wait for the view's next frame.
+  extended('drops a message the agent takes while the preview follows the transcript', async () => {
+    let live: ((v: unknown) => void) | undefined;
+    await showQueue(async (url) => {
+      if (url.includes('~0~b')) return queueTail(0, 4, held);
+      if (!live) return new Promise<never>((r) => (live = r as (v: unknown) => void));
+      return new Promise<never>(() => {});
+    });
+    expect(heldTexts()).toEqual(['and the docs', 'and the tests']);
+    await vi.waitFor(() => expect(live).toBeDefined());
+    // One taken into the running turn; then the first of the queue (the
+    // program's own entry) and the next, each as a turn's prompt.
+    await act(async () =>
+      live!(
+        queueTail(4, 8, [
+          { seq: 4, t: 'queue', state: 'remove', key: 'bbbbbbbbbbbbbbbb' },
+          { seq: 5, t: 'user', content: [{ type: 'text', text: 'and the docs' }] },
+          { seq: 6, t: 'queue', state: 'dequeue' },
+          { seq: 7, t: 'queue', state: 'dequeue' },
+        ]),
+      ),
+    );
+    // The view takes live events at its next frame (FRAME_WAIT_MS at the latest).
+    await act(async () => void (await new Promise((r) => setTimeout(r, 1000))));
+    expect(heldTexts()).toEqual([]);
+  });
+
+  // The bar shares the chat composer's interaction, not a chat's semantics:
+  // while the agent works a message goes to the terminal at once (the agent
+  // takes it as typed input), with no queue, steering or Stop and nothing
+  // sent again later; a write that does not reach the terminal keeps the
+  // draft and says so.
+  it('sends to the terminal at once while the agent works, and keeps the draft when the write fails', async () => {
+    const fetchTail = vi.fn(async (url: string) => {
+      if (url.includes('~0~b'))
+        return {
+          tails: [
+            {
+              kind: 'opencode',
+              session: 'ses_live1234',
+              file: 'f1',
+              first: 0,
+              next: 1,
+              events: [{ seq: 0, t: 'user', content: [{ type: 'text', text: 'Inspect screenshot' }] }],
+            },
+          ],
+        };
+      return new Promise<never>(() => {});
+    });
+    hub.event('m', 'agent', 't1', {
+      agent: 'opencode',
+      agent_status: 'working',
+      agent_session: 'ses_live1234',
+      agent_session_source: 'start',
+    });
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail, waitMs: 5000 },
+          enterDelayMs: 10,
+        }),
+      );
+    });
+    for (let i = 0; i < 4; i++) await act(settle);
+    const bar = sendBar(host)!;
+    const setValue = (v: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(sendInput(host), v);
+        sendInput(host).dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    const wait = (ms: number) => act(async () => void (await new Promise((r) => setTimeout(r, ms))));
+
+    // Nothing of a chat's turn: the field sends, as when the agent is idle.
+    await setValue('and the docs');
+    expect(bar.querySelector('.conv-stop')).toBeNull();
+    expect(bar.querySelector('.conv-steer')).toBeNull();
+    expect(bar.querySelector('.conv-queued')).toBeNull();
+    expect(sendButton(host).getAttribute('aria-label')).toBe(t('conversation.send'));
+    expect(sendButton(host).disabled).toBe(false);
+    await act(async () => void sendButton(host).click());
+    // The paste is in the terminal at once; Enter follows its delay.
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`]);
+    await wait(30);
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`, '\r']);
+    expect(sendInput(host).value).toBe('');
+    expect(bar.querySelector('.conv-queued')).toBeNull();
+    // The agent going idle sends nothing again.
+    hub.event('m', 'agent', 't1', {
+      agent: 'opencode',
+      agent_status: 'idle',
+      agent_session: 'ses_live1234',
+      agent_session_source: 'start',
+    });
+    await wait(30);
+    expect(sentChunks).toHaveLength(2);
+
+    // A pane that would drop the bytes (not attached) refuses them: the
+    // draft stays, said in the preview's words.
+    unreg?.();
+    unreg = registerPane('m', 't1', {
+      focus: () => {},
+      type: (t) => sentChunks.push(t),
+      paste: (t) => sentChunks.push(t),
+      send: (b) => sentChunks.push(dec.decode(b)),
+      canSend: () => false,
+      openFind: () => {},
+      screenText: () => '',
+    });
+    await setValue('one more');
+    await act(async () => void sendButton(host).click());
+    await wait(30);
+    expect(sentChunks).toHaveLength(2);
+    expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+    expect(sendInput(host).value).toBe('one more');
+
+    // A write that throws is said the same way, the draft kept.
+    unreg();
+    unreg = registerPane('m', 't1', {
+      focus: () => {},
+      type: () => {},
+      paste: () => {},
+      send: () => {
+        throw new Error('closed');
+      },
+      openFind: () => {},
+      screenText: () => '',
+    });
+    await act(async () => void sendButton(host).click());
+    await wait(30);
+    expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+    expect(sendInput(host).value).toBe('one more');
   });
 
   // The pull pill and the curtain's bottom handle ride the curtain's edge:

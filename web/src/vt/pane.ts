@@ -1236,6 +1236,13 @@ export class TermPane {
     this.textarea.focus({ preventScroll: true });
   }
 
+  /** Whether send now delivers bytes, or holds them for the stream the pane
+   * attaches again for a prelude: not view only, and attached (send drops
+   * them otherwise). */
+  canSend(): boolean {
+    return !this.disposed && !this.o.viewOnly() && (this.stream !== undefined || !!this.queue);
+  }
+
   /** Sends bytes to the program (not when view only). While the pane
    * attaches again for a prelude they wait for the new stream, up to
    * SEND_QUEUE_MAX bytes (what does not fit is dropped, as is everything

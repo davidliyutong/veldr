@@ -262,7 +262,9 @@ describe('a permission', () => {
 
   it('that waits is told of above the composer, whose button shows it and gives it the keyboard', async () => {
     const s = new FakeSource();
-    s.emit(working(), permission('p1', { kind: 'command' }));
+    // A chat's source says the chat first (ChatSource.subscribe): the
+    // composer's banner is a chat's.
+    s.emit({ seq: next(), t: 'info', chat: { state: 'idle' } }, working(), permission('p1', { kind: 'command' }));
     await show(s);
     const banner = q('.conv-banner')!;
     expect(banner.textContent).toContain(t('conversation.waiting', { agent: 'Claude Code' }));

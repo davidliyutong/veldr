@@ -906,6 +906,11 @@ button.conv-path:hover .conv-path-name {
   flex: none;
   padding: 6px 18px 10px;
 }
+/* The agent's own queue (AgentQueue.tsx): where a composer's queue is. */
+.conv-agent-queue {
+  flex: none;
+  padding: 6px 18px 0;
+}
 .conv-box {
   position: relative;
   display: flex;
@@ -1031,6 +1036,12 @@ button.conv-path:hover .conv-path-name {
   align-items: center;
   gap: 6px;
   flex: none;
+}
+/* A press on an action's icon or label is the button's: Send's icon changes
+   as a turn starts or ends (Queue's, the spinner's), and a browser dispatches
+   no click when the node pressed left the page before the release. */
+.conv-input-actions button > * {
+  pointer-events: none;
 }
 .conv-stop {
   display: inline-flex;
@@ -1793,6 +1804,9 @@ button.conv-stop > .lucide {
   }
   .conv-composer {
     padding: 4px 10px 10px;
+  }
+  .conv-agent-queue {
+    padding: 4px 10px 0;
   }
   .conv-bubble {
     max-width: 92%;

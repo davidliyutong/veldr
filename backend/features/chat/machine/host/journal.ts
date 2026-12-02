@@ -637,6 +637,24 @@ export class Journal {
     return { events: picked, hasLater };
   }
 
+  /** The stored events of a chat of the given seqs, the oldest first (at
+   * most 512). */
+  async eventsAt(chatId: string, seqs: readonly number[]): Promise<chat.Event[]> {
+    const want = seqs.filter((n) => Number.isSafeInteger(n)).slice(0, 512);
+    if (want.length === 0) return [];
+    const rows = await this.all(
+      `SELECT json FROM events WHERE chat = ? AND seq IN (${want.map(() => '?').join(',')}) ORDER BY seq`,
+      chatId,
+      ...want,
+    );
+    const out: chat.Event[] = [];
+    for (const r of rows) {
+      const ev = parse<chat.Event | null>(text(r.json!), null);
+      if (ev) out.push(ev);
+    }
+    return out;
+  }
+
   /** The stored events of a chat of the given types, the oldest first. */
   async eventsOf(chatId: string, ...types: string[]): Promise<chat.Event[]> {
     const out: chat.Event[] = [];

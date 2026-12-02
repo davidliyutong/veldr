@@ -4,8 +4,11 @@
 // underlying terminal ALWAYS keeps its original width, height, and PTY cols/rows.
 // - 3 states: `cli` (collapsed pull-down pill), `split` (top overlay, terminal
 //   keeps keyboard focus), `fullscreen` (full overlay + bottom "Send to terminal"
-//   bar: the chat composer with a source that types into the terminal,
-//   terminalComposer.ts, using bracketed paste + 250ms Enter + state recheck,
+//   bar: the chat composer's field and keys with a source that types into
+//   the terminal, terminalComposer.ts, and no chat of its own (no queue,
+//   steering or Stop: a message goes to the terminal at once, whatever the
+//   agent is doing, and the agent takes it as typed input), using bracketed
+//   paste + 250ms Enter + state recheck,
 //   refusing a screen that ends in a selection list or dialog, with the
 //   transcript's and the sent prompts on ArrowUp: conversation/inputHistory.ts,
 //   its draft kept per terminal, a target of dictation). Sending goes to the
@@ -42,7 +45,6 @@ import {
 import { Composer } from '../../conversation/Composer';
 import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import { agentKind } from '../../conversation/kinds';
-import type { QueuedMessage } from '../../conversation/model';
 import { t, type MessageKey } from '../../i18n';
 import { isCommandKey } from '../../keymap';
 import {
@@ -94,11 +96,8 @@ const DRAWN_FRACTION = 0.005;
 /** How long after the pointer's last move its speed is gone, at a release. */
 const RELEASE_IDLE_MS = 80;
 
-/** No messages wait in a terminal's queue (a chat's composer has one). */
-const NO_QUEUED: readonly QueuedMessage[] = [];
 /** No prompts of the transcript (yet). */
 const NO_PROMPTS: readonly string[] = [];
-const noop = () => {};
 
 function fractionForMode(mode: CurtainMode, splitRatio: number): number {
   if (mode === CurtainMode.Cli) return 0;
@@ -632,12 +631,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                 source={sendSource}
                 kind={agent}
                 agent={agentTitle}
-                queued={NO_QUEUED}
-                working={false}
-                waiting={false}
                 viewOnly={viewOnly}
-                allowFull={false}
-                onShowWaiting={noop}
                 inputRef={sendInputRef}
                 history={prompts}
                 historyKey={sendSource.id}
