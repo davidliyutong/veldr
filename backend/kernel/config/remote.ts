@@ -6,7 +6,7 @@
 // one is an administrator's (Placement.admin): an operator cannot open the
 // hub to the network.
 import { isAbsolute } from 'node:path';
-import { advertisedRefusal, MAX_ADVERTISED, parseListenAddress } from '../hublink/listen.ts';
+import { advertisedRefusal, cloudUrlRefusal, MAX_ADVERTISED, parseListenAddress } from '../hublink/listen.ts';
 import { bool, defineModule, enumOf, stringList, text } from './settings/index.ts';
 
 export const RemoteKey = {
@@ -17,6 +17,8 @@ export const RemoteKey = {
   WssAdvertise: 'remote.wss.advertise',
   PairingCode: 'remote.pairing.code',
   PairingRequests: 'remote.pairing.requests',
+  CloudUrl: 'remote.cloud.url',
+  CloudPublish: 'remote.cloud.publish',
 } as const;
 
 /** remote.ssh: auto is on for a headless hub (serve), off for the desktop
@@ -84,5 +86,15 @@ export const REMOTE = defineModule({
     [RemoteKey.WssAdvertise]: stringList({ ...base, default: [], order: 23, check: advertiseRefusal }),
     [RemoteKey.PairingCode]: bool({ ...base, default: true, order: 30 }),
     [RemoteKey.PairingRequests]: bool({ ...base, default: true, order: 31 }),
+    [RemoteKey.CloudUrl]: text({
+      ...base,
+      default: '',
+      order: 40,
+      check: cloudUrlRefusal,
+      flag: 'cloud-url',
+      usage:
+        'base URL of the Cloud server for remote signaling and QR pairing (https://..., or http://127.0.0.1[:port] / http://localhost[:port] for local development); empty disables cloud; also in the UI (an administrator) unless this flag fixes it',
+    }),
+    [RemoteKey.CloudPublish]: bool({ ...base, default: false, order: 41 }),
   },
 });

@@ -7,4 +7,5 @@ export * from './socket-owner.ts';
 export * from './server.ts';
 export * from './wss.ts';
 export * from './remote-types.ts';
+export * from './cloud.ts';
 export * from './publisher.ts';

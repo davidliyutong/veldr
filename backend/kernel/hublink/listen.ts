@@ -13,6 +13,9 @@ export const MAX_ADVERTISED = 4;
 /** The longest advertised address, as a pairing offer takes it. */
 export const MAX_ADVERTISED_URL = 256;
 
+/** Maximum length of a configured Cloud server URL (`remote.cloud.url`). */
+export const MAX_CLOUD_URL = 512;
+
 const HOST_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 
 export interface ListenAddress {
@@ -83,4 +86,58 @@ export function advertisedUrl(item: string, port: number): string {
   const p = m[2] === undefined ? port : Number(m[2]);
   if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error(`port ${m[2] ?? p} out of range`);
   return wssUrl(host, p);
+}
+
+/** Whether hostname is a loopback host where plaintext http:// is allowed for local development. */
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+}
+
+/** Whether a Cloud base URL points to a loopback host (allowing http:// and loopback ICE candidates). */
+export function isLoopbackCloudUrl(url: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Why raw is not a valid `remote.cloud.url`, or undefined when valid ('' disables cloud). */
+export function cloudUrlRefusal(raw: string): string | undefined {
+  if (raw === '') return undefined;
+  if (raw !== raw.trim()) return 'must not have leading or trailing whitespace';
+  if (raw.length > MAX_CLOUD_URL) return `at most ${MAX_CLOUD_URL} characters`;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return 'must be a valid URL';
+  }
+  if (u.username || u.password) return 'must not contain credentials';
+  if (u.search || raw.includes('?')) return 'must not contain a query';
+  if (u.hash || raw.includes('#')) return 'must not contain a fragment';
+  if (!u.hostname) return 'must include a host';
+  if (u.protocol === 'https:') return undefined;
+  if (u.protocol === 'http:' && isLoopbackHostname(u.hostname)) return undefined;
+  return 'must use https:// (or http://127.0.0.1 / http://localhost for local development)';
+}
+
+/** Normalizes a validated Cloud base URL by stripping trailing slashes; returns '' for empty input. */
+export function normalizeCloudUrl(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '';
+  const u = new URL(s);
+  return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
+}
+
+/** Derives the Cloud signaling WebSocket URL (`wss://` or loopback `ws://`) for a Hub ticket. */
+export function cloudSignalingWsUrl(baseUrl: string, hubId: string, ticket: string): string {
+  const norm = normalizeCloudUrl(baseUrl);
+  const u = new URL(norm);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  const prefix = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
+  u.pathname = `${prefix}/v1/signal/${encodeURIComponent(hubId)}`;
+  u.searchParams.set('ticket', ticket);
+  return u.toString();
 }

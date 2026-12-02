@@ -174,6 +174,16 @@ describe('the status', () => {
       }),
       wss: { listen: '', locked: false, listening: false, urls: [] },
       pairing: { code: true, requests: true, codeTtlMs: 300_000, maxCodes: 4, liveCodes: 0, pendingRequests: 0 },
+      cloud: {
+        url: '',
+        locked: false,
+        publish: false,
+        signedIn: false,
+        published: false,
+        connected: false,
+        activeSessions: 0,
+        rtcAvailable: expect.any(Boolean),
+      },
     });
     expect(st.ssh.error).toBeUndefined();
     expect(r.hublink.policy).toEqual({ relay: false, pairingRequests: true, pairingCode: true });
@@ -194,10 +204,12 @@ describe('the status', () => {
   });
 
   test('a flag fixes its setting: locked, and the settings cannot change it', async () => {
-    const r = rig({ flags: { 'wss-listen': '' } });
+    const r = rig({ flags: { 'wss-listen': '', 'cloud-url': 'https://cloud.example.com' } });
     await r.publisher.start();
     expect(r.publisher.status().wss).toMatchObject({ listen: '', locked: true, listening: false });
+    expect(r.publisher.status().cloud).toMatchObject({ url: 'https://cloud.example.com', locked: true, publish: false, signedIn: false });
     expect(() => r.settings.set(RemoteKey.WssListen, '', '127.0.0.1:0')).toThrow(expect.objectContaining({ code: 'locked' }));
+    expect(() => r.settings.set(RemoteKey.CloudUrl, '', 'https://other.example.com')).toThrow(expect.objectContaining({ code: 'locked' }));
   });
 });
 
@@ -235,6 +247,11 @@ describe('the URLs pairing offers name', () => {
       expect(() => settings.set(RemoteKey.WssListen, '', bad)).toThrow(expect.objectContaining({ code: 'invalid' }));
     }
     expect(() => settings.set(RemoteKey.WssCert, '', 'relative/cert.pem')).toThrow(expect.objectContaining({ code: 'invalid' }));
+    for (const badCloud of ['http://cloud.example.com', 'https://u:p@cloud.example.com', 'https://cloud.example.com?q=1', 'ftp://x']) {
+      expect(() => settings.set(RemoteKey.CloudUrl, '', badCloud)).toThrow(expect.objectContaining({ code: 'invalid' }));
+    }
+    settings.set(RemoteKey.CloudUrl, '', 'http://127.0.0.1:8787');
+    expect(settings.get(RemoteKey.CloudUrl)).toBe('http://127.0.0.1:8787');
   });
 });
 

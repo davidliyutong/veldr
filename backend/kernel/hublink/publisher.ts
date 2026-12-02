@@ -27,7 +27,8 @@ import { MAX_LIVE_PAIR_CODES, PAIR_CODE_TTL_MS, type Access } from '../access/in
 import type { Audit } from '../audit.ts';
 import { REMOTE, RemoteKey, SshMode } from '../config/remote.ts';
 import type { Settings } from '../config/settings/index.ts';
-import type { HubIdentity } from '../devices/index.ts';
+import { PairedDevices, type HubIdentity } from '../devices/index.ts';
+import { HubCloudConnector, type HubCloudConnectorOptions } from './cloud.ts';
 import { advertisedUrl, isWildcardHost, MAX_ADVERTISED, MAX_ADVERTISED_URL, parseListenAddress, urlHost, wssUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints, type RemoteStatus } from './remote-types.ts';
 import { HublinkCloseReason, type HublinkServer } from './server.ts';
@@ -53,6 +54,10 @@ export interface PublisherHost {
   readonly nodeInstance: string;
   /** Where the self-signed WSS certificate is kept ('': a new one each start). */
   readonly selfSignedFile: string;
+  /** Where Cloud credentials are kept (`<data>/hub-cloud.json`; '': in-memory only). */
+  readonly cloudFile?: string;
+  /** Optional path to the Go/Pion WebRTC helper binary (`<slug>-rtc`). */
+  readonly rtcBin?: string;
   /** A headless hub (`serve`): client.sock is bound always. */
   readonly headless: boolean;
   /** A failure of what a flag asks for (or of a headless hub's client.sock)
@@ -81,8 +86,24 @@ export interface HubPublisherOptions {
   readonly audit: Audit;
   readonly logger: Logger;
   readonly identity: HubIdentity;
+  readonly devices?: PairedDevices;
   readonly host: PublisherHost;
   readonly system?: Partial<PublisherSystem>;
+  /** Optional overrides for the Cloud connector (offline tests). */
+  readonly cloud?: Partial<
+    Pick<
+      HubCloudConnectorOptions,
+      | 'fetch'
+      | 'createWebSocket'
+      | 'rtcHelper'
+      | 'now'
+      | 'reconnectBaseMs'
+      | 'reconnectMaxMs'
+      | 'pingIntervalMs'
+      | 'rtcOpenTimeoutMs'
+      | 'httpTimeoutMs'
+    >
+  >;
 }
 
 /** The settings as the publisher reads them. */
@@ -94,6 +115,8 @@ interface Desired {
   advertise: string[];
   code: boolean;
   requests: boolean;
+  cloudUrl: string;
+  cloudPublish: boolean;
 }
 
 /** A word for a POSIX shell: as it is when it needs no quoting. */
@@ -160,6 +183,7 @@ export class HubPublisher {
   private readonly o: HubPublisherOptions;
   private readonly sys: PublisherSystem;
   private readonly settings: Settings<(typeof REMOTE)['settings']>;
+  readonly cloud: HubCloudConnector;
   private wss?: WssEndpoint;
   /** The listen address, certificate and key the endpoint was last started with. */
   private wssConfig = '';
@@ -186,6 +210,23 @@ export class HubPublisher {
       ...o.system,
     };
     this.settings = o.settings.of(REMOTE);
+    this.cloud = new HubCloudConnector({
+      hublink: o.hublink,
+      identity: o.identity,
+      devices: o.devices ?? new PairedDevices(),
+      access: o.access,
+      audit: o.audit,
+      logger: o.logger,
+      credentialsFile: o.host.cloudFile ?? '',
+      rtcBin: o.host.rtcBin,
+      hubName: () => this.safe(this.sys.hostname) ?? o.identity.hubId,
+      offerEndpoints: () => this.offerEndpoints(),
+      onStateChange: () => o.access.notify('remote'),
+      platform: this.sys.platform,
+      execPath: this.sys.execPath,
+      env: this.sys.env,
+      ...o.cloud,
+    });
   }
 
   /** Publishes what the settings ask for and follows their changes. Throws
@@ -206,13 +247,14 @@ export class HubPublisher {
     return this.enqueue(() => this.apply(false));
   }
 
-  /** Stops the WSS endpoint and following the settings; client.sock closes with the hublink server. */
+  /** Stops the WSS endpoint, Cloud connector and following the settings; client.sock closes with the hublink server. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.unsubscribe?.();
     if (this.timer !== undefined) clearInterval(this.timer);
     await this.chain;
+    await this.cloud.close();
     await this.stopWss(HublinkCloseReason.ServerShutdown);
   }
 
@@ -241,6 +283,8 @@ export class HubPublisher {
       advertise: s.get(RemoteKey.WssAdvertise),
       code: s.get(RemoteKey.PairingCode),
       requests: s.get(RemoteKey.PairingRequests),
+      cloudUrl: s.get(RemoteKey.CloudUrl),
+      cloudPublish: s.get(RemoteKey.CloudPublish),
     };
   }
 
@@ -264,6 +308,12 @@ export class HubPublisher {
     hublink.setPolicy({ relay: this.sshEnabled(d), pairingRequests: d.requests, pairingCode: d.code });
     await this.applySsh(d, strict);
     await this.applyWss(d, strict);
+    await this.cloud.reconcile({
+      url: d.cloudUrl,
+      publish: d.cloudPublish,
+      locked: this.locked(RemoteKey.CloudUrl),
+      endpoints: this.offerEndpoints(),
+    });
     if (!d.code) access.pairCodes.cancelLive();
     access.notify('remote');
   }
@@ -496,6 +546,7 @@ export class HubPublisher {
         liveCodes: access.pairCodes.liveCount(),
         pendingRequests: access.listPendingPairRequests().length,
       },
+      cloud: this.cloud.status(),
     };
   }
 }

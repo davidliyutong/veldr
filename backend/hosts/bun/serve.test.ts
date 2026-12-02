@@ -20,7 +20,7 @@ import { sendHublinkRequest } from '#kernel/hublink/bridge.ts';
 import type { RemoteStatus } from '#kernel/hublink/remote-types.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
 import { describedFeatures } from '#hosts/common/compose.ts';
-import { OPTIONS, urlFlagsRefusal, wssFlagsRefusal } from './serve.ts';
+import { cloudFlagsRefusal, OPTIONS, urlFlagsRefusal, wssFlagsRefusal } from './serve.ts';
 
 /** Starts `serve` on a new instance in home and resolves with its ready line. */
 function startServe(
@@ -125,6 +125,18 @@ describe('serve', () => {
     expect(wssFlagsRefusal({ 'wss-listen': ':8443' })).toStartWith('--wss-listen ');
     expect(wssFlagsRefusal({ 'wss-listen': '8443' })).toStartWith('--wss-listen ');
     expect(wssFlagsRefusal({ 'wss-listen': '127.0.0.1:8443', 'wss-cert': 'c.pem' })).toContain('go together');
+
+    // --cloud-url sets and locks remote.cloud.url, accepting https:// or loopback http:// only.
+    expect(flags.find((f) => f.name === 'cloud-url')).toMatchObject({ key: RemoteKey.CloudUrl, default: '' });
+    expect(cloudFlagsRefusal({})).toBe('');
+    expect(cloudFlagsRefusal({ 'cloud-url': '' })).toBe('');
+    expect(cloudFlagsRefusal({ 'cloud-url': 'https://cloud.example.com' })).toBe('');
+    expect(cloudFlagsRefusal({ 'cloud-url': 'http://127.0.0.1:8787' })).toBe('');
+    expect(cloudFlagsRefusal({ 'cloud-url': 'http://localhost:8787' })).toBe('');
+    expect(cloudFlagsRefusal({ 'cloud-url': 'http://cloud.example.com' })).toStartWith('--cloud-url: ');
+    const credRefusal = cloudFlagsRefusal({ 'cloud-url': 'https://user:secret@cloud.example.com' });
+    expect(credRefusal).toStartWith('--cloud-url: ');
+    expect(credRefusal).not.toContain('secret');
   });
 
   // The executable refuses to start with credentials in a download URL or with removed browser flags.
