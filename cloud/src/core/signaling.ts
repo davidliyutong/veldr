@@ -148,7 +148,15 @@ export async function generateCloudflareTurnCredentials(
   });
 
   if (!res.ok) {
-    throw new CloudError(502, 'turn_provider_error', `Cloudflare TURN API returned HTTP ${res.status}`);
+    let upstream = '';
+    try {
+      const body = (await res.json()) as { error?: unknown; message?: unknown };
+      if (typeof body?.error === 'string' && body.error.trim()) upstream = `: ${body.error.trim().slice(0, 120)}`;
+      else if (typeof body?.message === 'string' && body.message.trim()) upstream = `: ${body.message.trim().slice(0, 120)}`;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new CloudError(502, `cf_turn_http_${res.status}`, `Cloudflare TURN API returned HTTP ${res.status}${upstream}`);
   }
 
   let parsed: unknown;
@@ -215,6 +223,7 @@ async function resolveIceCredentials(
   const { config } = ctx;
   const stunOnly = normalizeIceUrls(config.stunUrls);
 
+  let fallbackReason: string | undefined;
   if (config.cfTurnKeyId && config.cfTurnApiToken) {
     try {
       return await generateCloudflareTurnCredentials(ctx, {
@@ -223,6 +232,7 @@ async function resolveIceCredentials(
       });
     } catch (err) {
       const code = err instanceof CloudError ? `${err.code} (${err.status}): ${err.message}` : String(err);
+      fallbackReason = err instanceof CloudError ? err.code : 'cf_turn_fetch_error';
       console.error(`[cloud] Cloudflare Realtime TURN credential fetch failed; falling back: ${code}`);
       // Fall back to coturn or STUN if Cloudflare Realtime TURN API is temporarily unavailable.
       if (!config.turnSharedSecret && stunOnly.length === 0 && input.throwIfEmpty) {
@@ -247,6 +257,7 @@ async function resolveIceCredentials(
       credential: '',
       ttlSeconds,
       expiresAt: input.now + ttlSeconds * 1000,
+      ...(fallbackReason ? { fallbackReason } : {}),
     };
   }
 

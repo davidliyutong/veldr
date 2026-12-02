@@ -5,6 +5,7 @@
 name = "veldr-cloud"
 main = "src/worker.ts"
 compatibility_date = "2025-09-01"
+compatibility_flags = ["fetch_redirect_error"]
 
 # Custom domain (optional). Once routes are listed, wrangler turns the *.workers.dev URL off
 # unless workers_dev is set explicitly.

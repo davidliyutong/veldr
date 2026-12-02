@@ -215,6 +215,8 @@ export interface TurnCredentials {
   credential: string;
   ttlSeconds: number;
   expiresAt: number;
+  /** Non-secret diagnostic code when TURN provider lookup failed and fell back to STUN-only. */
+  fallbackReason?: string;
 }
 
 export interface VapidConfig {

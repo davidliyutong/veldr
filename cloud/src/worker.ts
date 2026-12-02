@@ -94,8 +94,27 @@ export function buildWorkerConfig(env: WorkerEnv): CloudConfig {
   };
 }
 
+/**
+ * Workers-safe `fetch` wrapper that emulates `redirect: 'error'` via
+ * `redirect: 'manual'` + explicit 3xx rejection. Earlier Workers compatibility
+ * dates throw `TypeError` on `redirect: 'error'`, which would break Cloudflare
+ * Realtime TURN, OIDC, and Web Push outbound requests before leaving the edge.
+ */
+export function createWorkerFetch(baseFetch: FetchLike = (input, init) => fetch(input, init)): FetchLike {
+  return async (input, init) => {
+    if (init?.redirect !== 'error') {
+      return baseFetch(input, init);
+    }
+    const res = await baseFetch(input, { ...init, redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      throw new TypeError(`Unexpected HTTP redirect (${res.status}) while redirect mode is 'error'`);
+    }
+    return res;
+  };
+}
+
 export function buildWorkerServiceContext(env: WorkerEnv, overrides?: WorkerTestOverrides): CloudServiceContext {
-  const fetchImpl: FetchLike = overrides?.fetchImpl ?? ((input, init) => fetch(input, init));
+  const fetchImpl: FetchLike = overrides?.fetchImpl ?? createWorkerFetch();
   const db = new D1SqlAdapter(env.DB);
   const config = buildWorkerConfig(env);
 

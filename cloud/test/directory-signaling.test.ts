@@ -20,7 +20,7 @@ import {
   DO_HEADER_PEER_ID,
   DO_HEADER_ROLE,
 } from '../src/do/hubSignaling';
-import { buildWorkerConfig, handleWorkerFetch } from '../src/worker';
+import { buildWorkerConfig, createWorkerFetch, handleWorkerFetch } from '../src/worker';
 import { createMockSignalingDOHarness, createMockWorkerEnv, createTestHarness, createTestUser, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
@@ -458,6 +458,18 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     expect(fallbackTurn.urls).toEqual([DEFAULT_CLOUDFLARE_STUN_URL]);
     expect(fallbackTurn.username).toBe('');
     expect(fallbackTurn.credential).toBe('');
+    expect(fallbackTurn.fallbackReason).toBe('cf_turn_http_503');
+
+    // createWorkerFetch translates redirect: 'error' -> 'manual' for Workers compatibility and rejects 3xx responses.
+    const seenRedirects: Array<string | undefined> = [];
+    const safeFetch = createWorkerFetch(async (_input, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(null, { status: seenRedirects.length === 1 ? 200 : 302, headers: { Location: 'https://evil.test' } });
+    });
+    const okRes = await safeFetch('https://rtc.live.cloudflare.com/test', { method: 'POST', redirect: 'error' });
+    expect(okRes.status).toBe(200);
+    await expect(safeFetch('https://rtc.live.cloudflare.com/test', { method: 'POST', redirect: 'error' })).rejects.toThrow(/redirect/i);
+    expect(seenRedirects).toEqual(['manual', 'manual']);
 
     // Worker config defaults STUN_URLS to Cloudflare STUN and supports STUN_URLS=none
     const { env } = createMockWorkerEnv({ sqlite: harness.db, now: harness.clock.now });

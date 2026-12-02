@@ -198,7 +198,8 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     const iceState = pc.iceConnectionState ?? 'unknown';
     const localSummary = `${localCandStats.host}h/${localCandStats.srflx}s/${localCandStats.relay}r`;
     const remoteSummary = `${remoteCandStats.host}h/${remoteCandStats.srflx}s/${remoteCandStats.relay}r`;
-    return `${base} (ice=${iceState}, ans=${answerReceived ? 'yes' : 'no'}, turn=${hasTurn ? 'yes' : 'no'}, local=${localSummary}, remote=${remoteSummary})`;
+    const turnLabel = hasTurn ? 'yes' : ticketRes.turn.fallbackReason ? `no:${ticketRes.turn.fallbackReason}` : 'no';
+    return `${base} (ice=${iceState}, ans=${answerReceived ? 'yes' : 'no'}, turn=${turnLabel}, local=${localSummary}, remote=${remoteSummary})`;
   };
   let leaseId: string | null = ticketRes.lease?.lease.id ?? null;
   const leaseToken: string | null = ticketRes.lease?.leaseToken ?? null;

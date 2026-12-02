@@ -105,6 +105,7 @@ export interface CloudTurnCredentials {
   readonly credential: string;
   readonly ttlSeconds: number;
   readonly expiresAt: number;
+  readonly fallbackReason?: string;
 }
 
 export interface CloudSessionLease {
