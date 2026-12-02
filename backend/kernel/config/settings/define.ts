@@ -39,6 +39,9 @@ export interface Placement {
    * dashes), with usage as its help. */
   flag?: string;
   usage?: string;
+  /** Only an administrator of the hub may change it (what opens the hub to
+   * the network: kernel/config/routes.ts refuses others `forbidden`). */
+  admin?: boolean;
 }
 
 export interface Setting<T extends SettingValue = SettingValue> {
@@ -54,6 +57,8 @@ export interface Setting<T extends SettingValue = SettingValue> {
   readonly group?: string;
   readonly flag?: string;
   readonly usage?: string;
+  /** Only an administrator of the hub may change it. */
+  readonly admin?: boolean;
   /** The values of an enum. */
   readonly enum?: readonly string[];
   /** A number's bounds (absent: unbounded); integer refuses fractions;
@@ -155,6 +160,7 @@ function setting<T extends SettingValue>(
     order: o.order ?? 0,
     ...(o.group ? { group: o.group } : {}),
     ...(o.flag ? { flag: o.flag, usage: o.usage ?? '' } : {}),
+    ...(o.admin ? { admin: true } : {}),
     ...extra,
   };
 }

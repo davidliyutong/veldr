@@ -283,7 +283,12 @@
   flex-direction: column;
   box-sizing: border-box;
   padding: 0 1px 1px 0;
-  contain: layout style paint;
+  /* Style containment only. Layout or paint containment would make each
+     pane a stacking context and the containing block of fixed elements:
+     Monaco's hover and suggest widgets, fixed by window coordinates, would
+     land off by the pane's offset and be cut at the pane's edges (paint).
+     Panes not shown skip rendering (.pane.kept). */
+  contain: style;
 }
 .tab-panes.alone .pane {
   padding: 0;

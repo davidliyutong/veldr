@@ -1,11 +1,21 @@
 // Zustand cache of whiteboard summaries (metadata only; scene JSON lives in
-// hub SQLite and is loaded on demand by WhiteboardPane) plus helpers to open
-// whiteboards as layout tabs storing `boardId` only.
+// hub SQLite and is loaded on demand by WhiteboardPane), the boards this
+// browser opened lately (recent.ts), and helpers to open whiteboards as
+// layout tabs storing `boardId` only, rename and delete them.
 import { create } from 'zustand';
 import { actions } from '../../actions';
+import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import { whiteboardApi, whiteboardErrorText, type WhiteboardChangeEvent, type WhiteboardSummary, type WorkspaceRef } from './api';
+import {
+  whiteboardApi,
+  WhiteboardChange,
+  whiteboardErrorText,
+  type WhiteboardChangeEvent,
+  type WhiteboardSummary,
+  type WorkspaceRef,
+} from './api';
+import { forgetRecent, readRecent, rememberOpened, type RecentBoard } from './recent';
 import { whiteboardViewFields } from './view';
 
 export interface WhiteboardsState {
@@ -16,7 +26,11 @@ export interface WhiteboardsState {
   deleted: Record<string, true>;
   /** Last /ws change event per boardId so open panes react cleanly. */
   lastChange: Record<string, WhiteboardChangeEvent>;
+  /** When this browser last showed each board in a pane (recent.ts). */
+  opened: Record<string, number>;
 }
+
+const openedMap = (list: readonly RecentBoard[]): Record<string, number> => Object.fromEntries(list.map((r) => [r.id, r.at]));
 
 export const useWhiteboards = create<WhiteboardsState>(() => ({
   boards: {},
@@ -24,15 +38,22 @@ export const useWhiteboards = create<WhiteboardsState>(() => ({
   loaded: false,
   deleted: {},
   lastChange: {},
+  opened: openedMap(readRecent()),
 }));
 
 let inflightList: Promise<WhiteboardSummary[]> | undefined;
 
+const byUpdated = (a: WhiteboardSummary, b: WhiteboardSummary) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
+
+/** Takes a board's summary, unless the one known is of a later change (an
+ * answer that arrives after the broadcast of another client's rename). */
 export function noteBoardSummary(summary: WhiteboardSummary): void {
   useWhiteboards.setState((s) => {
+    const known = s.boards[summary.id];
+    if (known && known.updatedAt > summary.updatedAt) return s;
     const boards = { ...s.boards, [summary.id]: summary };
     const order = Object.values(boards)
-      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+      .sort(byUpdated)
       .map((b) => b.id);
     const deleted = { ...s.deleted };
     delete deleted[summary.id];
@@ -41,12 +62,18 @@ export function noteBoardSummary(summary: WhiteboardSummary): void {
 }
 
 export function noteBoardDeleted(boardId: string): void {
+  const opened = openedMap(forgetRecent(new Set([boardId])));
   useWhiteboards.setState((s) => {
     const boards = { ...s.boards };
     delete boards[boardId];
     const order = s.order.filter((id) => id !== boardId);
-    return { boards, order, deleted: { ...s.deleted, [boardId]: true } };
+    return { boards, order, deleted: { ...s.deleted, [boardId]: true }, opened };
   });
+}
+
+/** Notes that a pane shows board `boardId` now (the landing's recent boards). */
+export function noteBoardOpened(boardId: string, at = Date.now()): void {
+  useWhiteboards.setState({ opened: openedMap(rememberOpened(boardId, at)) });
 }
 
 export function loadWhiteboards(): Promise<WhiteboardSummary[]> {
@@ -80,54 +107,85 @@ export function isBoundToWorkspace(workspaces: readonly WorkspaceRef[], machine:
   return workspaces.some((w) => w.machine === machine && w.workspace === workspace);
 }
 
-/** Handles /ws plugin broadcasts from backend/features/whiteboard. */
+/** A board on the landing: when it was last opened here or changed on the hub, whichever is later. */
+export interface RecentEntry {
+  board: WhiteboardSummary;
+  at: number;
+  /** Whether `at` is this browser's opening (else the hub's last change). */
+  opened: boolean;
+}
+
+/** The hub's boards, the latest opened here or changed first. */
+export function recentBoards(boards: readonly WhiteboardSummary[], opened: Readonly<Record<string, number>>): RecentEntry[] {
+  return boards
+    .map((board) => {
+      const seen = opened[board.id] ?? 0;
+      return seen >= board.updatedAt ? { board, at: seen, opened: true } : { board, at: board.updatedAt, opened: false };
+    })
+    .sort((a, b) => b.at - a.at || a.board.id.localeCompare(b.board.id));
+}
+
+/** Reads the list again once a read in flight, which may have been
+ * answered before the change, is done. */
+function reloadWhiteboards(): void {
+  const before = inflightList;
+  void (before ? before.catch(() => []).then(() => loadWhiteboards()) : loadWhiteboards()).catch(() => {});
+}
+
+/** Handles /ws plugin broadcasts from backend/features/whiteboard. A
+ * broadcast reaches every page, so it names a board and its version only:
+ * titles and the rest are read again from the list, which the hub gives
+ * those that may read the boards. */
 export function applyWhiteboardMessage(data: unknown): void {
   if (!data || typeof data !== 'object') return;
   const ev = data as Partial<WhiteboardChangeEvent>;
   if (ev.t !== 'changed' || typeof ev.boardId !== 'string' || !ev.boardId) return;
   const change: WhiteboardChangeEvent = {
     t: 'changed',
-    kind: ev.kind ?? 'updated',
+    kind: ev.kind ?? WhiteboardChange.Updated,
     boardId: ev.boardId,
     ...(typeof ev.version === 'number' ? { version: ev.version } : {}),
+    ...(typeof ev.updatedAt === 'number' ? { updatedAt: ev.updatedAt } : {}),
   };
   useWhiteboards.setState((s) => ({
     lastChange: { ...s.lastChange, [change.boardId]: change },
   }));
-  if (change.kind === 'deleted') {
+  if (change.kind === WhiteboardChange.Deleted) {
     noteBoardDeleted(change.boardId);
+    return;
+  }
+  if (change.kind === WhiteboardChange.Renamed) {
+    reloadWhiteboards();
     return;
   }
   void loadWhiteboards().catch(() => {});
 }
 
-/** Creates a new whiteboard bound to (machine, workspace) and opens it in a new
- * tab whose layout leaf stores `boardId` ONLY. */
-export async function openNewWhiteboard(machine: string, workspace?: string): Promise<string | undefined> {
-  if (useStore.getState().viewOnly) {
-    // Viewers cannot create new boards; open an existing one or an empty picker tab.
-    const existing = await loadWhiteboards().catch(() => []);
-    const bound = workspace ? existing.find((b) => isBoundToWorkspace(b.workspaces, machine, workspace)) : existing[0];
-    const targetId = bound?.id ?? existing[0]?.id ?? '';
-    return actions.openView(machine, whiteboardViewFields(targetId), { tab: true });
-  }
+/** Opens a new whiteboard tab on its landing (a new board, or a recent one). */
+export function openWhiteboardLanding(machine: string): Promise<string> {
+  return actions.openView(machine, whiteboardViewFields(''), { tab: true });
+}
+
+/** Creates a whiteboard bound to (machine, workspace) and returns its id, or
+ * undefined after telling the user why it could not. */
+export async function createWhiteboard(machine: string, workspace?: string): Promise<string | undefined> {
   try {
     const workspaces: WorkspaceRef[] = workspace ? [{ machine, workspace }] : [];
-    const created = await whiteboardApi.create({ workspaces });
-    noteBoardSummary({
-      id: created.id,
-      title: created.title,
-      version: created.version,
-      bytes: created.bytes,
-      createdAt: created.createdAt,
-      updatedAt: created.updatedAt,
-      workspaces: created.workspaces,
-    });
-    return actions.openView(machine, whiteboardViewFields(created.id), { tab: true });
+    const { data: _data, ...summary } = await whiteboardApi.create({ workspaces });
+    noteBoardSummary(summary);
+    return summary.id;
   } catch (e) {
     useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
     return undefined;
   }
+}
+
+/** Creates a new whiteboard bound to (machine, workspace) and opens it in a
+ * new tab whose layout leaf stores `boardId` ONLY. */
+export async function openNewWhiteboard(machine: string, workspace?: string): Promise<string | undefined> {
+  if (useStore.getState().viewOnly) return openWhiteboardLanding(machine);
+  const id = await createWhiteboard(machine, workspace);
+  return id ? actions.openView(machine, whiteboardViewFields(id), { tab: true }) : undefined;
 }
 
 /** Opens an existing whiteboard by boardId in a tab (reusing a tab in the same
@@ -137,4 +195,36 @@ export function openExistingWhiteboard(machine: string, boardId: string): Promis
     tab: true,
     reuse: (v) => v.boardId === boardId,
   });
+}
+
+/** Renames a board without touching its version or scene (PUT …/title);
+ * the board as the hub keeps it, or undefined after telling the user why not. */
+export async function renameWhiteboard(boardId: string, title: string): Promise<WhiteboardSummary | undefined> {
+  try {
+    const saved = await whiteboardApi.rename(boardId, title);
+    noteBoardSummary(saved);
+    return saved;
+  } catch (e) {
+    useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
+    return undefined;
+  }
+}
+
+/** Deletes a board once the user confirms; whether it is gone. */
+export async function deleteWhiteboard(boardId: string, title: string): Promise<boolean> {
+  const ok = await confirmDialog({
+    title: t('whiteboard.deleteConfirmTitle'),
+    message: t('whiteboard.deleteConfirm', { title: title || t('whiteboard.untitled') }),
+    confirm: t('whiteboard.deleteConfirmButton'),
+    danger: true,
+  });
+  if (!ok) return false;
+  try {
+    await whiteboardApi.remove(boardId);
+    noteBoardDeleted(boardId);
+    return true;
+  } catch (e) {
+    useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
+    return false;
+  }
 }

@@ -40,6 +40,7 @@ import {
   MAX_WAIT_SECONDS,
   nodePrincipal,
   type ApprovalRecord,
+  type BrowserCaller,
   type BrowserCdpAction,
   type BrowserCdpBridge,
   type BrowserExtractorBridge,
@@ -300,7 +301,7 @@ export class CollabService {
   }
 
   /** Explicit user takeover of a browser view (aborts in-flight CDP ops, detaches debugger, locks view). */
-  async takeOverBrowserView(viewId: string, client: Client, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
+  async takeOverBrowserView(viewId: string, caller: BrowserCaller, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
     if (!viewId || !validCollabId(viewId)) throw new Fail('invalid_view', 400, 'invalid viewId');
     const at = this.now();
     this.takenOverViews.set(viewId, { reason: 'explicit', at });
@@ -311,7 +312,7 @@ export class CollabService {
       this.activeBrowserOps.delete(viewId);
     }
     this.emit({ kind: 'browser_takeover', viewId, takenOver: true, reason: 'explicit', at });
-    const res = await this.browserCdp.takeOver(viewId, { client, reason: 'explicit', signal });
+    const res = await this.browserCdp.takeOver(viewId, { ...caller, reason: 'explicit', signal });
     return {
       ...res,
       viewId,
@@ -322,9 +323,9 @@ export class CollabService {
   }
 
   /** Explicit user re-authorization unlocking agent browser automation on `viewId`. */
-  async reauthorizeBrowserView(viewId: string, client: Client, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
+  async reauthorizeBrowserView(viewId: string, caller: BrowserCaller, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
     if (!viewId || !validCollabId(viewId)) throw new Fail('invalid_view', 400, 'invalid viewId');
-    const res = await this.browserCdp.reauthorize(viewId, { client, signal });
+    const res = await this.browserCdp.reauthorize(viewId, { ...caller, signal });
     if (res.status === 'ok' && !res.takenOver) {
       this.takenOverViews.delete(viewId);
       this.emit({ kind: 'browser_takeover', viewId, takenOver: false, reason: 'reauthorized', at: this.now() });
@@ -344,9 +345,9 @@ export class CollabService {
   }
 
   /** Queries current takeover status of `viewId` from desktop and backend cache. */
-  async getBrowserTakeoverStatus(viewId: string, client: Client, signal?: AbortSignal, viaNode?: boolean): Promise<BrowserTakeoverStatus> {
+  async getBrowserTakeoverStatus(viewId: string, caller: BrowserCaller, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
     if (!viewId || !validCollabId(viewId)) throw new Fail('invalid_view', 400, 'invalid viewId');
-    const remote = await this.browserCdp.takeoverStatus(viewId, { client, ...(viaNode ? { viaNode } : {}), signal });
+    const remote = await this.browserCdp.takeoverStatus(viewId, { ...caller, signal });
     const local = this.takenOverViews.get(viewId);
     if (remote.status === 'ok') {
       if (remote.takenOver && !local) {
@@ -759,7 +760,14 @@ export class CollabService {
         throw new Fail('collab_mcp_disabled', 403, 'collaboration MCP is disabled for this workspace');
       }
       const approvalId = typeof args.approvalId === 'string' && args.approvalId ? args.approvalId : undefined;
-      const viaNode = Boolean(ctx.verifiedNodeId);
+      // Browser calls act for the principal that started the session's
+      // chain: only the desktop app's own windows and the agents they
+      // started reach the built-in hub's stdio channel (its owner's browser).
+      const browserCaller: BrowserCaller = {
+        client: ctx.client,
+        ...(ctx.verifiedNodeId ? { viaNode: true } : {}),
+        origin: this.store.sessionOrigin(session.sessionId) ?? '',
+      };
       switch (toolName) {
         // 1. Identity & discovery
         case 'whoami':
@@ -811,13 +819,13 @@ export class CollabService {
         case 'open_browser':
           return this.toolOpenBrowser(session, args, approvalId, callSignal);
         case 'list_browser':
-          return this.toolListBrowser(session, args, ctx.client, viaNode, approvalId, callSignal);
+          return this.toolListBrowser(session, args, browserCaller, approvalId, callSignal);
         case 'read_browser':
-          return this.toolReadBrowser(session, args, ctx.client, viaNode, approvalId, callSignal);
+          return this.toolReadBrowser(session, args, browserCaller, approvalId, callSignal);
         case 'browser_act':
-          return this.toolBrowserAct(session, args, ctx.client, viaNode, approvalId, callSignal);
+          return this.toolBrowserAct(session, args, browserCaller, approvalId, callSignal);
         case 'browser_takeover_status':
-          return this.toolBrowserTakeoverStatus(session, args, ctx.client, viaNode, approvalId, callSignal);
+          return this.toolBrowserTakeoverStatus(session, args, browserCaller, approvalId, callSignal);
 
         // 5. User comms
         case 'notify_user':
@@ -1477,8 +1485,9 @@ export class CollabService {
     const created = this.store.registerSession({
       sessionId: spawnedId,
       // The spawned agent runs on nodeId: it calls through that node's own
-      // connection, not as its spawner.
+      // connection, not as its spawner, yet acts for its spawner's origin.
       principal: nodePrincipal(nodeId),
+      origin: this.store.sessionOrigin(session.sessionId) ?? '',
       nodeId,
       workspaceId,
       agentKind,
@@ -1742,8 +1751,7 @@ export class CollabService {
   private async toolListBrowser(
     session: CollabSession,
     args: Record<string, unknown>,
-    client: Client,
-    viaNode: boolean,
+    caller: BrowserCaller,
     approvalId: string | undefined,
     signal: AbortSignal,
   ) {
@@ -1760,7 +1768,7 @@ export class CollabService {
       approvalId,
       signal,
     });
-    const res = await this.browser.listViews({ client, ...(viaNode ? { viaNode } : {}), nodeId, workspaceId, signal });
+    const res = await this.browser.listViews({ ...caller, nodeId, workspaceId, signal });
     return {
       status: res.status,
       ...(res.code ? { code: res.code } : {}),
@@ -1771,8 +1779,7 @@ export class CollabService {
   private async toolReadBrowser(
     session: CollabSession,
     args: Record<string, unknown>,
-    client: Client,
-    viaNode: boolean,
+    caller: BrowserCaller,
     approvalId: string | undefined,
     signal: AbortSignal,
   ) {
@@ -1800,7 +1807,7 @@ export class CollabService {
       signal,
     });
 
-    const raw = await this.browser.readView(viewId, { client, ...(viaNode ? { viaNode } : {}), nodeId, workspaceId, signal });
+    const raw = await this.browser.readView(viewId, { ...caller, nodeId, workspaceId, signal });
     return sanitizeBrowserReadResult(raw);
   }
 
@@ -1948,8 +1955,7 @@ export class CollabService {
   private async toolBrowserAct(
     session: CollabSession,
     args: Record<string, unknown>,
-    client: Client,
-    viaNode: boolean,
+    caller: BrowserCaller,
     approvalId: string | undefined,
     signal: AbortSignal,
   ) {
@@ -1990,6 +1996,11 @@ export class CollabService {
         viewId,
         action,
       };
+    }
+    // A browser the session's calls do not reach (another's, or none
+    // attached) asks nobody for an approval no one could give.
+    if ((caller.client === 'desktop' || caller.viaNode) && this.browserCdp.decider && !this.browserCdp.decider(caller.origin)) {
+      return { status: 'unavailable', code: 'unavailable', message: 'no desktop browser serves this session', viewId, action };
     }
 
     return this.trackBrowserOp(viewId, signal, async (opSignal) => {
@@ -2046,7 +2057,7 @@ export class CollabService {
 
       const raw = await this.browserCdp.act(
         { viewId, action, params, sessionId: session.sessionId },
-        { client, ...(viaNode ? { viaNode } : {}), nodeId, workspaceId, signal: opSignal },
+        { ...caller, nodeId, workspaceId, signal: opSignal },
       );
       if (raw.status === 'user_takeover' || raw.code === 'user_takeover') {
         this.takenOverViews.set(viewId, { reason: 'user_input', at: this.now() });
@@ -2065,8 +2076,7 @@ export class CollabService {
   private async toolBrowserTakeoverStatus(
     session: CollabSession,
     args: Record<string, unknown>,
-    client: Client,
-    viaNode: boolean,
+    caller: BrowserCaller,
     approvalId: string | undefined,
     signal: AbortSignal,
   ) {
@@ -2090,7 +2100,7 @@ export class CollabService {
       detail: { viewId },
       signal,
     });
-    return this.getBrowserTakeoverStatus(viewId, client, signal, viaNode);
+    return this.getBrowserTakeoverStatus(viewId, caller, signal);
   }
 
   private toolNotifyUser(session: CollabSession, args: Record<string, unknown>) {

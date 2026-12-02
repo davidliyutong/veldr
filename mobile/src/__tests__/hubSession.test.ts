@@ -4,78 +4,18 @@
 // operations client. The phone is a paired device of class `mobile`, so the
 // Hub admits the mobile operation set and refuses every other route.
 import { afterEach, describe, expect, it } from 'vitest';
-import { discard } from '../../../backend/shared/lib/log.ts';
-import { createMemoryTransportPair } from '../../../backend/shared/proto/hublink/memory.ts';
-import { Access } from '../../../backend/kernel/access/index.ts';
-import { auditLog } from '../../../backend/kernel/audit.ts';
-import { Keybindings } from '../../../backend/kernel/config/keybindings/index.ts';
-import { hubModules } from '../../../backend/kernel/config/registry.ts';
-import { Settings } from '../../../backend/kernel/config/settings/index.ts';
-import { PairedDevices, ephemeralHubIdentity } from '../../../backend/kernel/devices/index.ts';
-import { createHub } from '../../../backend/kernel/hub.ts';
-import { Guard } from '../../../backend/kernel/http/guard.ts';
-import { HublinkServer } from '../../../backend/kernel/hublink/server.ts';
-import { Machines } from '../../../backend/kernel/machines/manager.ts';
-import { Registry } from '../../../backend/kernel/machines/registry.ts';
-import { describedFeatures, hostRoutes } from '../../../backend/hosts/common/compose.ts';
 import { APP_SLUG } from '../brand.ts';
 import { HubOpsLink, MobileOpsClient, type MobileWireEvent } from '../ops/index.ts';
-import { generateMobileDeviceKeyBundle, type MobileDeviceKeyBundle } from '../storage/index.ts';
-import {
-  hubHost,
-  hublinkChannel,
-  hublinkRequest,
-  openMobileHublinkSession,
-  type MobileHublinkSession,
-  type Transport,
-} from '../transport/index.ts';
+import { generateMobileDeviceKeyBundle } from '../storage/index.ts';
+import { hubHost, hublinkChannel, hublinkRequest } from '../transport/index.ts';
+import { hubRig as makeHubRig, type Cleanups } from './hubRig.ts';
 
-const cleanups: Array<() => Promise<void> | void> = [];
+const cleanups: Cleanups = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
 
-function hubRig() {
-  const audit: Array<Record<string, unknown>> = [];
-  const access = new Access();
-  const identity = ephemeralHubIdentity();
-  const devices = new PairedDevices();
-  const features = describedFeatures();
-  const settings = new Settings('', { modules: hubModules(features) });
-  const hub = createHub({
-    guard: new Guard({ allowedOrigins: [], logger: discard }),
-    audit: auditLog((line) => audit.push(JSON.parse(line) as Record<string, unknown>)),
-    access,
-    logger: discard,
-    machines: new Machines({
-      specs: [{ id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu.example', enabled: true }],
-      registry: Registry.memory(),
-      logger: discard,
-      dial: () => Promise.reject(new Error('offline')),
-    }),
-    settings,
-    features,
-  });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
-  const server = new HublinkServer({ hub, identity, devices, access, audit: hub.http.options.audit, settings, logger: discard });
-  cleanups.push(async () => {
-    await server.close();
-    stopRoutes();
-  });
-
-  /** Connects the phone with keys over an in-memory transport, as its WSS or WebRTC one would. */
-  const connect = async (keys: MobileDeviceKeyBundle): Promise<MobileHublinkSession> => {
-    const { client, server: serverSide } = createMemoryTransportPair();
-    void server.acceptTransport(serverSide, { remote: '192.0.2.7:50000' });
-    const session = await openMobileHublinkSession(client as unknown as Transport, {
-      staticKeyPair: { privateKey: keys.noisePrivateKey, publicKey: keys.noisePublicKeyRaw },
-      pinnedHubPubkey: identity.staticKeyPair.publicKey,
-    });
-    cleanups.push(() => session.close('test done'));
-    return session;
-  };
-  return { identity, devices, server, audit, connect };
-}
+const hubRig = () => makeHubRig(cleanups);
 
 describe('the phone on a real Hub (same hublink session layer as the desktop)', () => {
   it('carries the mobile operation set to the Hub routes and gets the Hub answers', async () => {
@@ -115,7 +55,7 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
 
     // The Hub saw an authenticated mobile session of that device.
     const opened = rig.audit.find((a) => a.event === 'hublink.session_open');
-    expect(opened).toMatchObject({ device: device.id, device_class: 'mobile', transport: 'memory' });
+    expect(opened).toMatchObject({ device: device.id, device_class: 'mobile', transport: 'wss' });
   });
 
   it('is refused every route outside the mobile operation set by the Hub itself', async () => {
@@ -153,9 +93,12 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     expect(session.closed).toBe(false);
   });
 
-  it('gets only the pairing mode from a Hub that does not know the phone', async () => {
+  it('gets only the pairing mode from a Hub that does not know the phone and takes pairing codes', async () => {
     const rig = hubRig();
     const keys = await generateMobileDeviceKeyBundle('acc_1');
+    // Without pairing codes the Hub refuses a phone it does not know at the handshake.
+    await expect(rig.connect(keys)).rejects.toMatchObject({ code: 'device_unknown' });
+    rig.server.setPolicy({ pairingCode: true });
     const session = await rig.connect(keys);
     expect(session.noise.mode).toBe('pairing');
     const ops = new MobileOpsClient();

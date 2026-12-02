@@ -33,6 +33,7 @@
 - **对话**：标签页可以是与 Claude Code、Codex、Antigravity（ACP）、Kimi Code 或 Grok 的对话，智能体在任意机器上不经终端运行。
   文字边生成边显示，权限请求、提问和计划在卡片里回答；支持按服务商筛选可见模型、设置新对话的启动模型（固定模型或沿用上次选择）、切换思考强度和模式（只有机器允许时才能完全访问）。
   输入框支持图片、递归 `@` 文件补全与文件选择器、Markdown 编辑辅助与预览、用 ↑/↓ 调出之前的提示词、可逐条撤回与显式打断/引导的排队消息，以及点击上下文用量手动压缩、后台任务与子智能体控制，还有分叉、编辑回退与跨智能体切换。
+  对话左侧的导航条标出你的消息和智能体的回复，点击即可跳到对应消息。
   每台机器上的对话宿主在断线后保留对话（上限由你设定），并停止空闲的智能体；对话计入智能体列表。
   会话可以在终端和对话之间双向切换（[37](docs/features/37-agent-chats.md)）。
 - **终端历史**：为某台机器打开后（终端输出里可能有机密，默认关闭），机器会保存有上限的终端输出快照。
@@ -48,11 +49,12 @@
 - **查找**：按 ⌘F（其他系统为 Ctrl+Shift+F）可在窗格的输出里查找文字，包括滚动回看的内容。
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传并粘贴路径；任何路径都可以下载，文件夹打包成 zip。
   状态栏显示传输进度。
-- **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`，默认不监听 TCP 端口），桌面应用（经 SSH）与 Mobile PWA（经显式启用的 WSS 端点）通过 Noise IK hublink 连接。
+- **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`），或发布桌面应用的内置 hub，默认都不监听 TCP 端口；已配对的桌面应用（经 SSH 或 WSS）与 Mobile PWA（经管理员发布的 WSS 端点）通过 Noise IK hublink 连接。
+  设备用 hub 管理员批准的一次性配对码配对。
   已配对客户端共享终端、布局与对话，每个用户和设备类别的权限由 hub 数据库中按标签授予的权限决定（在另有授权之前，所有用户都有完全权限）。
 - **插件与右侧栏**：以插件形式提供的功能会添加面板、窗格、命令和状态栏项目；每个插件都可以在“设置 › 插件”中关闭，右侧栏图标也支持在本地拖拽排序或隐藏；按住 Cmd（Windows 和 Linux 上为 Alt）上下来回滑动即可从列表中选择工具，松开按键即切换（macOS 上每走一格触控板会轻震一下）。
 - **文件资源管理器**：机器上文件的树，跟随当前终端，支持全项目文件名筛选（含正则表达式）；把条目拖到终端即粘贴其路径，拖到对话中即作为文件附加；编辑器内置 Markdown 预览/分栏/源码模式，保存时绝不会覆盖在机器上发生的修改；新标签页里的“便笺”可随手记录，保存时再选择位置（[28](docs/features/28-file-explorer.md)）。
-- **浏览器**：原生 `WebContentsView` 标签页通过按需或手动端口转发显示机器 `localhost` 上的服务，在右侧「端口转发」面板中管理（连接多个远端 hub 时按 Hub 分组）并支持按需探测 HTTP/HTTPS 端口、独立开发者工具、侧栏 Web Apps 启动器和相互隔离的多身份会话池；转发只在你自己打开时建立（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
+- **浏览器**：原生 `WebContentsView` 标签页通过按需或手动端口转发显示机器 `localhost` 上的服务，在右侧「端口转发」面板中管理（连接多个远端 hub 时按 Hub 分组）并支持按需探测 HTTP/HTTPS 端口、独立开发者工具、带网站图标的侧栏 Web Apps 启动器和相互隔离的多身份会话池；转发只在你自己打开时建立（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
 - **Git**：不用 VS Code 也有 VS Code 的源代码管理和 Git Graph，作用于当前窗格所在的仓库，任何机器都可以：暂存所选范围、提交、分支、拉取和推送（[31](docs/features/31-git.md)）。
 - **系统监控与任务管理器**：每台机器的 CPU、内存、GPU、网络和磁盘，硬件温度与风扇转速，以及带确认的进程树（[34](docs/features/34-system-monitor.md)）。
 - **项目搜索**：搜索面板像 VS Code 的搜索视图一样，在任一机器上某个文件夹的文件中查找文本，支持区分大小写、全字匹配、正则表达式以及包含和排除的文件，点击即在匹配处打开；机器上有 ripgrep 时使用 ripgrep，否则使用自带的有限搜索（[41](docs/features/41-project-search.md)）。
@@ -61,7 +63,7 @@
 - **变量库**：API 密钥用你的主口令加密，保存在 hub 所在电脑上，可按分组和可复用预设管理；各机器上的编程 agent 可通过 MCP 服务器按机器授权或经你用主口令、触控 ID、Windows Hello 或 WebAuthn 凭据批准后读取，也可在解锁时按需注入已关联工作区的新建终端与对话（[30](docs/features/30-variable-vault.md)）。
 - **AI 用量**：显示各机器上已登录的 AI 订阅还剩多少（Claude、Codex、Grok、Antigravity、Kimi Code、DeepSeek），支持按价值加权的多账号合并与提醒，按 API 价格折算本地日志的费用，并显示当前窗格里各编程智能体会话到目前为止的费用（[29](docs/features/29-ai-usage.md)）。
 - **AI 提供方**：在「设置 › AI」中统一管理应用调用模型的所有方式：OpenAI、Anthropic 以及任意 OpenAI 兼容端点（每种可添加多个，密钥保存在 hub 主机上且不再显示）、各机器上已登录的编程智能体和本地模型；各功能的用途（与各智能体的对话、AI 助手的每项任务）用同一个选择器选定提供方和模型，模型的显示与屏蔽在各处一致（[44](docs/features/44-ai-providers.md)）。
-- **AI 助手**：默认关闭的插件，支持根据暂存区变更生成 Git 提交描述（格式、语言和上下文大小可自定义：Conventional Commits、你自己的要求，可参考当前分支最近的提交）、可查看可清除缓存的逐段与批量差异审查（暂存或移动后仍命中缓存）、代码选区与对话消息的解释和翻译、可选本地或 API 模型且可调参并带统计的行内补全、在终端、对话和编辑器中的语音听写（一直收音直到你结束，每句话追加到光标处；按住说话可绑定任意按键，默认长按 Option/Alt，也可双击；会参考你输入习惯的润色与撤销，带统计）以及长期用量统计（[43](docs/features/43-ai-assistant.md)）。
+- **AI 助手**：默认关闭的插件，支持根据暂存区变更生成 Git 提交描述（格式、语言和上下文大小可自定义：Conventional Commits、你自己的要求，可参考当前分支最近的提交）、可查看可清除缓存的逐段与批量差异审查（暂存或移动后仍命中缓存，每条解释注明生成它的服务商和模型）、编辑器、终端和对话中选中文字（右键菜单）的解释和翻译、整条对话消息的翻译、可选本地或 API 模型且可调参并带统计的行内补全、在终端、对话和编辑器中的语音听写（一直收音直到你结束，每句话追加到光标处；按住说话可绑定任意按键，默认长按 Option/Alt，也可双击；会参考你输入习惯的润色与撤销，带统计）以及长期用量统计（[43](docs/features/43-ai-assistant.md)）。
 - **Agent 协作**：按工作区启用（默认关闭）的 Agent 互联 MCP，支持 Claude Code、Codex、Antigravity、Kimi Code 与 Grok，提供 25 个按工作区隔离的工具、严格绑定 `(会话, 对象, 动作)` 的审批、有界 SQLite 信箱与唤醒控制，以及基于 Git 的托管配置（`skills`、`agents`、`rules`、`MCP`），在节点上原子激活并仅注入到对话会话、不修改 `$HOME`（[47](docs/features/47-agent-collab.md)）。
 - **设置**：界面语言（中文、英文）、主题、终端字体和配色、通知以及所有快捷键，集中在一个与 VS Code 布局相同、可搜索的标签页里；它在每个客户端各自打开、位于终端旁边，不会改变其他客户端看到的布局。
   保存在 hub 所在主机上的两个 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
@@ -114,8 +116,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/images/security.zh-CN.png"><img src="docs/images/security.zh-CN.png" width="100%" alt="访问权限、标签授权与已配对设备设置界面"></a>
-      <br><b>访问控制与已配对设备：</b>在设置中直接管理用户、按标签授予的权限、待审批配对请求以及已配对的 hublink 设备。
+      <a href="docs/images/security.zh-CN.png"><img src="docs/images/security.zh-CN.png" width="100%" alt="远程访问设置：用户与按标签授权"></a>
+      <br><b>远程访问：</b>在设置中直接通过 SSH 或 WSS 发布 hub，用一次性配对码及其二维码配对设备，并管理已配对设备、用户和按标签授予的权限。
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/browser.zh-CN.png"><img src="docs/images/browser.zh-CN.png" width="100%" alt="浏览器窗格里的远端训练仪表盘和端口转发列表"></a>
@@ -158,7 +160,7 @@
 
 在 macOS、Windows 或 Linux 上直接从 [GitHub Releases](https://github.com/davidliyutong/veldr/releases) 下载[桌面应用](#桌面应用)即可开始使用。
 
-若要在常开 Linux 或 macOS 主机上运行无头 hub（仅监听 `<run>/client.sock`，权限 `0600`，供已配对的桌面应用与 Mobile PWA 连接），可一键安装 CLI（默认安装到 `~/.local/bin/veldr`，并校验发布包的 `SHA256SUMS`）：
+若要在常开 Linux 或 macOS 主机上运行无头 hub（默认仅监听 `<run>/client.sock`，权限 `0600`，供已配对的桌面应用经 SSH 连接），可一键安装 CLI（默认安装到 `~/.local/bin/veldr`，并校验发布包的 `SHA256SUMS`）：
 
 ```bash
 curl -fsSL https://veldr.app/cli/install.sh | sh
@@ -181,7 +183,8 @@ SSH 机器用侧栏的「添加机器…」添加。
 从 GitHub Releases 下载的 hub 会让每台机器自行下载对应平台的程序。
 自己构建的 hub 只能服务与它平台相同的机器；要服务其他平台的机器，请连同本机平台一起构建（`TARGETS="linux/amd64 linux/arm64 …" make build`），再用 `--agent-dir dist/release` 启动。
 
-通过 `veldr pair`（或受限 SSH `veldr dial`）配对桌面客户端或 Mobile PWA，详见[远程访问](#远程访问)。
+桌面应用或 Mobile PWA 用一次性配对码配对：「设置 › 远程访问 › 配对设备」会显示配对码及其配对文本的二维码，设备扫描二维码或粘贴配对文本即可。
+有 SSH 登录权限的桌面应用也可以通过 SSH（`veldr pair`）配对，详见[远程访问](#远程访问)。
 状态栏可以打开命令面板和快捷键列表。
 全部参数见 [docs/reference.md](docs/reference.md)。
 
@@ -221,7 +224,8 @@ tar -xzf "$name.tar.gz"
 
 ## 桌面应用
 
-桌面应用是主要客户端，基于 Electron，支持 macOS、Windows 和 Linux，内置通过多路复用 stdio 运行、不监听任何端口的 hub（`veldr desktop`，instance 为 `desktop`），并可通过 hublink（SSH）连接远端无头 hub。
+桌面应用是主要客户端，基于 Electron，支持 macOS、Windows 和 Linux，内置通过多路复用 stdio 运行的 hub（`veldr desktop`，instance 为 `desktop`），在「设置 › 远程访问」中发布之前不监听任何端口，并可通过 hublink（SSH，或固定了证书的 hub WSS 端点）连接远端 hub。
+可以通过 SSH 配对，也可以使用一次性配对码配对：hub 的管理员核对设备的密钥指纹后批准。
 内置 hub 的设置、快捷键、机器列表和变量库保存在 `~/.veldr/`，与不带 `--instance` 运行的 `veldr` 相同，所以在同一台电脑上，其中一个运行时另一个无法启动；各机器上的终端和对话与默认命名空间的所有 hub 共用。
 可从 GitHub Releases 下载：
 
@@ -262,12 +266,14 @@ ARCH=x64 make desktop-dist       # 其他架构；默认使用当前 Node 的架
 
 ## 远程访问
 
-无头 `veldr serve` 默认不监听任何 TCP 端口，也不提供浏览器 WebUI。
-Linux 与 macOS 上的 hub 仅在 `0600` Unix socket（`<run>/client.sock`）上接受端到端加密的 Noise IK hublink 会话，可通过 SSH（`veldr pair`、`veldr dial`、`veldr devices`，非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）访问。
-手机等没有 SSH 的设备可使用 `veldr serve --wss-listen <host:port>` 显式启用的 WSS 直连端点，承载同样的 Noise IK 会话（用 `--wss-cert`/`--wss-key` 指定手机浏览器信任的证书），并用 `veldr pair --device-class mobile` 配对手机。
+hub 默认不监听任何 TCP 端口，也不提供浏览器 WebUI。
+Linux 与 macOS 上的无头 `veldr serve` 仅在 `0600` Unix socket（`<run>/client.sock`）上接受端到端加密的 Noise IK hublink 会话，可通过 SSH 访问（`veldr dial`、`veldr pair`、`veldr devices`；非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）。
+管理员在「设置 › 远程访问」中发布 hub：开启 SSH，以及供手机等没有 SSH 的设备使用、承载同样 Noise IK 会话的 WSS 直连端点（也可用 `veldr serve --wss-listen <host:port>`，并用 `--wss-cert`/`--wss-key` 指定手机浏览器信任的证书）。
+桌面应用的内置 hub 在发布之前不监听任何端口，发布方式相同。
+设备用「配对设备」签发的一次性配对码配对：设备扫描二维码或粘贴配对文本，管理员核对两端显示的密钥指纹后批准；有 SSH 登录权限的桌面应用也可以通过 SSH 配对。
 已配对的桌面应用与 Mobile PWA（`device_class: "mobile"`，仅限注意力收件箱、聊天与终端）可以同时使用同一个 hub。
 每个用户能做什么（查看、操作、管理）由 hub 数据库中的标签授权与设备类别决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。
-可通过 `--audit-log` 记录安全相关事件。
+可通过 `--audit-log` 记录安全相关事件；桌面应用的内置 hub 把它们记在 `~/.veldr/audit.log`。
 详见 [docs/deployment.md](docs/deployment.md)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。
 
 ## 离线（air-gap）环境

@@ -6,6 +6,7 @@ import type {
   DesktopShell,
   HostMode,
   HubListSnapshot,
+  PairOfferResult,
   PairSshResult,
   RemoteForwardListResult,
   RemoteForwardResult,
@@ -20,6 +21,7 @@ const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
 const UNAVAILABLE_BROWSER: BrowserViewResult = { ok: false, error: 'unavailable' };
 const EMPTY_HUBS: HubListSnapshot = { activeHubId: 'local', devicePubkey: '', hubs: [] };
 const UNAVAILABLE_PAIR: PairSshResult = { ok: false, error: 'unavailable' };
+const UNAVAILABLE_PAIR_OFFER: PairOfferResult = { ok: false, error: 'unavailable' };
 const UNAVAILABLE_FORWARD: RemoteForwardResult = { ok: false, error: 'unavailable' };
 const UNAVAILABLE_FORWARD_LIST: RemoteForwardListResult = {
   ok: false,
@@ -285,6 +287,12 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       syncProfiles() {
         return shell.profiles ? shell.profiles.sync() : Promise.resolve({ ok: false, profiles: [] });
       },
+      appIcons() {
+        return shell.profiles?.appIcons ? shell.profiles.appIcons() : Promise.resolve({ icons: [] });
+      },
+      onAppIcon(fn) {
+        return shell.profiles?.onAppIcon ? shell.profiles.onAppIcon(fn) : noop;
+      },
     },
 
     vscode: {
@@ -320,6 +328,15 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
       pairSsh(args) {
         return shell.hubs ? shell.hubs.pairSsh(args) : Promise.resolve(UNAVAILABLE_PAIR);
+      },
+      pairOffer(args) {
+        return shell.hubs?.pairOffer ? shell.hubs.pairOffer(args) : Promise.resolve(UNAVAILABLE_PAIR_OFFER);
+      },
+      cancelPair() {
+        return shell.hubs?.cancelPair ? shell.hubs.cancelPair() : Promise.resolve(false);
+      },
+      onPairProgress(fn) {
+        return shell.hubs?.onPairProgress ? shell.hubs.onPairProgress(fn) : noop;
       },
       remove(hubId) {
         return shell.hubs ? shell.hubs.remove(hubId) : Promise.resolve(false);

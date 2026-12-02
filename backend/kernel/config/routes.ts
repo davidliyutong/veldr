@@ -7,7 +7,13 @@
 //
 // UI-owned settings (/api/ui/settings) and keybindings (/api/keybindings) live
 // in kernel/ui/routes.ts.
+//
+// Changing a setting needs operate; changing an admin one (what opens the hub
+// to the network: Placement.admin) needs admin on the hub.
 import { z } from 'zod';
+import { atLeast } from '../access/types.ts';
+import { forbidden } from '../fail.ts';
+import type { Ctx } from '../http/env.ts';
 import { jsonBody, type Http } from '../http/app.ts';
 import type { Pages } from '../pages.ts';
 import { ConfigFail, detailed } from './fail.ts';
@@ -38,6 +44,11 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     if (settings.lookup(key)?.scope === 'remote-machine' && m.local) throw detailed('scope', 400, `${key} applies to remote machines only`);
   };
 
+  /** Refuses a change of an admin setting to a caller below admin on the hub. */
+  const requireLevelFor = (c: Ctx, key: string) => {
+    if (settings.lookup(key)?.admin && !atLeast(c.var.hubLevel, 'admin')) throw forbidden();
+  };
+
   /** Ensures key exists and belongs to the backend half. */
   const requireBackendSetting = (key: string) => {
     const d = settings.lookup(key);
@@ -61,6 +72,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     const { key, value, machine } = c.req.valid('json');
     Object.assign(c.var.audit, { key, value, machine });
     requireBackendSetting(key);
+    requireLevelFor(c, key);
     target(key, machine);
     settings.set(key, machine, value);
     return c.json(settings.state('backend'));
@@ -71,6 +83,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     const machine = c.req.query('machine') ?? '';
     Object.assign(c.var.audit, { key, machine });
     requireBackendSetting(key);
+    requireLevelFor(c, key);
     target(key, machine);
     settings.reset(key, machine);
     return c.json(settings.state('backend'));
@@ -97,6 +110,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
   app.put('/api/settings', http.mutating('settings.set'), jsonBody(change, { code: 'invalid', limit: 64 << 10 }), (c) => {
     const { key, value, machine } = c.req.valid('json');
     Object.assign(c.var.audit, { key, value, machine });
+    requireLevelFor(c, key);
     target(key, machine);
     settings.set(key, machine, value);
     return c.json(settings.state());
@@ -108,6 +122,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     const key = c.req.query('key') ?? '';
     const machine = c.req.query('machine') ?? '';
     Object.assign(c.var.audit, { key, machine });
+    requireLevelFor(c, key);
     target(key, machine);
     settings.reset(key, machine);
     return c.json(settings.state());

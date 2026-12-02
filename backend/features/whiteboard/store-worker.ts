@@ -11,6 +11,7 @@ import type {
   CreateBoardInput,
   CreateBoardResult,
   DeleteBoardResult,
+  RenameBoardResult,
   SaveBoardInput,
   SaveBoardResult,
   WhiteboardListFilter,
@@ -85,6 +86,11 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
   setWorkspaces(id: string, workspaces: readonly WorkspaceRef[], nowMs?: number): Promise<BindWorkspacesResult> {
     if (this.fallback) return this.fallback.setWorkspaces(id, workspaces, nowMs);
     return this.run((w, s) => w.request('setWorkspaces', s, id, [...workspaces], nowMs));
+  }
+
+  rename(id: string, title: string, nowMs?: number): Promise<RenameBoardResult> {
+    if (this.fallback) return this.fallback.rename(id, title, nowMs);
+    return this.run((w, s) => w.request('rename', s, id, title, nowMs));
   }
 
   delete(id: string): Promise<DeleteBoardResult> {

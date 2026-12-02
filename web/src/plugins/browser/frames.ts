@@ -40,6 +40,8 @@ export interface Page {
   profile?: string;
   /** True when this view represents a Web App tab. */
   isApp?: boolean;
+  /** The Web App it shows (its id): its running favicon may become the app's icon. */
+  app?: string;
 }
 
 /** A load of a native browser view's page that failed. */

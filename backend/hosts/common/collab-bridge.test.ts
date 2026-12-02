@@ -192,7 +192,20 @@ describe('a paired desktop browser control channel', () => {
     );
     for (let i = 0; i < 100 && service().approvals.list({ pendingOnly: true }).length === 0; i++) await Bun.sleep(5);
     expect(app.calls).toEqual([]);
-    service().approvals.resolve(service().approvals.list({ pendingOnly: true })[0]!.id, 'approve', 'alice');
+    // The user of the browser the action drives decides it: not another
+    // user's paired desktop, nor a phone.
+    const decide = (peer: Omit<Peer, 'upgrade'>) =>
+      hub.fetch(
+        new Request(`http://127.0.0.1/api/p/collab/approvals/${service().approvals.list({ pendingOnly: true })[0]!.id}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ decision: 'approve' }),
+        }),
+        peer,
+      );
+    expect((await decide(desktopPeer('bob', 'dev_b'))).status).toBe(403);
+    expect((await decide({ ...desktopPeer('alice', 'dev_m'), deviceClass: 'mobile' })).status).toBe(403);
+    expect((await decide(desktopPeer('alice', 'dev_a2'))).status).toBe(200);
     const json = (await (await called).json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
     expect(json.result.isError ?? false).toBe(false);
     expect(JSON.parse(json.result.content[0]!.text)).toMatchObject({ status: 'ok', viewId: 'bv_1', action: 'snapshot' });

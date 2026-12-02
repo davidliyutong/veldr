@@ -1,20 +1,32 @@
 // Whiteboard plugin (PLAN.md §11.3): Excalidraw tab backed by hub SQLite
 // storage with local bundled fonts, debounced autosave, version conflict
-// detection, light/dark theme sync, and multi-workspace bindings.
+// detection, light/dark theme sync, and multi-workspace bindings; a new tab
+// starts on a landing (a new board or a recent one), and a right sidebar
+// panel lists, opens, renames and deletes every board of the hub.
 import { PenTool } from 'lucide-react';
-import { actions, current } from '../../actions';
+import { actions } from '../../actions';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { NewTabGroup, type PluginDef } from '../api';
-import { applyWhiteboardMessage, boardTitleOf, openNewWhiteboard, useWhiteboards } from './state';
-import { boardIdOf, WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './view';
+import { applyWhiteboardMessage, boardTitleOf, openWhiteboardLanding, useWhiteboards } from './state';
+import { boardIdOf, WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './view';
 import { WhiteboardPane } from './WhiteboardPane';
+import { WhiteboardsPanel } from './WhiteboardsPanel';
 
 export const whiteboardPlugin: PluginDef = {
   id: WHITEBOARD_PLUGIN,
   title: 'whiteboard.title',
   description: 'whiteboard.description',
   icon: PenTool,
+  panels: [
+    {
+      id: WHITEBOARD_PANEL,
+      title: 'whiteboard.panel.title',
+      icon: PenTool,
+      command: WHITEBOARD_PANEL_COMMAND,
+      component: WhiteboardsPanel,
+    },
+  ],
   paneViews: {
     [WHITEBOARD_VIEW]: {
       icon: PenTool,
@@ -36,9 +48,8 @@ export const whiteboardPlugin: PluginDef = {
     [WHITEBOARD_OPEN_COMMAND]: {
       enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext(),
       run() {
-        const c = current();
-        const m = c?.m ?? actions.focusedContext()?.m;
-        if (m) void openNewWhiteboard(m, c?.ws?.id);
+        const m = actions.focusedContext()?.m;
+        if (m) void openWhiteboardLanding(m);
       },
     },
   },
@@ -48,7 +59,7 @@ export const whiteboardPlugin: PluginDef = {
       title: 'whiteboard.newTab',
       icon: PenTool,
       group: NewTabGroup.Notes,
-      run: (m, ws) => void openNewWhiteboard(m, ws),
+      run: (m) => void openWhiteboardLanding(m),
     },
   ],
   onMessage: (_m, data) => applyWhiteboardMessage(data),

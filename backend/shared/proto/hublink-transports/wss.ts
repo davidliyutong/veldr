@@ -38,8 +38,9 @@ export type WssErrorCode =
 
 export class WssTransportError extends Error {
   readonly code: WssErrorCode;
-  constructor(code: WssErrorCode, message: string) {
-    super(message);
+  /** cause: the system's error (its errno code), when there is one. */
+  constructor(code: WssErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
     this.name = 'WssTransportError';
     this.code = code;
   }
@@ -475,7 +476,7 @@ export function connectWssTransport(opts: WssClientOptions): Promise<Transport> 
       } else if (pinFailure) {
         reject(pinFailure);
       } else {
-        reject(new WssTransportError('connect_failed', err.message));
+        reject(new WssTransportError('connect_failed', err.message, { cause: err }));
       }
     });
 
@@ -623,7 +624,7 @@ export class WssEndpointServer {
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => {
         server.off('listening', onListening);
-        reject(new WssTransportError('connect_failed', err.message));
+        reject(new WssTransportError('connect_failed', err.message, { cause: err }));
       };
       const onListening = () => {
         server.off('error', onError);

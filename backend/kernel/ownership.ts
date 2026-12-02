@@ -95,10 +95,16 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/access/pair-requests', 'backend'),
   r('POST', '/api/access/pair-requests/:rid/approve', 'backend'),
   r('DELETE', '/api/access/pair-requests/:rid', 'backend'),
+  r('GET', '/api/access/pair-codes', 'backend'),
+  r('POST', '/api/access/pair-codes', 'backend'),
+  r('GET', '/api/access/pair-codes/:cid', 'backend'),
+  r('POST', '/api/access/pair-codes/:cid/approve', 'backend'),
+  r('DELETE', '/api/access/pair-codes/:cid', 'backend'),
 
-  // Paired remote devices (hublink).
+  // Paired remote devices (hublink) and the hub's remote publishing.
   r('GET', '/api/devices', 'backend'),
   r('DELETE', '/api/devices/:did', 'backend'),
+  r('GET', '/api/remote', 'backend'),
 
   // AI provider registry.
   r('GET', '/api/p/providers', 'backend'),
@@ -320,6 +326,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('POST', '/api/p/whiteboard/boards', 'backend'),
   r('GET', '/api/p/whiteboard/boards/:boardId', 'backend'),
   r('PUT', '/api/p/whiteboard/boards/:boardId', 'backend'),
+  r('PUT', '/api/p/whiteboard/boards/:boardId/title', 'backend'),
   r('PUT', '/api/p/whiteboard/boards/:boardId/workspaces', 'backend'),
   r('DELETE', '/api/p/whiteboard/boards/:boardId', 'backend'),
 

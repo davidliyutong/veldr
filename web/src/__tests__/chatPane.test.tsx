@@ -338,6 +338,27 @@ describe('the chat pane', () => {
     expect(chats.ops('command').map((c) => c.cmd)).toEqual([{ op: 'compact' }, { op: 'compact', instructions: 'keep decisions' }]);
   });
 
+  it('draws the messages’ minimap unless chat.minimap is off', async () => {
+    chats.chat(A, { kind: 'claude', title: 'T', cwd: '/home/u/proj', state: 'idle' }, [
+      { seq: 1, t: 'user', content: [{ type: 'text', text: 'Why does it fail?' }] },
+      {
+        seq: 2,
+        t: 'update',
+        item: 'm1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A missing import.' } },
+      },
+    ]);
+    await pane(view(A));
+    await vi.waitFor(async () => {
+      await tick();
+      expect(qa('.conv-minimap-mark').map((m) => m.getAttribute('data-role'))).toEqual(['user', 'agent']);
+    });
+    await act(async () => {
+      useSettings.setState({ values: { 'chat.minimap': { value: false, source: 'global' } } });
+    });
+    expect(q('.conv-minimap')).toBeNull();
+  });
+
   it('is read-only on a read-only page', async () => {
     useStore.getState().setViewOnly(true);
     chats.chat(A, { kind: 'claude', title: 'T', state: 'idle' });

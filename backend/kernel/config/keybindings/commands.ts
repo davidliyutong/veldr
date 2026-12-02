@@ -161,8 +161,8 @@ export const COMMANDS: readonly Command[] = [
   // machine has more than one). No default: the agents' own keys stay
   // theirs.
   cmd('chat.new', 'tab'),
-  // The whiteboard plugin: a new Excalidraw whiteboard tab bound to the
-  // current workspace.
+  // The whiteboard plugin: a new whiteboard tab, which starts on its
+  // landing (a new board or a recent one).
   cmd('whiteboard.open', 'tab'),
   // The database viewer plugin: a new tab with the database explorer.
   cmd('databases.open', 'tab'),
@@ -240,6 +240,8 @@ export const COMMANDS: readonly Command[] = [
   cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f')),
   // The Agent Collaboration plugin's panel (web/src/plugins/collab).
   cmd('view.panel.collab', 'view'),
+  // The whiteboard plugin's panel of every board (web/src/plugins/whiteboard).
+  cmd('view.panel.whiteboard', 'view'),
   // The Browser plugin's Port Forwards right-hand panel (web/src/plugins/browser).
   cmd('browser.forwards', 'view'),
 

@@ -6,7 +6,8 @@
 // from a file as the text they are; the target language is chosen from a
 // searchable list, which translates again. Its body is a selection scope
 // (selectionScope.ts): select-all and drags select only the result. Copy,
-// Cancel while it runs, Close (Escape).
+// Cancel while it runs, Close (Escape); its foot names the provider (by its
+// name in the registry) and the model that answered.
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, Languages, LoaderCircle, Sparkles, X } from 'lucide-react';
@@ -17,7 +18,7 @@ import { selectScope } from '../../selectionScope';
 import { useEscapeLayer } from './escape';
 import { LanguagePicker } from './LanguagePicker';
 import { resultIsMarkdown, useAi } from './state';
-import { fixedInSettings, openTaskSettings } from './api';
+import { fixedInSettings, openTaskSettings, sourceLabel } from './api';
 
 export function ResultOverlay() {
   const overlay = useAi((s) => s.overlay);
@@ -56,9 +57,21 @@ export function ResultOverlay() {
 
   const title = t(overlay.task === 'explain' ? 'ai.explain.title' : 'ai.translate.title');
   const plain = !resultIsMarkdown(overlay);
+  const source = sourceLabel(overlay.provider, overlay.model);
 
+  // A portal whose React parent is the status bar: a right click in it
+  // stays here (the browser's menu: copy the result), never the bar's menu.
   return createPortal(
-    <div ref={float.ref} className="ai-result" data-float="" style={float.style} role="dialog" aria-modal="false" aria-label={title}>
+    <div
+      ref={float.ref}
+      className="ai-result"
+      data-float=""
+      style={float.style}
+      role="dialog"
+      aria-modal="false"
+      aria-label={title}
+      onContextMenu={(e) => e.stopPropagation()}
+    >
       <div className="ai-overlay">
         <div className="ai-overlay-head">
           <span className="ai-overlay-title">
@@ -109,9 +122,11 @@ export function ResultOverlay() {
               <Markdown text={overlay.result} variant="compact" className="ai-overlay-md" />
             ))}
         </div>
-        {(overlay.loading || overlay.provider || overlay.model) && (
+        {(overlay.loading || source) && (
           <div className="ai-overlay-foot">
-            <span className="muted small ellipsis">{[overlay.provider, overlay.model].filter(Boolean).join(' · ')}</span>
+            <span className="muted small ellipsis" title={source ? t('ai.generatedBy', { source }) : undefined}>
+              {source}
+            </span>
             <span className="spacer" />
             {overlay.loading && (
               <button type="button" className="ghost sm" onClick={cancelOverlay}>

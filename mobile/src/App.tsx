@@ -1,27 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Inbox, MessageSquare, Moon, Server, ShieldCheck, Sun, Terminal as TerminalIcon } from 'lucide-react';
 import {
+  CloudPairingStage,
+  DirectPairingError,
+  DirectPairingErrorCode,
   MobileCloudClient,
+  PairingInputKind,
   claimQrPairing,
   ensureAccountDeviceKeys,
   finalizeConfirmedPairing,
-  parseQrPairingPayload,
+  pairWithOffer,
+  readPairingInput,
   waitForPairingConfirmation,
+  type CloudAccount,
+  type ConnectWss,
 } from './auth/index.ts';
 import { APP_NAME } from './brand.ts';
 import { t, type Locale } from './i18n/index.ts';
 import { BoundedQueueFullError, HubOpsLink, MobileActionUncertainError, MobileOpsClient } from './ops/index.ts';
 import { subscribeWebPush, unsubscribeWebPush } from './push/index.ts';
 import { useMobileStore, type AttentionInboxItem, type MobileTab } from './state/mobileStore.ts';
-import { MobileNamespaceStore, type HubPairingRecord } from './storage/index.ts';
+import { LOCAL_ACCOUNT_ID, MobileNamespaceStore, type HubPairingRecord } from './storage/index.ts';
 import {
   connectBrowserWebRtcTransport,
   connectBrowserWssTransport,
   openMobileHublinkSession,
   type MobileHublinkSession,
+  type Transport,
 } from './transport/index.ts';
 import { ChatView } from './ui/ChatView.tsx';
-import { HubsView } from './ui/HubsView.tsx';
+import { HubsView, type PairingProgress } from './ui/HubsView.tsx';
 import { InboxView } from './ui/InboxView.tsx';
 import { TerminalView } from './ui/TerminalView.tsx';
 import { UncertainBanner } from './ui/UncertainBanner.tsx';
@@ -32,6 +40,21 @@ export interface MobileAppProps {
   readonly vapidPublicKey?: string;
   readonly pairingPollIntervalMs?: number;
   readonly onOpsClientReady?: (client: MobileOpsClient) => void;
+  /** Opens the transport to a Hub's WSS endpoint. Default: the browser's WebSocket. */
+  readonly connectWss?: ConnectWss;
+}
+
+/** The isolated `(accountId, hubId)` namespace of the active Hub: the account
+ * of its pairing (a cloud account, or LOCAL_ACCOUNT_ID for a Hub paired
+ * directly), else the signed-in account. */
+function activeNamespace(s: {
+  readonly pairings: readonly HubPairingRecord[];
+  readonly activeHubId: string | null;
+  readonly account: CloudAccount | null;
+}): { readonly accountId: string; readonly hubId: string } | null {
+  if (!s.activeHubId) return null;
+  const accountId = s.pairings.find((p) => p.hubId === s.activeHubId)?.accountId ?? s.account?.id;
+  return accountId ? { accountId, hubId: s.activeHubId } : null;
 }
 
 export function App({
@@ -40,9 +63,24 @@ export function App({
   vapidPublicKey,
   pairingPollIntervalMs,
   onOpsClientReady,
+  connectWss: injectedConnectWss,
 }: MobileAppProps) {
   const cloud = useMemo(() => injectedCloud ?? new MobileCloudClient(), [injectedCloud]);
   const storage = useMemo(() => injectedStore ?? new MobileNamespaceStore(), [injectedStore]);
+  const connectWss = useMemo<ConnectWss>(() => injectedConnectWss ?? ((url) => connectBrowserWssTransport({ url })), [injectedConnectWss]);
+
+  /** The pairings this phone shows, newest first: the Hubs paired directly
+   * and those of the signed-in cloud account. */
+  const loadPairings = useCallback(
+    async (accountId: string | null): Promise<HubPairingRecord[]> => {
+      const [direct, viaCloud] = await Promise.all([
+        storage.listPairingsForAccount(LOCAL_ACCOUNT_ID),
+        accountId ? storage.listPairingsForAccount(accountId) : Promise.resolve([]),
+      ]);
+      return [...direct, ...viaCloud].sort((a, b) => b.pairedAt - a.pairedAt);
+    },
+    [storage],
+  );
 
   const {
     locale,
@@ -90,10 +128,9 @@ export function App({
     opsRef.current = new MobileOpsClient({
       onUncertainChange(items) {
         setUncertainActions(items);
-        const state = useMobileStore.getState();
-        const targetAccountId = state.account?.id;
-        const targetHubId = state.activeHubId;
-        if (targetAccountId && targetHubId) {
+        const ns = activeNamespace(useMobileStore.getState());
+        if (ns) {
+          const { accountId: targetAccountId, hubId: targetHubId } = ns;
           void storage
             .getSession(targetAccountId, targetHubId)
             .then((existing) =>
@@ -139,38 +176,44 @@ export function App({
     };
   }, []);
 
-  // Bootstrap cookie session on mount.
+  // On mount: the Hubs paired directly need no account; then the cookie
+  // session of the cloud account, if any.
   useEffect(() => {
     let active = true;
-    void cloud
-      .getSession()
-      .then(async (auth) => {
-        if (!active || !auth) return;
-        opsRef.current?.replaceUncertainActions([]);
-        setAccount(auth.account);
-        const saved = await storage.listPairingsForAccount(auth.account.id);
-        if (!active) return;
-        setPairings(saved);
-        if (saved.length > 0) {
-          setActiveHub(saved[0]!.hubId);
-        }
-      })
-      .catch(() => {});
+    void (async () => {
+      const shown = await loadPairings(useMobileStore.getState().account?.id ?? null);
+      if (!active) return;
+      setPairings(shown);
+      if (!useMobileStore.getState().activeHubId && shown.length > 0) setActiveHub(shown[0]!.hubId);
+
+      const auth = await cloud.getSession().catch(() => null);
+      if (!active || !auth) return;
+      opsRef.current?.replaceUncertainActions([]);
+      setAccount(auth.account);
+      const saved = await loadPairings(auth.account.id);
+      if (!active) return;
+      setPairings(saved);
+      if (saved.length > 0) {
+        setActiveHub(saved[0]!.hubId);
+      }
+    })().catch(() => {});
     return () => {
       active = false;
     };
-  }, [cloud, storage, setAccount, setPairings, setActiveHub]);
+  }, [cloud, loadPairings, setAccount, setPairings, setActiveHub]);
+
+  const namespaceAccountId = activeNamespace({ pairings, activeHubId, account })?.accountId ?? null;
 
   // Hydrate isolated `(accountId, hubId)` session & UI state whenever active account/Hub changes.
   useEffect(() => {
     // Synchronously clear previous namespace's uncertain actions so switching
     // (accountId, hubId) can NEVER leak actions across namespace boundaries.
     opsRef.current?.replaceUncertainActions([]);
-    if (!account || !activeHubId) {
+    if (!namespaceAccountId || !activeHubId) {
       setUncertainActions([]);
       return;
     }
-    const accountId = account.id;
+    const accountId = namespaceAccountId;
     const hubId = activeHubId;
     let active = true;
     void Promise.all([storage.getSession(accountId, hubId), storage.getUiState(accountId, hubId)]).then(([sess, ui]) => {
@@ -186,7 +229,7 @@ export function App({
     return () => {
       active = false;
     };
-  }, [account, activeHubId, storage, setUncertainActions, selectChat, selectTerminal]);
+  }, [namespaceAccountId, activeHubId, storage, setUncertainActions, selectChat, selectTerminal]);
 
   const disconnectActiveHub = useCallback(() => {
     opsRef.current?.detachLink('user_disconnect');
@@ -197,7 +240,10 @@ export function App({
 
   const connectToHub = useCallback(
     async (pairing: HubPairingRecord) => {
-      if (!account) return;
+      // A Hub paired directly is reached over its WSS endpoint alone; one
+      // paired through the cloud needs the signed-in account.
+      const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
+      if (!direct && !account) return;
       disconnectActiveHub();
       if (pairing.hubId !== useMobileStore.getState().activeHubId) {
         opsRef.current?.replaceUncertainActions([]);
@@ -207,18 +253,23 @@ export function App({
       setStatusMessage(null);
 
       try {
-        const deviceKeys = await ensureAccountDeviceKeys(storage, account.id);
-        const directWss = pairing.directEndpoints.find((ep) => ep.kind === 'wss' && ep.url?.startsWith('wss://'));
+        const deviceKeys = await ensureAccountDeviceKeys(storage, pairing.accountId);
+        const wssUrls = pairing.directEndpoints
+          .filter((ep) => ep.kind === 'wss' && ep.url?.startsWith('wss://'))
+          .sort((a, b) => a.priority - b.priority)
+          .map((ep) => ep.url!);
 
-        let l0;
+        let l0: Transport | undefined;
         let leaseExpires: number | null = null;
-        if (directWss?.url) {
+        for (const url of wssUrls) {
           try {
-            l0 = await connectBrowserWssTransport({ url: directWss.url });
+            l0 = await connectWss(url);
+            break;
           } catch {
-            // Fall back to Cloud-signaled WebRTC if direct WSS is unreachable.
+            // The next endpoint; then, for a cloud pairing, Cloud-signaled WebRTC.
           }
         }
+        if (!l0 && direct) throw new Error(t('status.hubUnreachable'));
         if (!l0) {
           const rtc = await connectBrowserWebRtcTransport({
             cloud,
@@ -272,7 +323,7 @@ export function App({
         setStatusMessage(err instanceof Error ? err.message : String(err));
       }
     },
-    [account, cloud, storage, disconnectActiveHub, setActiveHub, setConnection, setStatusMessage],
+    [account, cloud, storage, connectWss, disconnectActiveHub, setActiveHub, setConnection, setStatusMessage],
   );
 
   const handleSendOtp = async (email: string) => {
@@ -284,7 +335,7 @@ export function App({
     disconnectActiveHub();
     opsRef.current?.replaceUncertainActions([]);
     setAccount(auth.account);
-    const saved = await storage.listPairingsForAccount(auth.account.id);
+    const saved = await loadPairings(auth.account.id);
     setPairings(saved);
     if (saved.length > 0) setActiveHub(saved[0]!.hubId);
   };
@@ -300,21 +351,49 @@ export function App({
       // ignore network error on logout
     }
     setAccount(null);
+    // The Hubs paired directly stay.
+    const direct = await loadPairings(null);
+    setPairings(direct);
+    if (direct.length > 0) setActiveHub(direct[0]!.hubId);
   };
 
-  const handleClaimQr = async (
-    rawQr: string,
-    deviceName: string,
-    onProgress?: (stage: 'claiming' | 'waiting_confirm' | 'confirmed') => void,
-  ) => {
-    if (!account) return;
+  /** Shows a Hub just paired as the active one. */
+  const showPairedHub = async (hubId: string) => {
+    setPairings(await loadPairings(useMobileStore.getState().account?.id ?? null));
+    if (hubId !== useMobileStore.getState().activeHubId) {
+      disconnectActiveHub();
+      opsRef.current?.replaceUncertainActions([]);
+      setActiveHub(hubId);
+    }
+  };
+
+  /** Pairs with what a QR code or a pasted text holds: a pairing offer is
+   * paired directly with the Hub by its code over WSS, with no account; a
+   * version 1 QR payload goes through the signed-in cloud account. */
+  const handlePair = async (raw: string, deviceName: string, onProgress: (progress: PairingProgress) => void) => {
     pairingAbortRef.current?.abort();
     const ac = new AbortController();
     pairingAbortRef.current = ac;
 
     try {
-      onProgress?.('claiming');
-      const qr = parseQrPairingPayload(rawQr);
+      const input = readPairingInput(raw, Date.now());
+      if (input.kind === PairingInputKind.Offer) {
+        const pairing = await pairWithOffer({
+          offer: input.offer,
+          store: storage,
+          deviceName,
+          signal: ac.signal,
+          onProgress,
+          connect: connectWss,
+        });
+        await showPairedHub(pairing.hubId);
+        void connectToHub(pairing);
+        return;
+      }
+
+      if (!account) throw new DirectPairingError(DirectPairingErrorCode.SignInRequired, 'a cloud QR payload needs a signed-in account');
+      const qr = input.qr;
+      onProgress({ stage: CloudPairingStage.Claiming });
       const claimed = await claimQrPairing({
         cloud,
         store: storage,
@@ -325,7 +404,7 @@ export function App({
 
       let confirmedSession = claimed.session;
       if (confirmedSession.status !== 'confirmed') {
-        onProgress?.('waiting_confirm');
+        onProgress({ stage: CloudPairingStage.WaitingConfirm });
         confirmedSession = await waitForPairingConfirmation({
           cloud,
           sessionId: qr.sessionId,
@@ -343,14 +422,8 @@ export function App({
         deviceName,
         pushPubkey: claimed.pushKey.publicKeyB64Url,
       });
-      const updated = await storage.listPairingsForAccount(account.id);
-      setPairings(updated);
-      if (qr.hubId !== useMobileStore.getState().activeHubId) {
-        disconnectActiveHub();
-        opsRef.current?.replaceUncertainActions([]);
-        setActiveHub(qr.hubId);
-      }
-      onProgress?.('confirmed');
+      await showPairedHub(qr.hubId);
+      onProgress({ stage: CloudPairingStage.Confirmed });
     } finally {
       if (pairingAbortRef.current === ac) {
         pairingAbortRef.current = null;
@@ -358,20 +431,26 @@ export function App({
     }
   };
 
-  const handleRemovePairing = async (hubId: string) => {
-    if (!account) return;
+  const handleCancelPair = () => {
+    pairingAbortRef.current?.abort();
+  };
+
+  /** Forgets a pairing on this phone; the Hub's administrator revokes the device on the Hub. */
+  const handleRemovePairing = async (pairing: HubPairingRecord) => {
+    const { hubId } = pairing;
     if (activeHubId === hubId) {
       disconnectActiveHub();
       opsRef.current?.replaceUncertainActions([]);
     }
-    await storage.purgeHubNamespace(account.id, hubId);
-    const updated = await storage.listPairingsForAccount(account.id);
+    await storage.purgeHubNamespace(pairing.accountId, hubId);
+    const updated = await loadPairings(account?.id ?? null);
     setPairings(updated);
     if (activeHubId === hubId) setActiveHub(updated[0]?.hubId ?? null);
   };
 
+  // Web Push is relayed by the cloud: only for pairings of the signed-in account.
   const handleEnablePush = async (pairing: HubPairingRecord) => {
-    if (!account || !vapidPublicKey) return;
+    if (!account || !vapidPublicKey || pairing.accountId !== account.id) return;
     await subscribeWebPush({
       cloud,
       store: storage,
@@ -380,11 +459,11 @@ export function App({
       deviceId: pairing.deviceId,
       vapidPublicKey,
     });
-    setPairings(await storage.listPairingsForAccount(account.id));
+    setPairings(await loadPairings(account.id));
   };
 
   const handleDisablePush = async (pairing: HubPairingRecord) => {
-    if (!account || !pairing.pushRoutingId) return;
+    if (!account || !pairing.pushRoutingId || pairing.accountId !== account.id) return;
     await unsubscribeWebPush({
       cloud,
       store: storage,
@@ -392,7 +471,7 @@ export function App({
       hubId: pairing.hubId,
       routingId: pairing.pushRoutingId,
     });
-    setPairings(await storage.listPairingsForAccount(account.id));
+    setPairings(await loadPairings(account.id));
   };
 
   const handleSendChat = (text: string) => {
@@ -566,12 +645,14 @@ export function App({
           account={account}
           pairings={pairings}
           activeHubId={activeHubId}
+          namespaceAccountId={namespaceAccountId}
           leaseExpiresAt={leaseExpiresAt}
           connected={isConnected}
           onSendOtp={handleSendOtp}
           onVerifyOtp={handleVerifyOtp}
           onLogout={handleLogout}
-          onClaimQr={handleClaimQr}
+          onPair={handlePair}
+          onCancelPair={handleCancelPair}
           onSelectHub={(hubId) => {
             if (hubId !== activeHubId) {
               disconnectActiveHub();

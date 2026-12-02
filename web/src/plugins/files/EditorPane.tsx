@@ -45,6 +45,7 @@ import * as L from '../../term/layout';
 import { t } from '../../i18n';
 import { isMac, keyLabel } from '../../keys';
 import { openMenu, type MenuEntry } from '../../contextMenu';
+import { rangeAnchor, selectionMenuItems, selectionWithin } from '../../selectionActions';
 import { useSettings } from '../../settings';
 import { openWebLink } from '../../terminal/openLink';
 import { keepEdit, keptEdit, takeEdit, useUnsaved, type KeptEdit } from '../../unsaved';
@@ -1399,6 +1400,20 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
                   run: () => void copyText(sel),
                 },
               ];
+              // The actions on text selected in the preview (Explain,
+              // Translate), their result placed by the selection.
+              const inPreview = selectionWithin(e.currentTarget);
+              if (inPreview) {
+                entries.push(
+                  'sep',
+                  ...selectionMenuItems(inPreview.text, {
+                    surface: 'document',
+                    anchor: rangeAnchor(inPreview.range),
+                    filePath: path,
+                    codeLanguage: 'markdown',
+                  }),
+                );
+              }
               if (webHref) {
                 entries.push(
                   'sep',

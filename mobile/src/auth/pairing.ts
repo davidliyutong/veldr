@@ -24,6 +24,14 @@ import type { CloudPairingSession, MobileCloudClient } from './cloudClient.ts';
 
 export const MAX_QR_PAIRING_TTL_MS = 5 * 60_000;
 
+/** The stages of the cloud pairing flow the UI shows. */
+export const CloudPairingStage = {
+  Claiming: 'claiming',
+  WaitingConfirm: 'waiting_confirm',
+  Confirmed: 'confirmed',
+} as const;
+export type CloudPairingStage = (typeof CloudPairingStage)[keyof typeof CloudPairingStage];
+
 export interface QrPairingPayload {
   readonly v: 1;
   readonly sessionId: string;

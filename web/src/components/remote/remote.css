@@ -1,0 +1,407 @@
+/* Settings › Remote Access (RemotePage.tsx): its tabs and cards, the
+   caller's access, the tables of users, grants, tags, codes, requests and
+   devices, and the dialog that pairs a device with its QR code. */
+
+.remote-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 12px;
+}
+.remote-page > .settings-page-title {
+  margin-bottom: 0;
+}
+.remote-tabs,
+.access-tabs {
+  align-self: flex-start;
+}
+.remote-tab-count {
+  margin-left: 6px;
+}
+.remote-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.remote-heading {
+  margin: 8px 0 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+
+/* A card of a tab: a titled box with its state's tags. */
+.remote-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+}
+.remote-card .setting {
+  margin: 0 -6px;
+  padding: 6px;
+}
+.remote-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.remote-card-head h3 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.remote-card .setting-desc {
+  margin: 0;
+}
+.remote-subcard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.tag.remote-on {
+  border-color: var(--done);
+  color: var(--done);
+}
+.tag .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+
+/* Labels and their values, in two columns where there is room. */
+.remote-fields {
+  display: grid;
+  grid-template-columns: minmax(8rem, max-content) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 14px;
+}
+.remote-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.remote-label {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.remote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.remote-field .settings-input {
+  max-width: 28rem;
+}
+.remote-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+/* A copy button with its label: the icon and the text apart, as the app's
+   buttons with both have them. */
+.remote-copy-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.remote-inline .settings-input {
+  flex: 1;
+  min-width: 12rem;
+  max-width: 28rem;
+}
+.remote-list,
+.remote-cert {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.remote-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.remote-chips .tag {
+  padding-right: 0;
+}
+.remote-mono {
+  font-family: var(--mono);
+  font-size: var(--fs-md);
+}
+.remote-value {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.remote-value code {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.remote-key-input {
+  width: 100%;
+  font-family: var(--mono);
+  resize: vertical;
+}
+@media (max-width: 640px) {
+  .remote-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* A paired device's state: a dot, filled while it has a session. */
+.remote-device-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.remote-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--idle);
+}
+.remote-dot.on {
+  background: var(--done);
+}
+.access-badge.remote-state-claimed {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+.access-badge.remote-state-approved {
+  border-color: var(--done);
+  color: var(--done);
+}
+.access-badge.remote-state-rejected,
+.access-badge.remote-state-burned {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+/* ---- the pairing dialog ---- */
+.modal.dialog.remote-pair-dialog {
+  width: min(520px, 94vw);
+}
+.remote-pair-choose select,
+.remote-pair-choose input {
+  min-height: var(--ctl);
+}
+.remote-pair-choose .remote-inline label {
+  flex: 1;
+}
+.remote-pair-step {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.remote-pair-for {
+  margin: 0;
+}
+.remote-pair-code {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+.remote-pair-code p {
+  margin: 0;
+}
+.remote-pair-secret {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.remote-pair-secret code {
+  font-family: var(--mono);
+  font-size: var(--fs-display);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  user-select: all;
+}
+.remote-pair-claim {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.remote-pair-claim p {
+  margin: 0;
+}
+.remote-fingerprint {
+  font-family: var(--mono);
+  font-size: var(--fs-xl);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+.remote-pair-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0;
+}
+.remote-pair-result .lucide {
+  flex: none;
+  width: 1.6rem;
+  height: 1.6rem;
+  color: var(--error);
+}
+.remote-pair-result.ok .lucide {
+  color: var(--done);
+}
+
+/* A QR code is dark on light whatever the theme (QrCode.tsx), its quiet
+   zone light too: the text color on the background in a light theme, the
+   two swapped in a dark one. */
+.qr-code {
+  --qr-light: var(--fg);
+  --qr-dark: var(--bg);
+  flex: none;
+  border-radius: var(--radius);
+}
+:root[data-theme='light'] .qr-code {
+  --qr-light: var(--bg);
+  --qr-dark: var(--fg);
+  box-shadow: 0 0 0 1px var(--line-2);
+}
+.qr-code-light {
+  fill: var(--qr-light);
+}
+.qr-code-dark {
+  fill: var(--qr-dark);
+}
+
+/* ---- the caller's access and the tables (users, grants, tags, codes,
+   requests, devices) ---- */
+.access-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+}
+.access-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.access-summary-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-md);
+  color: var(--fg-dim);
+}
+.access-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg);
+  white-space: nowrap;
+}
+.access-badge.level-admin {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.access-badge.level-operate {
+  border-color: var(--done);
+}
+.access-badge.level-disabled {
+  border-color: var(--error);
+  color: var(--error);
+}
+.access-badge.tag {
+  font-family: var(--mono);
+}
+.access-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+}
+.access-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 130px;
+  flex: 1 1 140px;
+}
+.access-field label {
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+}
+.access-field input,
+.access-field select {
+  height: 28px;
+  padding: 0 8px;
+}
+.access-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-md);
+}
+.access-table th,
+.access-table td {
+  padding: 7px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.access-table th {
+  font-weight: 500;
+  color: var(--fg-dim);
+}
+.access-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.access-tags-list {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.access-caps-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.access-cap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-md);
+}

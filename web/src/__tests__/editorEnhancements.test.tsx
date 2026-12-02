@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
 //
 // File Explorer editor enhancements:
-// - Monaco defaultEditorOptions uses light-DOM context menus (useShadowDOM: false)
-//   so fixedOverflowWidgets inherits theme CSS variables without breaking.
+// - Monaco defaultEditorOptions turns Monaco's context menu off (the app's
+//   is in monacoMenu.tsx: monacoMenu.test.tsx), keeps its other context
+//   views in the light DOM (useShadowDOM: false), which the theme's CSS
+//   variables reach, and fixes overflow widgets to the window; no pane is the
+//   containing block or stacking context they would be cut by (no layout or
+//   paint containment on .pane).
 // - Soft-wrap toggle button, files.wordWrap setting fallback, and Alt+Z action.
-// - Markdown Preview right-click context menu (copy, link actions, mode switch, path/reveal).
+// - Markdown Preview right-click context menu (copy, the actions on the
+//   selection, link actions, mode switch, path/reveal).
 // - The cursor status at the editor's bottom right (line, column, selection).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +33,7 @@ import { defaultEditorOptions } from '../plugins/monaco';
 import { EditorPane, resetFileCache, resetWordWrapPref, setWordWrap } from '../plugins/files/EditorPane';
 import { cursorInfo, cursorLabel, statusColumn, type ModelLike, type SelectionLike } from '../plugins/files/CursorStatus';
 import { isItem, useMenu } from '../contextMenu';
+import { registerSelectionAction } from '../selectionActions';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
@@ -88,6 +94,19 @@ function mockMonaco(initialText: string) {
 
 const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 20))));
 
+// Node's file system, without its types in the browser project; the tests
+// run in the web UI's directory.
+const fsModule = 'node:fs';
+const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string, enc: 'utf8'): string };
+
+/** The declarations of the rule of a stylesheet whose selector is exactly `selector`. */
+function ruleBody(file: string, selector: string): string {
+  const css = fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const re = /([^{}]+)\{([^{}]*)\}/g;
+  for (let m = re.exec(css); m; m = re.exec(css)) if (m[1].trim() === selector) return m[2];
+  throw new Error(`no rule ${selector} in ${file}`);
+}
+
 describe('Monaco context menu, soft-wrap and Markdown preview context menu', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -118,9 +137,20 @@ describe('Monaco context menu, soft-wrap and Markdown preview context menu', () 
     vi.unstubAllGlobals();
   });
 
-  it('disables Monaco shadow DOM so fixedOverflowWidgets context menus inherit theme styles', () => {
+  it("turns Monaco's own menu off and disables its shadow DOM so its widgets inherit theme styles", () => {
+    expect(defaultEditorOptions.contextmenu).toBe(false);
     expect(defaultEditorOptions.fixedOverflowWidgets).toBe(true);
     expect(defaultEditorOptions.useShadowDOM).toBe(false);
+  });
+
+  // Monaco's hover and suggestions are position: fixed: a pane with layout
+  // or paint containment moved them by the pane's offset and cut them at its
+  // edges.
+  it('keeps panes from containing layout or paint, so editor widgets show whole', () => {
+    const contain = /(?:^|;)\s*contain\s*:\s*([^;]+)/.exec(ruleBody('src/styles/workspace.css', '.pane'))?.[1].trim() ?? 'none';
+    for (const value of ['layout', 'paint', 'strict', 'content']) expect(contain.split(/\s+/)).not.toContain(value);
+    // Panes not shown still skip rendering.
+    expect(ruleBody('src/styles/workspace.css', '.pane.kept')).toMatch(/content-visibility\s*:\s*hidden/);
   });
 
   it('supports toggling soft-wrap in text editors via toolbar, setting and Alt+Z', async () => {
@@ -205,6 +235,31 @@ describe('Monaco context menu, soft-wrap and Markdown preview context menu', () 
     expect(labels).toContain(t('files.markdown.source'));
     expect(labels).toContain(t('files.copyPath'));
     expect(labels).toContain(t('files.reveal'));
+
+    // Text selected in the preview: the actions on a selection follow Copy,
+    // with the file and its language.
+    const run = vi.fn();
+    const off = registerSelectionAction({ id: 'test.explain', label: 'ai.menu.explain', run });
+    try {
+      expect(labels).not.toContain(t('ai.menu.explain'));
+      const range = document.createRange();
+      range.selectNodeContents(preview.querySelector('p')!);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      await act(async () => {
+        preview.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 }));
+      });
+      const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      expect(items.map((e) => e.label).slice(0, 2)).toEqual([t('surface.copy'), t('ai.menu.explain')]);
+      items.find((e) => e.label === t('ai.menu.explain'))!.run!();
+      expect(run).toHaveBeenCalledWith(
+        'Check Example for details.',
+        expect.objectContaining({ surface: 'document', filePath: '/tmp/README.md', codeLanguage: 'markdown' }),
+      );
+    } finally {
+      off();
+      window.getSelection()!.removeAllRanges();
+    }
   });
 });
 

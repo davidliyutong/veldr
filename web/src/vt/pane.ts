@@ -33,6 +33,7 @@ import { mathAt } from '../terminal/math';
 import { renderMath } from '../terminal/mathRender';
 import { openMenu } from '../contextMenu';
 import { surfaceMenu } from '../menus';
+import { pointAnchor } from '../selectionActions';
 import { onPrelude, preludeOf, type Prelude } from '../state/preludes';
 
 /** A formula in the terminal and the cells it covers. */
@@ -1618,6 +1619,8 @@ export class TermPane {
             : undefined,
         paste: this.o.viewOnly() || !navigator.clipboard?.readText ? undefined : () => this.pasteClipboard(),
         find: () => this.openFind(),
+        // A result about the selection shows by the pointer.
+        selection: selected ? { text: selected, anchor: pointAnchor(ev.clientX, ev.clientY) } : undefined,
       }),
     );
   };

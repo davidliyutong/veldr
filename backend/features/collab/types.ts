@@ -327,24 +327,34 @@ export interface BrowserReadResult {
   truncated?: boolean;
 }
 
+/** Whom a browser call is for: what the browser bridges route by. */
+export interface BrowserCaller {
+  client: 'desktop' | 'browser';
+  /** A call a node relayed for an agent it runs. */
+  viaNode?: boolean;
+  /** The principal the call acts for: the caller itself for an HTTP route,
+   * the principal that started the calling session's chain for a tool call
+   * (sessionOrigin). Only the desktop app's own windows (DESKTOP_PRINCIPAL)
+   * reach the built-in hub's stdio channel, its owner's browser. */
+  origin?: CollabPrincipal;
+}
+
+/** A browser call's context: its caller, the session's node and workspace. */
+export interface BrowserCallContext extends BrowserCaller {
+  nodeId?: string;
+  workspaceId?: string;
+  signal?: AbortSignal;
+}
+
 /** Desktop browser extractor bridge hook.
  * Returns `unavailable` when desktop is offline and `unsupported` in browser WebUI. */
 export interface BrowserExtractorBridge {
-  listViews(ctx: {
-    client: 'desktop' | 'browser';
-    viaNode?: boolean;
-    nodeId?: string;
-    workspaceId?: string;
-    signal?: AbortSignal;
-  }): Promise<{
+  listViews(ctx: BrowserCallContext): Promise<{
     status: 'ok' | 'unavailable' | 'unsupported';
     code?: 'unavailable' | 'unsupported';
     views: BrowserViewInfo[];
   }>;
-  readView(
-    viewId: string,
-    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
-  ): Promise<BrowserReadResult>;
+  readView(viewId: string, ctx: BrowserCallContext): Promise<BrowserReadResult>;
 }
 
 /** Structured CDP browser automation actions (PLAN.md §10). */
@@ -410,21 +420,30 @@ export interface BrowserTakeoverEvent {
  * Reaches Desktop over the local stdio control channel or remote hublink;
  * returns `unavailable` when desktop is offline and `unsupported` in WebUI. */
 export interface BrowserCdpBridge {
-  act(
-    req: BrowserCdpActionRequest,
-    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; nodeId?: string; workspaceId?: string; signal?: AbortSignal },
-  ): Promise<BrowserCdpActionResult>;
+  act(req: BrowserCdpActionRequest, ctx: BrowserCallContext): Promise<BrowserCdpActionResult>;
   takeOver(
     viewId: string,
-    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; reason?: 'explicit' | 'user_input'; signal?: AbortSignal },
+    ctx: BrowserCaller & { reason?: 'explicit' | 'user_input'; signal?: AbortSignal },
   ): Promise<BrowserTakeoverStatus>;
-  reauthorize(
-    viewId: string,
-    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; signal?: AbortSignal },
-  ): Promise<BrowserTakeoverStatus>;
-  takeoverStatus(
-    viewId: string,
-    ctx: { client: 'desktop' | 'browser'; viaNode?: boolean; signal?: AbortSignal },
-  ): Promise<BrowserTakeoverStatus>;
+  reauthorize(viewId: string, ctx: BrowserCaller & { signal?: AbortSignal }): Promise<BrowserTakeoverStatus>;
+  takeoverStatus(viewId: string, ctx: BrowserCaller & { signal?: AbortSignal }): Promise<BrowserTakeoverStatus>;
   onTakeoverEvent?(listener: (ev: BrowserTakeoverEvent) => void): () => void;
+  /** Who decides the `browser_act` approvals of a session acting for
+   * origin: the user of the browser its calls reach (undefined while they
+   * reach none). Without it, the desktop app's own windows decide. */
+  decider?(origin: CollabPrincipal | undefined): BrowserDecider | undefined;
 }
+
+/** Who decides a `browser_act` approval: the desktop app's own windows
+ * (`client: 'desktop'`) for its stdio channel, or a paired desktop device
+ * of the user whose desktops' channels the call reaches. */
+export type BrowserDecider =
+  { readonly kind: typeof BrowserDeciderKind.Desktop } | { readonly kind: typeof BrowserDeciderKind.User; readonly user: string };
+
+export const BrowserDeciderKind = {
+  Desktop: 'desktop',
+  User: 'user',
+} as const;
+
+/** The action prefix of a `browser_act` approval (`browser_act:<action>`). */
+export const BROWSER_ACT_APPROVAL = 'browser_act:';

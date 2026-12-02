@@ -27,11 +27,14 @@ import {
   type CreateBrowserViewOptions,
 } from './browserHost';
 import { APP_HOST, APP_ORIGIN } from './origin';
-import { BROWSER_PARTITION, POPUP_LIMIT, POPUP_WINDOW_MS } from './policy';
+import { BROWSER_PARTITION, POPUP_LIMIT, POPUP_WINDOW_MS, WEBAUTHN_DENY_POLICY } from './policy';
 import { FREEZE_AFTER_MS, MAX_KEPT_APP_TABS, MAX_UNFROZEN_HIDDEN, UNLOAD_AFTER_MS } from './viewLifecycle';
 import { FaviconCache, ProfileWhitelist } from './webApps';
 
 const BASE_UA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${APP_NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
+const STANDARD_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+const EMBEDDED_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36';
 
 class FakeDebugger {
   attached = false;
@@ -176,10 +179,11 @@ class FakeSession implements BrowserSessionLike {
   ua = BASE_UA;
   permReqHandler?: (contents: unknown, permission: string, callback: (granted: boolean) => void) => void;
   permCheckHandler?: (contents: unknown, permission: string) => boolean;
-  beforeSendHeaders?: (
-    details: { url: string; requestHeaders: Record<string, string> },
-    callback: (res: { requestHeaders?: Record<string, string> }) => void,
+  headersReceived?: (
+    details: { resourceType: string; responseHeaders?: Record<string, string[]> },
+    callback: (res: { responseHeaders?: Record<string, string[]> }) => void,
   ) => void;
+  readonly userAgentsSet: string[] = [];
   willDownloadHandler?: (item: BrowserDownloadItemLike, wc: BrowserWebContentsLike) => void;
   storageCleared = 0;
   cacheCleared = 0;
@@ -190,6 +194,7 @@ class FakeSession implements BrowserSessionLike {
   }
   setUserAgent(ua: string) {
     this.ua = ua;
+    this.userAgentsSet.push(ua);
   }
   setPermissionRequestHandler(handler: (contents: unknown, permission: string, callback: (granted: boolean) => void) => void) {
     this.permReqHandler = handler;
@@ -197,13 +202,13 @@ class FakeSession implements BrowserSessionLike {
   setPermissionCheckHandler(handler: (contents: unknown, permission: string) => boolean) {
     this.permCheckHandler = handler;
   }
-  onBeforeSendHeaders(
+  onHeadersReceived(
     listener: (
-      details: { url: string; requestHeaders: Record<string, string> },
-      callback: (res: { requestHeaders?: Record<string, string> }) => void,
+      details: { resourceType: string; responseHeaders?: Record<string, string[]> },
+      callback: (res: { responseHeaders?: Record<string, string[]> }) => void,
     ) => void,
   ) {
-    this.beforeSendHeaders = listener;
+    this.headersReceived = listener;
   }
   onWillDownload(listener: (item: BrowserDownloadItemLike, wc: BrowserWebContentsLike) => void) {
     this.willDownloadHandler = listener;
@@ -249,8 +254,15 @@ class FakeHostWindow implements BrowserHostWindowLike {
   }
 }
 
-async function createFixture(initialProfiles: string[] = ['work', 'personal']) {
+interface FixtureOptions {
+  apps?: Array<Record<string, unknown>>;
+  blockWebAuthn?: boolean;
+  onAppFavicon?: (app: string, dataUrl: string) => void;
+}
+
+async function createFixture(initialProfiles: string[] = ['work', 'personal'], o: FixtureOptions = {}) {
   let clock = 10_000;
+  let activeApps = [...(o.apps ?? [])];
   let scheduled: { at: number; fn: () => void } | undefined;
   let activeProfiles = [...initialProfiles];
   const windows = new Map<string, FakeHostWindow>([
@@ -265,11 +277,12 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal']) {
     hub: {
       fetch: async () => ({
         ok: true,
-        json: async () => ({ version: 1, apps: [], profiles: activeProfiles.map((id) => ({ id, name: id, color: 'blue' })) }),
+        json: async () => ({ version: 1, apps: activeApps, profiles: activeProfiles.map((id) => ({ id, name: id, color: 'blue' })) }),
       }),
     },
     userDataDir: '',
     onProfileRemoved: (id) => host.clearProfile(id),
+    onAppsSynced: () => host.applyUserAgentModes(),
   });
   const favicons = new FaviconCache({ now: () => clock });
 
@@ -277,6 +290,8 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal']) {
     origin: APP_ORIGIN,
     appName: APP_NAME,
     appSlug: APP_SLUG,
+    blockWebAuthn: o.blockWebAuthn,
+    onAppFavicon: o.onAppFavicon,
     profiles,
     favicons,
     getWindow: (id) => windows.get(id),
@@ -325,6 +340,9 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal']) {
     advance,
     setProfiles: (ids: string[]) => {
       activeProfiles = [...ids];
+    },
+    setApps: (apps: Array<Record<string, unknown>>) => {
+      activeApps = [...apps];
     },
     getClock: () => clock,
     setClock: (v: number) => {
@@ -684,9 +702,8 @@ test('popups inherit opener profile via createWindow + outlivesOpener, window.cl
   ]);
   assert.equal(f.host.inspect('popup-1')?.partition, 'persist:profile-work');
   assert.equal(f.host.inspect('popup-1')?.openerViewId, 'opener');
-  // Google accounts popup preserves Electron/ in User-Agent.
-  assert.ok(prewiredWc.userAgents.at(-1)?.includes('Electron/45.4.1'));
-  assert.equal(prewiredWc.userAgents.at(-1)?.includes(`${APP_NAME}/`), false);
+  // A popup (even to accounts.google.com) keeps the app-wide standard user agent, its opener's here.
+  assert.deepEqual(prewiredWc.userAgents, [STANDARD_UA]);
 
   // Popup calling window.close() destroys popup, refocuses opener, and emits browserPopupClosed.
   const focusBefore = openerView.webContents.focusCount;
@@ -736,7 +753,7 @@ test('popups inherit opener profile via createWindow + outlivesOpener, window.cl
   assert.equal(openHandler({ url: 'https://example.com/p-after', frameName: '', disposition: 'new-window' }).action, 'allow');
 });
 
-test('uniform session policy & UA header switching across persist:browser and persist:profile-* partitions', async () => {
+test('uniform session policy & one user agent per session across persist:browser and persist:profile-* partitions', async () => {
   const f = await createFixture(['work']);
   f.host.create('main', { viewId: 'def', url: 'https://example.com' });
   f.host.place('main', 'def', { x: 0, y: 0, width: 400, height: 300 });
@@ -746,10 +763,11 @@ test('uniform session policy & UA header switching across persist:browser and pe
   for (const part of [BROWSER_PARTITION, 'persist:profile-work']) {
     const ses = f.sessions.get(part)!;
     assert.equal(f.host.isManagedSession(ses), true, part);
-    // Default session UA strips Electron/ and app name.
-    assert.equal(ses.ua.includes('Electron/'), false, part);
-    assert.equal(ses.ua.includes(`${APP_NAME}/`), false, part);
-    assert.ok(ses.ua.includes('Chrome/136.0.0.0'), part);
+    // The session's one user agent: standard (no Electron/, no app name), set once.
+    assert.equal(ses.ua, STANDARD_UA, part);
+    assert.deepEqual(ses.userAgentsSet, [STANDARD_UA], part);
+    // No request headers are rewritten, and WebAuthn is left alone unless asked.
+    assert.equal(ses.headersReceived, undefined, part);
 
     // Permissions: fullscreen ONLY.
     let granted = false;
@@ -761,18 +779,109 @@ test('uniform session policy & UA header switching across persist:browser and pe
       assert.equal(granted, false, `${part}:${denied}`);
       assert.equal(ses.permCheckHandler!({}, denied), false, `${part}:${denied}`);
     }
-
-    // onBeforeSendHeaders preserves Electron/ ONLY for accounts.google.com.
-    let sentUa = '';
-    ses.beforeSendHeaders!({ url: 'https://accounts.google.com/signin', requestHeaders: {} }, (r) => {
-      sentUa = r.requestHeaders?.['User-Agent'] ?? '';
-    });
-    assert.ok(sentUa.includes('Electron/45.4.1'), `${part}: accounts.google.com keeps Electron/`);
-    assert.equal(sentUa.includes(`${APP_NAME}/`), false, `${part}: app name still stripped`);
-
-    ses.beforeSendHeaders!({ url: 'https://gemini.google.com/app', requestHeaders: {} }, (r) => {
-      sentUa = r.requestHeaders?.['User-Agent'] ?? '';
-    });
-    assert.equal(sentUa.includes('Electron/'), false, `${part}: other Google subdomains strip Electron/`);
   }
+});
+
+test('the user agent never changes within a session: navigations, redirects, Google sign-in hosts and popups', async () => {
+  const f = await createFixture(['work']);
+  f.host.create('main', { viewId: 'chat', url: 'https://chatgpt.com/auth/login', isApp: true, app: 'chat' });
+  f.host.place('main', 'chat', { x: 0, y: 0, width: 800, height: 600 });
+  const ses = f.sessions.get(BROWSER_PARTITION)!;
+  const wc = f.createdViews[0]!.webContents;
+
+  // The sign-in chain of "Continue with Google": navigations and redirects across hosts.
+  const allow = { preventDefault: () => assert.fail('a safe address is never refused') };
+  wc.emit('will-navigate', allow, 'https://auth.openai.com/oauth/authorize?client_id=x');
+  wc.emit('will-redirect', allow, 'https://accounts.google.com/o/oauth2/v2/auth?x=1');
+  wc.emit('will-redirect', allow, 'https://accounts.google.com/v3/signin/identifier');
+  wc.emit('will-navigate', allow, 'https://accounts.youtube.com/accounts/SetSID');
+  wc.emit('will-redirect', allow, 'https://auth.openai.com/api/callback');
+  wc.emit('will-redirect', allow, 'https://chatgpt.com/');
+  assert.deepEqual(f.host.navigate('main', 'chat', 'https://accounts.google.com/signin'), { ok: true });
+  assert.deepEqual(f.host.navigate('main', 'chat', 'https://chatgpt.com/'), { ok: true });
+  f.host.reload('main', 'chat');
+
+  // Nothing set the view's user agent: it has the session's, which was set once.
+  assert.deepEqual(wc.userAgents, []);
+  assert.deepEqual(ses.userAgentsSet, [STANDARD_UA]);
+
+  // A popup to Google gets the app-wide user agent, the same one.
+  const res = wc.windowOpenHandler!({ url: 'https://accounts.google.com/o/oauth2/v2/auth', frameName: '', disposition: 'new-window' });
+  const popupWc = new FakeWebContents();
+  res.createWindow!({ webContents: { native: true, adapted: popupWc } } as never);
+  assert.deepEqual(popupWc.userAgents, [STANDARD_UA]);
+  popupWc.emit('will-redirect', allow, 'https://accounts.google.com/signin/challenge');
+  assert.deepEqual(popupWc.userAgents, [STANDARD_UA]);
+  assert.deepEqual(ses.userAgentsSet, [STANDARD_UA]);
+  assert.equal(f.host.inspect('popup-1')?.partition, BROWSER_PARTITION);
+});
+
+test("an embedded Web App's profile has Electron's token (never the app's name) for its whole session; a changed option applies to the session and its views", async () => {
+  const chat = { id: 'chat', name: 'Chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded' };
+  const f = await createFixture(['work', 'personal'], { apps: [chat] });
+  f.host.create('main', { viewId: 'w', url: 'https://chatgpt.com/', profile: 'work', isApp: true, app: 'chat' });
+  f.host.place('main', 'w', { x: 0, y: 0, width: 400, height: 300 });
+  f.host.create('main', { viewId: 'p', url: 'https://example.com/', profile: 'personal' });
+  f.host.place('main', 'p', { x: 0, y: 0, width: 400, height: 300 });
+  f.host.create('main', { viewId: 'd', url: 'https://example.com/' });
+  f.host.place('main', 'd', { x: 0, y: 0, width: 400, height: 300 });
+  const work = f.sessions.get('persist:profile-work')!;
+  assert.equal(work.ua, EMBEDDED_UA);
+  assert.equal(work.ua.includes(`${APP_NAME}/`), false);
+  assert.equal(f.sessions.get('persist:profile-personal')!.ua, STANDARD_UA);
+  assert.equal(f.sessions.get(BROWSER_PARTITION)!.ua, STANDARD_UA, 'the Default partition keeps one user agent');
+
+  // Navigating to any host keeps it.
+  const wc = f.createdViews[0]!.webContents;
+  wc.emit('will-redirect', { preventDefault() {} }, 'https://accounts.google.com/');
+  wc.emit('will-navigate', { preventDefault() {} }, 'https://chatgpt.com/');
+  assert.deepEqual(wc.userAgents, []);
+  assert.deepEqual(work.userAgentsSet, [EMBEDDED_UA]);
+
+  // The option changes in the settings: the session and its live views take the new one.
+  f.setApps([{ ...chat, userAgent: undefined }]);
+  await f.profiles.sync();
+  assert.equal(work.ua, STANDARD_UA);
+  assert.deepEqual(wc.userAgents, [STANDARD_UA]);
+  assert.deepEqual(f.createdViews[1]!.webContents.userAgents, [], 'other partitions are left alone');
+  assert.deepEqual(f.createdViews[2]!.webContents.userAgents, []);
+  // A sync without a change sets nothing.
+  await f.profiles.sync();
+  assert.deepEqual(work.userAgentsSet, [EMBEDDED_UA, STANDARD_UA]);
+});
+
+test('WebAuthn: documents (only) get the deny Permissions-Policy when the host asks for it', async () => {
+  const f = await createFixture(['work'], { blockWebAuthn: true });
+  f.host.create('main', { viewId: 'd', url: 'https://webauthn.example/' });
+  f.host.place('main', 'd', { x: 0, y: 0, width: 400, height: 300 });
+  const ses = f.sessions.get(BROWSER_PARTITION)!;
+  for (const resourceType of ['mainFrame', 'subFrame']) {
+    let got: Record<string, string[]> | undefined;
+    ses.headersReceived!({ resourceType, responseHeaders: { 'Permissions-Policy': ['publickey-credentials-get=*'] } }, (r) => {
+      got = r.responseHeaders;
+    });
+    assert.deepEqual(got, { 'Permissions-Policy': ['publickey-credentials-get=*', WEBAUTHN_DENY_POLICY] }, resourceType);
+  }
+  for (const resourceType of ['script', 'image', 'xhr']) {
+    let got: unknown = 'unset';
+    ses.headersReceived!({ resourceType, responseHeaders: { a: ['b'] } }, (r) => {
+      got = r;
+    });
+    assert.deepEqual(got, {}, resourceType);
+  }
+});
+
+test("a Web App view's favicon is offered as the app's icon; other views' are not", async () => {
+  const offered: Array<[string, string]> = [];
+  const f = await createFixture(['work'], { onAppFavicon: (app, dataUrl) => offered.push([app, dataUrl]) });
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  const icon = `data:image/png;base64,${png.toString('base64')}`;
+  f.host.create('main', { viewId: 'app', url: 'https://app.example.com/', isApp: true, app: 'chat' });
+  f.host.place('main', 'app', { x: 0, y: 0, width: 400, height: 300 });
+  f.host.create('main', { viewId: 'tab', url: 'https://other.example.com/', app: 'ignored' });
+  f.host.place('main', 'tab', { x: 0, y: 0, width: 400, height: 300 });
+  f.createdViews[0]!.webContents.emit('page-favicon-updated', {}, [icon]);
+  f.createdViews[1]!.webContents.emit('page-favicon-updated', {}, [icon]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(offered, [['chat', icon]]);
 });

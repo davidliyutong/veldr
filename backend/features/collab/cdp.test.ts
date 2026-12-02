@@ -39,6 +39,7 @@ import { collabFeature } from './hub.ts';
 import { createNodeCollabMcpRelay } from './machine.ts';
 import {
   DESKTOP_PRINCIPAL,
+  devicePrincipal,
   nodePrincipal,
   type BrowserCdpActionRequest,
   type BrowserCdpActionResult,
@@ -144,7 +145,7 @@ function makeCdpTestHub(
     return hub.fetch(new Request(`http://127.0.0.1${path}`, { ...init, headers }), {
       remote: '127.0.0.1',
       desktop: peer.desktop ?? true,
-      ...(peer.deviceId ? { deviceId: peer.deviceId } : {}),
+      ...(peer.deviceId ? { deviceId: peer.deviceId, ...(peer.user ? { user: peer.user } : {}) } : {}),
       ...(peer.deviceClass ? { deviceClass: peer.deviceClass } : {}),
     });
   };
@@ -153,7 +154,9 @@ function makeCdpTestHub(
     sessionId: string,
     name: string,
     args: Record<string, unknown> = {},
-    peer: { desktop?: boolean; nodeHeader?: string; deviceId?: string; deviceClass?: 'desktop' | 'mobile' } = { desktop: true },
+    peer: { desktop?: boolean; nodeHeader?: string; user?: string; deviceId?: string; deviceClass?: 'desktop' | 'mobile' } = {
+      desktop: true,
+    },
   ) => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -169,6 +172,7 @@ function makeCdpTestHub(
       },
       {
         desktop: peer.desktop ?? true,
+        ...(peer.user ? { user: peer.user } : {}),
         ...(peer.deviceId ? { deviceId: peer.deviceId } : {}),
         ...(peer.deviceClass ? { deviceClass: peer.deviceClass } : {}),
       },
@@ -782,6 +786,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
           identity: undefined as never,
           devices: undefined as never,
           hublink: undefined as never,
+          publisher: undefined as never,
           specs: [],
           run: (sig) => new Promise((r) => (sig.aborted ? r() : sig.addEventListener('abort', () => r(), { once: true }))),
         };
@@ -823,11 +828,16 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     const receivedEvents: BrowserTakeoverEvent[] = [];
     bridge.onTakeoverEvent?.((ev) => receivedEvents.push(ev));
 
-    const listRes = await bridge.listViews({ client: 'desktop' });
+    // The stdio channel serves the desktop app's own windows (and the agents they started) only.
+    const listRes = await bridge.listViews({ client: 'desktop', origin: DESKTOP_PRINCIPAL });
     expect(listRes.status).toBe('ok');
     expect(listRes.views[0]!.viewId).toBe('stdio_v1');
+    expect(await bridge.listViews({ client: 'desktop', origin: devicePrincipal('dev_other') })).toMatchObject({ status: 'unavailable' });
 
-    const actRes = await bridge.act({ viewId: 'stdio_v1', action: 'snapshot', params: {} }, { client: 'desktop' });
+    const actRes = await bridge.act(
+      { viewId: 'stdio_v1', action: 'snapshot', params: {} },
+      { client: 'desktop', origin: DESKTOP_PRINCIPAL },
+    );
     expect(actRes.status).toBe('ok');
 
     // Unsolicited takeover event from Desktop parent -> Hub child over stdio mux!
@@ -1121,5 +1131,105 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     expect(okReauth.status).toBe(200);
     expect(await okReauth.json()).toMatchObject({ status: 'ok', viewId: 'bv_lock', takenOver: false });
     expect(desktopTakenOver).toBe(false);
+  });
+
+  test("a published built-in hub's own browser serves its windows and the agents they started, never another user's paired device", async () => {
+    // The built-in hub's stdio channel: its owner's logged-in browser.
+    const seen: DesktopRpcRequest[] = [];
+    const respListeners = new Set<(res: DesktopRpcResponse) => void>();
+    const stdio: DesktopControlChannel = {
+      connected: true,
+      transportKind: 'stdio',
+      sendRpc(req) {
+        seen.push(req);
+        const viewId = String(req.params.viewId ?? '');
+        const result =
+          req.method === 'browser.list'
+            ? { status: 'ok', views: [{ viewId: 'bv_owner', url: 'https://mail.example.com/', title: 'Inbox' }] }
+            : req.method === 'browser.read'
+              ? { status: 'ok', viewId, url: 'https://mail.example.com/', title: 'Inbox', text: 'owner mail' }
+              : { status: 'ok', viewId, action: String(req.params.action ?? '') };
+        queueMicrotask(() => {
+          for (const fn of respListeners) fn({ id: req.id, ok: true, result });
+        });
+      },
+      onRpcResponse(fn) {
+        respListeners.add(fn);
+        return () => respListeners.delete(fn);
+      },
+      onEvent: () => () => {},
+      onDisconnect: () => () => {},
+    };
+    const bridge = buildCollabDesktopBrowserBridge(stdio);
+    const { service, req, mcp, relay, nodesReady } = makeCdpTestHub({ browser: bridge, browserCdp: bridge, nodes: true });
+    await nodesReady();
+    service.setWorkspace('gpu', 'ws1', { mcpEnabled: true });
+    // Bob's paired desktop app (another user than the hub's owner).
+    const bob = { desktop: false, user: 'bob', deviceId: 'dev_bob', deviceClass: 'desktop' as const };
+    service.registerSession({
+      principal: devicePrincipal('dev_bob'),
+      sessionId: 's_bob',
+      nodeId: 'gpu',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/w',
+    });
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 's_owner',
+      nodeId: 'gpu',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/w',
+    });
+
+    // Bob's own calls, over HTTP from his device.
+    expect((await mcp('s_bob', 'list_browser', {}, bob)).body).toMatchObject({ status: 'unavailable', views: [] });
+    expect((await mcp('s_bob', 'read_browser', { viewId: 'bv_owner' }, bob)).body).toMatchObject({ status: 'unavailable' });
+    expect((await mcp('s_bob', 'browser_act', { viewId: 'bv_owner', action: 'snapshot' }, bob)).body).toMatchObject({
+      status: 'unavailable',
+    });
+    expect(service.approvals.list({ pendingOnly: true })).toEqual([]);
+
+    // An agent Bob started on node gpu, its calls relayed by the node.
+    const started = await mcp('s_bob', 'start_agent', { agentKind: 'claude' }, bob);
+    expect(started.isError).toBe(false);
+    const viaNode = async (sessionId: string, name: string, args: Record<string, unknown> = {}) => {
+      const rpc = (await relay('gpu').call(sessionId, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      return JSON.parse(rpc.result.content[0]!.text) as Record<string, unknown>;
+    };
+    const bobAgent = started.body.sessionId as string;
+    expect(await viaNode(bobAgent, 'list_browser')).toMatchObject({ status: 'unavailable', views: [] });
+    expect(await viaNode(bobAgent, 'read_browser', { viewId: 'bv_owner' })).toMatchObject({ status: 'unavailable' });
+    expect(await viaNode(bobAgent, 'browser_act', { viewId: 'bv_owner', action: 'snapshot' })).toMatchObject({ status: 'unavailable' });
+    // Takeover routes from Bob's device do not reach the owner's browser either.
+    expect(await (await req('/api/p/collab/browser/bv_owner/reauthorize', { method: 'POST' }, bob)).json()).toMatchObject({
+      status: 'unavailable',
+    });
+    expect(seen).toEqual([]);
+
+    // The owner's windows, and an agent they started on gpu, reach it.
+    expect((await mcp('s_owner', 'read_browser', { viewId: 'bv_owner' })).body).toMatchObject({ status: 'ok', text: 'owner mail' });
+    const ownerStarted = await mcp('s_owner', 'start_agent', { agentKind: 'claude' });
+    const ownerAgent = ownerStarted.body.sessionId as string;
+    expect(await viaNode(ownerAgent, 'list_browser')).toMatchObject({ status: 'ok', views: [{ viewId: 'bv_owner' }] });
+
+    // A browser_act of the owner's agent: Bob may not decide it, the owner's windows do.
+    const acting = viaNode(ownerAgent, 'browser_act', { viewId: 'bv_owner', action: 'snapshot' });
+    for (let i = 0; i < 100 && service.approvals.list({ pendingOnly: true }).length === 0; i++) await Bun.sleep(5);
+    const pending = service.approvals.list({ pendingOnly: true })[0]!;
+    const decide = (decision: string, peer: Parameters<typeof req>[2]) =>
+      req(`/api/p/collab/approvals/${pending.id}`, { method: 'POST', body: JSON.stringify({ decision }) }, peer);
+    expect((await decide('approve', bob)).status).toBe(403);
+    expect((await decide('deny', bob)).status).toBe(403);
+    expect(service.approvals.get(pending.id)?.status).toBe('pending');
+    expect((await decide('approve', { desktop: true })).status).toBe(200);
+    expect(await acting).toMatchObject({ status: 'ok', viewId: 'bv_owner', action: 'snapshot' });
+    expect(seen.map((r) => r.method)).toEqual(['browser.read', 'browser.list', 'browser.act']);
   });
 });

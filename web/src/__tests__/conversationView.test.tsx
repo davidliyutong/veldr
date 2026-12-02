@@ -19,6 +19,9 @@ import {
   type ConversationProps,
 } from '../conversation/Conversation';
 import { MAX_DIFF_LINES } from '../conversation/diff';
+import { MARK_TEXT_MAX, minimapMarks } from '../conversation/Minimap';
+import { buildVirtualLayout } from '../conversation/virtual';
+import { minimapEnabled } from '../plugins/chat/api';
 import {
   CHAT_NOTICES,
   NOTICES,
@@ -1007,6 +1010,56 @@ describe('the conversation view’s list', () => {
     expect(q('.conv-jump')).toBeNull();
   });
 
+  // Sending is going on with the conversation: the list goes to its end
+  // and follows the message as it arrives, a queued one too; the handle's
+  // scrollToEnd does the same (the terminal preview's, after it sent).
+  it('goes to its end when the user sends a message, queued too, and when its handle asks', async () => {
+    const s = new FakeSource();
+    s.emit(prompt('a'), say('b'));
+    const ref = createRef<ConversationHandle>();
+    await show(s, { ref });
+    const log = q('[role="log"]')!;
+    let height = 2000;
+    let top = 0;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = Math.min(v, height - 500)) });
+    const away = async () => {
+      top = 0;
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(q('.conv-jump')).not.toBeNull();
+    };
+    const sendText = async (value: string) => {
+      const ta = q<HTMLTextAreaElement>('textarea')!;
+      await act(async () => setValue(ta, value));
+      await act(async () => void ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+      await settle();
+    };
+
+    await away();
+    await sendText('next');
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(top).toBe(1500);
+    expect(q('.conv-jump')).toBeNull();
+    // The message arrives after the send: the list follows it.
+    height = 2400;
+    await emit(s, prompt('next'));
+    expect(top).toBe(1900);
+
+    // Queued while a turn runs: the same.
+    await emit(s, { seq: next(), t: 'info', chat: { state: 'working', capabilities: { queue: true } } } as ChatEvent);
+    await away();
+    await sendText('later');
+    expect((s.send.mock.calls[1] as unknown[])[2]).toBe('queue');
+    expect(top).toBe(1900);
+    expect(q('.conv-jump')).toBeNull();
+
+    await away();
+    await act(async () => ref.current!.scrollToEnd());
+    expect(top).toBe(1900);
+    expect(q('.conv-jump')).toBeNull();
+  });
+
   it('leaves the end on the smallest move up, so new output no longer pulls a slow scroll back; a wheel up leaves it at once', async () => {
     const s = new FakeSource();
     s.emit(prompt('a'), say('b'));
@@ -1293,6 +1346,153 @@ describe('the conversation view’s list', () => {
     await act(async () => void log.dispatchEvent(new Event('scroll')));
     await settle();
     expect(s.loadEarlier).toHaveBeenCalledTimes(1);
+  });
+});
+
+// The minimap (chat.minimap): a mark for each of the user's messages and
+// for each reply of the agent (its last message before the user's next),
+// placed by the virtual layout; a click shows the message at the list's top,
+// the keyboard staying on the rail (one Tab stop, its arrows moving along
+// it); a tooltip with the first line and the time; a mark at its top that
+// loads earlier messages; hidden while all is in view, absent when off.
+describe('the minimap', () => {
+  const at = '2026-01-02T03:04:05Z';
+  const user = (text: string): ChatEvent => ({ seq: next(), t: 'user', content: [{ type: 'text', text }], at }) as ChatEvent;
+  const marks = () => qa<HTMLButtonElement>('.conv-minimap-mark');
+
+  it('is on unless the setting is off', () => {
+    expect(minimapEnabled({})).toBe(true);
+    expect(minimapEnabled({ 'chat.minimap': { value: false } } as never)).toBe(false);
+    expect(minimapEnabled({ 'chat.minimap': { value: true } } as never)).toBe(true);
+  });
+
+  it('marks the user’s messages and the agent’s replies where the layout has them', () => {
+    const items = [
+      { kind: 'message', id: 'u1', role: 'user', content: [text('  \n first question \nmore')], at },
+      { kind: 'message', id: 'a1', role: 'agent', content: [text('looking')] },
+      { kind: 'tool', id: 'tool:t1', title: 'ls', content: [], locations: [] },
+      { kind: 'message', id: 'a2', role: 'agent', content: [text('the answer')] },
+      { kind: 'message', id: 'u2', role: 'user', content: [{ type: 'image', mimeType: 'image/png', data: '' }] },
+      { kind: 'message', id: 'a3', role: 'agent', content: [text('x'.repeat(500))] },
+    ] as never;
+    const measured = new Map([
+      ['u1', 100],
+      ['a1', 100],
+      ['tool:t1', 100],
+      ['a2', 100],
+      ['u2', 100],
+      ['a3', 500],
+    ]);
+    const got = minimapMarks(items, buildVirtualLayout(items, measured));
+    expect(got.map((m) => [m.id, m.role, m.pos])).toEqual([
+      ['u1', 'user', 0],
+      ['a2', 'agent', 0.3],
+      ['u2', 'user', 0.4],
+      ['a3', 'agent', 0.5],
+    ]);
+    expect(got[0]).toMatchObject({ text: 'first question', at });
+    expect(got[2].text).toBe('');
+    expect(got[3].text).toHaveLength(MARK_TEXT_MAX);
+    expect(minimapMarks([], buildVirtualLayout([], new Map()))).toEqual([]);
+  });
+
+  it('shows a message on a click, moves along the rail by the keyboard and tells each mark in a tooltip', async () => {
+    const s = new FakeSource();
+    s.emit(
+      user('first question\nmore'),
+      say('looking'),
+      call({ toolCallId: 't1', title: 'ls', kind: 'read', status: 'completed' }),
+      say('the answer'),
+      user('second'),
+      say('reply two'),
+    );
+    await show(s, { minimap: true });
+    expect(qa('.conv-minimap')).toHaveLength(1);
+    expect(q('.conv-minimap [role="toolbar"]')?.getAttribute('aria-label')).toBe(t('conversation.minimap.label'));
+    expect(marks().map((m) => m.dataset.role)).toEqual(['user', 'agent', 'user', 'agent']);
+    expect(marks()[0].getAttribute('aria-label')).toContain('first question');
+    expect(marks()[0].getAttribute('aria-label')).not.toContain('more');
+    expect(marks()[1].getAttribute('aria-label')).toContain('the answer');
+    // One stop of the Tab key: the newest mark.
+    expect(marks().map((m) => m.tabIndex)).toEqual([-1, -1, -1, 0]);
+
+    // All in view: hidden; with more than the view, the part in view drawn.
+    const rail = q('.conv-minimap')!;
+    expect(rail.hasAttribute('data-fits')).toBe(true);
+    const log = q('[role="log"]')!;
+    let top = 1500;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', {
+      configurable: true,
+      get: () => top,
+      set: (v: number) => (top = Math.max(0, Math.min(v, 1500))),
+    });
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(rail.hasAttribute('data-fits')).toBe(false);
+    const view = q('.conv-minimap-view')!;
+    expect(view.style.top).toBe('75%');
+    expect(view.style.height).toBe('25%');
+
+    // A click shows the message at the list's top, the keyboard staying.
+    const id = marks()[1].dataset.mark!;
+    const item = q(`[data-item="${CSS.escape(id)}"]`)!;
+    item.getBoundingClientRect = () => ({
+      top: -700,
+      bottom: -600,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: 100,
+      x: 0,
+      y: -700,
+      toJSON: () => ({}),
+    });
+    marks()[1].focus();
+    await click(marks()[1]);
+    expect(top).toBe(1500 - 700 - 12);
+    expect(document.activeElement).toBe(marks()[1]);
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(q('.conv-jump')).not.toBeNull();
+
+    // The arrows move along the rail; Home and End to its ends.
+    const press = async (k: string) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+      await act(async () => void (document.activeElement as HTMLElement).dispatchEvent(ev));
+      return ev.defaultPrevented;
+    };
+    expect(await press('ArrowUp')).toBe(true);
+    expect(document.activeElement).toBe(marks()[0]);
+    expect(marks().map((m) => m.tabIndex)).toEqual([0, -1, -1, -1]);
+    expect(await press('End')).toBe(true);
+    expect(document.activeElement).toBe(marks()[3]);
+    expect(await press('a')).toBe(false);
+
+    // The tooltip: who, when, and the first line.
+    await act(async () => void marks()[0].dispatchEvent(new PointerEvent('pointerover', { bubbles: true })));
+    const tip = q('.conv-minimap-tip')!;
+    expect(tip.textContent).toContain(t('conversation.you'));
+    expect(tip.textContent).toContain('first question');
+    expect(q('.conv-minimap-tip-time')?.textContent).toBeTruthy();
+  });
+
+  it('loads earlier messages from its top, and is not drawn when off', async () => {
+    const s = new FakeSource();
+    s.enableWindow({ loading: false, hasEarlier: true, hasLater: false });
+    s.loadEarlier = vi.fn(async () => false);
+    s.emit(user('one'), say('two'));
+    const props = await show(s, { minimap: true });
+    const earlier = q<HTMLButtonElement>('.conv-minimap-earlier')!;
+    expect(earlier.getAttribute('aria-label')).toBe(t('conversation.loadEarlier'));
+    // Earlier messages to go to: shown although all loaded is in view.
+    expect(q('.conv-minimap')!.hasAttribute('data-fits')).toBe(false);
+    await click(earlier);
+    await settle();
+    expect(s.loadEarlier).toHaveBeenCalledTimes(1);
+    expect(q('.conv-minimap-earlier')).toBeNull();
+
+    await act(async () => root.render(createElement(Conversation, { ...props, minimap: false })));
+    expect(q('.conv-minimap')).toBeNull();
   });
 });
 

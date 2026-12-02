@@ -16,6 +16,7 @@ import {
   DiffHunkOverlay,
   DiffToolbarReview,
   relativeAge,
+  reviewSource,
   ReviewZones,
   ZONE_MAX_PX,
   ZONE_MIN_PX,
@@ -23,6 +24,7 @@ import {
 } from '../plugins/ai/DiffReview';
 import { computeRawLineChanges, extractReviewHunks, type ReviewHunk } from '../plugins/ai/hunks';
 import { useAi } from '../plugins/ai/state';
+import { useProviders } from '../ai/providers';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -432,9 +434,10 @@ describe('review view zones', () => {
     const [first, second] = [...f.zones.values()];
     expect(first!.domNode.textContent).toContain('Explains 0');
     expect(second!.domNode.textContent).toContain('Explains 1');
-    // The card renders as Markdown inside the zone and says it is cached, when and by which model.
+    // The card renders as Markdown inside the zone and says it is cached and when, and which provider and model wrote it.
     expect(first!.domNode.querySelector('.ai-viewzone-card .markdown')).toBeTruthy();
-    expect(first!.domNode.textContent).toContain(`Cached · ${relativeAge(Date.now() - 3 * 3_600_000)} · gpt-4.1-mini`);
+    expect(first!.domNode.querySelector('.ai-review-cached')!.textContent).toBe(`Cached · ${relativeAge(Date.now() - 3 * 3_600_000)}`);
+    expect(first!.domNode.querySelector('.ai-review-source')!.textContent).toBe('openai · gpt-4.1-mini');
 
     // Closing the first card removes its zone only.
     const close = [...first!.domNode.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === 'Close')!;
@@ -454,16 +457,27 @@ describe('review view zones', () => {
 });
 
 describe('review cache visibility', () => {
-  it('cachedBadge says when and by which model, and nothing for fresh or joined explanations', () => {
+  it('cachedBadge says when, and nothing for fresh or joined explanations; every explanation names its provider and model', () => {
     const now = Date.parse('2026-11-29T12:00:00Z');
-    const item = { path: 'a.ts', hunkId: 'h-1', contentHash: 'a'.repeat(64), summary: 's', model: 'gpt-4.1-mini' };
+    const item = { path: 'a.ts', hunkId: 'h-1', contentHash: 'a'.repeat(64), summary: 's', provider: 'oai', model: 'gpt-4.1-mini' };
     expect(cachedBadge({ ...item, status: 'cached', createdAt: now - 2 * 86_400_000 }, now)!.label).toBe(
-      `Cached · ${relativeAge(now - 2 * 86_400_000, now)} · gpt-4.1-mini`,
+      `Cached · ${relativeAge(now - 2 * 86_400_000, now)}`,
     );
     expect(relativeAge(now - 2 * 86_400_000, now, 'en')).toBe('2 days ago');
     expect(relativeAge(now - 5 * 60_000, now, 'zh-CN')).toBe('5分钟前');
     expect(cachedBadge({ ...item, status: 'ok' }, now)).toBeUndefined();
     expect(cachedBadge({ ...item, status: 'joined' }, now)).toBeUndefined();
+    // The provider by its name in the registry (its id when it is not listed).
+    useProviders.setState({ providers: [{ id: 'oai', type: 'openai', name: 'Work OpenAI' } as never] });
+    try {
+      for (const status of ['ok', 'joined', 'cached'] as const)
+        expect(reviewSource({ ...item, status })).toBe('Work OpenAI · gpt-4.1-mini');
+      // An agent on its own default model that named none: the entry alone.
+      expect(reviewSource({ ...item, status: 'ok', model: '' })).toBe('Work OpenAI');
+      expect(reviewSource({ ...item, status: 'error', summary: undefined, reason: 'provider_error' })).toBeUndefined();
+    } finally {
+      useProviders.setState({ providers: [] });
+    }
   });
 
   it('shows the file’s cached explanations in the toolbar and clears them', async () => {
@@ -573,9 +587,15 @@ describe('review cache visibility', () => {
     const dialog = () => document.body.querySelector('[role="dialog"]') as HTMLElement;
     await waitUntil(() => expect(dialog().querySelector('.ai-batch-cache')?.textContent).toContain('4 cached'));
     expect(gets).toEqual(['/api/p/ai/cache?machine=local&repo=%2Frepo&path=src%2Fa.ts&path=src%2Fb.ts']);
-    // The cached item says so; the joined one reads as reviewed.
-    expect(dialog().textContent).toContain('Cached · 1 minute ago · m');
+    // The cached item says so; the joined one reads as reviewed; each names
+    // the provider and model that wrote it, the header what the batch ran on.
+    expect(dialog().textContent).toContain('Cached · 1 minute ago');
     expect(dialog().textContent).toContain('Reviewed');
+    expect([...dialog().querySelectorAll('.ai-review-card .ai-review-source')].map((e) => e.textContent)).toEqual([
+      'openai · m',
+      'openai · m',
+    ]);
+    expect(dialog().querySelector('.ai-overlay-head .ai-review-source')!.textContent).toBe('openai · gpt-4.1-mini');
     // Items name their file and line, not internal ids.
     expect(dialog().textContent).toContain('src/a.ts:2');
     expect(dialog().textContent).not.toContain('h-');

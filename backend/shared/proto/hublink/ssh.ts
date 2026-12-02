@@ -56,7 +56,10 @@ export function remoteSh(script: string): string {
   return `exec /bin/sh -c ${shQuote(script)}`;
 }
 
-/** SSH option arguments matching backend/kernel/machines/transport/ssh.ts. */
+/** SSH option arguments matching backend/kernel/machines/transport/ssh.ts,
+ * with no forwarding: a hublink connection is one pipe, so the hub's host
+ * gets neither the client's agent nor its display, and the forwards of the
+ * user's ssh configuration are not opened. */
 export function sshControlArgs(opts: Pick<SshDialOptions, 'controlDir' | 'batch' | 'connectTimeoutSec' | 'extraArgs'> = {}): string[] {
   const args: string[] = [];
   if (opts.controlDir) {
@@ -64,6 +67,7 @@ export function sshControlArgs(opts: Pick<SshDialOptions, 'controlDir' | 'batch'
   }
   const timeout = opts.connectTimeoutSec ?? 5;
   args.push('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', `ConnectTimeout=${timeout}`);
+  args.push('-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes');
   if (opts.batch !== false) {
     args.push('-o', 'BatchMode=yes', '-o', 'NumberOfPasswordPrompts=0');
   } else {

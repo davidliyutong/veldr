@@ -27,8 +27,7 @@ import {
 } from './keymap';
 import { applySettings, loadSettings, useSettings } from './settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from './access';
-import './components/settings/accessRegister';
-import './components/hubs/pairedDevicesRegister';
+import './components/remote/remoteRegister';
 import { RemoteDisconnectBanner } from './components/hubs';
 import { hostCaps } from './host';
 import { openChannel } from './lib/transport';

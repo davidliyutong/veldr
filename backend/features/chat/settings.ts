@@ -73,6 +73,10 @@ export const settings = defineModule({
     /** Show the focus-instructions input and confirmation before compacting
      * from the context ring popover (off: clicking compacts immediately). */
     'chat.compactOptions': bool({ owner: 'ui', default: false, scope: 'app', section, order: 78 }),
+    /** A rail of the conversation's messages at the left of a chat and of
+     * the terminal preview: the user's and the agent's replies, the part in
+     * view, and a click to go to one. */
+    'chat.minimap': bool({ owner: 'ui', default: true, scope: 'app', section, order: 79 }),
     /** Per-provider permission mode overrides for new chats (`inherit` follows `chat.permissionMode`). */
     ...Object.fromEntries(
       CHAT_PROVIDERS.map((k, i): [string, Setting] => [
@@ -103,7 +107,7 @@ export const settings = defineModule({
 const MIB = 1 << 20;
 
 /** Keys that affect hostSettings() and require Op.Configure on live chat hosts.
- * Hub/UI-only keys (chat.handoffMaxKB, chat.compactOptions, purpose.chat.*,
+ * Hub/UI-only keys (chat.handoffMaxKB, chat.compactOptions, chat.minimap, purpose.chat.*,
  * chat.lastModel.*)
  * do not affect the host process and should not trigger Op.Configure churn. */
 const HOST_SETTING_KEYS = new Set<string>([

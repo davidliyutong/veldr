@@ -306,39 +306,78 @@ export function allowGuestPermission(permission: string): boolean {
   return permission === 'fullscreen';
 }
 
-export const GOOGLE_ACCOUNTS_HOST = 'accounts.google.com';
+/** The user agents a browser session may have (WEB_APP_USER_AGENTS of
+ * backend/kernel/webapps/icons.ts): `standard` is Chromium's without
+ * `Electron/…` and the app's name, what every partition has unless a Web App's
+ * own profile asks for `embedded`, which keeps `Electron/…` (never the app's
+ * name). A session has one of them for every page, frame, redirect and
+ * request: none is chosen per address. */
+export const BROWSER_USER_AGENT_MODES = ['standard', 'embedded'] as const;
+export type BrowserUserAgentMode = (typeof BROWSER_USER_AGENT_MODES)[number];
+export const DEFAULT_BROWSER_USER_AGENT_MODE: BrowserUserAgentMode = 'standard';
 
-/** Whether `url` targets `accounts.google.com` over http(s), where Google's
- * login flow requires preserving the `Electron/` User-Agent token. */
-export function isGoogleAccountsUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && normalizeHost(parsed.hostname) === GOOGLE_ACCOUNTS_HOST;
-  } catch {
-    return false;
-  }
+export function isBrowserUserAgentMode(v: unknown): v is BrowserUserAgentMode {
+  return typeof v === 'string' && (BROWSER_USER_AGENT_MODES as readonly string[]).includes(v);
 }
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Computes the User-Agent string for browser views:
- * - Strips the app name token (`<appName>/…` and `<appSlug>/…`) everywhere.
- * - Strips `Electron/…` by default so web apps see standard Chromium.
- * - Preserves `Electron/…` when `url` is on `accounts.google.com`. */
-export function browserUserAgent(baseUa: string, appName: string, url?: string, appSlug?: string): string {
+/** The user agent of a browser session in `mode`, from Electron's own
+ * (`app.userAgentFallback` before the app changes it): the app's name
+ * (`<appName>/…`, `<appSlug>/…`) is always removed, `Electron/…` unless the
+ * mode is `embedded`. Only tokens are removed: the Chrome version and the
+ * platform stay, so the Sec-CH-UA client hints (Chromium's brands, which
+ * never name Electron) agree with it. */
+export function browserUserAgent(baseUa: string, mode: BrowserUserAgentMode, appName: string, appSlug?: string): string {
   let ua = baseUa;
   const names = new Set([appName, appSlug].filter((n): n is string => Boolean(n)));
   for (const name of names) {
     ua = ua.replace(new RegExp(`\\s+${escapeRegExp(name)}/[^\\s]+`, 'gi'), '');
     ua = ua.replace(new RegExp(`^${escapeRegExp(name)}/[^\\s]+\\s*`, 'i'), '');
   }
-  if (!url || !isGoogleAccountsUrl(url)) {
+  if (mode !== 'embedded') {
     ua = ua.replace(/\s+Electron\/[^\s]+/gi, '');
     ua = ua.replace(/^Electron\/[^\s]+\s*/i, '');
   }
   return ua.replace(/\s{2,}/g, ' ').trim();
+}
+
+/** Both user agents of browser sessions, computed once from Electron's own. */
+export interface BrowserUserAgents {
+  readonly standard: string;
+  readonly embedded: string;
+}
+
+export function browserUserAgents(baseUa: string, appName: string, appSlug?: string): BrowserUserAgents {
+  return {
+    standard: browserUserAgent(baseUa, 'standard', appName, appSlug),
+    embedded: browserUserAgent(baseUa, 'embedded', appName, appSlug),
+  };
+}
+
+/** The Permissions-Policy a browser view's documents get where Electron shows
+ * no WebAuthn UI (macOS and Linux): a page's `navigator.credentials.get()` or
+ * `create()` with `publicKey` would otherwise wait with nothing on screen,
+ * past its own timeout (Electron's authenticator delegate drops the timeout's
+ * UI callback), so it is refused at once with `NotAllowedError` and the site
+ * falls back to passwords. Windows hands requests to the system's WebAuthn
+ * dialog (Chromium's WebAuthenticationUseNativeWinApi) and keeps them. */
+export const WEBAUTHN_DENY_POLICY = 'publickey-credentials-get=(), publickey-credentials-create=()';
+
+export function blocksWebAuthn(platform: string): boolean {
+  return platform !== 'win32';
+}
+
+/** Response headers with WEBAUTHN_DENY_POLICY after the document's own
+ * Permissions-Policy: a structured-field dictionary keeps a key's last
+ * value, so the deny wins over what the site allows. */
+export function withWebAuthnDenied(headers: Record<string, string[]> | undefined): Record<string, string[]> {
+  const out: Record<string, string[]> = { ...(headers ?? {}) };
+  const key = Object.keys(out).find((k) => k.toLowerCase() === 'permissions-policy') ?? 'Permissions-Policy';
+  out[key] = [...(out[key] ?? []), WEBAUTHN_DENY_POLICY];
+  return out;
 }
 
 /** Chromium features disabled for browser views: FedCM is disabled on every

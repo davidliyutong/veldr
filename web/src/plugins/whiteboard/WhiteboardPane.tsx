@@ -2,13 +2,21 @@
 // embeds Excalidraw with local bundled fonts, debounced autosave with optimistic
 // concurrency version checks, conflict resolution (reload / overwrite), theme
 // synchronization, board switcher (saving the pending edit before another
-// board loads), and multi-workspace binding selector.
+// board loads), and multi-workspace binding selector. Without a board
+// (boardId "") it shows the landing (Landing.tsx). Cmd/Ctrl+S saves now.
+//
+// The title has a route of its own (PUT …/title), which leaves the version
+// alone: a scene save carries no title, so it never undoes a rename made
+// elsewhere, and a rename never makes another pane's save a conflict. The
+// title the hub keeps comes from loads, this pane's renames and the list
+// read again after the hub's `renamed` broadcasts (which carry no title),
+// the latest by updatedAt winning; the input follows it unless the user is
+// editing the title here.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, FolderKanban, PenTool, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { canOperateResource, useAccess } from '../../access';
 import { useThemeKind } from '../../appearance';
 import { useDismiss } from '../../components/useDismiss';
-import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { setUnsaved } from '../../state/panes';
 import { useStore } from '../../state/store';
@@ -16,8 +24,11 @@ import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { askUnsaved } from '../../unsaved';
 import type { PaneViewProps } from '../api';
+import { saveHandlers } from '../saveKey';
 import {
+  normalizeTitle,
   whiteboardApi,
+  WhiteboardChange,
   WhiteboardCode,
   WhiteboardError,
   whiteboardErrorText,
@@ -26,6 +37,7 @@ import {
   type WorkspaceRef,
 } from './api';
 import { ExcalidrawCanvas, type ExcalidrawCanvasHandle } from './ExcalidrawCanvas';
+import { WhiteboardLanding } from './Landing';
 import {
   AUTOSAVE_DEBOUNCE_MS,
   EMPTY_WHITEBOARD_DATA,
@@ -38,11 +50,13 @@ import {
   type WhiteboardData,
 } from './scene';
 import {
+  createWhiteboard,
+  deleteWhiteboard,
   isBoundToWorkspace,
   loadWhiteboards,
   noteBoardDeleted,
+  noteBoardOpened,
   noteBoardSummary,
-  openExistingWhiteboard,
   openNewWhiteboard,
   useWhiteboards,
 } from './state';
@@ -87,7 +101,9 @@ export interface WhiteboardPaneExtraProps {
   debounceMs?: number;
 }
 
-export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_MS }: PaneViewProps & WhiteboardPaneExtraProps) {
+const summaryOf = ({ data: _data, ...summary }: WhiteboardRecord): WhiteboardSummary => summary;
+
+export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_DEBOUNCE_MS }: PaneViewProps & WhiteboardPaneExtraProps) {
   const boardId = boardIdOf(view);
   const theme = useThemeKind();
   const viewOnly = useStore((s) => s.viewOnly);
@@ -154,8 +170,11 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
 
   // Mutable refs for debounced autosave, version tracking, and in-flight queueing.
   const versionRef = useRef(1);
+  /** The title input's text. */
   const titleRef = useRef('');
+  /** The title the hub keeps, and the updatedAt of what told it. */
   const savedTitleRef = useRef('');
+  const titleAtRef = useRef(0);
   const latestDataRef = useRef<WhiteboardData>(EMPTY_WHITEBOARD_DATA);
   const latestFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
   const savedFingerprintRef = useRef(fingerprintStoredScene(EMPTY_WHITEBOARD_DATA));
@@ -213,6 +232,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
         versionRef.current = rec.version;
         titleRef.current = rec.title;
         savedTitleRef.current = rec.title;
+        titleAtRef.current = rec.updatedAt;
         latestDataRef.current = rec.data;
         latestFingerprintRef.current = fp;
         savedFingerprintRef.current = fp;
@@ -222,15 +242,8 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
         setBindings(rec.workspaces);
         setLoadState({ kind: 'ready', record: rec, generation: generationRef.current });
         setSaveState(SAVED);
-        noteBoardSummary({
-          id: rec.id,
-          title: rec.title,
-          version: rec.version,
-          bytes: rec.bytes,
-          createdAt: rec.createdAt,
-          updatedAt: rec.updatedAt,
-          workspaces: rec.workspaces,
-        });
+        noteBoardSummary(summaryOf(rec));
+        noteBoardOpened(rec.id);
       })
       .catch((e) => {
         if (ac.signal.aborted || !mountedRef.current) return;
@@ -257,9 +270,31 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
     };
   }, [clearTimer]);
 
+  /** Whether the input holds another title than the hub's. */
+  const titleDirty = useCallback(() => normalizeTitle(titleRef.current) !== savedTitleRef.current, []);
+
   const isDirty = useCallback(() => {
-    return latestFingerprintRef.current !== savedFingerprintRef.current || titleRef.current !== savedTitleRef.current;
-  }, []);
+    return latestFingerprintRef.current !== savedFingerprintRef.current || titleDirty();
+  }, [titleDirty]);
+
+  /** Takes a title the hub has (`title` as of `at`): from another client's
+   * rename, or from this pane's (`sent`, the title it asked for). An older
+   * one than the pane knows is not taken; the input follows the hub's title
+   * unless the user edits it here. */
+  const takeTitle = useCallback(
+    (title: string, at: number, sent?: string) => {
+      const editing = sent === undefined ? titleDirty() : normalizeTitle(titleRef.current) !== sent;
+      if (at >= titleAtRef.current) {
+        titleAtRef.current = at;
+        savedTitleRef.current = title;
+      }
+      if (!editing && normalizeTitle(titleRef.current) !== savedTitleRef.current) {
+        titleRef.current = savedTitleRef.current;
+        setTitle(savedTitleRef.current);
+      }
+    },
+    [titleDirty],
+  );
 
   const performSave = useCallback(
     (overrideBaseVersion?: number): Promise<boolean> => {
@@ -269,14 +304,18 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
         return Promise.resolve(false);
       }
       const baseVersion = overrideBaseVersion ?? versionRef.current;
-      const nextTitle = titleRef.current;
+      const nextTitle = normalizeTitle(titleRef.current);
       const nextData = latestDataRef.current;
       const nextFp = latestFingerprintRef.current;
-      if (overrideBaseVersion === undefined && nextFp === savedFingerprintRef.current && nextTitle === savedTitleRef.current) {
+      const renaming = nextTitle !== savedTitleRef.current;
+      const saving = overrideBaseVersion !== undefined || nextFp !== savedFingerprintRef.current;
+      if (!renaming && !saving) {
         setSaveState(SAVED);
         return Promise.resolve(true);
       }
-      if (savePayloadBytes(baseVersion, nextTitle, nextData) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
+      // A scene over the limit is not sent; a new title still is.
+      const tooLarge = saving && savePayloadBytes(baseVersion, nextData) > WHITEBOARD_MAX_PAYLOAD_BYTES;
+      if (tooLarge && !renaming) {
         conflictRef.current = false;
         setSaveState(TOO_LARGE);
         return Promise.resolve(false);
@@ -286,36 +325,58 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       conflictRef.current = false;
       setSaveState(SAVING);
       const load = loadRef.current;
-      const saving = save();
-      savingRef.current = saving;
-      return saving;
+      const running = save();
+      savingRef.current = running;
+      return running;
 
+      // The title and the scene are saved apart: one failing leaves the other
+      // saved, and the pane shows the scene's failure (a conflict) first.
       async function save(): Promise<boolean> {
-        try {
-          const saved = await whiteboardApi.save(boardId, {
-            version: baseVersion,
-            title: nextTitle,
-            data: nextData,
-          });
-          // The pane has loaded a board since (another, or this one again): the refs are that load's.
-          if (loadRef.current !== load) return true;
-          savingRef.current = null;
-          return mountedRef.current ? onSaved(saved) : true;
-        } catch (e) {
-          if (loadRef.current !== load) return false;
-          savingRef.current = null;
-          return mountedRef.current ? onFailed(e) : false;
+        let failure: unknown;
+        if (renaming) {
+          try {
+            const renamed = await whiteboardApi.rename(boardId, nextTitle);
+            // The pane has loaded a board since (another, or this one again): the refs are that load's.
+            if (loadRef.current !== load) return true;
+            if (mountedRef.current) {
+              takeTitle(renamed.title, renamed.updatedAt, nextTitle);
+              noteBoardSummary(renamed);
+            }
+          } catch (e) {
+            if (loadRef.current !== load) return false;
+            failure = e;
+          }
         }
+        let saved: WhiteboardSummary | undefined;
+        if (saving && !tooLarge) {
+          try {
+            saved = await whiteboardApi.save(boardId, { version: baseVersion, data: nextData });
+          } catch (e) {
+            failure = e;
+          }
+          if (loadRef.current !== load) return failure === undefined;
+        }
+        savingRef.current = null;
+        if (!mountedRef.current) return failure === undefined && !tooLarge;
+        if (saved) onSaved(saved);
+        if (failure !== undefined) return onFailed(failure);
+        if (tooLarge) {
+          setSaveState(TOO_LARGE);
+          return false;
+        }
+        return onSettled();
       }
 
-      function onSaved(saved: WhiteboardSummary): boolean {
+      function onSaved(saved: WhiteboardSummary): void {
         versionRef.current = saved.version;
-        savedTitleRef.current = saved.title;
         savedFingerprintRef.current = nextFp;
         setVersion(saved.version);
         setBindings(saved.workspaces);
         noteBoardSummary(saved);
+      }
 
+      /** Everything asked was saved: saves again what changed meanwhile. */
+      function onSettled(): boolean {
         if (queuedRef.current || isDirty()) {
           queuedRef.current = false;
           setSaveState(DIRTY);
@@ -352,12 +413,12 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
         return false;
       }
     },
-    [boardId, readOnly, debounceMs, clearTimer, isDirty],
+    [boardId, readOnly, debounceMs, clearTimer, isDirty, takeTitle],
   );
 
   const scheduleSave = useCallback(() => {
     if (!boardId || readOnly || conflictRef.current) return;
-    if (savePayloadBytes(versionRef.current, titleRef.current, latestDataRef.current) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
+    if (!titleDirty() && savePayloadBytes(versionRef.current, latestDataRef.current) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
       clearTimer();
       setSaveState(TOO_LARGE);
       return;
@@ -368,7 +429,18 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       timerRef.current = undefined;
       void performSave();
     }, debounceMs);
-  }, [boardId, readOnly, debounceMs, clearTimer, performSave]);
+  }, [boardId, readOnly, debounceMs, clearTimer, performSave, titleDirty]);
+
+  /** Saves the pending edit now (Cmd/Ctrl+S, the Save button). */
+  const saveNow = useCallback(() => {
+    clearTimer();
+    return performSave();
+  }, [clearTimer, performSave]);
+
+  // Cmd/Ctrl+S in the pane's toolbar (the canvas takes its own: ExcalidrawCanvas's onSave).
+  const saveNowRef = useRef(saveNow);
+  saveNowRef.current = saveNow;
+  const [rootKeys] = useState(() => saveHandlers(() => saveNowRef.current()));
 
   // Register unsaved close guard while there are pending unsaved edits.
   const hasUnsaved = saveState.kind === 'dirty' || saveState.kind === 'saving' || saveState.kind === 'conflict';
@@ -387,17 +459,24 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   // React to /ws broadcasts for this board from other tabs or clients.
   useEffect(() => {
     if (!boardId || !lastChange || loadState.kind !== 'ready') return;
-    if (lastChange.kind === 'deleted') {
+    if (lastChange.kind === WhiteboardChange.Deleted) {
       clearTimer();
       setLoadState({ kind: 'not_found' });
       return;
     }
-    if (lastChange.kind === 'bindings') {
+    if (lastChange.kind === WhiteboardChange.Bindings) {
       const summary = boardsMap[boardId];
       if (summary) setBindings(summary.workspaces);
       return;
     }
-    if (lastChange.kind === 'updated' && typeof lastChange.version === 'number' && lastChange.version > versionRef.current) {
+    // A rename leaves the version, the scene and a pending edit alone; its
+    // title comes with the list read again.
+    if (lastChange.kind === WhiteboardChange.Renamed) {
+      const summary = boardsMap[boardId];
+      if (summary) takeTitle(summary.title, summary.updatedAt);
+      return;
+    }
+    if (lastChange.kind === WhiteboardChange.Updated && typeof lastChange.version === 'number' && lastChange.version > versionRef.current) {
       if (savingRef.current) return;
       if (isDirty()) {
         conflictRef.current = true;
@@ -408,7 +487,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
         setReloadTick((n) => n + 1);
       }
     }
-  }, [boardId, lastChange, loadState.kind, boardsMap, clearTimer, isDirty]);
+  }, [boardId, lastChange, loadState.kind, boardsMap, clearTimer, isDirty, takeTitle]);
 
   const handleSceneChange = useCallback(
     (elements: readonly unknown[], appState: Record<string, unknown>, files: Record<string, unknown>) => {
@@ -417,7 +496,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       latestDataRef.current = data;
       latestFingerprintRef.current = fingerprint;
       if (fingerprint === savedFingerprintRef.current) {
-        if (titleRef.current === savedTitleRef.current && !savingRef.current && !conflictRef.current) {
+        if (!titleDirty() && !savingRef.current && !conflictRef.current) {
           clearTimer();
           setSaveState(SAVED);
         }
@@ -425,18 +504,31 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       }
       scheduleSave();
     },
-    [clearTimer, scheduleSave, watcher],
+    [clearTimer, scheduleSave, watcher, titleDirty],
   );
 
   const handleTitleChange = (next: string) => {
     setTitle(next);
     titleRef.current = next;
-    if (next === savedTitleRef.current && latestFingerprintRef.current === savedFingerprintRef.current && !conflictRef.current) {
+    if (!isDirty() && !savingRef.current && !conflictRef.current) {
       clearTimer();
       setSaveState(SAVED);
       return;
     }
     scheduleSave();
+  };
+
+  /** The title input left (or Enter): shows the title as the hub keeps it and saves it now. */
+  const commitTitle = () => {
+    const n = normalizeTitle(titleRef.current);
+    if (n !== titleRef.current) {
+      titleRef.current = n;
+      setTitle(n);
+    }
+    if (titleDirty() && !conflictRef.current) {
+      clearTimer();
+      void performSave();
+    }
   };
 
   const handleReloadLatest = useCallback(async () => {
@@ -450,6 +542,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       versionRef.current = fresh.version;
       titleRef.current = fresh.title;
       savedTitleRef.current = fresh.title;
+      titleAtRef.current = fresh.updatedAt;
       latestDataRef.current = fresh.data;
       latestFingerprintRef.current = fp;
       savedFingerprintRef.current = fp;
@@ -457,15 +550,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
       setTitle(fresh.title);
       setBindings(fresh.workspaces);
       setSaveState(SAVED);
-      noteBoardSummary({
-        id: fresh.id,
-        title: fresh.title,
-        version: fresh.version,
-        bytes: fresh.bytes,
-        createdAt: fresh.createdAt,
-        updatedAt: fresh.updatedAt,
-        workspaces: fresh.workspaces,
-      });
+      noteBoardSummary(summaryOf(fresh));
       if (apiRef.current) {
         watcher.reset();
         apiRef.current.updateScene({
@@ -512,12 +597,13 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
 
   /** Shows the board `next` names in this pane once this board's edit is settled. */
   const showBoard = useCallback(
-    async (next: () => string | Promise<string>) => {
+    async (next: () => string | undefined | Promise<string | undefined>) => {
       if (switchingRef.current) return;
       switchingRef.current = true;
       try {
         if (!(await settleEdits())) return;
         const id = await next();
+        if (id === undefined) return;
         // Layout stores `boardId` ONLY.
         terms.mutate(m, (l) => L.setViewFields(l, pane, whiteboardViewFields(id)));
       } finally {
@@ -538,24 +624,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   const handleCreateHere = useCallback(async () => {
     setBoardsOpen(false);
     if (readOnly) return;
-    try {
-      await showBoard(async () => {
-        const workspaces: WorkspaceRef[] = currentWorkspaceId ? [{ machine: m, workspace: currentWorkspaceId }] : [];
-        const created = await whiteboardApi.create({ workspaces });
-        noteBoardSummary({
-          id: created.id,
-          title: created.title,
-          version: created.version,
-          bytes: created.bytes,
-          createdAt: created.createdAt,
-          updatedAt: created.updatedAt,
-          workspaces: created.workspaces,
-        });
-        return created.id;
-      });
-    } catch (e) {
-      useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
-    }
+    await showBoard(() => createWhiteboard(m, currentWorkspaceId || undefined));
   }, [m, currentWorkspaceId, readOnly, showBoard]);
 
   const handleToggleWorkspace = useCallback(
@@ -582,21 +651,9 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   const handleDeleteBoard = useCallback(async () => {
     if (!boardId || readOnly) return;
     setBoardsOpen(false);
-    const ok = await confirmDialog({
-      title: t('whiteboard.deleteConfirmTitle'),
-      message: t('whiteboard.deleteConfirm', { title: titleRef.current || t('whiteboard.untitled') }),
-      confirm: t('whiteboard.deleteConfirmButton'),
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await whiteboardApi.remove(boardId);
-      noteBoardDeleted(boardId);
-      clearTimer();
-      setLoadState({ kind: 'not_found' });
-    } catch (e) {
-      useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
-    }
+    if (!(await deleteWhiteboard(boardId, savedTitleRef.current))) return;
+    clearTimer();
+    setLoadState({ kind: 'not_found' });
   }, [boardId, readOnly, clearTimer]);
 
   const allBoards = useMemo<WhiteboardSummary[]>(() => {
@@ -639,214 +696,212 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
   })();
 
   return (
-    <div className="whiteboard-pane" data-board-id={boardId}>
-      <div className="whiteboard-bar">
-        {/* Board switcher popover */}
-        <div className="whiteboard-popover-wrap">
-          <button
-            ref={boardsBtnRef}
-            type="button"
-            className="whiteboard-btn"
-            aria-expanded={boardsOpen}
-            aria-haspopup="menu"
-            onClick={() => {
-              setWsOpen(false);
-              setBoardsOpen((v) => !v);
-              void loadWhiteboards().catch(() => {});
-            }}
-          >
-            <PenTool />
-            <span>{t('whiteboard.boards')}</span>
-            <ChevronDown />
-          </button>
-          {boardsOpen && (
-            <div ref={boardsPopRef} className="whiteboard-popover" data-float>
-              {!readOnly && (
-                <>
-                  <button type="button" className="whiteboard-popover-item" onClick={() => void handleCreateHere()}>
-                    <Plus />
-                    <span className="whiteboard-popover-item-title">{t('whiteboard.newBoard')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="whiteboard-popover-item"
-                    onClick={() => {
-                      setBoardsOpen(false);
-                      void openNewWhiteboard(m, currentWorkspaceId || undefined);
-                    }}
-                  >
-                    <Plus />
-                    <span className="whiteboard-popover-item-title">{t('whiteboard.newBoardInTab')}</span>
-                  </button>
-                  <div className="whiteboard-popover-sep" />
-                </>
-              )}
-              {workspaceBoards.length > 0 && (
-                <>
-                  <div className="whiteboard-popover-section">{t('whiteboard.boardsHere')}</div>
-                  {workspaceBoards.map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      className={`whiteboard-popover-item ${b.id === boardId ? 'is-active' : ''}`}
-                      onClick={() => handleSwitchBoard(b.id)}
-                    >
-                      <span className="whiteboard-popover-item-title">{b.title || t('whiteboard.untitled')}</span>
-                      <span className="whiteboard-popover-item-meta">v{b.version}</span>
-                    </button>
-                  ))}
-                </>
-              )}
-              {otherBoards.length > 0 && (
-                <>
-                  <div className="whiteboard-popover-section">{t('whiteboard.boardsOther')}</div>
-                  {otherBoards.map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      className={`whiteboard-popover-item ${b.id === boardId ? 'is-active' : ''}`}
-                      onClick={() => handleSwitchBoard(b.id)}
-                    >
-                      <span className="whiteboard-popover-item-title">{b.title || t('whiteboard.untitled')}</span>
-                      <span className="whiteboard-popover-item-meta">v{b.version}</span>
-                    </button>
-                  ))}
-                </>
-              )}
-              {allBoards.length === 0 && <div className="whiteboard-popover-hint">{t('whiteboard.boardsEmpty')}</div>}
-            </div>
-          )}
-        </div>
-
-        {/* Inline title input */}
-        {loadState.kind === 'ready' && (
-          <input
-            type="text"
-            className="whiteboard-title-input"
-            value={title}
-            disabled={readOnly}
-            placeholder={t('whiteboard.renamePlaceholder')}
-            aria-label={t('whiteboard.renamePlaceholder')}
-            onChange={(e) => handleTitleChange(e.target.value)}
-            onBlur={() => {
-              if (titleRef.current !== savedTitleRef.current && !conflictRef.current) {
-                clearTimer();
-                void performSave();
-              }
-            }}
-          />
-        )}
-
-        <div className="whiteboard-spacer" />
-
-        {/* Save status indicator */}
-        {loadState.kind === 'ready' && (
-          <span
-            className={`whiteboard-status ${
-              saveState.kind === 'conflict'
-                ? 'is-conflict'
-                : saveState.kind === 'too_large' || saveState.kind === 'error'
-                  ? 'is-error'
-                  : saveState.kind === 'dirty'
-                    ? 'is-dirty'
-                    : ''
-            }`}
-            data-save-state={saveState.kind}
-          >
-            {saveState.kind === 'saved' && <Check width={13} height={13} />}
-            {(saveState.kind === 'conflict' || saveState.kind === 'too_large' || saveState.kind === 'error') && (
-              <AlertTriangle width={13} height={13} />
-            )}
-            <span>{statusText}</span>
-          </span>
-        )}
-
-        {/* Explicit Save button when dirty */}
-        {loadState.kind === 'ready' && !readOnly && (saveState.kind === 'dirty' || saveState.kind === 'error') && (
-          <button
-            type="button"
-            className="whiteboard-btn"
-            onClick={() => {
-              clearTimer();
-              void performSave();
-            }}
-          >
-            <Save />
-            <span>{t('whiteboard.saveNow')}</span>
-          </button>
-        )}
-
-        {/* Workspace bindings selector */}
-        {loadState.kind === 'ready' && (
+    <div className="whiteboard-pane" data-board-id={boardId} onKeyDown={rootKeys.root}>
+      {/* The landing has its own list and its own New. */}
+      {loadState.kind !== 'empty' && (
+        <div className="whiteboard-bar">
+          {/* Board switcher popover */}
           <div className="whiteboard-popover-wrap">
             <button
-              ref={wsBtnRef}
+              ref={boardsBtnRef}
               type="button"
               className="whiteboard-btn"
-              aria-expanded={wsOpen}
-              aria-haspopup="dialog"
+              aria-expanded={boardsOpen}
+              aria-haspopup="menu"
               onClick={() => {
-                setBoardsOpen(false);
-                setWsOpen((v) => !v);
+                setWsOpen(false);
+                setBoardsOpen((v) => !v);
+                void loadWhiteboards().catch(() => {});
               }}
             >
-              <FolderKanban />
-              <span>{bindingsLabel}</span>
+              <PenTool />
+              <span>{t('whiteboard.boards')}</span>
+              <ChevronDown />
             </button>
-            {wsOpen && (
-              <div ref={wsPopRef} className="whiteboard-popover is-right" data-float>
-                <div className="whiteboard-popover-head">{t('whiteboard.workspacesTitle')}</div>
-                <div className="whiteboard-popover-hint">{t('whiteboard.workspacesHint')}</div>
-                {workspaceOptions.length === 0 ? (
-                  <div className="whiteboard-popover-hint">{t('whiteboard.workspacesEmpty')}</div>
-                ) : (
-                  workspaceOptions.map((opt) => {
-                    const checked = isBoundToWorkspace(bindings, opt.machine, opt.workspace);
-                    return (
-                      <label key={`${opt.machine}:${opt.workspace}`} className="whiteboard-popover-check">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={readOnly}
-                          onChange={() => void handleToggleWorkspace({ machine: opt.machine, workspace: opt.workspace })}
-                        />
-                        <span className="whiteboard-popover-item-title">
-                          {opt.machineLabel} / {opt.workspaceLabel}
-                        </span>
-                        {opt.current && <span className="whiteboard-popover-item-meta">{t('whiteboard.workspacesCurrent')}</span>}
-                      </label>
-                    );
-                  })
+            {boardsOpen && (
+              <div ref={boardsPopRef} className="whiteboard-popover" data-float>
+                {!readOnly && (
+                  <>
+                    <button type="button" className="whiteboard-popover-item" onClick={() => void handleCreateHere()}>
+                      <Plus />
+                      <span className="whiteboard-popover-item-title">{t('whiteboard.newBoard')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="whiteboard-popover-item"
+                      onClick={() => {
+                        setBoardsOpen(false);
+                        void openNewWhiteboard(m, currentWorkspaceId || undefined);
+                      }}
+                    >
+                      <Plus />
+                      <span className="whiteboard-popover-item-title">{t('whiteboard.newBoardInTab')}</span>
+                    </button>
+                    <div className="whiteboard-popover-sep" />
+                  </>
                 )}
-                {/* Show any bound workspaces from offline/unloaded machines so users can still inspect or unbind them. */}
-                {bindings
-                  .filter((b) => !workspaceOptions.some((o) => o.machine === b.machine && o.workspace === b.workspace))
-                  .map((b) => (
-                    <label key={`extra:${b.machine}:${b.workspace}`} className="whiteboard-popover-check">
-                      <input type="checkbox" checked disabled={readOnly} onChange={() => void handleToggleWorkspace(b)} />
-                      <span className="whiteboard-popover-item-title">
-                        {machines[b.machine]?.label || b.machine} / {b.workspace}
-                      </span>
-                    </label>
-                  ))}
+                {workspaceBoards.length > 0 && (
+                  <>
+                    <div className="whiteboard-popover-section">{t('whiteboard.boardsHere')}</div>
+                    {workspaceBoards.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`whiteboard-popover-item ${b.id === boardId ? 'is-active' : ''}`}
+                        onClick={() => handleSwitchBoard(b.id)}
+                      >
+                        <span className="whiteboard-popover-item-title">{b.title || t('whiteboard.untitled')}</span>
+                        <span className="whiteboard-popover-item-meta">v{b.version}</span>
+                      </button>
+                    ))}
+                  </>
+                )}
+                {otherBoards.length > 0 && (
+                  <>
+                    <div className="whiteboard-popover-section">{t('whiteboard.boardsOther')}</div>
+                    {otherBoards.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`whiteboard-popover-item ${b.id === boardId ? 'is-active' : ''}`}
+                        onClick={() => handleSwitchBoard(b.id)}
+                      >
+                        <span className="whiteboard-popover-item-title">{b.title || t('whiteboard.untitled')}</span>
+                        <span className="whiteboard-popover-item-meta">v{b.version}</span>
+                      </button>
+                    ))}
+                  </>
+                )}
+                {allBoards.length === 0 && <div className="whiteboard-popover-hint">{t('whiteboard.boardsEmpty')}</div>}
               </div>
             )}
           </div>
-        )}
 
-        {/* Delete board button */}
-        {loadState.kind === 'ready' && !readOnly && (
-          <button
-            type="button"
-            className="whiteboard-btn is-danger"
-            title={t('whiteboard.deleteBoard')}
-            aria-label={t('whiteboard.deleteBoard')}
-            onClick={() => void handleDeleteBoard()}
-          >
-            <Trash2 />
-          </button>
-        )}
-      </div>
+          {/* Inline title input */}
+          {loadState.kind === 'ready' && (
+            <input
+              type="text"
+              className="whiteboard-title-input"
+              value={title}
+              disabled={readOnly}
+              placeholder={t('whiteboard.renamePlaceholder')}
+              aria-label={t('whiteboard.renamePlaceholder')}
+              onChange={(e) => handleTitleChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') e.currentTarget.blur();
+                else if (e.key === 'Escape') {
+                  handleTitleChange(savedTitleRef.current);
+                  e.currentTarget.blur();
+                }
+              }}
+              onBlur={commitTitle}
+            />
+          )}
+
+          <div className="whiteboard-spacer" />
+
+          {/* Save status indicator */}
+          {loadState.kind === 'ready' && (
+            <span
+              className={`whiteboard-status ${
+                saveState.kind === 'conflict'
+                  ? 'is-conflict'
+                  : saveState.kind === 'too_large' || saveState.kind === 'error'
+                    ? 'is-error'
+                    : saveState.kind === 'dirty'
+                      ? 'is-dirty'
+                      : ''
+              }`}
+              data-save-state={saveState.kind}
+            >
+              {saveState.kind === 'saved' && <Check width={13} height={13} />}
+              {(saveState.kind === 'conflict' || saveState.kind === 'too_large' || saveState.kind === 'error') && (
+                <AlertTriangle width={13} height={13} />
+              )}
+              <span>{statusText}</span>
+            </span>
+          )}
+
+          {/* Explicit Save button when dirty */}
+          {loadState.kind === 'ready' && !readOnly && (saveState.kind === 'dirty' || saveState.kind === 'error') && (
+            <button type="button" className="whiteboard-btn" onClick={() => void saveNow()}>
+              <Save />
+              <span>{t('whiteboard.saveNow')}</span>
+            </button>
+          )}
+
+          {/* Workspace bindings selector */}
+          {loadState.kind === 'ready' && (
+            <div className="whiteboard-popover-wrap">
+              <button
+                ref={wsBtnRef}
+                type="button"
+                className="whiteboard-btn"
+                aria-expanded={wsOpen}
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setBoardsOpen(false);
+                  setWsOpen((v) => !v);
+                }}
+              >
+                <FolderKanban />
+                <span>{bindingsLabel}</span>
+              </button>
+              {wsOpen && (
+                <div ref={wsPopRef} className="whiteboard-popover is-right" data-float>
+                  <div className="whiteboard-popover-head">{t('whiteboard.workspacesTitle')}</div>
+                  <div className="whiteboard-popover-hint">{t('whiteboard.workspacesHint')}</div>
+                  {workspaceOptions.length === 0 ? (
+                    <div className="whiteboard-popover-hint">{t('whiteboard.workspacesEmpty')}</div>
+                  ) : (
+                    workspaceOptions.map((opt) => {
+                      const checked = isBoundToWorkspace(bindings, opt.machine, opt.workspace);
+                      return (
+                        <label key={`${opt.machine}:${opt.workspace}`} className="whiteboard-popover-check">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={readOnly}
+                            onChange={() => void handleToggleWorkspace({ machine: opt.machine, workspace: opt.workspace })}
+                          />
+                          <span className="whiteboard-popover-item-title">
+                            {opt.machineLabel} / {opt.workspaceLabel}
+                          </span>
+                          {opt.current && <span className="whiteboard-popover-item-meta">{t('whiteboard.workspacesCurrent')}</span>}
+                        </label>
+                      );
+                    })
+                  )}
+                  {/* Show any bound workspaces from offline/unloaded machines so users can still inspect or unbind them. */}
+                  {bindings
+                    .filter((b) => !workspaceOptions.some((o) => o.machine === b.machine && o.workspace === b.workspace))
+                    .map((b) => (
+                      <label key={`extra:${b.machine}:${b.workspace}`} className="whiteboard-popover-check">
+                        <input type="checkbox" checked disabled={readOnly} onChange={() => void handleToggleWorkspace(b)} />
+                        <span className="whiteboard-popover-item-title">
+                          {machines[b.machine]?.label || b.machine} / {b.workspace}
+                        </span>
+                      </label>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Delete board button */}
+          {loadState.kind === 'ready' && !readOnly && (
+            <button
+              type="button"
+              className="whiteboard-btn is-danger"
+              title={t('whiteboard.deleteBoard')}
+              aria-label={t('whiteboard.deleteBoard')}
+              onClick={() => void handleDeleteBoard()}
+            >
+              <Trash2 />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Optimistic concurrency conflict notice */}
       {saveState.kind === 'conflict' && (
@@ -901,6 +956,7 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
             theme={theme}
             readOnly={readOnly}
             onSceneChange={handleSceneChange}
+            onSave={saveNow}
             onApiReady={(api) => {
               apiRef.current = api;
             }}
@@ -934,23 +990,14 @@ export function WhiteboardPane({ m, pane, view, debounceMs = AUTOSAVE_DEBOUNCE_M
             </div>
           </div>
         ) : (
-          <div className="whiteboard-empty">
-            <div className="whiteboard-empty-title">{t('whiteboard.missingTitle')}</div>
-            <div className="whiteboard-empty-hint">{t('whiteboard.missingHint')}</div>
-            <div className="whiteboard-empty-actions">
-              {!readOnly && (
-                <button type="button" className="whiteboard-btn is-primary" onClick={() => void handleCreateHere()}>
-                  <Plus />
-                  <span>{t('whiteboard.newBoard')}</span>
-                </button>
-              )}
-              {allBoards.length > 0 && (
-                <button type="button" className="whiteboard-btn" onClick={() => void openExistingWhiteboard(m, allBoards[0].id)}>
-                  <span>{t('whiteboard.openExisting')}</span>
-                </button>
-              )}
-            </div>
-          </div>
+          <WhiteboardLanding
+            m={m}
+            workspace={currentWorkspaceId}
+            readOnly={readOnly}
+            focused={focused}
+            onOpen={(id) => void showBoard(() => id)}
+            onCreate={handleCreateHere}
+          />
         )}
       </div>
     </div>

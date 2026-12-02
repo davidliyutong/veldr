@@ -9,8 +9,13 @@
 //   POST   /api/p/whiteboard/boards                    (operate, audited)
 //   GET    /api/p/whiteboard/boards/:boardId           (view)
 //   PUT    /api/p/whiteboard/boards/:boardId           (operate, audited)
+//   PUT    /api/p/whiteboard/boards/:boardId/title     (operate, audited)
 //   PUT    /api/p/whiteboard/boards/:boardId/workspaces (operate, audited)
 //   DELETE /api/p/whiteboard/boards/:boardId           (operate, audited)
+//
+// A rename and a binding change the board's updatedAt but not its version,
+// which only a scene save moves: an open pane neither reloads nor meets a
+// conflict for them (docs/features/51-whiteboard.md).
 import type { z } from 'zod';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -21,6 +26,7 @@ import {
   bindWorkspacesBodySchema,
   createBoardBodySchema,
   isValidBoardId,
+  renameBoardBodySchema,
   saveBoardBodySchema,
   VersionConflictFail,
   WHITEBOARD_MAX_META_BODY_BYTES,
@@ -139,6 +145,29 @@ export function whiteboardFeature(o: WhiteboardOptions = {}): FeatureDef {
         c.var.audit.version = res.board.version;
         c.var.audit.bytes = res.board.bytes;
         ctx.broadcast({ t: 'changed', kind: 'updated', boardId: res.board.id, version: res.board.version });
+        c.header('Cache-Control', 'no-store');
+        return c.json(res.board);
+      });
+
+      ctx.api.put('/boards/:boardId/title', ctx.mutating('rename'), async (c) => {
+        const boardId = requireBoardId(c.req.param('boardId'));
+        const body = await parseBoundedJson(c.req.raw, renameBoardBodySchema, WHITEBOARD_MAX_META_BODY_BYTES);
+        const res = await store.rename(boardId, body.title, now());
+        if (!res.ok) {
+          if (res.reason === 'not_found') throw new Fail('not_found', 404, 'whiteboard not found');
+          throw new Fail('read_only', 403, 'whiteboard database is read-only');
+        }
+        // Every page hears it, whatever its grants: the title is not in it,
+        // pages that may read the board ask for it again.
+        if (res.changed) {
+          ctx.broadcast({
+            t: 'changed',
+            kind: 'renamed',
+            boardId: res.board.id,
+            version: res.board.version,
+            updatedAt: res.board.updatedAt,
+          });
+        }
         c.header('Cache-Control', 'no-store');
         return c.json(res.board);
       });

@@ -75,6 +75,8 @@ export interface DefJSON {
   group?: string;
   order: number;
   flag?: string;
+  /** Only an administrator of the hub may change it. */
+  admin?: boolean;
 }
 
 /** A setting's state for the API: its global value and source, machines'
@@ -315,6 +317,7 @@ export class Settings<S extends Defs = Defs> {
       ...(d.group ? { group: d.group } : {}),
       order: d.order,
       ...(d.flag ? { flag: d.flag } : {}),
+      ...(d.admin ? { admin: true } : {}),
     }));
     const list = owner ? this.#defsJSON.filter((d) => d.owner === owner) : this.#defsJSON;
     return structuredClone(list);

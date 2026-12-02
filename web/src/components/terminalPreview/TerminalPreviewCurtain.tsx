@@ -4,9 +4,12 @@
 // underlying terminal ALWAYS keeps its original width, height, and PTY cols/rows.
 // - 3 states: `cli` (collapsed pull-down pill), `split` (top overlay, terminal
 //   keeps keyboard focus), `fullscreen` (full overlay + bottom "Send to terminal"
-//   input bar using bracketed paste + 250ms Enter + state recheck, refusing a
-//   screen that ends in a selection list or dialog, with the transcript's and
-//   the sent prompts on ArrowUp: conversation/inputHistory.ts).
+//   bar: the chat composer with a source that types into the terminal,
+//   terminalComposer.ts, using bracketed paste + 250ms Enter + state recheck,
+//   refusing a screen that ends in a selection list or dialog, with the
+//   transcript's and the sent prompts on ArrowUp: conversation/inputHistory.ts,
+//   its draft kept per terminal, a target of dictation). Sending goes to the
+//   transcript's end.
 // - Smooth pointer drag + magnetic edge snap + spring release (respects
 //   `prefers-reduced-motion`). The curtain's height is a CSS variable of the
 //   layer (--tp-f, the fraction of the pane it covers) written each frame
@@ -20,15 +23,27 @@
 //   `blocked` state so confirmation prompts are immediately exposed.
 // - Strict ambiguity rule: NEVER guesses or fetches a transcript when the
 //   terminal's session is ambiguous; renders an explicit localized hint instead.
-import { AlertTriangle, ChevronDown, MessagesSquare, SendHorizontal } from 'lucide-react';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { Conversation } from '../../conversation/Conversation';
-import { useInputHistory } from '../../conversation/inputHistory';
+import { AlertTriangle, ChevronDown, MessagesSquare } from 'lucide-react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import { Composer } from '../../conversation/Composer';
+import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import { agentKind } from '../../conversation/kinds';
+import type { QueuedMessage } from '../../conversation/model';
 import { t, type MessageKey } from '../../i18n';
 import { isCommandKey } from '../../keymap';
 import { agentOf, agentStatus, confirmedAgentSession, isAmbiguousSession } from '../../lib/machine';
 import { activeChatTarget, switchActiveCliToChat } from '../../plugins/agents/switchToChat';
+import { minimapEnabled } from '../../plugins/chat/api';
 import { useSettings } from '../../settings';
 import { paneHandle } from '../../state/panes';
 import { DragClass } from '../../drag';
@@ -36,9 +51,9 @@ import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import { AgentIcon } from '../AgentIcon';
 import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND, takeSendFocus } from './cycle';
-import { sendToTerminal, type SendRejectReason } from './sendToTerminal';
 import { animateSpring, resolveSnapTarget, SNAP_CLOSE_THRESHOLD } from './spring';
 import { CurtainMode, DEFAULT_SPLIT_RATIO, previewKey, useTerminalPreviewState } from './state';
+import { createTerminalComposerSource } from './terminalComposer';
 import { createTranscriptSource, TranscriptCode, type TranscriptSource, type TranscriptSourceOptions } from './transcript';
 import './terminalPreview.css';
 
@@ -67,26 +82,16 @@ const DRAWN_FRACTION = 0.005;
 /** How long after the pointer's last move its speed is gone, at a release. */
 const RELEASE_IDLE_MS = 80;
 
+/** No messages wait in a terminal's queue (a chat's composer has one). */
+const NO_QUEUED: readonly QueuedMessage[] = [];
+/** No prompts of the transcript (yet). */
+const NO_PROMPTS: readonly string[] = [];
+const noop = () => {};
+
 function fractionForMode(mode: CurtainMode, splitRatio: number): number {
   if (mode === CurtainMode.Cli) return 0;
   if (mode === CurtainMode.Fullscreen) return 1;
   return splitRatio;
-}
-
-function sendErrorText(reason: SendRejectReason, agent: string): string {
-  switch (reason) {
-    case 'blocked':
-      return t('agents.preview.sendBlocked');
-    case 'menu':
-      return t('agents.preview.sendMenu', { agent });
-    case 'view_only':
-      return t('agents.preview.sendViewOnly');
-    case 'not_live':
-    case 'no_handle':
-      return t('agents.preview.sendNotLive');
-    default:
-      return t('agents.preview.sendFailed');
-  }
 }
 
 export const TerminalPreviewCurtain = memo(function TerminalPreviewCurtain(props: TerminalPreviewCurtainProps) {
@@ -134,6 +139,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
   const viewOnly = useStore((s) => s.viewOnly);
   const chatOn = useSettings((s) => s.values['plugins.chat.enabled']?.value !== false);
+  const minimap = useSettings((s) => minimapEnabled(s.values));
 
   const status = agentStatus(record);
   const ambiguous = isAmbiguousSession(record);
@@ -155,28 +161,12 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   const [dragFolds, setDragFolds] = useState(false);
   const [blockedAutoHidden, setBlockedAutoHidden] = useState(false);
 
-  // Fullscreen "Send to terminal" composer state.
-  const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<{ text: string; inTerminal: boolean } | undefined>(undefined);
   const [switchingChat, setSwitchingChat] = useState(false);
-  const sendAbortRef = useRef<AbortController | null>(null);
   const sendInputRef = useRef<HTMLTextAreaElement>(null);
-  const caretRef = useRef<number | undefined>(undefined);
+  const conversationRef = useRef<ConversationHandle>(null);
   // ArrowUp / ArrowDown recall the user's prompts of the transcript and
   // those sent from here (conversation/inputHistory.ts), by terminal.
-  const inputs = useInputHistory(`terminal:${m}\n${terminal}`);
-  const promptsRef = useRef<readonly string[]>([]);
-  const onUserPrompts = useCallback((prompts: readonly string[]) => {
-    promptsRef.current = prompts;
-  }, []);
-  useLayoutEffect(() => {
-    const el = sendInputRef.current;
-    const at = caretRef.current;
-    if (!el || at === undefined) return;
-    caretRef.current = undefined;
-    el.setSelectionRange(at, at);
-  }, [draft]);
+  const [prompts, setPrompts] = useState<readonly string[]>(NO_PROMPTS);
 
   const applyFraction = useCallback((v: number, velocity: number) => {
     fracRef.current = v;
@@ -226,11 +216,10 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     animateTo(targetFraction);
   }, [targetFraction, dragging, animateTo]);
 
-  // Cancel animations / pending sends / a drag under way on unmount.
+  // Cancel animations / a drag under way on unmount.
   useEffect(
     () => () => {
       cancelSpringRef.current?.();
-      sendAbortRef.current?.abort();
       dragRef.current?.off();
       dragRef.current = null;
     },
@@ -410,28 +399,32 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     [stopSpring],
   );
 
-  const handleSend = useCallback(async () => {
-    if (sending || !draft.trim()) return;
-    setSending(true);
-    setSendError(undefined);
-    const ac = new AbortController();
-    sendAbortRef.current = ac;
-    try {
-      const res = await sendToTerminal(m, terminal, draft, { signal: ac.signal, enterDelayMs });
-      if (res.ok) {
-        inputs.record(draft, promptsRef.current);
-        setDraft('');
-      } else if (res.reason && res.reason !== 'empty' && res.reason !== 'aborted') {
-        setSendError({
-          text: sendErrorText(res.reason, agentKind(agent)?.title ?? agent),
-          inTerminal: res.reason === 'blocked' || res.reason === 'menu',
-        });
-      }
-    } finally {
-      if (sendAbortRef.current === ac) sendAbortRef.current = null;
-      setSending(false);
-    }
-  }, [sending, draft, m, terminal, enterDelayMs, inputs, agent]);
+  // The Send to Terminal bar's source (terminalComposer.ts): one per
+  // terminal, its message under way abandoned when the curtain goes.
+  const latest = useRef({ agent, enterDelayMs, selectMode });
+  latest.current = { agent, enterDelayMs, selectMode };
+  const sendSource = useMemo(
+    () =>
+      createTerminalComposerSource(m, terminal, {
+        agent: () => agentKind(latest.current.agent)?.title ?? latest.current.agent,
+        showTerminal: () => latest.current.selectMode(CurtainMode.Cli),
+        enterDelayMs: () => latest.current.enterDelayMs,
+      }),
+    [m, terminal],
+  );
+  useEffect(() => () => sendSource.dispose(), [sendSource]);
+  const scrollToEnd = useCallback(() => conversationRef.current?.scrollToEnd(), []);
+  // The page's keys are not a field's: Switch Agent Preview Layout's key is
+  // taken in the bar too, before the composer's, to leave the full form.
+  const onSendBarKey = useCallback(
+    (e: ReactKeyboardEvent) => {
+      if (!isCommandKey(e.nativeEvent, PREVIEW_CYCLE_COMMAND)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cyclePreview(m, terminal);
+    },
+    [m, terminal],
+  );
 
   const handleSwitchToChat = useCallback(() => {
     if (!switchTarget || switchingChat || viewOnly) return;
@@ -563,6 +556,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
               </div>
             ) : (
               <Conversation
+                ref={conversationRef}
                 source={source}
                 kind={confirmed.kind}
                 shown={shown && mode !== CurtainMode.Cli}
@@ -570,81 +564,32 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                 viewOnly
                 hideComposer
                 imagePlaceholderOnly
-                onUserPrompts={onUserPrompts}
+                minimap={minimap}
+                onUserPrompts={setPrompts}
               />
             )}
           </div>
 
           {mode === CurtainMode.Fullscreen && (
-            <div className="tp-send-bar" data-send-bar="true">
-              <div className="tp-send-row">
-                <textarea
-                  ref={sendInputRef}
-                  className="tp-send-input"
-                  rows={1}
-                  value={draft}
-                  disabled={viewOnly || sending}
-                  placeholder={t('agents.preview.sendPlaceholder', { agent: agentTitle })}
-                  aria-label={t('agents.preview.sendLabel')}
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    if (sendError) setSendError(undefined);
-                  }}
-                  onKeyDown={(e) => {
-                    // The page's keys are not a field's: Switch Agent Preview
-                    // Layout's key is taken here too, to leave the full form.
-                    if (isCommandKey(e.nativeEvent, PREVIEW_CYCLE_COMMAND)) {
-                      e.preventDefault();
-                      cyclePreview(m, terminal);
-                      return;
-                    }
-                    const el = e.currentTarget;
-                    const recalled = inputs.step(
-                      {
-                        key: e.key,
-                        shiftKey: e.shiftKey,
-                        altKey: e.altKey,
-                        ctrlKey: e.ctrlKey,
-                        metaKey: e.metaKey,
-                        isComposing: e.nativeEvent.isComposing,
-                        keyCode: e.keyCode,
-                      },
-                      { value: el.value, start: el.selectionStart, end: el.selectionEnd },
-                      promptsRef.current,
-                    );
-                    if (recalled) {
-                      e.preventDefault();
-                      caretRef.current = recalled.caret;
-                      setDraft(recalled.text);
-                      if (sendError) setSendError(undefined);
-                      return;
-                    }
-                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void handleSend();
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="tp-send-btn"
-                  disabled={viewOnly || sending || !draft.trim()}
-                  onClick={() => void handleSend()}
-                >
-                  <SendHorizontal aria-hidden />
-                  <span>{t('agents.preview.sendButton')}</span>
-                </button>
-              </div>
-              {sendError && (
-                <div className="tp-send-error" role="alert">
-                  <span>{sendError.text}</span>
-                  {sendError.inTerminal && (
-                    <button type="button" className="tp-send-error-action" tabIndex={-1} onClick={() => selectMode(CurtainMode.Cli)}>
-                      {t('agents.preview.showTerminal')}
-                    </button>
-                  )}
-                </div>
-              )}
+            <div className="tp-send-bar" data-send-bar="true" onKeyDownCapture={onSendBarKey}>
+              <Composer
+                source={sendSource}
+                kind={agent}
+                agent={agentTitle}
+                queued={NO_QUEUED}
+                working={false}
+                waiting={false}
+                viewOnly={viewOnly}
+                allowFull={false}
+                onShowWaiting={noop}
+                inputRef={sendInputRef}
+                history={prompts}
+                historyKey={sendSource.id}
+                textOnly
+                placeholder={t('agents.preview.sendPlaceholder', { agent: agentTitle })}
+                label={t('agents.preview.sendLabel')}
+                onSend={scrollToEnd}
+              />
             </div>
           )}
 

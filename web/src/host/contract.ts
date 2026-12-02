@@ -151,6 +151,8 @@ export interface BrowserCreateOptions {
   url: string;
   profile?: string;
   isApp?: boolean;
+  /** The Web App the view shows (its id), whose icon a running page's favicon may give. */
+  app?: string;
 }
 
 /** Placement update for a native browser WebContentsView (`null` hides it). */
@@ -230,6 +232,22 @@ export interface ProfileSyncResult {
   profiles: string[];
 }
 
+/** A Web App's detected icon (`icon: {kind: 'auto'}`): a raster image's
+ * `data:` URL, or '' when there is none (docs/features/45-web-apps.md). */
+export interface WebAppIconUpdate {
+  app: string;
+  icon: string;
+}
+
+/** Every Web App's detected icon the main process holds. */
+export interface WebAppIconList {
+  icons: WebAppIconUpdate[];
+}
+
+/** The `data:` URL form of a Web App's icon: PNG, JPEG, ICO or WebP as plain
+ * base64 (never SVG, which may carry script); backend/kernel/webapps/icons.ts. */
+export const WEB_APP_ICON_DATA_URL_RE = /^data:image\/(?:png|jpeg|x-icon|vnd\.microsoft\.icon|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+
 /** Options for opening or registering an isolated-origin VS Code WebContentsView. */
 export interface VscodeOpenArgs {
   viewId: string;
@@ -256,9 +274,13 @@ export interface VscodeViewFocus {
   machineId: string;
 }
 
-/** Known paired Hub transport address variants (PLAN.md §6.6, §8.1). */
+/** Known paired Hub transport address variants (PLAN.md §6.6, §8.1): an SSH
+ * target running `<slug> dial` (with the remote hub's executable as an
+ * absolute path when it is not on the non-interactive PATH), a `wss://`
+ * endpoint (its certificate's SPKI pin `sha256/<base64>` when the system's
+ * trust does not cover it), or a WebRTC peer. */
 export type KnownHubAddress =
-  | { kind: 'ssh'; target: string; instance?: string }
+  | { kind: 'ssh'; target: string; instance?: string; binary?: string }
   | { kind: 'wss'; url: string; spkiPin?: string }
   | { kind: 'rtc'; hubId: string; cloudUrl?: string };
 
@@ -313,6 +335,8 @@ export interface PairSshArgs {
   deviceName?: string;
   /** Optional pinned backend static X25519 pubkey (64-char hex) for P6 restricted-SSH dial-only pairing requests. */
   serverPubkey?: string;
+  /** Absolute path of the remote hub's executable (KnownHubAddress `binary`). */
+  binary?: string;
 }
 
 /** Result of an SSH pairing attempt. */
@@ -320,6 +344,61 @@ export type PairSshResult =
   | { ok: true; status: 'paired'; hub: PairedHubSummary }
   | { ok: true; status: 'pending_approval'; hubId: string; requestId: string; expiresAt: number }
   | { ok: false; error: string; message?: string; stderr?: string };
+
+/** Parameters for pairing with a hub by a one-time pairing code
+ * (docs/features/46-remote-mode.md): the pairing offer an administrator
+ * shows as a link or QR code, or a bare code with an SSH target and the
+ * hub's public key (Noise IK needs the hub's key before the first byte). */
+export interface PairOfferArgs {
+  /** The offer's text (`<slug>-pair:<payload>`, its JSON, the bare payload or
+   * a URL carrying it), or a bare pairing code. */
+  offer: string;
+  /** This device's name the administrator sees (default: the computer's name). */
+  deviceName?: string;
+  /** The hub's display name here (default: the offer's name or the SSH target). */
+  name?: string;
+  /** The SSH destination when the offer names none, or for a bare code. */
+  sshTarget?: string;
+  /** The hub's instance on the SSH host (default: the offer's). */
+  instance?: string;
+  /** Absolute path of the remote hub's executable (default: the offer's). */
+  binary?: string;
+  /** The hub's static X25519 public key, 64 hex or base64url; a bare code needs it. */
+  hubKey?: string;
+}
+
+/** Result of pairing by code: the hub paired and stored, or why not (a
+ * PairingErrorCode of the hub's, or the desktop's own code). */
+export type PairOfferResult =
+  { ok: true; status: 'paired'; hub: PairedHubSummary } | { ok: false; error: string; message?: string; stderr?: string };
+
+/** Where a pairing by code is. */
+export const HubPairStage = {
+  /** Reaching the hub and running the handshake. */
+  Connecting: 'connecting',
+  /** The hub took the code; an administrator compares fingerprints and decides. */
+  Waiting: 'waiting',
+  Approved: 'approved',
+  Rejected: 'rejected',
+  Expired: 'expired',
+  Cancelled: 'cancelled',
+  Error: 'error',
+} as const;
+export type HubPairStage = (typeof HubPairStage)[keyof typeof HubPairStage];
+
+/** Progress of a pairing by code, pushed by the desktop shell. */
+export interface HubPairProgress {
+  stage: HubPairStage;
+  hubId?: string;
+  /** Epoch ms (the hub's clock) by which the administrator decides. */
+  decideBy?: number;
+  /** This device's key fingerprint, which the administrator compares with theirs. */
+  fingerprint?: string;
+  /** The hub's id of the pending request. */
+  requestId?: string;
+  /** The failure's code at `error`, `expired` and `rejected`. */
+  error?: string;
+}
 
 /** Parameters for toggling background notifications for a paired Hub. */
 export interface HubNotificationsArgs {
@@ -436,6 +515,9 @@ export const CONTRACT_LIMITS = {
   maxShortcutKeyLen: 32,
   maxNavTitleLen: 512,
   maxFaviconLen: 49_152,
+  /** A Web App icon's `data:` URL: base64 of at most 32 KiB and its prefix. */
+  maxWebAppIconLen: 43_740,
+  maxWebApps: 64,
   maxNavErrorTextLen: 512,
   maxViewDim: 16_384,
   maxMachineIdLen: 128,
@@ -448,6 +530,10 @@ export const CONTRACT_LIMITS = {
   maxHubErrorLen: 512,
   maxHubStderrLen: 4096,
   maxHubCaps: 128,
+  maxHubUrlLen: 512,
+  maxHubBinaryBytes: 512,
+  maxPairOfferLen: 8192,
+  maxPairRequestIdLen: 128,
   maxForwardLabelLen: 64,
   maxForwards: 32,
 } as const;
@@ -501,7 +587,7 @@ const BROWSER_VIEW_ERRORS: ReadonlySet<string> = new Set([
   'window_closed',
   'unavailable',
 ]);
-const BROWSER_CREATE_KEYS: ReadonlySet<string> = new Set(['viewId', 'url', 'profile', 'isApp']);
+const BROWSER_CREATE_KEYS: ReadonlySet<string> = new Set(['viewId', 'url', 'profile', 'isApp', 'app']);
 const BROWSER_NAV_STATE_KEYS: ReadonlySet<string> = new Set([
   'viewId',
   'url',
@@ -1052,6 +1138,10 @@ const browserCreateSchema: Schema<BrowserCreateOptions> = {
       if (typeof raw.isApp !== 'boolean') return fail('invalid isApp');
       out.isApp = raw.isApp;
     }
+    if (raw.app !== undefined) {
+      if (typeof raw.app !== 'string' || !PROFILE_ID_RE.test(raw.app)) return fail('invalid app');
+      out.app = raw.app;
+    }
     return ok(out);
   },
 };
@@ -1273,6 +1363,42 @@ const profileSyncResultSchema: Schema<ProfileSyncResult> = {
   },
 };
 
+/** Whether `icon` is a Web App icon the page may draw: '' (none) or a bounded raster `data:` URL. */
+export function isWebAppIcon(icon: unknown): icon is string {
+  return (
+    typeof icon === 'string' && (icon === '' || (icon.length <= CONTRACT_LIMITS.maxWebAppIconLen && WEB_APP_ICON_DATA_URL_RE.test(icon)))
+  );
+}
+
+function decodeWebAppIconUpdate(raw: unknown): DecodeResult<WebAppIconUpdate> {
+  if (!hasExactKeys(raw, ['app', 'icon'])) return fail('expected {app, icon}');
+  if (typeof raw.app !== 'string' || !PROFILE_ID_RE.test(raw.app)) return fail('invalid app');
+  if (!isWebAppIcon(raw.icon)) return fail('invalid icon');
+  return ok({ app: raw.app, icon: raw.icon });
+}
+
+const webAppIconUpdateSchema: Schema<WebAppIconUpdate> = {
+  description: "a Web App's detected icon",
+  limits: { maxProfileIdLen: CONTRACT_LIMITS.maxProfileIdLen, maxWebAppIconLen: CONTRACT_LIMITS.maxWebAppIconLen },
+  decode: decodeWebAppIconUpdate,
+};
+
+const webAppIconListSchema: Schema<WebAppIconList> = {
+  description: "every Web App's detected icon",
+  limits: { maxWebApps: CONTRACT_LIMITS.maxWebApps, maxWebAppIconLen: CONTRACT_LIMITS.maxWebAppIconLen },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['icons'])) return fail('expected {icons}');
+    if (!Array.isArray(raw.icons) || raw.icons.length > CONTRACT_LIMITS.maxWebApps) return fail('invalid icons array');
+    const icons: WebAppIconUpdate[] = [];
+    for (const item of raw.icons) {
+      const one = decodeWebAppIconUpdate(item);
+      if (!one.ok) return fail(one.reason);
+      icons.push(one.value);
+    }
+    return ok({ icons });
+  },
+};
+
 const vscodeOpenSchema: Schema<VscodeOpenArgs> = {
   description: 'open isolated-origin VS Code view options',
   limits: {
@@ -1339,9 +1465,53 @@ const REMOTE_FORWARD_ERRORS: ReadonlySet<string> = new Set([
   'listen',
   'unavailable',
 ]);
-const PAIR_SSH_KEYS: ReadonlySet<string> = new Set(['target', 'instance', 'name', 'deviceName', 'serverPubkey']);
+const PAIR_SSH_KEYS: ReadonlySet<string> = new Set(['target', 'instance', 'name', 'deviceName', 'serverPubkey', 'binary']);
+const PAIR_OFFER_KEYS: ReadonlySet<string> = new Set(['offer', 'deviceName', 'name', 'sshTarget', 'instance', 'binary', 'hubKey']);
+const HUB_PAIR_STAGES: ReadonlySet<string> = new Set(Object.values(HubPairStage));
 const FORWARD_OPEN_KEYS: ReadonlySet<string> = new Set(['m', 'port', 'local', 'label', 'mode']);
 const FORWARD_SET_KEYS: ReadonlySet<string> = new Set(['m', 'port', 'local', 'label', 'mode']);
+// Standard base64 of a 32-byte SHA-256: 43 characters, the last with two zero bits, and one '='.
+const SPKI_PIN_RE = /^sha256\/[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+// An X25519 public key: 64 hex, or unpadded base64url of 32 bytes (a pairing offer's form).
+const HUB_KEY_RE = /^(?:[0-9a-fA-F]{64}|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/;
+// Four groups of four Crockford base32 characters (backend/shared/proto/hublink/pairing.ts keyFingerprint).
+const KEY_FINGERPRINT_RE = /^[0-9A-HJKMNP-TV-Z]{4}(?: [0-9A-HJKMNP-TV-Z]{4}){3}$/;
+// Control characters other than tab and line breaks, which a pasted offer may hold.
+const OFFER_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+
+/** Whether v is a hub's WSS endpoint as an address may hold it: `wss://`
+ * with a host, without credentials, bounded, without control characters. */
+export function isValidWssHubUrl(v: unknown): v is string {
+  if (typeof v !== 'string' || !v || v.length > CONTRACT_LIMITS.maxHubUrlLen || CONTROL_CHARS.test(v) || /\s/.test(v)) return false;
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    return false;
+  }
+  return u.protocol === 'wss:' && u.hostname !== '' && u.username === '' && u.password === '';
+}
+
+/** Whether v is a certificate's SPKI pin: `sha256/<base64 of 32 bytes>`. */
+export function isValidSpkiPin(v: unknown): v is string {
+  return typeof v === 'string' && SPKI_PIN_RE.test(v);
+}
+
+/** Whether v is the path of a remote hub's executable: absolute, at most
+ * maxHubBinaryBytes of UTF-8, without control characters. */
+export function isValidHubBinary(v: unknown): v is string {
+  return (
+    typeof v === 'string' &&
+    v.startsWith('/') &&
+    !CONTROL_CHARS.test(v) &&
+    new TextEncoder().encode(v).byteLength <= CONTRACT_LIMITS.maxHubBinaryBytes
+  );
+}
+
+/** Whether v is a hub's static public key as PairOfferArgs `hubKey` takes it. */
+export function isValidHubKey(v: unknown): v is string {
+  return typeof v === 'string' && HUB_KEY_RE.test(v);
+}
 
 function decodeHubAddress(raw: unknown): HubAddress | undefined {
   if (!isPlainObject(raw) || typeof raw.kind !== 'string' || !raw.kind || raw.kind.length > 32 || CONTROL_CHARS.test(raw.kind)) {
@@ -1356,20 +1526,22 @@ function decodeHubAddress(raw: unknown): HubAddress | undefined {
     ) {
       return undefined;
     }
-    const out: { kind: 'ssh'; target: string; instance?: string } = { kind: 'ssh', target: raw.target };
+    const out: { kind: 'ssh'; target: string; instance?: string; binary?: string } = { kind: 'ssh', target: raw.target };
     if (raw.instance !== undefined && raw.instance !== '') {
       if (typeof raw.instance !== 'string' || !INSTANCE_RE.test(raw.instance)) return undefined;
       out.instance = raw.instance;
     }
+    if (raw.binary !== undefined && raw.binary !== '') {
+      if (!isValidHubBinary(raw.binary)) return undefined;
+      out.binary = raw.binary;
+    }
     return out;
   }
   if (raw.kind === 'wss') {
-    if (typeof raw.url !== 'string' || !raw.url || raw.url.length > CONTRACT_LIMITS.maxWebUrlLen || CONTROL_CHARS.test(raw.url)) {
-      return undefined;
-    }
+    if (!isValidWssHubUrl(raw.url)) return undefined;
     const out: { kind: 'wss'; url: string; spkiPin?: string } = { kind: 'wss', url: raw.url };
     if (raw.spkiPin !== undefined && raw.spkiPin !== '') {
-      if (typeof raw.spkiPin !== 'string' || raw.spkiPin.length > 256 || CONTROL_CHARS.test(raw.spkiPin)) return undefined;
+      if (!isValidSpkiPin(raw.spkiPin)) return undefined;
       out.spkiPin = raw.spkiPin;
     }
     return out;
@@ -1517,9 +1689,22 @@ const pairSshArgsSchema: Schema<PairSshArgs> = {
       }
       out.serverPubkey = raw.serverPubkey.trim().toLowerCase();
     }
+    if (raw.binary !== undefined && raw.binary !== '') {
+      if (!isValidHubBinary(raw.binary)) return fail('invalid binary');
+      out.binary = raw.binary;
+    }
     return ok(out);
   },
 };
+
+/** A failed pairing's `{ok: false, error, message?, stderr?}`. */
+function decodePairFailure(raw: Record<string, unknown>): DecodeResult<{ ok: false; error: string; message?: string; stderr?: string }> {
+  if (typeof raw.error !== 'string' || !raw.error || raw.error.length > 64) return fail('invalid error');
+  const out: { ok: false; error: string; message?: string; stderr?: string } = { ok: false, error: raw.error };
+  if (typeof raw.message === 'string') out.message = raw.message.slice(0, CONTRACT_LIMITS.maxHubErrorLen);
+  if (typeof raw.stderr === 'string') out.stderr = raw.stderr.slice(0, CONTRACT_LIMITS.maxHubStderrLen);
+  return ok(out);
+}
 
 const pairSshResultSchema: Schema<PairSshResult> = {
   description: 'SSH pairing result',
@@ -1538,10 +1723,107 @@ const pairSshResultSchema: Schema<PairSshResult> = {
       }
       return fail('invalid pair status');
     }
-    if (typeof raw.error !== 'string' || !raw.error || raw.error.length > 64) return fail('invalid error');
-    const out: Extract<PairSshResult, { ok: false }> = { ok: false, error: raw.error };
-    if (typeof raw.message === 'string') out.message = raw.message.slice(0, CONTRACT_LIMITS.maxHubErrorLen);
-    if (typeof raw.stderr === 'string') out.stderr = raw.stderr.slice(0, CONTRACT_LIMITS.maxHubStderrLen);
+    return decodePairFailure(raw);
+  },
+};
+
+/** An optional plain-text argument: undefined when absent or empty, null when invalid. */
+function optionalText(v: unknown, max: number): string | undefined | null {
+  if (v === undefined || v === '') return undefined;
+  if (typeof v !== 'string' || v.length > max || CONTROL_CHARS.test(v)) return null;
+  return v.trim() || undefined;
+}
+
+const pairOfferArgsSchema: Schema<PairOfferArgs> = {
+  description: 'pairing by code arguments',
+  limits: {
+    maxOfferLen: CONTRACT_LIMITS.maxPairOfferLen,
+    maxTargetLen: CONTRACT_LIMITS.maxSshTargetLen,
+    maxNameLen: CONTRACT_LIMITS.maxHubNameLen,
+    maxBinaryBytes: CONTRACT_LIMITS.maxHubBinaryBytes,
+  },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!PAIR_OFFER_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.offer !== 'string' || raw.offer.length > CONTRACT_LIMITS.maxPairOfferLen || OFFER_CONTROL_CHARS.test(raw.offer)) {
+      return fail('invalid offer');
+    }
+    const offer = raw.offer.trim();
+    if (!offer) return fail('invalid offer');
+    const out: PairOfferArgs = { offer };
+    const deviceName = optionalText(raw.deviceName, CONTRACT_LIMITS.maxHubNameLen);
+    if (deviceName === null) return fail('invalid deviceName');
+    if (deviceName) out.deviceName = deviceName;
+    const name = optionalText(raw.name, CONTRACT_LIMITS.maxHubNameLen);
+    if (name === null) return fail('invalid name');
+    if (name) out.name = name;
+    const sshTarget = optionalText(raw.sshTarget, CONTRACT_LIMITS.maxSshTargetLen);
+    // ssh would read a target starting with '-' as an option.
+    if (sshTarget === null || sshTarget?.startsWith('-') || (sshTarget && /\s/.test(sshTarget))) return fail('invalid sshTarget');
+    if (sshTarget) out.sshTarget = sshTarget;
+    if (raw.instance !== undefined && raw.instance !== '') {
+      if (typeof raw.instance !== 'string' || !INSTANCE_RE.test(raw.instance)) return fail('invalid instance');
+      out.instance = raw.instance;
+    }
+    if (raw.binary !== undefined && raw.binary !== '') {
+      if (!isValidHubBinary(raw.binary)) return fail('invalid binary');
+      out.binary = raw.binary;
+    }
+    if (raw.hubKey !== undefined && raw.hubKey !== '') {
+      if (typeof raw.hubKey !== 'string' || !isValidHubKey(raw.hubKey.trim())) return fail('invalid hubKey');
+      out.hubKey = raw.hubKey.trim();
+    }
+    return ok(out);
+  },
+};
+
+const pairOfferResultSchema: Schema<PairOfferResult> = {
+  description: 'pairing by code result',
+  decode(raw) {
+    if (!isPlainObject(raw) || typeof raw.ok !== 'boolean') return fail('invalid pair result');
+    if (!raw.ok) return decodePairFailure(raw);
+    if (raw.status !== 'paired') return fail('invalid pair status');
+    const hub = decodePairedHubSummary(raw.hub);
+    return hub ? ok({ ok: true, status: 'paired', hub }) : fail('invalid paired hub');
+  },
+};
+
+const hubPairProgressSchema: Schema<HubPairProgress> = {
+  description: 'pairing by code progress',
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    if (typeof raw.stage !== 'string' || !HUB_PAIR_STAGES.has(raw.stage)) return fail('invalid stage');
+    const out: HubPairProgress = { stage: raw.stage as HubPairStage };
+    if (raw.hubId !== undefined) {
+      if (typeof raw.hubId !== 'string' || !HUB_ID_RE.test(raw.hubId)) return fail('invalid hubId');
+      out.hubId = raw.hubId;
+    }
+    if (raw.decideBy !== undefined) {
+      if (typeof raw.decideBy !== 'number' || !Number.isSafeInteger(raw.decideBy) || raw.decideBy <= 0) return fail('invalid decideBy');
+      out.decideBy = raw.decideBy;
+    }
+    if (raw.fingerprint !== undefined) {
+      if (typeof raw.fingerprint !== 'string' || !KEY_FINGERPRINT_RE.test(raw.fingerprint)) return fail('invalid fingerprint');
+      out.fingerprint = raw.fingerprint;
+    }
+    if (raw.requestId !== undefined) {
+      if (
+        typeof raw.requestId !== 'string' ||
+        !raw.requestId ||
+        raw.requestId.length > CONTRACT_LIMITS.maxPairRequestIdLen ||
+        CONTROL_CHARS.test(raw.requestId)
+      ) {
+        return fail('invalid requestId');
+      }
+      out.requestId = raw.requestId;
+    }
+    if (raw.error !== undefined) {
+      if (typeof raw.error !== 'string' || !raw.error || raw.error.length > 64 || CONTROL_CHARS.test(raw.error))
+        return fail('invalid error');
+      out.error = raw.error;
+    }
     return ok(out);
   },
 };
@@ -2125,6 +2407,24 @@ export const HOST_ENDPOINTS = {
     result: profileSyncResultSchema,
     fallback: { ok: false, profiles: [] } as ProfileSyncResult,
   },
+  'profiles.appIcons': {
+    name: 'profiles.appIcons',
+    channel: 'desktop:profiles-app-icons',
+    kind: 'call',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: voidSchema,
+    result: webAppIconListSchema,
+    fallback: { icons: [] } as WebAppIconList,
+  },
+  'profiles.appIcon': {
+    name: 'profiles.appIcon',
+    channel: 'desktop:profiles-app-icon',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: webAppIconUpdateSchema,
+  },
 
   // Isolated-origin VS Code views (WebContentsView per hub+machine)
   'vscode.open': {
@@ -2304,6 +2604,34 @@ export const HOST_ENDPOINTS = {
     params: pairSshArgsSchema,
     result: pairSshResultSchema,
     fallback: { ok: false, error: 'unavailable' } as PairSshResult,
+  },
+  'hubs.pairOffer': {
+    name: 'hubs.pairOffer',
+    channel: 'desktop:hubs-pair-offer',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: pairOfferArgsSchema,
+    result: pairOfferResultSchema,
+    fallback: { ok: false, error: 'unavailable' } as PairOfferResult,
+  },
+  'hubs.cancelPair': {
+    name: 'hubs.cancelPair',
+    channel: 'desktop:hubs-cancel-pair',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: voidSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  'hubs.pairProgress': {
+    name: 'hubs.pairProgress',
+    channel: 'desktop:hubs-pair-progress',
+    kind: 'event',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: hubPairProgressSchema,
   },
   'hubs.remove': {
     name: 'hubs.remove',
@@ -2493,6 +2821,8 @@ export interface DesktopBrowser {
 export interface DesktopProfiles {
   deletePartition?: CallMethod<'profiles.deletePartition'>;
   sync: CallMethod<'profiles.sync'>;
+  appIcons?: CallMethod<'profiles.appIcons'>;
+  onAppIcon?: EventMethod<'profiles.appIcon'>;
 }
 
 export interface DesktopVscode {
@@ -2525,6 +2855,9 @@ export interface DesktopTitlebar extends DesktopTitlebarMeta {
 export interface DesktopHubs {
   list: CallMethod<'hubs.list'>;
   pairSsh: CallMethod<'hubs.pairSsh'>;
+  pairOffer?: CallMethod<'hubs.pairOffer'>;
+  cancelPair?: CallMethod<'hubs.cancelPair'>;
+  onPairProgress?: EventMethod<'hubs.pairProgress'>;
   remove: CallMethod<'hubs.remove'>;
   switchWindowHub: CallMethod<'hubs.switchWindowHub'>;
   reconnect: CallMethod<'hubs.reconnect'>;

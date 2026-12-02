@@ -1,8 +1,9 @@
 // Whiteboard feature tests: CRUD, multi-workspace bindings, 16 MiB cap (413),
-// optimistic version checks (409 + increment), SQLite persistence across
+// optimistic version checks (409 + increment), renames that leave the version
+// and the scene alone, SQLite persistence across
 // restart (direct and worker-backed), read-only newer schema handling,
 // plugin switch, audit log, and view/operate authorization levels.
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,7 +15,7 @@ import { checkGuarded, testHub } from '#kernel/testing.ts';
 import { whiteboardFeature } from './hub.ts';
 import { MemoryWhiteboardStore, WhiteboardStore } from './store.ts';
 import { WorkerWhiteboardStore } from './store-worker.ts';
-import { WHITEBOARD_MAX_PAYLOAD_BYTES, type WhiteboardRecord, type WhiteboardSummary } from './types.ts';
+import { WHITEBOARD_MAX_PAYLOAD_BYTES, WHITEBOARD_MAX_TITLE_CHARS, type WhiteboardRecord, type WhiteboardSummary } from './types.ts';
 
 const SWITCH = 'plugins.whiteboard.enabled';
 
@@ -59,6 +60,7 @@ describe('whiteboard feature wiring and ownership', () => {
     expect(routeOwner('POST', '/api/p/whiteboard/boards')).toBe('backend');
     expect(routeOwner('GET', '/api/p/whiteboard/boards/abc123')).toBe('backend');
     expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123')).toBe('backend');
+    expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/title')).toBe('backend');
     expect(routeOwner('PUT', '/api/p/whiteboard/boards/abc123/workspaces')).toBe('backend');
     expect(routeOwner('DELETE', '/api/p/whiteboard/boards/abc123')).toBe('backend');
   });
@@ -233,6 +235,79 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
     );
   });
 
+  test('renames without moving the version or the scene, and tells the pages without the title', async () => {
+    let clock = 1_700_000_000_000;
+    const h = makeHub({ now: () => ++clock });
+    const sent = spyOn(h.hub.pages, 'broadcast');
+    const created = await jsonOf<WhiteboardRecord>(
+      await h.request('POST', '/api/p/whiteboard/boards', {
+        body: JSON.stringify({ title: 'Old', data: { elements: [{ id: 'e1' }], appState: {}, files: {} } }),
+      }),
+    );
+    const saved = await jsonOf<WhiteboardSummary>(
+      await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, {
+        body: JSON.stringify({ version: 1, data: { elements: [{ id: 'e1' }, { id: 'e2' }], appState: {}, files: {} } }),
+      }),
+    );
+    expect(saved.version).toBe(2);
+    sent.mockClear();
+
+    const res = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}/title`, {
+      body: JSON.stringify({ title: '  New\u0007 name \n' }),
+    });
+    expect(res.status).toBe(200);
+    const renamed = await jsonOf<WhiteboardSummary>(res);
+    expect(renamed).toMatchObject({ id: created.id, title: 'New name', version: 2 });
+    expect(renamed.updatedAt).toBeGreaterThan(saved.updatedAt);
+    expect('data' in renamed).toBe(false);
+    expect(sent.mock.calls.map((c) => c[0])).toEqual([
+      {
+        t: 'plugin',
+        plugin: 'whiteboard',
+        m: '',
+        data: { t: 'changed', kind: 'renamed', boardId: created.id, version: 2, updatedAt: renamed.updatedAt },
+      },
+    ]);
+    // Every page hears it, whatever its grants: the title stays with the routes.
+    expect(JSON.stringify(sent.mock.calls)).not.toContain('New name');
+
+    // The scene and the version are as the last save left them, so a save based on it still goes through.
+    const fetched = await jsonOf<WhiteboardRecord>(await h.request('GET', `/api/p/whiteboard/boards/${created.id}`));
+    expect(fetched).toMatchObject({ title: 'New name', version: 2, data: { elements: [{ id: 'e1' }, { id: 'e2' }] } });
+    const next = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}`, {
+      body: JSON.stringify({ version: 2, data: { elements: [{ id: 'e3' }], appState: {}, files: {} } }),
+    });
+    expect(next.status).toBe(200);
+    // A scene save without a title keeps the renamed one.
+    expect(await jsonOf<WhiteboardSummary>(next)).toMatchObject({ title: 'New name', version: 3 });
+
+    // The same title again writes nothing and tells nobody.
+    sent.mockClear();
+    const same = await jsonOf<WhiteboardSummary>(
+      await h.request('PUT', `/api/p/whiteboard/boards/${created.id}/title`, { body: JSON.stringify({ title: 'New name ' }) }),
+    );
+    expect(same).toMatchObject({ title: 'New name', version: 3 });
+    const listed = await jsonOf<{ boards: WhiteboardSummary[] }>(await h.request('GET', '/api/p/whiteboard/boards'));
+    expect(same.updatedAt).toBe(listed.boards[0].updatedAt);
+    expect(sent).not.toHaveBeenCalled();
+
+    // Titles are cut to the limit; a title too long for the body, a missing one and an unknown board are refused.
+    const long = await jsonOf<WhiteboardSummary>(
+      await h.request('PUT', `/api/p/whiteboard/boards/${created.id}/title`, { body: JSON.stringify({ title: 'x'.repeat(200) }) }),
+    );
+    expect(long.title).toHaveLength(WHITEBOARD_MAX_TITLE_CHARS);
+    const tooLong = await h.request('PUT', `/api/p/whiteboard/boards/${created.id}/title`, {
+      body: JSON.stringify({ title: 'x'.repeat(WHITEBOARD_MAX_TITLE_CHARS * 2 + 1) }),
+    });
+    expect(tooLong.status).toBe(400);
+    expect((await h.request('PUT', `/api/p/whiteboard/boards/${created.id}/title`, { body: '{}' })).status).toBe(400);
+    const missing = await h.request('PUT', '/api/p/whiteboard/boards/nope/title', { body: JSON.stringify({ title: 'x' }) });
+    expect(missing.status).toBe(404);
+    expect(await jsonOf(missing)).toMatchObject({ error: 'not_found' });
+
+    expect(h.audit.records()).toContainEqual(expect.objectContaining({ event: 'whiteboard.rename', boardId: created.id, status: 200 }));
+  });
+
   test('enforces hard 16 MiB payload cap with 413 payload_too_large', async () => {
     const h = makeHub();
     const created = await jsonOf<WhiteboardRecord>(
@@ -287,7 +362,7 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
 
     // checkGuarded verifies every mutating route rejects foreign origins and view-only callers.
     const { problems, checked } = await checkGuarded(rw, viewer, { machine: 'local' });
-    expect(checked.length).toBeGreaterThanOrEqual(4);
+    expect(checked).toContain('PUT /api/p/whiteboard/boards/:boardId/title');
     expect(problems).toEqual([]);
 
     // Viewer can read board list and board contents.
@@ -312,6 +387,13 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
       (
         await viewer.request('PUT', `/api/p/whiteboard/boards/${seed.board.id}/workspaces`, {
           body: JSON.stringify({ workspaces: [] }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await viewer.request('PUT', `/api/p/whiteboard/boards/${seed.board.id}/title`, {
+          body: JSON.stringify({ title: 'Nope' }),
         })
       ).status,
     ).toBe(403);
@@ -380,6 +462,18 @@ describe('whiteboard SQLite persistence across restarts', () => {
     // Stale version after restart still rejects with 409 version_conflict.
     const conflict = store2.save(created.board.id, { version: 1, title: 'Stale' });
     expect(conflict).toEqual({ ok: false, reason: 'version_conflict', currentVersion: 2, updatedAt: 2000 });
+
+    // A rename is kept with the version and the scene as they were.
+    expect(store2.rename(created.board.id, 'System Map v3', 3000)).toMatchObject({
+      ok: true,
+      changed: true,
+      board: { title: 'System Map v3', version: 2, updatedAt: 3000 },
+    });
+    expect(store2.rename(created.board.id, 'System Map v3', 4000)).toMatchObject({ ok: true, changed: false, board: { updatedAt: 3000 } });
+    expect(store2.rename('missing', 'x')).toEqual({ ok: false, reason: 'not_found' });
+    const reopened = new WhiteboardStore(dbPath, discard).get(created.board.id);
+    expect(reopened).toMatchObject({ title: 'System Map v3', version: 2, updatedAt: 3000 });
+    expect(reopened?.data.elements).toHaveLength(2);
   });
 
   test('WorkerWhiteboardStore persists across worker restart over SQLite', async () => {
@@ -412,6 +506,9 @@ describe('whiteboard SQLite persistence across restarts', () => {
 
         const conflict = await w2.save(created.board.id, { version: 1, title: 'Old' });
         expect(conflict).toMatchObject({ ok: false, reason: 'version_conflict', currentVersion: 2 });
+
+        expect(await w2.rename(created.board.id, 'Renamed')).toMatchObject({ ok: true, changed: true, board: { version: 2 } });
+        expect((await w2.get(created.board.id))?.title).toBe('Renamed');
       } finally {
         await w2.close();
       }
@@ -437,6 +534,7 @@ describe('whiteboard SQLite persistence across restarts', () => {
     expect(store2.create({ title: 'Blocked' })).toEqual({ ok: false, reason: 'read_only' });
     expect(store2.save(created.board.id, { version: 1, title: 'Blocked' })).toEqual({ ok: false, reason: 'read_only' });
     expect(store2.setWorkspaces(created.board.id, [])).toEqual({ ok: false, reason: 'read_only' });
+    expect(store2.rename(created.board.id, 'Blocked')).toEqual({ ok: false, reason: 'read_only' });
     expect(store2.delete(created.board.id)).toEqual({ ok: false, reason: 'read_only' });
   });
 });

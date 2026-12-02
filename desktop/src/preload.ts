@@ -159,9 +159,13 @@ const shared = {
   profilesMain: {
     deletePartition: (profileId: string) => invokeValidated('profiles.deletePartition', profileId),
     sync: () => invokeVoid('profiles.sync'),
+    appIcons: () => invokeVoid('profiles.appIcons'),
+    onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
   },
   profilesDetached: {
     sync: () => invokeVoid('profiles.sync'),
+    appIcons: () => invokeVoid('profiles.appIcons'),
+    onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
   },
   vscode: {
     open: (opts: EndpointParams<'vscode.open'>) => invokeValidated('vscode.open', opts),
@@ -206,6 +210,9 @@ const shared = {
   hubs: {
     list: () => invokeVoid('hubs.list'),
     pairSsh: (args: EndpointParams<'hubs.pairSsh'>) => invokeValidated('hubs.pairSsh', args),
+    pairOffer: (args: EndpointParams<'hubs.pairOffer'>) => invokeValidated('hubs.pairOffer', args),
+    cancelPair: () => invokeVoid('hubs.cancelPair'),
+    onPairProgress: (fn: (p: EndpointParams<'hubs.pairProgress'>) => void) => listenEndpoint('hubs.pairProgress', fn),
     remove: (hubId: string) => invokeValidated('hubs.remove', hubId),
     switchWindowHub: (hubId: string) => invokeValidated('hubs.switchWindowHub', hubId),
     reconnect: (hubId: string) => invokeValidated('hubs.reconnect', hubId),

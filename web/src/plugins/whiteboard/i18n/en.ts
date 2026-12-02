@@ -22,7 +22,23 @@ export const en = {
   'whiteboard.deleteConfirmTitle': 'Delete Whiteboard?',
   'whiteboard.deleteConfirm': 'Delete “{title}” permanently? Any tabs pointing to it will show it as deleted.',
   'whiteboard.deleteConfirmButton': 'Delete',
-  'whiteboard.openExisting': 'Switch Whiteboard',
+
+  // The landing of a new whiteboard tab
+  'whiteboard.landing.title': 'Whiteboards',
+  'whiteboard.landing.hint': 'Start a new whiteboard, or open one you used recently.',
+  'whiteboard.landing.hintReadOnly': 'Open a whiteboard to view it.',
+  'whiteboard.landing.opened': 'Opened {when}',
+  'whiteboard.landing.edited': 'Edited {when}',
+  'whiteboard.landing.more': 'Show {n} more',
+
+  // The right sidebar's panel
+  'whiteboard.panel.title': 'Whiteboards',
+  'whiteboard.panel.filter': 'Filter by title',
+  'whiteboard.panel.hereOnly': 'This workspace only',
+  'whiteboard.panel.noMatch': 'No whiteboards match.',
+  'whiteboard.panel.rename': 'Rename',
+  'whiteboard.panel.renameNamed': 'Rename {title}',
+  'whiteboard.panel.deleteNamed': 'Delete {title}',
 
   // Workspace bindings
   'whiteboard.workspaces': 'Workspaces',
@@ -50,9 +66,7 @@ export const en = {
   'whiteboard.conflict.reload': 'Reload latest',
   'whiteboard.conflict.overwrite': 'Keep mine & overwrite',
 
-  // Empty / missing / error states
-  'whiteboard.missingTitle': 'No whiteboard selected',
-  'whiteboard.missingHint': 'Create a new whiteboard or choose an existing one to display in this tab.',
+  // Missing / error states
   'whiteboard.notFoundTitle': 'Whiteboard not found',
   'whiteboard.notFoundHint': 'This whiteboard was deleted or does not exist on the current hub.',
   'whiteboard.retry': 'Retry',

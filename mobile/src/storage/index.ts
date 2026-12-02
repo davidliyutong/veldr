@@ -12,6 +12,7 @@ export {
 export {
   BrowserIndexedDbDriver,
   IDB_VERSION,
+  LOCAL_ACCOUNT_ID,
   MemoryIndexedDbDriver,
   MobileNamespaceStore,
   encodeNamespaceKey,

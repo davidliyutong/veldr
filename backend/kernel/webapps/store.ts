@@ -3,6 +3,18 @@
 import { z } from 'zod';
 import { poll, read, sameSig, stat, write, type Sig } from '#shared/host/userfile.ts';
 import { Fail } from '../fail.ts';
+import {
+  DEFAULT_WEB_APP_USER_AGENT,
+  MAX_WEB_APP_ICON_BYTES,
+  MAX_WEB_APP_ICON_DATA_URL_LEN,
+  sameIconMime,
+  sniffWebAppIconMime,
+  WEB_APP_ICON_DATA_URL_RE,
+  WEB_APP_ICON_NAMES,
+  WEB_APP_USER_AGENTS,
+  type WebAppIconName,
+  type WebAppUserAgent,
+} from './icons.ts';
 import { safeWebUrl, type HubAddressContext } from './url.ts';
 
 export const WEBAPPS_VERSION = 1 as const;
@@ -18,11 +30,19 @@ export const COLOR_RE = /^(?:#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?|[a-z][a-z0-9-]{0
 
 const CONTROL_RE = /[\p{Cc}\p{Cf}]/u;
 
+/** A Web App's icon besides `{kind: 'auto'}` (the default, stored as no
+ * icon): a curated lucide icon, or a raster image as a `data:` URL. */
+export type WebAppIcon = { kind: 'lucide'; name: WebAppIconName } | { kind: 'image'; data: string };
+
 export interface WebApp {
   id: string;
   name: string;
   url: string;
   profile?: string;
+  /** The user agent of the app's own profile; absent is `standard`. */
+  userAgent?: Exclude<WebAppUserAgent, 'standard'>;
+  /** Absent is `{kind: 'auto'}`: detected from the app's pages. */
+  icon?: WebAppIcon;
 }
 
 export interface WebProfile {
@@ -59,7 +79,39 @@ const rawAppSchema = z.object({
   name: z.string(),
   url: z.string(),
   profile: z.string().nullish(),
+  userAgent: z.string().nullish(),
+  icon: z.unknown().nullish(),
 });
+
+const USER_AGENTS: ReadonlySet<string> = new Set(WEB_APP_USER_AGENTS);
+const ICON_NAMES: ReadonlySet<string> = new Set(WEB_APP_ICON_NAMES);
+
+/** Whether `data` is a `data:` URL of an allowed raster image of at most
+ * MAX_WEB_APP_ICON_BYTES whose bytes are the type it declares. */
+export function isWebAppIconDataUrl(data: unknown): data is string {
+  if (typeof data !== 'string' || data.length > MAX_WEB_APP_ICON_DATA_URL_LEN) return false;
+  const m = WEB_APP_ICON_DATA_URL_RE.exec(data);
+  if (!m) return false;
+  const bytes = Buffer.from(m[2]!, 'base64');
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_WEB_APP_ICON_BYTES) return false;
+  const sniffed = sniffWebAppIconMime(bytes);
+  return !!sniffed && sameIconMime(m[1]!, sniffed);
+}
+
+/** The stored form of an app's icon (undefined for auto), or an error. */
+function parseIcon(raw: unknown, what: string): WebAppIcon | undefined {
+  if (raw == null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Fail('bad_request', 400, `${what}: invalid icon`);
+  const icon = raw as Record<string, unknown>;
+  const keys = Object.keys(icon);
+  if (icon.kind === 'auto' && keys.length === 1) return undefined;
+  if (icon.kind === 'lucide' && keys.length === 2 && typeof icon.name === 'string' && ICON_NAMES.has(icon.name)) {
+    return { kind: 'lucide', name: icon.name as WebAppIconName };
+  }
+  if (icon.kind === 'image' && keys.length === 2 && isWebAppIconDataUrl(icon.data)) return { kind: 'image', data: icon.data };
+  // Never echo the icon's data.
+  throw new Fail('bad_request', 400, `${what}: invalid icon`);
+}
 
 const rawDocSchema = z.object({
   version: z.literal(WEBAPPS_VERSION),
@@ -106,6 +158,8 @@ export function parseWebAppsDoc(raw: unknown, hub?: HubAddressContext): WebAppsD
 
   const appIds = new Set<string>();
   const apps: WebApp[] = [];
+  // A profile's partition has one user agent: the apps naming it agree.
+  const profileAgents = new Map<string, { agent: WebAppUserAgent; app: number }>();
   for (let i = 0; i < rawApps.length; i++) {
     const a = rawApps[i]!;
     if (!ID_RE.test(a.id)) throw new Fail('bad_request', 400, `app ${i + 1}: invalid id`);
@@ -120,8 +174,32 @@ export function parseWebAppsDoc(raw: unknown, hub?: HubAddressContext): WebAppsD
       }
       profile = a.profile;
     }
+    const agent = a.userAgent == null || a.userAgent === '' ? DEFAULT_WEB_APP_USER_AGENT : a.userAgent;
+    if (!USER_AGENTS.has(agent)) throw new Fail('bad_request', 400, `app ${i + 1}: invalid user agent`);
+    if (agent !== DEFAULT_WEB_APP_USER_AGENT && !profile) {
+      throw new Fail(
+        'bad_request',
+        400,
+        `app ${i + 1}: a user agent other than ${DEFAULT_WEB_APP_USER_AGENT} needs a profile of the app's own`,
+      );
+    }
+    if (profile) {
+      const other = profileAgents.get(profile);
+      if (other && other.agent !== agent) {
+        throw new Fail('bad_request', 400, `app ${i + 1}: its user agent differs from app ${other.app}, which has the same profile`);
+      }
+      profileAgents.set(profile, { agent: agent as WebAppUserAgent, app: other?.app ?? i + 1 });
+    }
+    const icon = parseIcon(a.icon, `app ${i + 1}`);
     appIds.add(a.id);
-    apps.push(profile ? { id: a.id, name, url, profile } : { id: a.id, name, url });
+    apps.push({
+      id: a.id,
+      name,
+      url,
+      ...(profile ? { profile } : {}),
+      ...(agent !== DEFAULT_WEB_APP_USER_AGENT ? { userAgent: agent as Exclude<WebAppUserAgent, 'standard'> } : {}),
+      ...(icon ? { icon } : {}),
+    });
   }
 
   return { version: WEBAPPS_VERSION, apps, profiles };
@@ -151,7 +229,7 @@ export class WebApps {
   state(): WebAppsState {
     return {
       version: WEBAPPS_VERSION,
-      apps: this.doc.apps.map((a) => ({ ...a })),
+      apps: this.doc.apps.map((a) => ({ ...a, ...(a.icon ? { icon: { ...a.icon } } : {}) })),
       profiles: this.doc.profiles.map((p) => ({ ...p })),
       rev: this._rev,
     };

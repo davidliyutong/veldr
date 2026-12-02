@@ -14,9 +14,11 @@
 // state immediately without restart, and notify subscribers so open channels
 // reconcile live.
 import { randomBytes } from 'node:crypto';
+import { PairingErrorCode } from '#shared/proto/hublink/pairing.ts';
 import type { Who } from '../audit.ts';
 import { Fail } from '../fail.ts';
 import type { Client } from '../http/env.ts';
+import { PairCodes, type ClaimPairCodeInput, type IssuePairCodeInput } from './paircodes.ts';
 import { AccessStore } from './store.ts';
 import {
   implicitResourceTags,
@@ -45,6 +47,7 @@ import {
   MAX_TAGS_PER_RESOURCE,
   MAX_USERS,
   operationsForDeviceClass,
+  OWNER_USER,
   PAIR_REQUEST_TTL_MS,
   type AccessChangeEvent,
   type AccessSnapshot,
@@ -56,6 +59,8 @@ import {
   type Grant,
   type Level,
   type OnPairApproved,
+  type PairApprovalResult,
+  type PairCodeView,
   type PendingPairRequest,
   type PolicyCheckInput,
   type PolicyDecision,
@@ -68,6 +73,14 @@ import {
 
 export * from './types.ts';
 export * from './tags.ts';
+export {
+  isLivePairCode,
+  PairCodeFail,
+  PairCodes,
+  type ClaimPairCodeInput,
+  type IssuePairCodeInput,
+  type PairCodeOutcome,
+} from './paircodes.ts';
 
 export interface AccessOptions {
   store?: AccessStore;
@@ -105,14 +118,17 @@ export class Access {
   private resourceTags = new Map<string, ResourceTag[]>();
   /** Map from request id -> PendingPairRequest. */
   private pairRequests = new Map<string, PendingPairRequest>();
-  /** In-flight pairing request approvals, preventing concurrent double-approval races. */
+  /** In-flight pairing request and pairing code approvals, preventing concurrent double-approval races. */
   private readonly approving = new Set<string>();
   private readonly listeners = new Set<(ev: AccessChangeEvent) => void>();
+  /** One-time pairing codes (in memory only). */
+  readonly pairCodes: PairCodes;
 
   constructor(grants: readonly Grant[] = DEFAULT_GRANTS, opts: AccessOptions = {}) {
     this.store = opts.store;
     this.now = opts.now ?? (() => Date.now());
     this.onPairApproved = opts.onPairApproved;
+    this.pairCodes = new PairCodes(this.now, () => this.emit('pair_code'));
     this.applySnapshot({
       grants: grants.filter((g) => isLevel(g.level)).map((g) => ({ ...g })),
       users: (opts.users ?? []).map((u) => ({ ...u })),
@@ -156,6 +172,13 @@ export class Access {
    * pairing request (used by P5 to insert into paired_devices). */
   setOnPairApproved(fn: OnPairApproved | undefined): void {
     this.onPairApproved = fn;
+  }
+
+  /** Tells the subscribers (the open pages' /ws, the hublink server) that
+   * something of kind changed that Access does not hold itself (the hub's
+   * remote publishing). */
+  notify(kind: AccessChangeEvent['kind']): void {
+    this.emit(kind);
   }
 
   private emit(kind: AccessChangeEvent['kind']): void {
@@ -628,9 +651,6 @@ export class Access {
     }
     const uid = userId.trim();
     if (!validUserId(uid)) throw new Fail('invalid', 400, 'invalid user id');
-    const user = this.users.get(uid);
-    if (!user) throw new Fail('unknown_user', 404, `unknown user ${uid}`);
-    if (user.disabled) throw new Fail('user_disabled', 400, `user ${uid} is disabled`);
 
     const approved: ApprovedPairDevice = {
       requestId: req.id,
@@ -639,19 +659,118 @@ export class Access {
       deviceClass: req.deviceClass,
       userId: uid,
       approvedAt: now,
+      via: 'pair_request',
     };
     this.approving.add(req.id);
     try {
+      this.ensurePairingUser(uid);
       const hook = onApproved ?? this.onPairApproved;
       if (hook) await hook(approved);
 
       if (this.store) this.store.deletePendingPairRequest(req.id);
       this.pairRequests.delete(req.id);
+      this.pairCodes.releaseClaimsOf(req.pubkey);
       this.emit('pair_request');
       return approved;
     } finally {
       this.approving.delete(req.id);
     }
+  }
+
+  /** The enabled user a device is bound to when paired: an existing one,
+   * or `owner`, created when missing (a new database has no users).
+   * Throws unknown_user, user_disabled, database_read_only. */
+  ensurePairingUser(uid: string): AccessUser {
+    const existing = this.users.get(uid);
+    if (existing) {
+      if (existing.disabled) throw new Fail('user_disabled', 400, `user ${uid} is disabled`);
+      return { ...existing };
+    }
+    if (uid !== OWNER_USER) throw new Fail('unknown_user', 404, `unknown user ${uid}`);
+    if (this.readOnly) {
+      throw new Fail('database_read_only', 409, 'access database was migrated by a newer version and is read-only');
+    }
+    return this.createUser({ id: OWNER_USER, name: OWNER_USER });
+  }
+
+  /** Removes the pending pairing requests of pubkey (paired another way). */
+  private dropPairRequestsOf(pubkey: string): void {
+    let dropped = false;
+    for (const [id, req] of this.pairRequests) {
+      if (req.pubkey !== pubkey) continue;
+      if (this.store && !this.store.readOnly) this.store.deletePendingPairRequest(id);
+      this.pairRequests.delete(id);
+      dropped = true;
+    }
+    if (dropped) this.emit('pair_request');
+  }
+
+  // ---- One-time pairing codes (paircodes.ts) ----
+
+  /** Issues a pairing code binding a device to user (owner, or an existing
+   * enabled user). Throws invalid, unknown_user, user_disabled,
+   * pairing_codes_full. */
+  issuePairCode(input: IssuePairCodeInput): { view: PairCodeView; secret: string } {
+    const user = input.user.trim();
+    if (!validUserId(user)) throw new Fail('invalid', 400, 'invalid user id');
+    if (!isDeviceClass(input.deviceClass)) throw new Fail('invalid', 400, 'invalid device class');
+    const existing = this.users.get(user);
+    if (existing?.disabled) throw new Fail('user_disabled', 400, `user ${user} is disabled`);
+    if (!existing && user !== OWNER_USER) throw new Fail('unknown_user', 404, `unknown user ${user}`);
+    return this.pairCodes.issue({ ...input, user });
+  }
+
+  /** A device presents a pairing code (PairCodes.claim). */
+  claimPairCode(input: ClaimPairCodeInput): PairCodeView {
+    return this.pairCodes.claim(input);
+  }
+
+  /** Approves the claim of pairing code cid: registers the device through
+   * the onPairApproved hook (via pair_code), then drops the device's
+   * pending pair requests and other claims. Concurrent approvals of one
+   * code: one succeeds, the others fail conflict. Throws not_found,
+   * pairing_code_not_claimed, pairing_code_expired, conflict,
+   * unknown_user, user_disabled, database_read_only. */
+  async approvePairCode(cid: string): Promise<{ approved: ApprovedPairDevice & PairApprovalResult; code: PairCodeView }> {
+    if (this.readOnly) {
+      throw new Fail('database_read_only', 409, 'access database was migrated by a newer version and is read-only');
+    }
+    const key = `code:${cid}`;
+    const view = this.pairCodes.get(cid);
+    if (!view) throw new Fail('not_found', 404, `pairing code ${cid} not found`);
+    if (this.approving.has(key)) throw new Fail('conflict', 409, `pairing code ${cid} approval is already in progress`);
+    if (view.state === 'waiting') throw new Fail(PairingErrorCode.CodeNotClaimed, 409, `no device has claimed pairing code ${cid}`);
+    if (view.state === 'expired') throw new Fail(PairingErrorCode.CodeExpired, 410, `pairing code ${cid} has expired`);
+    if (view.state !== 'claimed' || !view.claim) throw new Fail('conflict', 409, `pairing code ${cid} was already decided`);
+    const claim = view.claim;
+    this.approving.add(key);
+    try {
+      this.ensurePairingUser(view.user);
+      const approved: ApprovedPairDevice = {
+        requestId: cid,
+        pubkey: claim.pubkey,
+        deviceName: claim.deviceName,
+        deviceClass: view.deviceClass,
+        userId: view.user,
+        approvedAt: this.now(),
+        via: 'pair_code',
+      };
+      const result = this.onPairApproved ? await this.onPairApproved(approved) : undefined;
+      const deviceId = result?.deviceId ?? '';
+      const code = this.pairCodes.markApproved(cid, deviceId, claim.pubkey);
+      this.dropPairRequestsOf(claim.pubkey);
+      this.pairCodes.releaseClaimsOf(claim.pubkey, cid);
+      return { approved: { ...approved, deviceId }, code };
+    } finally {
+      this.approving.delete(key);
+    }
+  }
+
+  /** Withdraws pairing code cid (an unclaimed one is cancelled, a claimed
+   * one rejected). Throws not_found, conflict (being approved). */
+  cancelPairCode(cid: string): PairCodeView {
+    if (this.approving.has(`code:${cid}`)) throw new Fail('conflict', 409, `pairing code ${cid} approval is in progress`);
+    return this.pairCodes.cancel(cid);
   }
 
   /** Rejects and removes a pending pairing request. */

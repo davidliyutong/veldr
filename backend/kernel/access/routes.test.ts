@@ -11,6 +11,11 @@ import { Guard } from '../http/guard.ts';
 import { defineFeature } from '../feature.ts';
 import { checkGuarded, localSpec, memoryAudit, sshSpec, testHub, testMachines, waitFor } from '../testing.ts';
 import { hostRoutes } from '#hosts/common/compose.ts';
+import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
+import { keyFingerprint, normalizePairingCode, PairingErrorCode } from '#shared/proto/hublink/pairing.ts';
+import { PAIRING_OFFER_SCHEME, parsePairingOffer } from '#shared/proto/pairing/offer.ts';
+import { ephemeralHubIdentity } from '../devices/index.ts';
+import type { OfferEndpoints, RemoteStatus } from '../hublink/remote-types.ts';
 import { Access, type ApprovedPairDevice, type DeviceClass, type Grant } from './index.ts';
 import { accessRoutes } from './routes.ts';
 
@@ -29,7 +34,9 @@ function setupAccessHub(
     grants?: readonly Grant[];
     dbPath?: string;
     now?: () => number;
-    onPairApproved?: (d: ApprovedPairDevice) => void | Promise<void>;
+    onPairApproved?: (d: ApprovedPairDevice) => void | Promise<void> | { deviceId: string };
+    /** Where pairing offers say the hub is reached; absent: not published. */
+    endpoints?: () => OfferEndpoints;
   } = {},
 ) {
   const audit = memoryAudit();
@@ -65,12 +72,16 @@ function setupAccessHub(
     settings: new Settings('', { modules: [] }),
     features: [demo, chatDemo],
   });
+  const identity = ephemeralHubIdentity();
+  const endpoints = opts.endpoints;
   const stop = hostRoutes(hub, {
     settings: new Settings('', { modules: [] }),
     keybindings: new Keybindings(''),
     sshLogin: true,
     web: null,
     pluginIds: ['files', 'chat', 'git'],
+    identity,
+    ...(endpoints ? { remote: { status: () => ({ hubId: identity.hubId }) as RemoteStatus, offerEndpoints: endpoints } } : {}),
   });
   const req = (
     method: string,
@@ -100,7 +111,7 @@ function setupAccessHub(
       deviceClass: r.deviceClass,
     });
   };
-  return { hub, access, audit, req, stop };
+  return { hub, access, audit, req, stop, identity };
 }
 
 describe('access REST routes & live authorization', () => {
@@ -113,6 +124,13 @@ describe('access REST routes & live authorization', () => {
       const { problems, checked } = await checkGuarded(rw, viewer, { machine: 'local' });
       expect(problems).toEqual([]);
       expect(checked.length).toBeGreaterThanOrEqual(8);
+      expect(checked).toEqual(
+        expect.arrayContaining([
+          'POST /api/access/pair-codes',
+          'POST /api/access/pair-codes/:cid/approve',
+          'DELETE /api/access/pair-codes/:cid',
+        ]),
+      );
     } finally {
       stop1();
       stop2();
@@ -279,6 +297,17 @@ describe('access REST routes & live authorization', () => {
       const accessRes = await req('GET', '/api/access', { peerUser: 'alice', deviceClass: 'mobile' });
       expect(accessRes.status).toBe(403);
       expect(await accessRes.json()).toMatchObject({ error: 'device_class_denied' });
+      // A phone neither issues pairing codes nor reads the hub's publishing, even as an admin.
+      for (const [method, path] of [
+        ['GET', '/api/access/pair-codes'],
+        ['POST', '/api/access/pair-codes'],
+        ['POST', '/api/access/pair-codes/x/approve'],
+        ['GET', '/api/remote'],
+      ] as const) {
+        const res = await req(method, path, { peerUser: 'alice', deviceClass: 'mobile', body: { deviceClass: 'mobile' } });
+        expect([path, res.status]).toEqual([path, 403]);
+        expect(await res.json()).toMatchObject({ error: 'device_class_denied' });
+      }
 
       const capRes = await req('GET', '/api/access/capabilities', { peerUser: 'alice', deviceClass: 'mobile' });
       expect(capRes.status).toBe(200);
@@ -290,7 +319,7 @@ describe('access REST routes & live authorization', () => {
       });
 
       const denied = audit.records().filter((r) => r.event === 'denied.device_class');
-      expect(denied.length).toBe(2);
+      expect(denied.length).toBe(6);
       expect(denied[0]).toMatchObject({ user: 'alice', device_class: 'mobile', operation: 'files' });
     } finally {
       stop();
@@ -337,6 +366,108 @@ describe('access REST routes & live authorization', () => {
       expect((await req('PATCH', '/api/access/users/alice', { user: 'boss', body: { disabled: true } })).status).toBe(200);
       await waitFor('ws closed', () => closeCode !== undefined);
       expect(closeCode).toBe(CloseCode.PolicyViolation);
+    } finally {
+      stop();
+    }
+  });
+
+  test('pairing codes: issued with an offer only where the hub is published, claimed, approved, and pushed on /ws', async () => {
+    let endpoints: OfferEndpoints = {};
+    const { hub, access, audit, req, stop, identity } = setupAccessHub({
+      grants: [{ subject: '*', tag: '*', level: 'admin' }],
+      onPairApproved: () => ({ deviceId: 'dev-1' }),
+      endpoints: () => endpoints,
+    });
+    try {
+      const got: Array<Record<string, unknown>> = [];
+      const { a, b } = channelPair();
+      b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string) as Record<string, unknown>), close: () => {} }));
+      a.adopt((ch) => hub.pages.connect(ch, { client: 'browser', level: 'admin', who: { user: 'boss' } }));
+
+      // Nothing published: no code. SSH alone: a desktop code, never a phone's.
+      const issue = (deviceClass: DeviceClass, user?: string) =>
+        req('POST', '/api/access/pair-codes', { desktop: true, body: { deviceClass, ...(user ? { user } : {}) } });
+      expect(await (await issue('desktop')).json()).toMatchObject({ error: PairingErrorCode.RemoteNotPublished });
+      endpoints = { ssh: { user: 'ann', host: 'hub.example', instance: 'dev', bin: '/opt/veldr/veldr' } };
+      const phone = await issue('mobile');
+      expect(phone.status).toBe(409);
+      expect(await phone.json()).toMatchObject({ error: PairingErrorCode.RemoteNotPublished });
+      expect(access.pairCodes.list()).toEqual([]);
+      expect((await issue('desktop', 'nobody')).status).toBe(404);
+
+      const pin = 'sha256/' + Buffer.alloc(32, 7).toString('base64');
+      endpoints = { wss: [{ url: 'wss://hub.example:8443/hublink', pin }], ...endpoints };
+      const res = await issue('mobile');
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        rev: number;
+        code: { id: string; state: string; user: string; issuedBy: string };
+        secret: string;
+        offer: string;
+        level: string | null;
+        defaultGrant: boolean;
+      };
+      expect(body.code).toMatchObject({ state: 'waiting', user: 'owner', issuedBy: 'desktop' });
+      expect(body.level).toBe('admin');
+      expect(body.defaultGrant).toBe(true);
+      const offer = parsePairingOffer(body.offer, Date.now());
+      expect(offer).toMatchObject({
+        hub: identity.hubId,
+        key: Buffer.from(identity.staticKeyPair.publicKey).toString('base64url'),
+        code: normalizePairingCode(body.secret),
+        cls: 'mobile',
+        wss: [{ url: 'wss://hub.example:8443/hublink', pin }],
+      });
+      // A phone gets no SSH target; the offer's text form is what the QR code holds.
+      expect(offer.ssh).toBeUndefined();
+      expect(body.offer).toStartWith(PAIRING_OFFER_SCHEME);
+      expect(body).not.toHaveProperty('link');
+      await waitFor('pair_code push', () => got.some((m) => m.t === 'access' && m.kind === 'pair_code'));
+
+      const listed = (await (await req('GET', '/api/access/pair-codes', { desktop: true })).json()) as {
+        codes: unknown[];
+        limits: { max: number; ttlMs: number };
+      };
+      expect(listed.codes).toHaveLength(1);
+      expect(listed.limits).toMatchObject({ max: 4, ttlMs: 5 * 60_000 });
+
+      const cid = body.code.id;
+      expect((await req('POST', `/api/access/pair-codes/${cid}/approve`, { desktop: true })).status).toBe(409);
+      const kp = generateX25519KeyPair();
+      access.claimPairCode({
+        code: body.secret,
+        pubkey: Buffer.from(kp.publicKey).toString('hex'),
+        deviceName: 'Phone',
+        deviceClass: 'mobile',
+        transport: 'wss',
+        limitKey: '192.0.2.1',
+      });
+      const one = (await (await req('GET', `/api/access/pair-codes/${cid}`, { desktop: true })).json()) as {
+        code: { claim: { fingerprint: string } };
+      };
+      expect(one.code.claim.fingerprint).toBe(keyFingerprint(kp.publicKey));
+      const approved = await req('POST', `/api/access/pair-codes/${cid}/approve`, { desktop: true });
+      expect(approved.status).toBe(200);
+      expect(await approved.json()).toMatchObject({
+        approved: { deviceId: 'dev-1', userId: 'owner', via: 'pair_code' },
+        code: { state: 'approved' },
+      });
+      expect((await req('DELETE', `/api/access/pair-codes/${cid}`, { desktop: true })).status).toBe(404);
+
+      const second = (await (await issue('desktop')).json()) as { code: { id: string }; offer: string };
+      expect(parsePairingOffer(second.offer, Date.now()).ssh).toEqual({
+        user: 'ann',
+        host: 'hub.example',
+        instance: 'dev',
+        bin: '/opt/veldr/veldr',
+      });
+      const cancelled = await req('DELETE', `/api/access/pair-codes/${second.code.id}`, { desktop: true });
+      expect(await cancelled.json()).toMatchObject({ code: { state: 'cancelled' } });
+
+      const events = audit.records().map((r) => r.event);
+      for (const e of ['access.pair_code_issue', 'access.pair_code_approve', 'access.pair_code_cancel']) expect(events).toContain(e);
+      // The code itself is never audited.
+      expect(JSON.stringify(audit.records())).not.toContain(normalizePairingCode(body.secret));
     } finally {
       stop();
     }

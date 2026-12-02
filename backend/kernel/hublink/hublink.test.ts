@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -9,9 +9,18 @@ import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, HublinkHandshakeError, type Hello } from '#shared/proto/hublink/hello.ts';
 import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
-import { openClientSession } from '#shared/proto/hublink/session.ts';
+import {
+  PAIRING_CODE_CAPABILITY,
+  PairingErrorCode,
+  keyFingerprint,
+  submitPairCode,
+  type PairReplyPending,
+  type PairRequestMessage,
+} from '#shared/proto/hublink/pairing.ts';
+import { openClientSession, type HublinkSession } from '#shared/proto/hublink/session.ts';
 import { connectSocket } from '#shared/proto/hublink/socket.ts';
-import { Access, MAX_PENDING_PAIR_REQUESTS } from '../access/index.ts';
+import type { Transport } from '#shared/proto/hublink/transport.ts';
+import { Access, DEFAULT_GRANTS, DEFAULT_MAX_PAIRING_SESSIONS, MAX_PENDING_PAIR_REQUESTS, PAIR_CODE_APPROVAL_MS } from '../access/index.ts';
 import { auditLog } from '../audit.ts';
 import { Keybindings } from '../config/keybindings/index.ts';
 import { hubModules } from '../config/registry.ts';
@@ -25,6 +34,7 @@ import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
 import {
   DEFAULT_MAX_SESSIONS,
   FORWARD_CAPABILITY,
+  HublinkCloseReason,
   HublinkServer,
   callSocketOwner,
   clientSocketPathForBase,
@@ -58,7 +68,7 @@ const memoryTransportPair = () => {
 const clientHello = (build = 'desktop-test-1'): Hello => ({
   proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
   api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
-  caps: [FORWARD_CAPABILITY, 'vault.proof', 'pairing.request'],
+  caps: [FORWARD_CAPABILITY, 'vault.proof', 'pairing.request', PAIRING_CODE_CAPABILITY],
   build,
 });
 
@@ -97,8 +107,16 @@ function makeTestRig(
     features,
   });
   opts.beforeRoutes?.(hub);
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
-  const server = new HublinkServer({
+  const stopRoutes = hostRoutes(hub, {
+    settings,
+    keybindings: new Keybindings(''),
+    identity,
+    devices,
+    online: () => server.onlineDeviceIds(),
+    sshLogin: false,
+    web: null,
+  });
+  const server: HublinkServer = new HublinkServer({
     hub,
     identity,
     devices,
@@ -582,6 +600,376 @@ describe('P6 restricted SSH unknown-device pairing-only mode', () => {
     const res = await submitHublinkPairRequest(sess, { deviceName: 'overflow-dev' });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error).toBe('pair_requests_full');
+  });
+});
+
+/** The server end of a memory transport as the WSS endpoint hands it over. */
+const asWss = (t: Transport): Transport => ({
+  kind: 'wss',
+  maxMessage: t.maxMessage,
+  lanes: t.lanes,
+  close: (reason) => t.close(reason),
+  onClose: (fn) => t.onClose(fn),
+});
+
+/** Connects a device's keys over memory, relayed as by `dial` or as a WSS
+ * connection; closed resolves with the reason the connection ended. */
+function dial(rig: ReturnType<typeof makeTestRig>, kp: ReturnType<typeof generateX25519KeyPair>, via: 'relay' | 'wss') {
+  const [c, s] = memoryTransportPair();
+  const closed = new Promise<string>((r) => c.onClose(r));
+  const accepted = rig.server.acceptTransport(via === 'wss' ? asWss(s) : s, via === 'relay' ? { relayed: true } : {});
+  const opening = openClientSession(c, {
+    hello: clientHello(),
+    staticKeyPair: kp,
+    serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
+    handshakeTimeoutMs: 2000,
+  }).then(async (session: HublinkSession) => {
+    cleanups.push(() => session.close());
+    await accepted;
+    return session;
+  });
+  return { opening, closed };
+}
+
+const pairRequest = (code?: string): PairRequestMessage => ({
+  t: 'pair_request',
+  deviceName: 'New device',
+  deviceClass: 'mobile',
+  ...(code !== undefined ? { code } : {}),
+});
+
+describe('Hublink policy: relays, pairing by transport, the pairing session cap, presence and the listener', () => {
+  test('with relay off, dial-relayed connections are refused with ssh_disabled, paired or not, and WSS ones are not', async () => {
+    const rig = makeTestRig();
+    const kp = generateX25519KeyPair();
+    rig.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner' });
+    expect(rig.server.policy).toEqual({ relay: true, pairingRequests: true, pairingCode: false });
+
+    rig.server.setPolicy({ relay: false });
+    expect(rig.server.policy).toEqual({ relay: false, pairingRequests: true, pairingCode: false });
+    const refused = dial(rig, kp, 'relay');
+    await expect(refused.opening).rejects.toBeInstanceOf(HublinkHandshakeError);
+    expect(await refused.closed).toBe(HublinkCloseReason.SshDisabled);
+    await expect(dial(rig, generateX25519KeyPair(), 'relay').opening).rejects.toBeInstanceOf(HublinkHandshakeError);
+    expect((await dial(rig, kp, 'wss').opening).mode).toBe('normal');
+
+    rig.server.setPolicy({ relay: true });
+    expect((await dial(rig, kp, 'relay').opening).mode).toBe('normal');
+  });
+
+  test('an unknown device over WSS gets the pairing-only mode only with pairing codes on, and no request without a code', async () => {
+    const rig = makeTestRig();
+    const stranger = generateX25519KeyPair();
+    await expect(dial(rig, stranger, 'wss').opening).rejects.toMatchObject({ code: 'device_unknown' });
+
+    rig.server.setPolicy({ pairingCode: true });
+    const sess = await dial(rig, stranger, 'wss').opening;
+    expect(sess.mode).toBe('pairing');
+    expect(await submitPairCode(sess, pairRequest(), { timeoutMs: 2000 })).toMatchObject({
+      ok: false,
+      error: PairingErrorCode.CodeRequired,
+    });
+    // The hub takes pairing codes: a wrong one is refused.
+    expect(sess.caps).toContain(PAIRING_CODE_CAPABILITY);
+    expect(await submitPairCode(sess, pairRequest('ABCDEFGHJK'), { timeoutMs: 2000 })).toMatchObject({
+      ok: false,
+      error: PairingErrorCode.CodeInvalid,
+    });
+    expect(rig.access.listPendingPairRequests()).toHaveLength(0);
+  });
+
+  test('over a relay an unknown device gets the pairing-only mode with pair requests or codes on, its requests checked against the policy now', async () => {
+    const rig = makeTestRig({ serverOpts: { allowPairing: false } });
+    expect(rig.server.policy.pairingRequests).toBe(false);
+    const stranger = generateX25519KeyPair();
+    await expect(dial(rig, stranger, 'relay').opening).rejects.toMatchObject({ code: 'device_unknown' });
+
+    rig.server.setPolicy({ pairingCode: true });
+    const sess = await dial(rig, stranger, 'relay').opening;
+    expect(sess.mode).toBe('pairing');
+    expect(await submitPairCode(sess, pairRequest(), { timeoutMs: 2000 })).toMatchObject({
+      ok: false,
+      error: PairingErrorCode.CodeRequired,
+    });
+
+    rig.server.setPolicy({ pairingCode: false });
+    expect(await submitPairCode(sess, pairRequest(), { timeoutMs: 2000 })).toMatchObject({
+      ok: false,
+      error: PairingErrorCode.RequestsDisabled,
+    });
+
+    // The legacy request: one reply with fin, which submitPairCode reads too.
+    rig.server.setPolicy({ pairingRequests: true });
+    const queued = await submitPairCode(sess, pairRequest(), { timeoutMs: 2000 });
+    expect(queued).toMatchObject({ ok: true, hubId: rig.identity.hubId, request: { deviceName: 'New device', deviceClass: 'mobile' } });
+    expect(rig.access.listPendingPairRequests()).toHaveLength(1);
+
+    // A code while codes are off: refused, and the session ends (one code per session).
+    const closing = dial(rig, generateX25519KeyPair(), 'relay');
+    const other = await closing.opening;
+    expect(await submitPairCode(other, pairRequest('ABCDEFGHJK'), { timeoutMs: 2000 })).toMatchObject({
+      ok: false,
+      error: PairingErrorCode.CodeDisabled,
+    });
+    expect(await closing.closed).toBe(HublinkCloseReason.PairingDone);
+  });
+
+  test('pairing-only sessions beyond maxPairingSessions close with max_pairing_sessions, and paired devices keep their slots', async () => {
+    const rig = makeTestRig();
+    for (let i = 0; i < DEFAULT_MAX_PAIRING_SESSIONS; i++) {
+      expect((await dial(rig, generateX25519KeyPair(), 'relay').opening).mode).toBe('pairing');
+    }
+    const extra = dial(rig, generateX25519KeyPair(), 'relay');
+    expect(await extra.closed).toBe(HublinkCloseReason.MaxPairingSessions);
+    // The device may or may not have finished its handshake before the close.
+    await extra.opening.catch(() => undefined);
+    expect(rig.server.activeSessionCount).toBe(DEFAULT_MAX_PAIRING_SESSIONS);
+
+    const kp = generateX25519KeyPair();
+    rig.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner' });
+    expect((await dial(rig, kp, 'relay').opening).mode).toBe('normal');
+    expect(rig.server.activeSessionCount).toBe(DEFAULT_MAX_PAIRING_SESSIONS + 1);
+  });
+
+  test('onlineDeviceIds lists paired devices with a session, and closeTransportKind ends the sessions of one transport kind', async () => {
+    const rig = makeTestRig();
+    rig.server.setPolicy({ pairingCode: true });
+    const kpA = generateX25519KeyPair();
+    const kpB = generateX25519KeyPair();
+    const devA = rig.devices.register({ pubkey: kpA.publicKey, name: 'A', user: 'owner' });
+    const devB = rig.devices.register({ pubkey: kpB.publicKey, name: 'B', user: 'owner', deviceClass: 'mobile' });
+    expect(rig.server.onlineDeviceIds()).toEqual([]);
+
+    await dial(rig, kpA, 'relay').opening;
+    await dial(rig, kpA, 'relay').opening;
+    const b = dial(rig, kpB, 'wss');
+    await b.opening;
+    expect((await dial(rig, generateX25519KeyPair(), 'wss').opening).mode).toBe('pairing');
+    expect(rig.server.onlineDeviceIds().sort()).toEqual([devA.id, devB.id].sort());
+    // GET /api/devices lists them as online.
+    const listed = await rig.hub.fetch(new Request('http://127.0.0.1:7780/api/devices', { headers: { Host: '127.0.0.1:7780' } }), {
+      desktop: true,
+    });
+    expect(((await listed.json()) as { online: string[] }).online.sort()).toEqual([devA.id, devB.id].sort());
+
+    expect(rig.server.closeTransportKind('wss', 'wss_disabled')).toBe(2);
+    expect(await b.closed).toBe('wss_disabled');
+    expect(rig.server.onlineDeviceIds()).toEqual([devA.id]);
+    expect(rig.server.activeSessionCount).toBe(2);
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'stopListening removes client.sock and refuses new connections while open sessions go on',
+    async () => {
+      const sockPath = join(tempDir(), 'client.sock');
+      const rig = makeTestRig();
+      const kp = generateX25519KeyPair();
+      rig.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner' });
+      const connect = async () => {
+        const session = await openClientSession(await connectSocket(sockPath, { relayed: true }), {
+          hello: clientHello(),
+          staticKeyPair: kp,
+          serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
+        });
+        cleanups.push(() => session.close());
+        return session;
+      };
+
+      await rig.server.listen(sockPath);
+      const session = await connect();
+      rig.server.stopListening();
+      expect(rig.server.socketPath).toBeUndefined();
+      expect(existsSync(sockPath)).toBe(false);
+      await expect(connectSocket(sockPath, { relayed: true })).rejects.toThrow();
+
+      const host = `${rig.identity.hubId}.hub.veldr.localhost`;
+      const res = await sendHublinkRequest(session, { method: 'GET', url: `https://${host}/api/backend/config`, headers: { Host: host } });
+      expect(res.status).toBe(200);
+      expect(rig.server.activeSessionCount).toBe(1);
+
+      // It may listen again.
+      await rig.server.listen(sockPath);
+      expect((await connect()).mode).toBe('normal');
+      expect(rig.server.activeSessionCount).toBe(2);
+    },
+  );
+});
+
+describe('pairing codes over a hublink session', () => {
+  /** A rig whose Access runs on a clock the test moves, with pairing codes on. */
+  function codeRig(serverOpts: Partial<HublinkServerOptions> = {}) {
+    const clock = { now: 1_800_000_000_000 };
+    const rig = makeTestRig({ access: new Access(DEFAULT_GRANTS, { now: () => clock.now }), serverOpts });
+    rig.server.setPolicy({ pairingCode: true });
+    return { ...rig, clock };
+  }
+
+  test('a claim shows the administrator only an address the hub observed, never one the device names', async () => {
+    const rig = codeRig();
+    const relayed = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    const sess = await dial(rig, generateX25519KeyPair(), 'relay').opening;
+    expect(sess.mode).toBe('pairing');
+    const claimed = new Promise<void>((resolve) => {
+      void submitPairCode(sess, { ...pairRequest(relayed.secret), remote: '10.0.0.5:22 (the admin laptop)' } as PairRequestMessage, {
+        timeoutMs: 5000,
+        onPending: () => resolve(),
+      }).catch(() => undefined);
+    });
+    await claimed;
+    const claim = rig.access.pairCodes.get(relayed.view.id)!.claim!;
+    expect(claim.deviceName).toBe('New device');
+    expect(claim.remote).toBeUndefined();
+  });
+
+  test('a device presents a code, waits pending, and is paired when the administrator approves', async () => {
+    const rig = codeRig();
+    const { view, secret } = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    const kp = generateX25519KeyPair();
+    const d = dial(rig, kp, 'wss');
+    const sess = await d.opening;
+    expect(sess.mode).toBe('pairing');
+
+    const pending: PairReplyPending[] = [];
+    const reply = submitPairCode(sess, pairRequest(secret.toLowerCase()), {
+      timeoutMs: 5000,
+      onPending: (p) => {
+        pending.push(p);
+        // The administrator compares the fingerprint, then approves.
+        const claimed = rig.access.pairCodes.get(view.id)!;
+        expect(claimed.state).toBe('claimed');
+        expect(claimed.claim?.fingerprint).toBe(keyFingerprint(kp.publicKey));
+        void rig.access.approvePairCode(view.id);
+      },
+    });
+    const final = await reply;
+    expect(pending).toEqual([
+      {
+        ok: true,
+        status: 'pending',
+        hubId: rig.identity.hubId,
+        request: { id: view.id, user: 'owner', deviceClass: 'mobile', decideBy: rig.clock.now + PAIR_CODE_APPROVAL_MS },
+      },
+    ]);
+    const device = rig.devices.findByPubkey(kp.publicKey)!;
+    expect(final).toEqual({
+      ok: true,
+      status: 'approved',
+      hubId: rig.identity.hubId,
+      device: { id: device.id, user: 'owner', deviceClass: 'mobile' },
+    });
+    expect(device).toMatchObject({ user: 'owner', deviceClass: 'mobile', name: 'New device' });
+    // The owner user, missing in a new database, was created on approval.
+    expect(rig.access.getUser('owner')).toBeDefined();
+    expect(await d.closed).toBe(HublinkCloseReason.Paired);
+
+    // Its next handshake opens a normal session.
+    expect((await dial(rig, kp, 'wss').opening).mode).toBe('normal');
+    const events = rig.records.map((r) => r.event);
+    expect(events).toContain('pairing.code_claim');
+    expect(rig.records.find((r) => r.event === 'device.pair')).toMatchObject({ device: device.id, via: 'pair_code', code_id: view.id });
+  });
+
+  test('a wrong code is refused and closes the session; one code per session', async () => {
+    const rig = codeRig();
+    rig.access.issuePairCode({ user: 'owner', deviceClass: 'desktop', issuer: 'admin' });
+    const d = dial(rig, generateX25519KeyPair(), 'relay');
+    const sess = await d.opening;
+    const [first, second] = await Promise.all([
+      submitPairCode(sess, { ...pairRequest('ABCDE-FGHJK'), deviceClass: 'desktop' }, { timeoutMs: 2000 }),
+      submitPairCode(sess, { ...pairRequest('ZZZZZ-ZZZZZ'), deviceClass: 'desktop' }, { timeoutMs: 2000 }),
+    ]);
+    // Refusals name the hub too.
+    expect(first).toMatchObject({ ok: false, error: PairingErrorCode.CodeInvalid, hubId: rig.identity.hubId });
+    expect(second).toMatchObject({ ok: false, error: PairingErrorCode.CodeAttempts, hubId: rig.identity.hubId });
+    expect(await d.closed).toBe(HublinkCloseReason.PairingDone);
+    expect(rig.records.find((r) => r.event === 'pairing.code_fail')).toMatchObject({
+      error: PairingErrorCode.CodeInvalid,
+      transport: 'memory',
+    });
+    expect(rig.devices.list()).toEqual([]);
+  });
+
+  test('a device whose transport dropped resumes its claim: the same request and decideBy; approved offline, it opens a normal session', async () => {
+    const rig = codeRig();
+    const { view, secret } = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    const kp = generateX25519KeyPair();
+    const first = await dial(rig, kp, 'wss').opening;
+    let seen!: (p: PairReplyPending) => void;
+    const firstPending = new Promise<PairReplyPending>((r) => (seen = r));
+    void submitPairCode(first, pairRequest(secret), { timeoutMs: 5000, onPending: (p) => seen(p) }).catch(() => undefined);
+    const p1 = await firstPending;
+    first.close();
+
+    rig.clock.now += 60_000;
+    const again = await dial(rig, kp, 'wss').opening;
+    let seenAgain!: (p: PairReplyPending) => void;
+    const secondPending = new Promise<PairReplyPending>((r) => (seenAgain = r));
+    const reply = submitPairCode(again, pairRequest(secret), { timeoutMs: 5000, onPending: (p) => seenAgain(p) });
+    expect(await secondPending).toEqual(p1);
+    again.close();
+    await reply.catch(() => undefined);
+
+    // Approved while the device is away: its next handshake is a normal session.
+    await rig.access.approvePairCode(view.id);
+    expect((await dial(rig, kp, 'wss').opening).mode).toBe('normal');
+  });
+
+  test('a rejected claim answers pairing_rejected, a lapsed one pairing_code_expired', async () => {
+    const rig = codeRig();
+    const a = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'one' });
+    const b = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'two' });
+
+    const first = await dial(rig, generateX25519KeyPair(), 'wss').opening;
+    const rejected = submitPairCode(first, pairRequest(a.secret), {
+      timeoutMs: 5000,
+      onPending: () => void rig.access.cancelPairCode(a.view.id),
+    });
+    expect(await rejected).toEqual({
+      ok: false,
+      error: PairingErrorCode.Rejected,
+      message: expect.any(String),
+      hubId: rig.identity.hubId,
+    } as never);
+    expect(rig.access.pairCodes.get(a.view.id)?.state).toBe('rejected');
+
+    const second = await dial(rig, generateX25519KeyPair(), 'wss').opening;
+    const lapsed = submitPairCode(second, pairRequest(b.secret), {
+      timeoutMs: 5000,
+      onPending: () => {
+        rig.clock.now += PAIR_CODE_APPROVAL_MS;
+        rig.access.pairCodes.prune();
+      },
+    });
+    expect(await lapsed).toMatchObject({ ok: false, error: PairingErrorCode.CodeExpired });
+    expect(rig.devices.list()).toEqual([]);
+  });
+
+  test("the pairing-only idle timeout gives way to the claim's decideBy while the device waits", async () => {
+    const rig = codeRig({ pairingIdleMs: 250 });
+    const { view, secret } = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
+    // Without a claim the idle timeout ends a pairing-only session.
+    const idle = dial(rig, generateX25519KeyPair(), 'wss');
+    await idle.opening;
+    expect(await idle.closed).toBe(HublinkCloseReason.PairingTimeout);
+
+    const d = dial(rig, generateX25519KeyPair(), 'wss');
+    const sess = await d.opening;
+    let waited!: () => void;
+    const pendingSeen = new Promise<void>((r) => (waited = r));
+    const reply = submitPairCode(sess, pairRequest(secret), { timeoutMs: 10_000, onPending: () => waited() });
+    await pendingSeen;
+    await new Promise((r) => setTimeout(r, 750));
+    expect(rig.server.activeSessionCount).toBe(1);
+    await rig.access.approvePairCode(view.id);
+    expect(await reply).toMatchObject({ ok: true, status: 'approved' });
+  });
+
+  test('an earlier client without a code still pairs by request over a relay while codes are on', async () => {
+    const rig = codeRig();
+    const sess = await dial(rig, generateX25519KeyPair(), 'relay').opening;
+    const res = await submitHublinkPairRequest(sess, { deviceName: 'Old desktop' });
+    expect(res).toMatchObject({ ok: true, hubId: rig.identity.hubId, request: { deviceName: 'Old desktop', deviceClass: 'desktop' } });
+    expect(rig.access.listPendingPairRequests()).toHaveLength(1);
   });
 });
 

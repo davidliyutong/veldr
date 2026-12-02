@@ -5,7 +5,9 @@
 // explanations), checks cache first (cacheOnly: true), sends ONLY
 // cache-missed hunks in bounded chunks, and presents a portaled results
 // drawer jumping straight to each hunk in DiffPane. Its header shows the
-// hub's cached explanations of the batch's files and clears them.
+// provider and model the batch runs on and the hub's cached explanations
+// of the batch's files, which it clears; each result names the provider
+// and model that wrote it.
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Database, Sparkles, Square, X } from 'lucide-react';
@@ -23,10 +25,11 @@ import {
   notReadyTitle,
   openTaskSettings,
   reviewItemText,
+  sourceLabel,
   type ReviewFileInput,
   type ReviewItemResult,
 } from './api';
-import { cachedBadge } from './DiffReview';
+import { cachedBadge, ReviewSource } from './DiffReview';
 import { chunkReviewFiles, extractReviewHunks, hunkKey } from './hunks';
 import { useAi } from './state';
 
@@ -57,6 +60,9 @@ interface BatchState {
   /** The hub's cached explanations of those files (undefined: not known yet). */
   cached?: number;
   clearing?: boolean;
+  /** The entry and model the batch ran on: the last answer's (the model
+   * the provider reported when it explained anything). */
+  source?: { provider: string; model: string };
 }
 
 type BatchFileEntry = GitBatchReviewProps['files'][number];
@@ -130,8 +136,9 @@ function itemMetaKey(path: string, hId: string, hash: string): string {
   return `${path}\0${hunkKey(hId, hash)}`;
 }
 
-/** A result's badge: cached ones say when and by which model; a joined one
- * (computed for a concurrent request) reads as freshly reviewed. */
+/** A result's badge: cached ones say when (ReviewSource beside it names the
+ * provider and model); a joined one (computed for a concurrent request)
+ * reads as freshly reviewed. */
 function statusBadge(item: ReviewItemResult): { label: string; title?: string } {
   switch (item.status) {
     case 'cached':
@@ -250,6 +257,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
 
       // Probe cache first in bounded chunks so the live batch sends ONLY cache-missed hunks.
       const probeItems: ReviewItemResult[] = [];
+      let source: BatchState['source'];
       for (const chunk of chunkReviewFiles(preparedFiles)) {
         if (ac.signal.aborted) return;
         const probe = await aiApi.runReview(
@@ -257,6 +265,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           ac.signal,
         );
         probeItems.push(...probe.items);
+        source = { provider: probe.provider, model: probe.model };
       }
 
       const hitKeys = new Set(probeItems.filter((i) => i.status === 'cached').map((i) => itemMetaKey(i.path, i.hunkId, i.contentHash)));
@@ -277,12 +286,13 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           ac.signal,
         );
         liveItems.push(...res.items);
+        source = { provider: res.provider, model: res.model };
       }
 
       if (ac.signal.aborted) return;
       const cached = await cachedOf(props.machine, props.repo, paths, ac.signal);
       if (ac.signal.aborted) return;
-      setBatch((p) => ({ ...p, running: false, items: [...cachedItems, ...liveItems], meta, cached }));
+      setBatch((p) => ({ ...p, running: false, items: [...cachedItems, ...liveItems], meta, cached, source }));
     } catch (e) {
       if (ac.signal.aborted) return;
       setBatch((p) => ({ ...p, running: false, error: aiErrorText(e) }));
@@ -314,6 +324,12 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
     }
   };
 
+  // What the batch runs on: its answer's, else the purpose's while it runs.
+  const runsOn = batch.source ?? (reviewTask?.provider ? { provider: reviewTask.provider, model: reviewTask.model } : undefined);
+  const runsOnLabel = runsOn ? sourceLabel(runsOn.provider, runsOn.model) : '';
+
+  // A portal whose React parent is the Git panel: its clicks and right
+  // clicks stay here (the panel's rows have menus of their own).
   const drawer = batch.open ? (
     <div
       className="ai-overlay-backdrop"
@@ -322,6 +338,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
       aria-modal="false"
       aria-label={t('ai.review.batchTitle')}
       onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.stopPropagation()}
     >
       <div className="ai-overlay">
         <div className="ai-overlay-head">
@@ -329,6 +346,11 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
             <Sparkles size={15} />
             <span>{t('ai.review.batchTitle')}</span>
           </span>
+          {runsOnLabel && (
+            <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source: runsOnLabel })}>
+              {runsOnLabel}
+            </span>
+          )}
           <span className="spacer" />
           {!batch.running && batch.cached !== undefined && (
             <span className="ai-batch-cache small" title={t('ai.review.batchCachedHint')}>
@@ -429,6 +451,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
                     {it.hunkId !== 'file' && m?.startLine ? `${it.path}:${m.startLine}` : it.path}
                   </button>
                   <span className="spacer" />
+                  <ReviewSource item={it} />
                   <span className={`ai-badge ${badgeCls}`} title={badge.title}>
                     {badge.label}
                   </span>

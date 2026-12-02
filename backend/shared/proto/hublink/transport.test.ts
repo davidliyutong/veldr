@@ -155,6 +155,10 @@ describe('L0 ssh transport', () => {
     expect(args).toContain('ControlPersist=600');
     expect(args).toContain('BatchMode=yes');
     expect(args).toContain('NumberOfPasswordPrompts=0');
+    // Nothing forwarded: neither the agent, nor the display, nor the configuration's ports.
+    for (const opt of ['ForwardAgent=no', 'ForwardX11=no', 'ClearAllForwardings=yes']) {
+      expect(args[args.indexOf(opt) - 1]).toBe('-o');
+    }
     const sep = args.indexOf('--');
     expect(sep).toBeGreaterThan(0);
     expect(args[sep + 1]).toBe('dev@box.example');
@@ -166,6 +170,7 @@ describe('L0 ssh transport', () => {
     // Without controlDir / instance
     const plain = sshControlArgs({ batch: false });
     expect(plain).not.toContain('ControlMaster=auto');
+    expect(plain).toEqual(expect.arrayContaining(['ForwardAgent=no', 'ForwardX11=no', 'ClearAllForwardings=yes']));
     expect(plain).toContain('BatchMode=no');
     expect(remoteDialCommand({ bin: 'custom-bin' })).toContain(`exec 'custom-bin' dial`);
     expect(remoteDialCommand({ bin: 'custom-bin' })).not.toContain('--instance');

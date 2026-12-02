@@ -457,4 +457,30 @@ describe('host adapter layer', () => {
     expect(decodeEndpointResult('vault.available', 'touchid')).toEqual({ ok: true, value: 'touchid' });
     expect(decodeEndpointResult('vault.available', 'bogus').ok).toBe(false);
   });
+
+  it('decodes Web App ids on browser views and detected Web App icons (raster data: URLs of at most 32 KiB only)', () => {
+    const png = `data:image/png;base64,${btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a))}`;
+    expect(decodeEndpointParams('browser.create', { viewId: 'v', url: 'https://a.example.com/', isApp: true, app: 'chat' })).toEqual({
+      ok: true,
+      value: { viewId: 'v', url: 'https://a.example.com/', isApp: true, app: 'chat' },
+    });
+    expect(decodeEndpointParams('browser.create', { viewId: 'v', url: 'https://a.example.com/', app: '../x' }).ok).toBe(false);
+
+    expect(decodeEndpointParams('profiles.appIcon', { app: 'chat', icon: png })).toEqual({ ok: true, value: { app: 'chat', icon: png } });
+    expect(decodeEndpointParams('profiles.appIcon', { app: 'chat', icon: '' }).ok).toBe(true);
+    for (const icon of [
+      `data:image/svg+xml;base64,${btoa('<svg/>')}`,
+      'data:image/gif;base64,R0lGODlh',
+      'https://a.example.com/icon.png',
+      `data:image/png;base64,${'A'.repeat(CONTRACT_LIMITS.maxWebAppIconLen)}`,
+      'data:image/png;base64,<script>',
+    ]) {
+      expect([icon.slice(0, 30), decodeEndpointParams('profiles.appIcon', { app: 'chat', icon }).ok]).toEqual([icon.slice(0, 30), false]);
+    }
+    expect(decodeEndpointParams('profiles.appIcon', { app: 'chat', icon: png, extra: 1 }).ok).toBe(false);
+    expect(decodeEndpointResult('profiles.appIcons', { icons: [{ app: 'chat', icon: png }] }).ok).toBe(true);
+    const tooMany = Array.from({ length: CONTRACT_LIMITS.maxWebApps + 1 }, (_, i) => ({ app: `a${i}`, icon: png }));
+    expect(decodeEndpointResult('profiles.appIcons', { icons: tooMany }).ok).toBe(false);
+    expect(HOST_ENDPOINTS['profiles.appIcons'].fallback).toEqual({ icons: [] });
+  });
 });

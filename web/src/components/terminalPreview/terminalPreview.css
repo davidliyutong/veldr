@@ -232,91 +232,11 @@
   color: var(--warn, #e5a93c);
 }
 
+/* The Send to Terminal bar: the chat composer (conversation/Composer.tsx),
+   with its own box and padding. */
 .tp-send-bar {
   flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--line);
-  background: var(--surface, var(--bg));
-}
-
-.tp-send-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-}
-
-.tp-send-input {
-  flex: 1 1 auto;
-  min-height: 32px;
-  max-height: 120px;
-  resize: none;
-  padding: 6px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius, 6px);
   background: var(--bg);
-  color: var(--fg);
-  font: inherit;
-  font-size: var(--fs-sm, 12px);
-  line-height: 1.4;
-}
-
-.tp-send-input:focus {
-  outline: none;
-  border-color: var(--accent);
-}
-
-.tp-send-btn {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--accent);
-  border-radius: var(--radius, 6px);
-  background: var(--accent);
-  color: var(--accent-fg, #fff);
-  font-size: var(--fs-sm, 12px);
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.tp-send-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.tp-send-btn .lucide {
-  width: 13px;
-  height: 13px;
-}
-
-.tp-send-error {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  font-size: var(--fs-xs, 11px);
-  color: var(--danger, #e5534b);
-}
-
-.tp-send-error-action {
-  flex: none;
-  height: 20px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius, 6px);
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-xs, 11px);
-  cursor: pointer;
-}
-
-.tp-send-error-action:hover {
-  border-color: var(--accent);
 }
 
 .tp-handle {

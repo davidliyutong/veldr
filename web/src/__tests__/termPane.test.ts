@@ -72,6 +72,9 @@ import { getPrefs } from '../prefs';
 import { setPrelude } from '../state/preludes';
 import { draggedPathsText, endPathsDrag, startPathsDrag, takesPaths } from '../pathsDrag';
 import type { AttachOptions, StreamHandler } from '../term/connection';
+import { isItem, useMenu } from '../contextMenu';
+import { registerSelectionAction, type SelectionContext } from '../selectionActions';
+import { t } from '../i18n';
 
 // Node's file system, without its types in the browser project; under jsdom
 // the module's URL is no file's, so the library is found from the web UI's
@@ -323,6 +326,36 @@ describe('a terminal’s pane', () => {
       [true, true],
       [false, false],
     ]);
+  });
+
+  // The actions on selected text (selectionActions.ts: the AI assistant's
+  // Explain and Translate) are in the menu of the terminal's text while
+  // something is selected, their result placed at the pointer.
+  it('offers the actions on its selected text in its menu, placed at the pointer', async () => {
+    const runs: Array<[string, SelectionContext]> = [];
+    const off = registerSelectionAction({ id: 'test.translate', label: 'ai.menu.translate', run: (text, at) => runs.push([text, at]) });
+    try {
+      const { p } = pane();
+      await loadEmulator();
+      link.handler!.output(enc(NEW_SHELL + 'echo hello world'));
+      await settle(120);
+      const host = document.body.lastElementChild as HTMLElement;
+      const rightClick = () =>
+        host.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 40, clientY: 8 }));
+      const items = () => (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      rightClick();
+      expect(items().map((i) => i.label)).not.toContain(t('ai.menu.translate'));
+      (p as unknown as { term: Terminal }).term.selectAll();
+      rightClick();
+      items().find((i) => i.label === t('ai.menu.translate'))!.run!();
+      expect(runs).toHaveLength(1);
+      expect(runs[0]![0]).toContain('echo hello world');
+      expect(runs[0]![1].surface).toBe('terminal');
+      expect(runs[0]![1].anchor.rect()).toEqual({ left: 40, top: 8, right: 40, bottom: 8 });
+    } finally {
+      off();
+      useMenu.setState({ menu: undefined });
+    }
   });
 
   describe('with a prelude', () => {

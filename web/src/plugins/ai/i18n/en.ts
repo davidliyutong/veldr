@@ -67,7 +67,7 @@ export const en = {
   'ai.review.cacheCountViewHint': '{n} cached explanations for this file, including earlier versions of its changes.',
   'ai.review.cacheNone': 'No cached explanations for this file',
   'ai.review.cachedAge': 'Cached · {age}',
-  'ai.review.cachedAgeModel': 'Cached · {age} · {model}',
+  'ai.generatedBy': 'Written by {source}',
   'ai.review.cachedAt': 'Cached explanation from {date}; Regenerate writes a new one',
   'ai.review.cacheCleared': 'Cleared {n} cached explanations.',
   'ai.review.batchCached': '{n} cached',

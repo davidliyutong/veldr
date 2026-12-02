@@ -68,7 +68,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'ai.review.cacheCountViewHint': '此文件有 {n} 条缓存的解释（包括其变更的早期版本）。',
   'ai.review.cacheNone': '此文件没有缓存的解释',
   'ai.review.cachedAge': '已缓存 · {age}',
-  'ai.review.cachedAgeModel': '已缓存 · {age} · {model}',
+  'ai.generatedBy': '由 {source} 生成',
   'ai.review.cachedAt': '缓存的解释生成于 {date}；“重新生成”会写入新的解释',
   'ai.review.cacheCleared': '已清除 {n} 条缓存的解释。',
   'ai.review.batchCached': '已缓存 {n} 条',

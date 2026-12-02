@@ -45,7 +45,6 @@ export const en = {
   'agents.preview.errorGeneric': 'Could not read the session transcript right now.',
   'agents.preview.sendLabel': 'Send to terminal',
   'agents.preview.sendPlaceholder': 'Send message to {agent} in terminal…',
-  'agents.preview.sendButton': 'Send',
   'agents.preview.sendBlocked': 'Agent is waiting for confirmation in the terminal — switch to CLI to respond.',
   'agents.preview.sendMenu':
     '{agent} shows a list or dialog in the terminal (such as whether to switch models): Enter would pick its selected option, so nothing was sent. Answer it in the terminal first.',

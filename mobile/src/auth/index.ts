@@ -16,6 +16,7 @@ export {
 } from './cloudClient.ts';
 
 export {
+  CloudPairingStage,
   MAX_QR_PAIRING_TTL_MS,
   QrPairingError,
   buildPairingPopMessage,
@@ -29,3 +30,21 @@ export {
   type QrPairingPayload,
   type WaitForPairingConfirmationOptions,
 } from './pairing.ts';
+
+export {
+  APPROVED_RECONNECT_MS,
+  DEFAULT_DEVICE_NAME,
+  DirectPairingError,
+  DirectPairingErrorCode,
+  DirectPairingStage,
+  MAX_DEVICE_NAME,
+  PairingInputKind,
+  RECONNECT_MAX_DELAY_MS,
+  pairWithOffer,
+  readPairingInput,
+  trustedWssUrls,
+  type ConnectWss,
+  type DirectPairingProgress,
+  type PairWithOfferOptions,
+  type PairingInput,
+} from './directPairing.ts';

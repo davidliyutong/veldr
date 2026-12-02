@@ -32,6 +32,7 @@ import {
   type ViewRect,
   type VscodeOpenArgs,
   type VscodeViewFocus,
+  type WebAppIconUpdate,
 } from '../host';
 import { FakeHub, settle } from './fakeTerms';
 
@@ -119,6 +120,8 @@ export interface FakeDesktopHost {
   browserReparents: Array<{ viewId: string; target: unknown }>;
   profileDeletes: string[];
   profileSyncs: number;
+  /** Detected Web App icons the fake main process holds (app id -> data URL). */
+  appIcons: Map<string, string>;
   vscodeOpens: VscodeOpenArgs[];
   vscodePlaces: Array<{ viewId: string; rect: ViewRect | null }>;
   vscodeDestroys: string[];
@@ -133,6 +136,7 @@ export interface FakeDesktopHost {
   emitViewFocus(ev: BrowserViewFocus): void;
   emitShortcut(ev: BrowserShortcutEvent): void;
   emitVscodeFocus(ev: VscodeViewFocus): void;
+  emitAppIcon(ev: WebAppIconUpdate): void;
   install(): void;
   uninstall(): void;
 }
@@ -146,6 +150,7 @@ export function createFakeDesktopHost(): FakeDesktopHost {
   const viewFocusListeners = new Set<(ev: BrowserViewFocus) => void>();
   const shortcutListeners = new Set<(ev: BrowserShortcutEvent) => void>();
   const vscodeFocusListeners = new Set<(ev: VscodeViewFocus) => void>();
+  const appIconListeners = new Set<(ev: WebAppIconUpdate) => void>();
 
   const base = createDesktopHost();
   const fake: FakeDesktopHost = {
@@ -163,6 +168,7 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     browserReparents: [],
     profileDeletes: [],
     profileSyncs: 0,
+    appIcons: new Map<string, string>(),
     vscodeOpens: [],
     vscodePlaces: [],
     vscodeDestroys: [],
@@ -189,6 +195,10 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     },
     emitVscodeFocus(ev) {
       for (const fn of vscodeFocusListeners) fn(ev);
+    },
+    emitAppIcon(ev) {
+      fake.appIcons.set(ev.app, ev.icon);
+      for (const fn of appIconListeners) fn(ev);
     },
     ports: null as unknown as HostPorts,
     install() {
@@ -291,6 +301,13 @@ export function createFakeDesktopHost(): FakeDesktopHost {
       async syncProfiles() {
         fake.profileSyncs++;
         return { ok: true, profiles: [] };
+      },
+      async appIcons() {
+        return { icons: [...fake.appIcons.entries()].map(([app, icon]) => ({ app, icon })) };
+      },
+      onAppIcon(fn) {
+        appIconListeners.add(fn);
+        return () => appIconListeners.delete(fn);
       },
     },
     vscode: {

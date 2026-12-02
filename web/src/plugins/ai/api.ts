@@ -185,7 +185,11 @@ export interface ReviewItemResult {
   reason?: string;
   /** What the provider said about an `error` item's failure. */
   detail?: string;
-  /** The model that wrote the explanation. */
+  /** The registry entry that wrote the explanation (the response's
+   * provider, set by aiApi.runReview on items with a summary). */
+  provider?: string;
+  /** The model that wrote the explanation: the one the provider reported,
+   * else the one the purpose names. */
   model?: string;
   /** When a cached explanation was written (ms since the epoch). */
   createdAt?: number;
@@ -208,9 +212,26 @@ export function defaultTargetLanguage(uiLocale: string, settingValue?: string): 
 }
 
 /** An entry's name in the registry, else its id. */
-function entryName(id: string): string {
+export function entryName(id: string): string {
   const p = useProviders.getState().providers.find((x) => x.id === id);
   return p ? nameOf(p) : id;
+}
+
+/** Between the entry's name and the model in sourceLabel. */
+const SOURCE_SEPARATOR = ' · ';
+
+/** Which entry and model wrote a result, as people read it ("OpenAI ·
+ * gpt-4.1-mini"): the entry's name, and the model when it is known (an
+ * agent on its own default model may name none). '' when neither is. */
+export function sourceLabel(provider: string | undefined, model: string | undefined): string {
+  return [provider ? entryName(provider) : '', model ?? ''].filter(Boolean).join(SOURCE_SEPARATOR);
+}
+
+/** The items of a review response, each explanation with the entry that
+ * wrote it (every item of one response comes from its provider: the
+ * cache's key holds the entry). */
+function withProvider(res: ReviewRunResponse): ReviewRunResponse {
+  return { ...res, items: res.items.map((i) => (i.summary && !i.provider ? { ...i, provider: res.provider } : i)) };
 }
 
 /** A failure as the user reads it: the assistant's text for the code (else
@@ -326,7 +347,8 @@ export const aiApi = {
       files: ReviewFileInput[];
     },
     signal?: AbortSignal,
-  ): Promise<ReviewRunResponse> => answer<ReviewRunResponse>(await request(RUN_URL, postInit({ task: 'review', ...params }, signal)), fail),
+  ): Promise<ReviewRunResponse> =>
+    withProvider(await answer<ReviewRunResponse>(await request(RUN_URL, postInit({ task: 'review', ...params }, signal)), fail)),
 
   models: async (signal?: AbortSignal): Promise<{ models: ModelStatusView[] }> =>
     answer<{ models: ModelStatusView[] }>(await request(`${BASE}/models`, { signal }), fail),

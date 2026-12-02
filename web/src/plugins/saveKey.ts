@@ -1,4 +1,5 @@
-// The save chord of the editor panes (the file explorer's and the Git diff's).
+// The save chord of the editor panes (the file explorer's, the Git diff's
+// and the whiteboard's).
 //
 // Monaco's addCommand registers a keybinding in a service all editors share,
 // where the editor created last wins for every one of them, so each editor
@@ -8,10 +9,11 @@
 
 import { isMac } from '../keys';
 
-/** The save chord as the DOM reports it: Cmd+S on macOS, Ctrl+S elsewhere. */
-export function isSaveChord(ev: KeyboardEvent, mac = isMac): boolean {
+/** The save chord as the DOM reports it: Cmd+S on macOS, Ctrl+S elsewhere;
+ * with `orSaveAs`, also with Shift (Save As). */
+export function isSaveChord(ev: KeyboardEvent, mac = isMac, orSaveAs = false): boolean {
   const mod = mac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
-  return mod && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 's';
+  return mod && !ev.altKey && (orSaveAs || !ev.shiftKey) && ev.key.toLowerCase() === 's';
 }
 
 /**
@@ -39,6 +41,17 @@ export function saveHandlers(save: () => Promise<unknown> | void) {
       e.preventDefault();
       e.stopPropagation();
       if (!e.browserEvent.repeat) void run();
+    },
+    /** For onKeyDownCapture around content that takes the chord for a save
+     * of its own (Excalidraw's to a file, with Shift too, and the browser's
+     * Save Page in its text editor): the pane's save instead, before the
+     * content sees the key. */
+    capture(ev: { nativeEvent: KeyboardEvent; preventDefault(): void; stopPropagation(): void }) {
+      const k = ev.nativeEvent;
+      if (!isSaveChord(k, isMac, true)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!k.repeat) void run();
     },
     /** For the pane's root element: keys Monaco did not take. */
     root(ev: { nativeEvent: KeyboardEvent; defaultPrevented: boolean; target: EventTarget; preventDefault(): void }) {

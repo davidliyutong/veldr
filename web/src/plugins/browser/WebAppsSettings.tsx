@@ -3,12 +3,15 @@
 // delete-profile flow (confirm -> reassign Apps -> deletePartition -> show
 // deleted state on affected open tabs).
 
-import { useEffect, useState } from 'react';
-import { Globe, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ExternalLink, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { CorePageProps } from '../../components/settings/pages';
+import { confirmDialog } from '../../dialog';
 import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
+import { AppIcon, iconFromFile, WEB_APP_ICON_FILE_TYPES, WEB_APP_LUCIDE_ICONS } from './appIcons';
 import {
+  DEFAULT_WEB_APP_USER_AGENT,
   deleteProfileWithFlow,
   loadWebApps,
   makeWebAppId,
@@ -16,14 +19,19 @@ import {
   MAX_WEB_PROFILES,
   openWebApp,
   PROFILE_COLORS,
+  profileUserAgent,
   resolveProfile,
   saveWebApps,
   useWebApps,
   validateWebAppName,
   validateWebAppUrl,
+  WEB_APP_USER_AGENTS,
   WEBAPPS_COLOR_RE,
   WEBAPPS_VERSION,
+  withAppSaved,
   type WebApp,
+  type WebAppIcon,
+  type WebAppUserAgent,
   type WebProfile,
 } from './webApps';
 import './browser.css';
@@ -39,6 +47,86 @@ interface AppDraft {
   name: string;
   url: string;
   profile: string;
+  userAgent: WebAppUserAgent;
+  /** Undefined: detected from the site (`auto`). */
+  icon?: WebAppIcon;
+}
+
+const USER_AGENT_LABELS = {
+  standard: 'browser.webApps.userAgentStandard',
+  embedded: 'browser.webApps.userAgentEmbedded',
+} as const satisfies Record<WebAppUserAgent, string>;
+
+type IconChoice = 'auto' | WebAppIcon['kind'];
+
+/** The draft's icon editor: detected, a curated symbol, or a picked image. */
+function IconField({ draft, setDraft, onError }: { draft: AppDraft; setDraft: (d: AppDraft) => void; onError: (msg: string) => void }) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const choice: IconChoice = draft.icon?.kind ?? 'auto';
+  const preview: WebApp = { id: draft.editingId ?? '', name: draft.name, url: draft.url, ...(draft.icon ? { icon: draft.icon } : {}) };
+  const choose = (next: IconChoice) => {
+    if (next === 'auto') setDraft({ ...draft, icon: undefined });
+    else if (next === 'lucide')
+      setDraft({ ...draft, icon: { kind: 'lucide', name: draft.icon?.kind === 'lucide' ? draft.icon.name : 'globe' } });
+    else fileRef.current?.click();
+  };
+  const picked = async (file: File | undefined) => {
+    if (!file) return;
+    const res = await iconFromFile(file);
+    if ('error' in res) onError(t(res.error === 'tooLarge' ? 'browser.webApps.iconTooLarge' : 'browser.webApps.iconBadType'));
+    else setDraft({ ...draft, icon: { kind: 'image', data: res.data } });
+  };
+  return (
+    <div className="webapps-field" data-testid="webapps-icon-field">
+      <span>{t('browser.webApps.appIcon')}</span>
+      <div className="webapps-icon-choice">
+        <span className="webapps-icon-preview" aria-hidden>
+          <AppIcon app={preview} className="webapps-item-icon" />
+        </span>
+        <select value={choice} aria-label={t('browser.webApps.appIcon')} onChange={(e) => choose(e.target.value as IconChoice)}>
+          <option value="auto">{t('browser.webApps.iconAuto')}</option>
+          <option value="lucide">{t('browser.webApps.iconLucide')}</option>
+          <option value="image">{t('browser.webApps.iconImage')}</option>
+        </select>
+        {choice === 'image' && (
+          <button type="button" className="sm" onClick={() => fileRef.current?.click()}>
+            {t('browser.webApps.iconUpload')}
+          </button>
+        )}
+        <input
+          ref={fileRef}
+          type="file"
+          hidden
+          accept={WEB_APP_ICON_FILE_TYPES.join(',')}
+          data-testid="webapps-icon-file"
+          onChange={(e) => {
+            void picked(e.target.files?.[0]);
+            e.target.value = '';
+          }}
+        />
+      </div>
+      {choice === 'image' && <span className="muted webapps-hint">{t('browser.webApps.iconImageHint')}</span>}
+      {draft.icon?.kind === 'lucide' && (
+        <div className="webapps-icon-grid" role="listbox" aria-label={t('browser.webApps.iconLucide')}>
+          {Object.entries(WEB_APP_LUCIDE_ICONS).map(([name, Icon]) => (
+            <button
+              key={name}
+              type="button"
+              role="option"
+              aria-selected={draft.icon?.kind === 'lucide' && draft.icon.name === name}
+              className={`icon sm ${draft.icon?.kind === 'lucide' && draft.icon.name === name ? 'selected' : ''}`}
+              title={name}
+              aria-label={name}
+              data-testid={`webapps-icon-${name}`}
+              onClick={() => setDraft({ ...draft, icon: { kind: 'lucide', name } })}
+            >
+              <Icon />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function WebAppsSettings({ viewOnly }: CorePageProps) {
@@ -128,11 +216,17 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
       return;
     }
     const profile = appDraft.profile || undefined;
+    const fields = {
+      name,
+      url,
+      ...(profile ? { profile } : {}),
+      ...(profile && appDraft.userAgent !== DEFAULT_WEB_APP_USER_AGENT ? { userAgent: appDraft.userAgent as 'embedded' } : {}),
+      ...(appDraft.icon ? { icon: appDraft.icon } : {}),
+    };
     let nextApps: WebApp[];
     if (appDraft.editingId) {
-      nextApps = apps.map((a) =>
-        a.id === appDraft.editingId ? (profile ? { id: a.id, name, url, profile } : { id: a.id, name, url }) : a,
-      );
+      // The other apps of its profile take its user agent: a profile has one.
+      nextApps = withAppSaved(apps, { id: appDraft.editingId, ...fields });
     } else {
       if (apps.length >= MAX_WEB_APPS) {
         setError(t('browser.webApps.limitReached', { max: MAX_WEB_APPS }));
@@ -143,15 +237,25 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
         name,
         apps.map((a) => a.id),
       );
-      nextApps = [...apps, profile ? { id, name, url, profile } : { id, name, url }];
+      nextApps = withAppSaved(apps, { id, ...fields });
     }
     if (await persist(nextApps, profiles)) setAppDraft(undefined);
   };
 
-  const removeApp = async (appId: string) => {
+  // Asked first, as the sidebar's Remove does.
+  const removeApp = async (app: WebApp) => {
+    const ok = await confirmDialog({
+      title: t('browser.webApps.removeConfirmTitle'),
+      message: t('browser.webApps.removeConfirm', { name: app.name }),
+      confirm: t('browser.webApps.remove'),
+      danger: true,
+    });
+    if (!ok) return;
+    // The catalog as it is once answered: it may have changed meanwhile.
+    const latest = useWebApps.getState();
     await persist(
-      apps.filter((a) => a.id !== appId),
-      profiles,
+      latest.apps.filter((a) => a.id !== app.id),
+      latest.profiles,
     );
   };
 
@@ -294,7 +398,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
               className="sm"
               disabled={saving || apps.length >= MAX_WEB_APPS}
               data-testid="webapps-add-app"
-              onClick={() => setAppDraft({ name: '', url: '', profile: '' })}
+              onClick={() => setAppDraft({ name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT })}
             >
               <Plus /> {t('browser.webApps.addApp')}
             </button>
@@ -309,11 +413,13 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
               const profile = resolveProfile(app.profile, profiles);
               return (
                 <div key={app.id} className="webapps-row" data-testid={`webapps-app-row-${app.id}`}>
-                  <span
-                    className={`browser-profile-dot ${profile ? '' : 'is-default'}`}
-                    style={profile ? { backgroundColor: profile.color } : undefined}
-                    aria-hidden
-                  />
+                  <span className="webapps-item-mark" aria-hidden>
+                    <AppIcon app={app} className="webapps-item-icon" />
+                    <span
+                      className={`browser-profile-dot webapps-item-profile ${profile ? '' : 'is-default'}`}
+                      style={profile ? { backgroundColor: profile.color } : undefined}
+                    />
+                  </span>
                   <div className="webapps-row-main">
                     <div className="webapps-row-title">{app.name}</div>
                     <div className="muted webapps-row-sub ellipsis">
@@ -328,7 +434,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                       aria-label={t('browser.webApps.openApp')}
                       onClick={() => void openWebApp(app)}
                     >
-                      <Globe />
+                      <ExternalLink />
                     </button>
                     {!viewOnly && (
                       <>
@@ -338,7 +444,16 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                           title={t('browser.webApps.editApp')}
                           aria-label={t('browser.webApps.editApp')}
                           disabled={saving}
-                          onClick={() => setAppDraft({ editingId: app.id, name: app.name, url: app.url, profile: app.profile ?? '' })}
+                          onClick={() =>
+                            setAppDraft({
+                              editingId: app.id,
+                              name: app.name,
+                              url: app.url,
+                              profile: app.profile ?? '',
+                              userAgent: app.userAgent ?? DEFAULT_WEB_APP_USER_AGENT,
+                              ...(app.icon ? { icon: app.icon } : {}),
+                            })
+                          }
                         >
                           <Pencil />
                         </button>
@@ -349,7 +464,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                           aria-label={t('browser.webApps.remove')}
                           data-testid={`webapps-delete-app-${app.id}`}
                           disabled={saving}
-                          onClick={() => void removeApp(app.id)}
+                          onClick={() => void removeApp(app)}
                         >
                           <Trash2 />
                         </button>
@@ -387,7 +502,17 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
             </label>
             <label className="webapps-field">
               <span>{t('browser.webApps.appProfile')}</span>
-              <select value={appDraft.profile} onChange={(e) => setAppDraft({ ...appDraft, profile: e.target.value })}>
+              <select
+                value={appDraft.profile}
+                onChange={(e) =>
+                  // An app joining a profile takes the user agent its other apps have.
+                  setAppDraft({
+                    ...appDraft,
+                    profile: e.target.value,
+                    userAgent: profileUserAgent(e.target.value || undefined, apps, appDraft.editingId),
+                  })
+                }
+              >
                 <option value="">{t('browser.profile.default')}</option>
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -396,6 +521,32 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                 ))}
               </select>
             </label>
+            <label className="webapps-field">
+              <span>{t('browser.webApps.appUserAgent')}</span>
+              <select
+                value={appDraft.profile ? appDraft.userAgent : DEFAULT_WEB_APP_USER_AGENT}
+                disabled={!appDraft.profile}
+                data-testid="webapps-user-agent"
+                onChange={(e) => setAppDraft({ ...appDraft, userAgent: e.target.value as WebAppUserAgent })}
+              >
+                {WEB_APP_USER_AGENTS.map((ua) => (
+                  <option key={ua} value={ua}>
+                    {t(USER_AGENT_LABELS[ua])}
+                  </option>
+                ))}
+              </select>
+              <span className="muted webapps-hint">
+                {appDraft.profile
+                  ? (() => {
+                      const shared = apps.filter((a) => a.profile === appDraft.profile && a.id !== appDraft.editingId).map((a) => a.name);
+                      return shared.length
+                        ? t('browser.webApps.userAgentShared', { apps: shared.join(', ') })
+                        : t('browser.webApps.userAgentHint');
+                    })()
+                  : t('browser.webApps.userAgentDefaultHint')}
+              </span>
+            </label>
+            <IconField draft={appDraft} setDraft={setAppDraft} onError={setError} />
             <div className="webapps-form-actions">
               <button type="submit" className="primary sm" disabled={saving}>
                 {t('browser.webApps.save')}

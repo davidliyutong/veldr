@@ -15,11 +15,13 @@ import { ArrowDown, MessagesSquare } from 'lucide-react';
 import { t } from '../i18n';
 import { selectScope } from '../selectionScope';
 import type { MarkdownBase } from '../markdown/links';
+import { transcriptContextMenu } from './transcriptMenu';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
 import { Composer, type ComposerHandle } from './Composer';
 import { spokenText } from './format';
 import { ItemView } from './items';
 import { agentKind, chatAdapter } from './kinds';
+import { Minimap } from './Minimap';
 import {
   blockingWaitingItems,
   blocksText,
@@ -58,6 +60,9 @@ const EMPTY_QUEUED: readonly QueuedMessage[] = [];
 export interface ConversationHandle {
   /** Focuses the composer, or the list when there is none. */
   focus(): void;
+  /** Goes to the end of the conversation and holds there, as Jump to
+   * Latest does (the terminal preview's after it sent a message). */
+  scrollToEnd(): void;
 }
 
 export interface ConversationProps extends ConversationExtras {
@@ -77,6 +82,9 @@ export interface ConversationProps extends ConversationExtras {
   hideComposer?: boolean;
   /** Render images as clean placeholder blocks instead of inline data URLs. */
   imagePlaceholderOnly?: boolean;
+  /** Draw the messages' minimap at the list's left (Minimap.tsx; the
+   * setting chat.minimap). */
+  minimap?: boolean;
   /** The chat's machine allows full access (its setting
    * chat.allowFullAccess; allowed when absent, the host deciding): without
    * it the configuration values that give it are shown unavailable. */
@@ -174,6 +182,9 @@ export const SHOWN_ITEMS = 300;
 
 /** How close to the end (CSS pixels) the list counts as at its end. */
 const END_SLACK = 24;
+
+/** The room (CSS pixels) above an item the minimap shows at the list's top. */
+const REVEAL_TOP_MARGIN = 12;
 
 /** The most of the agent's last message read out. */
 const SPOKEN = 2000;
@@ -334,6 +345,7 @@ export function Conversation({
   viewOnly: viewOnlyProp,
   hideComposer = false,
   imagePlaceholderOnly = false,
+  minimap = false,
   allowFull = true,
   onOpenFile,
   onOpenChat,
@@ -365,6 +377,9 @@ export function Conversation({
   const anchor = useRef<number | undefined>(undefined);
   /** An item to show and focus once it is drawn. */
   const reveal = useRef<string | undefined>(undefined);
+  /** Whether that item goes to the list's top and the keyboard stays where
+   * it is (the minimap's), rather than to its middle with the keyboard. */
+  const revealAtTop = useRef(false);
   const [away, setAway] = useState(() => (initialSaved ? !initialSaved.atEnd : false));
   /** The list's scrollTop at its last scroll event, to tell a move up. */
   const lastTop = useRef<number | undefined>(undefined);
@@ -706,12 +721,6 @@ export function Conversation({
     [deliveredIdsKey],
   );
 
-  useImperativeHandle(
-    ref,
-    () => ({ focus: () => (inputRef.current && !inputRef.current.disabled ? inputRef.current : scrollRef.current)?.focus() }),
-    [],
-  );
-
   const toEnd = useCallback(() => {
     clearRestore();
     leftByUser.current = false;
@@ -728,6 +737,15 @@ export function Conversation({
       recordScroll(el, true, true);
     }
   }, [clearRestore, recordScroll]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => (inputRef.current && !inputRef.current.disabled ? inputRef.current : scrollRef.current)?.focus(),
+      scrollToEnd: toEnd,
+    }),
+    [toEnd],
+  );
 
   const loadEarlier = useCallback(() => {
     const from = latestSource.current;
@@ -868,14 +886,26 @@ export function Conversation({
     const targetItem = findItemEl(list, id);
     if (!targetItem) return;
     reveal.current = undefined;
+    if (revealAtTop.current) {
+      revealAtTop.current = false;
+      const el = scrollRef.current;
+      if (el)
+        el.scrollTop = Math.max(
+          0,
+          el.scrollTop + targetItem.getBoundingClientRect().top - el.getBoundingClientRect().top - REVEAL_TOP_MARGIN,
+        );
+      return;
+    }
     targetItem.scrollIntoView?.({ block: 'center' });
     const target = targetItem.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled)') ?? targetItem;
     target.focus();
   }, []);
 
-  /** Shows and focuses an item in the timeline, mounting its virtual window slice if needed. */
+  /** Shows and focuses an item in the timeline, mounting its virtual window
+   * slice if needed; atTop: shows it at the list's top, leaving the keyboard
+   * where it is. */
   const jumpToItem = useCallback(
-    (id: string) => {
+    (id: string, atTop = false) => {
       const items = convRef.current.items;
       const at = items.findIndex((it) => it.id === id);
       if (at >= 0) {
@@ -885,7 +915,7 @@ export function Conversation({
           const el = scrollRef.current;
           const vh = el && el.clientHeight > 0 ? el.clientHeight : viewportHRef.current;
           const next = rangeAroundIndex(curLayout.offsets, items.length, at, vh);
-          const targetTop = Math.max(0, curLayout.offsets[at] - vh / 3);
+          const targetTop = Math.max(0, curLayout.offsets[at] - (atTop ? REVEAL_TOP_MARGIN : vh / 3));
           const nearEnd = !winRef.current.hasLater && next.end === items.length && curLayout.totalHeight - targetTop - vh <= END_SLACK;
           atEnd.current = nearEnd;
           setAway(!nearEnd);
@@ -894,10 +924,12 @@ export function Conversation({
         }
       }
       reveal.current = id;
+      revealAtTop.current = atTop;
       focusReveal();
     },
     [getLayout, focusReveal],
   );
+  const showFromMinimap = useCallback((id: string) => jumpToItem(id, true), [jumpToItem]);
 
   // External rewind request from the pane header turn picker: reveal the turn
   // and open its inline rewind confirmation panel.
@@ -1126,6 +1158,7 @@ export function Conversation({
           role="log"
           aria-live="off"
           aria-label={t('conversation.list', { agent })}
+          onContextMenu={transcriptContextMenu}
           tabIndex={0}
           onScroll={onScroll}
           onWheel={onWheel}
@@ -1182,6 +1215,17 @@ export function Conversation({
             )}
           </div>
         </div>
+        {minimap && (
+          <Minimap
+            items={conv.items}
+            layout={layout}
+            scrollRef={scrollRef}
+            agent={agent}
+            earlier={source.loadEarlier && win.hasEarlier && earlier !== 'none' ? earlier : undefined}
+            onLoadEarlier={loadEarlier}
+            onJump={showFromMinimap}
+          />
+        )}
         {(away || win.hasLater) && (
           <button type="button" className="conv-jump" onClick={toEnd}>
             <ArrowDown aria-hidden />
@@ -1227,6 +1271,7 @@ export function Conversation({
           inputRef={inputRef}
           composerRef={composerRef}
           history={prompts}
+          onSend={toEnd}
         />
       )}
     </div>

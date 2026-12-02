@@ -585,7 +585,10 @@ function SettingRow({
   const value = machine ? (own ?? global) : global;
   const locked = !!state?.locked;
   const modified = machine ? own !== undefined : state?.source === 'global';
-  const disabled = viewOnly || locked;
+  // A setting of the hub's administrators (remote.*), wherever it is shown.
+  const isAdmin = useAccess((s) => s.capabilities?.canAdmin === true);
+  const adminOnly = d.admin === true && !isAdmin;
+  const disabled = viewOnly || locked || adminOnly;
   const otherMachines = useStore(
     useShallow((s) =>
       machine
@@ -650,6 +653,11 @@ function SettingRow({
       {locked && (
         <div className="settings-locked small">
           <Lock /> {t('settings.lockedByFlag', { flag: `--${d.flag ?? d.key}` })}
+        </div>
+      )}
+      {adminOnly && !locked && (
+        <div className="settings-locked small" data-admin-only="">
+          <Lock /> {t('settings.adminOnly')}
         </div>
       )}
       {otherMachines.length > 0 && (

@@ -21,7 +21,8 @@ import { LanguagePicker, languagePickerItems } from '../plugins/ai/LanguagePicke
 import { ResultOverlay } from '../plugins/ai/ResultOverlay';
 import { editorSourceHint, useAi } from '../plugins/ai/state';
 import { TranslateLanguageItem } from '../plugins/ai/TranslateLanguageItem';
-import { defaultTargetLanguage } from '../plugins/ai/api';
+import { defaultTargetLanguage, sourceLabel } from '../plugins/ai/api';
+import { useProviders } from '../ai/providers';
 import { containSelections } from '../selectionScope';
 import { useSettings } from '../settings';
 import { locale } from '../i18n';
@@ -186,6 +187,50 @@ describe('result overlay and dictation HUD', () => {
       expect(el.closest('.statusbar')).toBeNull();
     }
     expect(host.querySelector('.ai-result, .ai-dictation')).toBeNull();
+  });
+
+  // Portals pass React events to their React parent, the status bar, whose
+  // right click opens the bar's menu: a right click in a float stays there.
+  it('keep a right click to themselves, never the status bar’s menu', async () => {
+    const barMenu = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    await act(async () => {
+      root.render(createElement('div', { onContextMenu: barMenu }, createElement(ResultOverlay), createElement(DictationHud)));
+    });
+    await act(async () => {
+      useAi.getState().openExplain({ text: 'x' });
+      useDictation.setState({ phase: 'listening', target: { kind: 'chat', id: 'c', label: 'Claude' }, recent: ['hello'] });
+    });
+    for (const sel of ['.ai-result .ai-overlay-body', '.ai-dictation .ai-dictation-live']) {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      document.querySelector(sel)!.dispatchEvent(ev);
+      // The browser's own menu (copy the text) is left alone.
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(barMenu).not.toHaveBeenCalled();
+  });
+
+  it('names the provider by its name in the registry and the model that answered', async () => {
+    useProviders.setState({ providers: [{ id: 'oai', type: 'openai', name: 'Work OpenAI' } as never] });
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        async () =>
+          new Response(JSON.stringify({ task: 'explain', provider: 'oai', model: 'gpt-5-mini', text: 'ok', durationMs: 1 }), {
+            status: 200,
+          }),
+      );
+      await render(ResultOverlay);
+      await act(async () => {
+        useAi.getState().openExplain({ text: 'x' });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(document.querySelector('.ai-result .ai-overlay-foot')!.textContent).toBe('Work OpenAI · gpt-5-mini');
+      // An entry the registry does not list goes by its id.
+      expect(sourceLabel('gone', 'm')).toBe('gone · m');
+      expect(sourceLabel('oai', '')).toBe('Work OpenAI');
+    } finally {
+      useProviders.setState({ providers: [] });
+    }
   });
 
   it('places the card below an anchor it is given, else at the bottom right of the workspace', async () => {

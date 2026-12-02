@@ -9,7 +9,10 @@
 // elements it is given, changes an element in place bumping its version, and
 // it takes a new theme prop into its state. A callback of a new identity on
 // each render of the pane updated the editor, whose onChange set the pane's
-// state again: React error #185.
+// state again: React error #185. Its container's onKeyDown takes Cmd/Ctrl+S
+// for its save to the file it opened (unless UIOptions turn saveToActiveFile
+// off) and Cmd/Ctrl+Shift+S for its Save As to disk, and leaves the chord to
+// the browser (Save Page) in its text editor. Its language follows the UI's.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -31,6 +34,9 @@ const fake = vi.hoisted(() => ({
     | undefined,
   /** Scenes the pane serialized. */
   serialized: 0,
+  /** Excalidraw's own saves the save chord ran: to the opened file, and Save As to disk. */
+  fileSaves: 0,
+  diskSaves: 0,
 }));
 
 vi.mock('@excalidraw/excalidraw/index.css', () => ({}));
@@ -49,6 +55,7 @@ vi.mock('@excalidraw/excalidraw', async () => {
   type Props = Record<string, unknown> & {
     initialData?: { elements?: unknown[]; appState?: Record<string, unknown>; files?: Record<string, unknown> };
     theme?: string;
+    langCode?: string;
     viewModeEnabled?: boolean;
     UIOptions?: { canvasActions?: Record<string, unknown> };
     excalidrawAPI?: (api: unknown) => void;
@@ -117,9 +124,38 @@ vi.mock('@excalidraw/excalidraw', async () => {
       fake.editor = undefined;
     }
 
+    // ActionManager.handleKeyDown's save actions: an action whose name
+    // canvasActions holds runs only when it is on.
+    onKeyDown = (e: {
+      key: string;
+      ctrlKey: boolean;
+      metaKey: boolean;
+      shiftKey: boolean;
+      target: EventTarget;
+      preventDefault(): void;
+    }) => {
+      if (e.key.toLowerCase() !== 's' || !(e.ctrlKey || e.metaKey)) return;
+      if ((e.target as HTMLElement).tagName === 'TEXTAREA') return;
+      if (e.shiftKey) fake.diskSaves += 1;
+      else if (this.props.UIOptions?.canvasActions?.saveToActiveFile !== false) fake.fileSaves += 1;
+      else return;
+      e.preventDefault();
+    };
+
     render() {
       fake.renders += 1;
-      return React.createElement('div', { className: 'fake-excalidraw', 'data-theme': String(this.state.appState.theme) });
+      return React.createElement(
+        'div',
+        {
+          className: 'fake-excalidraw',
+          tabIndex: 0,
+          'data-theme': String(this.state.appState.theme),
+          'data-lang': String(this.props.langCode),
+          onKeyDown: this.onKeyDown,
+        },
+        // Its text editor (a textarea of its own over the canvas).
+        React.createElement('textarea', { className: 'fake-wysiwyg' }),
+      );
     }
   }
 
@@ -154,6 +190,8 @@ vi.mock('@excalidraw/excalidraw', async () => {
 
 import { useSystemDark } from '../appearance';
 import { PluginBoundary } from '../components/PluginBoundary';
+import { setLocale } from '../i18n';
+import { isMac } from '../keys';
 import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
@@ -208,6 +246,8 @@ describe('whiteboard pane over the Excalidraw editor', () => {
     fake.renders = 0;
     fake.changes = 0;
     fake.serialized = 0;
+    fake.fileSaves = 0;
+    fake.diskSaves = 0;
     fake.editor = undefined;
     errors = vi.spyOn(console, 'error');
     useWhiteboards.setState({ boards: {}, order: [], loaded: false, deleted: {}, lastChange: {} });
@@ -223,7 +263,9 @@ describe('whiteboard pane over the Excalidraw editor', () => {
         if (url === '/api/p/whiteboard/boards') return jsonResponse({ boards: [summary(server.board)] });
         if (url !== `/api/p/whiteboard/boards/${server.board.id}`) return jsonResponse({ error: 'not_found' }, 404);
         if (method === 'GET') return jsonResponse(server.board);
-        const body = JSON.parse(String(init?.body)) as { version: number; title: string; data: WhiteboardRecord['data'] };
+        const body = JSON.parse(String(init?.body)) as { version: number; title?: string; data: WhiteboardRecord['data'] };
+        // A scene save carries no title: a rename has a route of its own.
+        expect(body.title).toBeUndefined();
         server.puts.push({ version: body.version, data: body.data });
         if (body.version !== server.board.version) {
           return jsonResponse(
@@ -234,7 +276,6 @@ describe('whiteboard pane over the Excalidraw editor', () => {
         server.board = {
           ...server.board,
           version: body.version + 1,
-          title: body.title,
           data: body.data,
           updatedAt: server.board.updatedAt + 1,
         };
@@ -382,6 +423,19 @@ describe('whiteboard pane over the Excalidraw editor', () => {
     expect(server.puts).toEqual([]);
   });
 
+  it("names Excalidraw's language after the UI's", async () => {
+    try {
+      setLocale('zh-CN');
+      await open();
+      expect(host.querySelector('.fake-excalidraw')?.getAttribute('data-lang')).toBe('zh-CN');
+    } finally {
+      setLocale('en');
+    }
+    await act(async () => root.render(null));
+    await open();
+    expect(host.querySelector('.fake-excalidraw')?.getAttribute('data-lang')).toBe('en');
+  });
+
   it('reloads the latest scene after a conflict into the editor without saving it again', async () => {
     await open();
     // Another client saved meanwhile.
@@ -399,6 +453,78 @@ describe('whiteboard pane over the Excalidraw editor', () => {
 
     await advance(DEBOUNCE * 2);
     expect(server.puts).toHaveLength(1);
+    expect(crashed()).toBeUndefined();
+  });
+
+  /** Presses the save chord (Cmd+S on macOS, Ctrl+S elsewhere) on `target`. */
+  function pressSave(target: Element, o: { shift?: boolean; repeat?: boolean } = {}): KeyboardEvent {
+    const ev = new KeyboardEvent('keydown', {
+      key: o.shift ? 'S' : 's',
+      code: 'KeyS',
+      metaKey: isMac,
+      ctrlKey: !isMac,
+      shiftKey: !!o.shift,
+      repeat: !!o.repeat,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      target.dispatchEvent(ev);
+    });
+    return ev;
+  }
+
+  it('turns Excalidraw’s save to the opened file off', async () => {
+    await open();
+    const editor = host.querySelector('.fake-excalidraw')!;
+    // The other system's modifier, which the wrapper leaves alone and Excalidraw (CtrlOrCmd) takes:
+    // its save to the opened file is off.
+    const ev = new KeyboardEvent('keydown', { key: 's', metaKey: !isMac, ctrlKey: isMac, bubbles: true, cancelable: true });
+    act(() => {
+      editor.dispatchEvent(ev);
+    });
+    expect(fake.fileSaves).toBe(0);
+    expect(ev.defaultPrevented).toBe(false);
+    expect(server.puts).toEqual([]);
+  });
+
+  it('saves to the hub on Cmd/Ctrl+S in the editor, with Shift too and in its text editor, which Excalidraw and the browser never see', async () => {
+    await open();
+    const editor = host.querySelector('.fake-excalidraw')!;
+    act(() => fake.editor!.draw({ id: 'e2', type: 'ellipse' }));
+    expect(saveState()).toBe('dirty');
+
+    // At once, without waiting for the autosave.
+    const ev = pressSave(editor);
+    await act(async () => {});
+    expect(ev.defaultPrevented).toBe(true);
+    expect(server.puts).toHaveLength(1);
+    expect(server.puts[0].data?.elements).toHaveLength(2);
+    expect(saveState()).toBe('saved');
+    expect([fake.fileSaves, fake.diskSaves]).toEqual([0, 0]);
+
+    // Save As (Shift), and the chord in Excalidraw's text editor, where the browser would save the page.
+    act(() => fake.editor!.draw({ id: 'e3', type: 'arrow' }));
+    expect(pressSave(editor, { shift: true }).defaultPrevented).toBe(true);
+    await act(async () => {});
+    act(() => fake.editor!.draw({ id: 'e4', type: 'line' }));
+    expect(pressSave(host.querySelector('.fake-wysiwyg')!).defaultPrevented).toBe(true);
+    await act(async () => {});
+    expect(server.puts.map((p) => p.version)).toEqual([1, 2, 3]);
+    expect([fake.fileSaves, fake.diskSaves]).toEqual([0, 0]);
+
+    // A held key saves once; with nothing to save, the chord saves nothing but still keeps the browser's Save Page away.
+    act(() => fake.editor!.draw({ id: 'e5', type: 'text' }));
+    pressSave(editor);
+    pressSave(editor, { repeat: true });
+    pressSave(editor, { repeat: true });
+    await act(async () => {});
+    expect(server.puts).toHaveLength(4);
+    expect(pressSave(editor).defaultPrevented).toBe(true);
+    await act(async () => {});
+    expect(server.puts).toHaveLength(4);
+    await advance(DEBOUNCE * 2);
+    expect(server.puts).toHaveLength(4);
     expect(crashed()).toBeUndefined();
   });
 });

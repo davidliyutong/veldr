@@ -3,7 +3,8 @@
 // - Placement scaled by window zoom/scale factor (`place(viewId, rect | null)`).
 // - Uniform session policy across `persist:browser` and whitelisted `persist:profile-<id>`
 //   partitions (fullscreen permission only, system DNS/proxy, default cert checks, no preload,
-//   UA stripping with `accounts.google.com` Electron/ preservation).
+//   one User-Agent per session for every page, frame, redirect and request; WebAuthn refused
+//   at once where Electron has no UI for it).
 // - Lifecycle tiers shared via `viewLifecycle.ts`: hidden -> freeze after 2 min -> unload
 //   after 15 min, max 3 unfrozen hidden tabs, App tabs unload only beyond 6 most recently
 //   shown, exemptions for audio / DevTools / active downloads, immediate destroy on close.
@@ -27,7 +28,19 @@ import {
 } from '../../web/src/host/contract';
 import { strokeOf } from '../../web/src/keys';
 import { channels } from './bridge';
-import { allowGuestPermission, browserUserAgent, browserViewPreferences, isGoogleAccountsUrl, popupGate, safeWebUrl } from './policy';
+import {
+  allowGuestPermission,
+  BROWSER_PARTITION,
+  browserUserAgents,
+  browserViewPreferences,
+  DEFAULT_BROWSER_USER_AGENT_MODE,
+  PROFILE_PARTITION_PREFIX,
+  popupGate,
+  safeWebUrl,
+  withWebAuthnDenied,
+  type BrowserUserAgentMode,
+  type BrowserUserAgents,
+} from './policy';
 import {
   freezeWebContents,
   LifecycleScheduler,
@@ -93,10 +106,11 @@ export interface BrowserSessionLike {
   setUserAgent(ua: string): void;
   setPermissionRequestHandler(handler: (contents: unknown, permission: string, callback: (granted: boolean) => void) => void): void;
   setPermissionCheckHandler(handler: (contents: unknown, permission: string) => boolean): void;
-  onBeforeSendHeaders(
+  /** Electron's `webRequest.onHeadersReceived` (documents get WEBAUTHN_DENY_POLICY). */
+  onHeadersReceived?(
     listener: (
-      details: { url: string; requestHeaders: Record<string, string> },
-      callback: (res: { requestHeaders?: Record<string, string> }) => void,
+      details: { resourceType: string; responseHeaders?: Record<string, string[]> },
+      callback: (res: { responseHeaders?: Record<string, string[]> }) => void,
     ) => void,
   ): void;
   onWillDownload(listener: (item: BrowserDownloadItemLike, webContents: BrowserWebContentsLike) => void): void;
@@ -201,6 +215,15 @@ export interface BrowserHostDeps {
   origin: string;
   appName: string;
   appSlug: string;
+  /** The user agents of browser sessions (policy.ts browserUserAgents of
+   * Electron's own; the main process makes the standard one
+   * `app.userAgentFallback`); without it they come from the first session's. */
+  userAgents?: BrowserUserAgents;
+  /** Whether documents get WEBAUTHN_DENY_POLICY (policy.ts blocksWebAuthn). */
+  blockWebAuthn?: boolean;
+  /** A Web App view's page gave a favicon (webAppIcons.ts adopts it when the
+   * app has no detected icon). */
+  onAppFavicon?: (app: string, dataUrl: string) => void;
   profiles: ProfileWhitelist;
   favicons: FaviconCache;
   getWindow(windowId: string): BrowserHostWindowLike | undefined;
@@ -219,6 +242,8 @@ interface BrowserViewEntry {
   readonly profile?: string;
   readonly partition: string;
   readonly isApp: boolean;
+  /** The Web App the view shows. */
+  readonly app?: string;
   openerViewId?: string;
   isPopup: boolean;
   view?: BrowserWebContentsViewLike;
@@ -254,8 +279,10 @@ export class BrowserHost {
   private readonly shortcuts = new Map<string, Set<string>>();
   /** Browser sessions already hardened with uniform policy (idempotent). */
   private readonly configuredSessions = new WeakSet<BrowserSessionLike>();
-  /** Computed default and Google-accounts User-Agents per session (captured before stripping). */
-  private readonly sessionUserAgents = new WeakMap<BrowserSessionLike, { defaultUa: string; googleUa: string }>();
+  /** The user agent mode each configured session has. */
+  private readonly sessionModes = new WeakMap<BrowserSessionLike, BrowserUserAgentMode>();
+  /** The user agents of browser sessions (deps.userAgents, or the first session's). */
+  private userAgents?: BrowserUserAgents;
   /** Partition -> Session instances created during this process (for cleanup/isManagedSession). */
   private readonly sessionsByPartition = new Map<string, BrowserSessionLike>();
   /** Views with an active agent CDP automation operation (exempt from background freeze). */
@@ -279,8 +306,9 @@ export class BrowserHost {
   }
 
   /** Ensures the session for `partition` has the uniform browser policy installed
-   * (fullscreen permission only, UA stripping + `accounts.google.com` exception,
-   * download tracking, no preload, system DNS/proxy & default Chromium certs). */
+   * (fullscreen permission only, the partition's one User-Agent, WebAuthn refused
+   * where Electron has no UI, download tracking, no preload, system DNS/proxy &
+   * default Chromium certs). */
   configureSession(partition: string): BrowserSessionLike {
     const ses = this.deps.getSession(partition);
     this.sessionsByPartition.set(partition, ses);
@@ -292,15 +320,20 @@ export class BrowserHost {
     });
     ses.setPermissionCheckHandler((_contents, permission) => allowGuestPermission(permission));
 
-    const baseUa = ses.getUserAgent();
-    const defaultUa = browserUserAgent(baseUa, this.deps.appName, undefined, this.deps.appSlug);
-    const googleUa = browserUserAgent(baseUa, this.deps.appName, 'https://accounts.google.com/', this.deps.appSlug);
-    this.sessionUserAgents.set(ses, { defaultUa, googleUa });
-    ses.setUserAgent(defaultUa);
-    ses.onBeforeSendHeaders((details, callback) => {
-      const targetUa = isGoogleAccountsUrl(details.url) ? googleUa : defaultUa;
-      callback({ requestHeaders: { ...details.requestHeaders, 'User-Agent': targetUa } });
-    });
+    // One user agent for the session: every view created in it takes it (Electron
+    // copies the session's to each new WebContents), so its pages, frames,
+    // redirects and requests all say the same; nothing is switched per address.
+    const mode = this.partitionMode(partition);
+    this.userAgents ??= this.deps.userAgents ?? browserUserAgents(ses.getUserAgent(), this.deps.appName, this.deps.appSlug);
+    this.sessionModes.set(ses, mode);
+    ses.setUserAgent(this.userAgents[mode]);
+
+    if (this.deps.blockWebAuthn) {
+      ses.onHeadersReceived?.((details, callback) => {
+        if (details.resourceType !== 'mainFrame' && details.resourceType !== 'subFrame') return callback({});
+        callback({ responseHeaders: withWebAuthnDenied(details.responseHeaders) });
+      });
+    }
 
     ses.onWillDownload((item, wc) => {
       const entry = this.byWebContents.get(wc);
@@ -314,6 +347,39 @@ export class BrowserHost {
     });
 
     return ses;
+  }
+
+  /** The user agent mode of a partition: the Default one's is always
+   * DEFAULT_BROWSER_USER_AGENT_MODE, a named profile's what its Web Apps ask for. */
+  private partitionMode(partition: string): BrowserUserAgentMode {
+    if (partition === BROWSER_PARTITION || !partition.startsWith(PROFILE_PARTITION_PREFIX)) return DEFAULT_BROWSER_USER_AGENT_MODE;
+    return this.deps.profiles.userAgentMode(partition.slice(PROFILE_PARTITION_PREFIX.length));
+  }
+
+  /** The user agent of sessions in `mode` (once a session is configured). */
+  userAgentFor(mode: BrowserUserAgentMode): string | undefined {
+    return this.userAgents?.[mode];
+  }
+
+  /** Applies the profiles' user agents after a whitelist sync (a Web App's
+   * option changed): a session whose mode changed gets the new one, and so do
+   * its live views, from their next navigation (a page shown keeps the one it
+   * loaded with for all its requests). Popups keep the app-wide one. */
+  applyUserAgentModes(): void {
+    if (!this.userAgents) return;
+    for (const [partition, ses] of this.sessionsByPartition) {
+      if (!this.configuredSessions.has(ses)) continue;
+      const mode = this.partitionMode(partition);
+      if (this.sessionModes.get(ses) === mode) continue;
+      this.sessionModes.set(ses, mode);
+      const ua = this.userAgents[mode];
+      ses.setUserAgent(ua);
+      for (const entry of this.byViewId.values()) {
+        if (entry.partition !== partition || entry.isPopup) continue;
+        const wc = entry.view?.webContents;
+        if (wc && !wc.isDestroyed()) wc.setUserAgent(ua);
+      }
+    }
   }
 
   /** Destroys all live views in `profileId` and clears its Electron session
@@ -384,6 +450,7 @@ export class BrowserHost {
       profile: part.profile,
       partition: part.partition,
       isApp: opts.isApp === true,
+      ...(opts.isApp === true && opts.app ? { app: opts.app } : {}),
       isPopup: false,
       state: 'lazy',
       visible: false,
@@ -743,36 +810,16 @@ export class BrowserHost {
   private loadEntryUrl(entry: BrowserViewEntry, url: string): void {
     const wc = entry.view?.webContents;
     if (!wc || wc.isDestroyed()) return;
-    this.syncUserAgentForUrl(entry.partition, wc, url);
     void Promise.resolve(wc.loadURL(url)).catch(() => {});
-  }
-
-  private syncUserAgentForUrl(partition: string, wc: BrowserWebContentsLike, url: string): void {
-    const ses = this.sessionsByPartition.get(partition) ?? this.configureSession(partition);
-    const uas = this.sessionUserAgents.get(ses);
-    if (uas) {
-      wc.setUserAgent(isGoogleAccountsUrl(url) ? uas.googleUa : uas.defaultUa);
-      return;
-    }
-    const baseUa = ses.getUserAgent();
-    wc.setUserAgent(browserUserAgent(baseUa, this.deps.appName, url, this.deps.appSlug));
   }
 
   private wireWebContents(entry: BrowserViewEntry, wc: BrowserWebContentsLike): void {
     wc.on('will-navigate', (event, url) => {
-      if (!safeWebUrl(url, this.deps.origin)) {
-        event.preventDefault();
-        return;
-      }
-      this.syncUserAgentForUrl(entry.partition, wc, url);
+      if (!safeWebUrl(url, this.deps.origin)) event.preventDefault();
     });
 
     wc.on('will-redirect', (event, url) => {
-      if (!safeWebUrl(url, this.deps.origin)) {
-        event.preventDefault();
-        return;
-      }
-      this.syncUserAgentForUrl(entry.partition, wc, url);
+      if (!safeWebUrl(url, this.deps.origin)) event.preventDefault();
     });
 
     wc.on('did-start-loading', () => {
@@ -814,6 +861,7 @@ export class BrowserHost {
         .capture(first, (url, signal) => ses.fetch(url, { signal }), this.deps.origin)
         .then((dataUrl) => {
           if (!dataUrl || this.byViewId.get(entry.viewId) !== entry) return;
+          if (entry.app) this.deps.onAppFavicon?.(entry.app, dataUrl);
           if (entry.favicon !== dataUrl) {
             entry.favicon = dataUrl;
             this.pushNavState(entry);
@@ -976,7 +1024,13 @@ export class BrowserHost {
           const adopted = (options as { webContents?: unknown } | undefined)?.webContents;
           const openerWebPreferences = options?.webPreferences;
           const popupView = this.materialize(popupEntry, win, { adoptWebContents: adopted, openerWebPreferences });
-          this.syncUserAgentForUrl(popupEntry.partition, popupView.webContents, url);
+          // A popup's documents have the app-wide user agent (`app.userAgentFallback`,
+          // the standard one): Electron gives a window.open WebContents no session's,
+          // and one set now would reach only its later browser-initiated loads. Its
+          // override is that same one, so it keeps one user agent throughout, which in
+          // the Default partition and every standard profile is its opener's.
+          const fallbackUa = this.userAgentFor(DEFAULT_BROWSER_USER_AGENT_MODE);
+          if (fallbackUa) popupView.webContents.setUserAgent(fallbackUa);
           const openPayload: BrowserPopupOpen = popupEntry.profile
             ? { viewId: popupViewId, openerViewId: entry.viewId, url, profile: popupEntry.profile }
             : { viewId: popupViewId, openerViewId: entry.viewId, url };

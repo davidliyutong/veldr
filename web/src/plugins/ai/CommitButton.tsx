@@ -2,13 +2,14 @@
 // Disabled when nothing is staged. Tracks a snapshot of (machine, repo,
 // stagedFingerprint, draft, amend) while generating; if any changed mid-flight,
 // presents the result in a separate copy/replace card instead of overwriting
-// the user's draft.
+// the user's draft. Which provider and model wrote the last message is in
+// the button's tooltip and the card's head.
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Sparkles, Square, X } from 'lucide-react';
 import { locale, t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
 import type { GitCommitActionProps } from '../git/aiHooks';
-import { aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings } from './api';
+import { aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel } from './api';
 import { useAi } from './state';
 
 interface Snapshot {
@@ -27,6 +28,8 @@ export function CommitButton(props: GitCommitActionProps) {
   const [staleResult, setStaleResult] = useState<string>();
   const [truncated, setTruncated] = useState(false);
   const [copied, setCopied] = useState(false);
+  /** Which provider and model wrote the last message ("OpenAI · gpt-4.1-mini"). */
+  const [source, setSource] = useState('');
 
   const abortRef = useRef<AbortController | undefined>(undefined);
   const latestRef = useRef<Snapshot>({ machine, repo, stagedFingerprint, draft, amend });
@@ -47,6 +50,7 @@ export function CommitButton(props: GitCommitActionProps) {
     setError(undefined);
     setStaleResult(undefined);
     setTruncated(false);
+    setSource('');
   }, [machine, repo]);
 
   const ready = commitTask?.ready ?? false;
@@ -60,6 +64,8 @@ export function CommitButton(props: GitCommitActionProps) {
       : stagedCount === 0
         ? t('ai.commit.nothingStaged')
         : t('ai.commit.generate');
+  // The tooltip adds which provider and model wrote the last message.
+  const tooltip = source && !loading ? `${title}\n${t('ai.generatedBy', { source })}` : title;
 
   const trigger = async () => {
     if (loading) {
@@ -89,6 +95,7 @@ export function CommitButton(props: GitCommitActionProps) {
         cur.draft === snap.draft &&
         cur.amend === snap.amend;
       setTruncated(Boolean(res.truncated));
+      setSource(sourceLabel(res.provider, res.model));
       if (unchanged) {
         onApplyDraft(res.text);
       } else {
@@ -119,7 +126,7 @@ export function CommitButton(props: GitCommitActionProps) {
         type="button"
         className={`btn ai-commit-btn${loading ? ' is-loading' : ''}`}
         disabled={disabled && !loading}
-        title={title}
+        title={tooltip}
         aria-label={title}
         onClick={() => void trigger()}
       >
@@ -150,6 +157,11 @@ export function CommitButton(props: GitCommitActionProps) {
           <div className="ai-commit-stale-head small">
             <span>{t('ai.commit.staleNotice')}</span>
             <span className="spacer" />
+            {source && (
+              <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source })}>
+                {source}
+              </span>
+            )}
             <button type="button" className="btn sm" onClick={copyStale}>
               {copied ? <Check size={12} /> : <Copy size={12} />} {t(copied ? 'ai.copied' : 'ai.copy')}
             </button>

@@ -39,7 +39,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'agents.preview.errorGeneric': '当前无法读取此会话记录。',
   'agents.preview.sendLabel': '发送到终端',
   'agents.preview.sendPlaceholder': '向终端中的 {agent} 发送消息…',
-  'agents.preview.sendButton': '发送',
   'agents.preview.sendBlocked': '智能体正在终端中等待确认，请切回终端视图处理。',
   'agents.preview.sendMenu':
     '{agent} 在终端中显示了一个列表或对话框（例如是否切换模型）：此时按回车会选中当前选项，因此没有发送。请先在终端中处理它。',

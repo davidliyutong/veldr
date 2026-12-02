@@ -19,7 +19,7 @@ import type { PluginView } from '../../term/layout';
 import type { PaneViewProps } from '../api';
 import { useRepoBranch, useReposOf } from '../git/state';
 import { pluginOn, usePluginList } from '../registry';
-import { compactOptionsEnabled, failureText, fullAccessAllowed, rememberModel } from './api';
+import { compactOptionsEnabled, failureText, fullAccessAllowed, minimapEnabled, rememberModel } from './api';
 import { stateLabel, useChatKind } from './ChatHeader';
 import { agentName, brandKindIcon, forkChat, openChat, useChatUi } from './ops';
 import { useChatSource } from './source';
@@ -51,6 +51,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const viewOnly = useStore((s) => s.viewOnly);
   const allowFull = useSettings((s) => fullAccessAllowed(s.values, m));
   const compactOptions = useSettings((s) => compactOptionsEnabled(s.values));
+  const minimap = useSettings((s) => minimapEnabled(s.values));
   const visibleModels = useProviders((s) => (kind ? s.providers.find((p) => p.id === kind)?.visibleModels : undefined));
   const rewindReq = useChatUi((s) => (s.rewind?.pane === `${m}\n${view.id}` ? s.rewind : undefined));
   const rewindRequest = useMemo(() => (rewindReq ? { seq: rewindReq.seq, nonce: rewindReq.nonce } : undefined), [rewindReq]);
@@ -157,6 +158,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             viewOnly={viewOnly}
             allowFull={allowFull}
             compactOptions={compactOptions}
+            minimap={minimap}
             agentIcon={agentIcon}
             modelPicker={modelPicker}
             onFork={viewOnly ? undefined : onFork}

@@ -136,6 +136,12 @@ const MIGRATIONS: readonly string[] = [
   // The caller a session is bound to (CollabPrincipal); sessions of before
   // are bound to none, so no caller can use them until registered again.
   `ALTER TABLE collab_sessions ADD COLUMN principal TEXT NOT NULL DEFAULT '';`,
+  // The principal that started a session's chain (sessionOrigin): the
+  // registering caller of a session registered over HTTP, its spawner's
+  // origin for one start_agent spawned; spawned sessions of before have
+  // none, so they reach no owner's browser.
+  `ALTER TABLE collab_sessions ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+   UPDATE collab_sessions SET origin = principal WHERE principal NOT LIKE 'node:%';`,
 ];
 
 function openMemoryDB(): DB {
@@ -201,6 +207,7 @@ interface SessionRow {
   created_at: number;
   updated_at: number;
   principal: string;
+  origin: string;
 }
 
 interface ObjectRow {
@@ -433,6 +440,9 @@ export class CollabStore {
     sessionId?: string;
     /** Who may call tools as the session (CollabPrincipal). */
     principal: string;
+    /** The principal that started the session's chain (sessionOrigin);
+     * principal by default. */
+    origin?: string;
     nodeId: string;
     workspaceId: string;
     agentKind: string;
@@ -460,8 +470,8 @@ export class CollabStore {
     const res = db.run(
       `INSERT INTO collab_sessions (
         session_id, hub_id, node_id, workspace_id, agent_kind, cwd, status,
-        permissions_json, effective_permissions_json, wake_enabled, chain_id, chain_depth, created_at, updated_at, principal
-      ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?)
+        permissions_json, effective_permissions_json, wake_enabled, chain_id, chain_depth, created_at, updated_at, principal, origin
+      ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (session_id) DO UPDATE SET
         cwd = excluded.cwd,
         status = 'idle',
@@ -483,6 +493,7 @@ export class CollabStore {
       now,
       now,
       input.principal,
+      input.origin ?? input.principal,
     );
     if (Number(res.changes) === 0) throw new Fail('session_exists', 409, 'the session id belongs to another caller');
     return this.getSession(sessionId)!;
@@ -497,6 +508,15 @@ export class CollabStore {
       sessionId,
       this.hubId(),
     )?.principal;
+  }
+
+  /** The principal that started a session's chain: the caller that
+   * registered it, or for a session start_agent spawned its spawner's
+   * origin; "" for none (spawned before origins were kept). */
+  sessionOrigin(sessionId: string): string | undefined {
+    const db = this.open();
+    return db.get<{ origin: string }>('SELECT origin FROM collab_sessions WHERE session_id = ? AND hub_id = ?', sessionId, this.hubId())
+      ?.origin;
   }
 
   getSession(sessionId: string): CollabSession | undefined {

@@ -8,9 +8,9 @@ On Linux and macOS the hub's executable is the machine build of its own platform
 
 | Command | Description |
 | --- | --- |
-| `veldr [serve] [flags]` | Run the headless hub (default command). On Linux and macOS listens only on `<run>/client.sock` (mode `0600`) for Noise IK hublink sessions and local `pair`/`devices` commands — never binds a TCP port by default ([46](features/46-remote-mode.md)). |
+| `veldr [serve] [flags]` | Run the headless hub (default command). On Linux and macOS listens only on `<run>/client.sock` (mode `0600`) for Noise IK hublink sessions and local `pair`/`devices` commands — never binds a TCP port until an administrator publishes the WSS endpoint (`remote.wss.listen` or `--wss-listen`, [46](features/46-remote-mode.md#publishing-a-hub-both-hosts)). |
 | `veldr dial [--instance NAME]` | Pipe stdin/stdout to this account's running hub over `<run>/client.sock`, sending `DIAL_RELAY_MAGIC` first so the connection can only establish a Noise IK hublink session and never gains `socket-owner` privileges; safe for OpenSSH `authorized_keys` `command="veldr dial --instance NAME",restrict`. Exit 0: clean close; 1: error; 2: bad arguments; 3: hub not running (`hub_not_running`); 4: unsupported platform (Windows). Linux and macOS. |
-| `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--user USER] [--device-class desktop\|mobile]]` | Register a paired device's X25519 public key via `<run>/client.sock` (`socket-owner`, flags or JSON on stdin), printing `{hubId, pubkey, device}` as JSON; defaults to user `owner` (also restoring `owner` as an enabled admin for owner recovery) and `device_class: "desktop"`. Same exit codes as `dial` (`0/1/2/3/4`). Linux and macOS. |
+| `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--user USER] [--device-class desktop\|mobile]]` | Register a paired device's X25519 public key via `<run>/client.sock` (`socket-owner`, flags or JSON on stdin), printing `{hubId, pubkey, device}` as JSON; defaults to user `owner` (also restoring `owner` as an enabled admin for owner recovery) and `device_class: "desktop"`. Same exit codes as `dial` (`0/1/2/3/4`). Linux and macOS. Phones pair by code instead ([46](features/46-remote-mode.md#pairing-codes)). |
 | `veldr devices [--instance NAME] [list \| revoke ID] [--json]` | List paired devices or revoke and immediately disconnect a paired device via `<run>/client.sock` (`socket-owner`). Same exit codes as `dial` (`0/1/2/3/4`). Linux and macOS. |
 | `veldr open [-g \| --goto] [--] PATH[:LINE[:COL]]...` | In a terminal the product started: shows each file in an editor to keep, and each folder in the file explorer, of the window whose user typed into that terminal last ([49](features/49-terminal-command.md)). Paths are relative to the shell's directory and must exist, at most 16; `-g` takes `:LINE[:COL]` at the end of a path. Asks the node over `open.sock` beside the core's socket (`HC_TERMINAL_SOCKET`), naming the terminal (`HC_TERMINAL_ID`); returns at once. Exit 0: shown; 1: not a terminal of the product, a path not there or not a file or folder, or refused (`no_hub`, `no_window`, `busy`, `unsupported`); 2: bad command line. Linux and macOS. |
 | `veldr PATH...` | `veldr open PATH...`, for a first word that names no command, in a terminal the product started; elsewhere the usage error. A path named like a command is given as `./PATH` or after `open`. In such a terminal, `veldr` alone prints its usage instead of starting a hub. |
@@ -38,9 +38,9 @@ A flag given on the command line sets its setting ([settings](#settings)) for ev
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--audit-log` | – | Append security-relevant events (connections, mutating calls, uploads, VS Code and bridge use, the Agent SDK's installs on machines, denials) as JSON lines. |
-| `--wss-listen` | – | Serve the WSS direct endpoint on `host:port` (`[ipv6]:port`; the host is required, `0.0.0.0` or `[::]` for every interface; port `0` picks a free one): TLS WebSocket connections on `/hublink`, each a Noise IK hublink session of a paired device (an unknown device gets the pairing-only mode), for devices that do not come over SSH, such as the mobile PWA ([46](features/46-remote-mode.md#wss-direct-endpoint-backendkernelhublinkwssts)). Off by default: without it the hub binds no TCP port. |
-| `--wss-cert` | – | PEM certificate (chain) of the WSS endpoint, one its clients trust (a browser needs a system-trusted one); with `--wss-key`. Without both, the hub's self-signed certificate (`hub-wss.json`), which clients pin by the SPKI SHA-256 the hub logs. |
-| `--wss-key` | – | PEM private key of `--wss-cert`. |
+| `--wss-listen` | – | Serve the WSS direct endpoint on `host:port` (`[ipv6]:port`; the host is required, `0.0.0.0` or `[::]` for every interface; port `0` picks a free one): TLS WebSocket connections on `/hublink`, each a Noise IK hublink session of a paired device (an unknown device gets the pairing-only mode while pairing codes are on), for devices that do not come over SSH, such as the mobile PWA ([46](features/46-remote-mode.md#wss-direct-endpoint-backendkernelhublinkwssts)). Setting `remote.wss.listen`, which an administrator can also set in the UI; the flag fixes it, and `--wss-listen=` fixes it off. Off by default: without the flag or the setting the hub binds no TCP port. A bad address, or an endpoint the flag asks for that cannot start, stops the hub; one the setting asks for is reported in `GET /api/remote` instead. |
+| `--wss-cert` | – | PEM certificate (chain) of the WSS endpoint, one its clients trust (a browser needs a system-trusted one); with `--wss-key` (a relative path is taken from the working directory). Without both, the hub's self-signed certificate (`hub-wss.json`), which clients pin by the SPKI SHA-256 the hub logs. Setting `remote.wss.cert`; the file is read again every hour, and a renewed certificate restarts the endpoint with it (open WSS sessions reconnect). |
+| `--wss-key` | – | PEM private key of `--wss-cert`. Setting `remote.wss.key`. |
 
 ### Machines
 
@@ -92,7 +92,7 @@ Boolean flags of settings also accept `on` and `off`. GUI settings apply to pane
 | --- | --- | --- |
 | `--agent-dir` | – | Directory of machine builds, the hub's first source of them: the release's `SHA256SUMS` with the archives (`veldr-<os>-<arch>[-musl].tar.gz`) or the executables in them (`veldr-<os>-<arch>[-musl]`), each checked against that `SHA256SUMS`, which must name the hub's own executable (offline sites, [deployment](deployment.md#air-gapped-networks)). |
 | `--ext-dir` | – | Directory containing `veldr-bridge.vsix`, used instead of the embedded one. |
-| `--parent-stdio` | `false` | Launcher lifecycle (tests and embedded supervisors): write `{"event":"ready","socket":"…","hubId":"…","pubkey":"…"}` (with `"wss":{"url":"…","spkiPin":"sha256/…"}` when `--wss-listen` is given) to stdout after binding `<run>/client.sock`, and clean up when stdin closes (what stdin carries is not read). |
+| `--parent-stdio` | `false` | Launcher lifecycle (tests and embedded supervisors): write `{"event":"ready","socket":"…","hubId":"…","pubkey":"…"}` (with `"wss":{"url":"…","spkiPin":"sha256/…"}` when the WSS endpoint is published) to stdout after binding `<run>/client.sock`, and clean up when stdin closes (what stdin carries is not read). |
 
 ## `fetch-assets` flags
 
@@ -235,6 +235,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine | `backend` |
 | `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – | `ui` |
 | `chat.compactOptions` | `true`, `false` | `false` | – | – | `ui` |
+| `chat.minimap` | `true`, `false` | `true` | – | – | `ui` |
 | `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
 | `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
 | `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
@@ -275,6 +276,13 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
 | `performance.keptTerminals` | integer, 0–64 | `12` | – | – | `ui` |
+| `remote.ssh` | `auto`, `on`, `off` | `"auto"` | – | – | `backend` |
+| `remote.wss.listen` | string | `""` | `--wss-listen` | – | `backend` |
+| `remote.wss.cert` | string | `""` | `--wss-cert` | – | `backend` |
+| `remote.wss.key` | string | `""` | `--wss-key` | – | `backend` |
+| `remote.wss.advertise` | list of strings | `[]` | – | – | `backend` |
+| `remote.pairing.code` | `true`, `false` | `true` | – | – | `backend` |
+| `remote.pairing.requests` | `true`, `false` | `true` | – | – | `backend` |
 | `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
 
 <!-- end of make tokens: settings -->
@@ -383,6 +391,7 @@ The table is generated by `backend/scripts/registry.ts`.
 | `view.panel.monitor` | `terminal` | – | – | – | – | – | – |
 | `view.panel.search` | `terminal` | `cmd+shift+f` | – | – | – | – | – |
 | `view.panel.collab` | `terminal` | – | – | – | – | – | – |
+| `view.panel.whiteboard` | `terminal` | – | – | – | – | – | – |
 | `browser.forwards` | `terminal` | – | – | – | – | – | – |
 | `find.open` | `terminal` | `cmd+f` | `cmd+f` | `ctrl+shift+f` | `ctrl+shift+f` | `ctrl+shift+f` | `ctrl+shift+f` |
 | `find.next` | `terminal` | `cmd+g` | – | – | – | – | – |
@@ -406,7 +415,7 @@ With the mouse: double-click a pane title, tab or workspace to rename it; drag a
 
 ## HTTP and WebSocket endpoints
 
-Headless hubs accept these endpoints over authenticated hublink sessions on `client.sock` (and opt-in WSS when configured); the desktop app's built-in hub serves them to Electron windows over stdio/hublink. Every endpoint passes the hub's guards (Host, Origin, hublink peer authentication, [SECURITY.md](../SECURITY.md)); those marked *writes* are refused below the `operate` level (`403 forbidden`), and a request whose user has no level is refused altogether ([08](features/08-web-access-and-security.md#users-and-authorization)). Messages are in [architecture](architecture.md); `{id}` is a machine's id. `make check` fails when a route of the hub is missing here (`backend/scripts/reference.ts`).
+Hubs accept these endpoints over authenticated hublink sessions on `client.sock` and on the WSS endpoint while an administrator publishes them; the desktop app's built-in hub also serves them to its own windows over stdio. Every endpoint passes the hub's guards (Host, Origin, hublink peer authentication, [SECURITY.md](../SECURITY.md)); those marked *writes* are refused below the `operate` level (`403 forbidden`), and a request whose user has no level is refused altogether ([08](features/08-web-access-and-security.md#users-and-authorization)). Messages are in [architecture](architecture.md); `{id}` is a machine's id. `make check` fails when a route of the hub is missing here (`backend/scripts/reference.ts`).
 
 ### Hub
 
@@ -432,13 +441,13 @@ Headless hubs accept these endpoints over authenticated hublink sessions on `cli
 | `GET /api/keybindings` | – | Commands, default keys per platform, user rules, bindings in effect, conflicts, the user's `level`. |
 | `PUT /api/keybindings` | writes | Replaces the user's rules. |
 | `GET /api/web-apps` | – | UI-side Web Apps and Profile definitions (`{version: 1, apps, profiles, rev}`); desktop client only. |
-| `PUT /api/web-apps` | writes | Replaces UI-side Web Apps and Profile definitions (`max 64 apps`, `max 64 profiles`, `safeWebUrl`, stored in `web-apps.json` mode `0600`); desktop client only, audited as `webapps.set` without logging URLs, broadcasts `{t: "webApps", rev}` to desktop windows. |
+| `PUT /api/web-apps` | writes | Replaces UI-side Web Apps and Profile definitions (`max 64 apps`, `max 64 profiles`, `safeWebUrl`, a profile's apps share one `userAgent`, icons are curated lucide names or raster `data:` URLs of at most 32 KiB, a body of at most 4 MiB, stored in `web-apps.json` mode `0600`); desktop client only, audited as `webapps.set` without logging URLs, broadcasts `{t: "webApps", rev}` to desktop windows. |
 | `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
 | `/` | – | The built-in desktop hub's embedded UI assets (`/licenses.md`: its bundle's notices); not registered on headless `serve` hubs, and unknown `/api/…` paths return `404`. |
 
 ### Access
 
-Backend-owned authorization endpoints ([08](features/08-web-access-and-security.md#users-and-authorization)); management endpoints require `admin` (and a `desktop` device class), audit every mutation (`access.*`), take effect immediately without restart, and reconcile open `/ws` pages via `{t: "access"}`.
+Backend-owned authorization endpoints ([08](features/08-web-access-and-security.md#users-and-authorization)); management endpoints require `admin` (and a `desktop` device class), audit every mutation (`access.*`), take effect immediately without restart, and reconcile open `/ws` pages via `{t: "access", rev, kind, level}` (`kind`: `reload`, `user`, `grant`, `tags`, `pair_request`, `pair_code` on every change of a pairing code — issued, claimed, approved, rejected, cancelled, expired, burned —, `remote` when the hub's remote publishing changes).
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
@@ -457,7 +466,13 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 | `GET /api/access/pair-requests` | – | Lists non-expired pending device pairing requests (prunes entries past the 24-hour TTL); `admin` only. |
 | `POST /api/access/pair-requests/{rid}/approve` | writes | Approves a pending pairing request, binds it to an active user (`{"user"}`), invokes the `paired_devices` hook and removes the pending entry; `admin` only. |
 | `DELETE /api/access/pair-requests/{rid}` | writes | Rejects and deletes a pending pairing request; `admin` only. |
-| `GET /api/devices` | – | Lists paired hublink devices together with `hubId`, X25519 static `pubkey`, `rev`, `readOnly` and `maxDevices` ([46](features/46-remote-mode.md)); `admin` only. |
+| `GET /api/access/pair-codes` | – | Lists the one-time pairing codes, live and decided in the last 10 minutes, every administrator's (`{rev, codes, limits: {max, ttlMs, approvalMs, lockedUntil?}}`; a code's view, never the code itself, with `claim` once a device presented it: its key's `fingerprint`, name, transport, remote and `decideBy`) ([46](features/46-remote-mode.md#pairing-codes)); `admin` only. |
+| `POST /api/access/pair-codes` | writes | Issues a pairing code for a user (`{"user"?, "deviceClass"}`; `user` defaults to `owner`, which is created on approval when missing) and answers `201 {rev, code, secret, offer, level, defaultGrant}`: the 10-character code (shown once), the pairing text (`veldr-pair:<base64url(JSON)>`, which the QR code holds), the user's level on the hub and whether the `*` admin grant gives it; `remote_not_published` when no endpoint fits the device class (a phone needs WSS, a desktop WSS or SSH), `pairing_codes_full` beyond 4 live codes; audited as `access.pair_code_issue`; `admin` only. |
+| `GET /api/access/pair-codes/{cid}` | – | One pairing code (`{rev, code}`); `admin` only. |
+| `POST /api/access/pair-codes/{cid}/approve` | writes | Approves the claim of a pairing code after the administrator compared the key's fingerprint: registers the device in `paired_devices` for the code's user and answers `{rev, approved: {…, deviceId}, code}`; `pairing_code_not_claimed`, `pairing_code_expired`, `conflict` (approved already, or in progress); audited as `access.pair_code_approve`; `admin` only. |
+| `DELETE /api/access/pair-codes/{cid}` | writes | Cancels an unclaimed pairing code or rejects a claimed one (`{rev, code}`), audited as `access.pair_code_cancel`; `admin` only. |
+| `GET /api/remote` | – | The hub's remote publishing (`RemoteStatus`): its id, key and fingerprint; SSH (`remote.ssh`, client.sock, the binary and the `authorized_keys` options of a restricted key, an error code: `ssh_unsupported_platform`, `ssh_listen_failed`); the WSS endpoint (address, URLs pairing offers name, the self-signed certificate's pin, the certificate's subject, names and end, an error code: `wss_address_in_use`, `wss_listen_denied`, `wss_cert_unreadable`, `wss_cert_key_pair`); pairing (codes, requests, limits) ([46](features/46-remote-mode.md#publishing-a-hub-both-hosts)); `admin` only. |
+| `GET /api/devices` | – | Lists paired hublink devices together with `hubId`, X25519 static `pubkey`, `rev`, `readOnly`, `maxDevices` and `online` (the ids of the devices with an open session) ([46](features/46-remote-mode.md)); `admin` only. |
 | `DELETE /api/devices/{did}` | writes | Revokes and deletes a paired device and immediately disconnects all of its active hublink sessions, audited as `device.revoke`; `admin` only. |
 
 ### Machines
@@ -637,7 +652,8 @@ Semantics (sessions, proofs, unlock entries, approvals, exemptions) are in [30](
 | `GET /api/p/whiteboard/boards` | – | Lists whiteboards stored in the hub's SQLite database (`boards`: summaries with `id`, `title`, `version`, `bytes`, timestamps, and `workspaces`; optional `?machine=` and `?machine=&workspace=` filters; omits heavy scene data). |
 | `POST /api/p/whiteboard/boards` | writes | Creates a whiteboard (`{title?, data?, workspaces?}`, ≤ 16 MiB payload, `413 payload_too_large`, `409 limit_exceeded`, version starts at `1`; audited `whiteboard.create`). |
 | `GET /api/p/whiteboard/boards/{boardId}` | – | Returns a whiteboard record including its Excalidraw scene `data`, `version`, and bound `workspaces` (`404 not_found` when absent). |
-| `PUT /api/p/whiteboard/boards/{boardId}` | writes | Saves a whiteboard (`{version, title?, data?}`, ≤ 16 MiB payload, `413 payload_too_large`); checks optimistic concurrency `version`, incrementing on success or failing with `409 version_conflict` returning the current `version` and `updatedAt` (audited `whiteboard.save`). |
+| `PUT /api/p/whiteboard/boards/{boardId}` | writes | Saves a whiteboard (`{version, title?, data?}`, ≤ 16 MiB payload, `413 payload_too_large`; the UI sends `{version, data}` and renames by `…/title`); checks optimistic concurrency `version`, incrementing on success or failing with `409 version_conflict` returning the current `version` and `updatedAt` (audited `whiteboard.save`). |
+| `PUT /api/p/whiteboard/boards/{boardId}/title` | writes | Renames a whiteboard (`{title}`, control characters dropped, trimmed, cut to 120 characters) without changing its `version` or scene; moves `updatedAt` and broadcasts `renamed` only when the title changed (audited `whiteboard.rename`, [51](features/51-whiteboard.md)). |
 | `PUT /api/p/whiteboard/boards/{boardId}/workspaces` | writes | Atomically replaces the `(machine, workspace)` bindings of a whiteboard (at most 64; audited `whiteboard.bind`). |
 | `DELETE /api/p/whiteboard/boards/{boardId}` | writes | Permanently removes a whiteboard and its workspace bindings (audited `whiteboard.delete`). |
 
@@ -784,7 +800,7 @@ On the hub host, in the data directory of the hub's namespace (`--node-instance`
 | --- | --- |
 | `settings.json` | Settings; hand-editable, reread within two seconds, unknown entries kept. |
 | `keybindings.json` | Keybinding rules; hand-editable, reread within two seconds. |
-| `web-apps.json` | UI-side Web Apps and Profile definitions (`{"version": 1, "apps": [{id, name, url, profile?}], "profiles": [{id, name, color}]}`, 0600, at most 64 apps and 64 profiles; desktop app only, reread within two seconds). |
+| `web-apps.json` | UI-side Web Apps and Profile definitions (`{"version": 1, "apps": [{id, name, url, profile?, userAgent?, icon?}], "profiles": [{id, name, color}]}`, 0600, at most 64 apps and 64 profiles; desktop app only, reread within two seconds). |
 | `hub-<host>[-<id>].lock` | Held by the namespace's hub on this host while it runs (an exclusive SQLite lock, which the system drops when the hub ends), so a second hub of the namespace there does not start. |
 | `machines.json` | `{"version": 1, "machines": [{id, label, kind, target, enabled}], "order": [ids]}`: SSH machines, the local machine once changed, and the order. Read when the hub starts, written from the first change; unknown fields kept. A change over a file edited on disk meanwhile is refused (`409 machines_changed`) and the edit is taken at the next start; a file that is no machines file is left alone, the hub starting without its machines. |
 | `vault.json` | Variable vault, values encrypted under a key derived from the passphrase ([30](features/30-variable-vault.md)). Read when the store opens; the hub keeps its unlock in memory; a write over a file changed on disk meanwhile (edited, restored from a backup) is refused (`409 vault_changed`) and the file is taken at the next start. |
@@ -794,14 +810,15 @@ On the hub host, in the data directory of the hub's namespace (`--node-instance`
 | `databases-credentials.json` | Encrypted database credentials per `connId` (`{version: 1, entries: {<id>: {v: 1, salt, nonce, ciphertext}}}`, AES-256-GCM + HKDF-SHA256 with endpoint-bound AAD, 0600); never returned by database routes and blocked from generic local-machine file routes at all levels (`403 forbidden`, `denied.hub_file`). |
 | `databases.key` | 32-byte Hub private key sealing `databases-credentials.json` (0600, symlinks refused, blocked from generic local-machine file routes at all levels). |
 | `hub-identity.json` | Stable random DNS-safe `hubId` and X25519 static keypair for Noise IK hublink sessions (0600, atomic write, symlinks refused, [46](features/46-remote-mode.md)); blocked from generic local-machine file routes at all authorization levels (`403 forbidden`, `denied.hub_file`). |
-| `hub-wss.json` | The WSS endpoint's self-signed ECDSA P-256 certificate and its private key, written on the first `--wss-listen` without `--wss-cert` (0600, atomic write) and certified again with the same key 30 days before it expires, so its SPKI pin stays ([46](features/46-remote-mode.md)); blocked from generic local-machine file routes like `hub-identity.json`. |
+| `audit.log` (with `audit.log.1`) | The desktop app's built-in hub's audit log: security-relevant events as JSON lines (0600), rotated at 5 MiB with one earlier file kept, so at most about 10 MiB ([16](features/16-desktop-packaging.md)). `serve` writes its own to `--audit-log`. |
+| `hub-wss.json` | The WSS endpoint's self-signed ECDSA P-256 certificate and its private key, written when the endpoint is first published without `remote.wss.cert` (0600, atomic write) and certified again with the same key 30 days before it expires, so its SPKI pin stays ([46](features/46-remote-mode.md)); blocked from generic local-machine file routes like `hub-identity.json`. |
 | `hub-<host>[-<id>].db` (with `-wal`, `-shm`) | The hub's SQLite database ([38](features/38-sqlite-state.md)), one per host of a shared home, opened by the hub of the namespace on this host: authorization (`access_users`, `access_grants`, `access_resource_tags`, `access_pending_pair_requests`; a new database grants every user `admin`, [08](features/08-web-access-and-security.md#users-and-authorization)), paired hublink devices (`paired_devices`, max 32, deleted immediately on revoke, [46](features/46-remote-mode.md)), the vault's access log (last 1000 releases, 500 other records; never values), the AI usage history (30 days of windows' use, alert periods), the Hub AI Assistant's long-term daily usage aggregates (`ai_usage_daily`) and review explanation cache (`ai_review_cache`: 30-day TTL, ≤ 1024 MiB, a viewer's review writes none; [43](features/43-ai-assistant.md)), and the Whiteboard plugin's scenes and multi-workspace bindings (`whiteboards`, `whiteboard_workspaces`: ≤ 16 MiB per save, ≤ 500 boards, optimistic concurrency versions). The hub removes this host's `core-<host>[-<id>].db` beside it, if there is one, when it starts, without reading it. |
 
 Also on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance, `h-<hash>` for one longer than 16 characters; Linux and macOS; owned by you, 0700), code-server downloads with `.sha256` sidecars (`~/Library/Caches/veldr/code-server`, `~/.cache/veldr/code-server`, `%LocalAppData%\veldr\code-server`), SHA-256-verified local AI model weights (`~/Library/Caches/veldr/models`, `~/.cache/veldr/models`, `%LocalAppData%\veldr\models`, 0700) and Hub-downloaded AI runtime binaries (`~/Library/Caches/veldr/ai-runtime/<version>/<platform>`, `~/.cache/veldr/ai-runtime/<version>/<platform>`, `%LocalAppData%\veldr\ai-runtime\<version>\<platform>`, 0700; managed by the Hub via `/api/p/ai/runtime*`) in the user cache directory, and what the hub fetched from its release (`~/.veldr/cache/machine/`: `SHA256SUMS-<version>` and the archives machines needed, `veldr-<platform>-<digest>.tar.gz`, checked when read, removed unused for 14 days).
 
 A release directory holds the hub, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses.md` and `licenses/` (`herdr-core/`, `herdr-detect/`, `encoder/`). These are not copied to SSH machines.
 
-In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), whether Git diffs fold unchanged regions and show inline (`git.diff.fold`, `git.diff.inline`), and the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents). Settings and layouts are the hub's.
+In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), whether Git diffs fold unchanged regions and show inline (`git.diff.fold`, `git.diff.inline`), the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents), the last 30 whiteboards this client opened (`whiteboard.recent`; ids and times) and the whiteboard panel's workspace filter (`whiteboard.panel.hereOnly`). Settings and layouts are the hub's.
 
 Desktop artifacts in `dist/desktop/` (`make desktop-app` unpacked, `make desktop-dist` installers):
 

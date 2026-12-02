@@ -8,17 +8,22 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 import type { ChatFeature } from '#features/chat/hub.ts';
 import type { TerminalsFeature } from '#features/terminals/hub.ts';
 import { sanitizeBrowserCdpResult, sanitizeBrowserReadResult, sanitizeBrowserUrl } from '#features/collab/browser.ts';
-import type {
-  BrowserCdpActionResult,
-  BrowserCdpBridge,
-  BrowserExtractorBridge,
-  BrowserReadResult,
-  BrowserTakeoverEvent,
-  BrowserTakeoverStatus,
-  BrowserViewInfo,
-  ChatBridge,
-  TerminalBridge,
-  TerminalInfo,
+import {
+  BrowserDeciderKind,
+  DESKTOP_PRINCIPAL,
+  type BrowserCaller,
+  type BrowserCdpActionResult,
+  type BrowserCdpBridge,
+  type BrowserDecider,
+  type BrowserExtractorBridge,
+  type BrowserReadResult,
+  type BrowserTakeoverEvent,
+  type BrowserTakeoverStatus,
+  type BrowserViewInfo,
+  type ChatBridge,
+  type CollabPrincipal,
+  type TerminalBridge,
+  type TerminalInfo,
 } from '#features/collab/types.ts';
 import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
 import {
@@ -186,8 +191,8 @@ export interface DesktopControlOwner {
 
 export interface DesktopBrowserBridgeController extends BrowserExtractorBridge, BrowserCdpBridge {
   /** Attaches a Desktop control channel (the built-in app's stdio one, or a
-   * paired desktop's over hublink, with its owner). Calls go to the active
-   * one (see `active` below). Returns a detach callback. */
+   * paired desktop's over hublink, with its owner). Calls go to the one
+   * `active` picks for their origin. Returns a detach callback. */
   attachTransport(channel: DesktopControlChannel, owner?: DesktopControlOwner): () => void;
   /** Adopts a paired desktop's browser control channel (`GET
    * /api/p/collab/desktop` over its hublink session) as owner's
@@ -196,9 +201,10 @@ export interface DesktopBrowserBridgeController extends BrowserExtractorBridge, 
   adoptChannel(ch: Channel, owner: DesktopControlOwner): ChannelHandlers;
   /** Detaches every Desktop control channel, failing in-flight calls as `unavailable`. */
   detachTransport(): void;
-  /** Whether a Desktop transport is currently attached and connected. */
+  /** Whether a Desktop transport serves the desktop windows' calls. */
   isConnected(): boolean;
-  /** Current transport kind ('stdio' | 'hublink'), or null when offline. */
+  /** The transport kind ('stdio' | 'hublink') serving the desktop windows'
+   * calls, or null when none does. */
   transportKind(): 'stdio' | 'hublink' | null;
 }
 
@@ -232,17 +238,35 @@ export function buildCollabDesktopBrowserBridge(
   // In the order attached.
   const attached: AttachedChannel[] = [];
 
-  /** Where the hub's browser calls go: the built-in desktop app's own
-   * (stdio); else the paired desktop attached last, as long as every one
-   * attached is the same user's. With several users' desktops attached,
-   * none: a call never goes to one user's browser by guess (agent sessions
-   * carry no user to choose by). */
-  const active = (): DesktopControlChannel | undefined => {
+  /** Where a browser call acting for origin goes. The built-in desktop
+   * app's own channel (stdio), its owner's browser, serves only the app's
+   * own windows (DESKTOP_PRINCIPAL) and the agents they started: a paired
+   * device or a node-relayed agent another started never reaches it. Every
+   * other call goes to the paired desktop attached last over hublink, as
+   * long as every one attached is the same user's. With several users'
+   * desktops attached, none: a call never goes to one user's browser by
+   * guess (agent sessions carry no user to choose by). */
+  const activeAttached = (origin: CollabPrincipal | undefined): AttachedChannel | undefined => {
     const live = attached.filter((a) => a.channel.connected);
-    const stdio = live.find((a) => a.channel.transportKind === 'stdio');
-    if (stdio) return stdio.channel;
-    if (new Set(live.map((a) => a.owner?.user ?? '')).size !== 1) return undefined;
-    return live[live.length - 1]!.channel;
+    if (origin === DESKTOP_PRINCIPAL) {
+      const stdio = live.find((a) => a.channel.transportKind === 'stdio');
+      if (stdio) return stdio;
+    }
+    const paired = live.filter((a) => a.channel.transportKind !== 'stdio');
+    if (new Set(paired.map((a) => a.owner?.user ?? '')).size !== 1) return undefined;
+    return paired[paired.length - 1];
+  };
+  const active = (origin: CollabPrincipal | undefined): DesktopControlChannel | undefined => activeAttached(origin)?.channel;
+
+  /** Who decides the browser_act approvals of calls acting for origin: the
+   * desktop app's own windows for its stdio channel, the user of the paired
+   * desktops' channel otherwise (none for a channel attached without an
+   * owner); undefined while the calls reach no channel. */
+  const decider = (origin: CollabPrincipal | undefined): BrowserDecider | undefined => {
+    const a = activeAttached(origin);
+    if (!a) return undefined;
+    if (a.channel.transportKind === 'stdio') return { kind: BrowserDeciderKind.Desktop };
+    return { kind: BrowserDeciderKind.User, user: a.owner?.user ?? '' };
   };
 
   /** Fails the calls sent on channel. */
@@ -335,8 +359,13 @@ export function buildCollabDesktopBrowserBridge(
 
   if (initialChannel) attachTransport(initialChannel);
 
-  const sendRpc = (method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<DesktopRpcResponse> => {
-    const ch = active();
+  const sendRpc = (
+    origin: CollabPrincipal | undefined,
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<DesktopRpcResponse> => {
+    const ch = active(origin);
     if (!ch) {
       return Promise.resolve({
         id: '',
@@ -424,23 +453,24 @@ export function buildCollabDesktopBrowserBridge(
     });
   };
 
-  const isPlainWebUi = (ctx: { client: 'desktop' | 'browser'; viaNode?: boolean }): boolean => ctx.client === 'browser' && !ctx.viaNode;
+  const isPlainWebUi = (ctx: BrowserCaller): boolean => ctx.client === 'browser' && !ctx.viaNode;
 
   return {
     attachTransport: (channel, owner) => attachTransport(channel, owner),
     adoptChannel,
     detachTransport,
-    isConnected: () => Boolean(active()),
-    transportKind: () => active()?.transportKind ?? null,
+    isConnected: () => Boolean(active(DESKTOP_PRINCIPAL)),
+    transportKind: () => active(DESKTOP_PRINCIPAL)?.transportKind ?? null,
+    decider,
 
     async listViews(ctx) {
       if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', views: [] };
       }
-      if (!active()) {
+      if (!active(ctx.origin)) {
         return { status: 'unavailable', code: 'unavailable', views: [] };
       }
-      const res = await sendRpc('browser.list', {}, ctx.signal);
+      const res = await sendRpc(ctx.origin, 'browser.list', {}, ctx.signal);
       if (!res.ok || !isObject(res.result)) {
         return { status: 'unavailable', code: 'unavailable', views: [] };
       }
@@ -469,14 +499,14 @@ export function buildCollabDesktopBrowserBridge(
           message: 'cross-origin iframe reading is unsupported in WebUI',
         };
       }
-      if (!active()) {
+      if (!active(ctx.origin)) {
         return {
           status: 'unavailable',
           code: 'unavailable',
           message: 'desktop browser extractor is offline',
         };
       }
-      const res = await sendRpc('browser.read', { viewId }, ctx.signal);
+      const res = await sendRpc(ctx.origin, 'browser.read', { viewId }, ctx.signal);
       if (!res.ok) {
         return {
           status: 'unavailable',
@@ -500,7 +530,7 @@ export function buildCollabDesktopBrowserBridge(
           action: req.action,
         };
       }
-      if (!active()) {
+      if (!active(ctx.origin)) {
         return {
           status: 'unavailable',
           code: 'unavailable',
@@ -509,7 +539,7 @@ export function buildCollabDesktopBrowserBridge(
           action: req.action,
         };
       }
-      const res = await sendRpc('browser.act', { viewId: req.viewId, action: req.action, params: req.params }, ctx.signal);
+      const res = await sendRpc(ctx.origin, 'browser.act', { viewId: req.viewId, action: req.action, params: req.params }, ctx.signal);
       if (!res.ok) {
         const code = res.error?.code;
         if (code === 'user_takeover') {
@@ -545,10 +575,10 @@ export function buildCollabDesktopBrowserBridge(
       if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
-      if (!active()) {
+      if (!active(ctx.origin)) {
         return { status: 'unavailable', code: 'unavailable', viewId, takenOver: true, reason: ctx.reason ?? 'explicit' };
       }
-      const res = await sendRpc('browser.takeover', { viewId, reason: ctx.reason ?? 'explicit' }, ctx.signal);
+      const res = await sendRpc(ctx.origin, 'browser.takeover', { viewId, reason: ctx.reason ?? 'explicit' }, ctx.signal);
       if (!res.ok || !isObject(res.result)) {
         return { status: 'unavailable', code: 'unavailable', viewId, takenOver: true, reason: ctx.reason ?? 'explicit' };
       }
@@ -559,10 +589,10 @@ export function buildCollabDesktopBrowserBridge(
       if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
-      if (!active()) {
+      if (!active(ctx.origin)) {
         return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
       }
-      const res = await sendRpc('browser.reauthorize', { viewId }, ctx.signal);
+      const res = await sendRpc(ctx.origin, 'browser.reauthorize', { viewId }, ctx.signal);
       if (!res.ok || !isObject(res.result)) {
         return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
       }
@@ -573,10 +603,10 @@ export function buildCollabDesktopBrowserBridge(
       if (isPlainWebUi(ctx)) {
         return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       }
-      if (!active()) {
+      if (!active(ctx.origin)) {
         return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
       }
-      const res = await sendRpc('browser.takeoverStatus', { viewId }, ctx.signal);
+      const res = await sendRpc(ctx.origin, 'browser.takeoverStatus', { viewId }, ctx.signal);
       if (!res.ok || !isObject(res.result)) {
         return { status: 'unavailable', code: 'unavailable', viewId, takenOver: false };
       }

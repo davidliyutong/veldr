@@ -266,6 +266,40 @@ describe('ReviewService', () => {
     expect(dupStore.cacheSummary().totalEntries).toBe(0);
   });
 
+  test("names the model the provider reported: an agent on its own default model (the purpose's model '') shows the one it ran", async () => {
+    const store = new MemoryAiStore();
+    const svc = new ReviewService(store);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const generate = async () => {
+      await gate;
+      return { text: JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Explained by the agent.' }] }), model: 'claude-sonnet-4-5' };
+    };
+    const exec = () => ({ provider: 'claude', model: '', readOnly: false, signal: new AbortController().signal, generate });
+    const first = svc.run(makeReq(), exec());
+    const joined = svc.run(makeReq(), exec());
+    release();
+    const [r1, r2] = await Promise.all([first, joined]);
+    expect(r1).toMatchObject({ provider: 'claude', model: 'claude-sonnet-4-5' });
+    expect(r1.items[0]).toMatchObject({ status: 'ok', model: 'claude-sonnet-4-5' });
+    expect(r2.items[0]).toMatchObject({ status: 'joined', model: 'claude-sonnet-4-5' });
+    // Cached under the purpose's choice (''), with the model that wrote it.
+    const hit = await svc.run(makeReq({ cacheOnly: true }), exec());
+    expect(hit.items[0]).toMatchObject({ status: 'cached', summary: 'Explained by the agent.', model: 'claude-sonnet-4-5' });
+    // A cache-only answer names the purpose's model: no provider ran.
+    expect(hit.model).toBe('');
+    // A provider that reports no model: the purpose's.
+    const quiet = await new ReviewService(new MemoryAiStore()).run(makeReq(), {
+      provider: 'openai',
+      model: 'gpt-4.1-mini',
+      readOnly: false,
+      signal: new AbortController().signal,
+      generate: async () => ({ text: JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Quiet.' }] }), model: '' }),
+    });
+    expect(quiet.items[0]).toMatchObject({ status: 'ok', model: 'gpt-4.1-mini' });
+    expect(quiet.model).toBe('gpt-4.1-mini');
+  });
+
   test('coalesces concurrent identical hunks, unblocks aborted coalesced waiters, and never caches failures', async () => {
     const store = new MemoryAiStore();
     const svc = new ReviewService(store);

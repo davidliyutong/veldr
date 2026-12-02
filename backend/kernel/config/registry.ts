@@ -21,6 +21,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as agentkinds from '#shared/agents/kinds.ts';
 import { COMMANDS, Keybindings, SECTIONS, type Command, type Platform } from './keybindings/index.ts';
+import { REMOTE } from './remote.ts';
 import { Settings, type Def, type Module } from './settings/index.ts';
 import { toggles, type Switchable } from './toggles.ts';
 import { UI } from './ui/index.ts';
@@ -29,11 +30,12 @@ import { UI } from './ui/index.ts';
 export type FeatureSettings = Switchable & { settings?: Module };
 
 /** The settings modules of the hub: the user interface's, the switches
- * of the features that can be turned off and the features' own modules,
- * in the order the host composes the features (hosts/common/compose.ts
- * hubFeatures), which is the order the UIs list them in. */
+ * of the features that can be turned off, the features' own modules, in
+ * the order the host composes the features (hosts/common/compose.ts
+ * hubFeatures), which is the order the UIs list them in, and the hub's
+ * remote publishing (remote.ts). */
 export function hubModules(features: readonly FeatureSettings[]): Module[] {
-  return [UI, toggles(features), ...features.flatMap((f) => (f.settings ? [f.settings] : []))];
+  return [UI, toggles(features), ...features.flatMap((f) => (f.settings ? [f.settings] : [])), REMOTE];
 }
 
 export interface RegistryInput {

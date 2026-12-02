@@ -5,6 +5,15 @@ import { defineConfig, type Plugin } from 'vite';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import babel from '@rolldown/plugin-babel';
 import { APP_NAME } from './src/brand';
+import { EXCALIDRAW_ASSET_PATH } from './src/plugins/whiteboard/excalidrawAssets';
+import {
+  localeOf,
+  namesCdnFallback,
+  withLocaleStrings,
+  withLocalFontFallback,
+  type LocaleStrings,
+} from './src/plugins/whiteboard/excalidrawPatch';
+import { EXCALIDRAW_ZH_CN } from './src/plugins/whiteboard/i18n/excalidraw.zh-CN';
 
 const hub = process.env.VELDR_HUB ?? 'http://127.0.0.1:7780';
 const desktopHmrPort = (() => {
@@ -151,6 +160,37 @@ function excalidrawAssets(): Plugin {
   };
 }
 
+// Excalidraw's published code, patched (src/plugins/whiteboard/excalidrawPatch.ts):
+// its fonts name a CDN copy after the local one, which the page's CSP
+// refuses and reports for every font face, so the fallback becomes the local
+// path; its zh-CN locale lacks strings, which it showed in English, so the
+// app's translations fill them in. Applied to the build and, in development,
+// to the dependency optimizer, which bundles Excalidraw before any plugin of
+// the app sees it. A version that sets either otherwise fails the build
+// here, not in the browser.
+const EXCALIDRAW_STRINGS: Record<string, LocaleStrings> = { 'zh-CN': EXCALIDRAW_ZH_CN };
+
+function excalidrawPatches(): Plugin {
+  return {
+    name: 'excalidraw-patches',
+    transform(code, id) {
+      if (!/[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/]/.test(id)) return null;
+      const extra = EXCALIDRAW_STRINGS[localeOf(id) ?? ''];
+      if (extra) {
+        const patched = withLocaleStrings(code, extra);
+        if (patched === undefined)
+          this.error(`${id}: Excalidraw's locale does not export its strings where excalidrawPatch.ts looks for them`);
+        return { code: patched, map: null };
+      }
+      if (!namesCdnFallback(code)) return null;
+      const patched = withLocalFontFallback(code, EXCALIDRAW_ASSET_PATH);
+      if (patched === undefined)
+        this.error(`${id}: Excalidraw's font fallback (ASSETS_FALLBACK_URL) is not where excalidrawPatch.ts looks for it`);
+      return { code: patched, map: null };
+    },
+  };
+}
+
 // KaTeX's stylesheet offers each font as woff2, woff and ttf. Every browser
 // the UI runs in reads woff2, so the others stay out of the bundle (and the
 // binary that embeds it). Runs before Vite resolves the stylesheet's URLs.
@@ -257,11 +297,13 @@ export default defineConfig({
     brand(),
     bundledLicenses(),
     excalidrawAssets(),
+    excalidrawPatches(),
     katexWoff2(),
     monacoWithoutMaps(),
     preloadWasm(),
   ],
   worker: { plugins: () => [monacoWithoutMaps()] },
+  optimizeDeps: { rolldownOptions: { plugins: [excalidrawPatches()] } },
   build: {
     outDir: 'dist',
     emptyOutDir: true,

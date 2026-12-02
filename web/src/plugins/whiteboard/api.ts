@@ -22,11 +22,37 @@ export interface WhiteboardRecord extends WhiteboardSummary {
   data: WhiteboardData;
 }
 
+/** What the hub broadcasts of a board (backend/features/whiteboard/hub.ts). */
+export const WhiteboardChange = {
+  Created: 'created',
+  /** A scene saved: a new version. */
+  Updated: 'updated',
+  /** Its title (which the broadcast leaves out: the list is read again);
+   * the version stays. */
+  Renamed: 'renamed',
+  Bindings: 'bindings',
+  Deleted: 'deleted',
+} as const;
+export type WhiteboardChangeKind = (typeof WhiteboardChange)[keyof typeof WhiteboardChange];
+
 export interface WhiteboardChangeEvent {
   t: 'changed';
-  kind: 'created' | 'updated' | 'bindings' | 'deleted';
+  kind: WhiteboardChangeKind;
   boardId: string;
   version?: number;
+  updatedAt?: number;
+}
+
+/** The hub's longest title (WHITEBOARD_MAX_TITLE_CHARS of backend/features/whiteboard/types.ts). */
+export const WHITEBOARD_MAX_TITLE_CHARS = 120;
+
+/** A title as the hub keeps it (its sanitizeTitle): without control
+ * characters, trimmed, cut to the limit. */
+export function normalizeTitle(raw: string): string {
+  return raw
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim()
+    .slice(0, WHITEBOARD_MAX_TITLE_CHARS);
 }
 
 /** Codes of the whiteboard routes' failures the pane answers in its own way
@@ -93,15 +119,16 @@ export const whiteboardApi = {
     return send<WhiteboardRecord>(BASE, jsonInit('POST', body));
   },
 
-  save(
-    boardId: string,
-    body: { version: number; title?: string; data?: WhiteboardData },
-    signal?: AbortSignal,
-  ): Promise<WhiteboardSummary> {
+  save(boardId: string, body: { version: number; data: WhiteboardData }, signal?: AbortSignal): Promise<WhiteboardSummary> {
     return send<WhiteboardSummary>(`${BASE}/${encodeURIComponent(boardId)}`, {
       ...jsonInit('PUT', body),
       ...(signal ? { signal } : {}),
     });
+  },
+
+  /** Sets the title only: the board's version and scene stay as they are. */
+  rename(boardId: string, title: string): Promise<WhiteboardSummary> {
+    return send<WhiteboardSummary>(`${BASE}/${encodeURIComponent(boardId)}/title`, jsonInit('PUT', { title }));
   },
 
   setWorkspaces(

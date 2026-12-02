@@ -9,12 +9,21 @@
 //   - Enforces max 8 concurrent sessions, per-session concurrent request /
 //     channel / forward / reassembly limits, and immediate teardown on device
 //     revocation or user disablement.
-//   - Unknown devices connecting over dial enter `mode: 'pairing'`, allowing
-//     ONLY `pair_request` submission to `Access.submitPairRequest` (max 16
-//     pending, 24h TTL) and refusing all normal Hub routes/channels/forwards.
+//   - Unknown devices enter `mode: 'pairing'` as the policy (HublinkPolicy)
+//     allows for the way they came: over a dial relay or a direct client.sock
+//     connection when pair requests or pairing codes are on, over WSS and any
+//     other transport only when pairing codes are on. A pairing-only session
+//     may ONLY submit a `pair_request` (a code-less one to
+//     `Access.submitPairRequest`, max 16 pending, 24h TTL; one with a code,
+//     one per session, to `Access.claimPairCode`, then it waits for the
+//     administrator's decision), refuses all normal Hub
+//     routes/channels/forwards, and at most `maxPairingSessions` of them are
+//     open at once.
+//   - With `relay` off, connections relayed by dial are refused.
 //   - Authenticated sessions dispatch HTTP requests and WebSocket channels
 //     through `Hub.fetch` with `Peer.user`, `Peer.deviceClass`, `Peer.deviceId`,
 //     and session-derived `Peer.verifyKey`, and serve `forward` streams on `bulk`.
+import { rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import { makeRun } from '#shared/host/hostdirs.ts';
@@ -23,18 +32,36 @@ import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
+import {
+  PAIRING_CODE_CAPABILITY,
+  PairingErrorCode,
+  PairReplyStatus,
+  encodePairMessage,
+  type PairReply,
+  type PairReplyError,
+} from '#shared/proto/hublink/pairing.ts';
 import { acceptServerSession, type DeviceLookupResult, type HublinkSession } from '#shared/proto/hublink/session.ts';
 import { listenSocket, type SocketServer } from '#shared/proto/hublink/socket.ts';
-import { isSinglePipe, type Lane, type Transport } from '#shared/proto/hublink/transport.ts';
-import { DEVICE_CLASSES, type Access, type AccessChangeEvent, type DeviceClass } from '../access/index.ts';
+import { isSinglePipe, type Lane, type Transport, type TransportKind } from '#shared/proto/hublink/transport.ts';
+import {
+  DEFAULT_MAX_PAIRING_SESSIONS,
+  DEVICE_CLASSES,
+  PairCodeFail,
+  type Access,
+  type AccessChangeEvent,
+  type DeviceClass,
+  type PairCodeOutcome,
+  type PairCodeTransport,
+} from '../access/index.ts';
 import type { Audit } from '../audit.ts';
 import type { Store as Settings } from '../config/settings/index.ts';
 import { normalizeX25519Pubkey, type HubIdentity, type PairedDevice, type PairedDevices } from '../devices/index.ts';
-import { failOf } from '../fail.ts';
+import { Fail, failOf } from '../fail.ts';
 import type { Peer } from '../http/env.ts';
 import type { Hub } from '../hub.ts';
 import { HublinkStreamPort, parseChannelHead, parseRequestHead, serveHublinkChannel, serveHublinkRequest } from './bridge.ts';
 import { FORWARD_CAPABILITY, serveForwardStream, type ActiveForward, type ForwardDialer } from './forward.ts';
+import type { HublinkPolicy } from './remote-types.ts';
 import { handleSocketOwnerCommand } from './socket-owner.ts';
 
 export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
@@ -46,6 +73,7 @@ export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
 export const HUBLINK_SERVER_CAPS: readonly string[] = [
   FORWARD_CAPABILITY,
   PAIRING_REQUEST_CAPABILITY,
+  PAIRING_CODE_CAPABILITY,
   VAULT_PROOF_CAPABILITY,
   BROWSER_CONTROL_CAPABILITY,
 ];
@@ -56,14 +84,76 @@ export const DEFAULT_MAX_CONCURRENT_CHANNELS = 32;
 export const DEFAULT_MAX_CONCURRENT_FORWARDS = 128;
 export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_PAIRING_IDLE_MS = 30_000;
+/** Most Noise IK handshakes at once from one network address (a WSS peer's
+ * IP): one peer cannot take the network's handshake budget. */
+export const DEFAULT_MAX_HANDSHAKES_PER_REMOTE = 2;
 const SOCKET_PEEK_TIMEOUT_MS = 5_000;
+/** How long a pairing-only session stays after its final pair reply, for
+ * the reply to reach the device, before the hub closes it. */
+const CLOSE_AFTER_REPLY_MS = 500;
+/** How long past a claim's decideBy the session stays before it is closed
+ * even if its reply could not be sent. */
+const DECISION_GRACE_MS = 5_000;
 
+/** Why the hub closes a hublink connection or session. */
+export const HublinkCloseReason = {
+  MaxSessions: 'max_sessions',
+  /** Too many handshakes at once from the connection's network address. */
+  MaxHandshakes: 'max_handshakes',
+  MaxPairingSessions: 'max_pairing_sessions',
+  SshDisabled: 'ssh_disabled',
+  DeviceRevoked: 'device_revoked',
+  UserDisabled: 'user_disabled',
+  PairingTimeout: 'pairing_timeout',
+  /** The device was paired with a code: its next handshake opens a normal session. */
+  Paired: 'paired',
+  /** A pair request with a code ended without pairing. */
+  PairingDone: 'pairing_done',
+  ServerShutdown: 'server_shutdown',
+} as const;
+
+/** How a connection reached the hub, which decides what an unknown device
+ * may do: `relay` (`<slug> dial` over SSH), `local` (a direct client.sock
+ * connection), `network` (WSS, and every other transport). */
+type Entry = 'relay' | 'local' | 'network';
+
+const entryOf = (transport: Transport, relayed: boolean): Entry => (relayed ? 'relay' : transport.kind === 'socket' ? 'local' : 'network');
+
+/** The handshake budgets: connections over client.sock (dial relays and
+ * direct ones) have one of their own, so peers on the network, whom anyone
+ * can be, cannot keep them from handshaking. */
+const HandshakeBudget = {
+  Socket: 'socket',
+  Network: 'network',
+} as const;
+type HandshakeBudget = (typeof HandshakeBudget)[keyof typeof HandshakeBudget];
+
+const budgetOf = (entry: Entry): HandshakeBudget => (entry === 'network' ? HandshakeBudget.Network : HandshakeBudget.Socket);
+
+/** The transport a pairing code's claim came over, as administrators see it. */
+const claimTransportOf = (kind: TransportKind): PairCodeTransport => (kind === 'wss' ? 'wss' : kind === 'memory' ? 'memory' : 'socket');
+
+/** A refused pair request: every reply on the pair stream names the hub
+ * (its id, the pairing offer's `hub`), refusals too. */
+const pairRefusal = (hubId: string, error: string, message: string): PairReplyError & { hubId: string } => ({
+  ok: false,
+  error,
+  message,
+  hubId,
+});
+
+/** The IP of a remote `addr:port` (`[v6]:port`), '' for none. */
+const remoteHost = (remote: string | undefined): string => (remote ? remote.replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1') : '');
+
+// The legacy request's fields stay accepted: `name` beside `deviceName`, and
+// a client-supplied `remote` the hub uses only when it observed none.
 const pairRequestEnvelopeSchema = z.object({
   t: z.literal('pair_request'),
   deviceName: z.string().min(1).max(128).optional(),
   name: z.string().min(1).max(128).optional(),
   deviceClass: z.enum(DEVICE_CLASSES).optional(),
   remote: z.string().max(128).optional(),
+  code: z.string().max(32).optional(),
 });
 
 export interface HublinkServerOptions {
@@ -75,10 +165,17 @@ export interface HublinkServerOptions {
   readonly settings?: Settings;
   readonly logger: Logger;
   readonly build?: string;
-  /** Allow unknown devices to enter `mode: 'pairing'` to submit a pending pair request. Default: true. */
+  /** Allow unknown devices to submit a pending pair request without a code
+   * (the initial HublinkPolicy.pairingRequests; setPolicy changes it). Default: true. */
   readonly allowPairing?: boolean;
   /** Maximum concurrent hublink sessions (PLAN.md §6.5). Default: 8. */
   readonly maxSessions?: number;
+  /** Maximum concurrent sessions in the pairing-only mode, within maxSessions. Default: 4. */
+  readonly maxPairingSessions?: number;
+  /** Maximum concurrent Noise IK handshakes from one network address (a
+   * WSS peer's IP). Connections over client.sock and those over the network
+   * each have a budget of maxSessions handshakes. Default: 2. */
+  readonly maxHandshakesPerRemote?: number;
   /** Maximum concurrent HTTP requests per session. Default: 64. */
   readonly maxConcurrentRequests?: number;
   /** Maximum concurrent WebSocket channels per session. Default: 32. */
@@ -97,6 +194,7 @@ export interface HublinkServerOptions {
 
 interface ActiveSession {
   readonly session: HublinkSession;
+  readonly entry: Entry;
   readonly device?: PairedDevice;
   readonly peerPubkeyHex: string;
   readonly abort: AbortController;
@@ -106,6 +204,8 @@ interface ActiveSession {
   activeChannels: number;
   activeForwards: number;
   pairingTimer?: ReturnType<typeof setTimeout>;
+  /** A pair request with a code was made on this session (one is taken). */
+  codeAttempted?: boolean;
   closed: boolean;
 }
 
@@ -184,6 +284,8 @@ function isJsonObjectMessage(bytes: Uint8Array): boolean {
 export class HublinkServer {
   private readonly opts: HublinkServerOptions;
   private readonly maxSessions: number;
+  private readonly maxPairingSessions: number;
+  private readonly maxHandshakesPerRemote: number;
   private readonly maxConcurrentRequests: number;
   private readonly maxConcurrentChannels: number;
   private readonly maxConcurrentForwards: number;
@@ -192,12 +294,19 @@ export class HublinkServer {
   private readonly sessions = new Set<ActiveSession>();
   private readonly unsubs: Array<() => void> = [];
   private socketServer?: SocketServer;
-  private handshaking = 0;
+  /** Handshakes under way, per budget (HandshakeBudget). */
+  private readonly handshaking: Record<HandshakeBudget, number> = { socket: 0, network: 0 };
+  /** Network handshakes under way, per remote address. */
+  private readonly handshakingFrom = new Map<string, number>();
   private closed = false;
+  private currentPolicy: HublinkPolicy;
 
   constructor(opts: HublinkServerOptions) {
     this.opts = opts;
+    this.currentPolicy = { relay: true, pairingRequests: opts.allowPairing !== false, pairingCode: false };
     this.maxSessions = opts.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    this.maxPairingSessions = opts.maxPairingSessions ?? DEFAULT_MAX_PAIRING_SESSIONS;
+    this.maxHandshakesPerRemote = opts.maxHandshakesPerRemote ?? DEFAULT_MAX_HANDSHAKES_PER_REMOTE;
     this.maxConcurrentRequests = opts.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS;
     this.maxConcurrentChannels = opts.maxConcurrentChannels ?? DEFAULT_MAX_CONCURRENT_CHANNELS;
     this.maxConcurrentForwards = opts.maxConcurrentForwards ?? DEFAULT_MAX_CONCURRENT_FORWARDS;
@@ -205,7 +314,7 @@ export class HublinkServer {
     this.pairingIdleMs = opts.pairingIdleMs ?? DEFAULT_PAIRING_IDLE_MS;
 
     // Revoking a device immediately closes all of its active hublink sessions.
-    this.unsubs.push(opts.devices.onRevoke((dev) => this.disconnectDevice(dev.id, 'device_revoked')));
+    this.unsubs.push(opts.devices.onRevoke((dev) => this.disconnectDevice(dev.id, HublinkCloseReason.DeviceRevoked)));
 
     // Live access changes immediately tear down sessions of disabled users and
     // active forward streams whose user lost operate access on that machine.
@@ -224,6 +333,73 @@ export class HublinkServer {
 
   get socketPath(): string | undefined {
     return this.socketServer?.path;
+  }
+
+  /** What the server accepts now. */
+  get policy(): HublinkPolicy {
+    return { ...this.currentPolicy };
+  }
+
+  /** Changes what the server accepts from the next connection or pair
+   * request on; open sessions stay (closeTransportKind ends them). */
+  setPolicy(p: Partial<HublinkPolicy>): void {
+    this.currentPolicy = { ...this.currentPolicy, ...p };
+  }
+
+  /** The ids of the paired devices with an open session. */
+  onlineDeviceIds(): string[] {
+    const ids = new Set<string>();
+    for (const active of this.sessions) if (active.device) ids.add(active.device.id);
+    return [...ids];
+  }
+
+  /** Closes every session relayed by dial (SSH), paired or pairing-only. */
+  closeRelayed(reason: string): number {
+    let closed = 0;
+    for (const active of [...this.sessions]) {
+      if (active.entry !== 'relay') continue;
+      active.session.close(reason);
+      this.finishSession(active, reason);
+      closed++;
+    }
+    return closed;
+  }
+
+  /** Closes every session, paired or pairing-only, over transports of kind
+   * (`socket` covers dial relays and direct client.sock connections alike). */
+  closeTransportKind(kind: TransportKind, reason: string): number {
+    let closed = 0;
+    for (const active of [...this.sessions]) {
+      if (active.session.transportKind !== kind) continue;
+      active.session.close(reason);
+      this.finishSession(active, reason);
+      closed++;
+    }
+    return closed;
+  }
+
+  /** Stops listening on client.sock and removes it; open sessions stay, and
+   * listen may be called again. */
+  stopListening(): void {
+    const srv = this.socketServer;
+    if (!srv) return;
+    this.socketServer = undefined;
+    // SocketServer.close() waits for every connection to end, and would remove
+    // the path only then (possibly another listener's by that time).
+    srv.server.close();
+    rmSync(srv.path, { force: true });
+  }
+
+  /** Whether an unknown device that came this way may enter the pairing-only mode. */
+  private pairingAllowed(entry: Entry): boolean {
+    const { pairingRequests, pairingCode } = this.currentPolicy;
+    return entry === 'network' ? pairingCode : pairingRequests || pairingCode;
+  }
+
+  private get pairingSessionCount(): number {
+    let n = 0;
+    for (const active of this.sessions) if (active.session.mode === 'pairing') n++;
+    return n;
   }
 
   private serverHello(): Hello {
@@ -261,6 +437,10 @@ export class HublinkServer {
       return;
     }
     const relayed = info.relayed === true;
+    if (relayed && !this.currentPolicy.relay) {
+      transport.close(HublinkCloseReason.SshDisabled);
+      return;
+    }
 
     // Direct non-relayed connections on client.sock may invoke `socket-owner`
     // commands (`pair` and `devices` ONLY). Relayed connections (`<slug> dial`
@@ -283,24 +463,38 @@ export class HublinkServer {
         (t as { unref?: () => void }).unref?.();
         return;
       }
-      await this.acceptNoiseSession(peeked.replay(), info.remote);
+      await this.acceptNoiseSession(peeked.replay(), 'local', info.remote);
       return;
     }
 
-    await this.acceptNoiseSession(transport, info.remote);
+    await this.acceptNoiseSession(transport, entryOf(transport, relayed), info.remote);
   }
 
-  private async acceptNoiseSession(transport: Transport, remote?: string): Promise<void> {
+  private async acceptNoiseSession(transport: Transport, entry: Entry, remote?: string): Promise<void> {
     if (this.closed) {
       transport.close('server closed');
       return;
     }
-    if (this.sessions.size >= this.maxSessions || this.handshaking >= this.maxSessions) {
-      transport.close('max_sessions');
+    const budget = budgetOf(entry);
+    if (this.sessions.size >= this.maxSessions || this.handshaking[budget] >= this.maxSessions) {
+      transport.close(HublinkCloseReason.MaxSessions);
+      return;
+    }
+    const from = budget === HandshakeBudget.Network ? remoteHost(remote) : '';
+    if (from && (this.handshakingFrom.get(from) ?? 0) >= this.maxHandshakesPerRemote) {
+      transport.close(HublinkCloseReason.MaxHandshakes);
       return;
     }
 
-    this.handshaking++;
+    this.handshaking[budget]++;
+    if (from) this.handshakingFrom.set(from, (this.handshakingFrom.get(from) ?? 0) + 1);
+    const handshakeDone = () => {
+      this.handshaking[budget]--;
+      if (!from) return;
+      const left = (this.handshakingFrom.get(from) ?? 1) - 1;
+      if (left > 0) this.handshakingFrom.set(from, left);
+      else this.handshakingFrom.delete(from);
+    };
     let activeRef: ActiveSession | undefined;
     const earlyStreams: MuxStream[] = [];
     let earlyCloseReason: string | undefined;
@@ -316,7 +510,7 @@ export class HublinkServer {
       if (this.opts.devices.isRevoked(pubkeyHex)) {
         return { status: 'revoked' };
       }
-      return { status: 'unknown', allowPairing: this.opts.allowPairing !== false };
+      return { status: 'unknown', allowPairing: this.pairingAllowed(entry) };
     };
 
     let session: HublinkSession;
@@ -340,13 +534,19 @@ export class HublinkServer {
         },
       });
     } catch {
-      this.handshaking--;
+      handshakeDone();
       return;
     }
-    this.handshaking--;
+    handshakeDone();
 
     if (this.closed || this.sessions.size >= this.maxSessions) {
-      session.close(this.closed ? 'server closed' : 'max_sessions');
+      session.close(this.closed ? 'server closed' : HublinkCloseReason.MaxSessions);
+      return;
+    }
+    // Pairing-only sessions take at most maxPairingSessions of the slots, so
+    // paired devices keep the others.
+    if (session.mode === 'pairing' && this.pairingSessionCount >= this.maxPairingSessions) {
+      session.close(HublinkCloseReason.MaxPairingSessions);
       return;
     }
 
@@ -356,17 +556,18 @@ export class HublinkServer {
     // Re-check device and user status after async handshake completion to prevent races.
     if (session.mode === 'normal') {
       if (!device || !this.opts.devices.get(device.id)) {
-        session.close('device_revoked');
+        session.close(HublinkCloseReason.DeviceRevoked);
         return;
       }
       if (this.opts.access.isUserDisabled({ user: device.user })) {
-        session.close('user_disabled');
+        session.close(HublinkCloseReason.UserDisabled);
         return;
       }
     }
 
     const active: ActiveSession = {
       session,
+      entry,
       device,
       peerPubkeyHex,
       abort: new AbortController(),
@@ -382,7 +583,7 @@ export class HublinkServer {
 
     if (session.mode === 'pairing' && this.pairingIdleMs > 0) {
       active.pairingTimer = setTimeout(() => {
-        if (!active.closed) active.session.close('pairing_timeout');
+        if (!active.closed) active.session.close(HublinkCloseReason.PairingTimeout);
       }, this.pairingIdleMs);
       (active.pairingTimer as { unref?: () => void }).unref?.();
     }
@@ -584,15 +785,18 @@ export class HublinkServer {
       return;
     }
 
+    if (parsed.data.code !== undefined) {
+      void this.claimWithCode(active, stream, { ...parsed.data, code: parsed.data.code });
+      return;
+    }
+
     active.activeRequests++;
+    const reply = (r: PairReply) => stream.trySend(encodePairMessage(r), { fin: true });
     try {
+      if (!active.peerPubkeyHex) throw new Fail('handshake_failed', 400, 'missing peer public key');
+      this.checkPairRequest(active);
       const deviceName = (parsed.data.deviceName ?? parsed.data.name ?? '').trim();
       const deviceClass: DeviceClass = parsed.data.deviceClass ?? 'desktop';
-      if (!active.peerPubkeyHex) {
-        const wire = Buffer.from(JSON.stringify({ ok: false, error: 'handshake_failed', message: 'missing peer public key' }), 'utf8');
-        stream.trySend(wire, { fin: true });
-        return;
-      }
       // Bind pubkey strictly to the Noise-authenticated peerStaticPubKey.
       const request = this.opts.access.submitPairRequest({
         pubkey: active.peerPubkeyHex,
@@ -606,26 +810,167 @@ export class HublinkServer {
         transport: active.session.transportKind,
         build: active.session.peerBuild,
       });
-      const wire = Buffer.from(
-        JSON.stringify({
-          ok: true,
-          hubId: this.opts.identity.hubId,
-          request,
-        }),
-        'utf8',
-      );
-      stream.trySend(wire, { fin: true });
+      reply({ ok: true, hubId: this.opts.identity.hubId, request });
     } catch (err) {
       const f = failOf(err);
-      const wire = Buffer.from(JSON.stringify({ ok: false, error: f.code, message: f.message }), 'utf8');
-      stream.trySend(wire, { fin: true });
+      reply(pairRefusal(this.opts.identity.hubId, f.code, f.message));
     } finally {
       active.activeRequests = Math.max(0, active.activeRequests - 1);
     }
   }
 
+  /** Refuses a pair request without a code the policy does not take from
+   * this session: one is taken over a relay or client.sock while pair
+   * requests are on, and never over WSS or another network transport. */
+  private checkPairRequest(active: ActiveSession): void {
+    const { pairingRequests, pairingCode } = this.currentPolicy;
+    if (active.entry === 'network' || !pairingRequests) {
+      throw pairingCode
+        ? new Fail(PairingErrorCode.CodeRequired, 403, 'pairing here needs a code')
+        : new Fail(PairingErrorCode.RequestsDisabled, 403, 'pair requests are off');
+    }
+  }
+
+  /** Whose wrong pairing codes are counted together: the WSS peer's IP,
+   * `ssh` for every connection relayed by dial, `local` for direct
+   * client.sock ones. */
+  private limitKeyOf(active: ActiveSession): string {
+    if (active.entry === 'relay') return 'ssh';
+    if (active.entry === 'local') return 'local';
+    return remoteHost(active.remote) || active.session.transportKind;
+  }
+
+  /** Closes a pairing-only session shortly after its final reply. */
+  private closeSoon(active: ActiveSession, reason: string): void {
+    const t = setTimeout(() => {
+      if (active.closed) return;
+      active.session.close(reason);
+      this.finishSession(active, reason);
+    }, CLOSE_AFTER_REPLY_MS);
+    (t as { unref?: () => void }).unref?.();
+  }
+
+  /** A pair request with a code: the claim binds the code to the session's
+   * key and the device waits, its session kept until the claim's decideBy,
+   * for the administrator's decision. Replies `pending` (without fin), then
+   * the decision with fin, and the session closes. Any refusal is one reply
+   * with fin, and the session closes too: one code per session. */
+  private async claimWithCode(
+    active: ActiveSession,
+    stream: MuxStream,
+    req: { code: string; deviceName?: string; name?: string; deviceClass?: DeviceClass; remote?: string },
+  ): Promise<void> {
+    const { access, audit, identity } = this.opts;
+    const send = (r: PairReply, fin: boolean) => stream.trySend(encodePairMessage(r), { fin });
+    const end = (r: PairReply, reason: string) => {
+      send(r, true);
+      this.closeSoon(active, reason);
+    };
+    if (active.codeAttempted) {
+      send(pairRefusal(identity.hubId, PairingErrorCode.CodeAttempts, 'one pairing code per session'), true);
+      return;
+    }
+    active.codeAttempted = true;
+    const who = active.remote ? { remote: active.remote } : null;
+    const deviceClass: DeviceClass = req.deviceClass ?? 'desktop';
+    let claimed;
+    try {
+      if (!this.currentPolicy.pairingCode) throw new Fail(PairingErrorCode.CodeDisabled, 403, 'pairing codes are off');
+      if (!active.peerPubkeyHex) throw new Fail('handshake_failed', 400, 'missing peer public key');
+      claimed = access.claimPairCode({
+        code: req.code,
+        pubkey: active.peerPubkeyHex,
+        deviceName: (req.deviceName ?? req.name ?? '').trim(),
+        deviceClass,
+        transport: claimTransportOf(active.session.transportKind),
+        // Only an address the hub observed: what the device says of itself is
+        // not shown to the administrator deciding the claim as if it were.
+        ...(active.remote ? { remote: active.remote } : {}),
+        limitKey: this.limitKeyOf(active),
+      });
+    } catch (err) {
+      const f = failOf(err);
+      const report = f instanceof PairCodeFail ? f.report : undefined;
+      // Wrong codes are audited once per remote and window (and when a limit
+      // is reached), with how many were left out.
+      if (!report || report.audit) {
+        audit.log(who, 'pairing.code_fail', {
+          error: f.code,
+          device_class: deviceClass,
+          transport: active.session.transportKind,
+          build: active.session.peerBuild,
+          ...(report?.suppressed ? { suppressed: report.suppressed } : {}),
+          ...(report?.burned ? { burned: report.burned } : {}),
+        });
+      }
+      end(pairRefusal(identity.hubId, f.code, f.message), HublinkCloseReason.PairingDone);
+      return;
+    }
+    const claim = claimed.claim!;
+    audit.log(who, 'pairing.code_claim', {
+      code_id: claimed.id,
+      target_user: claimed.user,
+      device_class: claimed.deviceClass,
+      fingerprint: claim.fingerprint,
+      transport: active.session.transportKind,
+      build: active.session.peerBuild,
+    });
+    send(
+      {
+        ok: true,
+        status: PairReplyStatus.Pending,
+        hubId: identity.hubId,
+        request: { id: claimed.id, user: claimed.user, deviceClass: claimed.deviceClass, decideBy: claim.decideBy },
+      },
+      false,
+    );
+    // The session waits for the decision, not the pairing-only idle timeout:
+    // at decideBy the claim lapses (its outcome is then `expired`).
+    if (active.pairingTimer !== undefined) clearTimeout(active.pairingTimer);
+    active.pairingTimer = setTimeout(
+      () => {
+        access.pairCodes.prune();
+        active.pairingTimer = setTimeout(() => {
+          if (active.closed) return;
+          active.session.close(HublinkCloseReason.PairingTimeout);
+          this.finishSession(active, HublinkCloseReason.PairingTimeout);
+        }, DECISION_GRACE_MS);
+        (active.pairingTimer as { unref?: () => void }).unref?.();
+      },
+      access.pairCodes.remainingMs(claimed.id) + 25,
+    );
+    (active.pairingTimer as { unref?: () => void }).unref?.();
+
+    let outcome: PairCodeOutcome;
+    try {
+      outcome = await access.pairCodes.outcome(claimed.id, active.abort.signal);
+    } catch {
+      return; // the session ended first; an approval pairs the device all the same
+    }
+    if (active.closed) return;
+    if (outcome === 'approved') {
+      const decided = access.pairCodes.get(claimed.id);
+      end(
+        {
+          ok: true,
+          status: PairReplyStatus.Approved,
+          hubId: identity.hubId,
+          device: { id: decided?.deviceId ?? '', user: claimed.user, deviceClass: claimed.deviceClass },
+        },
+        HublinkCloseReason.Paired,
+      );
+      return;
+    }
+    end(
+      outcome === 'rejected'
+        ? pairRefusal(identity.hubId, PairingErrorCode.Rejected, 'the pairing was declined')
+        : pairRefusal(identity.hubId, PairingErrorCode.CodeExpired, 'no administrator approved the pairing in time'),
+      HublinkCloseReason.PairingDone,
+    );
+  }
+
   /** Disconnects every active hublink session belonging to deviceId immediately. */
-  disconnectDevice(deviceId: string, reason = 'device_revoked'): number {
+  disconnectDevice(deviceId: string, reason: string = HublinkCloseReason.DeviceRevoked): number {
     let closed = 0;
     for (const active of [...this.sessions]) {
       if (active.device?.id === deviceId) {
@@ -642,8 +987,8 @@ export class HublinkServer {
       if (!active.device) continue;
       const who = { user: active.device.user };
       if (this.opts.access.isUserDisabled(who)) {
-        active.session.close('user_disabled');
-        this.finishSession(active, 'user_disabled');
+        active.session.close(HublinkCloseReason.UserDisabled);
+        this.finishSession(active, HublinkCloseReason.UserDisabled);
         continue;
       }
       // Close any active forward streams whose user lost operate access on that machine.
@@ -668,8 +1013,8 @@ export class HublinkServer {
     this.closed = true;
     for (const fn of this.unsubs.splice(0)) fn();
     for (const active of [...this.sessions]) {
-      active.session.close('server_shutdown');
-      this.finishSession(active, 'server_shutdown');
+      active.session.close(HublinkCloseReason.ServerShutdown);
+      this.finishSession(active, HublinkCloseReason.ServerShutdown);
     }
     const srv = this.socketServer;
     this.socketServer = undefined;

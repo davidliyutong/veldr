@@ -19,6 +19,8 @@ export interface PairedDevicesSnapshot {
   readOnly: boolean;
   maxDevices: number;
   devices: PairedDeviceInfo[];
+  /** The ids of the devices with an open session (absent from hubs that predate it). */
+  online?: string[];
 }
 
 export function fetchPairedDevices(): Promise<ApiResult<PairedDevicesSnapshot>> {

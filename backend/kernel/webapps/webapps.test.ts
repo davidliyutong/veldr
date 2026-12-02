@@ -9,7 +9,18 @@ import { Http } from '../http/app.ts';
 import { Guard } from '../http/guard.ts';
 import { Pages } from '../pages.ts';
 import { memoryAudit } from '../testing.ts';
-import { MAX_WEB_APPS, MAX_WEB_PROFILES, safeWebUrl, WebApps, webAppsRoutes, WEBAPPS_ROUTE_OWNER } from './index.ts';
+import {
+  isWebAppIconDataUrl,
+  MAX_WEB_APP_ICON_BYTES,
+  MAX_WEB_APPS,
+  MAX_WEB_PROFILES,
+  safeWebUrl,
+  WEB_APP_ICON_NAMES,
+  WebApps,
+  WEBAPPS_MAX_BODY,
+  webAppsRoutes,
+  WEBAPPS_ROUTE_OWNER,
+} from './index.ts';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -197,6 +208,123 @@ describe('WebApps store', () => {
       expect(() => store.set(doc)).toThrow();
     }
   });
+
+  test('user agent: embedded needs a profile of its own, apps of one profile agree, standard is stored as nothing', () => {
+    const store = new WebApps('');
+    const profiles = [
+      { id: 'work', name: 'Work', color: 'blue' },
+      { id: 'home', name: 'Home', color: 'red' },
+    ];
+    const saved = store.set({
+      version: 1,
+      profiles,
+      apps: [
+        { id: 'chat', name: 'Chat', url: 'https://chat.example.com', profile: 'work', userAgent: 'embedded' },
+        { id: 'mail', name: 'Mail', url: 'https://mail.example.com', profile: 'work', userAgent: 'embedded' },
+        { id: 'docs', name: 'Docs', url: 'https://docs.example.com', profile: 'home', userAgent: 'standard' },
+        { id: 'web', name: 'Web', url: 'https://example.com', userAgent: null },
+      ],
+    });
+    expect(saved.apps.map((a) => [a.id, a.userAgent])).toEqual([
+      ['chat', 'embedded'],
+      ['mail', 'embedded'],
+      ['docs', undefined],
+      ['web', undefined],
+    ]);
+    expect('userAgent' in saved.apps[2]!).toBe(false);
+
+    // The Default profile (persist:browser) keeps one user agent: embedded needs a profile.
+    expect(() =>
+      store.set({ version: 1, profiles, apps: [{ id: 'x', name: 'X', url: 'https://x.example.com', userAgent: 'embedded' }] }),
+    ).toThrow(/needs a profile/);
+    // Apps of one profile share its partition, so they share its user agent.
+    expect(() =>
+      store.set({
+        version: 1,
+        profiles,
+        apps: [
+          { id: 'a', name: 'A', url: 'https://a.example.com', profile: 'work', userAgent: 'embedded' },
+          { id: 'b', name: 'B', url: 'https://b.example.com', profile: 'work' },
+        ],
+      }),
+    ).toThrow(/differs from app 1/);
+    expect(() =>
+      store.set({
+        version: 1,
+        profiles,
+        apps: [{ id: 'x', name: 'X', url: 'https://x.example.com', profile: 'work', userAgent: 'chrome' }],
+      }),
+    ).toThrow(/invalid user agent/);
+  });
+
+  test('icon: auto is stored as nothing, lucide names are curated, images are bounded raster data URLs of the type they declare', () => {
+    const store = new WebApps('');
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+    const pngUrl = `data:image/png;base64,${png.toString('base64')}`;
+    const saved = store.set({
+      version: 1,
+      profiles: [],
+      apps: [
+        { id: 'a', name: 'A', url: 'https://a.example.com', icon: { kind: 'auto' } },
+        { id: 'b', name: 'B', url: 'https://b.example.com', icon: { kind: 'lucide', name: WEB_APP_ICON_NAMES[1] } },
+        { id: 'c', name: 'C', url: 'https://c.example.com', icon: { kind: 'image', data: pngUrl } },
+      ],
+    });
+    expect(saved.apps.map((a) => a.icon)).toEqual([
+      undefined,
+      { kind: 'lucide', name: WEB_APP_ICON_NAMES[1] },
+      { kind: 'image', data: pngUrl },
+    ]);
+    expect(isWebAppIconDataUrl(pngUrl)).toBe(true);
+
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]);
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    const tooBig = Buffer.concat([png, Buffer.alloc(MAX_WEB_APP_ICON_BYTES)]);
+    for (const icon of [
+      { kind: 'lucide', name: 'not-an-icon' },
+      { kind: 'lucide', name: 'globe', extra: 1 },
+      { kind: 'image', data: `data:image/svg+xml;base64,${svg.toString('base64')}` },
+      { kind: 'image', data: `data:image/png;base64,${svg.toString('base64')}` },
+      { kind: 'image', data: `data:image/png;base64,${jpeg.toString('base64')}` },
+      { kind: 'image', data: `data:image/gif;base64,${png.toString('base64')}` },
+      { kind: 'image', data: `data:image/png;base64,${tooBig.toString('base64')}` },
+      { kind: 'image', data: 'data:image/png;base64,' },
+      { kind: 'image', data: `data:image/png,${png.toString('base64')}` },
+      { kind: 'image', data: 'https://example.com/icon.png' },
+      { kind: 'other' },
+      'globe',
+      [],
+    ]) {
+      let message = '';
+      try {
+        store.set({ version: 1, profiles: [], apps: [{ id: 'x', name: 'X', url: 'https://x.example.com', icon }] });
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect([icon, message]).toEqual([icon, 'app 1: invalid icon']);
+    }
+    // The ICO spellings are one type.
+    const ico = Buffer.from([0, 0, 1, 0, 1, 0, 16, 16]);
+    expect(isWebAppIconDataUrl(`data:image/vnd.microsoft.icon;base64,${ico.toString('base64')}`)).toBe(true);
+    expect(isWebAppIconDataUrl(`data:image/x-icon;base64,${ico.toString('base64')}`)).toBe(true);
+
+    // 64 apps with the largest icons fit in one PUT body.
+    const largest = Buffer.concat([png, Buffer.alloc(MAX_WEB_APP_ICON_BYTES - png.byteLength)]);
+    const data = `data:image/png;base64,${largest.toString('base64')}`;
+    expect(isWebAppIconDataUrl(data)).toBe(true);
+    const doc = {
+      version: 1,
+      profiles: [],
+      apps: Array.from({ length: MAX_WEB_APPS }, (_, i) => ({
+        id: `a${i}`,
+        name: 'N'.repeat(64),
+        url: `https://app${i}.example.com/${'p'.repeat(2000)}`,
+        icon: { kind: 'image', data },
+      })),
+    };
+    expect(store.set(doc).apps).toHaveLength(MAX_WEB_APPS);
+    expect(JSON.stringify(doc).length).toBeLessThan(WEBAPPS_MAX_BODY);
+  });
 });
 
 describe('/api/web-apps routes', () => {
@@ -305,7 +433,7 @@ describe('/api/web-apps routes', () => {
     expect(s.audit.text()).not.toContain('leakcheck');
 
     // Rejects oversized body with 413 too_large.
-    const big = await s.req('PUT', { body: 'x'.repeat((256 << 10) + 1) });
+    const big = await s.req('PUT', { body: 'x'.repeat(WEBAPPS_MAX_BODY + 1) });
     expect([big.status, big.body.error]).toEqual([413, 'too_large']);
 
     // Subsequent GET returns the persisted state.

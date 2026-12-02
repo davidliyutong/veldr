@@ -12,8 +12,14 @@ import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { connectWssTransport } from '#shared/proto/hublink-transports/wss.ts';
+import { connectSocket } from '#shared/proto/hublink/socket.ts';
+import { hubModules } from '#kernel/config/registry.ts';
+import { RemoteKey } from '#kernel/config/remote.ts';
+import { settingFlags } from '#kernel/config/settings/index.ts';
 import { sendHublinkRequest } from '#kernel/hublink/bridge.ts';
+import type { RemoteStatus } from '#kernel/hublink/remote-types.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
+import { describedFeatures } from '#hosts/common/compose.ts';
 import { OPTIONS, urlFlagsRefusal, wssFlagsRefusal } from './serve.ts';
 
 /** Starts `serve` on a new instance in home and resolves with its ready line. */
@@ -99,13 +105,23 @@ describe('serve', () => {
       }
   });
 
-  test('the WSS endpoint is off without --wss-listen, which names its address, with a certificate and its key or neither', () => {
-    expect(OPTIONS['wss-listen'].default).toBe('');
+  test("the WSS flags are the remote.wss settings' (off by default): an address, a certificate with its key or neither", () => {
+    // They set and lock their settings; serve's own flags do not hold them.
+    const flags = settingFlags(hubModules(describedFeatures()));
+    for (const [name, key] of [
+      ['wss-listen', RemoteKey.WssListen],
+      ['wss-cert', RemoteKey.WssCert],
+      ['wss-key', RemoteKey.WssKey],
+    ]) {
+      expect(flags.find((f) => f.name === name)).toMatchObject({ key, default: '' });
+      expect(Object.keys(OPTIONS)).not.toContain(name);
+    }
     expect(wssFlagsRefusal({})).toBe('');
     expect(wssFlagsRefusal({ 'wss-listen': '', 'wss-cert': '', 'wss-key': '' })).toBe('');
     expect(wssFlagsRefusal({ 'wss-listen': '127.0.0.1:8443' })).toBe('');
     expect(wssFlagsRefusal({ 'wss-listen': '[::]:8443', 'wss-cert': 'c.pem', 'wss-key': 'k.pem' })).toBe('');
-    expect(wssFlagsRefusal({ 'wss-cert': 'c.pem', 'wss-key': 'k.pem' })).toContain('need --wss-listen');
+    // A certificate may be given while the address is an administrator's setting.
+    expect(wssFlagsRefusal({ 'wss-cert': 'c.pem', 'wss-key': 'k.pem' })).toBe('');
     expect(wssFlagsRefusal({ 'wss-listen': ':8443' })).toStartWith('--wss-listen ');
     expect(wssFlagsRefusal({ 'wss-listen': '8443' })).toStartWith('--wss-listen ');
     expect(wssFlagsRefusal({ 'wss-listen': '127.0.0.1:8443', 'wss-cert': 'c.pem' })).toContain('go together');
@@ -308,6 +324,113 @@ describe('serve', () => {
       });
       expect(bad.status).toBe(1);
       expect(bad.stderr).toContain('--wss-listen');
+    },
+    90_000,
+  );
+
+  // An administrator publishes the WSS endpoint of a running hub from a
+  // paired desktop device (over a dial relay on client.sock): the setting
+  // starts it, /api/remote reports it, a paired phone reaches it, and
+  // clearing the setting stops it. --wss-listen= fixes it off.
+  extended(
+    'an administrator turns the WSS endpoint on and off with PUT /api/backend/settings',
+    async () => {
+      if (process.platform === 'win32') return; // pairing goes through client.sock
+      const home = mkdtempSync(join(tmpdir(), 'serve-remote-'));
+      const inst = `e2e-remote-${process.pid}`;
+      const hello = {
+        proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+        api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+        caps: [],
+        build: 'test',
+      };
+      const { child, ready } = startServe(home, inst, ['--machine', 'none']);
+      try {
+        const r = await ready;
+        expect(r.wss).toBeUndefined();
+        const sock = String(r.socket);
+        const pair = async (deviceClass: 'desktop' | 'mobile') => {
+          const kp = generateX25519KeyPair();
+          const paired = await callSocketOwner(sock, {
+            op: 'pair',
+            pubkey: Buffer.from(kp.publicKey).toString('hex'),
+            name: deviceClass,
+            deviceClass,
+          });
+          expect(paired).toMatchObject({ ok: true });
+          return kp;
+        };
+        const admin = await openClientSession(await connectSocket(sock, { relayed: true }), {
+          hello,
+          staticKeyPair: await pair('desktop'),
+          serverStaticPubKey: Buffer.from(String(r.pubkey), 'hex'),
+        });
+        const host = `${String(r.hubId)}.hub.localhost`;
+        const call = (method: string, path: string, body?: unknown) =>
+          sendHublinkRequest(admin, {
+            method,
+            url: `https://${host}${path}`,
+            headers: { Host: host, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          });
+        const status = async () => (await (await call('GET', '/api/remote')).json()) as RemoteStatus;
+        try {
+          expect((await status()).wss).toMatchObject({ listen: '', listening: false, locked: false });
+          const put = await call('PUT', '/api/backend/settings', { key: RemoteKey.WssListen, value: '127.0.0.1:0' });
+          expect(put.status).toBe(200);
+          const on = await status();
+          expect(on.wss).toMatchObject({ listen: '127.0.0.1:0', listening: true, selfSigned: true });
+          expect(on.wss.bound).toMatch(/^wss:\/\/127\.0\.0\.1:\d+\/hublink$/);
+          expect(on.wss.urls).toEqual([on.wss.bound!]);
+
+          const phone = await openClientSession(
+            await connectWssTransport({ url: on.wss.bound!, tls: { mode: 'pinned', pinnedSpkiSha256: on.wss.spkiPin! } }),
+            { hello, staticKeyPair: await pair('mobile'), serverStaticPubKey: Buffer.from(String(r.pubkey), 'hex') },
+          );
+          expect(phone.mode).toBe('normal');
+          phone.close();
+
+          expect((await call('DELETE', `/api/backend/settings?key=${RemoteKey.WssListen}`)).status).toBe(200);
+          expect((await status()).wss).toMatchObject({ listen: '', listening: false });
+          await expect(
+            connectWssTransport({ url: on.wss.bound!, tls: { mode: 'pinned', pinnedSpkiSha256: on.wss.spkiPin! } }),
+          ).rejects.toThrow();
+        } finally {
+          admin.close();
+        }
+      } finally {
+        await stopServe(child);
+      }
+
+      // --wss-listen= fixes the endpoint off: the setting cannot turn it on.
+      const locked = startServe(home, inst, ['--machine', 'none', '--wss-listen=']);
+      try {
+        const r = await locked.ready;
+        expect(r.wss).toBeUndefined();
+        const kp = generateX25519KeyPair();
+        await callSocketOwner(String(r.socket), { op: 'pair', pubkey: Buffer.from(kp.publicKey).toString('hex'), name: 'Desk' });
+        const admin = await openClientSession(await connectSocket(String(r.socket), { relayed: true }), {
+          hello,
+          staticKeyPair: kp,
+          serverStaticPubKey: Buffer.from(String(r.pubkey), 'hex'),
+        });
+        try {
+          const host = `${String(r.hubId)}.hub.localhost`;
+          const put = await sendHublinkRequest(admin, {
+            method: 'PUT',
+            url: `https://${host}/api/backend/settings`,
+            headers: { Host: host, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key: RemoteKey.WssListen, value: '127.0.0.1:0' }),
+          });
+          expect(put.status).toBe(409);
+          expect(((await put.json()) as { error: string }).error).toBe('locked');
+        } finally {
+          admin.close();
+        }
+      } finally {
+        await stopServe(locked.child);
+        rmSync(home, { recursive: true, force: true });
+      }
     },
     90_000,
   );

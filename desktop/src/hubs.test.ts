@@ -371,12 +371,25 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
     const pk2 = '22'.repeat(32);
     const pk3 = '33'.repeat(32);
     const pkFuture = '44'.repeat(32);
+    const pin = `sha256/${Buffer.alloc(32, 5).toString('base64')}`;
+    const bin = '/Applications/Hub.app/Contents/Resources/bin/hub';
 
     const initial = {
       version: 1,
       hubs: [
-        { id: 'hub-ssh', name: 'SSH Box', address: { kind: 'ssh', target: 'dev@box', instance: 'work' }, pubkey: pk1, notifications: true },
-        { id: 'hub-wss', name: 'WSS Relay', address: { kind: 'wss', url: 'wss://hub.example/ws', spkiPin: 'sha256/abc' }, pubkey: pk2 },
+        {
+          id: 'hub-ssh',
+          name: 'SSH Box',
+          address: { kind: 'ssh', target: 'dev@box', instance: 'work', binary: bin },
+          pubkey: pk1,
+          notifications: true,
+        },
+        { id: 'hub-wss', name: 'WSS Relay', address: { kind: 'wss', url: 'wss://hub.example/ws', spkiPin: pin }, pubkey: pk2 },
+        // Dropped: plaintext ws://, credentials in the URL, a pin of another form, a relative binary.
+        { id: 'hub-ws', name: 'Plain', address: { kind: 'wss', url: 'ws://hub.example/ws' }, pubkey: pk2 },
+        { id: 'hub-cred', name: 'Cred', address: { kind: 'wss', url: 'wss://u:p@hub.example/ws' }, pubkey: pk2 },
+        { id: 'hub-pin', name: 'Pin', address: { kind: 'wss', url: 'wss://hub.example/ws', spkiPin: 'sha256/abc' }, pubkey: pk2 },
+        { id: 'hub-bin', name: 'Bin', address: { kind: 'ssh', target: 'dev@box', binary: 'bin/hub' }, pubkey: pk1 },
         { id: 'hub-rtc', name: 'RTC Peer', address: { kind: 'rtc', hubId: 'hub-rtc', cloudUrl: 'https://cloud.example' }, pubkey: pk3 },
         {
           id: 'hub-future',
@@ -390,7 +403,12 @@ test('HubsStore writes 0600, preserves unknown future address kinds untouched, a
     await writeFile(store.file, JSON.stringify(initial, null, 2), { mode: 0o600 });
 
     const loaded = await store.load();
-    assert.equal(loaded.length, 4);
+    assert.deepEqual(
+      loaded.map((h) => h.id),
+      ['hub-ssh', 'hub-wss', 'hub-rtc', 'hub-future'],
+    );
+    assert.deepEqual(store.get('hub-ssh')?.address, { kind: 'ssh', target: 'dev@box', instance: 'work', binary: bin });
+    assert.deepEqual(store.get('hub-wss')?.address, { kind: 'wss', url: 'wss://hub.example/ws', spkiPin: pin });
     assert.deepEqual(store.get('hub-future')?.address, {
       kind: 'quic-v9',
       endpoint: 'quic://future.invalid:9999',
@@ -500,6 +518,7 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
       runSshPair: async (opts) => {
         const payload = JSON.parse(opts.stdinJson) as { pubkey: string; name: string };
         assert.equal(payload.pubkey.length, 64);
+        assert.equal(opts.bin, '/opt/hub/bin/hub');
         return {
           ok: true,
           code: 0,
@@ -555,9 +574,10 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
     assert.equal(futureSummary.state, 'unsupported_address');
 
     // Pair over SSH and verify it pins pubkey and connects cleanly.
-    const paired = await mgr.pairSsh({ target: 'dev@lab', instance: 'work', name: 'Lab Box' });
+    const paired = await mgr.pairSsh({ target: 'dev@lab', instance: 'work', name: 'Lab Box', binary: '/opt/hub/bin/hub' });
     assert.equal(paired.ok, true);
     assert.equal(paired.ok && paired.status, 'paired');
+    assert.deepEqual(mgr.store.get('lab-hub')?.address, { kind: 'ssh', target: 'dev@lab', instance: 'work', binary: '/opt/hub/bin/hub' });
     assert.equal(mgr.snapshot('lab-hub').state, 'connected');
     assert.equal(mgr.store.get('lab-hub')?.pubkey, remote.pubkeyHex);
 
@@ -872,6 +892,18 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
   const detachedHubs = await router.dispatch(channels.hubsList, 'call', ev(remoteDetachedSender));
   assert.equal(detachedHubs.allowed, false);
   assert.equal(detachedHubs.code, 'window_not_allowed');
+  // Pairing by code: the main window only, its arguments decoded before the handler runs.
+  router.handle('hubs.pairOffer', async (_s, args) => {
+    called.push(`hubs.pairOffer:${args.offer}`);
+    return { ok: false as const, error: 'cancelled' };
+  });
+  const offerFromDetached = await router.dispatch(channels.hubsPairOffer, 'call', ev(remoteDetachedSender), { offer: 'ABCDE-FGHJK' });
+  assert.equal(offerFromDetached.code, 'window_not_allowed');
+  const badOffer = await router.dispatch(channels.hubsPairOffer, 'call', ev(localMainSender), { offer: 'x', binary: 'relative/hub' });
+  assert.equal(badOffer.code, 'invalid_params');
+  const goodOffer = await router.dispatch(channels.hubsPairOffer, 'call', ev(localMainSender), { offer: '  ABCDE-FGHJK\n' });
+  assert.equal(goodOffer.allowed, true);
+  assert.ok(called.includes('hubs.pairOffer:ABCDE-FGHJK'));
   const detachedForwards = await router.dispatch(channels.forwardsList, 'call', ev(remoteDetachedSender));
   assert.equal(detachedForwards.allowed, true);
 });

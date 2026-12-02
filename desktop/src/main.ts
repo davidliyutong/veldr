@@ -6,6 +6,7 @@ import {
   Menu,
   MessageChannelMain,
   nativeTheme,
+  net,
   Notification,
   powerMonitor,
   safeStorage,
@@ -27,7 +28,15 @@ import { electronPort, refuseChannel, type ElectronPort } from '../../backend/ho
 import registry from '../../spec/generated/registry.json';
 import tokens from '../../spec/tokens.json';
 import { APP_NAME, APP_SLUG } from '../../web/src/brand';
-import type { CloseReason, OpenedFolders, OpenTabWindowOptions, ReparentTarget } from '../../web/src/host/contract';
+import {
+  isWebAppIcon,
+  type CloseReason,
+  type HubPairProgress,
+  type OpenedFolders,
+  type OpenTabWindowOptions,
+  type ReparentTarget,
+  type WebAppIconUpdate,
+} from '../../web/src/host/contract';
 import { detectLocale, translate } from '../../web/src/i18n';
 import type { MessageKey } from '../../web/src/i18n/en';
 import { channels } from './bridge';
@@ -85,7 +94,10 @@ import {
   APP_PARTITION,
   applyBrowserSwitches,
   appWindowPreferences,
+  blocksWebAuthn,
   BROWSER_PARTITION,
+  browserUserAgents,
+  DEFAULT_BROWSER_USER_AGENT_MODE,
   detachedWindowPreferences,
   hostResolver,
   isExternal,
@@ -122,6 +134,7 @@ import {
   type VscodeWebContentsLike,
   type VscodeWebContentsViewLike,
 } from './vscodeHost';
+import { electronIconFetcher, WebAppIcons } from './webAppIcons';
 import { FaviconCache, ProfileWhitelist } from './webApps';
 import { helloFor, helloKeysFor, HELLO_TIMEOUT_MS, POWERSHELL_ARGS, powershellPath, type RunPowerShell } from './windowsHello';
 
@@ -132,6 +145,13 @@ app.setName(APP_NAME);
 if (platform === 'win32') app.setAppUserModelId(APP_ID);
 app.enableSandbox();
 applyBrowserSwitches(app.commandLine, platform);
+// Electron's own user agent (with the app's name and Electron/…), which the
+// app's own windows keep; the app-wide fallback becomes the browser views'
+// standard one, the user agent of what Electron gives no session's (window.open
+// popups, workers), so that a browser session's pages all say one (policy.ts).
+const electronUserAgent = app.userAgentFallback;
+const browserAgents = browserUserAgents(electronUserAgent, APP_NAME, APP_SLUG);
+app.userAgentFallback = browserAgents[DEFAULT_BROWSER_USER_AGENT_MODE];
 const screenshotMode = resolveScreenshotMode({
   env: process.env,
   argv: process.argv,
@@ -167,6 +187,7 @@ const leadingArgs = process.defaultApp ? 2 : 1;
 // The hub, once the app is ready (hub.ts).
 let hub: HubHost | undefined;
 let profileWhitelist: ProfileWhitelist | undefined;
+let webAppIcons: WebAppIcons | undefined;
 let browserHost: BrowserHost | undefined;
 let browserCdp: BrowserCdpController | undefined;
 let desktopBrowserBridge: DesktopBrowserBridge | undefined;
@@ -278,6 +299,12 @@ function ensureRemoteHubRouter(hubId: string): RemoteWindowRouter | undefined {
 function broadcastHubStatus(ev: Parameters<NonNullable<ConstructorParameters<typeof RemoteHubManager>[0]['onStatus']>>[0]): void {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
     mainWindow.webContents.send(channels.hubsStatus, { ...ev, activeHubId: mainHubId });
+  }
+}
+
+function broadcastPairProgress(p: HubPairProgress): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channels.hubsPairProgress, p);
   }
 }
 
@@ -478,7 +505,7 @@ function adaptBrowserSession(ses: Session): BrowserSessionLike {
       setUserAgent: (ua) => ses.setUserAgent(ua),
       setPermissionRequestHandler: (handler) => ses.setPermissionRequestHandler(handler),
       setPermissionCheckHandler: (handler) => ses.setPermissionCheckHandler(handler),
-      onBeforeSendHeaders: (listener) => ses.webRequest.onBeforeSendHeaders(listener),
+      onHeadersReceived: (listener) => ses.webRequest.onHeadersReceived((details, callback) => listener(details, callback)),
       onWillDownload: (listener) => {
         ses.on('will-download', (_ev, item, wc) => listener(item, adaptBrowserContents(wc)));
       },
@@ -716,6 +743,8 @@ function openExternal(url: string) {
 // own stricter handlers in browserHost.ts / vscodeHost.ts.
 app.on('web-contents-created', (_event, contents) => {
   if (managedBrowserSessions.has(contents.session) || managedVscodeSessions.has(contents.session)) return;
+  // The app's own windows keep Electron's user agent (the fallback is the browser views').
+  contents.setUserAgent(electronUserAgent);
   const info = sessionOrigins.get(contents.session) ?? { origin, partition: APP_PARTITION };
   contents.on('will-navigate', (event, url) => {
     if (!isInternal(url, info.origin)) {
@@ -1027,6 +1056,17 @@ ipc.handle('profiles.deletePartition', async (_ctx, profileId) =>
   profileWhitelist ? await profileWhitelist.deletePartition(profileId) : false,
 );
 ipc.handle('profiles.sync', async () => (profileWhitelist ? await profileWhitelist.sync() : { ok: false, profiles: [] }));
+// Detected Web App icons (webAppIcons.ts): raster data URLs of at most 32 KiB only.
+ipc.handle('profiles.appIcons', () => ({ icons: (webAppIcons?.list() ?? []).filter((u) => isWebAppIcon(u.icon)) }));
+
+/** Tells every window of the app that a Web App's detected icon changed. */
+function broadcastAppIcon(update: WebAppIconUpdate): void {
+  if (!isWebAppIcon(update.icon)) return;
+  const wins = [mainWindow, ...[...detachedWindows.values()].map((e) => e.win)];
+  for (const win of wins) {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channels.profilesAppIcon, update);
+  }
+}
 
 // Isolated-origin VS Code WebContentsView endpoints (vscodeHost.ts):
 // strictly bind each view to the calling window's active hubId so remote
@@ -1047,6 +1087,10 @@ ipc.handle('hubs.list', async () =>
 ipc.handle('hubs.pairSsh', async (_ctx, args) =>
   remoteHubs ? await remoteHubs.pairSsh(args) : ({ ok: false, error: 'unavailable' } as const),
 );
+ipc.handle('hubs.pairOffer', async (_ctx, args) =>
+  remoteHubs ? await remoteHubs.pairOffer(args) : ({ ok: false, error: 'unavailable' } as const),
+);
+ipc.handle('hubs.cancelPair', () => (remoteHubs ? remoteHubs.cancelPair() : false));
 ipc.handle('hubs.remove', async (_ctx, hubId) => (remoteHubs ? await remoteHubs.removeHub(hubId) : false));
 ipc.handle('hubs.switchWindowHub', (_ctx, hubId) => hubSwitcher.request(hubId));
 ipc.handle('hubs.reconnect', async (_ctx, hubId) => (remoteHubs ? await remoteHubs.reconnect(hubId) : false));
@@ -1609,7 +1653,7 @@ if (debugPort.kind === 'rejected') {
       // Native browser views live in isolated partitions (`persist:browser` and
       // whitelisted `persist:profile-<id>`), configured uniformly with fullscreen
       // permission only, system DNS/proxy, default Chromium cert checks, no preload,
-      // and User-Agent stripping (preserving `Electron/` on accounts.google.com).
+      // and one User-Agent per partition (its Web Apps' option, standard by default).
       const userDataDir = app.getPath('userData');
       const prepareKeychain = keychainStep();
       const hubsManager = new RemoteHubManager({
@@ -1624,6 +1668,7 @@ if (debugPort.kind === 'rejected') {
           await hubSes.clearCache();
         },
         onStatus: broadcastHubStatus,
+        onPairProgress: broadcastPairProgress,
         onConnected: (hubId, sess) => {
           remoteVault?.invalidate(hubId);
           remoteForwards?.onHubReconnected(hubId, sess);
@@ -1693,13 +1738,33 @@ if (debugPort.kind === 'rejected') {
         userDataDir,
         platform,
         onProfileRemoved: (profileId) => browserHost?.clearProfile(profileId),
+        onAppsSynced: (apps) => {
+          browserHost?.applyUserAgentModes();
+          webAppIcons?.sync(apps);
+        },
       });
       profileWhitelist = profiles;
       const favicons = new FaviconCache({ dir: join(userDataDir, 'browser-favicons') });
+      webAppIcons = new WebAppIcons({
+        origin,
+        cache: new FaviconCache({ dir: join(userDataDir, 'web-app-icons'), iconsOnly: true }),
+        // Through the session of the app's own profile, once it is whitelisted.
+        fetcherFor: (profile) => {
+          const part = profiles.resolve(profile);
+          if (!part.ok || !browserHost) return undefined;
+          browserHost.configureSession(part.partition);
+          const ses = session.fromPartition(part.partition);
+          return electronIconFetcher((o) => net.request({ ...o, session: ses }));
+        },
+        onIcon: broadcastAppIcon,
+      });
       browserHost = new BrowserHost({
         origin,
         appName: APP_NAME,
         appSlug: APP_SLUG,
+        userAgents: browserAgents,
+        blockWebAuthn: blocksWebAuthn(platform),
+        onAppFavicon: (app, dataUrl) => webAppIcons?.noteFavicon(app, dataUrl),
         profiles,
         favicons,
         getWindow: getHostWindow,

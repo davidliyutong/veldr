@@ -156,7 +156,9 @@ export function fingerprintStoredScene(data: WhiteboardData | undefined): string
   return serializeScene(data.elements ?? [], data.appState ?? {}, data.files ?? {}).fingerprint;
 }
 
-/** Estimates exact JSON request body bytes for PUT /api/p/whiteboard/boards/:boardId. */
-export function savePayloadBytes(version: number, title: string, data: WhiteboardData): number {
-  return utf8ByteLength(JSON.stringify({ version, title, data }));
+/** The exact JSON request body bytes of a scene save (PUT
+ * /api/p/whiteboard/boards/:boardId, which carries no title: a rename has a
+ * route of its own). */
+export function savePayloadBytes(version: number, data: WhiteboardData): number {
+  return utf8ByteLength(JSON.stringify({ version, data }));
 }

@@ -97,6 +97,7 @@ function stdioHost(opts: { maxMessage?: number; maxFrame?: number; onParentDisco
       identity: undefined as never,
       devices: undefined as never,
       hublink: undefined as never,
+      publisher: undefined as never,
       run: (signal) => (stopped = new Promise((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })))),
     }),
     port: (p) => p,

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
+import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import { computeSpkiSha256, formatSpkiPin, generateSelfSignedCert } from '#shared/proto/hublink-transports/cert.ts';
@@ -22,7 +23,8 @@ import { createHub } from '../hub.ts';
 import { Guard } from '../http/guard.ts';
 import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
-import { HublinkServer, sendHublinkRequest } from './index.ts';
+import { waitFor } from '../testing.ts';
+import { DEFAULT_MAX_HANDSHAKES_PER_REMOTE, DEFAULT_MAX_SESSIONS, HublinkCloseReason, HublinkServer, sendHublinkRequest } from './index.ts';
 import { RENEW_BEFORE_DAYS, SELF_SIGNED_VALID_DAYS, loadOrCreateSelfSignedCert, parseListenAddress, startWssEndpoint } from './wss.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -150,20 +152,22 @@ describe('a paired device over the WSS endpoint', () => {
     expect(String(opened?.remote)).toMatch(/^(127\.0\.0\.1|\[::ffff:127\.0\.0\.1\]):\d+$/);
   });
 
-  test('a device the Hub does not know gets the pairing mode only, and a wrong pin no TLS session', async () => {
+  test('a device the Hub does not know is refused, or with pairing codes on gets the pairing mode only, and a wrong pin no TLS session', async () => {
     const r = rig();
     const ep = await startWssEndpoint(r.server, { listen: '127.0.0.1:0', logger: discard });
     cleanups.push(() => ep.close());
 
     const stranger = generateX25519KeyPair();
-    const session = await openClientSession(
-      await connectWssTransport({ url: ep.url, tls: { mode: 'pinned', pinnedSpkiSha256: ep.spkiPin } }),
-      {
+    const open = async () =>
+      openClientSession(await connectWssTransport({ url: ep.url, tls: { mode: 'pinned', pinnedSpkiSha256: ep.spkiPin } }), {
         hello: hello('stranger'),
         staticKeyPair: stranger,
         serverStaticPubKey: r.identity.staticKeyPair.publicKey,
-      },
-    );
+      });
+    await expect(open()).rejects.toMatchObject({ code: 'device_unknown' });
+
+    r.server.setPolicy({ pairingCode: true });
+    const session = await open();
     cleanups.push(() => session.close());
     expect(session.mode).toBe('pairing');
 
@@ -191,6 +195,58 @@ describe('a paired device over the WSS endpoint', () => {
     expect(r.records.some((x) => x.event === 'device.pair')).toBe(false);
   });
 
+  test("network peers' idle connections never keep a device relayed by dial from connecting", async () => {
+    const r = rig();
+    const ep = await startWssEndpoint(r.server, {
+      listen: '127.0.0.1:0',
+      selfSignedFile: join(tempDir(), 'hub-wss.json'),
+      logger: discard,
+    });
+    cleanups.push(() => ep.close());
+    const kp = generateX25519KeyPair();
+    r.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner' });
+    const relayedSession = async () => {
+      const { client, server } = createMemoryTransportPair();
+      const accepted = r.server.acceptTransport(server, { relayed: true });
+      const session = await openClientSession(client, {
+        hello: hello('desk'),
+        staticKeyPair: kp,
+        serverStaticPubKey: r.identity.staticKeyPair.publicKey,
+        handshakeTimeoutMs: 2000,
+      });
+      await accepted;
+      cleanups.push(() => session.close());
+      return session;
+    };
+
+    // Eight WSS connections from one address that never start Noise IK:
+    // that address holds at most two handshakes, the rest are closed.
+    const idle = await Promise.all(
+      Array.from({ length: 8 }, () => connectWssTransport({ url: ep.url, tls: { mode: 'pinned', pinnedSpkiSha256: ep.spkiPin } })),
+    );
+    let closed = 0;
+    for (const t of idle) {
+      t.onClose(() => closed++);
+      cleanups.push(() => t.close());
+    }
+    await waitFor('the extra connections closed', () => closed === 8 - DEFAULT_MAX_HANDSHAKES_PER_REMOTE);
+    expect((await relayedSession()).mode).toBe('normal');
+
+    // Network peers of many addresses fill the network's handshake budget:
+    // connections over client.sock have their own.
+    const peers = Array.from({ length: DEFAULT_MAX_SESSIONS }, () => createMemoryTransportPair());
+    peers.forEach(({ client, server }, i) => {
+      cleanups.push(() => client.close());
+      void r.server.acceptTransport(server, { remote: `198.51.100.${i + 1}:4000` });
+    });
+    const { client: late, server: lateServer } = createMemoryTransportPair();
+    const refused = new Promise<string>((resolve) => lateServer.onClose(resolve));
+    void r.server.acceptTransport(lateServer, { remote: '203.0.113.9:4000' });
+    expect(await refused).toBe(HublinkCloseReason.MaxSessions);
+    late.close();
+    expect((await relayedSession()).mode).toBe('normal');
+  });
+
   test('serves a certificate the operator gives, which clients verify the usual way', async () => {
     const r = rig();
     const dir = tempDir();
@@ -211,5 +267,29 @@ describe('a paired device over the WSS endpoint', () => {
     await expect(startWssEndpoint(r.server, { listen: '127.0.0.1:0', certFile: join(dir, 'cert.pem'), logger: discard })).rejects.toThrow(
       'needs its key',
     );
+  });
+
+  test("says when the operator's certificate files changed", async () => {
+    const r = rig();
+    const dir = tempDir();
+    const first = generateSelfSignedCert({ dnsNames: ['localhost'] });
+    writeFileSync(join(dir, 'cert.pem'), first.certPem);
+    writeFileSync(join(dir, 'key.pem'), first.keyPem);
+    const ep = await startWssEndpoint(r.server, {
+      listen: '127.0.0.1:0',
+      certFile: join(dir, 'cert.pem'),
+      keyFile: join(dir, 'key.pem'),
+      logger: discard,
+    });
+    cleanups.push(() => ep.close());
+    expect(ep.certChanged()).toBe(false);
+    const renewed = generateSelfSignedCert({ dnsNames: ['localhost'] });
+    writeFileSync(join(dir, 'cert.pem'), renewed.certPem);
+    writeFileSync(join(dir, 'key.pem'), renewed.keyPem);
+    expect(ep.certChanged()).toBe(true);
+    // A key that does not go with the certificate: the one served stays.
+    writeFileSync(join(dir, 'key.pem'), first.keyPem);
+    expect(() => ep.certChanged()).toThrow();
+    expect(ep.spkiPin).toBe(first.spkiPin);
   });
 });

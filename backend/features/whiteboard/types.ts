@@ -86,6 +86,11 @@ export type BindWorkspacesResult =
   | { ok: false; reason: 'not_found' }
   | { ok: false; reason: 'read_only' };
 
+/** A rename: the board as it is now; `changed` is false when the title was
+ * the same (nothing written). */
+export type RenameBoardResult =
+  { ok: true; board: WhiteboardSummary; changed: boolean } | { ok: false; reason: 'not_found' } | { ok: false; reason: 'read_only' };
+
 export type DeleteBoardResult = { ok: true; id: string } | { ok: false; reason: 'not_found' } | { ok: false; reason: 'read_only' };
 
 export interface WhiteboardPersistence {
@@ -94,6 +99,8 @@ export interface WhiteboardPersistence {
   create(input: CreateBoardInput): Promise<CreateBoardResult>;
   save(id: string, input: SaveBoardInput): Promise<SaveBoardResult>;
   setWorkspaces(id: string, workspaces: readonly WorkspaceRef[], nowMs?: number): Promise<BindWorkspacesResult>;
+  /** Sets the title only: the version and the scene stay as they are. */
+  rename(id: string, title: string, nowMs?: number): Promise<RenameBoardResult>;
   delete(id: string): Promise<DeleteBoardResult>;
   forgetMachine(machine: string): Promise<number>;
   close?(): Promise<void>;
@@ -161,6 +168,10 @@ export const saveBoardBodySchema = z
   .refine((v) => v.title !== undefined || v.data !== undefined, {
     message: 'at least one of title or data must be provided',
   });
+
+export const renameBoardBodySchema = z.object({
+  title: z.string().max(WHITEBOARD_MAX_TITLE_CHARS * 2),
+});
 
 export const bindWorkspacesBodySchema = z.object({
   workspaces: z.array(workspaceRefSchema).max(WHITEBOARD_MAX_WORKSPACES_PER_BOARD),

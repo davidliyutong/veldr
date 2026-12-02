@@ -7,8 +7,18 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { sniffWebAppIconMime } from '../../backend/kernel/webapps/icons';
 import { CONTRACT_LIMITS, type BrowserViewError, type ProfileSyncResult } from '../../web/src/host/contract';
-import { BROWSER_PARTITION, isValidProfileId, PROFILE_DIR_PREFIX, profilePartition, safeWebUrl } from './policy';
+import {
+  BROWSER_PARTITION,
+  DEFAULT_BROWSER_USER_AGENT_MODE,
+  isBrowserUserAgentMode,
+  isValidProfileId,
+  PROFILE_DIR_PREFIX,
+  profilePartition,
+  safeWebUrl,
+  type BrowserUserAgentMode,
+} from './policy';
 
 export const MAX_FAVICON_ICONS = 64;
 export const MAX_FAVICON_BYTES = 32 * 1024;
@@ -107,6 +117,60 @@ export function parseWebAppsProfileIds(reply: unknown): string[] | undefined {
   return out;
 }
 
+/** What the main process keeps of a Web App from `GET /api/web-apps`: where
+ * its start page is, its profile, the user agent of that profile, and whether
+ * its icon is detected (`auto`). Names and images stay with the page. */
+export interface SyncedWebApp {
+  readonly id: string;
+  readonly url: string;
+  readonly profile?: string;
+  readonly userAgent: BrowserUserAgentMode;
+  readonly autoIcon: boolean;
+}
+
+/** Parses the apps of a `GET /api/web-apps` payload (as the built-in Hub
+ * validated them: backend/kernel/webapps/store.ts), or undefined when one does
+ * not read, so that a sync fails closed. */
+export function parseWebAppsApps(reply: unknown): SyncedWebApp[] | undefined {
+  if (typeof reply !== 'object' || reply === null) return undefined;
+  const rawApps = (reply as { apps?: unknown }).apps;
+  if (rawApps === undefined) return [];
+  if (!Array.isArray(rawApps) || rawApps.length > CONTRACT_LIMITS.maxWebApps) return undefined;
+  const out: SyncedWebApp[] = [];
+  const seen = new Set<string>();
+  for (const item of rawApps) {
+    if (typeof item !== 'object' || item === null) return undefined;
+    const a = item as { id?: unknown; url?: unknown; profile?: unknown; userAgent?: unknown; icon?: unknown };
+    if (typeof a.id !== 'string' || !isValidProfileId(a.id) || seen.has(a.id)) return undefined;
+    if (typeof a.url !== 'string' || a.url.length > CONTRACT_LIMITS.maxWebUrlLen) return undefined;
+    if (a.profile != null && (typeof a.profile !== 'string' || !isValidProfileId(a.profile))) return undefined;
+    const userAgent = a.userAgent == null ? DEFAULT_BROWSER_USER_AGENT_MODE : a.userAgent;
+    if (!isBrowserUserAgentMode(userAgent)) return undefined;
+    const kind = a.icon == null ? 'auto' : typeof a.icon === 'object' ? (a.icon as { kind?: unknown }).kind : undefined;
+    seen.add(a.id);
+    out.push({
+      id: a.id,
+      url: a.url,
+      ...(typeof a.profile === 'string' && a.profile ? { profile: a.profile } : {}),
+      userAgent,
+      autoIcon: kind === 'auto',
+    });
+  }
+  return out;
+}
+
+/** The user agent of each named profile's partition: what its apps ask for
+ * (the built-in Hub refuses apps of one profile that disagree; the first one
+ * counts should a hand edit slip through). The Default partition is never in
+ * it: it keeps DEFAULT_BROWSER_USER_AGENT_MODE. */
+export function profileUserAgentModes(apps: readonly SyncedWebApp[]): Map<string, BrowserUserAgentMode> {
+  const out = new Map<string, BrowserUserAgentMode>();
+  for (const a of apps) {
+    if (a.profile && !out.has(a.profile)) out.set(a.profile, a.userAgent);
+  }
+  return out;
+}
+
 export type PartitionResolution =
   | { readonly ok: true; readonly partition: string; readonly profile?: string }
   | { readonly ok: false; readonly error: Extract<BrowserViewError, 'unknown_profile' | 'deleted_profile'> };
@@ -116,6 +180,8 @@ export interface ProfileWhitelistOptions {
   userDataDir: string;
   platform?: string;
   onProfileRemoved?: (profileId: string) => Promise<void> | void;
+  /** Called after each successful sync with the apps it read (user agents, icons). */
+  onAppsSynced?: (apps: readonly SyncedWebApp[]) => void;
 }
 
 /** Authoritative main-process whitelist of browser identity profiles read from
@@ -125,6 +191,8 @@ export interface ProfileWhitelistOptions {
 export class ProfileWhitelist {
   private readonly allowed = new Set<string>();
   private readonly deleted = new Set<string>();
+  private syncedApps: readonly SyncedWebApp[] = [];
+  private userAgentModes = new Map<string, BrowserUserAgentMode>();
   private synced = false;
   private startupCleaned = false;
   private syncing?: Promise<ProfileSyncResult>;
@@ -139,6 +207,18 @@ export class ProfileWhitelist {
   /** Snapshot of currently allowed profile IDs. */
   list(): string[] {
     return [...this.allowed].sort();
+  }
+
+  /** The apps of the last successful sync. */
+  apps(): readonly SyncedWebApp[] {
+    return this.syncedApps;
+  }
+
+  /** The user agent of a partition's sessions: the Default partition's is
+   * always DEFAULT_BROWSER_USER_AGENT_MODE; a named profile's is what its
+   * apps ask for. */
+  userAgentMode(profileId?: string): BrowserUserAgentMode {
+    return (profileId && this.userAgentModes.get(profileId)) || DEFAULT_BROWSER_USER_AGENT_MODE;
   }
 
   /** Resolves the session partition for an optional profile id.
@@ -167,14 +247,17 @@ export class ProfileWhitelist {
 
   private async doSync(): Promise<ProfileSyncResult> {
     let ids: string[] | undefined;
+    let apps: SyncedWebApp[] | undefined;
     try {
       const res = await this.o.hub.fetch('/api/web-apps', { signal: AbortSignal.timeout(5_000) });
       if (!res.ok) return { ok: false, profiles: this.list() };
-      ids = parseWebAppsProfileIds(await res.json());
+      const reply = await res.json();
+      ids = parseWebAppsProfileIds(reply);
+      apps = parseWebAppsApps(reply);
     } catch {
       return { ok: false, profiles: this.list() };
     }
-    if (!ids) return { ok: false, profiles: this.list() };
+    if (!ids || !apps) return { ok: false, profiles: this.list() };
 
     const next = new Set(ids);
     const removed: string[] = [];
@@ -188,7 +271,10 @@ export class ProfileWhitelist {
       this.deleted.delete(id);
     }
     for (const id of removed) this.deleted.add(id);
+    this.syncedApps = apps;
+    this.userAgentModes = profileUserAgentModes(apps);
     this.synced = true;
+    this.o.onAppsSynced?.(apps);
 
     if (!this.startupCleaned) {
       this.startupCleaned = true;
@@ -217,7 +303,9 @@ export class ProfileWhitelist {
 
 // ---- Bounded local favicon cache (max 64 icons, max 32 KiB each) ----
 
-function normalizeMime(contentType: string | null | undefined, bytes: Uint8Array): string | undefined {
+function normalizeMime(contentType: string | null | undefined, bytes: Uint8Array, iconsOnly: boolean): string | undefined {
+  // A Web App's icon is what its bytes are, among the raster types only.
+  if (iconsOnly) return sniffWebAppIconMime(bytes);
   if (contentType) {
     const base = contentType.split(';', 1)[0]!.trim().toLowerCase();
     if (ALLOWED_FAVICON_MIMES.has(base)) return base;
@@ -251,9 +339,13 @@ interface DiskIconRecord {
   url: string;
   dataUrl: string;
   touchedAt: number;
+  /** When the icon was fetched (absent in records of earlier builds: touchedAt). */
+  storedAt?: number;
 }
 
-async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8Array | undefined> {
+/** Reads at most maxBytes of a response's body (refusing a larger declared
+ * length up front), or undefined when it is empty or longer. */
+export async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8Array | undefined> {
   const lenHeader = res.headers.get('content-length');
   if (lenHeader) {
     const declared = Number(lenHeader);
@@ -297,6 +389,15 @@ export interface FaviconCacheOptions {
   maxIcons?: number;
   maxBytes?: number;
   now?: () => number;
+  /** Keeps Web App icons only: PNG, JPEG, ICO or WebP as their bytes say,
+   * whatever Content-Type the server gave (never SVG). */
+  iconsOnly?: boolean;
+}
+
+interface MemIcon {
+  dataUrl: string;
+  touchedAt: number;
+  storedAt: number;
 }
 
 /** Local LRU cache for browser view favicons (max 64 icons, max 32 KiB raw
@@ -306,7 +407,8 @@ export class FaviconCache {
   private readonly maxIcons: number;
   private readonly maxBytes: number;
   private readonly now: () => number;
-  private readonly mem = new Map<string, { dataUrl: string; touchedAt: number }>();
+  private readonly iconsOnly: boolean;
+  private readonly mem = new Map<string, MemIcon>();
   private loaded = false;
 
   constructor(o: FaviconCacheOptions = {}) {
@@ -314,6 +416,7 @@ export class FaviconCache {
     this.maxIcons = o.maxIcons ?? MAX_FAVICON_ICONS;
     this.maxBytes = o.maxBytes ?? MAX_FAVICON_BYTES;
     this.now = o.now ?? Date.now;
+    this.iconsOnly = o.iconsOnly === true;
   }
 
   get size(): number {
@@ -331,7 +434,7 @@ export class FaviconCache {
     } catch {
       return;
     }
-    const items: Array<{ key: string; dataUrl: string; touchedAt: number }> = [];
+    const items: Array<{ key: string } & MemIcon> = [];
     for (const file of files) {
       if (!/^[0-9a-f]{32}\.json$/.test(file)) continue;
       const full = join(this.dir, file);
@@ -340,18 +443,24 @@ export class FaviconCache {
         if (!st.isFile() || st.size > 64 * 1024) continue;
         const parsed = JSON.parse(readFileSync(full, 'utf8')) as Partial<DiskIconRecord>;
         if (typeof parsed.dataUrl === 'string' && parsed.dataUrl.startsWith('data:image/') && typeof parsed.touchedAt === 'number') {
-          items.push({ key: file.slice(0, 32), dataUrl: parsed.dataUrl, touchedAt: parsed.touchedAt });
+          const storedAt = typeof parsed.storedAt === 'number' ? parsed.storedAt : parsed.touchedAt;
+          items.push({ key: file.slice(0, 32), dataUrl: parsed.dataUrl, touchedAt: parsed.touchedAt, storedAt });
         }
       } catch {
         // ignore corrupt cache file
       }
     }
     items.sort((a, b) => a.touchedAt - b.touchedAt);
-    for (const item of items) this.mem.set(item.key, { dataUrl: item.dataUrl, touchedAt: item.touchedAt });
+    for (const item of items) this.mem.set(item.key, { dataUrl: item.dataUrl, touchedAt: item.touchedAt, storedAt: item.storedAt });
     this.evict();
   }
 
   get(url: string): string | undefined {
+    return this.entry(url)?.dataUrl;
+  }
+
+  /** The cached icon under `url` and when it was fetched (refreshing its LRU place). */
+  entry(url: string): { dataUrl: string; storedAt: number } | undefined {
     this.ensureLoaded();
     const key = faviconKey(url);
     const entry = this.mem.get(key);
@@ -360,20 +469,32 @@ export class FaviconCache {
     this.mem.delete(key);
     entry.touchedAt = this.now();
     this.mem.set(key, entry);
-    return entry.dataUrl;
+    return { dataUrl: entry.dataUrl, storedAt: entry.storedAt };
+  }
+
+  /** Forgets the icon under `url` (memory and disk). */
+  delete(url: string): void {
+    this.ensureLoaded();
+    const key = faviconKey(url);
+    if (!this.mem.delete(key) || !this.dir) return;
+    try {
+      rmSync(join(this.dir, `${key}.json`), { force: true });
+    } catch {
+      // ignore
+    }
   }
 
   put(url: string, contentType: string | null | undefined, bytes: Uint8Array): string | undefined {
     this.ensureLoaded();
     if (bytes.byteLength === 0 || bytes.byteLength > this.maxBytes) return undefined;
-    const mime = normalizeMime(contentType, bytes);
+    const mime = normalizeMime(contentType, bytes, this.iconsOnly);
     if (!mime) return undefined;
     const dataUrl = `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`;
     const key = faviconKey(url);
     const touchedAt = this.now();
     this.mem.delete(key);
-    this.mem.set(key, { dataUrl, touchedAt });
-    if (this.dir) this.writeDisk(key, { url, dataUrl, touchedAt });
+    this.mem.set(key, { dataUrl, touchedAt, storedAt: touchedAt });
+    if (this.dir) this.writeDisk(key, { url, dataUrl, touchedAt, storedAt: touchedAt });
     this.evict();
     return dataUrl;
   }
@@ -389,7 +510,7 @@ export class FaviconCache {
     const dataMatch = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(faviconUrl);
     if (dataMatch) {
       const mime = dataMatch[1]!.toLowerCase();
-      if (!ALLOWED_FAVICON_MIMES.has(mime)) return '';
+      if (!ALLOWED_FAVICON_MIMES.has(mime) && !this.iconsOnly) return '';
       const raw = Buffer.from(dataMatch[2]!.replace(/\s+/g, ''), 'base64');
       return this.put(faviconUrl, mime, raw) ?? '';
     }

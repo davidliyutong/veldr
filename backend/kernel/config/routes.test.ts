@@ -13,6 +13,7 @@ import { uiRoutes } from '../ui/routes.ts';
 import { Keybindings } from './keybindings/index.ts';
 import { besideSettings, settingsPath } from './paths.ts';
 import { settingsRoutes } from './routes.ts';
+import { REMOTE, RemoteKey } from './remote.ts';
 import { bool, defineModule, enumOf, Settings } from './settings/index.ts';
 
 const temps: string[] = [];
@@ -29,11 +30,14 @@ const MODULE = defineModule({
   },
 });
 
-function setup(o: { level?: Level } = {}) {
+/** The hub's remote publishing: admin settings. */
+const ADMIN_KEYS = Object.values(RemoteKey);
+
+function setup(o: { level?: Level; remote?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'config-routes-'));
   temps.push(dir);
   const settingsFile = settingsPath(dir, 'dev');
-  const settings = new Settings(settingsFile, { modules: [MODULE], flags: { flagged: 'on' } });
+  const settings = new Settings(settingsFile, { modules: o.remote ? [MODULE, REMOTE] : [MODULE], flags: { flagged: 'on' } });
   const keybindings = new Keybindings(besideSettings(settingsFile, 'keybindings'));
   const audited: { event: string; fields?: AuditFields }[] = [];
   const audit: Audit = { log: (_who, event, fields) => void audited.push({ event, fields }) };
@@ -198,6 +202,31 @@ describe('settings routes', () => {
     expect(await call('DELETE', '/api/settings?key=s.mode')).toMatchObject({ status: 403 });
     expect(await call('DELETE', '/api/settings/unknown')).toMatchObject({ status: 403 });
     expect(await call('PUT', '/api/keybindings', [])).toMatchObject({ status: 403 });
+  });
+
+  test("an operator changes settings but not an administrator's (the remote.* ones), which the definitions mark", async () => {
+    const operator = setup({ level: 'operate', remote: true });
+    for (const path of ['/api/backend/settings', '/api/settings']) {
+      expect(await operator.call('PUT', path, { key: 's.remote', value: false })).toMatchObject({ status: 200 });
+      expect(await operator.call('PUT', path, { key: RemoteKey.WssListen, value: '0.0.0.0:8443' })).toMatchObject({
+        status: 403,
+        body: { error: 'forbidden' },
+      });
+      expect(await operator.call('DELETE', `${path}?key=${RemoteKey.Ssh}`)).toMatchObject({ status: 403 });
+    }
+    expect(operator.settings.get(RemoteKey.WssListen)).toBe('');
+    const defs = (await operator.call('GET', '/api/backend/settings')).body.definitions as Array<{ key: string; admin?: boolean }>;
+    expect(defs.filter((d) => d.admin).map((d) => d.key)).toEqual(ADMIN_KEYS);
+    operator.stop();
+
+    const admin = setup({ level: 'admin', remote: true });
+    expect(await admin.call('PUT', '/api/backend/settings', { key: RemoteKey.WssListen, value: '127.0.0.1:8443' })).toMatchObject({
+      status: 200,
+    });
+    expect(admin.settings.get(RemoteKey.WssListen)).toBe('127.0.0.1:8443');
+    // The desktop app's windows are admin.
+    expect(await admin.call('PUT', '/api/backend/settings', { key: RemoteKey.Ssh, value: 'on' }, true)).toMatchObject({ status: 200 });
+    admin.stop();
   });
 });
 

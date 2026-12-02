@@ -9,7 +9,8 @@
 //   existing tab matching same App + same profile, and exposes context menu actions.
 // - Browser client shows desktop-only placeholder for App tabs and desktop-only note for dev
 //   pages with a profile.
-// - Settings page (`WebAppsSettings`) manages CRUD + 64/64 limits + 4-step delete-profile flow.
+// - Settings page (`WebAppsSettings`) manages CRUD + 64/64 limits + 4-step delete-profile flow,
+//   and removes an App only once confirmed, as the sidebar does.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -81,7 +82,9 @@ describe('App tabs layout persistence, placeholders & profile switching', () => 
     h = await mountPane({ app: 'console', profile: 'work' }, { webApps: CATALOG });
     await flush();
 
-    expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'https://console.example.com/', profile: 'work', isApp: true }]);
+    expect(desktop!.browserCreates).toEqual([
+      { viewId: 'a|p1', url: 'https://console.example.com/', profile: 'work', isApp: true, app: 'console' },
+    ]);
     expect(pageTitle(h.view())).toBe('Console');
 
     // Emit navigation to a deeper path with a page title.
@@ -143,6 +146,7 @@ describe('App tabs layout persistence, placeholders & profile switching', () => 
       url: 'https://console.example.com/billing',
       profile: 'personal',
       isApp: true,
+      app: 'console',
     });
   });
 
@@ -172,6 +176,7 @@ describe('App tabs layout persistence, placeholders & profile switching', () => 
       viewId: 'a|p1',
       url: 'https://console.example.com/',
       isApp: true,
+      app: 'console',
     });
   });
 
@@ -324,7 +329,52 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
       url: 'https://console.example.com/',
       profile: 'work',
       isApp: true,
+      app: 'console',
     });
+  });
+
+  it('removes an App only once confirmed, with the same question as the sidebar', async () => {
+    const savedDocs: Array<{ apps: unknown[]; profiles: unknown[] }> = [];
+    fakeBrowserApi({
+      putWebApps: (body) => {
+        savedDocs.push(body as { apps: unknown[]; profiles: unknown[] });
+        return json({ ...body, rev: savedDocs.length + 1 });
+      },
+    });
+    seedCatalog();
+    extraHost = document.createElement('div');
+    document.body.append(extraHost);
+    extraRoot = createRoot(extraHost);
+    await act(async () => extraRoot!.render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null })));
+    const remove = () => extraHost!.querySelector<HTMLButtonElement>('[data-testid="webapps-delete-app-console"]');
+
+    // Cancelled: nothing saved, the App stays.
+    await click(remove());
+    let dlg = useDialog.getState().current;
+    expect(dlg).toMatchObject({
+      kind: 'confirm',
+      title: t('browser.webApps.removeConfirmTitle'),
+      message: t('browser.webApps.removeConfirm', { name: 'Console' }),
+      confirm: t('browser.webApps.remove'),
+      danger: true,
+    });
+    await act(async () => {
+      if (dlg?.kind === 'confirm') dlg.resolve(false);
+    });
+    await flush();
+    expect(savedDocs).toHaveLength(0);
+    expect(remove()).not.toBeNull();
+
+    // Confirmed: saved without it.
+    await click(remove());
+    dlg = useDialog.getState().current;
+    await act(async () => {
+      if (dlg?.kind === 'confirm') dlg.resolve(true);
+    });
+    await flush();
+    expect(savedDocs).toHaveLength(1);
+    expect(savedDocs[0].apps).toEqual([]);
+    expect(savedDocs[0].profiles).toEqual([WORK, PERSONAL]);
   });
 
   it('enforces 64/64 limits for profiles and Web Apps', async () => {

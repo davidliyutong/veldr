@@ -15,6 +15,11 @@ import type { HpkePushKeyRecord, MobileDeviceKeyBundle } from './keys.ts';
 
 export const IDB_VERSION = 1;
 
+/** The namespace's account of hubs paired directly by code over their WSS
+ * endpoint (`../auth/directPairing.ts`), which belong to no cloud account.
+ * Cloud account ids never take this value. */
+export const LOCAL_ACCOUNT_ID = 'local';
+
 export type StoreName = 'device_keys' | 'push_keys' | 'pairings' | 'sessions' | 'ui_state';
 
 const ALL_STORES: readonly StoreName[] = ['device_keys', 'push_keys', 'pairings', 'sessions', 'ui_state'];
@@ -29,11 +34,15 @@ export interface DirectEndpointRecord {
 /** Paired Hub record strictly scoped to `(accountId, hubId)`. */
 export interface HubPairingRecord {
   readonly nsKey: string;
+  /** The cloud account of a pairing made through the cloud (v1 QR payload),
+   * or LOCAL_ACCOUNT_ID for one made directly with the Hub by code. */
   readonly accountId: string;
   readonly hubId: string;
   readonly hubName: string;
   /** Pinned 32-byte Hub static X25519 public key (base64url) captured from QR pairing. */
   readonly hubPubkey: string;
+  /** The Hub's id of this device; '' when a direct pairing found the device
+   * already paired and the Hub did not say. */
   readonly deviceId: string;
   readonly deviceName: string;
   readonly directEndpoints: readonly DirectEndpointRecord[];

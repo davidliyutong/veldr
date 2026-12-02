@@ -5,8 +5,9 @@
 // stays until Esc or Done: the state (listening with its level, paused,
 // connecting), where the text goes, the last two texts added (a terminal's
 // text to check and edit before Insert), then Pause (Enter) or Resume, AI
-// Polish of what the session added, Undo of the last sentence, and Done,
-// with how push-to-talk's key pauses while it listens.
+// Polish of what the session added, Undo of the last sentence, and Done.
+// How push-to-talk's key pauses while it listens is one line of the head,
+// cut short when there is no room, so the buttons below never move.
 import { memo, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, CircleAlert, FileCode, LoaderCircle, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
@@ -148,6 +149,7 @@ export function DictationHud() {
   if (!visible || typeof document === 'undefined') return null;
 
   const isLive = live(phase);
+  const pttHint = isLive ? pushToTalkHint(ptt.mode, ptt.key) : undefined;
   const body =
     phase === 'error' ? (
       <div className="ai-dictation-body">
@@ -188,8 +190,10 @@ export function DictationHud() {
       </div>
     );
 
+  // A portal whose React parent is the status bar: a right click in it
+  // stays here (the browser's menu of the text), never the bar's menu.
   return createPortal(
-    <div ref={float.ref} className="ai-dictation" data-float="" style={float.style}>
+    <div ref={float.ref} className="ai-dictation" data-float="" style={float.style} onContextMenu={(e) => e.stopPropagation()}>
       <div className={`ai-dictation-panel${isLive ? ' is-live' : ''}`} role="dialog" aria-label={t('ai.speech.hudTitle')}>
         <div className="ai-dictation-head">
           <StateLabel phase={phase} flushing={flushing} autoPaused={autoPaused} />
@@ -198,6 +202,11 @@ export function DictationHud() {
             <span className="ai-dictation-state small muted">
               <LoaderCircle className="spin" aria-hidden />
               {t(polishing ? 'ai.speech.polishing' : 'ai.speech.working')}
+            </span>
+          )}
+          {pttHint && (
+            <span className="ai-dictation-hint small muted ellipsis" title={pttHint}>
+              {pttHint}
             </span>
           )}
           <span className="spacer" />
@@ -238,7 +247,6 @@ export function DictationHud() {
                 <Undo2 /> {t('ai.speech.undo')}
               </button>
               <span className="spacer" />
-              {isLive && ptt.mode && <span className="small muted ellipsis">{pushToTalkHint(ptt.mode, ptt.key)}</span>}
               {showBuffer && (
                 <button type="button" className="sm" disabled={!hasBuffer} onClick={() => insertBuffer()}>
                   {t('ai.speech.insert')}

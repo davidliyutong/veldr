@@ -180,6 +180,8 @@ export type NewTabGroup = (typeof NewTabGroup)[keyof typeof NewTabGroup];
 export interface NewTabItem {
   id: string;
   title: MessageKey;
+  /** Shown in place of title's message when the item is the user's (a Web App's name). */
+  label?: string;
   icon: IconComponent;
   /** Shows the item together with the items of other plugins naming the
    * same group (NewTabGroup.Notes: the scratchpad and the whiteboard),

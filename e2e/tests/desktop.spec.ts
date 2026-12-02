@@ -1,6 +1,7 @@
 // The desktop app with its hub in its utility process (harness/desktop.ts):
 // the UI loads from the app's origin with nothing of the hub listening on
-// TCP, the local machine gets ready, a terminal runs a command, a file
+// TCP until an administrator turns its WSS endpoint on, the local machine
+// gets ready, a terminal runs a command, a file
 // downloads, an ssh login runs in a terminal of the hub's host
 // (node-pty), the hub comes back after a crash with the window kept, and
 // a VS Code window loads when a code-server release is at hand
@@ -201,6 +202,46 @@ test('the desktop app runs its hub in process, without a listener', async ({ des
   expect(codeCheck.origin).toContain('.code.');
   expect(codeCheck.hasDesktopShell).toBe(false);
   expect(codeCheck.secretBlocked).toBe(true);
+});
+
+// The built-in hub opens nothing to other devices until an administrator
+// publishes it (Settings › Remote Access, docs/features/46-remote-mode.md):
+// remote.wss.listen on loopback starts exactly one TCP listener, the WSS
+// endpoint, and turning it off closes it again; SSH stays off.
+test('the built-in hub listens only once its WSS endpoint is turned on, and only there', async ({ desktop }) => {
+  test.setTimeout(120_000);
+  type Status = {
+    headless: boolean;
+    ssh: { setting: string; listening: boolean };
+    wss: { listen: string; listening: boolean; bound?: string; selfSigned?: boolean };
+  };
+  const hub = await desktop.hubPid();
+  expect(tcpListeners(hub)).toEqual([]);
+  expect(await desktop.api<Status>('GET', '/api/remote')).toMatchObject({
+    headless: false,
+    ssh: { setting: 'auto', listening: false },
+    wss: { listen: '', listening: false },
+  });
+
+  await desktop.api('PUT', '/api/settings', { key: 'remote.wss.listen', value: '127.0.0.1:0' });
+  const on = await waitFor(
+    async () => {
+      const s = await desktop.api<Status>('GET', '/api/remote');
+      return s.wss.listening ? s : undefined;
+    },
+    { what: 'the WSS endpoint to listen' },
+  );
+  expect(on.wss.selfSigned).toBe(true);
+  const port = /^wss:\/\/127\.0\.0\.1:(\d+)\/hublink$/.exec(on.wss.bound ?? '')?.[1];
+  expect(port, on.wss.bound).toBeTruthy();
+  const lines = await waitFor(() => (tcpListeners(hub).length > 0 ? tcpListeners(hub) : undefined), { what: 'the listener' });
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toMatch(new RegExp(`127\\.0\\.0\\.1:${port} \\(LISTEN\\)`));
+  expect(on.ssh.listening).toBe(false);
+
+  await desktop.api('PUT', '/api/settings', { key: 'remote.wss.listen', value: '' });
+  await waitFor(async () => !(await desktop.api<Status>('GET', '/api/remote')).wss.listening, { what: 'the WSS endpoint to stop' });
+  await waitFor(() => tcpListeners(hub).length === 0, { what: 'the listener to close' });
 });
 
 // Behind the user's proxy (HTTPS_PROXY, HTTP_PROXY): the hub's own

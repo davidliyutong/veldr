@@ -13,7 +13,9 @@ import type { WebApps } from './store.ts';
 /** Route and /ws event ownership for Hub UI vs Backend split. */
 export const WEBAPPS_ROUTE_OWNER = 'ui' as const;
 
-const MAX_BODY = 256 << 10;
+/** The largest PUT /api/web-apps body: 64 apps, each with an icon image of
+ * up to 32 KiB as base64, and the rest. */
+export const WEBAPPS_MAX_BODY = 4 << 20;
 
 export interface WebAppsRoutesDeps {
   webApps: WebApps;
@@ -44,7 +46,7 @@ export function webAppsRoutes(http: Http, { webApps, pages, uiPages }: WebAppsRo
   });
 
   app.put('/api/web-apps', desktopOnly, http.mutating('webapps.set'), async (c) => {
-    const bytes = await readBody(c.req.raw, MAX_BODY);
+    const bytes = await readBody(c.req.raw, WEBAPPS_MAX_BODY);
     let raw: unknown;
     try {
       raw = JSON.parse(Buffer.from(bytes).toString('utf8'));

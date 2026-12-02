@@ -1,4 +1,4 @@
-/* Hub switcher popover, remote disconnect banner & Settings › Paired Devices. */
+/* Hub switcher popover and remote disconnect banner. */
 
 .hub-switcher {
   position: relative;
@@ -198,12 +198,22 @@
   color: var(--ok, #3fb950);
 }
 
-.hub-pair-form {
+.hub-pair {
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--line);
+}
+
+.hub-pair-tabs {
+  align-self: flex-start;
+}
+
+.hub-pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .hub-pair-field {
@@ -212,7 +222,8 @@
   gap: 3px;
 }
 
-.hub-pair-field label {
+.hub-pair-field label,
+.hub-pair-label {
   font-size: 11px;
   color: var(--fg-mute);
 }
@@ -221,6 +232,32 @@
   height: 28px;
   padding: 0 8px;
   font-size: 12px;
+}
+
+.hub-pair-field textarea {
+  padding: 6px 8px;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  resize: vertical;
+  word-break: break-all;
+}
+
+.hub-pair-invalid {
+  font-size: 11px;
+  color: var(--err, #e5534b);
+}
+
+/* The fingerprint the administrator compares with theirs: large and spaced. */
+.hub-pair-fingerprint {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  font-family: var(--font-mono, monospace);
+  font-size: 20px;
+  letter-spacing: 0.08em;
+  text-align: center;
+  user-select: all;
 }
 
 .hub-pair-stderr,
@@ -293,80 +330,4 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-/* ---------- Settings › Paired Devices ---------- */
-.devices-page {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.devices-identity {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg-1);
-}
-
-.devices-identity-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12px;
-}
-
-.devices-mono {
-  font-family: var(--font-mono, monospace);
-  word-break: break-all;
-}
-
-.devices-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.devices-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.devices-section-head h3 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.devices-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-
-.devices-table th,
-.devices-table td {
-  padding: 7px 8px;
-  text-align: left;
-  border-bottom: 1px solid var(--line);
-  vertical-align: middle;
-}
-
-.devices-table th {
-  font-weight: 500;
-  color: var(--fg-mute);
-}
-
-.devices-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
 }

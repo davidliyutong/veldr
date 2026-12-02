@@ -99,15 +99,20 @@ export function validPubkey(pubkey: string): boolean {
   return t.length >= 16 && t.length <= MAX_PUBKEY_LEN && !WS_OR_CTRL_RE.test(t);
 }
 
-/** Strips control characters and caps length for a device name. */
+/** Control and format characters (bidi overrides and isolates, zero-width
+ * ones), which would let a name a device gives itself read as another on an
+ * administrator's screen. */
+const CONTROL_OR_FORMAT_RE = /[\p{Cc}\p{Cf}]/gu;
+
+/** Strips control and format characters and caps length for a device name. */
 export function sanitizeDeviceName(raw: string): string {
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  const cleaned = raw.replace(CONTROL_OR_FORMAT_RE, '').trim();
   return [...cleaned].slice(0, MAX_DEVICE_NAME_LEN).join('');
 }
 
-/** Strips control characters and caps length for an optional remote string. */
+/** Strips control and format characters and caps length for an optional remote string. */
 export function sanitizeRemote(raw: string | undefined): string {
   if (!raw) return '';
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  const cleaned = raw.replace(CONTROL_OR_FORMAT_RE, '').trim();
   return [...cleaned].slice(0, MAX_REMOTE_LEN).join('');
 }

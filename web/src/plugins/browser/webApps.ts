@@ -15,6 +15,7 @@ import { safeWebUrl } from '../../lib/webUrl';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { followAppIcons, resetAppIcons, useAppIcons } from './appIcons';
 import { frameKey, useFrames } from './frames';
 import { BROWSER_PLUGIN, BROWSER_VIEW, isBrowserView } from './view';
 
@@ -38,11 +39,52 @@ const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 /** Preset profile swatch colors offered in the profile editor. */
 export const PROFILE_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#06b6d4', '#84cc16'] as const;
 
+/** The user agent of a Web App's own profile (backend/kernel/webapps/icons.ts
+ * WEB_APP_USER_AGENTS): `standard` is Chromium's (the default, stored as
+ * nothing), `embedded` keeps `Electron/…`. A profile's apps share it; the
+ * Default profile always has `standard`. */
+export const WEB_APP_USER_AGENTS = ['standard', 'embedded'] as const;
+export type WebAppUserAgent = (typeof WEB_APP_USER_AGENTS)[number];
+export const DEFAULT_WEB_APP_USER_AGENT: WebAppUserAgent = 'standard';
+
+/** A Web App's icon; absent is `{kind: 'auto'}` (detected from its pages). */
+export type WebAppIcon = { kind: 'lucide'; name: string } | { kind: 'image'; data: string };
+
 export interface WebApp {
   id: string;
   name: string;
   url: string;
   profile?: string;
+  userAgent?: Exclude<WebAppUserAgent, 'standard'>;
+  icon?: WebAppIcon;
+}
+
+/** An app with its fields as the hub stores them: the default user agent and
+ * the `auto` icon are no fields, and a user agent needs a profile. */
+export function normalizeWebApp(app: WebApp): WebApp {
+  const out: WebApp = { id: app.id, name: app.name, url: app.url };
+  if (app.profile) out.profile = app.profile;
+  if (app.profile && app.userAgent && app.userAgent !== DEFAULT_WEB_APP_USER_AGENT) out.userAgent = app.userAgent;
+  if (app.icon) out.icon = app.icon;
+  return out;
+}
+
+/** The user agent the apps of `profile` have (the first one's; the hub keeps them equal). */
+export function profileUserAgent(profile: string | undefined, apps: readonly WebApp[], exceptApp?: string): WebAppUserAgent {
+  if (!profile) return DEFAULT_WEB_APP_USER_AGENT;
+  const other = apps.find((a) => a.profile === profile && a.id !== exceptApp);
+  return other?.userAgent ?? DEFAULT_WEB_APP_USER_AGENT;
+}
+
+/** The apps with `app` saved and every other app of its profile given its
+ * user agent, so that one profile's session keeps one user agent. */
+export function withAppSaved(apps: readonly WebApp[], app: WebApp): WebApp[] {
+  const saved = normalizeWebApp(app);
+  const agent = saved.userAgent;
+  const replaced = apps.some((a) => a.id === saved.id);
+  const next = replaced ? apps.map((a) => (a.id === saved.id ? saved : a)) : [...apps, saved];
+  if (!saved.profile) return next;
+  return next.map((a) => (a.id === saved.id || a.profile !== saved.profile ? a : normalizeWebApp({ ...a, userAgent: agent })));
 }
 
 export interface WebProfile {
@@ -111,6 +153,7 @@ export function loadWebApps(): Promise<boolean> {
     useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
     return Promise.resolve(false);
   }
+  followAppIcons();
   inflight ??= fetch(WEBAPPS_URL, { cache: 'no-store' })
     .then(async (r) => {
       if (r.status === 404) {
@@ -206,9 +249,17 @@ export function resolveApp(appId: string, apps: readonly WebApp[] = useWebApps.g
 /** Calls fn whenever the web apps change (a page's title is its app's
  * name: PaneViewDef.subscribe); returns an unsubscribe. */
 export function onWebAppsChange(fn: () => void): () => void {
-  return useWebApps.subscribe((s, prev) => {
+  const offApps = useWebApps.subscribe((s, prev) => {
     if (s.apps !== prev.apps) fn();
   });
+  // An app's detected icon is its tab's icon too (PaneViewDef.iconFor).
+  const offIcons = useAppIcons.subscribe((s, prev) => {
+    if (s.icons !== prev.icons) fn();
+  });
+  return () => {
+    offApps();
+    offIcons();
+  };
 }
 
 export function resolveProfile(
@@ -258,10 +309,10 @@ export function useBrowserTabIndicator(_m: string, view: L.PluginView): { color:
  *  If a tab matching the same App + same effective profile is already open,
  *  focuses it instead of opening a duplicate. Layout stores IDs only (never URL
  *  or title). */
-export async function openWebApp(app: WebApp, profileOverride?: string | null): Promise<string | undefined> {
+export async function openWebApp(app: WebApp, profileOverride?: string | null, machine?: string): Promise<string | undefined> {
   const apps = useWebApps.getState().apps;
   const targetProfile = profileOverride === undefined ? app.profile || undefined : profileOverride || undefined;
-  const currentM = current()?.m ?? useStore.getState().machineId ?? useStore.getState().order[0];
+  const currentM = machine ?? current()?.m ?? useStore.getState().machineId ?? useStore.getState().order[0];
   const machines = useTerms.getState().machines;
 
   // Prefer checking the active machine first, then any other loaded machine.
@@ -364,7 +415,7 @@ export async function deleteProfileWithFlow(profileId: string): Promise<boolean>
 
   // Step 2: reassign affected Apps to Default and remove profile from /api/web-apps.
   const latest = useWebApps.getState();
-  const nextApps = latest.apps.map((a) => (a.profile === profileId ? { id: a.id, name: a.name, url: a.url } : a));
+  const nextApps = latest.apps.map((a) => (a.profile === profileId ? normalizeWebApp({ ...a, profile: undefined }) : a));
   const nextProfiles = latest.profiles.filter((p) => p.id !== profileId);
   await saveWebApps({ version: WEBAPPS_VERSION, apps: nextApps, profiles: nextProfiles });
 
@@ -384,5 +435,6 @@ export async function deleteProfileWithFlow(profileId: string): Promise<boolean>
 /** Resets Web Apps state (tests). */
 export function resetWebApps(): void {
   inflight = undefined;
+  resetAppIcons();
   useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: false, deletedProfiles: {} });
 }

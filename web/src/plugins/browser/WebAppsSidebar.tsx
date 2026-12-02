@@ -6,7 +6,7 @@
 // - Context menu offers "Open with profile…", Edit, and Remove.
 
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Globe, Settings } from 'lucide-react';
+import { ChevronDown, ChevronRight, Settings } from 'lucide-react';
 import { storage } from '../../brand';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
@@ -15,6 +15,7 @@ import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { loadWebApps, openWebApp, resolveProfile, saveWebApps, useWebApps, WEBAPPS_PAGE, WEBAPPS_VERSION, type WebApp } from './webApps';
+import { AppIcon } from './appIcons';
 import './browser.css';
 
 const COLLAPSED_KEY = 'webAppsSidebarCollapsed';
@@ -137,11 +138,12 @@ export function WebAppsSidebar() {
                   onClick={() => void openWebApp(app)}
                   onContextMenu={(e) => openAppContextMenu(e, app)}
                 >
-                  {profile ? (
-                    <span className="browser-profile-dot" style={{ backgroundColor: profile.color }} aria-hidden />
-                  ) : (
-                    <Globe className="webapps-item-icon" />
-                  )}
+                  <span className="webapps-item-mark">
+                    <AppIcon app={app} className="webapps-item-icon" />
+                    {profile && (
+                      <span className="browser-profile-dot webapps-item-profile" style={{ backgroundColor: profile.color }} aria-hidden />
+                    )}
+                  </span>
                   <span className="ellipsis">{app.name}</span>
                 </button>
               );

@@ -317,6 +317,7 @@ function NativeBrowserFrame({ k, page }: { k: string; page: Page }) {
         url,
         ...(page.profile ? { profile: page.profile } : {}),
         isApp: !!page.isApp,
+        ...(page.isApp && page.app ? { app: page.app } : {}),
       });
       if (dead) return;
       if (res.ok) {

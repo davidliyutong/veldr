@@ -17,7 +17,9 @@ import {
   FaviconCache,
   MAX_FAVICON_BYTES,
   MAX_FAVICON_ICONS,
+  parseWebAppsApps,
   parseWebAppsProfileIds,
+  profileUserAgentModes,
   ProfileWhitelist,
 } from './webApps';
 
@@ -202,5 +204,97 @@ test(
     const reloaded = new FaviconCache({ dir: cacheDir, now: () => ++t });
     assert.equal(reloaded.size, MAX_FAVICON_ICONS);
     assert.ok(reloaded.get(`https://site${MAX_FAVICON_ICONS + 9}.example.com/icon.png`));
+  }),
+);
+
+test('parseWebAppsApps keeps id, address, profile, user agent and whether the icon is detected; fails closed on what does not read', () => {
+  const apps = parseWebAppsApps({
+    apps: [
+      { id: 'chat', name: 'Chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded' },
+      { id: 'mail', name: 'Mail', url: 'https://mail.example.com/', icon: { kind: 'lucide', name: 'mail' } },
+      { id: 'docs', name: 'Docs', url: 'https://docs.example.com/', icon: { kind: 'auto' } },
+    ],
+  });
+  assert.deepEqual(apps, [
+    { id: 'chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded', autoIcon: true },
+    { id: 'mail', url: 'https://mail.example.com/', userAgent: 'standard', autoIcon: false },
+    { id: 'docs', url: 'https://docs.example.com/', userAgent: 'standard', autoIcon: true },
+  ]);
+  assert.deepEqual(parseWebAppsApps({ profiles: [] }), []);
+  for (const bad of [
+    { apps: [{ id: '../x', url: 'https://x.example.com/' }] },
+    { apps: [{ id: 'a', url: 'https://x.example.com/', userAgent: 'chrome' }] },
+    { apps: [{ id: 'a', url: 'https://x.example.com/', profile: 'a/b' }] },
+    { apps: [{ id: 'a', url: 42 }] },
+    {
+      apps: [
+        { id: 'a', url: 'https://a.example.com/' },
+        { id: 'a', url: 'https://b.example.com/' },
+      ],
+    },
+    { apps: Array.from({ length: 65 }, (_, i) => ({ id: `a${i}`, url: 'https://x.example.com/' })) },
+    { apps: 'x' },
+  ]) {
+    assert.equal(parseWebAppsApps(bad), undefined, JSON.stringify(bad).slice(0, 80));
+  }
+  // A profile's mode is its apps'; the Default partition is never in the map.
+  assert.deepEqual([...profileUserAgentModes(apps!)], [['work', 'embedded']]);
+});
+
+test("ProfileWhitelist reports each partition's user agent mode (Default always standard) and the synced apps", async () => {
+  let reply: unknown = {
+    profiles: [
+      { id: 'work', name: 'Work', color: 'blue' },
+      { id: 'home', name: 'Home', color: 'red' },
+    ],
+    apps: [{ id: 'chat', url: 'https://chatgpt.com/', profile: 'work', userAgent: 'embedded' }],
+  };
+  const synced: string[][] = [];
+  const wl = new ProfileWhitelist({
+    hub: { fetch: async () => ({ ok: true, json: async () => reply }) },
+    userDataDir: '',
+    onAppsSynced: (apps) => synced.push(apps.map((a) => a.id)),
+  });
+  assert.equal(wl.userAgentMode('work'), 'standard', 'nothing known before the first sync');
+  await wl.sync();
+  assert.equal(wl.userAgentMode(), 'standard');
+  assert.equal(wl.userAgentMode('work'), 'embedded');
+  assert.equal(wl.userAgentMode('home'), 'standard');
+  assert.deepEqual(
+    wl.apps().map((a) => a.id),
+    ['chat'],
+  );
+  assert.deepEqual(synced, [['chat']]);
+
+  // A sync whose apps do not read fails closed and keeps the previous state.
+  reply = { profiles: [{ id: 'work', name: 'Work', color: 'blue' }], apps: [{ id: 'chat', url: 'https://chatgpt.com/', userAgent: 'x' }] };
+  assert.equal((await wl.sync()).ok, false);
+  assert.equal(wl.userAgentMode('work'), 'embedded');
+  assert.deepEqual(synced, [['chat']]);
+});
+
+test(
+  'FaviconCache with iconsOnly keeps raster icons by their bytes (never SVG or GIF), records when each was stored, and forgets one',
+  withTempDir(async (dir) => {
+    let t = 5_000;
+    const cache = new FaviconCache({ dir: join(dir, 'icons'), iconsOnly: true, now: () => t });
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
+    const pngUrl = `data:image/png;base64,${Buffer.from(png).toString('base64')}`;
+    const gif = new TextEncoder().encode('GIF89a......');
+    const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>');
+    // The declared type does not matter: the bytes do.
+    assert.equal(cache.put('k1', 'image/svg+xml', png), pngUrl);
+    assert.equal(cache.put('k2', 'image/png', svg), undefined);
+    assert.equal(cache.put('k3', 'image/gif', gif), undefined);
+    const svgUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
+    assert.equal(await cache.capture(svgUrl, async () => new Response(''), APP_ORIGIN), '');
+    assert.deepEqual(cache.entry('k1'), { dataUrl: pngUrl, storedAt: 5_000 });
+    t = 9_000;
+    assert.equal(cache.entry('k1')?.storedAt, 5_000, 'reading does not change when it was stored');
+    const reloaded = new FaviconCache({ dir: join(dir, 'icons'), iconsOnly: true, now: () => t });
+    assert.equal(reloaded.entry('k1')?.storedAt, 5_000);
+    reloaded.delete('k1');
+    assert.equal(reloaded.entry('k1'), undefined);
+    assert.equal(new FaviconCache({ dir: join(dir, 'icons'), iconsOnly: true }).size, 0, 'gone from disk too');
   }),
 );

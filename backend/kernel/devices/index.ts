@@ -213,8 +213,9 @@ export class PairedDevices {
   }
 
   /** Wires Access.setOnPairApproved so approving a pending pairing request
-   * atomically registers the device in paired_devices before the pending row
-   * is removed (PLAN.md §7). */
+   * or a pairing code's claim atomically registers the device in
+   * paired_devices before the request or claim is settled (PLAN.md §7);
+   * the hook returns the device's id. */
   wireAccessApproval(access: Access, audit?: Audit): () => void {
     access.setOnPairApproved((approved) => {
       const dev = this.register({
@@ -227,9 +228,11 @@ export class PairedDevices {
         subject: dev.user,
         device: dev.id,
         device_class: dev.deviceClass,
-        request_id: approved.requestId,
-        via: 'pair_approval',
+        ...(approved.via === 'pair_code'
+          ? { code_id: approved.requestId, via: 'pair_code' }
+          : { request_id: approved.requestId, via: 'pair_approval' }),
       });
+      return { deviceId: dev.id };
     });
     return () => access.setOnPairApproved(undefined);
   }

@@ -4,8 +4,12 @@ import type { PluginView } from '../../term/layout';
 
 export const WHITEBOARD_PLUGIN = 'whiteboard';
 export const WHITEBOARD_VIEW = 'board';
-/** Opens a new whiteboard (backend/kernel/config/keybindings/commands.ts). */
+/** Opens a new whiteboard tab on its landing (backend/kernel/config/keybindings/commands.ts). */
 export const WHITEBOARD_OPEN_COMMAND = 'whiteboard.open';
+/** The right sidebar's panel of every board. */
+export const WHITEBOARD_PANEL = 'whiteboard';
+/** Shows the panel (backend/kernel/config/keybindings/commands.ts). */
+export const WHITEBOARD_PANEL_COMMAND = 'view.panel.whiteboard';
 
 /** Extracts boardId from a whiteboard plugin view leaf, or "" when absent. */
 export function boardIdOf(view: PluginView): string {

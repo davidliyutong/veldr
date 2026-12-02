@@ -210,6 +210,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.chat.compactOptions': '压缩上下文前显示选项',
   'settings.chat.compactOptions.desc':
     '从上下文用量弹窗触发压缩时，先展开重点保留内容输入框与确认按钮。关闭时，点击“点击压缩上下文”会直接开始压缩。',
+  'settings.chat.minimap': '消息导航条',
+  'settings.chat.minimap.desc':
+    '在对话和终端预览左侧显示一条导航条，标出你的消息和智能体的回复以及当前可见的部分；点击标记即可跳到对应消息。',
   'settings.chat.permissionMode.claude': 'Claude Code 权限模式',
   'settings.chat.permissionMode.claude.desc': '为新建 Claude Code 对话单独指定默认权限模式。',
   'settings.chat.permissionMode.claude.inherit': '跟随默认',

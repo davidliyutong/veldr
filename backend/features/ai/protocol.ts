@@ -279,7 +279,8 @@ export interface ReviewItemResult {
   reason?: string;
   /** What the provider said about an `error` item's failure (Fail.detail). */
   detail?: string;
-  /** The model that wrote the explanation (items with a summary). */
+  /** The model that wrote the explanation (items with a summary): the one
+   * the provider reported, else the one the purpose names. */
   model?: string;
   /** When the cached explanation was written (ms since the epoch; `cached` items). */
   createdAt?: number;
@@ -288,6 +289,8 @@ export interface ReviewItemResult {
 export interface ReviewRunResponse {
   task: 'review';
   provider: string;
+  /** The model the provider reported for this request's explanations, else
+   * the one the purpose names ('' for an agent's default model). */
   model: string;
   promptVersion: string;
   items: ReviewItemResult[];

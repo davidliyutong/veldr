@@ -582,6 +582,23 @@
   flex: none;
   color: var(--fg-mute);
 }
+/* An app's icon, its profile's color as a dot on its corner. */
+.webapps-item-mark {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+img.web-app-icon {
+  border-radius: 3px;
+}
+.webapps-item-profile {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 0 1.5px var(--bg-1);
+}
 .webapps-empty {
   display: block;
   width: 100%;
@@ -688,6 +705,35 @@
 }
 .webapps-swatch.selected {
   border-color: var(--fg);
+}
+/* A Web App's icon: how it is chosen, a preview, and the symbols to pick from. */
+.webapps-icon-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.webapps-icon-preview {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--ic-sm) + 10px);
+  height: calc(var(--ic-sm) + 10px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.webapps-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(28px, 1fr));
+  gap: 2px;
+  max-height: 136px;
+  overflow: auto;
+}
+.webapps-icon-grid .selected {
+  background: var(--bg-3);
+  color: var(--accent);
+}
+.webapps-hint {
+  font-size: var(--fs-sm);
 }
 .webapps-color-input {
   width: 96px;

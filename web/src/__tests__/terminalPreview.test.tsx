@@ -5,7 +5,9 @@
 // - Spring physics + magnetic edge snap + prefers-reduced-motion immediate snap
 // - Split mode preserves keyboard focus in underlying terminal
 // - Fullscreen "Send to terminal" (bracketed paste, 250ms Enter delay, pre-paste
-//   AND pre-Enter terminal state rechecks)
+//   AND pre-Enter terminal state rechecks): the chat composer with a source
+//   that types into the terminal (terminalComposer.ts), text only, its draft
+//   kept per terminal, a dictation target, sending going to the transcript's end
 // - Auto-slide-up to cli when detected agent enters `blocked`
 // - Strict ambiguity rule (never fetches/renders transcript on ambiguous/guess)
 // - Rich Conversation rendering with clean image placeholder blocks (no <img>)
@@ -40,7 +42,10 @@ import {
   useTerminalPreviewState,
 } from '../components/terminalPreview/state';
 import { createTranscriptSource } from '../components/terminalPreview/transcript';
+import { clearDrafts } from '../conversation/Composer';
+import { useConversationAiHooks } from '../conversation/aiHooks';
 import { clearInputHistory } from '../conversation/inputHistory';
+import { terminalComposerId } from '../components/terminalPreview/terminalComposer';
 import { useSettings } from '../settings';
 import { registerPane, type PaneHandle } from '../state/panes';
 import { useStore } from '../state/store';
@@ -51,6 +56,14 @@ import { FakeHub, settle } from './fakeTerms';
 
 const S1 = '11111111-1111-4111-8111-111111111111';
 const dec = new TextDecoder();
+
+/** The Send to Terminal bar's parts: the composer's field, its send button,
+ * the banner of a refusal and that banner's action. */
+const sendBar = (host: HTMLElement) => host.querySelector<HTMLElement>('[data-send-bar="true"]');
+const sendInput = (host: HTMLElement) => host.querySelector<HTMLTextAreaElement>('[data-send-bar="true"] textarea.conv-input')!;
+const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('[data-send-bar="true"] .conv-send')!;
+const sendError = (host: HTMLElement) => host.querySelector<HTMLElement>('[data-send-bar="true"] .conv-banner.error');
+const sendErrorAction = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('[data-send-bar="true"] [data-failure-action]')!;
 
 function mockReducedMotion(reduced: boolean) {
   Object.defineProperty(window, 'matchMedia', {
@@ -320,6 +333,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
     useSettings.setState({ values: {} });
     mockReducedMotion(true);
     clearInputHistory();
+    clearDrafts();
     focusMock = vi.fn<() => void>();
     sentChunks = [];
     screen = '';
@@ -446,8 +460,12 @@ describe('TerminalPreviewCurtain component behavior', () => {
     });
     expect(host.querySelector('[data-send-bar="true"]')).not.toBeNull();
 
-    const input = host.querySelector<HTMLTextAreaElement>('.tp-send-input')!;
-    const sendBtn = host.querySelector<HTMLButtonElement>('.tp-send-btn')!;
+    const input = sendInput(host);
+    const sendBtn = sendButton(host);
+    // The chat's composer, text only: no `+` menu of files, images or preview.
+    expect(sendBar(host)?.querySelector('.conv-composer')).not.toBeNull();
+    expect(sendBar(host)?.querySelector('.conv-plus-btn')).toBeNull();
+    expect(input.getAttribute('aria-label')).toBe('Send to terminal');
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
       setter.call(input, 'ship it');
@@ -496,7 +514,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
     for (let i = 0; i < 4; i++) await act(settle);
     expect(host.textContent).toContain('Inspect screenshot');
 
-    const input = () => host.querySelector<HTMLTextAreaElement>('.tp-send-input')!;
+    const input = () => sendInput(host);
     const setValue = (v: string) =>
       act(async () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), v);
@@ -504,7 +522,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       });
     const send = () =>
       act(async () => {
-        host.querySelector<HTMLButtonElement>('.tp-send-btn')!.click();
+        sendButton(host).click();
         await new Promise((r) => setTimeout(r, 30));
       });
     const press = async (key: string) => {
@@ -517,14 +535,17 @@ describe('TerminalPreviewCurtain component behavior', () => {
     await setValue('ship it');
     await send();
     expect(sentChunks).toEqual([]);
-    expect(host.querySelector('.tp-send-error')?.textContent).toContain('OpenCode shows a list or dialog in the terminal');
+    expect(sendError(host)?.textContent).toContain('OpenCode shows a list or dialog in the terminal');
     expect(input().value).toBe('ship it');
-    await act(async () => host.querySelector<HTMLButtonElement>('.tp-send-error-action')!.click());
+    await act(async () => sendErrorAction(host).click());
     expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Cli);
 
+    // The draft is the terminal's: folded and opened again, it is there.
     screen = '';
     await act(async () => useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen));
     for (let i = 0; i < 2; i++) await act(settle);
+    expect(input().value).toBe('ship it');
+    expect(sendError(host)).toBeNull();
     await send();
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
     expect(input().value).toBe('');
@@ -539,6 +560,86 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(input().value).toBe('ship it');
     expect(await press('ArrowDown')).toBe(true);
     expect(input().value).toBe('');
+  });
+
+  // The bar is the chat composer: an IME's Enter sends nothing, the field
+  // keeps the keyboard while it sends, dictation may write into it, and
+  // sending takes the transcript to its end, where it follows what comes.
+  it('sends from the chat composer: an IME composition is safe, dictation reaches it and the transcript goes to its end', async () => {
+    const fetchTail = vi.fn(async (url: string) => {
+      if (url.includes('~0~b'))
+        return {
+          tails: [
+            {
+              kind: 'opencode',
+              session: 'ses_live1234',
+              file: 'f1',
+              first: 0,
+              next: 2,
+              events: [
+                { seq: 0, t: 'user', content: [{ type: 'text', text: 'Inspect screenshot' }] },
+                {
+                  seq: 256,
+                  t: 'update',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Looks sharp!' } },
+                },
+              ],
+            },
+          ],
+        };
+      return new Promise<never>(() => {});
+    });
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail, waitMs: 5000 },
+          enterDelayMs: 10,
+        }),
+      );
+    });
+    for (let i = 0; i < 4; i++) await act(settle);
+    expect(host.textContent).toContain('Looks sharp!');
+
+    // A dictation target, by the terminal.
+    const target = useConversationAiHooks.getState().composers[terminalComposerId('m', 't1')];
+    expect(target?.el).toBe(sendInput(host));
+    await act(async () => void target!.insertText('ship it'));
+    expect(sendInput(host).value).toBe('ship it');
+
+    // An Enter that ends an IME composition sends nothing.
+    const ime = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    Object.defineProperty(ime, 'keyCode', { value: 229 });
+    await act(async () => void sendInput(host).dispatchEvent(ime));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(sentChunks).toEqual([]);
+
+    // Away from the transcript's end, a message sent takes it back there.
+    const log = host.querySelector<HTMLElement>('[role="log"]')!;
+    let top = 0;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(host.querySelector('.conv-jump')).not.toBeNull();
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    await act(async () => void sendInput(host).dispatchEvent(enter));
+    expect(enter.defaultPrevented).toBe(true);
+    expect(top).toBe(2000);
+    expect(host.querySelector('.conv-jump')).toBeNull();
+    // The field keeps the keyboard while the message goes (read-only, not disabled).
+    expect(sendInput(host).disabled).toBe(false);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+    expect(sendInput(host).value).toBe('');
   });
 
   // The pull pill and the curtain's bottom handle ride the curtain's edge:
@@ -828,7 +929,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       // Full: the terminal is out of sight, its Send to Terminal bar has the keyboard.
       await act(async () => void cyclePreview('m', 't1'));
       expect(shownMode()).toBe(CurtainMode.Fullscreen);
-      const input = host.querySelector<HTMLTextAreaElement>('.tp-send-input')!;
+      const input = sendInput(host);
       expect(document.activeElement).toBe(input);
       // Its key there too (a field's keys are not the page's): back to the terminal.
       useKeys.setState({ effective: [{ key: 'cmd+shift+v', command: PREVIEW_CYCLE_COMMAND, when: 'terminal' }] });

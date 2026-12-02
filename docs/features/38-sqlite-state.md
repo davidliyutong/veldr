@@ -2,7 +2,7 @@
 
 ## Context
 
-The hub's grants ([08](08-web-access-and-security.md#users-and-authorization)), chats ([37](37-agent-chats.md)), terminal history ([36](36-terminal-history.md)), the vault's access log ([30](30-variable-vault.md)), AI usage ([29](29-ai-usage.md)), the Hub AI Assistant ([43](43-ai-assistant.md): long-term daily usage aggregates and Git review explanation cache), and whiteboards (`whiteboards` and `whiteboard_workspaces`, Excalidraw scenes up to 16 MiB per board with optimistic concurrency version checks and many-to-many workspace bindings) need transactions and crash safety without a compiled addon, on homes several hosts may share over NFS, where SQLite's write-ahead log works for one host only.
+The hub's grants ([08](08-web-access-and-security.md#users-and-authorization)), chats ([37](37-agent-chats.md)), terminal history ([36](36-terminal-history.md)), the vault's access log ([30](30-variable-vault.md)), AI usage ([29](29-ai-usage.md)), the Hub AI Assistant ([43](43-ai-assistant.md): long-term daily usage aggregates and Git review explanation cache), and whiteboards ([51](51-whiteboard.md): `whiteboards` and `whiteboard_workspaces`, Excalidraw scenes up to 16 MiB per board with optimistic concurrency version checks and many-to-many workspace bindings) need transactions and crash safety without a compiled addon, on homes several hosts may share over NFS, where SQLite's write-ahead log works for one host only.
 
 ## Goals / non-goals
 

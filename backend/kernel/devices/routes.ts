@@ -1,6 +1,6 @@
 // Paired device management HTTP routes (backend-owned; PLAN.md §6.3, §6.5):
 //
-//   GET    /api/devices         list paired devices + hub identity public key (admin)
+//   GET    /api/devices         list paired devices, the ones online, and the hub identity public key (admin)
 //   DELETE /api/devices/:did    revoke & delete paired device and close active sessions (admin, audited)
 import { atLeast } from '../access/index.ts';
 import { forbidden } from '../fail.ts';
@@ -18,6 +18,8 @@ export const DEVICES_ROUTES_META = [
 export interface DeviceRoutesDeps {
   identity: HubIdentity;
   devices: PairedDevices;
+  /** The ids of the paired devices with an open hublink session. */
+  online?: () => readonly string[];
 }
 
 function requireAdmin(c: Ctx): void {
@@ -27,7 +29,7 @@ function requireAdmin(c: Ctx): void {
 /** Registers /api/devices routes on http. */
 export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
   const { app } = http;
-  const { identity, devices } = deps;
+  const { identity, devices, online } = deps;
 
   app.get('/api/devices', (c) => {
     requireAdmin(c);
@@ -38,6 +40,7 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
       readOnly: devices.readOnly,
       maxDevices: MAX_PAIRED_DEVICES,
       devices: devices.list(),
+      online: [...(online?.() ?? [])],
     });
   });
 

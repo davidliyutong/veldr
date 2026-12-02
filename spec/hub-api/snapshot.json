@@ -5,6 +5,7 @@
   "capabilities": [
     "browser.control",
     "forward.stream",
+    "pairing.code",
     "pairing.request",
     "vault.proof"
   ],
@@ -32,6 +33,31 @@
     {
       "method": "PUT",
       "path": "/api/access/grants",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/access/pair-codes",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/access/pair-codes",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/access/pair-codes/:cid",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/access/pair-codes/:cid",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/access/pair-codes/:cid/approve",
       "kind": "http"
     },
     {
@@ -1211,12 +1237,22 @@
     },
     {
       "method": "PUT",
+      "path": "/api/p/whiteboard/boards/:boardId/title",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
       "path": "/api/p/whiteboard/boards/:boardId/workspaces",
       "kind": "http"
     },
     {
       "method": "GET",
       "path": "/api/perf",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/remote",
       "kind": "http"
     },
     {
@@ -1608,6 +1644,7 @@
     "database_read_only",
     "denied",
     "device_class_denied",
+    "device_class_mismatch",
     "device_revoked",
     "device_unknown",
     "diverged",
@@ -1696,7 +1733,16 @@
     "offline",
     "origin_not_allowed",
     "outdated",
+    "pair_requests_disabled",
     "pair_requests_full",
+    "pairing_code_attempts",
+    "pairing_code_disabled",
+    "pairing_code_expired",
+    "pairing_code_invalid",
+    "pairing_code_not_claimed",
+    "pairing_code_required",
+    "pairing_codes_full",
+    "pairing_rejected",
     "parse",
     "partial_write",
     "passphrase_due",
@@ -1722,6 +1768,7 @@
     "read_only_fs",
     "recipient_not_found",
     "refused",
+    "remote_not_published",
     "reveal_failed",
     "reveal_unavailable",
     "save",

@@ -1,0 +1,226 @@
+// @vitest-environment jsdom
+//
+// The actions on selected text outside editors (selectionActions.ts: the AI
+// assistant's Explain and Translate): registered by the plugin, listed in
+// the menus of a terminal's text (placed at the pointer) and of a chat's
+// transcript (Copy and the actions, placed by the selection) for any
+// selection that is not only white space, never without one.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
+
+import { isItem, useMenu, type MenuEntry } from '../contextMenu';
+import { surfaceMenu } from '../menus';
+import { pointAnchor, rangeAnchor, registerSelectionAction, selectionMenuItems, selectionWithin } from '../selectionActions';
+import { Conversation } from '../conversation/Conversation';
+import type { ChatEvent, SourceEvent } from '../conversation/model';
+import type { ChatSource } from '../conversation/source';
+import { t } from '../i18n';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const labels = (entries: MenuEntry[]) => entries.filter(isItem).map((e) => e.label);
+
+/** Explain and Translate as the AI plugin registers them, recording their runs. */
+function registerBoth() {
+  const runs: Array<{ id: string; text: string; at: Parameters<Parameters<typeof registerSelectionAction>[0]['run']>[1] }> = [];
+  const offs = (['explain', 'translate'] as const).map((id) =>
+    registerSelectionAction({ id, label: `ai.menu.${id}`, run: (text, at) => runs.push({ id, text, at }) }),
+  );
+  return { runs, off: () => offs.forEach((off) => off()) };
+}
+
+function select(node: Node) {
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const sel = window.getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(range);
+  return range;
+}
+
+afterEach(() => {
+  window.getSelection()?.removeAllRanges();
+  useMenu.setState({ menu: undefined });
+});
+
+describe('the registry', () => {
+  it('lists the actions in the order registered, for text that is not only white space, until removed', () => {
+    const { runs, off } = registerBoth();
+    const at = { surface: 'chat' as const, anchor: pointAnchor(1, 2) };
+    try {
+      expect(labels(selectionMenuItems('hello', at))).toEqual([t('ai.menu.explain'), t('ai.menu.translate')]);
+      expect(selectionMenuItems(' \n\t', at)).toEqual([]);
+      selectionMenuItems('hello', at)[1]!.run!();
+      expect(runs).toEqual([{ id: 'translate', text: 'hello', at }]);
+      // A newer registration of an id takes its place; the older one's removal leaves it.
+      const offOld = registerSelectionAction({ id: 'translate', label: 'ai.menu.translate', run: () => {} });
+      offOld();
+      expect(labels(selectionMenuItems('hello', at))).toEqual([t('ai.menu.explain')]);
+    } finally {
+      off();
+    }
+    expect(selectionMenuItems('hello', at)).toEqual([]);
+  });
+
+  it('places a result at a point, or by a range while its text is there', () => {
+    expect(pointAnchor(10, 20).rect()).toEqual({ left: 10, top: 20, right: 10, bottom: 20 });
+    const p = document.createElement('p');
+    p.textContent = 'selected';
+    document.body.append(p);
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    const box = { left: 5, top: 6, right: 50, bottom: 20, width: 45, height: 14 } as DOMRect;
+    const proto = Range.prototype as { getBoundingClientRect?: () => DOMRect };
+    const orig = proto.getBoundingClientRect;
+    proto.getBoundingClientRect = () => box;
+    try {
+      const anchor = rangeAnchor(range);
+      expect(anchor.rect()).toEqual({ left: 5, top: 6, right: 50, bottom: 20 });
+      p.remove();
+      expect(anchor.rect()).toBeUndefined();
+    } finally {
+      proto.getBoundingClientRect = orig;
+    }
+  });
+
+  it('takes the page’s selection only within the element and outside fields', () => {
+    const root = document.createElement('div');
+    root.innerHTML = '<p>inside</p><textarea>field</textarea>';
+    const outside = document.createElement('p');
+    outside.textContent = 'outside';
+    document.body.append(root, outside);
+    try {
+      expect(selectionWithin(root)).toBeUndefined();
+      select(root.querySelector('p')!);
+      expect(selectionWithin(root)?.text).toBe('inside');
+      select(outside);
+      expect(selectionWithin(root)).toBeUndefined();
+      select(root.querySelector('textarea')!);
+      expect(selectionWithin(root)).toBeUndefined();
+    } finally {
+      root.remove();
+      outside.remove();
+    }
+  });
+});
+
+describe('a terminal’s text menu', () => {
+  it('offers the actions after Copy, Paste and Find with a selection, placed at the pointer, and none without', () => {
+    const { runs, off } = registerBoth();
+    try {
+      const ctx = { m: 'a', pane: 't1', cwd: '/home/u' };
+      const plain = surfaceMenu({ ctx, copy: () => {}, paste: () => {}, find: () => {} });
+      expect(labels(plain)).not.toContain(t('ai.menu.explain'));
+      expect(labels(plain)).not.toContain(t('ai.menu.translate'));
+
+      const entries = surfaceMenu({
+        ctx,
+        copy: () => {},
+        paste: () => {},
+        find: () => {},
+        selection: { text: 'ls: cannot access', anchor: pointAnchor(120, 80) },
+      });
+      expect(labels(entries).slice(0, 5)).toEqual([
+        t('surface.copy'),
+        t('surface.paste'),
+        t('command.find.open'),
+        t('ai.menu.explain'),
+        t('ai.menu.translate'),
+      ]);
+      entries.filter(isItem).find((e) => e.label === t('ai.menu.translate'))!.run!();
+      expect(runs[0]!.text).toBe('ls: cannot access');
+      expect(runs[0]!.at.surface).toBe('terminal');
+      expect(runs[0]!.at.anchor.rect()).toEqual({ left: 120, top: 80, right: 120, bottom: 80 });
+      // White space only: nothing to explain.
+      expect(labels(surfaceMenu({ ctx, copy: () => {}, selection: { text: '   ', anchor: pointAnchor(0, 0) } }))).not.toContain(
+        t('ai.menu.explain'),
+      );
+    } finally {
+      off();
+    }
+  });
+});
+
+describe('a chat transcript’s menu', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  let seq = 0;
+  const events: SourceEvent[] = [
+    { seq: (seq += 256), t: 'user', content: [{ type: 'text', text: 'what failed?' }] } as ChatEvent,
+    {
+      seq: (seq += 256),
+      t: 'update',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The build failed on step two.' }, messageId: 'm1' },
+    } as ChatEvent,
+  ];
+  const source: ChatSource = {
+    subscribe(fn) {
+      for (const ev of events) fn(ev);
+      return () => {};
+    },
+    send: async () => {},
+    cancel: async () => {},
+    respond: async () => {},
+    answer: async () => {},
+    setConfig: async () => {},
+    cancelQueued: async () => {},
+    compact: async () => {},
+  };
+
+  const rightClick = (el: Element) => {
+    const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 40 });
+    act(() => void el.dispatchEvent(ev));
+    return ev;
+  };
+
+  it('offers Copy and the actions for text selected in it, and leaves the browser’s menu without a selection', async () => {
+    const { runs, off } = registerBoth();
+    try {
+      await act(async () => root.render(createElement(Conversation, { source, kind: 'claude' })));
+      await vi.waitFor(() => expect(host.querySelector('.conv-scroll')?.textContent).toContain('step two'), { timeout: 5000 });
+      const scroll = host.querySelector('.conv-scroll')!;
+      // The element holding the reply's text.
+      const walker = document.createTreeWalker(scroll, NodeFilter.SHOW_TEXT);
+      let reply!: Element;
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.textContent?.includes('step two')) reply = n.parentElement!;
+
+      // Nothing selected: the browser's menu.
+      expect(rightClick(reply).defaultPrevented).toBe(false);
+      expect(useMenu.getState().menu).toBeUndefined();
+
+      select(reply);
+      expect(rightClick(reply).defaultPrevented).toBe(true);
+      const items = useMenu.getState().menu!.entries;
+      expect(labels(items)).toEqual([t('surface.copy'), t('ai.menu.explain'), t('ai.menu.translate')]);
+      items.filter(isItem)[2]!.run!();
+      expect(runs).toEqual([expect.objectContaining({ id: 'translate', text: 'The build failed on step two.' })]);
+      expect(runs[0]!.at.surface).toBe('chat');
+
+      // Text selected elsewhere on the page is not the transcript's.
+      useMenu.setState({ menu: undefined });
+      const other = document.createElement('p');
+      other.textContent = 'elsewhere';
+      document.body.append(other);
+      select(other);
+      expect(rightClick(reply).defaultPrevented).toBe(false);
+      expect(useMenu.getState().menu).toBeUndefined();
+      other.remove();
+    } finally {
+      off();
+    }
+  });
+});

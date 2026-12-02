@@ -1,23 +1,30 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
-import { base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
+import { PairingErrorCode, keyFingerprint } from '../../../backend/shared/proto/hublink/pairing.ts';
+import { PairingOfferErrorCode } from '../../../backend/shared/proto/pairing/offer.ts';
+import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import { App } from '../App.tsx';
+import { DirectPairingErrorCode } from '../auth/index.ts';
 import { MobileCloudClient } from '../auth/cloudClient.ts';
 import { en } from '../i18n/en.ts';
 import { setLocale, t } from '../i18n/index.ts';
 import { zhCN } from '../i18n/zh-CN.ts';
 import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
-import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
+import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
+import { pairingErrorText } from '../ui/pairingText.ts';
 import { createFakeLink } from './fakeLink.ts';
+import { hubRig, type Cleanups } from './hubRig.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let mountedRoot: Root | null = null;
 let container: HTMLDivElement | null = null;
 
-afterEach(() => {
+const cleanups: Cleanups = [];
+
+afterEach(async () => {
   if (mountedRoot) {
     act(() => {
       mountedRoot!.unmount();
@@ -29,7 +36,68 @@ afterEach(() => {
     container = null;
   }
   setLocale('en');
+  while (cleanups.length > 0) await cleanups.pop()!();
 });
+
+/** A cloud with no signed-in session. */
+const signedOutCloud = () =>
+  new MobileCloudClient({
+    baseUrl: 'https://api.example.test',
+    fetchImpl: async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }),
+  });
+
+/** Lets React and the in-process Hub run until check holds. */
+async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for the UI');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+  }
+}
+
+/** Renders the app signed out on the Hubs tab. */
+async function renderSignedOut(props: Partial<Parameters<typeof App>[0]> = {}) {
+  useMobileStore.setState({
+    locale: 'en',
+    tab: 'hubs',
+    account: null,
+    pairings: [],
+    activeHubId: null,
+    connectionStatus: 'disconnected',
+    transportKind: null,
+    noiseVerified: false,
+    uncertainActions: [],
+    statusMessage: null,
+  });
+  const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  mountedRoot = createRoot(container);
+  await act(async () => {
+    mountedRoot!.render(<App cloud={signedOutCloud()} store={store} {...props} />);
+    await Promise.resolve();
+  });
+  return { store, root: container };
+}
+
+/** Pastes text into the pairing field and submits it. */
+async function pastePairing(root: HTMLElement, text: string): Promise<void> {
+  const textarea = root.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(textarea, text);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    textarea.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await Promise.resolve();
+  });
+}
+
+const buttonByText = (root: HTMLElement, text: string) =>
+  Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
 
 describe('Mobile PWA i18n & Responsive UI Shell', () => {
   it('keeps EN and zh-CN translation tables strictly in sync with zero empty entries', () => {
@@ -354,5 +422,98 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     const pinned = await store.getPairing('acc_1', 'hub_new');
     expect(pinned?.hubPubkey).toBe(hubPubkey);
     expect(pinned?.deviceId).toBe('dev_ui_99');
+  });
+});
+
+describe('pairing by code in the Hubs view, without a cloud account', () => {
+  it('pastes a pairing text, shows the fingerprint to compare with a countdown, and connects once the Hub approves', async () => {
+    const rig = hubRig(cleanups);
+    const hub = rig.issueCode();
+    const { store, root } = await renderSignedOut({ connectWss: rig.connectTransport });
+    // Signed out, the pairing card still takes a pairing text.
+    expect(root.textContent).toContain(t('auth.signInTitle'));
+
+    await pastePairing(root, rig.offerLink());
+    await until(() => root.querySelector('.pair-fingerprint') !== null);
+    const keys = (await store.getDeviceKeys(LOCAL_ACCOUNT_ID))!;
+    expect(root.querySelector('.pair-fingerprint')!.textContent).toBe(keyFingerprint(keys.noisePublicKeyRaw));
+    expect(hub.claimFingerprint).toBe(keyFingerprint(keys.noisePublicKeyRaw));
+    expect(root.textContent).toContain(t('pair.waitingApproval', { hub: 'Lab Hub' }));
+    expect(root.querySelector('.pair-countdown')!.textContent).toMatch(/\d+:\d\d/);
+    expect(buttonByText(root, t('pair.cancel'))).toBeDefined();
+
+    await act(async () => {
+      await hub.approve();
+    });
+    await until(() => root.textContent!.includes(t('pair.paired', { hub: 'Lab Hub' })));
+    expect(root.querySelector('.pair-fingerprint')).toBeNull();
+    // The Hub is listed as paired directly, active in the local namespace, and connected.
+    expect(root.textContent).toContain(t('hubs.direct'));
+    expect(root.textContent).toContain(`${LOCAL_ACCOUNT_ID} / ${rig.identity.hubId}`);
+    expect(root.textContent).toContain(`Pinned Hub key: ${keyFingerprint(base64UrlDecode(rig.offer().key))}`);
+    await until(() => useMobileStore.getState().connectionStatus === 'connected');
+    expect(useMobileStore.getState().activeHubId).toBe(rig.identity.hubId);
+    expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toHaveLength(1);
+  });
+
+  it('cancels a pairing waiting for approval', async () => {
+    const rig = hubRig(cleanups);
+    const hub = rig.issueCode();
+    const { store, root } = await renderSignedOut({ connectWss: rig.connectTransport });
+    await pastePairing(root, rig.offerLink());
+    await until(() => root.querySelector('.pair-fingerprint') !== null);
+
+    await act(async () => {
+      buttonByText(root, t('pair.cancel'))!.click();
+    });
+    await until(() => root.textContent!.includes(t('pair.cancelled')));
+    expect(root.querySelector('.pair-fingerprint')).toBeNull();
+    expect(root.querySelector('.error-text')).toBeNull();
+    // The phone ends its pairing session; the claim stays for the administrator.
+    await until(() => rig.server.activeSessionCount === 0);
+    expect(hub.view().state).toBe('claimed');
+    expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
+  });
+
+  it('says why a pairing cannot start: a self-signed-only Hub, a cloud payload while signed out', async () => {
+    const rig = hubRig(cleanups);
+    const { root } = await renderSignedOut({ connectWss: rig.connectTransport });
+    const pinnedOnly = rig.offerLink(rig.offer({ wss: [{ url: 'wss://192.0.2.7:8443/hublink', pin: `sha256/${'A'.repeat(43)}=` }] }));
+    await pastePairing(root, pinnedOnly);
+    await until(() => root.textContent!.includes(t('pair.error.untrusted_certificate')));
+    expect(rig.urls).toEqual([]);
+
+    const v1 = JSON.stringify({
+      v: 1,
+      sessionId: 'pair_1',
+      hubId: 'hub_1',
+      hubPubkey: base64UrlEncode(new Uint8Array(32).fill(7)),
+      credential: 'cred',
+      challenge: 'chal',
+      expiresAt: Date.now() + 60_000,
+    });
+    await pastePairing(root, v1);
+    await until(() => root.textContent!.includes(t('pair.error.sign_in_required')));
+  });
+
+  it('has its own text in both locales for every code a pairing fails with', () => {
+    const codes = [
+      ...Object.values(PairingErrorCode),
+      ...Object.values(PairingOfferErrorCode),
+      ...Object.values(DirectPairingErrorCode).filter((c) => c !== DirectPairingErrorCode.Aborted && c !== DirectPairingErrorCode.Failed),
+      'device_revoked',
+      'device_unknown',
+      'hub_pubkey_mismatch',
+      'proto_mismatch',
+    ];
+    expect(Object.values(PairingErrorCode)).toHaveLength(12);
+    for (const locale of ['en', 'zh-CN'] as const) {
+      setLocale(locale);
+      const generic = t('pair.error.generic', { message: 'x' });
+      for (const code of codes) {
+        const text = pairingErrorText(Object.assign(new Error('x'), { code }));
+        expect([code, text === generic]).toEqual([code, false]);
+      }
+    }
   });
 });

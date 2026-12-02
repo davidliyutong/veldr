@@ -14,7 +14,8 @@ import { open as openAgent } from '#kernel/agent.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { ephemeralHubIdentity, loadOrCreateHubIdentity, PairedDevices, type HubIdentity } from '#kernel/devices/index.ts';
 import { deviceRoutes } from '#kernel/devices/routes.ts';
-import { HublinkServer } from '#kernel/hublink/index.ts';
+import { HublinkServer, HubPublisher, type OfferEndpoints, type RemoteStatus } from '#kernel/hublink/index.ts';
+import { remoteRoutes } from '#kernel/hublink/routes.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
@@ -170,6 +171,11 @@ export function hostRoutes(
     devices?: PairedDevices;
     sshLogin: boolean;
     web: Files | null;
+    /** The hub's remote publishing (kernel/hublink/publisher.ts): its status
+     * (/api/remote) and where pairing offers say it is reached. */
+    remote?: { status(): RemoteStatus; offerEndpoints(): OfferEndpoints };
+    /** The ids of the paired devices with an open hublink session. */
+    online?: () => readonly string[];
     /** Whether to register static UI routes (GET/HEAD /*). Enabled for the
      * built-in desktop hub and schema/contract checks; disabled on headless
      * `serve` hubs which serve no browser WebUI. */
@@ -197,8 +203,11 @@ export function hostRoutes(
     pages: hub.pages,
     machines: hub.machines,
     pluginIds: () => o.pluginIds ?? [],
+    identity,
+    ...(o.remote ? { offerEndpoints: () => o.remote!.offerEndpoints() } : {}),
   });
-  deviceRoutes(hub.http, { identity, devices });
+  deviceRoutes(hub.http, { identity, devices, ...(o.online ? { online: o.online } : {}) });
+  remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status() } : {});
   const stopPairApproval = o.devices ? devices.wireAccessApproval(hub.http.options.access, hub.http.options.audit) : () => {};
   const capabilitiesOf = (c: Ctx) =>
     hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
@@ -302,6 +311,10 @@ export interface ComposeOptions {
   /** Delay before running one-off old-database maintenance in a worker thread
    * so it does not compete with startup I/O and CPU (default 5000 ms). */
   maintenanceDelayMs?: number;
+  /** How the hub is published (kernel/hublink/publisher.ts): headless
+   * (serve) or the desktop app's built-in hub, and whether a failure of
+   * what a flag asks for stops it (serve). Default: built-in, not strict. */
+  publish?: { headless: boolean; strictFlags: boolean };
   logger: Logger;
 }
 
@@ -312,6 +325,9 @@ export interface Composed {
   readonly identity: HubIdentity;
   readonly devices: PairedDevices;
   readonly hublink: HublinkServer;
+  /** Binds what the remote.* settings publish (client.sock, the WSS
+   * endpoint) once its start() is called, before run. */
+  readonly publisher: HubPublisher;
   /** Connects the machines and runs the features' services until signal
    * ends, then waits for the machines' sessions to end (so that the local
    * agent stops what it started) for at most 15 s. */
@@ -432,12 +448,30 @@ export function composeHub(o: ComposeOptions): Composed {
       };
     },
   });
+  const publisher = new HubPublisher({
+    hublink,
+    settings,
+    access: hub.http.options.access,
+    audit: o.audit,
+    logger,
+    identity,
+    host: {
+      nodeInstance,
+      // The self-signed certificate is the namespace's, beside its identity;
+      // without a data directory, a new one each start.
+      selfSignedFile: settingsFile && besideSettings(settingsFile, 'hub-wss'),
+      headless: o.publish?.headless ?? false,
+      strictFlags: o.publish?.strictFlags ?? false,
+    },
+  });
   const stopSettingsPush = hostRoutes(hub, {
     settings,
     keybindings,
     webApps,
     identity,
     devices,
+    remote: publisher,
+    online: () => hublink.onlineDeviceIds(),
     sshLogin: controlDir !== '',
     web: o.serveStaticUI === false ? null : payloads.web,
     serveStaticUI: o.serveStaticUI,
@@ -451,6 +485,7 @@ export function composeHub(o: ComposeOptions): Composed {
     identity,
     devices,
     hublink,
+    publisher,
     async run(signal) {
       // Defer one-off database maintenance so spawning a worker thread and
       // scanning SQLite files does not compete with initial UI hydration.
@@ -487,6 +522,8 @@ export function composeHub(o: ComposeOptions): Composed {
       const watching = Promise.all([settings.watch(signal), keybindings.watch(signal), webApps.watch(signal)]).catch(() => {});
       const running = hub.run(signal);
       await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+      // Nothing new comes in while the machines disconnect.
+      const unpublished = publisher.close();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const late = await Promise.race([
         running.then(() => false),
@@ -498,6 +535,7 @@ export function composeHub(o: ComposeOptions): Composed {
       if (late) logger('machines did not disconnect within 15s');
       await tidying;
       await watching;
+      await unpublished;
       await hublink.close();
       stopSettingsPush();
       lock?.release();

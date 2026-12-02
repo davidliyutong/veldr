@@ -25,11 +25,15 @@ import { CollabService, type NodeSummary } from './service.ts';
 import { COLLAB_APPROVAL_TIMEOUT, COLLAB_MANAGED_CONFIG_DEFAULT, COLLAB_MCP_DEFAULT, COLLAB_WAIT_TIMEOUT, settings } from './settings.ts';
 import { CollabStore } from './store.ts';
 import {
+  BROWSER_ACT_APPROVAL,
+  BrowserDeciderKind,
   DESKTOP_PRINCIPAL,
   devicePrincipal,
   FIRST_WAVE_AGENT_KINDS,
   nodePrincipal,
+  type BrowserCaller,
   type BrowserCdpBridge,
+  type BrowserDecider,
   type BrowserExtractorBridge,
   type ChatBridge,
   type CollabPrincipal,
@@ -74,6 +78,24 @@ function principalOf(c: Ctx): CollabPrincipal | undefined {
   if (c.var.client === 'desktop') return DESKTOP_PRINCIPAL;
   if (c.env.deviceId) return devicePrincipal(c.env.deviceId);
   return undefined;
+}
+
+/** Whom an HTTP request's browser call is for: the caller itself, so only
+ * the desktop app's own windows reach its stdio channel (BrowserCaller). */
+function browserCaller(c: Ctx): BrowserCaller {
+  const origin = principalOf(c);
+  return { client: effectiveBrowserClient(c), ...(origin ? { origin } : {}) };
+}
+
+/** Whether the caller of c may decide a `browser_act` approval of a session
+ * acting for origin: the user of the browser the session's calls reach,
+ * which is the desktop app's own windows for its stdio channel (the
+ * built-in hub's owner) and a paired desktop device of the user whose
+ * desktops' channels it reaches otherwise. */
+function decidesBrowserAct(c: Ctx, decider: BrowserDecider | undefined): boolean {
+  if (!decider) return false;
+  if (decider.kind === BrowserDeciderKind.Desktop) return c.var.client === 'desktop';
+  return decider.user !== '' && Boolean(c.env.deviceId) && c.var.deviceClass === 'desktop' && c.var.who.user === decider.user;
 }
 
 function requirePrincipal(c: Ctx): CollabPrincipal {
@@ -441,9 +463,20 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       });
 
       const approvalDecisionBody = z.object({ decision: z.enum(['approve', 'deny']) });
+      // Who decides a browser_act approval: the user of the browser the
+      // session's calls reach (BrowserCdpBridge.decider), else the desktop
+      // app's own windows.
+      const browserDecider = (sessionId: string): BrowserDecider | undefined => {
+        const origin = store.sessionOrigin(sessionId);
+        return opts.browserCdp?.decider ? opts.browserCdp.decider(origin) : { kind: BrowserDeciderKind.Desktop };
+      };
       api.post('/approvals/:id', ctx.mutating('approval'), async (c) => {
         const id = c.req.param('id');
         const b = await parseJson(c, approvalDecisionBody);
+        const pending = service.approvals.get(id);
+        if (pending?.action.startsWith(BROWSER_ACT_APPROVAL) && !decidesBrowserAct(c, browserDecider(pending.agentSessionId))) {
+          throw new Fail('forbidden', 403, "only the browser's own user decides its automation");
+        }
         const resolved = service.approvals.resolve(id, b.decision, c.var.who.user ?? c.var.client);
         c.var.audit.approval = id;
         c.var.audit.decision = b.decision;
@@ -541,13 +574,13 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // 9. P9 Browser CDP Takeover & Re-authorization
       api.get('/browser/:viewId/status', async (c) => {
         const viewId = c.req.param('viewId');
-        const status = await service.getBrowserTakeoverStatus(viewId, effectiveBrowserClient(c), c.req.raw.signal);
+        const status = await service.getBrowserTakeoverStatus(viewId, browserCaller(c), c.req.raw.signal);
         return c.json(status);
       });
 
       api.post('/browser/:viewId/takeover', ctx.mutating('browser_takeover'), async (c) => {
         const viewId = c.req.param('viewId');
-        const status = await service.takeOverBrowserView(viewId, effectiveBrowserClient(c), c.req.raw.signal);
+        const status = await service.takeOverBrowserView(viewId, browserCaller(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
         return c.json(status);
@@ -555,7 +588,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       api.post('/browser/:viewId/reauthorize', ctx.mutating('browser_reauthorize'), async (c) => {
         const viewId = c.req.param('viewId');
-        const status = await service.reauthorizeBrowserView(viewId, effectiveBrowserClient(c), c.req.raw.signal);
+        const status = await service.reauthorizeBrowserView(viewId, browserCaller(c), c.req.raw.signal);
         c.var.audit.view = viewId;
         c.var.audit.taken_over = status.takenOver;
         return c.json(status);

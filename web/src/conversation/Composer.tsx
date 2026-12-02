@@ -93,7 +93,7 @@ import {
 } from './model';
 import { errorText } from './parts';
 import { markComposerDictationActive, notifyComposerSent, registerComposerDictationTarget, useConversationAiHooks } from './aiHooks';
-import type { ChatSource, ComposerExtras, Delivery, FileSuggestion } from './source';
+import type { ChatSource, ComposerExtras, Delivery, FailureAction, FileSuggestion } from './source';
 import type { SlashCommand } from '../plugins/chat/protocol';
 import './composer.css';
 
@@ -399,17 +399,28 @@ function readTextareaMetrics(el: HTMLTextAreaElement): TextareaMetrics {
   return m;
 }
 
+/** CSS pixels a field of more than one row gets beyond its measured text:
+ * scrollHeight is in whole pixels, so a height of it alone can be a fraction
+ * of a pixel short of the text, which then scrolls (and with a classic
+ * scrollbar, wraps narrower). */
+export const GROW_SLACK_PX = 1;
+
 /** Sizes a textarea to fit its text up to its CSS max-height with cached box
- * metrics and separated DOM read/write passes (avoiding repeated
- * getComputedStyle calls and scrollTop layout thrashing on each keystroke). */
-function grow(el: HTMLTextAreaElement | null) {
+ * metrics and one read between its writes (no getComputedStyle or scrollTop
+ * round trips per keystroke). It is measured at its natural one-row height
+ * with its overflow hidden, so no scrollbar narrows what is measured; text
+ * that one row holds keeps that height, taller text gets its measured height
+ * and GROW_SLACK_PX; it scrolls only past the max-height. */
+export function grow(el: HTMLTextAreaElement | null) {
   if (!el) return;
   const metrics = readTextareaMetrics(el);
+  el.style.overflowY = 'hidden';
   el.style.height = 'auto';
   const scrollH = el.scrollHeight;
-  if (scrollH <= 0) return;
-  const height = Math.min(Math.ceil(scrollH + metrics.borderExtra), metrics.maxHeight);
-  el.style.height = `${height}px`;
+  if (scrollH <= 0 || scrollH <= el.clientHeight) return;
+  const needed = Math.ceil(scrollH + metrics.borderExtra) + GROW_SLACK_PX;
+  el.style.height = `${Math.min(needed, metrics.maxHeight)}px`;
+  if (needed > metrics.maxHeight) el.style.overflowY = 'auto';
 }
 
 /** A new id of a message, the page's (Command.clientId). */
@@ -573,6 +584,36 @@ export interface ComposerProps extends ComposerExtras {
   /** The user's prompts in the conversation as loaded, oldest first: what
    * ArrowUp recalls (inputHistory.ts), with what this page sent. */
   history?: readonly string[];
+  /** The field the sent inputs ArrowUp recalls are held by
+   * (inputHistory.ts); by default the source's chat (`chat:<id>`). */
+  historyKey?: string;
+  /** Told when the user sends a message (queued too) or a command, before
+   * the source has it: the conversation follows to its end. */
+  onSend?(): void;
+  /** The source takes plain text only (the terminal preview's): no `+` menu
+   * (files, images, the Markdown preview), no files or file explorer rows
+   * dropped on the box. */
+  textOnly?: boolean;
+  /** The field's placeholder and accessible name instead of the chat's. */
+  placeholder?: string;
+  label?: string;
+}
+
+/** What the composer says of a failure, and what it offers beside it. */
+interface Failure {
+  text: string;
+  action?: FailureAction;
+}
+
+const isFailureAction = (v: unknown): v is FailureAction =>
+  typeof v === 'object' && v !== null && typeof (v as FailureAction).label === 'string' && typeof (v as FailureAction).run === 'function';
+
+/** What a refused message says: the source's own words and action when its
+ * error carries them (ChatSource.send), else the text of its code. */
+function sendFailure(e: unknown, agent: string): Failure {
+  const own = typeof e === 'object' && e !== null ? (e as { text?: unknown; action?: unknown }) : undefined;
+  if (typeof own?.text === 'string' && own.text) return { text: own.text, action: isFailureAction(own.action) ? own.action : undefined };
+  return { text: errorText(e, agent, 'conversation.sendFailed') };
 }
 
 /** Whether a command's refusal leaves its outcome unknown: it was sent,
@@ -642,6 +683,11 @@ export const Composer = memo(function Composer({
   inputRef,
   composerRef,
   history,
+  historyKey,
+  onSend,
+  textOnly = false,
+  placeholder,
+  label,
 }: ComposerProps) {
   const caps = chat?.capabilities ?? NO_CAPABILITIES;
   const initialDraft = useRef<ComposerDraft | null>(null);
@@ -658,7 +704,7 @@ export const Composer = memo(function Composer({
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [filePickerPlace, setFilePickerPlace] = useState<ConfigMenuPlace>();
   /** Why the last thing the user did was not done. */
-  const [failed, setFailed] = useState<string | undefined>(undefined);
+  const [failed, setFailed] = useState<Failure | undefined>(undefined);
   /** The message last sent whose outcome is not known: its id, which
    * sending the same content again keeps (the host takes a message of one
    * id once), and its content. unsure: the connection ended before the
@@ -683,7 +729,7 @@ export const Composer = memo(function Composer({
   const backdropRef = useRef<HTMLDivElement>(null);
   const menuListRef = useRef<HTMLDivElement>(null);
   const listId = useId();
-  const inputs = useInputHistory(source.id ? `chat:${source.id}` : `composer:${listId}`);
+  const inputs = useInputHistory(historyKey ?? (source.id ? `chat:${source.id}` : `composer:${listId}`));
 
   useEffect(() => {
     live.current = true;
@@ -725,19 +771,36 @@ export const Composer = memo(function Composer({
   }, [viewOnly, preview, filePickerOpen]);
 
   // The field fits its text again when its width changes without the text
-  // (the buttons beside it, a scrollbar, the pane), which wraps it anew.
+  // (the buttons beside it, the pane), which wraps it anew, and when the
+  // window's height changes its max-height (a share of the viewport's).
   useEffect(() => {
     const el = inputRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    let width = el.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (el.clientWidth === width) return;
-      width = el.clientWidth;
+    if (!el) return;
+    const refit = () => {
       textareaMetrics.delete(el);
       grow(el);
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
+    };
+    let viewH = window.innerHeight;
+    const onResize = () => {
+      if (window.innerHeight === viewH) return;
+      viewH = window.innerHeight;
+      refit();
+    };
+    window.addEventListener('resize', onResize);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      let width = el.clientWidth;
+      observer = new ResizeObserver(() => {
+        if (el.clientWidth === width) return;
+        width = el.clientWidth;
+        refit();
+      });
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
   }, [inputRef]);
 
   useLayoutEffect(() => {
@@ -781,7 +844,7 @@ export const Composer = memo(function Composer({
   }, [filePickerOpen, updateFilePickerPlace]);
 
   const fail = (message: string) => {
-    if (live.current) setFailed(message);
+    if (live.current) setFailed({ text: message });
   };
   const run = (p: () => Promise<void>, fallback: MessageKey = 'conversation.commandFailed') =>
     Promise.resolve()
@@ -1072,7 +1135,7 @@ export const Composer = memo(function Composer({
       }
       updateDraft({ attachments: out });
       setAttachments(out);
-      setFailed(error);
+      setFailed(error === undefined ? undefined : { text: error });
     });
   };
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -1093,6 +1156,7 @@ export const Composer = memo(function Composer({
   // are); rows of another machine are refused.
   const takesRows = (e: DragEvent) => !viewOnly && !!base?.m && takesPaths(e.dataTransfer, base.m);
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (textOnly) return;
     if (carriesPaths(e.dataTransfer)) {
       if (!takesRows(e)) return;
       e.preventDefault();
@@ -1107,6 +1171,7 @@ export const Composer = memo(function Composer({
   };
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
     setDragging(false);
+    if (textOnly) return;
     if (carriesPaths(e.dataTransfer)) {
       if (!takesRows(e)) return;
       e.preventDefault();
@@ -1183,6 +1248,7 @@ export const Composer = memo(function Composer({
   const send = (delivery?: Delivery) => {
     const allowed = delivery === 'steer' || delivery === 'interrupt' ? canSteerNow : canSend;
     if (!allowed) return;
+    onSend?.();
     setFailed(undefined);
     inputs.record(body, history);
     if (compact) {
@@ -1220,7 +1286,7 @@ export const Composer = memo(function Composer({
         // Sent, but whether the host took it is not known: the draft stays
         // until the conversation shows it, or the user sends it again.
         if (unsureOf(e) && outstanding.current?.clientId === clientId) setUnsure(true);
-        else fail(errorText(e, agent, 'conversation.sendFailed'));
+        else setFailed(sendFailure(e, agent));
       });
   };
 
@@ -1296,7 +1362,7 @@ export const Composer = memo(function Composer({
   };
 
   const onBoxKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (viewOnly) return;
+    if (viewOnly || textOnly) return;
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
       e.preventDefault();
       togglePreview();
@@ -1608,7 +1674,12 @@ export const Composer = memo(function Composer({
         {failed !== undefined && (
           <div className="conv-banner error" role="alert">
             <TriangleAlert aria-hidden />
-            <span>{failed}</span>
+            <span>{failed.text}</span>
+            {failed.action && (
+              <button type="button" className="conv-link" data-failure-action="" onClick={failed.action.run}>
+                {failed.action.label}
+              </button>
+            )}
             <button type="button" className="ghost sm icon" aria-label={t('conversation.dismiss')} onClick={() => setFailed(undefined)}>
               <X aria-hidden />
             </button>
@@ -1646,18 +1717,20 @@ export const Composer = memo(function Composer({
           </div>
         )}
         <div className="conv-input-row">
-          <PlusMenu
-            buttonRef={plusBtnRef}
-            canBrowseFiles={canBrowseFiles}
-            canImages={caps.images}
-            preview={preview}
-            modLabel={modLabel}
-            disabled={viewOnly || pending}
-            onPickFiles={() => setFilePickerOpen(true)}
-            onPickImages={() => picker.current?.click()}
-            onTogglePreview={togglePreview}
-          />
-          {caps.images && (
+          {!textOnly && (
+            <PlusMenu
+              buttonRef={plusBtnRef}
+              canBrowseFiles={canBrowseFiles}
+              canImages={caps.images}
+              preview={preview}
+              modLabel={modLabel}
+              disabled={viewOnly || pending}
+              onPickFiles={() => setFilePickerOpen(true)}
+              onPickImages={() => picker.current?.click()}
+              onTogglePreview={togglePreview}
+            />
+          )}
+          {caps.images && !textOnly && (
             <input
               ref={picker}
               type="file"
@@ -1696,7 +1769,7 @@ export const Composer = memo(function Composer({
               disabled={viewOnly}
               readOnly={pending}
               aria-busy={pending || undefined}
-              aria-label={t('conversation.composer.label', { agent })}
+              aria-label={label ?? t('conversation.composer.label', { agent })}
               aria-keyshortcuts="Enter"
               aria-autocomplete="list"
               aria-controls={menuOpen ? listId : undefined}
@@ -1706,7 +1779,7 @@ export const Composer = memo(function Composer({
                   ? t('conversation.composer.viewOnly')
                   : working && caps.queue
                     ? t('conversation.composer.queuePlaceholder', { agent })
-                    : t('conversation.composer.placeholder', { agent })
+                    : (placeholder ?? t('conversation.composer.placeholder', { agent }))
               }
               spellCheck
               onChange={(e) => {

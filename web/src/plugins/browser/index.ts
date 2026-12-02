@@ -3,6 +3,7 @@
 // Port Forwards right panel, and desktop Web Apps & Identity Pools.
 import { Globe, Network } from 'lucide-react';
 import { actions, current } from '../../actions';
+import { hostCaps } from '../../host';
 import { useStore } from '../../state/store';
 import * as L from '../../term/layout';
 import type { PluginDef } from '../api';
@@ -10,7 +11,8 @@ import { browserMessage, openBrowserTab } from './api';
 import { BrowserPane, pageTitle } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
 import { focusBrowserAddress, frameKey, reloadPage } from './frames';
-import { onWebAppsChange, useBrowserTabIndicator } from './webApps';
+import { appIconComponent } from './appIcons';
+import { onWebAppsChange, openWebApp, resolveApp, useBrowserTabIndicator, useWebApps } from './webApps';
 import { WebAppsSidebar } from './WebAppsSidebar';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './view';
 
@@ -40,6 +42,7 @@ export const browserPlugin: PluginDef = {
   paneViews: {
     [BROWSER_VIEW]: {
       icon: Globe,
+      iconFor: (_m, v) => (typeof v.app === 'string' && v.app ? appIconComponent(resolveApp(v.app)) : undefined),
       title: (_m, v) => pageTitle(v),
       subscribe: onWebAppsChange,
       useTabIndicator: useBrowserTabIndicator,
@@ -69,6 +72,18 @@ export const browserPlugin: PluginDef = {
       },
     },
   },
-  newTabItems: () => [{ id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe, run: (m) => void openBrowserTab(m) }],
+  newTabItems: () => [
+    { id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe, run: (m) => void openBrowserTab(m) },
+    // The desktop app's Web Apps, each with its icon and its name.
+    ...(hostCaps().webApps
+      ? useWebApps.getState().apps.map((app) => ({
+          id: `${BROWSER_PLUGIN}.app.${app.id}`,
+          title: 'browser.webApps.title' as const,
+          label: app.name,
+          icon: appIconComponent(app),
+          run: (m: string) => void openWebApp(app, undefined, m),
+        }))
+      : []),
+  ],
   onMessage: browserMessage,
 };

@@ -43,6 +43,7 @@ describe('the chat plugin', () => {
     expect(defaults['chat.permissionMode']).toBe('default');
     expect(defaults['chat.allowFullAccess']).toBe(false);
     expect(defaults['chat.compactOptions']).toBe(false);
+    expect(defaults['chat.minimap']).toBe(true);
     expect(
       Object.keys(defaults)
         .filter((k) => k.startsWith('chat.'))
@@ -61,6 +62,7 @@ describe('the chat plugin', () => {
       'chat.maxChats',
       'chat.maxLive',
       'chat.maxTotalMB',
+      'chat.minimap',
       'chat.permissionMode',
       'chat.permissionMode.agy',
       'chat.permissionMode.claude',

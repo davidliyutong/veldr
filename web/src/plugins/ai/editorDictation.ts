@@ -12,9 +12,7 @@ import type * as MonacoNs from 'monaco-editor';
 import { t } from '../../i18n';
 import type { AnchorRect } from '../../components/anchoredFloat';
 import type { MonacoEditorMount, MonacoSurface } from '../monacoHooks';
-
-type CodeEditor = MonacoNs.editor.ICodeEditor;
-type Position = { lineNumber: number; column: number };
+import { editorPointRect, watchEditor } from '../monacoMenu';
 
 /** A dictation written into an editor. */
 export interface EditorInsert {
@@ -69,31 +67,6 @@ export const useEditorDictationTargets = create<EditorTargetsState>(() => ({ tar
 
 /** The surfaces dictation writes to (a diff's left side is the old text). */
 export const DICTATION_SURFACES: ReadonlySet<MonacoSurface> = new Set<MonacoSurface>(['file', 'diff-right', 'scratch']);
-
-const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, hi));
-
-/** A position of the editor's text in the window (kept within the editor
- * when scrolled out of it). */
-export function editorPointRect(editor: CodeEditor, pos: Position): AnchorRect | undefined {
-  const dom = editor.getDomNode?.();
-  if (!dom || !dom.isConnected) return undefined;
-  const r = dom.getBoundingClientRect();
-  if (r.width <= 0 && r.height <= 0) return undefined;
-  const vis = editor.getScrolledVisiblePosition?.(pos);
-  if (!vis) return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-  const top = clamp(r.top + vis.top, r.top, r.bottom);
-  const left = clamp(r.left + vis.left, r.left, r.right);
-  return { left, top, right: left + 1, bottom: clamp(top + vis.height, top, r.bottom) };
-}
-
-/** Calls back when what the editor shows moves (scrolling, its size, the
- * cursor). */
-export function watchEditor(editor: CodeEditor, changed: () => void): () => void {
-  const subs = [editor.onDidScrollChange?.(changed), editor.onDidLayoutChange?.(changed), editor.onDidChangeCursorPosition?.(changed)];
-  return () => {
-    for (const s of subs) s?.dispose();
-  };
-}
 
 let nextId = 0;
 

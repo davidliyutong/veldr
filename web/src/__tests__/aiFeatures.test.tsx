@@ -67,6 +67,7 @@ import { useDictation } from '../plugins/ai/dictation';
 import { DiffHunkOverlay, DiffToolbarReview } from '../plugins/ai/DiffReview';
 import { extractReviewHunks } from '../plugins/ai/hunks';
 import { AiHostBridge } from '../plugins/ai/HostBridge';
+import { pointAnchor, selectionMenuItems, type SelectionSurface } from '../selectionActions';
 import { COMPLETE_DEFAULTS, createInlineCompleteManager } from '../plugins/ai/inlineComplete';
 import { LocalModelsPanel } from '../plugins/ai/LocalModels';
 import { AiSettingsPage } from '../plugins/ai/SettingsPage';
@@ -940,6 +941,32 @@ describe('SpeechClient teardown, SpeechButton, Dictation Escape & HostBridge cle
       root.render(null);
     });
     expect(useAi.getState().overlay).toBeUndefined();
+  });
+
+  it('offers Explain and Translate for text selected outside editors while mounted, opening the card by the selection', async () => {
+    // Requests never answer: the card stays as opened.
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    const at = (surface: SelectionSurface) => ({ surface, anchor: pointAnchor(10, 20) });
+    expect(selectionMenuItems('hello', at('chat'))).toEqual([]);
+    await act(async () => {
+      root.render(createElement(AiHostBridge));
+    });
+    const items = selectionMenuItems('hello', at('chat'));
+    expect(items.map((i) => i.label)).toEqual([t('ai.menu.explain'), t('ai.menu.translate')]);
+    await act(async () => items[1]!.run!());
+    expect(useAi.getState().overlay).toMatchObject({ task: 'translate', text: 'hello', sourceHint: 'chat_message' });
+    expect(useAi.getState().overlay!.anchor!.rect()).toEqual({ left: 10, top: 20, right: 10, bottom: 20 });
+    // A terminal's text is translated as it is; a preview's explanation names its file.
+    await act(async () => selectionMenuItems('ls -la', at('terminal'))[1]!.run!());
+    expect(useAi.getState().overlay).toMatchObject({ task: 'translate', sourceHint: 'text' });
+    await act(async () =>
+      selectionMenuItems('Intro', { ...at('document'), filePath: '/r/README.md', codeLanguage: 'markdown' })[0]!.run!(),
+    );
+    expect(useAi.getState().overlay).toMatchObject({ task: 'explain', filePath: '/r/README.md', codeLanguage: 'markdown' });
+    await act(async () => {
+      root.render(null);
+    });
+    expect(selectionMenuItems('hello', at('chat'))).toEqual([]);
   });
 
   it('unregisters terminal and composer targets cleanly after mark*Active and preserves dynamic terminal label getter', async () => {

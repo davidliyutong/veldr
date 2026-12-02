@@ -61,6 +61,8 @@ An agent session's id is no credential: every viewer sees it (`GET /api/p/collab
 - `device:<id>`: a paired hublink device, by the id its Noise IK key authenticated (`Peer.deviceId`).
 - `node:<id>`: a node, by the machine whose agent connection the call came over. A session `start_agent` (or `handoff`) spawns is bound to the node the agent runs on, not to its spawner.
 
+Each session also keeps the principal its chain started from (`collab_sessions.origin`): its caller for one registered over HTTP, its spawner's origin for one `start_agent` spawns (none for those spawned before origins were kept). Browser calls act for it ([48](48-agent-browser-cdp.md)).
+
 `POST /api/p/collab/sessions` binds the session to its caller; registering an existing id again is its own caller's only (another's is refused with `409 session_exists` and changes nothing). A request with no authenticated identity is refused (`401 unauthenticated`). Sessions registered before sessions were bound carry no principal, so no caller can act as them; they are registered anew under another id.
 
 A node's identity never comes from a request: an HTTP request carrying `X-Collab-Node` is refused (`403 node_identity_refused`). A node relays its agents' calls over its own agent connection instead, as streams of op `collab.mcp` (one JSON-RPC request each, `createNodeCollabMcpRelay` in `machine.ts`); the hub takes the node's id from the connection (`ctx.agentStream`, `serveNodeMcp` in `hub.ts`), lets it act only as the sessions bound to `node:<id>` and audits each call as `collab.mcp` with its `machine`. Mobile devices are refused every Collaboration route ([08](08-web-access-and-security.md#users-and-authorization)).

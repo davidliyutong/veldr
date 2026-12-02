@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 //
 // Whiteboard web plugin tests: local Excalidraw asset path, layout storing
-// boardId only, debounced autosave with optimistic version tracking, 409
-// version conflict reload & overwrite flows, 16 MiB cap notice, light/dark
-// theme sync, multi-workspace binding selector, and view-only gating.
+// boardId only, the landing of a new whiteboard tab and the boards this
+// browser opened, debounced autosave with optimistic version tracking, renames
+// apart from scene saves, 409 version conflict reload & overwrite flows, 16
+// MiB cap notice, light/dark theme sync, multi-workspace binding selector,
+// and view-only gating.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -36,6 +38,7 @@ vi.mock('../plugins/whiteboard/ExcalidrawCanvas', () => ({
 
 import { actions } from '../actions';
 import { useSystemDark } from '../appearance';
+import { storage } from '../brand';
 import { useDialog } from '../dialog';
 import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
@@ -43,7 +46,20 @@ import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
 import { EXCALIDRAW_ASSET_PATH, ensureExcalidrawAssetPath } from '../plugins/whiteboard/excalidrawAssets';
 import { fingerprintStoredScene, sceneWatcher, serializeScene } from '../plugins/whiteboard/scene';
-import { openExistingWhiteboard, openNewWhiteboard, useWhiteboards } from '../plugins/whiteboard/state';
+import { whiteboardPlugin } from '../plugins/whiteboard';
+import { readRecent, rememberOpened, WHITEBOARD_RECENT_KEY, WHITEBOARD_RECENT_MAX } from '../plugins/whiteboard/recent';
+import {
+  applyWhiteboardMessage,
+  boardTitleOf,
+  loadWhiteboards,
+  noteBoardDeleted,
+  noteBoardOpened,
+  noteBoardSummary,
+  openExistingWhiteboard,
+  openNewWhiteboard,
+  useWhiteboards,
+} from '../plugins/whiteboard/state';
+import { WHITEBOARD_OPEN_COMMAND } from '../plugins/whiteboard/view';
 import { WhiteboardPane } from '../plugins/whiteboard/WhiteboardPane';
 import type { WhiteboardRecord, WhiteboardSummary } from '../plugins/whiteboard/api';
 
@@ -82,6 +98,14 @@ async function flushMicrotasks(): Promise<void> {
   });
 }
 
+/** Types `value` into a React-controlled input. */
+function typeInto(input: HTMLInputElement, value: string): void {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
 describe('whiteboard plugin', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -90,7 +114,8 @@ describe('whiteboard plugin', () => {
     canvasSpy.lastProps = undefined;
     canvasSpy.updateScene.mockClear();
     canvasSpy.addFiles.mockClear();
-    useWhiteboards.setState({ boards: {}, order: [], loaded: false, deleted: {}, lastChange: {} });
+    localStorage.clear();
+    useWhiteboards.setState({ boards: {}, order: [], loaded: false, deleted: {}, lastChange: {}, opened: {} });
     useStore.setState({
       viewOnly: false,
       machines: {
@@ -171,6 +196,24 @@ describe('whiteboard plugin', () => {
     const [, existingView] = openView.mock.calls[0];
     expect(existingView).toEqual({ plugin: 'whiteboard', kind: 'board', boardId: 'xyz789' });
     expect(Object.keys(existingView).sort()).toEqual(['boardId', 'kind', 'plugin']);
+  });
+
+  it('opens a new whiteboard tab on its landing from the new-tab menu and whiteboard.open, creating no board', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ boards: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:wb1');
+    vi.spyOn(actions, 'focusedContext').mockReturnValue({ m: 'local' });
+
+    const [item] = whiteboardPlugin.newTabItems!('local');
+    await item.run('local', 'ws-a');
+    await whiteboardPlugin.commands![WHITEBOARD_OPEN_COMMAND].run();
+    await flushMicrotasks();
+
+    expect(openView.mock.calls).toEqual([
+      ['local', { plugin: 'whiteboard', kind: 'board', boardId: '' }, { tab: true }],
+      ['local', { plugin: 'whiteboard', kind: 'board', boardId: '' }, { tab: true }],
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('serializes only persistent scene state and strips deleted elements and unreferenced files', () => {
@@ -308,10 +351,10 @@ describe('whiteboard plugin', () => {
     await flushMicrotasks();
 
     expect(putBodies).toHaveLength(1);
-    expect(putBodies[0]).toMatchObject({
+    // A scene save carries no title.
+    expect(putBodies[0]).toEqual({
       version: 1,
-      title: 'Design Board',
-      data: { elements: [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }] },
+      data: { elements: [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }], appState: {}, files: {} },
     });
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v2');
 
@@ -492,12 +535,12 @@ describe('whiteboard plugin', () => {
     return { boards, board2, log, puts, switches };
   }
 
-  const pane = (boardId: string) =>
+  const pane = (boardId: string, o: { focused?: boolean } = {}) =>
     createElement(WhiteboardPane, {
       m: 'local',
       pane: 'view:v1',
       view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId },
-      focused: true,
+      focused: o.focused ?? true,
       debounceMs: 300,
     });
 
@@ -703,6 +746,295 @@ describe('whiteboard plugin', () => {
       vi.advanceTimersByTime(500);
     });
     expect(putCount).toBe(0);
+  });
+
+  /** A hub with `boards`: scene saves (PUT …/id) and renames (PUT …/id/title) as the hub answers them. */
+  function hubOf(boards: Record<string, WhiteboardRecord>, o: { titleRoute?: boolean } = {}) {
+    const calls: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    let clock = 10_000;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ method, url, ...(body ? { body } : {}) });
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: Object.values(boards).map(toSummary) });
+        if (url === '/api/p/whiteboard/boards' && method === 'POST') {
+          const rec = makeRecord({
+            id: 'created',
+            title: '',
+            workspaces: (body?.workspaces as WorkspaceRef[]) ?? [],
+            data: { elements: [], appState: {}, files: {} },
+          });
+          boards[rec.id] = rec;
+          return jsonResponse(rec, 201);
+        }
+        const m = /^\/api\/p\/whiteboard\/boards\/([^/]+)(\/title)?$/.exec(url);
+        const rec = m && boards[decodeURIComponent(m[1])];
+        if (!m || !rec) return jsonResponse({ error: 'not_found' }, 404);
+        if (method === 'GET') return jsonResponse(rec);
+        // A hub of an earlier release has no title route.
+        if (m[2] && o.titleRoute === false) return jsonResponse({ error: 'not_found', message: `no route for PUT ${url}` }, 404);
+        if (m[2]) {
+          rec.title = String(body?.title ?? '').trim();
+          rec.updatedAt = ++clock;
+          return jsonResponse(toSummary(rec));
+        }
+        rec.version = Number(body?.version) + 1;
+        rec.data = body?.data as WhiteboardRecord['data'];
+        rec.updatedAt = ++clock;
+        return jsonResponse(toSummary(rec));
+      }),
+    );
+    return calls;
+  }
+
+  it('shows the landing on a tab without a board: New first, then the boards of this workspace and the others, the latest opened or changed first, by keyboard', async () => {
+    const now = Date.now();
+    const boards = {
+      old: makeRecord({ id: 'old', title: 'Old Plan', updatedAt: now - 10 * 86_400_000 }),
+      fresh: makeRecord({ id: 'fresh', title: 'Fresh Plan', updatedAt: now - 3_600_000 }),
+      away: makeRecord({
+        id: 'away',
+        title: 'Elsewhere',
+        workspaces: [{ machine: 'gpu', workspace: 'ml' }],
+        updatedAt: now - 2 * 86_400_000,
+      }),
+    };
+    const calls = hubOf(boards);
+    // Opened here a minute ago: before the board changed an hour ago.
+    noteBoardOpened('old', now - 60_000);
+    const mutate = vi.spyOn(terms, 'mutate').mockReturnValue(true);
+    const openView = vi.spyOn(actions, 'openView');
+
+    await act(async () => root.render(pane('', { focused: true })));
+    await settle();
+
+    const landing = host.querySelector('[data-whiteboard-landing]')!;
+    expect(landing).not.toBeNull();
+    // No board bar: the landing has its own list and its own New.
+    expect(host.querySelector('.whiteboard-bar')).toBeNull();
+    const sections = [...landing.querySelectorAll('.whiteboard-landing-section')].map((e) => e.textContent);
+    expect(sections).toEqual(['In this workspace', 'Other boards']);
+    const items = () => [...landing.querySelectorAll<HTMLButtonElement>('[data-landing-item]')];
+    expect(items().map((b) => b.dataset.boardId ?? b.textContent)).toEqual(['New Whiteboard', 'old', 'fresh', 'away']);
+    expect(items()[1].textContent).toMatch(/Opened .*minute/);
+    expect(items()[2].textContent).toMatch(/Edited .*hour/);
+    expect(items()[3].textContent).toMatch(/Edited/);
+
+    // The focused pane gives New the keyboard; arrows, End and Home move along.
+    expect(document.activeElement).toBe(items()[0]);
+    const key = (k: string) =>
+      act(() => {
+        document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+      });
+    key('ArrowDown');
+    expect(document.activeElement).toBe(items()[1]);
+    key('End');
+    expect(document.activeElement).toBe(items()[3]);
+    key('ArrowUp');
+    expect(document.activeElement).toBe(items()[2]);
+    key('Home');
+    expect(document.activeElement).toBe(items()[0]);
+
+    // Opening one replaces the landing in this pane: no new tab, no board created.
+    await act(async () => items()[2].click());
+    await settle();
+    expect(mutate).toHaveBeenCalledTimes(1);
+    const next = mutate.mock.calls[0][1](useTerms.getState().machines.local!.layout!);
+    expect(L.leafOf(next.workspaces[0].tabs[0].root, 'view:v1')).toMatchObject({ view: { id: 'v1', boardId: 'fresh' } });
+    expect(openView).not.toHaveBeenCalled();
+    expect(calls.filter((c) => c.method !== 'GET')).toEqual([]);
+  });
+
+  it('makes a new board bound to the workspace from the landing and shows it in place', async () => {
+    const calls = hubOf({});
+    const mutate = vi.spyOn(terms, 'mutate').mockReturnValue(true);
+    await act(async () => root.render(pane('')));
+    await settle();
+    expect(host.querySelector('.whiteboard-landing-empty')?.textContent).toBe('No whiteboards yet.');
+
+    await act(async () => host.querySelector<HTMLButtonElement>('.whiteboard-landing-new')!.click());
+    await settle();
+    expect(calls.filter((c) => c.method === 'POST')).toEqual([
+      { method: 'POST', url: '/api/p/whiteboard/boards', body: { workspaces: [{ machine: 'local', workspace: 'ws-a' }] } },
+    ]);
+    const next = mutate.mock.calls[0][1](useTerms.getState().machines.local!.layout!);
+    expect(L.leafOf(next.workspaces[0].tabs[0].root, 'view:v1')).toMatchObject({ view: { boardId: 'created' } });
+  });
+
+  it('lists every board for a viewer on the landing, without New', async () => {
+    hubOf({ 'board-1': makeRecord() });
+    useStore.setState({ viewOnly: true });
+    await act(async () => root.render(pane('')));
+    await settle();
+    expect(host.querySelector('.whiteboard-landing-new')).toBeNull();
+    expect([...host.querySelectorAll<HTMLButtonElement>('[data-landing-item]')].map((b) => b.dataset.boardId)).toEqual(['board-1']);
+  });
+
+  it('remembers the boards shown in panes, the latest first and at most WHITEBOARD_RECENT_MAX, and forgets deleted ones', async () => {
+    hubOf({ 'board-1': makeRecord() });
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+    expect(readRecent().map((r) => r.id)).toEqual(['board-1']);
+    expect(useWhiteboards.getState().opened['board-1']).toBeGreaterThan(0);
+    expect(storage.get(WHITEBOARD_RECENT_KEY)).toContain('board-1');
+
+    for (let i = 0; i < WHITEBOARD_RECENT_MAX + 10; i++) rememberOpened(`b${i}`, 1000 + i);
+    const list = readRecent();
+    expect(list).toHaveLength(WHITEBOARD_RECENT_MAX);
+    expect(list[0]).toEqual({ id: `b${WHITEBOARD_RECENT_MAX + 9}`, at: 1000 + WHITEBOARD_RECENT_MAX + 9 });
+
+    noteBoardDeleted(list[0].id);
+    expect(readRecent().map((r) => r.id)).not.toContain(list[0].id);
+    expect(useWhiteboards.getState().opened[list[0].id]).toBeUndefined();
+
+    // Damaged or unavailable storage: an empty list, and nothing thrown.
+    storage.set(WHITEBOARD_RECENT_KEY, '{not json');
+    expect(readRecent()).toEqual([]);
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota');
+    });
+    expect(() => noteBoardOpened('board-1')).not.toThrow();
+  });
+
+  it('renames from the title by the title route, leaving the version alone, and saves the scene without the title', async () => {
+    vi.useFakeTimers();
+    const boards = { 'board-1': makeRecord() };
+    const calls = hubOf(boards);
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    const input = host.querySelector<HTMLInputElement>('.whiteboard-title-input')!;
+    typeInto(input, '  Renamed Board ');
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
+    await act(async () => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+    await settle();
+
+    expect(calls.filter((c) => c.method === 'PUT')).toEqual([
+      { method: 'PUT', url: '/api/p/whiteboard/boards/board-1/title', body: { title: 'Renamed Board' } },
+    ]);
+    expect(input.value).toBe('Renamed Board');
+    expect(boards['board-1'].version).toBe(1);
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v1');
+    expect(boardTitleOf('board-1')).toBe('Renamed Board');
+
+    // The next scene save is a scene save only.
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'e9' }], { viewBackgroundColor: '#ffffff' }, {}));
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await settle();
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => [c.url, Object.keys(c.body ?? {}).sort()])).toEqual([
+      ['/api/p/whiteboard/boards/board-1/title', ['title']],
+      ['/api/p/whiteboard/boards/board-1', ['data', 'version']],
+    ]);
+    expect(boards['board-1']).toMatchObject({ title: 'Renamed Board', version: 2 });
+  });
+
+  it('takes a rename made elsewhere while it has unsaved edits: no conflict, and its next save keeps that title', async () => {
+    vi.useFakeTimers();
+    const boards = { 'board-1': makeRecord() };
+    const calls = hubOf(boards);
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'mine' }], { viewBackgroundColor: '#ffffff' }, {}));
+    // Another client renames the board meanwhile.
+    boards['board-1'].title = 'Their Title';
+    boards['board-1'].updatedAt = 5000;
+    await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'board-1', version: 1, updatedAt: 5000 }));
+    await settle();
+    expect(host.querySelector<HTMLInputElement>('.whiteboard-title-input')!.value).toBe('Their Title');
+    expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await settle();
+    expect(calls.filter((c) => c.method === 'PUT')).toEqual([
+      {
+        method: 'PUT',
+        url: '/api/p/whiteboard/boards/board-1',
+        body: { version: 1, data: { elements: [{ id: 'mine' }], appState: {}, files: {} } },
+      },
+    ]);
+    expect(boards['board-1']).toMatchObject({ title: 'Their Title', version: 2 });
+    expect(host.querySelector<HTMLInputElement>('.whiteboard-title-input')!.value).toBe('Their Title');
+    expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v2');
+    expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
+  });
+
+  it('keeps a title the user is typing over a rename made elsewhere, and saves the typed one', async () => {
+    vi.useFakeTimers();
+    const boards = { 'board-1': makeRecord() };
+    const calls = hubOf(boards);
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    const input = host.querySelector<HTMLInputElement>('.whiteboard-title-input')!;
+    typeInto(input, 'Mine');
+    boards['board-1'].title = 'Theirs';
+    boards['board-1'].updatedAt = 5000;
+    await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'board-1', version: 1, updatedAt: 5000 }));
+    await settle();
+    expect(input.value).toBe('Mine');
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await settle();
+    expect(calls.filter((c) => c.method === 'PUT')).toEqual([
+      { method: 'PUT', url: '/api/p/whiteboard/boards/board-1/title', body: { title: 'Mine' } },
+    ]);
+    expect(input.value).toBe('Mine');
+  });
+
+  it('saves the scene when a rename fails, shows the failure and does not try again by itself', async () => {
+    vi.useFakeTimers();
+    const boards = { 'board-1': makeRecord() };
+    const calls = hubOf(boards, { titleRoute: false });
+    await act(async () => root.render(pane('board-1')));
+    await settle();
+
+    typeInto(host.querySelector<HTMLInputElement>('.whiteboard-title-input')!, 'New Name');
+    act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'drawn' }], { viewBackgroundColor: '#ffffff' }, {}));
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    await settle();
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.url)).toEqual([
+      '/api/p/whiteboard/boards/board-1/title',
+      '/api/p/whiteboard/boards/board-1',
+    ]);
+    expect(boards['board-1']).toMatchObject({ title: 'Design Board', version: 2 });
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('error');
+    expect(host.querySelector('.whiteboard-banner.is-error')?.textContent).toContain('could not be found');
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    await settle();
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(2);
+  });
+
+  it('reads the list again on a renamed broadcast, which carries no title, also after a read already in flight', async () => {
+    const titles = ['Before', 'Renamed'];
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ boards: [toSummary(makeRecord({ title: titles.shift() ?? 'Renamed', updatedAt: 3000 }))] }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    noteBoardSummary(toSummary(makeRecord({ updatedAt: 1000 })));
+    // A read of the list started before the rename, answered with the old title.
+    const inFlight = loadWhiteboards();
+    applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'board-1', version: 1, title: 'Forged', updatedAt: 3000 });
+    await inFlight;
+    await vi.waitFor(() => expect(boardTitleOf('board-1')).toBe('Renamed'));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // A save's answer from before the rename does not bring the old title back.
+    noteBoardSummary(toSummary(makeRecord({ version: 2, updatedAt: 2000 })));
+    expect(boardTitleOf('board-1')).toBe('Renamed');
   });
 });
 

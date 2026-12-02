@@ -217,6 +217,9 @@ export const en = {
   'settings.chat.compactOptions': 'Show options before compacting',
   'settings.chat.compactOptions.desc':
     'When compacting from the context ring, open the focus instructions input and confirmation first. Off, clicking “Click to compact context” compacts immediately.',
+  'settings.chat.minimap': 'Message minimap',
+  'settings.chat.minimap.desc':
+    'A rail at the left of a chat and of the terminal preview marking your messages and the agent’s replies, with the part in view; click a mark to go to its message.',
   'settings.chat.permissionMode.claude': 'Claude Code permission mode',
   'settings.chat.permissionMode.claude.desc': 'Override the default permission mode for new Claude Code chats.',
   'settings.chat.permissionMode.claude.inherit': 'Follow default',

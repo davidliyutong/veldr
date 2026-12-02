@@ -7,6 +7,7 @@
 //     key fails Noise IK authentication and tears down the transport immediately.
 //   - Derives 6 independent per-lane, per-direction CipherStates (`control`, `events`, `bulk`).
 
+import { PAIRING_CODE_CAPABILITY } from '../../../backend/shared/proto/hublink/pairing.ts';
 import { base64UrlDecode, utf8Decode, utf8Encode } from '../../../backend/shared/push/hpke.ts';
 import { MOBILE_BUILD_ID } from '../brand.ts';
 import {
@@ -34,7 +35,9 @@ export const MAX_NOISE_MESSAGE = 65535;
 export const MAX_NONCE = 0xffffffffffffffffn;
 export const ENCRYPTED_OVERHEAD = 1 + AEAD_TAG_LEN;
 
-export const MOBILE_V1_CAPS: readonly string[] = ['mobile.v1', 'inbox', 'chat', 'terminal'] as const;
+/** The phone's hello capabilities; `pairing.code`: it pairs with a one-time
+ * code (`../auth/directPairing.ts`). */
+export const MOBILE_V1_CAPS: readonly string[] = ['mobile.v1', 'inbox', 'chat', 'terminal', PAIRING_CODE_CAPABILITY] as const;
 
 const EMPTY = new Uint8Array(0);
 

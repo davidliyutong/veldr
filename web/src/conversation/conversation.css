@@ -970,7 +970,11 @@ button.conv-path:hover .conv-path-name {
   max-height: 40vh;
   margin: 0;
   padding: 4px 4px;
-  overflow-y: auto;
+  /* Hidden until the text passes the max-height (Composer.tsx grow), and
+     no scrollbar even then: one would narrow the text (and the slash
+     highlight behind it no longer lines up) and wrap it anew. */
+  overflow-y: hidden;
+  scrollbar-width: none;
   resize: none;
   border: none;
   outline: none;
@@ -978,6 +982,9 @@ button.conv-path:hover .conv-path-name {
   color: var(--fg);
   font: inherit;
   line-height: 1.45;
+}
+.conv-input::-webkit-scrollbar {
+  display: none;
 }
 .conv-input:focus-visible {
   outline: none;

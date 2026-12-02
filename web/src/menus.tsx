@@ -2,7 +2,8 @@
 // workspaces, machines and the terminals' text, and of several tabs,
 // workspaces or machines selected together (state/multiSelect.ts). They call the same commands as the buttons and bindings;
 // a view-only page has no items that change anything (the terminals' text
-// keeps copying and opening links), so elsewhere the browser's menu shows.
+// keeps copying, opening links and the actions on its selection), so
+// elsewhere the browser's menu shows.
 
 import {
   ArrowDown,
@@ -51,6 +52,7 @@ import { dockCurrentTab, isDetachedWindow, openDetachedTab } from './detachedWin
 import { CodeIcon } from './components/icons';
 import { isPluginOn, newTabGroups, paneView } from './plugins/registry';
 import { openMenu, type MenuEntry } from './contextMenu';
+import { selectionMenuItems, type SelectionAnchor } from './selectionActions';
 import { downloadDialog } from './dialog';
 import { canDownload, downloadPath } from './download';
 import { t, type MessageKey } from './i18n';
@@ -84,7 +86,7 @@ export function newTabMenu(m: string, ws: string): MenuEntry[] {
   ];
   for (const group of newTabGroups(m)) {
     out.push('sep');
-    for (const item of group) out.push({ label: t(item.title), icon: <item.icon />, run: () => void item.run(m, ws) });
+    for (const item of group) out.push({ label: item.label ?? t(item.title), icon: <item.icon />, run: () => void item.run(m, ws) });
   }
   return out;
 }
@@ -218,7 +220,9 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
 
 const copyText = (text: string) => void navigator.clipboard?.writeText(text).catch(() => {});
 
-/** The menu of a pane's text: copy the selection, paste, and open, copy or
+/** The menu of a pane's text: copy the selection, paste, the actions on
+ * the selection (selectionActions.ts: the AI assistant's Explain and
+ * Translate, their result placed by `selection.anchor`), and open, copy or
  * download the URL or path under the pointer or selected. Paths open in a
  * preview pane or in VS Code; the item names the file, so a path detection
  * cut short shows. Files of the pane's directory can be chosen to download
@@ -229,10 +233,12 @@ export function surfaceMenu(o: {
   copy?: () => void;
   paste?: () => void;
   find?: () => void;
+  selection?: { text: string; anchor: SelectionAnchor };
 }): MenuEntry[] {
   const out: MenuEntry[] = [{ label: t('surface.copy'), icon: <Copy />, disabled: !o.copy, run: () => o.copy?.() }];
   if (o.paste) out.push({ label: t('surface.paste'), icon: <ClipboardPaste />, run: o.paste });
   if (o.find) out.push({ label: t('command.find.open'), hint: hint('find.open'), icon: <Search />, run: o.find });
+  if (o.selection) out.push('sep', ...selectionMenuItems(o.selection.text, { surface: 'terminal', anchor: o.selection.anchor }));
   const l = o.link;
   if (l?.kind === 'url' && safeUrl(l.text)) {
     out.push(

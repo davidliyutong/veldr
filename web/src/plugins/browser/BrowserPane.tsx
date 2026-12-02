@@ -203,7 +203,14 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
           }
         }
       }
-      showPage(k, { src: targetSrc, url: targetUrl, forward, profile: effectiveProfile, isApp: appTab });
+      showPage(k, {
+        src: targetSrc,
+        url: targetUrl,
+        forward,
+        profile: effectiveProfile,
+        isApp: appTab,
+        ...(appTab && appId ? { app: appId } : {}),
+      });
       setStatus({ s: 'ready' });
     };
 
@@ -281,7 +288,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
         // Navigate inside the live App tab without writing URL/title to layout.
         const effectiveProfile = caps.webApps ? profileId : undefined;
         const src = p.loopback ? (loopbackSrc(f.url) ?? f.url) : f.url;
-        showPage(k, { src, url: f.url, profile: effectiveProfile, isApp: true });
+        showPage(k, { src, url: f.url, profile: effectiveProfile, isApp: true, ...(appId ? { app: appId } : {}) });
         return;
       }
       const same = f.url === url && f.m === vm && f.port === port;

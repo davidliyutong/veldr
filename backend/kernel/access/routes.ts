@@ -15,23 +15,47 @@
 //   GET    /api/access/pair-requests           list pending pairing requests (admin)
 //   POST   /api/access/pair-requests/:rid/approve  approve pairing request for a user (admin, audited)
 //   DELETE /api/access/pair-requests/:rid      reject pending pairing request (admin, audited)
+//   GET    /api/access/pair-codes             list pairing codes, live and recently decided (admin)
+//   POST   /api/access/pair-codes             issue a pairing code with its offer (admin, audited)
+//   GET    /api/access/pair-codes/:cid        one pairing code (admin)
+//   POST   /api/access/pair-codes/:cid/approve  approve a code's claim: pairs the device (admin, audited)
+//   DELETE /api/access/pair-codes/:cid        cancel an unclaimed code, reject a claimed one (admin, audited)
 //
 // Every mutation takes effect immediately without restart and notifies open
 // /ws pages via Pages.reconcileAccess so revocations and level changes apply live.
+import { hostname } from 'node:os';
 import { z } from 'zod';
+import { normalizePairingCode, PairingErrorCode } from '#shared/proto/hublink/pairing.ts';
+import {
+  encodePairingOffer,
+  MAX_OFFER_NAME,
+  PAIRING_OFFER_TYPE,
+  PAIRING_OFFER_VERSION,
+  type PairingOffer,
+} from '#shared/proto/pairing/offer.ts';
+import type { HubIdentity } from '../devices/identity.ts';
 import { Fail, forbidden } from '../fail.ts';
+import type { OfferEndpoints } from '../hublink/remote-types.ts';
 import { jsonBody, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
 import type { Machines } from '../machines/manager.ts';
 import type { Pages } from '../pages.ts';
 import {
+  ANY,
   atLeast,
+  DEVICE_CLASSES,
   isResourceKind,
   LEVELS,
+  MAX_LIVE_PAIR_CODES,
   MAX_PENDING_PAIR_REQUESTS,
+  OWNER_USER,
+  PAIR_CODE_APPROVAL_MS,
+  PAIR_CODE_TTL_MS,
   PAIR_REQUEST_TTL_MS,
   RESOURCE_KINDS,
   type Access,
+  type DeviceClass,
+  type PairCodeView,
   type ResourceKind,
 } from './index.ts';
 
@@ -54,6 +78,11 @@ export const ACCESS_ROUTES_META = [
   { method: 'GET', path: '/api/access/pair-requests', owner: ACCESS_ROUTE_OWNER },
   { method: 'POST', path: '/api/access/pair-requests/:rid/approve', owner: ACCESS_ROUTE_OWNER },
   { method: 'DELETE', path: '/api/access/pair-requests/:rid', owner: ACCESS_ROUTE_OWNER },
+  { method: 'GET', path: '/api/access/pair-codes', owner: ACCESS_ROUTE_OWNER },
+  { method: 'POST', path: '/api/access/pair-codes', owner: ACCESS_ROUTE_OWNER },
+  { method: 'GET', path: '/api/access/pair-codes/:cid', owner: ACCESS_ROUTE_OWNER },
+  { method: 'POST', path: '/api/access/pair-codes/:cid/approve', owner: ACCESS_ROUTE_OWNER },
+  { method: 'DELETE', path: '/api/access/pair-codes/:cid', owner: ACCESS_ROUTE_OWNER },
 ] as const;
 
 export interface AccessRoutesDeps {
@@ -61,7 +90,44 @@ export interface AccessRoutesDeps {
   pages: Pages;
   machines?: Machines;
   pluginIds?: () => readonly string[];
+  /** The hub's identity, which pairing offers name. */
+  identity?: HubIdentity;
+  /** Where pairing offers say the hub is reached (kernel/hublink/publisher.ts);
+   * none: the hub is not published and issues no pairing codes. */
+  offerEndpoints?: () => OfferEndpoints;
+  /** The hub's name in pairing offers (default: the host's name). */
+  hubName?: () => string;
 }
+
+/** offer in its text form, without what of its SSH target the offer's
+ * format refuses (an account or host name it does not take), or without
+ * the SSH target, before giving up. */
+function encodeOffer(offer: PairingOffer): string {
+  const tries: PairingOffer[] = [offer];
+  if (offer.ssh) {
+    const { user: _user, host: _host, ...rest } = offer.ssh;
+    tries.push({ ...offer, ssh: rest });
+    const { ssh: _ssh, ...noSsh } = offer;
+    if (offer.wss) tries.push(noSsh);
+  }
+  let last: unknown;
+  for (const t of tries) {
+    try {
+      return encodePairingOffer(t);
+    } catch (e) {
+      last = e;
+    }
+  }
+  throw new Fail(PairingErrorCode.RemoteNotPublished, 409, `the hub's endpoints cannot be offered: ${(last as Error).message}`);
+}
+
+const hubNameOf = (name: string): string | undefined => {
+  const n = name
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .trim()
+    .slice(0, MAX_OFFER_NAME);
+  return n || undefined;
+};
 
 const levelEnum = z.enum(LEVELS);
 const resourceKindEnum = z.enum(RESOURCE_KINDS);
@@ -95,6 +161,11 @@ const approvePairSchema = z.object({
   user: z.string().min(1).max(128),
 });
 
+const issuePairCodeSchema = z.object({
+  user: z.string().min(1).max(128).default(OWNER_USER),
+  deviceClass: z.enum(DEVICE_CLASSES),
+});
+
 function requireAdmin(c: Ctx): void {
   if (!atLeast(c.var.hubLevel, 'admin')) throw forbidden();
 }
@@ -103,7 +174,7 @@ function requireAdmin(c: Ctx): void {
  * to pages. Returns a cleanup function that unsubscribes from access changes. */
 export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
   const { app } = http;
-  const { access, pages, machines, pluginIds } = deps;
+  const { access, pages, machines, pluginIds, identity, offerEndpoints } = deps;
 
   // Caller capability query (available to any authenticated user).
   app.get('/api/access/capabilities', (c) => {
@@ -277,6 +348,113 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     access.rejectPairRequest(rid);
     Object.assign(c.var.audit, { request_id: rid });
     return c.json({ rev: access.rev, rejected: rid });
+  });
+
+  // ---- One-time pairing codes ----
+
+  const codeLimits = () => {
+    const lockedUntil = access.pairCodes.lockedUntil();
+    return {
+      max: MAX_LIVE_PAIR_CODES,
+      ttlMs: PAIR_CODE_TTL_MS,
+      approvalMs: PAIR_CODE_APPROVAL_MS,
+      ...(lockedUntil !== undefined ? { lockedUntil } : {}),
+    };
+  };
+
+  /** Pairing code cid, or not_found. */
+  const codeOf = (cid: string): PairCodeView => {
+    const code = access.pairCodes.get(cid);
+    if (!code) throw new Fail('not_found', 404, `pairing code ${cid} not found`);
+    return code;
+  };
+
+  app.get('/api/access/pair-codes', (c) => {
+    requireAdmin(c);
+    return c.json({ rev: access.rev, codes: access.pairCodes.list(), limits: codeLimits() });
+  });
+
+  app.post(
+    '/api/access/pair-codes',
+    http.mutating('access.pair_code_issue', {}, 'admin'),
+    jsonBody(issuePairCodeSchema, { code: 'invalid', limit: 4 << 10 }),
+    (c) => {
+      const { user, deviceClass } = c.req.valid('json');
+      const cls: DeviceClass = deviceClass;
+      // A phone reaches the hub over WSS only; a desktop app over WSS or SSH.
+      const endpoints = offerEndpoints?.() ?? {};
+      const wss = endpoints.wss?.length ? endpoints.wss : undefined;
+      const ssh = cls === 'desktop' ? endpoints.ssh : undefined;
+      if (!identity || (!wss && !ssh)) {
+        throw new Fail(
+          PairingErrorCode.RemoteNotPublished,
+          409,
+          cls === 'mobile' ? 'a phone pairs over the WSS endpoint, which is off' : 'neither SSH nor the WSS endpoint is on',
+        );
+      }
+      const issuer = c.var.who.user ?? c.var.client;
+      const { view, secret } = access.issuePairCode({ user, deviceClass: cls, issuer });
+      let offer: string;
+      try {
+        const name = hubNameOf(deps.hubName?.() ?? hostname());
+        offer = encodeOffer({
+          v: PAIRING_OFFER_VERSION,
+          t: PAIRING_OFFER_TYPE,
+          hub: identity.hubId,
+          key: Buffer.from(identity.staticKeyPair.publicKey).toString('base64url'),
+          ...(name ? { name } : {}),
+          code: normalizePairingCode(secret),
+          exp: view.expiresAt,
+          cls,
+          ...(wss ? { wss } : {}),
+          ...(ssh ? { ssh } : {}),
+        });
+      } catch (e) {
+        access.cancelPairCode(view.id);
+        throw e;
+      }
+      // What the device will be allowed: its user's level on the hub, and
+      // whether that is admin by the grant of every user (`*` on `*`).
+      const level = access.levelOf({ user: view.user }, 'browser', []) ?? null;
+      const defaultGrant = access.listGrants().some((g) => g.subject === ANY && g.tag === ANY && g.level === 'admin');
+      Object.assign(c.var.audit, { code_id: view.id, target_user: view.user, device_class: view.deviceClass });
+      return c.json(
+        {
+          rev: access.rev,
+          code: view,
+          secret,
+          offer,
+          level,
+          defaultGrant,
+        },
+        201,
+      );
+    },
+  );
+
+  app.get('/api/access/pair-codes/:cid', (c) => {
+    requireAdmin(c);
+    return c.json({ rev: access.rev, code: codeOf(c.req.param('cid') ?? '') });
+  });
+
+  app.post('/api/access/pair-codes/:cid/approve', http.mutating('access.pair_code_approve', {}, 'admin'), async (c) => {
+    const cid = c.req.param('cid') ?? '';
+    const { approved, code } = await access.approvePairCode(cid);
+    Object.assign(c.var.audit, {
+      code_id: cid,
+      target_user: approved.userId,
+      device: approved.deviceId,
+      device_class: approved.deviceClass,
+      fingerprint: code.claim?.fingerprint,
+    });
+    return c.json({ rev: access.rev, approved, code });
+  });
+
+  app.delete('/api/access/pair-codes/:cid', http.mutating('access.pair_code_cancel', {}, 'admin'), (c) => {
+    const cid = c.req.param('cid') ?? '';
+    const code = access.cancelPairCode(cid);
+    Object.assign(c.var.audit, { code_id: cid, state: code.state });
+    return c.json({ rev: access.rev, code });
   });
 
   return access.onChange((ev) => {

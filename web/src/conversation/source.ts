@@ -146,14 +146,24 @@ export interface WindowState {
   hasLater: boolean;
 }
 
+/** What the composer offers beside a refused message: a button's label
+ * and what it does (the terminal preview's Show Terminal). */
+export interface FailureAction {
+  label: string;
+  run(): void;
+}
+
 /** A chat as the view uses it. Every command resolves once the host took
  * it, and rejects with an error whose code (a string member, chatproto's
  * Error codes and the hub's: forbidden, offline, …) says why it did not;
- * the view explains the codes it knows (conversation.error.<code>). An
- * error whose member unsure is true says that the command was sent and may
- * have been carried out all the same (the connection ended before the
- * answer): a message then shows in the conversation once the host has it,
- * and sending it again under its clientId does not send it twice. */
+ * the view explains the codes it knows (conversation.error.<code>). A
+ * refused message's error may instead carry the source's own words for it
+ * (a string member text) and an action (FailureAction), which the composer
+ * shows. An error whose member unsure is true says that the command was
+ * sent and may have been carried out all the same (the connection ended
+ * before the answer): a message then shows in the conversation once the
+ * host has it, and sending it again under its clientId does not send it
+ * twice. */
 export interface ChatSource {
   /** A name of the chat that outlives the view (the user's draft is kept
    * by it); without one, the draft is kept by the source object. */

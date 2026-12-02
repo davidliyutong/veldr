@@ -21,7 +21,23 @@ export const zhCN: Record<keyof typeof en, string> = {
   'whiteboard.deleteConfirmTitle': '删除白板？',
   'whiteboard.deleteConfirm': '确定永久删除“{title}”吗？所有指向它的标签页将显示为已删除。',
   'whiteboard.deleteConfirmButton': '删除',
-  'whiteboard.openExisting': '切换白板',
+
+  // The landing of a new whiteboard tab
+  'whiteboard.landing.title': '白板',
+  'whiteboard.landing.hint': '新建一张白板，或打开最近使用过的白板。',
+  'whiteboard.landing.hintReadOnly': '打开一张白板以查看。',
+  'whiteboard.landing.opened': '{when}打开',
+  'whiteboard.landing.edited': '{when}编辑',
+  'whiteboard.landing.more': '再显示 {n} 个',
+
+  // The right sidebar's panel
+  'whiteboard.panel.title': '白板',
+  'whiteboard.panel.filter': '按名称筛选',
+  'whiteboard.panel.hereOnly': '仅当前工作区',
+  'whiteboard.panel.noMatch': '没有匹配的白板。',
+  'whiteboard.panel.rename': '重命名',
+  'whiteboard.panel.renameNamed': '重命名“{title}”',
+  'whiteboard.panel.deleteNamed': '删除“{title}”',
 
   // Workspace bindings
   'whiteboard.workspaces': '工作区',
@@ -48,9 +64,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'whiteboard.conflict.reload': '重新加载最新版本',
   'whiteboard.conflict.overwrite': '保留本地并覆盖',
 
-  // Empty / missing / error states
-  'whiteboard.missingTitle': '未选择白板',
-  'whiteboard.missingHint': '新建一张白板，或选择已有白板在此标签页中打开。',
+  // Missing / error states
   'whiteboard.notFoundTitle': '找不到白板',
   'whiteboard.notFoundHint': '该白板已被删除，或不存在于当前 Hub 中。',
   'whiteboard.retry': '重试',

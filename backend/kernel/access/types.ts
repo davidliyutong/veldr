@@ -1,6 +1,6 @@
 // Authorization types and policy constants (docs/features/08-web-access-and-security.md,
-// SECURITY.md): ordered levels, tag-based grants, users, resource tags, device classes
-// and pending pairing requests.
+// SECURITY.md): ordered levels, tag-based grants, users, resource tags, device classes,
+// pending pairing requests and one-time pairing codes.
 import type { Who } from '../audit.ts';
 import type { Client } from '../http/env.ts';
 
@@ -59,6 +59,19 @@ export type ResourceKind = (typeof RESOURCE_KINDS)[number];
 export const MAX_PENDING_PAIR_REQUESTS = 16;
 export const PAIR_REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** One-time pairing codes: how long an issued code can be claimed, how long
+ * an administrator has to decide after a device claimed it, and how many
+ * codes may be live at once. */
+export const PAIR_CODE_TTL_MS = 5 * 60 * 1000;
+export const PAIR_CODE_APPROVAL_MS = 5 * 60 * 1000;
+export const MAX_LIVE_PAIR_CODES = 4;
+/** Wrong codes allowed per window: from one remote address, and on the whole hub. */
+export const PAIR_CODE_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+export const MAX_PAIR_CODE_FAILURES_PER_REMOTE = 5;
+export const MAX_PAIR_CODE_FAILURES_PER_HUB = 10;
+/** Concurrent hublink sessions in the pairing-only mode, so paired devices keep the other slots. */
+export const DEFAULT_MAX_PAIRING_SESSIONS = 4;
+
 /** Defensive storage caps for hub authorization tables. */
 export const MAX_USERS = 256;
 export const MAX_GRANTS = 1024;
@@ -75,6 +88,10 @@ export interface Grant {
 /** What a new database holds, and a hub without a database uses: every
  * user is admin on every resource. */
 export const DEFAULT_GRANTS: readonly Grant[] = [{ subject: ANY, tag: ANY, level: 'admin' }];
+
+/** The hub account owner's user: what `<slug> pair` binds a device to by
+ * default, and the one user pairing creates when missing. */
+export const OWNER_USER = 'owner';
 
 export interface AccessUser {
   /** Unique user identifier (matched against Who.user and paired_devices.user). */
@@ -130,6 +147,47 @@ export interface SubmitPairRequestInput {
   remote?: string;
 }
 
+export const PAIR_CODE_STATES = ['waiting', 'claimed', 'approved', 'rejected', 'expired', 'cancelled', 'burned'] as const;
+/** waiting: issued, not claimed; claimed: a device presented it and waits for
+ * the administrator; approved/rejected: decided; expired: its time ran out;
+ * cancelled: withdrawn by an administrator; burned: refused after too many
+ * wrong attempts. */
+export type PairCodeState = (typeof PAIR_CODE_STATES)[number];
+
+/** The hublink transport kind a claim came over. */
+export type PairCodeTransport = 'socket' | 'wss' | 'memory';
+
+/** The device that presented a pairing code. */
+export interface PairCodeClaim {
+  /** The device's static X25519 public key (hex), from its Noise handshake. */
+  pubkey: string;
+  /** keyFingerprint of pubkey, which the device shows too. */
+  fingerprint: string;
+  deviceName: string;
+  transport: PairCodeTransport;
+  /** The remote address the hub saw, if any. */
+  remote?: string;
+  claimedAt: number;
+  /** When the claim lapses unless an administrator decides. */
+  decideBy: number;
+}
+
+/** A pairing code as administrators see it (never the code itself). */
+export interface PairCodeView {
+  id: string;
+  /** The user the device will be bound to. */
+  user: string;
+  deviceClass: DeviceClass;
+  /** The administrator who issued it. */
+  issuedBy: string;
+  createdAt: number;
+  expiresAt: number;
+  state: PairCodeState;
+  claim?: PairCodeClaim;
+  /** The paired device, once approved. */
+  deviceId?: string;
+}
+
 /** Passed to the paired_devices registration hook when an admin approves a pending request. */
 export interface ApprovedPairDevice {
   requestId: string;
@@ -138,11 +196,18 @@ export interface ApprovedPairDevice {
   deviceClass: DeviceClass;
   userId: string;
   approvedAt: number;
+  /** How the device asked: a pending pair request or a pairing code. */
+  via?: 'pair_request' | 'pair_code';
+}
+
+/** What the registration hook may return: the paired device's id. */
+export interface PairApprovalResult {
+  deviceId: string;
 }
 
 /** Callback invoked before removing an approved pending pairing request so the
  * paired_devices store (P5) can persist the approved device atomically. */
-export type OnPairApproved = (device: ApprovedPairDevice) => void | Promise<void>;
+export type OnPairApproved = (device: ApprovedPairDevice) => void | PairApprovalResult | Promise<void | PairApprovalResult>;
 
 export type PolicyDenialReason = 'user_disabled' | 'no_grant' | 'insufficient_level' | 'device_class_denied';
 
@@ -203,9 +268,13 @@ export interface AccessSnapshot {
   pendingPairRequests: PendingPairRequest[];
 }
 
+/** What changed: pair_code is the pairing codes, remote the hub's remote
+ * publishing (its SSH and WSS endpoints and pairing policy). */
+export type AccessChangeKind = 'reload' | 'user' | 'grant' | 'tags' | 'pair_request' | 'pair_code' | 'remote';
+
 export interface AccessChangeEvent {
   rev: number;
-  kind: 'reload' | 'user' | 'grant' | 'tags' | 'pair_request';
+  kind: AccessChangeKind;
 }
 
 export const levelRank = (l: Level): number => LEVELS.indexOf(l);

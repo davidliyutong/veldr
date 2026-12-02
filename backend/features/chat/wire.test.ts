@@ -213,11 +213,15 @@ describe('settings', () => {
         continue;
       }
       const wantScope =
-        /^chat\.lastModel\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions' ? 'app' : 'machine';
+        /^chat\.lastModel\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions' || d.key === 'chat.minimap'
+          ? 'app'
+          : 'machine';
       expect([d.key, d.scope, d.section]).toEqual([d.key, wantScope, 'chat']);
     }
     expect(st.get('chat.compactOptions', '')).toBe(false);
     expect(isHostSettingKey('chat.compactOptions')).toBe(false);
+    expect(st.get('chat.minimap', '')).toBe(true);
+    expect(isHostSettingKey('chat.minimap')).toBe(false);
     // Per-provider visible model allowlists default to empty (= show all),
     // and per-provider permission modes default to 'inherit'.
     for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {

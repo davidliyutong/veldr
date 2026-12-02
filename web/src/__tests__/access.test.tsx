@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // Per-resource capability helpers (web/src/access.ts), live /ws {t: 'access'}
-// updates, Access management UI (AccessPage.tsx), and per-machine capability
+// updates, the users, grants, tags and pairing requests of Settings › Remote
+// Access (components/remote), and per-machine capability
 // gating in SettingsPage.
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -28,7 +29,7 @@ import {
   useAccess,
   type CallerCapabilities,
 } from '../access';
-import { AccessPage } from '../components/settings/AccessPage';
+import { RemotePage } from '../components/remote/RemotePage';
 import type { AccessGrant, AccessUser, PendingPairRequest, ResourceTag } from '../accessApi';
 import { SettingsPage } from '../components/SettingsPage';
 import { builtinDefaults, useSettings, type SettingState } from '../settings';
@@ -63,7 +64,6 @@ afterEach(async () => {
 });
 
 const q = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel);
-const qa = (sel: string) => [...host.querySelectorAll<HTMLElement>(sel)];
 
 const setInput = (el: HTMLInputElement | HTMLSelectElement, val: string) => {
   const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
@@ -157,7 +157,7 @@ describe('web/src/access.ts capability helpers', () => {
   });
 });
 
-describe('AccessPage UI', () => {
+describe('Remote Access: users and access', () => {
   it('shows caller per-resource capability summary and admin-required note for non-admins', async () => {
     const caps: CallerCapabilities = {
       rev: 1,
@@ -183,13 +183,13 @@ describe('AccessPage UI', () => {
     );
 
     await act(async () => {
-      root.render(createElement(AccessPage, { viewOnly: true, visit: 0, section: () => null }));
+      root.render(createElement(RemotePage, { viewOnly: true, visit: 0, section: () => null }));
     });
 
     expect(host.textContent).toContain('alice');
     expect(q('[data-machine-cap="gpu-1"]')?.textContent).toContain('gpu');
     expect(q('[data-machine-cap="gpu-1"]')?.textContent).toContain('Operate');
-    expect(host.textContent).toContain('Administrator access is required');
+    expect(host.textContent).toContain('Only an administrator of the Hub');
     expect(q('[role="tablist"]')).toBeNull();
   });
 
@@ -309,8 +309,10 @@ describe('AccessPage UI', () => {
     );
 
     await act(async () => {
-      root.render(createElement(AccessPage, { viewOnly: false, visit: 0, section: () => null }));
+      root.render(createElement(RemotePage, { viewOnly: false, visit: 0, section: () => null }));
     });
+    const tab = (id: string) => q<HTMLButtonElement>(`[role="tab"][data-tab="${id}"]`)!;
+    await act(async () => tab('access').click());
 
     // Users tab: create bob and disable alice.
     expect(q('[data-user-row="alice"]')).not.toBeNull();
@@ -329,8 +331,7 @@ describe('AccessPage UI', () => {
     expect(q('[data-user-row="alice"]')?.textContent).toContain('Disabled');
 
     // Grants tab: add a multi-tag grant for bob on gpu,prod.
-    const tabs = qa('[role="tab"]');
-    await act(async () => tabs[1].click());
+    await act(async () => tab('grants').click());
     await act(async () => {
       setInput(q<HTMLInputElement>('#access-grant-subject')!, 'bob');
       setInput(q<HTMLInputElement>('#access-grant-tag')!, 'gpu,prod');
@@ -342,7 +343,7 @@ describe('AccessPage UI', () => {
     expect(q('[data-grant-row="bob:gpu,prod"]')).not.toBeNull();
 
     // Resource Tags tab: update tags on gpu-1.
-    await act(async () => tabs[2].click());
+    await act(async () => tab('tags').click());
     await act(async () => {
       setInput(q<HTMLInputElement>('#access-tag-list')!, 'gpu, prod');
     });
@@ -351,11 +352,11 @@ describe('AccessPage UI', () => {
     });
     expect(q('[data-resource-tag-row="machine:gpu-1"]')?.textContent).toContain('prod');
 
-    // Pairing Requests tab: approve req-1 for active user bob.
-    await act(async () => tabs[3].click());
+    // Pairing tab: approve req-1 for active user bob.
+    await act(async () => tab('pairing').click());
     expect(q('[data-pair-request-row="req-1"]')).not.toBeNull();
     await act(async () => {
-      q<HTMLButtonElement>('[data-pair-request-row="req-1"] button.sm')!.click();
+      q<HTMLButtonElement>('[data-pair-request-row="req-1"] [data-action="approve"]')!.click();
     });
     expect(q('[data-pair-request-row="req-1"]')).toBeNull();
     expect(calls.some((c) => c.url === '/api/access/pair-requests/req-1/approve' && (c.body as { user: string }).user === 'bob')).toBe(
@@ -372,7 +373,8 @@ describe('AccessPage UI', () => {
       notifyAccessChanged({ rev: state.rev, kind: 'user' });
       await Promise.resolve();
     });
-    await act(async () => tabs[0].click());
+    await act(async () => tab('access').click());
+    await act(async () => tab('users').click());
     expect(q('[data-user-row="charlie"]')).not.toBeNull();
   });
 

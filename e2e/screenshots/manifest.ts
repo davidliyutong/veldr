@@ -22,7 +22,7 @@ export const scenes = {
   browser: { title: 'Native browser pane, Web Apps and loopback port forwarding', features: ['32', '45', '48'] },
   windows: { title: 'Program windows from a remote Linux machine', features: ['14'] },
   vscode: { title: 'Isolated VS Code panes and verified provisioning', features: ['05', '09'] },
-  settings: { title: 'Settings, keybindings, themes and plugins', features: ['13', '24', '27', '43', '44', '50'] },
+  settings: { title: 'Settings, keybindings, themes and plugins', features: ['13', '24', '27', '43', '44', '50', '51'] },
   security: { title: 'Access control, users and tag-based grants', features: ['08'] },
   formula: { title: 'LaTeX formulas in terminal panes', features: ['19'] },
   'terminal-history': { title: 'Workspace restore and terminal history', features: ['33', '36'] },

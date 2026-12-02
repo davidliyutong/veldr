@@ -1,0 +1,97 @@
+// Types of the hub's remote publishing (docs/features/46-remote-mode.md):
+// what the hublink server lets in, the endpoints a pairing offer names, and
+// the status the settings show.
+
+/** Why an endpoint is not published as set (RemoteStatus ssh.error and
+ * wss.error). */
+export const RemoteErrorCode = {
+  /** client.sock and `dial` exist on Linux and macOS only. */
+  SshUnsupportedPlatform: 'ssh_unsupported_platform',
+  /** client.sock could not be bound. */
+  SshListenFailed: 'ssh_listen_failed',
+  /** Another program listens on the WSS address. */
+  WssAddressInUse: 'wss_address_in_use',
+  /** The system refuses the WSS address (a privileged port, an address no interface has). */
+  WssListenDenied: 'wss_listen_denied',
+  /** A certificate or key file cannot be read, or is not PEM. */
+  WssCertUnreadable: 'wss_cert_unreadable',
+  /** A certificate without its key, a key without its certificate, or a key not the certificate's. */
+  WssCertKeyPair: 'wss_cert_key_pair',
+} as const;
+export type RemoteErrorCode = (typeof RemoteErrorCode)[keyof typeof RemoteErrorCode];
+
+/** What the hublink server accepts beyond paired devices on client.sock. */
+export interface HublinkPolicy {
+  /** Connections relayed by `<slug> dial` (DIAL_RELAY_MAGIC, SSH); refused with `ssh_disabled` when off. */
+  relay: boolean;
+  /** Unknown devices may submit a pair request without a code (over a relay or client.sock). */
+  pairingRequests: boolean;
+  /** Unknown devices may pair with a one-time code (over any transport). */
+  pairingCode: boolean;
+}
+
+/** Where a pairing offer says the hub can be reached (PairingOffer's wss and ssh). */
+export interface OfferEndpoints {
+  wss?: { url: string; pin?: string }[];
+  ssh?: { user?: string; host?: string; instance?: string; bin?: string };
+}
+
+/** The hub's remote publishing as its settings page shows it. */
+export interface RemoteStatus {
+  hubId: string;
+  /** The hub's static X25519 public key (hex). */
+  pubkey: string;
+  /** keyFingerprint of pubkey. */
+  fingerprint: string;
+  /** The host name and account user the hub runs as. */
+  host: string;
+  user: string;
+  platform: string;
+  /** A headless hub (`serve`), not the desktop app's built-in one. */
+  headless: boolean;
+  ssh: {
+    setting: 'auto' | 'on' | 'off';
+    /** client.sock and `dial` exist on this platform (Linux, macOS). */
+    supported: boolean;
+    enabled: boolean;
+    listening: boolean;
+    /** The client.sock path. */
+    socket: string;
+    /** The binary `dial` runs, and whether its path survives updates. */
+    binary: string;
+    binaryStable: boolean;
+    instance: string;
+    /** The command a restricted SSH key runs. */
+    dialCommand: string;
+    /** The authorized_keys options before a restricted key. */
+    authorizedKeysPrefix: string;
+    /** An example `pair` command line. */
+    pairExample: string;
+    error?: string;
+  };
+  wss: {
+    /** The configured address (`host:port`), '' when off. */
+    listen: string;
+    /** Set by a command-line flag, so the settings cannot change it. */
+    locked: boolean;
+    listening: boolean;
+    /** The address bound, `wss://host:port/hublink` (the port chosen for port 0). */
+    bound?: string;
+    /** The URLs pairing offers carry (remote.wss.advertise, else computed), at most 4. */
+    urls: string[];
+    spkiPin?: string;
+    selfSigned?: boolean;
+    /** The served certificate; notAfter in epoch ms. */
+    cert?: { subject: string; dnsNames: string[]; notAfter: number };
+    error?: string;
+  };
+  pairing: {
+    /** HublinkPolicy.pairingCode and pairingRequests. */
+    code: boolean;
+    requests: boolean;
+    codeTtlMs: number;
+    maxCodes: number;
+    liveCodes: number;
+    pendingRequests: number;
+  };
+}

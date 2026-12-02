@@ -41,10 +41,11 @@ import { vscodePlugin } from './vscode';
 import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
 import { browserMessage } from './browser/api';
+import { appIconComponent } from './browser/appIcons';
 import { onWebAppsChange, resolveApp, useBrowserTabIndicator, WEBAPPS_PAGE } from './browser/webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
 import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
-import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
+import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
 import { vaultMessage } from './vault/api';
 import { collabMessage } from './collab/api';
 import { COLLAB_PANEL_COMMAND, COLLAB_PLUGIN } from './collab/constants';
@@ -120,6 +121,7 @@ const browserPlugin = lazyPlugin(
     paneViews: {
       [BROWSER_VIEW]: {
         icon: Globe,
+        iconFor: (_m, v) => (typeof v.app === 'string' && v.app ? appIconComponent(resolveApp(v.app)) : undefined),
         title: (_m, v) =>
           typeof v.app === 'string' && v.app
             ? (resolveApp(v.app)?.name ?? t('browser.webApps.unknownAppTitle'))
@@ -326,6 +328,7 @@ const whiteboardPlugin = lazyPlugin(
     title: 'whiteboard.title',
     description: 'whiteboard.description',
     icon: PenTool,
+    panels: [{ id: WHITEBOARD_PANEL, title: 'whiteboard.panel.title', icon: PenTool, command: WHITEBOARD_PANEL_COMMAND }],
     paneViews: {
       [WHITEBOARD_VIEW]: {
         icon: PenTool,

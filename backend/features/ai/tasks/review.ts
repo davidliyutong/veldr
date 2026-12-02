@@ -7,6 +7,10 @@
 // its explanation when it is staged or its lines move, and gets a new one
 // in another file. Its surroundings (contextBefore/After) go into the
 // prompt only; neither they nor the diff's mode are part of the key.
+//
+// An explanation names the model that wrote it: the one the provider
+// reported (an agent on its own default model names it only then), else
+// the one the purpose chose. The cache key keeps the purpose's choice.
 import { createHash } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
 import {
@@ -76,8 +80,14 @@ interface EpochSnapshot {
   hunk: number;
 }
 
+/** A hunk's explanation and the model that wrote it. */
+interface Explained {
+  summary: string;
+  model: string;
+}
+
 interface InFlightEntry {
-  promise: Promise<string>;
+  promise: Promise<Explained>;
   machine: string;
   repo: string;
   path: string;
@@ -367,9 +377,12 @@ export class ReviewService {
 
     // Step 2: Coalesce against already in-flight keys, and deduplicate within
     // this request (identical hunks of one file, `~2` ids, share a key).
-    const joinExisting: Array<{ item: PlannedHunk; promise: Promise<string> }> = [];
+    const joinExisting: Array<{ item: PlannedHunk; promise: Promise<Explained> }> = [];
     const toCompute: PlannedHunk[] = [];
-    const localResolvers = new Map<string, { promise: Promise<string>; resolve: (s: string) => void; reject: (e: unknown) => void }>();
+    const localResolvers = new Map<
+      string,
+      { promise: Promise<Explained>; resolve: (e: Explained) => void; reject: (e: unknown) => void }
+    >();
     const firstOfKey = new Map<string, PlannedHunk>();
     const duplicates: Array<{ item: PlannedHunk; of: PlannedHunk }> = [];
 
@@ -385,9 +398,9 @@ export class ReviewService {
         joinExisting.push({ item, promise: existing.promise });
         continue;
       }
-      let resolve!: (s: string) => void;
+      let resolve!: (e: Explained) => void;
       let reject!: (e: unknown) => void;
-      const p = new Promise<string>((res, rej) => {
+      const p = new Promise<Explained>((res, rej) => {
         resolve = res;
         reject = rej;
       });
@@ -408,13 +421,15 @@ export class ReviewService {
       toCompute.push(item);
     }
 
-    const releaseInFlight = (key: string, ownPromise: Promise<string>) => {
+    const releaseInFlight = (key: string, ownPromise: Promise<Explained>) => {
       if (this.inFlight.get(key)?.promise === ownPromise) {
         this.inFlight.delete(key);
       }
     };
 
     const fileManifest = req.files.length > 1 ? req.files.map((f) => f.path).join('\n') : undefined;
+    /** The model the provider reported last (the response's model). */
+    let reportedModel = exec.model;
 
     try {
       // Step 3: Batch uncached hunks into structured LLM prompts.
@@ -460,6 +475,8 @@ export class ReviewService {
         });
 
         const parsed = parseReviewOutput(gen.text);
+        const model = gen.model || exec.model;
+        reportedModel = model;
         const toPersist: ReviewCacheEntry[] = [];
 
         for (const [pid, item] of promptIds) {
@@ -473,9 +490,9 @@ export class ReviewService {
               contentHash: item.contentHash,
               status: 'ok',
               summary,
-              model: exec.model,
+              model,
             };
-            ctl?.resolve(summary);
+            ctl?.resolve({ summary, model });
             // Persist ONLY if not a viewer's review and no matching clear occurred since start.
             if (!exec.readOnly && !this.wasClearedSince(item.epoch, req.machine, req.repo, item.path, item.contentHash)) {
               toPersist.push({
@@ -486,7 +503,7 @@ export class ReviewService {
                 hunkDigest: item.contentHash,
                 language,
                 provider: exec.provider,
-                model: exec.model,
+                model,
                 promptVersion,
                 explanation: summary,
               });
@@ -527,14 +544,14 @@ export class ReviewService {
       await Promise.all(
         joinExisting.map(async ({ item, promise }) => {
           try {
-            const summary = await raceSignal(promise, exec.signal);
+            const { summary, model } = await raceSignal(promise, exec.signal);
             results[item.index] = {
               path: item.path,
               hunkId: item.hunkId,
               contentHash: item.contentHash,
               status: 'joined',
               summary,
-              model: exec.model,
+              model,
             };
           } catch (e) {
             if (exec.signal.aborted) throw e;
@@ -560,7 +577,7 @@ export class ReviewService {
     return {
       task: 'review',
       provider: exec.provider,
-      model: exec.model,
+      model: reportedModel,
       promptVersion,
       items: results,
       durationMs: Math.max(0, this.now() - started),

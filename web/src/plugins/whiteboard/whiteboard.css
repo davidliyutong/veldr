@@ -305,3 +305,308 @@
   margin: 4px 0;
   background: var(--line);
 }
+
+/* ---- the landing of a tab without a board (Landing.tsx) ---- */
+.whiteboard-landing {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 40px 24px 24px;
+  overflow-y: auto;
+  color: var(--fg);
+}
+
+.whiteboard-landing-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.whiteboard-landing-icon {
+  width: 28px;
+  height: 28px;
+  color: var(--fg-dim);
+}
+
+.whiteboard-landing-title {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.whiteboard-landing-hint {
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+}
+
+.whiteboard-landing-new {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent);
+  color: var(--accent-fg, #fff);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.whiteboard-landing-new:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.whiteboard-landing-new:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.whiteboard-landing-new svg {
+  width: 16px;
+  height: 16px;
+}
+
+.whiteboard-landing-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.whiteboard-landing-section {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.whiteboard-landing-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.whiteboard-landing-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-md);
+  text-align: left;
+  cursor: pointer;
+}
+
+.whiteboard-landing-item:hover,
+.whiteboard-landing-item:focus-visible {
+  background: var(--bg-2);
+}
+
+.whiteboard-landing-item-icon {
+  flex: none;
+  width: var(--ic-sm, 14px);
+  height: var(--ic-sm, 14px);
+  color: var(--fg-dim);
+}
+
+.whiteboard-landing-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.whiteboard-landing-item-meta {
+  flex: none;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+
+.whiteboard-landing-more {
+  align-self: flex-start;
+  margin: 2px 8px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.whiteboard-landing-empty {
+  padding: 8px;
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+}
+
+.whiteboard-landing-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  color: var(--error);
+}
+
+/* ---- the right sidebar's panel (WhiteboardsPanel.tsx) ---- */
+.whiteboard-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+
+.whiteboard-panel-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 12px;
+}
+
+.whiteboard-panel-title {
+  font-weight: 600;
+  font-size: var(--fs-md);
+}
+
+.whiteboard-panel-filter {
+  display: flex;
+  flex: none;
+  margin: 0 8px 4px;
+  height: var(--ctl);
+  padding: 0 6px;
+  background: var(--field);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+}
+
+.whiteboard-panel-filter:focus-within {
+  border-color: var(--accent);
+}
+
+.whiteboard-panel-filter input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  outline: none;
+}
+
+.whiteboard-panel-scope {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 2px 12px 6px;
+  color: var(--fg-dim);
+  cursor: pointer;
+}
+
+.whiteboard-panel-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 12px;
+}
+
+.whiteboard-rows {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+}
+
+.whiteboard-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.whiteboard-row:hover,
+.whiteboard-row:focus-within {
+  background: var(--bg-3);
+}
+
+.whiteboard-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  padding: 5px 12px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+}
+
+.whiteboard-row-main:hover {
+  background: transparent;
+}
+
+.whiteboard-row-icon {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+
+.whiteboard-row-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.whiteboard-row-actions {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+}
+
+.whiteboard-row:hover .whiteboard-row-actions,
+.whiteboard-row:focus-within .whiteboard-row-actions {
+  display: inline-flex;
+}
+
+.whiteboard-row-rename {
+  flex: 1;
+  min-width: 0;
+  margin: 3px 8px;
+  height: var(--ctl);
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  color: var(--fg);
+  font: inherit;
+  outline: none;
+}

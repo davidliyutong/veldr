@@ -7,8 +7,9 @@
 //   batch review (hunks.ts) and are matched strictly by (hunkId, contentHash)
 //   against the active snapshot, dropping stale annotations on diff update/edit.
 // - Shows the file's cached explanations: the toolbar's "Cached n" (the hub's
-//   entries for the file, which it clears) and each card's "Cached · age ·
-//   model" badge; "Review File" sends ONLY cache misses.
+//   entries for the file, which it clears) and each card's "Cached · age"
+//   badge; every card names the provider and model that wrote it. "Review
+//   File" sends ONLY cache misses.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
@@ -18,7 +19,7 @@ import { Markdown } from '../../markdown/Markdown';
 import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
 import { consumeDiffJump, useGitAiHooks, type GitDiffReviewContext } from '../git/aiHooks';
-import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, type ReviewItemResult } from './api';
+import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel, type ReviewItemResult } from './api';
 import { chunkReviewFiles, extractReviewHunks, hunkKey, type ReviewHunk } from './hunks';
 import { useAi } from './state';
 
@@ -88,15 +89,32 @@ export function relativeAge(at: number, now = Date.now(), loc = locale): string 
   }
 }
 
-/** A cached item's badge ("Cached · 3 hours ago · gpt-4.1-mini"); undefined for others. */
+/** A cached item's badge ("Cached · 3 hours ago"); undefined for others. */
 export function cachedBadge(item: ReviewItemResult, now = Date.now()): { label: string; title?: string } | undefined {
   if (item.status !== 'cached') return undefined;
   if (!item.createdAt) return { label: t('ai.review.cached') };
-  const age = relativeAge(item.createdAt, now);
   return {
-    label: item.model ? t('ai.review.cachedAgeModel', { age, model: item.model }) : t('ai.review.cachedAge', { age }),
+    label: t('ai.review.cachedAge', { age: relativeAge(item.createdAt, now) }),
     title: t('ai.review.cachedAt', { date: new Date(item.createdAt).toLocaleString(locale) }),
   };
+}
+
+/** Which provider and model wrote an explanation ("OpenAI · gpt-4.1-mini"),
+ * for every item with one (computed, joined or cached); undefined for others. */
+export function reviewSource(item: ReviewItemResult): string | undefined {
+  if (!item.summary) return undefined;
+  return sourceLabel(item.provider, item.model) || undefined;
+}
+
+/** The provider and model of an explanation, beside its badge. */
+export function ReviewSource({ item }: { item: ReviewItemResult }) {
+  const source = reviewSource(item);
+  if (!source) return null;
+  return (
+    <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source })}>
+      {source}
+    </span>
+  );
 }
 
 /** Toolbar buttons mounted inside DiffPane's `.git-diff-bar`. */
@@ -185,6 +203,7 @@ function ReviewCard({ hunk, item, viewOnly, copied, inline, cardRef, onJump, onC
             {badge.label}
           </span>
         )}
+        <ReviewSource item={item} />
         <span className="spacer" />
         <button type="button" className="icon" title={t(copied ? 'ai.copied' : 'ai.copy')} aria-label={t('ai.copy')} onClick={onCopy}>
           {copied ? <Check size={12} /> : <Copy size={12} />}

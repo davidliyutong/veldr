@@ -110,8 +110,9 @@ async function openSettings(page: Page) {
     const dialog = await openSettings(app);
     await dialog
       .locator('.settings-nav button')
-      .filter({ hasText: /^(?:Access|访问与授权)$/ })
+      .filter({ hasText: /^(?:Remote Access|远程访问)$/ })
       .click();
+    await dialog.locator('[role="tab"][data-tab="access"]').click();
     await expect(dialog).toContainText('Ada Research');
     await expect(dialog).toContainText('Read-only Observer');
   };

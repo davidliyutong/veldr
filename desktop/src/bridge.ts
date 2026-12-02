@@ -94,6 +94,10 @@ export const channels = {
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
   /** page → shell, answered: refresh profile whitelist from built-in Hub /api/web-apps. */
   profilesSync: HOST_ENDPOINTS['profiles.sync'].channel,
+  /** page → shell, answered: every Web App's detected icon. */
+  profilesAppIcons: HOST_ENDPOINTS['profiles.appIcons'].channel,
+  /** shell → page: a Web App's detected icon changed. */
+  profilesAppIcon: HOST_ENDPOINTS['profiles.appIcon'].channel,
   /** page → shell, answered: register an isolated-origin VS Code view. */
   vscodeOpen: HOST_ENDPOINTS['vscode.open'].channel,
   /** page → shell: position/hide an isolated-origin VS Code view. */
@@ -133,6 +137,12 @@ export const channels = {
   hubsList: HOST_ENDPOINTS['hubs.list'].channel,
   /** page → shell, answered: pair a remote hub via SSH (or submit P6 pair request). */
   hubsPairSsh: HOST_ENDPOINTS['hubs.pairSsh'].channel,
+  /** page → shell, answered: pair a hub by a one-time code (its offer's link or QR text, or a bare code). */
+  hubsPairOffer: HOST_ENDPOINTS['hubs.pairOffer'].channel,
+  /** page → shell, answered: cancel the pairing by code under way. */
+  hubsCancelPair: HOST_ENDPOINTS['hubs.cancelPair'].channel,
+  /** shell → page: where the pairing by code is (HubPairProgress). */
+  hubsPairProgress: HOST_ENDPOINTS['hubs.pairProgress'].channel,
   /** page → shell, answered: remove a paired remote hub (revoke, clear partition, delete entry). */
   hubsRemove: HOST_ENDPOINTS['hubs.remove'].channel,
   /** page → shell, answered: switch this window to local or a paired remote hub. */

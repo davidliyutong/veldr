@@ -69,6 +69,7 @@ export function whiteboardOperations(path: string) {
     save: (_signal: AbortSignal, id: string, input: SaveBoardInput) => store.save(id, input),
     setWorkspaces: (_signal: AbortSignal, id: string, workspaces: WorkspaceRef[], nowMs?: number) =>
       store.setWorkspaces(id, workspaces, nowMs),
+    rename: (_signal: AbortSignal, id: string, title: string, nowMs?: number) => store.rename(id, title, nowMs),
     delete: (_signal: AbortSignal, id: string) => store.delete(id),
     forgetMachine: (_signal: AbortSignal, machine: string) => store.forgetMachine(machine),
   };

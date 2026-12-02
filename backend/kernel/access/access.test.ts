@@ -13,6 +13,8 @@ import {
   normalizeTagSelector,
   OPERATIONS,
   PAIR_REQUEST_TTL_MS,
+  sanitizeDeviceName,
+  sanitizeRemote,
   type ApprovedPairDevice,
   type Grant,
 } from './index.ts';
@@ -308,6 +310,15 @@ describe('device class policy (desktop vs mobile)', () => {
   });
 });
 
+describe('names devices give themselves', () => {
+  test('lose control and format characters (bidi overrides, isolates, zero-width), so they read as written', () => {
+    expect(sanitizeDeviceName('Ann\u202Egnp.exe\u202C Laptop')).toBe('Anngnp.exe Laptop');
+    expect(sanitizeDeviceName('\u2066Admin\u2069\u200B\uFEFF Phone\u0085\u0007')).toBe('Admin Phone');
+    expect(sanitizeDeviceName('Pixel 9 \u{1F4F1}')).toBe('Pixel 9 \u{1F4F1}');
+    expect(sanitizeRemote('\u202E1.2.3.4:5\u0000')).toBe('1.2.3.4:5');
+  });
+});
+
 describe('pending pairing requests (cap 16, 24h TTL, approve/reject hooks)', () => {
   const pubkey = (i: number) => `pk_${String(i).padStart(2, '0')}_${'a'.repeat(40)}`;
 
@@ -406,6 +417,7 @@ describe('pending pairing requests (cap 16, 24h TTL, approve/reject hooks)', () 
       deviceClass: 'desktop',
       userId: 'alice',
       approvedAt: now,
+      via: 'pair_request',
     });
     expect(approvedDevices).toEqual([approved]);
     expect(access.listPendingPairRequests().map((r) => r.id)).toEqual([req2.id]);

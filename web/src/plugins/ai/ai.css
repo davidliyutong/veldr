@@ -558,6 +558,14 @@
   flex: 0 1 auto;
 }
 
+/* The provider and model that wrote an explanation ("OpenAI · gpt-4.1-mini"):
+   beside a card's badge, in the batch drawer's header. */
+.ai-review-source {
+  min-width: 0;
+  flex: 0 1 auto;
+  font-size: var(--fs-sm);
+}
+
 .ai-review-card-body {
   min-width: 0;
   line-height: 1.45;
@@ -779,6 +787,14 @@
   font-size: var(--fs-sm);
 }
 
+/* How push-to-talk's key pauses ("Release ⌥ to pause"): one line of the
+   head, cut short before the target's label is, so neither row grows. */
+.ai-dictation-hint {
+  flex: 0 1000 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
 .ai-dictation-target .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
@@ -825,6 +841,13 @@
   min-width: 0;
   padding: 6px 8px 8px 12px;
   border-top: 1px solid var(--line);
+}
+
+/* Buttons keep their labels on one line (a CJK label would otherwise break
+   between characters as the row fills). */
+.ai-dictation-foot > button {
+  flex: none;
+  white-space: nowrap;
 }
 
 .ai-dictation-foot kbd {

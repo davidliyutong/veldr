@@ -6,8 +6,6 @@
 //   removes hubs, and handles SSH pairing + P6 pending approval + stderr.
 // - <RemoteDisconnectBanner /> shows Retry, Switch to Local, and SSH stderr
 //   on disconnect, and clear states for revoked / upgrade_required / key_mismatch.
-// - <PairedDevicesPage /> loads /api/devices + pending P6 pair requests,
-//   revokes devices, approves/rejects pair requests, and gates on admin access.
 // - web/src/settings.ts splits load/save between /api/ui/settings (local) and
 //   /api/backend/settings (remote) when hostCaps().mode === 'remote'.
 
@@ -15,9 +13,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createDesktopHost, setHostForTest } from '../host';
-import type { DesktopShell, HubListSnapshot, HubStatusEvent, PairSshResult } from '../host/contract';
-import { HubSwitcher, PairedDevicesPage, RemoteDisconnectBanner } from '../components/hubs';
-import { useAccess } from '../access';
+import {
+  decodeEndpointParams,
+  decodeEndpointResult,
+  type DesktopShell,
+  type HubListSnapshot,
+  type HubPairProgress,
+  type HubStatusEvent,
+  type PairOfferArgs,
+  type PairOfferResult,
+  type PairSshResult,
+} from '../host/contract';
+import { HubSwitcher, RemoteDisconnectBanner } from '../components/hubs';
+import { countdownText, looksLikePairingCode } from '../components/hubs/HubSwitcher';
 import { applySettings, loadSettings, setSetting, useSettings } from '../settings';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,8 +38,11 @@ function makeDesktopShellWithHubs(opts: {
   onRemove?: (hubId: string) => Promise<boolean>;
   onNotifications?: (hubId: string, enabled: boolean) => Promise<boolean>;
   onPairSsh?: (args: { target: string; instance?: string; name?: string; serverPubkey?: string }) => Promise<PairSshResult>;
-}): { shell: DesktopShell; emitStatus: (ev: HubStatusEvent) => void } {
+  onPairOffer?: (args: PairOfferArgs) => Promise<PairOfferResult>;
+  onCancelPair?: () => Promise<boolean>;
+}): { shell: DesktopShell; emitStatus: (ev: HubStatusEvent) => void; emitPairProgress: (p: HubPairProgress) => void } {
   let statusCb: ((ev: HubStatusEvent) => void) | undefined;
+  let progressCb: ((p: HubPairProgress) => void) | undefined;
   const shell: DesktopShell = {
     mode: opts.mode ?? 'local',
     onCommand: () => () => {},
@@ -84,9 +95,24 @@ function makeDesktopShellWithHubs(opts: {
           if (statusCb === fn) statusCb = undefined;
         };
       },
+      pairOffer: async (args) => (opts.onPairOffer ? opts.onPairOffer(args) : { ok: false, error: 'unavailable' }),
+      cancelPair: async () => (opts.onCancelPair ? opts.onCancelPair() : false),
+      onPairProgress: (fn) => {
+        progressCb = fn;
+        return () => {
+          if (progressCb === fn) progressCb = undefined;
+        };
+      },
     },
   };
-  return { shell, emitStatus: (ev) => statusCb?.(ev) };
+  return { shell, emitStatus: (ev) => statusCb?.(ev), emitPairProgress: (p) => progressCb?.(p) };
+}
+
+/** Sets a controlled input's or textarea's value as typing does. */
+function typeInto(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 describe('hubs UI components & remote settings split', () => {
@@ -200,6 +226,198 @@ describe('hubs UI components & remote settings split', () => {
     expect(container.querySelector('.hub-pair-stderr')?.textContent).toContain('Permission denied');
   });
 
+  it('HubSwitcher pairs by code: the link alone, a bare code with its SSH target and key, the wait with the fingerprint, cancel and the outcome', async () => {
+    const snap: HubListSnapshot = { activeHubId: 'local', devicePubkey: 'aa'.repeat(32), hubs: [] };
+    const offers: PairOfferArgs[] = [];
+    let finish: ((r: PairOfferResult) => void) | undefined;
+    let cancels = 0;
+    const { shell, emitPairProgress } = makeDesktopShellWithHubs({
+      snapshot: snap,
+      onPairOffer: (args) => {
+        offers.push(args);
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+      onCancelPair: async () => {
+        cancels++;
+        finish?.({ ok: false, error: 'cancelled' });
+        return true;
+      },
+    });
+    setHostForTest(createDesktopHost(shell));
+    await act(async () => {
+      root.render(createElement(HubSwitcher));
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="hub-switcher-trigger"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="hub-pair-toggle"]') as HTMLButtonElement).click();
+    });
+    // SSH first, with the remote command path.
+    expect(container.querySelector('[data-testid="hub-pair-tab-ssh"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('#hub-pair-binary')).not.toBeNull();
+    await act(async () => {
+      (container.querySelector('[data-testid="hub-pair-tab-code"]') as HTMLButtonElement).click();
+    });
+    const form = () => container.querySelector('[data-testid="hub-pair-code-form"]') as HTMLFormElement;
+    expect(form()).not.toBeNull();
+    // A link needs nothing more; a bare code asks for the SSH target and the hub key.
+    const offer = container.querySelector('#hub-pair-offer') as HTMLTextAreaElement;
+    await act(async () => typeInto(offer, '  hub-pair:eyJ2IjoyfQ  '));
+    expect(container.querySelector('#hub-pair-hubkey')).toBeNull();
+    await act(async () => typeInto(container.querySelector('#hub-pair-device') as HTMLInputElement, 'Studio Mac'));
+    await act(async () => {
+      form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(offers).toEqual([{ offer: 'hub-pair:eyJ2IjoyfQ', deviceName: 'Studio Mac' }]);
+
+    // Waiting: the fingerprint large, a countdown, and Cancel.
+    await act(async () => {
+      emitPairProgress({ stage: 'connecting' });
+      emitPairProgress({
+        stage: 'waiting',
+        hubId: 'a1'.repeat(16),
+        decideBy: Date.now() + 125_000,
+        fingerprint: '7K3M 9QX2 ABCD EFGH',
+        requestId: 'pr-1',
+      });
+    });
+    expect(container.querySelector('[data-testid="hub-pair-fingerprint"]')?.textContent).toBe('7K3M 9QX2 ABCD EFGH');
+    expect(container.querySelector('[data-testid="hub-pair-countdown"]')?.textContent).toMatch(/2:0[45]/);
+    expect(form()).toBeNull();
+    await act(async () => {
+      (container.querySelector('[data-testid="hub-pair-cancel"]') as HTMLButtonElement).click();
+    });
+    expect(cancels).toBe(1);
+    // Cancelled: back to the form, without a failure.
+    expect(container.querySelector('[data-testid="hub-pair-waiting"]')).toBeNull();
+    expect(form()).not.toBeNull();
+    expect(container.querySelector('[data-testid="hub-pair-feedback"]')).toBeNull();
+
+    // A bare code with its SSH target, key and remote command path; the administrator declines.
+    await act(async () => typeInto(container.querySelector('#hub-pair-offer') as HTMLTextAreaElement, 'abcde fghjk'));
+    expect(container.querySelector('#hub-pair-hubkey')).not.toBeNull();
+    const submit = () => form().querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(submit().disabled).toBe(true);
+    await act(async () => typeInto(container.querySelector('#hub-pair-target') as HTMLInputElement, 'guest@lab'));
+    await act(async () => typeInto(container.querySelector('#hub-pair-hubkey') as HTMLInputElement, 'zz'));
+    expect(container.querySelector('.hub-pair-invalid')).not.toBeNull();
+    expect(submit().disabled).toBe(true);
+    await act(async () => typeInto(container.querySelector('#hub-pair-hubkey') as HTMLInputElement, 'AB'.repeat(32)));
+    await act(async () => typeInto(container.querySelector('#hub-pair-binary') as HTMLInputElement, '/opt/hub/bin/hub'));
+    expect(submit().disabled).toBe(false);
+    await act(async () => {
+      form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(offers[1]).toEqual({
+      offer: 'abcde fghjk',
+      deviceName: 'Studio Mac',
+      sshTarget: 'guest@lab',
+      binary: '/opt/hub/bin/hub',
+      hubKey: 'AB'.repeat(32),
+    });
+    await act(async () => {
+      finish?.({ ok: false, error: 'pairing_rejected' });
+    });
+    expect(container.querySelector('[data-testid="hub-pair-feedback"]')?.textContent).toContain('declined');
+
+    // Approved: the hub's name.
+    await act(async () => typeInto(container.querySelector('#hub-pair-offer') as HTMLTextAreaElement, 'hub-pair:eyJ2IjoyfQ'));
+    await act(async () => {
+      form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      finish?.({
+        ok: true,
+        status: 'paired',
+        hub: {
+          id: 'a1'.repeat(16),
+          name: 'Lab Hub',
+          address: { kind: 'wss', url: 'wss://lab:8443/hublink' },
+          pubkey: '11'.repeat(32),
+          notifications: true,
+          supportedAddress: true,
+          state: 'connected',
+        },
+      });
+    });
+    expect(container.querySelector('[data-testid="hub-pair-feedback"]')?.textContent).toContain('Lab Hub');
+    expect((container.querySelector('#hub-pair-offer') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it('pairing code helpers and the contract of pairing by code', () => {
+    expect(looksLikePairingCode('abcde-fghjk')).toBe(true);
+    expect(looksLikePairingCode(' ABCDE FGHJK ')).toBe(true);
+    expect(looksLikePairingCode('abcde-fghj')).toBe(false);
+    expect(looksLikePairingCode('hub-pair:eyJ2IjoyfQ')).toBe(false);
+    expect(countdownText(65_400, 0)).toBe('1:06');
+    expect(countdownText(0, 5_000)).toBe('0:00');
+
+    const pin = `sha256/${btoa(String.fromCharCode(...new Uint8Array(32).fill(3)))}`;
+    expect(decodeEndpointParams('hubs.pairOffer', { offer: ' x\n', deviceName: ' Mac ', sshTarget: 'me@lab', binary: '/opt/hub' })).toEqual(
+      {
+        ok: true,
+        value: { offer: 'x', deviceName: 'Mac', sshTarget: 'me@lab', binary: '/opt/hub' },
+      },
+    );
+    for (const bad of [
+      { offer: '' },
+      { offer: 'x'.repeat(8193) },
+      { offer: 'x\u0000' },
+      { offer: 'x', binary: 'relative/hub' },
+      { offer: 'x', binary: `/${'a'.repeat(512)}` },
+      { offer: 'x', sshTarget: '-oProxyCommand=evil' },
+      { offer: 'x', hubKey: 'zz' },
+      { offer: 'x', instance: 'Bad Instance' },
+      { offer: 'x', extra: 1 },
+    ]) {
+      expect(decodeEndpointParams('hubs.pairOffer', bad).ok, JSON.stringify(bad).slice(0, 40)).toBe(false);
+    }
+    expect(decodeEndpointParams('hubs.pairOffer', { offer: 'x', hubKey: 'ab'.repeat(32) }).ok).toBe(true);
+    expect(decodeEndpointParams('hubs.pairOffer', { offer: 'x', hubKey: 'A'.repeat(43) }).ok).toBe(true);
+    expect(decodeEndpointParams('hubs.pairSsh', { target: 'me@lab', binary: '/opt/hub' }).ok).toBe(true);
+    expect(decodeEndpointParams('hubs.pairSsh', { target: 'me@lab', binary: 'hub' }).ok).toBe(false);
+
+    const progress = {
+      stage: 'waiting',
+      hubId: 'a1'.repeat(16),
+      decideBy: 1_700_000_000_000,
+      fingerprint: '7K3M 9QX2 ABCD EFGH',
+      requestId: 'pr-1',
+    };
+    expect(decodeEndpointParams('hubs.pairProgress', progress)).toEqual({ ok: true, value: progress });
+    expect(decodeEndpointParams('hubs.pairProgress', { stage: 'error', error: 'tls_pin_mismatch' }).ok).toBe(true);
+    expect(decodeEndpointParams('hubs.pairProgress', { stage: 'bogus' }).ok).toBe(false);
+    expect(decodeEndpointParams('hubs.pairProgress', { ...progress, fingerprint: '7k3m 9qx2' }).ok).toBe(false);
+    expect(decodeEndpointResult('hubs.cancelPair', true)).toEqual({ ok: true, value: true });
+    expect(decodeEndpointResult('hubs.pairOffer', { ok: false, error: 'offer_expired' })).toEqual({
+      ok: true,
+      value: { ok: false, error: 'offer_expired' },
+    });
+
+    // Hub addresses: wss:// only without credentials, a pin of one form, an absolute binary.
+    const summary = (address: unknown) => ({
+      activeHubId: 'local',
+      devicePubkey: '',
+      hubs: [
+        { id: 'lab', name: 'Lab', address, pubkey: '11'.repeat(32), notifications: false, supportedAddress: true, state: 'disconnected' },
+      ],
+    });
+    expect(decodeEndpointResult('hubs.list', summary({ kind: 'wss', url: 'wss://lab:8443/hublink', spkiPin: pin })).ok).toBe(true);
+    expect(decodeEndpointResult('hubs.list', summary({ kind: 'ssh', target: 'me@lab', binary: '/opt/hub' })).ok).toBe(true);
+    for (const address of [
+      { kind: 'wss', url: 'ws://lab:8443/hublink' },
+      { kind: 'wss', url: 'wss://u:p@lab/hublink' },
+      { kind: 'wss', url: `wss://lab/${'a'.repeat(600)}` },
+      { kind: 'wss', url: 'wss://lab/hublink', spkiPin: 'sha256/abc' },
+      { kind: 'ssh', target: 'me@lab', binary: 'hub' },
+    ]) {
+      expect(decodeEndpointResult('hubs.list', summary(address)).ok, JSON.stringify(address)).toBe(false);
+    }
+  });
+
   it('RemoteDisconnectBanner shows retry, switch-to-local, and ssh stderr on disconnect and hides when connected', async () => {
     const reconnected: string[] = [];
     const switched: string[] = [];
@@ -260,110 +478,6 @@ describe('hubs UI components & remote settings split', () => {
       emitStatus({ hubId: 'lab', state: 'connected' });
     });
     expect(container.querySelector('[data-testid="remote-disconnect-banner"]')).toBeNull();
-  });
-
-  it('PairedDevicesPage lists paired devices, revokes devices, and approves pending P6 pair requests', async () => {
-    const calls: string[] = [];
-    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      const method = init?.method ?? 'GET';
-      calls.push(`${method} ${url}`);
-      if (url === '/api/access/capabilities') {
-        return Response.json({
-          rev: 1,
-          user: 'owner',
-          client: 'desktop',
-          deviceClass: 'desktop',
-          level: 'admin',
-          canAdmin: true,
-          operations: {},
-          machines: {},
-          workspaces: {},
-          plugins: {},
-        });
-      }
-      if (url === '/api/devices' && method === 'GET') {
-        return Response.json({
-          hubId: 'hub-prod',
-          pubkey: 'ab'.repeat(32),
-          rev: 1,
-          readOnly: false,
-          maxDevices: 32,
-          devices: [
-            {
-              id: 'dev-mac',
-              pubkey: 'cd'.repeat(32),
-              name: 'MacBook Pro',
-              user: 'owner',
-              deviceClass: 'desktop',
-              createdAt: 1000,
-              lastSeen: 2000,
-            },
-          ],
-        });
-      }
-      if (url === '/api/devices/dev-mac' && method === 'DELETE') {
-        return Response.json({ rev: 2, revoked: 'dev-mac', disconnected: 1 });
-      }
-      if (url === '/api/access' && method === 'GET') {
-        return Response.json({
-          rev: 1,
-          readOnly: false,
-          users: [{ id: 'alice', name: 'Alice', defaultLevel: 'operate', disabled: false, createdAt: 1, updatedAt: 1 }],
-          grants: [],
-          resourceTags: [],
-          pendingPairRequests: [
-            {
-              id: 'req-1',
-              pubkey: 'ef'.repeat(32),
-              deviceName: 'Alice Laptop',
-              deviceClass: 'desktop',
-              createdAt: Date.now(),
-              expiresAt: Date.now() + 3_600_000,
-            },
-          ],
-          limits: { maxPendingPairRequests: 16, pairRequestTtlMs: 86_400_000 },
-        });
-      }
-      if (url === '/api/access/pair-requests/req-1/approve' && method === 'POST') {
-        return Response.json({ rev: 2, approved: { requestId: 'req-1', userId: 'alice' } });
-      }
-      return Response.json({ error: 'not_found' }, { status: 404 });
-    });
-
-    useAccess.setState({
-      capabilities: {
-        rev: 1,
-        user: 'owner',
-        client: 'desktop',
-        deviceClass: 'desktop',
-        level: 'admin',
-        canAdmin: true,
-        operations: {},
-        machines: {},
-        workspaces: {},
-        plugins: {},
-      },
-    });
-
-    await act(async () => {
-      root.render(createElement(PairedDevicesPage, { visit: 1, viewOnly: false, section: () => null }));
-    });
-
-    expect(container.textContent).toContain('hub-prod');
-    expect(container.textContent).toContain('MacBook Pro');
-    expect(container.textContent).toContain('Alice Laptop');
-
-    const revokeBtn = container.querySelector('[data-testid="revoke-device-dev-mac"]') as HTMLButtonElement;
-    await act(async () => {
-      revokeBtn.click();
-    });
-    expect(calls).toContain('DELETE /api/devices/dev-mac');
-
-    const approveBtn = container.querySelector('[data-testid="approve-pair-req-1"]') as HTMLButtonElement;
-    await act(async () => {
-      approveBtn.click();
-    });
-    expect(calls).toContain('POST /api/access/pair-requests/req-1/approve');
   });
 
   it('settings.ts splits load and save between /api/ui/settings and /api/backend/settings in remote mode', async () => {

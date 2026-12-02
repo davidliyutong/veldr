@@ -13,7 +13,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { APP_SLUG } from '../brand';
-import { clearDrafts, Composer, matchSlashCommands, placeConfigMenu, UsageLine, type ComposerProps } from '../conversation/Composer';
+import {
+  clearDrafts,
+  Composer,
+  grow,
+  GROW_SLACK_PX,
+  matchSlashCommands,
+  placeConfigMenu,
+  UsageLine,
+  type ComposerProps,
+} from '../conversation/Composer';
 import { inPopoverCorridor } from '../conversation/ComposerControls';
 import { HOVER_CLOSE_MS } from '../components/useHoverOpen';
 import { errorText } from '../conversation/parts';
@@ -691,6 +700,135 @@ describe('a message whose outcome is not known', () => {
     await key({ key: 'Enter' });
     expect(q('.conv-banner.error')?.textContent).toContain(t('conversation.error.busy', { agent: 'Claude Code' }));
     expect(field().value).toBe('three');
+  });
+});
+
+// A source may say a refusal in its own words, with an action beside them
+// (the terminal preview's Show Terminal); a field may take text only, with
+// a placeholder, a name and an input history of the caller's (the terminal
+// preview's), and tells its view of each message sent.
+describe('a composer of another source', () => {
+  it('says a refusal in the source’s own words, with its action, and keeps the text', async () => {
+    const s = new FakeSource();
+    const run = vi.fn();
+    s.send.mockRejectedValueOnce(
+      Object.assign(new Error('menu'), { code: 'menu', text: 'A list is open.', action: { label: 'Show it', run } }),
+    );
+    await renderComposer({ source: s });
+    await type('hello');
+    await key({ key: 'Enter' });
+    expect(q('.conv-banner.error')?.textContent).toContain('A list is open.');
+    expect(q('[data-failure-action]')?.textContent).toBe('Show it');
+    await click(q('[data-failure-action]'));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(field().value).toBe('hello');
+    await type('hello!');
+    expect(q('.conv-banner.error')).toBeNull();
+    // A refusal with a code only says the code's text, with no action.
+    s.send.mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'busy' }));
+    await key({ key: 'Enter' });
+    expect(q('.conv-banner.error')?.textContent).toContain(t('conversation.error.busy', { agent: 'Claude Code' }));
+    expect(q('[data-failure-action]')).toBeNull();
+  });
+
+  it('takes text only, with its own placeholder and name, tells of each message sent and recalls by the caller’s key', async () => {
+    clearInputHistory();
+    const s = new FakeSource('field-1');
+    const onSend = vi.fn();
+    await renderComposer({ source: s, textOnly: true, placeholder: 'Type here', label: 'Send it', historyKey: 'shared', onSend });
+    expect(q('.conv-plus-btn')).toBeNull();
+    expect(field().placeholder).toBe('Type here');
+    expect(field().getAttribute('aria-label')).toBe('Send it');
+    // Files dropped on the box are not taken, nor is the Markdown preview.
+    const over = new Event('dragover', { bubbles: true, cancelable: true });
+    Object.defineProperty(over, 'dataTransfer', { value: { files: [png('a.png')], types: ['Files'], dropEffect: 'none' } });
+    await act(async () => void q('.conv-box')!.dispatchEvent(over));
+    expect(over.defaultPrevented).toBe(false);
+    await key({ key: 'p', metaKey: true, shiftKey: true });
+    expect(q('.conv-composer-preview')).toBeNull();
+    // Nothing to send tells nothing.
+    await key({ key: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+    await type('first');
+    await key({ key: 'Enter' });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(s.send).toHaveBeenCalledWith([{ type: 'text', text: 'first' }], expect.any(String));
+    // Another field of the same key recalls what was sent from this one.
+    await act(async () => root.render(createElement('div')));
+    await renderComposer({ source: new FakeSource('field-2'), textOnly: true, historyKey: 'shared' });
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('first');
+  });
+});
+
+// The field grows with its text: measured at its one-row height with its
+// overflow hidden (no scrollbar narrows what is measured), a pixel to spare
+// for text of more rows (scrollHeight is whole pixels), scrolling only past
+// its max-height, whose share of the viewport is measured again when the
+// window's height changes.
+describe('the field’s height', () => {
+  /** A field whose text measures scrollH at its one-row height of rowH. */
+  function measured(scrollH: number, rowH = 28) {
+    const ta = document.createElement('textarea');
+    host.append(ta);
+    Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => scrollH });
+    Object.defineProperty(ta, 'clientHeight', { configurable: true, get: () => rowH });
+    return ta;
+  }
+
+  it('keeps one row for what one row holds, fits more rows with a pixel to spare and scrolls only past its max-height', () => {
+    const one = measured(28);
+    one.style.overflowY = 'auto';
+    one.style.height = '80px';
+    grow(one);
+    expect(one.style.height).toBe('auto');
+    expect(one.style.overflowY).toBe('hidden');
+    const two = measured(46);
+    grow(two);
+    expect(two.style.height).toBe(`${46 + GROW_SLACK_PX}px`);
+    expect(two.style.overflowY).toBe('hidden');
+    const bordered = measured(46);
+    bordered.style.borderTop = '1px solid';
+    bordered.style.borderBottom = '1px solid';
+    grow(bordered);
+    expect(bordered.style.height).toBe(`${48 + GROW_SLACK_PX}px`);
+    const tall = measured(900);
+    tall.style.maxHeight = '300px';
+    grow(tall);
+    expect(tall.style.height).toBe('300px');
+    expect(tall.style.overflowY).toBe('auto');
+    // Hidden (no layout): left as it is measured.
+    const hidden = measured(0, 0);
+    grow(hidden);
+    expect(hidden.style.height).toBe('auto');
+  });
+
+  it('measures its max-height again when the window’s height changes', async () => {
+    const innerHeight = window.innerHeight;
+    try {
+      await renderComposer({ source: new FakeSource() });
+      const ta = field();
+      Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => 900 });
+      Object.defineProperty(ta, 'clientHeight', { configurable: true, get: () => 28 });
+      const resize = (h: number) =>
+        act(async () => {
+          Object.defineProperty(window, 'innerHeight', { configurable: true, value: h });
+          window.dispatchEvent(new Event('resize'));
+        });
+      ta.style.maxHeight = '300px';
+      await resize(innerHeight + 100);
+      expect(ta.style.height).toBe('300px');
+      // Measured once: typing, or a resize of the same height, keeps it.
+      ta.style.maxHeight = '400px';
+      await type('a\nb\nc');
+      expect(ta.style.height).toBe('300px');
+      await resize(innerHeight + 100);
+      expect(ta.style.height).toBe('300px');
+      await resize(innerHeight + 200);
+      expect(ta.style.height).toBe('400px');
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: innerHeight });
+    }
   });
 });
 

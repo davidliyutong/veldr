@@ -20,16 +20,20 @@ import {
   APP_PARTITION,
   applyBrowserSwitches,
   appWindowPreferences,
+  blocksWebAuthn,
   BROWSER_PARTITION,
+  BROWSER_USER_AGENT_MODES,
   browserUserAgent,
+  browserUserAgents,
   browserViewPreferences,
+  DEFAULT_BROWSER_USER_AGENT_MODE,
   detachedWindowPreferences,
   disabledBrowserFeatures,
   guestMayNavigate,
   hostResolver,
   isBrowserPartition,
+  isBrowserUserAgentMode,
   isExternal,
-  isGoogleAccountsUrl,
   isInternal,
   isTrustedTopFrame,
   mainWindowPreferences,
@@ -39,8 +43,12 @@ import {
   profilePartition,
   safeWebUrl,
   vscodeViewPreferences,
+  WEBAUTHN_DENY_POLICY,
   webPreferences,
+  withWebAuthnDenied,
 } from './policy';
+import * as policy from './policy';
+import { WEB_APP_USER_AGENTS } from '../../backend/kernel/webapps/icons';
 
 const origin = APP_ORIGIN;
 test('only the exact app origin may navigate or open native windows', () => {
@@ -175,22 +183,57 @@ test('browserViewPreferences and vscodeViewPreferences harden native WebContents
   assert.throws(() => vscodeViewPreferences('persist:code-BAD', '/app/frames.cjs'));
 });
 
-test('browserUserAgent strips Electron/ and app name by default, preserves Electron/ for accounts.google.com, and switches disable FedCM + macOS passkeys', () => {
+test('browserUserAgent: standard strips Electron/ and the app name, embedded keeps Electron/ only; nothing else changes, whatever the address', () => {
   const base = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${APP_NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
-  const def = browserUserAgent(base, APP_NAME, 'https://example.com/', APP_SLUG);
-  assert.equal(def.includes('Electron/'), false);
-  assert.equal(def.includes(`${APP_NAME}/`), false);
-  assert.ok(def.includes('Chrome/136.0.0.0'));
+  const standard = browserUserAgent(base, 'standard', APP_NAME, APP_SLUG);
+  assert.equal(
+    standard,
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+  );
+  const embedded = browserUserAgent(base, 'embedded', APP_NAME, APP_SLUG);
+  assert.equal(
+    embedded,
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36',
+  );
+  // The slug spelling and a leading app token go too; the Chrome version and platform stay (Sec-CH-UA agrees).
+  assert.equal(
+    browserUserAgent(
+      `${APP_SLUG}/1.2.3 Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0 Electron/38.0.0 Safari/537.36`,
+      'standard',
+      APP_NAME,
+      APP_SLUG,
+    ),
+    'Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0 Safari/537.36',
+  );
+  assert.deepEqual(browserUserAgents(base, APP_NAME, APP_SLUG), { standard, embedded });
+  assert.equal(DEFAULT_BROWSER_USER_AGENT_MODE, 'standard');
+  assert.deepEqual([...BROWSER_USER_AGENT_MODES], [...WEB_APP_USER_AGENTS], 'the modes are the Web App definition’s');
+  assert.equal(isBrowserUserAgentMode('embedded'), true);
+  assert.equal(isBrowserUserAgentMode('google'), false);
+  // There is no rule per address any more (the accounts.google.com exception is gone).
+  assert.equal('isGoogleAccountsUrl' in policy, false);
+});
 
-  assert.equal(isGoogleAccountsUrl('https://accounts.google.com/o/oauth2/auth'), true);
-  assert.equal(isGoogleAccountsUrl('https://accounts.google.com./signin'), true);
-  assert.equal(isGoogleAccountsUrl('https://gemini.google.com/app'), false);
-  assert.equal(isGoogleAccountsUrl('https://accounts.google.com.evil.test/'), false);
+test('WebAuthn: refused at once by a Permissions-Policy on macOS and Linux (no UI in Electron), left to the system dialog on Windows', () => {
+  assert.equal(blocksWebAuthn('darwin'), true);
+  assert.equal(blocksWebAuthn('linux'), true);
+  assert.equal(blocksWebAuthn('win32'), false);
+  assert.equal(WEBAUTHN_DENY_POLICY, 'publickey-credentials-get=(), publickey-credentials-create=()');
+  // Appended after the site's own policy, whose same keys it overrides (last value wins).
+  assert.deepEqual(
+    withWebAuthnDenied({ 'content-type': ['text/html'], 'permissions-policy': ['publickey-credentials-get=(self), camera=()'] }),
+    {
+      'content-type': ['text/html'],
+      'permissions-policy': ['publickey-credentials-get=(self), camera=()', WEBAUTHN_DENY_POLICY],
+    },
+  );
+  assert.deepEqual(withWebAuthnDenied(undefined), { 'Permissions-Policy': [WEBAUTHN_DENY_POLICY] });
+  const original = { 'Permissions-Policy': ['geolocation=()'] };
+  withWebAuthnDenied(original);
+  assert.deepEqual(original, { 'Permissions-Policy': ['geolocation=()'] }, 'the input is left as it was');
+});
 
-  const google = browserUserAgent(base, APP_NAME, 'https://accounts.google.com/signin', APP_SLUG);
-  assert.ok(google.includes('Electron/45.4.1'));
-  assert.equal(google.includes(`${APP_NAME}/`), false);
-
+test('browser switches disable FedCM + macOS passkeys', () => {
   assert.deepEqual(disabledBrowserFeatures('linux'), ['FedCm']);
   assert.deepEqual(disabledBrowserFeatures('win32'), ['FedCm']);
   assert.ok(disabledBrowserFeatures('darwin').includes('FedCm'));

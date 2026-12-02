@@ -1,10 +1,12 @@
-// Desktop remote mode Hub store, device X25519 identity, SSH pairing, orphan
-// `hub-*` partition cleanup, hublink session lifecycle, and multi-hub
-// background notification aggregation (PLAN.md §6.1, §6.3, §6.6, §7, §8.1).
+// Desktop remote mode Hub store, device X25519 identity, SSH pairing, pairing
+// by code (hubPairing.ts), dialing over SSH and WSS, orphan `hub-*` partition
+// cleanup, hublink session lifecycle, and multi-hub background notification
+// aggregation (PLAN.md §6.1, §6.3, §6.6, §7, §8.1; docs/features/46-remote-mode.md).
 import { spawn } from 'node:child_process';
 import { readdirSync, rmSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import tls from 'node:tls';
 import type { ChannelClient } from '../../backend/hosts/desktop/bridge';
 import { HUB_BIN, validInstance } from '../../backend/shared/lib/brand';
 import { UNSET_FOREIGN_RUNTIME_VARS } from '../../backend/shared/lib/bunenv';
@@ -13,6 +15,7 @@ import {
   HUBLINK_PROTO_VERSION,
   HublinkHandshakeError,
   openClientSession,
+  PAIRING_CODE_CAPABILITY,
   remoteSh,
   shQuote,
   sshControlArgs,
@@ -23,17 +26,26 @@ import {
   type Transport,
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
+// The WSS client directly: the transports' barrel pulls in WebRTC.
+import { connectWssTransport, WssTransportError } from '../../backend/shared/proto/hublink-transports/wss';
 import {
   CONTRACT_LIMITS,
+  isValidHubBinary,
+  isValidSpkiPin,
+  isValidWssHubUrl,
   type HubAddress,
   type HubConnectionState,
   type HubListSnapshot,
+  type HubPairProgress,
   type HubStatusEvent,
   type KnownHubAddress,
   type PairedHubSummary,
+  type PairOfferArgs,
+  type PairOfferResult,
   type PairSshArgs,
   type PairSshResult,
 } from '../../web/src/host/contract';
+import { runOfferPairing, type OfferPairingDeps } from './hubPairing';
 import { HUB_DIR_PREFIX, remoteHubPartition } from './origin';
 import { isValidHubId } from './policy';
 import {
@@ -50,7 +62,13 @@ import { readSmall, writeAtomic, type Prepared, type SafeStorage } from './unloc
 export const DEVICE_KEY_FILE = 'device-key.json';
 export const HUBS_FILE = 'hubs.json';
 export const MAX_PAIRED_HUBS = CONTRACT_LIMITS.maxHubs;
-export const CLIENT_HUBLINK_CAPS = ['forward.stream', 'pairing.request', 'vault.proof', 'browser.control'] as const;
+export const CLIENT_HUBLINK_CAPS = [
+  'forward.stream',
+  'pairing.request',
+  PAIRING_CODE_CAPABILITY,
+  'vault.proof',
+  'browser.control',
+] as const;
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
@@ -60,6 +78,7 @@ const MAX_PAIR_STDERR = 8 * 1024;
 const DEFAULT_PAIR_TIMEOUT_MS = 20_000;
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
+const DEFAULT_WSS_DIAL_TIMEOUT_MS = 10_000;
 
 export class HubKeyMismatchError extends Error {
   readonly code = 'key_mismatch' as const;
@@ -231,26 +250,24 @@ function sanitizeStoredAddress(raw: unknown): HubAddress | undefined {
     ) {
       return undefined;
     }
-    const out: { kind: 'ssh'; target: string; instance?: string } = { kind: 'ssh', target: raw.target.trim() };
+    const out: { kind: 'ssh'; target: string; instance?: string; binary?: string } = { kind: 'ssh', target: raw.target.trim() };
     if (raw.instance !== undefined && raw.instance !== '') {
       if (typeof raw.instance !== 'string' || !validInstance(raw.instance)) return undefined;
       out.instance = raw.instance;
     }
+    if (raw.binary !== undefined && raw.binary !== '') {
+      if (!isValidHubBinary(raw.binary)) return undefined;
+      out.binary = raw.binary;
+    }
     return out;
   }
   if (raw.kind === 'wss') {
-    if (typeof raw.url !== 'string' || !raw.url.trim() || raw.url.length > CONTRACT_LIMITS.maxWebUrlLen || CONTROL_CHARS.test(raw.url)) {
-      return undefined;
-    }
-    try {
-      const u = new URL(raw.url.trim());
-      if (u.protocol !== 'wss:' && u.protocol !== 'ws:') return undefined;
-    } catch {
-      return undefined;
-    }
-    const out: { kind: 'wss'; url: string; spkiPin?: string } = { kind: 'wss', url: raw.url.trim() };
+    // wss:// only, without credentials, and a pin of the one form the dialer takes.
+    const url = typeof raw.url === 'string' ? raw.url.trim() : undefined;
+    if (!isValidWssHubUrl(url)) return undefined;
+    const out: { kind: 'wss'; url: string; spkiPin?: string } = { kind: 'wss', url };
     if (raw.spkiPin !== undefined && raw.spkiPin !== '') {
-      if (typeof raw.spkiPin !== 'string' || raw.spkiPin.length > 256 || CONTROL_CHARS.test(raw.spkiPin)) return undefined;
+      if (!isValidSpkiPin(raw.spkiPin)) return undefined;
       out.spkiPin = raw.spkiPin;
     }
     return out;
@@ -508,6 +525,115 @@ export function removeHubPartitionDir(userDataDir: string, hubId: string): boole
   }
 }
 
+// ---- Dialing a hub's WSS endpoint (`<slug> serve --wss-listen`) ----
+
+/** Why reaching a hub failed, by the code the UI says (`error.<code>`). */
+export const HubDialErrorCode = {
+  DialFailed: 'dial_failed',
+  /** The certificate's key is not the pinned one: another server, or the hub's key changed. */
+  TlsPinMismatch: 'tls_pin_mismatch',
+  TlsCertExpired: 'tls_cert_expired',
+  TlsCertInvalid: 'tls_cert_invalid',
+  TlsCertMissing: 'tls_cert_missing',
+  /** No pin, and neither Node's bundle nor the system trusts the certificate. */
+  TlsCertUntrusted: 'tls_cert_untrusted',
+  InvalidAddress: 'invalid_address',
+} as const;
+export type HubDialErrorCode = (typeof HubDialErrorCode)[keyof typeof HubDialErrorCode];
+
+/** The certificate checks' failures: the session stays in `error` and retries
+ * with backoff (a captive portal passes), rather than `disconnected`. */
+export const TLS_DIAL_FAILURES: ReadonlySet<string> = new Set([
+  HubDialErrorCode.TlsPinMismatch,
+  HubDialErrorCode.TlsCertExpired,
+  HubDialErrorCode.TlsCertInvalid,
+  HubDialErrorCode.TlsCertMissing,
+  HubDialErrorCode.TlsCertUntrusted,
+]);
+
+/** A failed dial, by its HubDialErrorCode. */
+export class HubDialError extends Error {
+  readonly code: HubDialErrorCode;
+  constructor(code: HubDialErrorCode, message: string) {
+    super(message);
+    this.name = 'HubDialError';
+    this.code = code;
+  }
+}
+
+// What Node's TLS says of a certificate its trust store refuses (system mode).
+const CERT_EXPIRED_RE = /certificate has expired|CERT_HAS_EXPIRED/i;
+const CERT_UNTRUSTED_RE =
+  /self[- ]signed|unable to (?:verify|get (?:local )?issuer)|certificate (?:is not yet valid|signature failure|chain)|Hostname\/IP does not match|altnames|UNABLE_TO_|CERT_/i;
+
+/** The HubDialErrorCode of what dialing threw. */
+export function hubDialErrorCode(err: unknown): HubDialErrorCode {
+  if (err instanceof HubDialError) return err.code;
+  if (!(err instanceof WssTransportError)) return HubDialErrorCode.DialFailed;
+  switch (err.code) {
+    case 'tls_pin_mismatch':
+    case 'tls_cert_expired':
+    case 'tls_cert_invalid':
+    case 'tls_cert_missing':
+      return err.code;
+    case 'insecure_scheme':
+    case 'invalid_config':
+      return HubDialErrorCode.InvalidAddress;
+    case 'connect_failed':
+      if (CERT_EXPIRED_RE.test(err.message)) return HubDialErrorCode.TlsCertExpired;
+      return CERT_UNTRUSTED_RE.test(err.message) ? HubDialErrorCode.TlsCertUntrusted : HubDialErrorCode.DialFailed;
+    default:
+      return HubDialErrorCode.DialFailed;
+  }
+}
+
+let systemTrustCache: string[] | null | undefined;
+
+/** Node's bundled roots and the operating system's trusted certificates
+ * (an operator's own CA), where this Node can read them; undefined leaves
+ * Node's default. Read once. */
+function systemTrust(): string[] | undefined {
+  if (systemTrustCache === undefined) {
+    const get = (tls as { getCACertificates?: (type?: string) => string[] }).getCACertificates;
+    try {
+      systemTrustCache = get ? [...new Set([...get('default'), ...get('system')])] : null;
+    } catch {
+      systemTrustCache = null;
+    }
+  }
+  return systemTrustCache ?? undefined;
+}
+
+export interface WssDialOptions {
+  readonly signal?: AbortSignal;
+  /** TCP, TLS and WebSocket upgrade together. Default 10 s. */
+  readonly timeoutMs?: number;
+  /** In system mode, the certificates to trust instead of the system's (tests). */
+  readonly ca?: string | Buffer | ReadonlyArray<string | Buffer>;
+}
+
+/** Opens a hub's WSS endpoint as an L0 transport: with its pin, the
+ * certificate's public key must hash to it (checked before any upgrade byte
+ * is sent; the hub's self-signed certificate); without, the system's trust
+ * and the host name decide. Throws HubDialError. */
+export async function dialWss(address: Extract<KnownHubAddress, { kind: 'wss' }>, opts: WssDialOptions = {}): Promise<Transport> {
+  if (!isValidWssHubUrl(address.url)) throw new HubDialError(HubDialErrorCode.InvalidAddress, 'not a wss:// hub address');
+  if (address.spkiPin !== undefined && !isValidSpkiPin(address.spkiPin)) {
+    throw new HubDialError(HubDialErrorCode.InvalidAddress, 'not a sha256/<base64> certificate pin');
+  }
+  const ca = opts.ca ?? systemTrust();
+  try {
+    return await connectWssTransport({
+      url: address.url,
+      tls: address.spkiPin ? { mode: 'pinned', pinnedSpkiSha256: address.spkiPin } : { mode: 'system', ...(ca ? { ca } : {}) },
+      handshakeTimeoutMs: opts.timeoutMs ?? DEFAULT_WSS_DIAL_TIMEOUT_MS,
+      signal: opts.signal,
+    });
+  } catch (err) {
+    throw new HubDialError(hubDialErrorCode(err), err instanceof Error ? err.message : String(err));
+  }
+}
+
 // ---- SSH Pairing (`<slug> pair --instance X`) ----
 
 export interface SshPairCommandResult {
@@ -590,6 +716,18 @@ export function runSystemSshPair(opts: Parameters<SshPairRunner>[0]): Promise<Ss
   });
 }
 
+/** The hub's id over a normal session (`GET /api/devices`, an administrator's
+ * route), or undefined when the session's user may not read it. */
+export async function lookupHubIdOver(session: HublinkSession): Promise<string | undefined> {
+  const res = await sendHublinkRequest(
+    session,
+    new Request('https://localhost/api/devices', { method: 'GET', signal: AbortSignal.timeout(5_000) }),
+  ).catch(() => undefined);
+  if (!res?.ok) return undefined;
+  const j = (await res.json().catch(() => undefined)) as { hubId?: unknown } | undefined;
+  return typeof j?.hubId === 'string' && isValidHubId(j.hubId) ? j.hubId : undefined;
+}
+
 // ---- Remote Hub Connection Manager & Multi-Hub Background Notifications ----
 
 export interface RemoteHubAgentEvent {
@@ -654,8 +792,14 @@ export type HubTransportDialer = (
     readonly hubId: string;
     readonly controlDir?: string;
     readonly onStderr: (line: string) => void;
+    /** Aborted when the dial is no longer wanted (a pairing cancelled, another WSS endpoint won). */
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
   },
 ) => Promise<Transport> | Transport;
+
+/** Timing of pairing by code (hubPairing.ts defaults; tests shorten them). */
+export type OfferPairingTiming = Pick<OfferPairingDeps, 'wssTimeoutMs' | 'submitTimeoutMs' | 'retryMinMs' | 'retryMaxMs' | 'now'>;
 
 export interface RemoteHubManagerOptions {
   readonly userDataDir: string;
@@ -671,6 +815,9 @@ export interface RemoteHubManagerOptions {
   readonly clearHubSession?: (partition: string) => Promise<void> | void;
   /** Called whenever a hub's connection status changes. */
   readonly onStatus?: (ev: HubStatusEvent) => void;
+  /** Called as a pairing by code goes on (pairOffer). */
+  readonly onPairProgress?: (p: HubPairProgress) => void;
+  readonly pairTiming?: OfferPairingTiming;
   /** Called when an authenticated `mode === 'normal'` session connects. */
   readonly onConnected?: (hubId: string, session: HublinkSession, deviceId?: string) => void;
   /** Called on transient disconnect (listeners for remote forwards stay open!). */
@@ -713,6 +860,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
   private readonly reconnectMinMs: number;
   private readonly reconnectMaxMs: number;
   private disposed = false;
+  /** The pairing by code under way (one at a time). */
+  private pairing?: AbortController;
 
   constructor(private readonly opts: RemoteHubManagerOptions) {
     this.deviceKeys = new DeviceKeyStore(opts.userDataDir, opts.safeStorage, { prepare: opts.prepareKeychain });
@@ -895,19 +1044,26 @@ export class RemoteHubManager implements RemoteSessionProvider {
     }
   }
 
-  private async dialAddress(address: KnownHubAddress, hubId: string, onStderr: (line: string) => void): Promise<Transport> {
+  private async dialAddress(
+    address: KnownHubAddress,
+    hubId: string,
+    onStderr: (line: string) => void,
+    opts: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+  ): Promise<Transport> {
     if (this.opts.dialTransport) {
-      return await this.opts.dialTransport(address, { hubId, controlDir: this.opts.controlDir, onStderr });
+      return await this.opts.dialTransport(address, { hubId, controlDir: this.opts.controlDir, onStderr, ...opts });
     }
     if (address.kind === 'ssh') {
       return sshTransport({
         target: address.target,
         instance: address.instance,
+        ...(address.binary ? { bin: address.binary } : {}),
         controlDir: this.opts.controlDir,
         onStderr,
       });
     }
-    throw new Error(`transport '${address.kind}' is not configured in this build`);
+    if (address.kind === 'wss') return await dialWss(address, opts);
+    throw new HubDialError(HubDialErrorCode.DialFailed, `transport '${address.kind}' is not configured in this build`);
   }
 
   /** Connects (or returns the in-flight connection for) `hubId` with strict
@@ -983,8 +1139,9 @@ export class RemoteHubManager implements RemoteSessionProvider {
         rt.stderr = (rt.stderr ? `${rt.stderr}\n${line}` : line).slice(-CONTRACT_LIMITS.maxHubStderrLen);
       });
     } catch (err) {
-      rt.state = 'disconnected';
-      rt.errorCode = 'dial_failed';
+      const code = hubDialErrorCode(err);
+      rt.state = TLS_DIAL_FAILURES.has(code) ? 'error' : 'disconnected';
+      rt.errorCode = code;
       rt.error = err instanceof Error ? err.message : String(err);
       this.emitStatus(rec.id);
       this.scheduleReconnect(rec.id, rt);
@@ -1218,6 +1375,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
       kind: 'ssh',
       target: args.target,
       ...(args.instance ? { instance: args.instance } : {}),
+      ...(args.binary ? { binary: args.binary } : {}),
     };
 
     // P6 non-owner restricted-SSH flow (dial-only key + out-of-band Hub pubkey).
@@ -1231,6 +1389,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
     const res = await runner({
       target: args.target,
       instance: args.instance,
+      ...(args.binary ? { bin: args.binary } : {}),
       controlDir: this.opts.controlDir,
       stdinJson: JSON.stringify({ pubkey: deviceIdentity.publicKeyHex, name: deviceName, deviceClass: 'desktop' }) + '\n',
     });
@@ -1383,13 +1542,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
           expiresAt: submitted.request.expiresAt,
         };
       }
-      // Already paired and approved on the remote Hub! Look up hubId via /api/devices or /api/backend/config.
-      const res = await sendHublinkRequest(session, new Request('https://localhost/api/devices', { method: 'GET' })).catch(() => undefined);
-      let hubId = '';
-      if (res && res.ok) {
-        const j = (await res.json().catch(() => undefined)) as { hubId?: unknown } | undefined;
-        if (typeof j?.hubId === 'string' && isValidHubId(j.hubId)) hubId = j.hubId;
-      }
+      // Already paired and approved on the remote Hub: its id from /api/devices.
+      const hubId = await lookupHubIdOver(session);
       if (!hubId) {
         return { ok: false, error: 'already_paired', message: 'Device is already paired on this Hub.' };
       }
@@ -1405,6 +1559,54 @@ export class RemoteHubManager implements RemoteSessionProvider {
     } finally {
       session.close('pairing done');
     }
+  }
+
+  /** Pairs with a hub by a one-time code (hubPairing.ts runOfferPairing):
+   * one pairing at a time (`busy` while one runs), its progress through
+   * `onPairProgress`, cancelled by cancelPair. */
+  async pairOffer(args: PairOfferArgs): Promise<PairOfferResult> {
+    if (this.disposed) return { ok: false, error: 'unavailable' };
+    if (this.pairing) return { ok: false, error: 'busy' };
+    const ctrl = new AbortController();
+    this.pairing = ctrl;
+    try {
+      const identity = await this.deviceKeys.loadOrCreate();
+      if (!identity) {
+        return {
+          ok: false,
+          error: 'keychain_unavailable',
+          message: 'System keychain (safeStorage) is unavailable; cannot generate device key.',
+        };
+      }
+      return await runOfferPairing(
+        { ...args, signal: ctrl.signal, onProgress: (p) => this.opts.onPairProgress?.(p) },
+        {
+          keyPair: identity.keyPair,
+          hello: this.clientHello(),
+          defaultDeviceName: this.opts.defaultDeviceName || hostname() || 'Desktop',
+          handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+          ...this.opts.pairTiming,
+          dial: (address, o) => this.dialAddress(address, 'pairing', o.onStderr, { signal: o.signal, timeoutMs: o.timeoutMs }),
+          save: (record) => this.store.upsert(record),
+          connect: async (hubId) => {
+            await this.connect(hubId);
+            const rec = this.store.get(hubId);
+            return rec ? this.summaryOf(rec) : undefined;
+          },
+          lookupHubId: lookupHubIdOver,
+        },
+      );
+    } finally {
+      if (this.pairing === ctrl) this.pairing = undefined;
+    }
+  }
+
+  /** Cancels the pairing by code under way; false when none is. */
+  cancelPair(): boolean {
+    const ctrl = this.pairing;
+    if (!ctrl) return false;
+    ctrl.abort();
+    return true;
   }
 
   /** Deletes a paired hub:
@@ -1483,6 +1685,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   /** Closes all remote sessions, reconnect timers, and notification channels on app quit. */
   dispose(): void {
     this.disposed = true;
+    this.pairing?.abort();
     for (const [, rt] of this.runtimes) {
       if (rt.reconnectTimer !== undefined) {
         clearTimeout(rt.reconnectTimer);

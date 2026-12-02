@@ -142,11 +142,17 @@ export function requestTarget(method: string, path: string, access: Access): Req
     };
   }
 
-  // Access API & paired devices
+  // Access API, paired devices and the hub's remote publishing
   if (path === '/api/access/capabilities') {
     return { tags: [], operation: shell, isBootstrapRead: isRead };
   }
-  if (path === '/api/access' || path.startsWith('/api/access/') || path === '/api/devices' || path.startsWith('/api/devices/')) {
+  if (
+    path === '/api/access' ||
+    path.startsWith('/api/access/') ||
+    path === '/api/devices' ||
+    path.startsWith('/api/devices/') ||
+    path === '/api/remote'
+  ) {
     return { tags: [], operation: 'access', isBootstrapRead: false };
   }
 

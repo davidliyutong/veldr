@@ -5,6 +5,10 @@
 //      monotonic integer version for optimistic concurrency, timestamps.
 //   2. whiteboard_workspaces — many-to-many binding between a whiteboard and
 //      (machine, workspace) pairs so one board can belong to multiple workspaces.
+//
+// updated_at is the last change of anything stored for a board (its scene,
+// title or bindings): the list's order. Only a scene save moves version, so a
+// rename or a binding never makes an open pane's next save a conflict.
 import { randomBytes } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import { Fail } from '#kernel/fail.ts';
@@ -19,6 +23,7 @@ import {
   type CreateBoardInput,
   type CreateBoardResult,
   type DeleteBoardResult,
+  type RenameBoardResult,
   type SaveBoardInput,
   type SaveBoardResult,
   type WhiteboardData,
@@ -375,6 +380,32 @@ export class WhiteboardStore {
     });
   }
 
+  rename(id: string, rawTitle: string, nowMs = Date.now()): RenameBoardResult {
+    const title = sanitizeTitle(rawTitle);
+    return this.#use((db, writable) => {
+      if (!writable) return { ok: false, reason: 'read_only' };
+      return db.update(() => {
+        const row = db.get<BoardMetaRow>('SELECT id, title, version, bytes, created_at, updated_at FROM whiteboards WHERE id = ?', id);
+        if (!row) return { ok: false, reason: 'not_found' } satisfies RenameBoardResult;
+        const changed = row.title !== title;
+        if (changed) db.run('UPDATE whiteboards SET title = ?, updated_at = ? WHERE id = ?', title, nowMs, id);
+        return {
+          ok: true,
+          changed,
+          board: {
+            id,
+            title,
+            version: Number(row.version),
+            bytes: Number(row.bytes),
+            createdAt: Number(row.created_at),
+            updatedAt: changed ? nowMs : Number(row.updated_at),
+            workspaces: this.#workspacesByBoard(db, [id]).get(id) ?? [],
+          },
+        } satisfies RenameBoardResult;
+      });
+    });
+  }
+
   delete(id: string): DeleteBoardResult {
     return this.#use((db, writable) => {
       if (!writable) return { ok: false, reason: 'read_only' };
@@ -510,6 +541,19 @@ export class MemoryWhiteboardStore implements WhiteboardPersistence {
     row.workspaces = normalizeWorkspaces(workspaces);
     row.updatedAt = nowMs;
     return { ok: true, id, version: row.version, workspaces: row.workspaces.map((w) => ({ ...w })), updatedAt: nowMs };
+  }
+
+  async rename(id: string, rawTitle: string, nowMs = Date.now()): Promise<RenameBoardResult> {
+    if (this.#readOnly) return { ok: false, reason: 'read_only' };
+    const row = this.#rows.get(id);
+    if (!row) return { ok: false, reason: 'not_found' };
+    const title = sanitizeTitle(rawTitle);
+    const changed = row.title !== title;
+    if (changed) {
+      row.title = title;
+      row.updatedAt = nowMs;
+    }
+    return { ok: true, changed, board: this.#summary(row) };
   }
 
   async delete(id: string): Promise<DeleteBoardResult> {

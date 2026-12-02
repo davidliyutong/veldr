@@ -3,10 +3,15 @@
 // remote loopback listeners).
 import type {
   HubListSnapshot,
+  HubPairProgress,
   HubStatusEvent,
+  PairOfferArgs,
+  PairOfferResult,
   PairSshArgs,
   PairSshResult,
   ProfileSyncResult,
+  WebAppIconList,
+  WebAppIconUpdate,
   RemoteForwardListResult,
   RemoteForwardOpenArgs,
   RemoteForwardResult,
@@ -25,6 +30,10 @@ export interface ProfilesPort {
   deletePartition(profileId: string): Promise<boolean>;
   /** Refreshes the main process's profile partition whitelist from the built-in Hub /api/web-apps. */
   syncProfiles(): Promise<ProfileSyncResult>;
+  /** Every Web App's icon detected by the main process (apps whose icon is `auto`). */
+  appIcons(): Promise<WebAppIconList>;
+  /** Subscribes to a Web App's detected icon changing. */
+  onAppIcon(fn: (update: WebAppIconUpdate) => void): () => void;
 }
 
 /** Paired remote Hubs management and window hub switching (desktop main window). */
@@ -33,6 +42,12 @@ export interface HubsPort {
   readonly available: boolean;
   list(): Promise<HubListSnapshot>;
   pairSsh(args: PairSshArgs): Promise<PairSshResult>;
+  /** Pairs by a one-time code (an offer's link or QR text, or a bare code);
+   * resolves once the administrator decided or the pairing failed. */
+  pairOffer(args: PairOfferArgs): Promise<PairOfferResult>;
+  /** Cancels the pairing by code under way; false when none is. */
+  cancelPair(): Promise<boolean>;
+  onPairProgress(fn: (p: HubPairProgress) => void): () => void;
   remove(hubId: string): Promise<boolean>;
   switchWindowHub(hubId: string): Promise<boolean>;
   reconnect(hubId: string): Promise<boolean>;

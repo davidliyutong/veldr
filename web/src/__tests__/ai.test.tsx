@@ -298,6 +298,9 @@ describe('CommitButton', () => {
     await flush();
     expect(apply).toHaveBeenCalledWith('feat: add ai helper');
     expect(host.querySelector('.ai-commit-banner.is-info')).toBeTruthy();
+    // The tooltip names the provider and model that wrote it; the label stays the action.
+    expect(btn.title).toBe(`${t('ai.commit.generate')}\n${t('ai.generatedBy', { source: 'openai · gpt-4.1-mini' })}`);
+    expect(btn.getAttribute('aria-label')).toBe(t('ai.commit.generate'));
   });
 
   // A subscription's agent at its usage limit: the assistant's text for the

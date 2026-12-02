@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildRegistry, hubModules, fillReference, registryInput, translationKeys, updateRegistry } from './registry.ts';
+import { REMOTE } from './remote.ts';
 import { bool, defineModule, enumOf, Settings } from './settings/index.ts';
 import { UI } from './ui/index.ts';
 
@@ -38,7 +39,8 @@ describe('hub modules', () => {
       extra,
     ]);
     expect(modules[0]).toBe(UI);
-    expect(modules.slice(2)).toEqual([files, extra.settings]);
+    // The hub's remote publishing comes last.
+    expect(modules.slice(2)).toEqual([files, extra.settings, REMOTE]);
     const s = new Settings('', { modules });
     expect(s.lookup('plugins.machines.enabled')).toBeUndefined();
     expect(s.lookup('plugins.vscode.enabled')).toMatchObject({ default: false, order: 10 });
