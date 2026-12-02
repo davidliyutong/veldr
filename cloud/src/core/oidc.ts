@@ -20,6 +20,7 @@ import {
   type InternalJwtPayload,
 } from './crypto';
 import { getSettings, oidcReady } from './settings';
+import { assertSafeOutboundUrl } from './urlGuard';
 import { getUserById, normalizeEmail, toPublicUser, uniqueUsername } from './users';
 
 export const OIDC_STATE_TTL_SEC = 600;
@@ -131,11 +132,32 @@ export function formatClearOidcStateCookie(secure: boolean): string {
   return formatOidcStateCookie('', 0, secure);
 }
 
-export async function discoverOidc(issuer: string, fetchImpl: FetchLike, now: number, fresh = false): Promise<OidcDiscoveryDocument> {
-  const normalizedIssuer = issuer.replace(/\/+$/, '');
+export async function discoverOidc(
+  issuer: string,
+  fetchImpl: FetchLike,
+  now: number,
+  fresh = false,
+  options?: { allowLoopbackHttp?: boolean },
+): Promise<OidcDiscoveryDocument> {
+  const allowLoopbackHttp = Boolean(options?.allowLoopbackHttp);
+  assertSafeOutboundUrl(issuer, {
+    allowLoopbackHttp,
+    rejectQueryOrFragment: true,
+    errorCode: 'invalid_oidc_issuer',
+    status: 400,
+    label: 'OIDC issuer',
+  });
+  const normalizedIssuer = issuer.trim().replace(/\/+$/, '');
   const discoveryUrl = `${normalizedIssuer}/.well-known/openid-configuration`;
+  assertSafeOutboundUrl(discoveryUrl, {
+    allowLoopbackHttp,
+    errorCode: 'invalid_oidc_issuer',
+    status: 400,
+    label: 'OIDC discovery URL',
+  });
+  const cacheKey = `${allowLoopbackHttp ? '1' : '0'}:${discoveryUrl}`;
   if (!fresh) {
-    const cached = discoveryCache.get(discoveryUrl);
+    const cached = discoveryCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
       return cached.doc;
     }
@@ -146,6 +168,7 @@ export async function discoverOidc(issuer: string, fetchImpl: FetchLike, now: nu
     res = await fetchImpl(discoveryUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
+      redirect: 'error',
     });
   } catch (err) {
     throw new CloudError(
@@ -166,6 +189,33 @@ export async function discoverOidc(issuer: string, fetchImpl: FetchLike, now: nu
     throw new CloudError(502, 'oidc_issuer_mismatch', 'OIDC discovery issuer does not match configured issuer');
   }
 
+  assertSafeOutboundUrl(doc.authorization_endpoint, {
+    allowLoopbackHttp,
+    errorCode: 'oidc_discovery_invalid',
+    status: 502,
+    label: 'OIDC authorization_endpoint',
+  });
+  assertSafeOutboundUrl(doc.token_endpoint, {
+    allowLoopbackHttp,
+    errorCode: 'oidc_discovery_invalid',
+    status: 502,
+    label: 'OIDC token_endpoint',
+  });
+  assertSafeOutboundUrl(doc.jwks_uri, {
+    allowLoopbackHttp,
+    errorCode: 'oidc_discovery_invalid',
+    status: 502,
+    label: 'OIDC jwks_uri',
+  });
+  if (doc.userinfo_endpoint) {
+    assertSafeOutboundUrl(doc.userinfo_endpoint, {
+      allowLoopbackHttp,
+      errorCode: 'oidc_discovery_invalid',
+      status: 502,
+      label: 'OIDC userinfo_endpoint',
+    });
+  }
+
   const fullDoc: OidcDiscoveryDocument = {
     issuer: doc.issuer,
     authorization_endpoint: doc.authorization_endpoint,
@@ -177,13 +227,26 @@ export async function discoverOidc(issuer: string, fetchImpl: FetchLike, now: nu
       ? { id_token_signing_alg_values_supported: doc.id_token_signing_alg_values_supported }
       : {}),
   };
-  discoveryCache.set(discoveryUrl, { doc: fullDoc, expiresAt: now + DISCOVERY_CACHE_TTL_MS });
+  discoveryCache.set(cacheKey, { doc: fullDoc, expiresAt: now + DISCOVERY_CACHE_TTL_MS });
   return fullDoc;
 }
 
-async function fetchJwks(jwksUri: string, fetchImpl: FetchLike, now: number, forceRefresh = false): Promise<JwksDocument> {
+async function fetchJwks(
+  jwksUri: string,
+  fetchImpl: FetchLike,
+  now: number,
+  forceRefresh = false,
+  allowLoopbackHttp = false,
+): Promise<JwksDocument> {
+  assertSafeOutboundUrl(jwksUri, {
+    allowLoopbackHttp,
+    errorCode: 'oidc_jwks_invalid',
+    status: 502,
+    label: 'OIDC jwks_uri',
+  });
+  const cacheKey = `${allowLoopbackHttp ? '1' : '0'}:${jwksUri}`;
   if (!forceRefresh) {
-    const cached = jwksCache.get(jwksUri);
+    const cached = jwksCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
       return cached.doc;
     }
@@ -191,6 +254,7 @@ async function fetchJwks(jwksUri: string, fetchImpl: FetchLike, now: number, for
   const res = await fetchImpl(jwksUri, {
     method: 'GET',
     headers: { Accept: 'application/json' },
+    redirect: 'error',
   });
   if (!res.ok) {
     throw new CloudError(502, 'oidc_jwks_fetch_failed', `JWKS fetch failed with status ${res.status}`);
@@ -200,7 +264,7 @@ async function fetchJwks(jwksUri: string, fetchImpl: FetchLike, now: number, for
     throw new CloudError(502, 'oidc_jwks_invalid', 'Invalid JWKS response');
   }
   const fullDoc: JwksDocument = { keys: doc.keys };
-  jwksCache.set(jwksUri, { doc: fullDoc, expiresAt: now + JWKS_CACHE_TTL_MS });
+  jwksCache.set(cacheKey, { doc: fullDoc, expiresAt: now + JWKS_CACHE_TTL_MS });
   return fullDoc;
 }
 
@@ -237,6 +301,7 @@ export async function verifyOidcIdToken(input: {
   jwksUri: string;
   fetchImpl: FetchLike;
   now: number;
+  allowLoopbackHttp?: boolean;
 }): Promise<VerifiedIdTokenClaims> {
   const segments = input.idToken.split('.');
   if (segments.length !== 3) {
@@ -279,10 +344,11 @@ export async function verifyOidcIdToken(input: {
         return true;
       });
 
-    let jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, false);
+    const allowLoopbackHttp = Boolean(input.allowLoopbackHttp);
+    let jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, false, allowLoopbackHttp);
     let candidates = pickKeys(jwks);
     if (candidates.length === 0) {
-      jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, true);
+      jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, true, allowLoopbackHttp);
       candidates = pickKeys(jwks);
     }
     if (candidates.length === 0) {
@@ -298,7 +364,7 @@ export async function verifyOidcIdToken(input: {
     }
     if (!verified) {
       // Retry once after refreshing JWKS in case key material rotated under the same kid.
-      jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, true);
+      jwks = await fetchJwks(input.jwksUri, input.fetchImpl, input.now, true, allowLoopbackHttp);
       for (const jwk of pickKeys(jwks)) {
         if (await verifyJwsWithJwk(alg, jwk, signingInput, sigB64)) {
           verified = true;
@@ -350,12 +416,20 @@ async function fetchUserinfo(
   discovery: OidcDiscoveryDocument,
   accessToken: string,
   fetchImpl: FetchLike,
+  allowLoopbackHttp = false,
 ): Promise<Record<string, unknown>> {
   if (!discovery.userinfo_endpoint) return {};
   try {
+    assertSafeOutboundUrl(discovery.userinfo_endpoint, {
+      allowLoopbackHttp,
+      errorCode: 'oidc_discovery_invalid',
+      status: 502,
+      label: 'OIDC userinfo_endpoint',
+    });
     const res = await fetchImpl(discovery.userinfo_endpoint, {
       method: 'GET',
       headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+      redirect: 'error',
     });
     if (!res.ok) return {};
     const parsed = (await res.json()) as unknown;
@@ -380,7 +454,9 @@ export async function startOidcBrowserFlow(
 
   let discovery: OidcDiscoveryDocument;
   try {
-    discovery = await discoverOidc(oidc.issuer, ctx.fetchImpl, ctx.now());
+    discovery = await discoverOidc(oidc.issuer, ctx.fetchImpl, ctx.now(), false, {
+      allowLoopbackHttp: Boolean(ctx.config.allowLoopbackOidc),
+    });
   } catch {
     return { ok: false, errorCode: 'oidc_error' };
   }
@@ -446,7 +522,8 @@ export async function completeOidcBrowserCallback(
       return { ok: false, errorCode: 'not_configured' };
     }
 
-    const discovery = await discoverOidc(oidc.issuer, ctx.fetchImpl, now);
+    const allowLoopbackHttp = Boolean(ctx.config.allowLoopbackOidc);
+    const discovery = await discoverOidc(oidc.issuer, ctx.fetchImpl, now, false, { allowLoopbackHttp });
     const clientSecret = oidc.client_secret ? await decryptSecret(appSecret, oidc.client_secret) : '';
 
     const form = new URLSearchParams({
@@ -467,6 +544,7 @@ export async function completeOidcBrowserCallback(
         Accept: 'application/json',
       },
       body: form.toString(),
+      redirect: 'error',
     });
     const tokenJson = (await tokenRes.json().catch(() => ({}))) as { id_token?: string; access_token?: string };
     if (!tokenRes.ok || !tokenJson.id_token || typeof tokenJson.id_token !== 'string') {
@@ -482,9 +560,10 @@ export async function completeOidcBrowserCallback(
       jwksUri: discovery.jwks_uri,
       fetchImpl: ctx.fetchImpl,
       now,
+      allowLoopbackHttp,
     });
 
-    const rawInfo = tokenJson.access_token ? await fetchUserinfo(discovery, tokenJson.access_token, ctx.fetchImpl) : {};
+    const rawInfo = tokenJson.access_token ? await fetchUserinfo(discovery, tokenJson.access_token, ctx.fetchImpl, allowLoopbackHttp) : {};
     // Only trust userinfo if it belongs to the same subject (OIDC Core 1.0 §5.3.4).
     const info = !rawInfo.sub || rawInfo.sub === idClaims.sub ? rawInfo : {};
 

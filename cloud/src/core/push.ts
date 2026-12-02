@@ -11,6 +11,7 @@ import { base64Decode, base64UrlDecode, base64UrlEncode, concatBytes, randomByte
 import { getDeviceById } from './devices';
 import { getHubById } from './directory';
 import { assertRateLimit, resolveRateLimits } from './rateLimit';
+import { assertSafeOutboundUrl } from './urlGuard';
 
 export const MAX_PUSH_CIPHERTEXT_CHARS = 3800;
 export const PUSH_DEDUP_RETENTION_MS = 24 * 60 * 60_000;
@@ -51,45 +52,13 @@ function mapPushSubscriptionRow(row: PushSubscriptionRow): PushSubscriptionRecor
   };
 }
 
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (h === 'localhost' || h === '::1' || h === '[::1]' || h.endsWith('.localhost') || h.endsWith('.local')) {
-    return true;
-  }
-  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) {
-    return true;
-  }
-  const m172 = /^172\.(\d+)\./.exec(h);
-  if (m172) {
-    const second = Number(m172[1]);
-    if (second >= 16 && second <= 31) return true;
-  }
-  return false;
-}
-
 export function validatePushEndpoint(raw: string, config: CloudConfig): string {
-  if (!raw || raw.length > 2048) {
-    throw new CloudError(400, 'invalid_push_endpoint', 'Invalid Web Push endpoint');
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new CloudError(400, 'invalid_push_endpoint', 'Malformed Web Push endpoint');
-  }
-  if (parsed.username || parsed.password) {
-    throw new CloudError(400, 'invalid_push_endpoint', 'Web Push endpoint must not contain credentials');
-  }
-  if (!config.allowInsecurePushEndpoints) {
-    if (parsed.protocol !== 'https:') {
-      throw new CloudError(400, 'invalid_push_endpoint', 'Web Push endpoint must use https');
-    }
-    if (isPrivateOrLoopbackHost(parsed.hostname)) {
-      throw new CloudError(400, 'invalid_push_endpoint', 'Web Push endpoint must not target private or loopback addresses');
-    }
-  } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new CloudError(400, 'invalid_push_endpoint', 'Web Push endpoint must use http or https');
-  }
+  const parsed = assertSafeOutboundUrl(raw, {
+    allowLoopbackHttp: Boolean(config.allowInsecurePushEndpoints),
+    errorCode: 'invalid_push_endpoint',
+    status: 400,
+    label: 'Web Push endpoint',
+  });
   return parsed.toString();
 }
 
@@ -491,6 +460,17 @@ export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRela
     throw new CloudError(500, 'vapid_not_configured', 'VAPID keys are not configured');
   }
 
+  let safeEndpoint: string;
+  try {
+    safeEndpoint = validatePushEndpoint(sub.endpoint, ctx.config);
+  } catch {
+    await ctx.db.run(`UPDATE push_deliveries SET status = 'failed', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`, [
+      payload.routingId,
+      payload.eventId,
+    ]);
+    return { status: 'failed', retryable: false };
+  }
+
   // Opaque inner envelope carries ONLY version, eventId, and Hub's E2E HPKE ciphertext.
   const opaqueEnvelope = utf8Encode(
     JSON.stringify({
@@ -500,12 +480,12 @@ export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRela
     }),
   );
   const encryptedBody = await encryptWebPushAes128Gcm(opaqueEnvelope, sub.p256dh, sub.auth);
-  const vapidAuth = await buildVapidAuthHeader(ctx.config.vapid, sub.endpoint, now);
+  const vapidAuth = await buildVapidAuthHeader(ctx.config.vapid, safeEndpoint, now);
   const topic = payload.eventId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'evt';
 
   let res: Response;
   try {
-    res = await ctx.fetchImpl(sub.endpoint, {
+    res = await ctx.fetchImpl(safeEndpoint, {
       method: 'POST',
       headers: {
         Authorization: vapidAuth.authorization,
@@ -516,6 +496,7 @@ export async function deliverPushJob(ctx: CloudServiceContext, payload: PushRela
         Topic: topic,
       },
       body: encryptedBody,
+      redirect: 'error',
     });
   } catch {
     await ctx.db.run(`UPDATE push_deliveries SET status = 'failed', attempts = attempts + 1 WHERE routing_id = ? AND event_id = ?`, [

@@ -1,4 +1,6 @@
 wrangler.local.toml
+.dev.vars
+.dev.vars.*
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

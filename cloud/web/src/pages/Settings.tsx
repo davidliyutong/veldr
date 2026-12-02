@@ -218,6 +218,7 @@ function TotpTab() {
   const [starting, setStarting] = useState(false);
   const [disablingOpen, setDisablingOpen] = useState(false);
   const [code, setCode] = useState('');
+  const [disablePassword, setDisablePassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [modalError, setModalError] = useState<unknown>(null);
 
@@ -257,9 +258,12 @@ function TotpTab() {
     setBusy(true);
     setModalError(null);
     try {
-      await api.auth.totpDisable(digitsOnly(code));
+      await api.auth.totpDisable(
+        user.has_password ? { code: digitsOnly(code), current_password: disablePassword } : { code: digitsOnly(code) },
+      );
       setDisablingOpen(false);
       setCode('');
+      setDisablePassword('');
       await refresh();
       toast.success(t('totp.disabledToast'));
     } catch (err) {
@@ -297,6 +301,7 @@ function TotpTab() {
               className="btn btn-danger-outline"
               onClick={() => {
                 setCode('');
+                setDisablePassword('');
                 setModalError(null);
                 setDisablingOpen(true);
               }}
@@ -361,10 +366,26 @@ function TotpTab() {
         open={disablingOpen}
         onClose={() => setDisablingOpen(false)}
         title={t('totp.disableTitle')}
-        description={t('totp.disablePrompt')}
+        description={user.has_password ? t('totp.disablePromptWithPassword') : t('totp.disablePrompt')}
       >
         <form className="form-stack" onSubmit={handleDisable}>
           {modalError != null && <Banner variant="error" title={errMsg(modalError)} />}
+          {user.has_password && (
+            <div className="field">
+              <label htmlFor="totp-disable-password" className="field-label">
+                {t('account.currentPassword')}
+              </label>
+              <PasswordInput
+                id="totp-disable-password"
+                name="current_password"
+                value={disablePassword}
+                onChange={(e) => setDisablePassword(e.target.value)}
+                autoComplete="current-password"
+                autoFocus
+                required
+              />
+            </div>
+          )}
           <div className="field">
             <label htmlFor="totp-disable-code" className="field-label">
               {t('login.mfaCode')}
@@ -378,7 +399,7 @@ function TotpTab() {
               placeholder="000000"
               value={code}
               onChange={(e) => setCode(e.target.value)}
-              autoFocus
+              autoFocus={!user.has_password}
               required
             />
           </div>

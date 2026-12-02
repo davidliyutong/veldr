@@ -237,7 +237,7 @@ describe('Device-code authorization and personal Settings flows', () => {
         return { status: 204 };
       }
       if (method === 'POST' && path === '/api/auth/totp/disable') {
-        expect(body).toEqual({ code: '998877' });
+        expect(body).toEqual({ code: '998877', current_password: 'freshpassword99' });
         totpEnabled = false;
         return { status: 204 };
       }
@@ -293,6 +293,8 @@ describe('Device-code authorization and personal Settings flows', () => {
     const disableBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Disable 2FA')!;
     await click(disableBtn);
     await until(() => mounted!.container.querySelector('#totp-disable-code') !== null);
+    expect(mounted.container.querySelector('#totp-disable-password')).not.toBeNull();
+    await setInputValue(mounted.container.querySelector<HTMLInputElement>('#totp-disable-password')!, 'freshpassword99');
     await setInputValue(mounted.container.querySelector<HTMLInputElement>('#totp-disable-code')!, '998877');
     await submitForm(mounted.container.querySelector<HTMLFormElement>('[role="dialog"] form')!);
     await until(() => mounted!.container.textContent?.includes('Enable 2FA') === true);
@@ -309,5 +311,37 @@ describe('Device-code authorization and personal Settings flows', () => {
     )!;
     await click(confirmAllBtn);
     await until(() => mounted!.container.querySelector('#login-username') !== null);
+  });
+
+  it('allows SSO-only user (has_password=false) to disable TOTP without password input', async () => {
+    let totpEnabled = true;
+    const mock = installFetchMock(({ method, path, body }) => {
+      if (method === 'GET' && path === '/api/info') return { json: BASE_INFO };
+      if (method === 'GET' && path === '/api/auth/me') {
+        return {
+          json: {
+            user: { ...ADMIN_USER, totp_enabled: totpEnabled, has_password: false, oidc_linked: true },
+            mfa_pending: false,
+          },
+        };
+      }
+      if (method === 'POST' && path === '/api/auth/totp/disable') {
+        expect(body).toEqual({ code: '112233' });
+        totpEnabled = false;
+        return { status: 204 };
+      }
+      return { status: 404, json: { error: 'not_found', message: 'not found' } };
+    });
+    restoreFetch = mock.restore;
+
+    mounted = await mountPortal('/settings?tab=security');
+    await until(() => mounted!.container.textContent?.includes('Disable 2FA') === true);
+    const disableBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Disable 2FA')!;
+    await click(disableBtn);
+    await until(() => mounted!.container.querySelector('#totp-disable-code') !== null);
+    expect(mounted.container.querySelector('#totp-disable-password')).toBeNull();
+    await setInputValue(mounted.container.querySelector<HTMLInputElement>('#totp-disable-code')!, '112233');
+    await submitForm(mounted.container.querySelector<HTMLFormElement>('[role="dialog"] form')!);
+    await until(() => mounted!.container.textContent?.includes('Enable 2FA') === true);
   });
 });

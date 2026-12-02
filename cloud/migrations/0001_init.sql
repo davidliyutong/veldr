@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
   totp_secret TEXT,
   totp_enabled INTEGER NOT NULL DEFAULT 0,
+  totp_last_step INTEGER,
   created_at INTEGER NOT NULL,
   last_login_at INTEGER,
   updated_at INTEGER NOT NULL

@@ -34,7 +34,7 @@ export const api = {
       http.post<void>('/api/auth/password', body, { quiet401: true }),
     totpSetup: () => http.post<TotpSetupResponse>('/api/auth/totp/setup'),
     totpEnable: (code: string) => http.post<void>('/api/auth/totp/enable', { code }),
-    totpDisable: (code: string) => http.post<void>('/api/auth/totp/disable', { code }),
+    totpDisable: (body: { code: string; current_password?: string }) => http.post<void>('/api/auth/totp/disable', body, { quiet401: true }),
     sessions: () => http.get<{ sessions: SessionInfo[] }>('/api/auth/sessions'),
     revokeSession: (id: string) => http.del<void>(`/api/auth/sessions/${encodeURIComponent(id)}`),
     revokeAllSessions: () => http.post<{ ok: true; revoked: number }>('/api/auth/sessions/revoke-all'),

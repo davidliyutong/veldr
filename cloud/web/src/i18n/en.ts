@@ -72,6 +72,9 @@ export const en = {
   'err.mfa_required': 'Two-factor verification is required.',
   'err.invalid_credentials': 'Wrong username or password.',
   'err.invalid_code': 'Invalid verification code.',
+  'err.mfa_attempts_exceeded': 'Too many invalid codes. Please sign in again.',
+  'err.csrf_origin_mismatch': 'Cross-origin request rejected.',
+  'err.invalid_oidc_issuer': 'OIDC issuer must be a public HTTPS URL.',
   'err.forbidden': 'You do not have permission to perform this action.',
   'err.account_disabled': 'Your account has been disabled.',
   'err.invalid_secret': 'Invalid bootstrap secret.',
@@ -187,6 +190,7 @@ export const en = {
   'totp.enabledToast': 'Two-factor authentication enabled',
   'totp.disableTitle': 'Disable two-factor authentication',
   'totp.disablePrompt': 'Enter a current 6-digit code from your authenticator app to confirm disabling 2FA.',
+  'totp.disablePromptWithPassword': 'Enter your current password and a 6-digit code from your authenticator app to confirm disabling 2FA.',
   'totp.disabledToast': 'Two-factor authentication disabled',
 
   // Active Sessions

@@ -74,6 +74,7 @@ export function buildWorkerConfig(env: WorkerEnv): CloudConfig {
     allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : undefined,
     vapid: parseVapidConfig(env),
     allowInsecurePushEndpoints: false,
+    allowLoopbackOidc: false,
   };
 }
 

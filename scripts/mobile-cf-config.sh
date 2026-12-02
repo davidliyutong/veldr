@@ -24,6 +24,22 @@ cloud_url="${CLOUD_URL:-${2:-}}"
 worker_name="${WORKER_NAME:-}"
 workers_dev="${WORKERS_DEV:-0}"
 
+assert_single_line() {
+  local name="$1"
+  local val="$2"
+  case "$val" in
+    *$'\n'*|*$'\r'*)
+      echo "Invalid ${name}: must not contain newline or carriage return characters" >&2
+      exit 1
+      ;;
+  esac
+}
+
+assert_single_line MOBILE_DOMAIN "$mobile_domain"
+assert_single_line CLOUD_URL "$cloud_url"
+assert_single_line WORKER_NAME "$worker_name"
+assert_single_line WORKERS_DEV "$workers_dev"
+
 # Trim surrounding whitespace
 mobile_domain="$(printf '%s' "$mobile_domain" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
 cloud_url="$(printf '%s' "$cloud_url" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"

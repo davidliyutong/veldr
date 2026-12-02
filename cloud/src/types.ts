@@ -33,6 +33,7 @@ export interface UserRow {
   status: UserStatus;
   totp_secret: string | null;
   totp_enabled: number;
+  totp_last_step: number | null;
   created_at: number;
   last_login_at: number | null;
   updated_at: number;
@@ -226,6 +227,7 @@ export interface RateLimitPolicy {
   setupPerCaller: { limit: number; windowMs: number };
   loginPerCaller: { limit: number; windowMs: number };
   loginPerIdentity: { limit: number; windowMs: number };
+  totpManagePerUser: { limit: number; windowMs: number };
   deviceCodeStartPerCaller: { limit: number; windowMs: number };
   deviceCodePollPerCode: { limit: number; windowMs: number };
   ticketIssuePerAccount: { limit: number; windowMs: number };
@@ -268,6 +270,8 @@ export interface CloudConfig {
   vapid?: VapidConfig;
   /** Allow http:// push endpoints (only for local mock tests; false in production). */
   allowInsecurePushEndpoints?: boolean;
+  /** Allow loopback http:// OIDC endpoints (127.0.0.1/localhost/[::1]; local dev/tests only, false in production). */
+  allowLoopbackOidc?: boolean;
   /** TTL overrides (upper bounds are still enforced for security-critical limits). */
   deviceCodeTtlMs?: number;
   deviceCodePollIntervalMs?: number;

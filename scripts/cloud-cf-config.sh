@@ -15,8 +15,36 @@ cd "$(dirname "$0")/../cloud"
 
 : "${CF_D1_ID:?CF_D1_ID is required (the D1 database id)}"
 
+assert_single_line() {
+  local name="$1"
+  local val="$2"
+  case "$val" in
+    *$'\n'*|*$'\r'*)
+      echo "Invalid ${name}: must not contain newline or carriage return characters" >&2
+      exit 1
+      ;;
+  esac
+}
+
+assert_single_line CF_D1_ID "$CF_D1_ID"
+assert_single_line CF_DOMAIN "${CF_DOMAIN:-}"
+assert_single_line PUBLIC_URL "${PUBLIC_URL:-}"
+assert_single_line COOKIE_DOMAIN "${COOKIE_DOMAIN:-}"
+assert_single_line CORS_ALLOWED_ORIGINS "${CORS_ALLOWED_ORIGINS:-}"
+assert_single_line TURN_URLS "${TURN_URLS:-}"
+assert_single_line TURN_HMAC_ALG "${TURN_HMAC_ALG:-}"
+assert_single_line VAPID_SUBJECT "${VAPID_SUBJECT:-}"
+assert_single_line CF_PUSH_QUEUE "${CF_PUSH_QUEUE:-}"
+assert_single_line CF_PREVIEW_D1_ID "${CF_PREVIEW_D1_ID:-}"
+
 toml_escape() {
   local s="$1"
+  case "$s" in
+    *$'\n'*|*$'\r'*)
+      echo "Invalid TOML value: must not contain newline or carriage return characters" >&2
+      exit 1
+      ;;
+  esac
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
   printf '%s' "$s"

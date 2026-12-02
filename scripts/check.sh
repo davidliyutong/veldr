@@ -222,9 +222,9 @@ for (const file of templates) {
 if (bad) process.exit(1);
 EOF
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  tracked_local=$(git ls-files '*wrangler.local.toml' '*wrangler.local.jsonc' 2>/dev/null || true)
+  tracked_local=$(git ls-files '*wrangler.local.toml' '*wrangler.local.jsonc' '*.dev.vars*' 2>/dev/null || true)
   if [[ -n "$tracked_local" ]]; then
-    echo "git tracks local Wrangler config file(s) (remove from index; must stay git-ignored):"
+    echo "git tracks local Wrangler config or secret file(s) (remove from index; must stay git-ignored):"
     echo "$tracked_local"
     fail=1
   fi
