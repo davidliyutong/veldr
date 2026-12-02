@@ -867,14 +867,16 @@ describe('Settings › Remote Access', () => {
     expect(pairPolls()).toBe(2);
     expect(dialog('[data-testid="cloud-pair-claim"]')?.textContent).toContain('iPhone 16');
     expect(dialog('[data-testid="cloud-pair-fingerprint"]')?.textContent).toBe('ABCD 1234 EFGH 5678');
+    expect(dialog('[data-testid="cloud-pair-device-class"]')?.textContent).toBe('Mobile');
+    expect(dialog('[data-testid="cloud-pair-class-mismatch"]')).toBeNull();
 
     const deviceFetchesBefore = hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/devices').length;
 
-    // Approve -> calls confirmCloudPair with user + expectedDevicePubkey, shows success, refreshes devices, stops polling.
+    // Approve -> calls confirmCloudPair with user + deviceClass + expectedDevicePubkey, shows success, refreshes devices, stops polling.
     await act(async () => dialog('[data-action="approve"]')!.click());
     await flush();
     const confirmCall = hub.calls.find((c) => c.method === 'POST' && c.url === '/api/remote/cloud/pair/ps-cloud-1/confirm');
-    expect(confirmCall?.body).toEqual({ user: 'alice', expectedDevicePubkey: devicePubkey });
+    expect(confirmCall?.body).toEqual({ user: 'alice', deviceClass: 'mobile', expectedDevicePubkey: devicePubkey });
     expect(dialog('[data-testid="cloud-pair-result"]')?.getAttribute('data-state')).toBe('confirmed');
     expect(dialog('[data-testid="cloud-pair-result"]')?.textContent).toContain('iPhone 16 is paired as alice.');
     expect(hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/devices').length).toBeGreaterThan(deviceFetchesBefore);
@@ -940,6 +942,62 @@ describe('Settings › Remote Access', () => {
       await vi.advanceTimersByTimeAsync(6000);
     });
     expect(hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/remote/cloud/pair/ps-cloud-1').length).toBe(pollsBeforeClose);
+  });
+
+  it('warns and disables approval when a Cloud QR claim mismatches the expected device class', async () => {
+    vi.useFakeTimers();
+    const hub = fakeHub();
+    hub.status.cloud = {
+      url: 'https://cloud.example.com',
+      locked: false,
+      publish: true,
+      signedIn: true,
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      published: true,
+      connected: true,
+      activeSessions: 0,
+      rtcAvailable: true,
+    };
+
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) await act(async () => Promise.resolve());
+    };
+
+    useAccess.setState({ loaded: true, rev: 1, capabilities: caps(true) });
+    await act(async () => root.render(createElement(RemotePage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+
+    await act(async () => tab('pairing').click());
+    await flush();
+    await act(async () => q<HTMLButtonElement>('[data-action="pair"]')!.click());
+    await flush();
+    await act(async () => dialog('[role="radio"][data-value="mobile"]')!.click());
+    await flush();
+    await act(async () => dialog('[data-action="issue"]')!.click());
+    await flush();
+
+    // Malicious client claims the mobile Cloud QR session as a desktop device.
+    hub.cloudPairs['ps-cloud-1'] = {
+      sessionId: 'ps-cloud-1',
+      status: 'claimed',
+      deviceName: 'Spoofed Laptop',
+      fingerprint: 'DEAD BEEF 1234 5678',
+      devicePubkey: '88'.repeat(32),
+      deviceClass: 'desktop',
+      expiresAt: Date.now() + 250_000,
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+
+    expect(dialog('[data-testid="cloud-pair-device-class"]')?.textContent).toBe('Desktop');
+    expect(dialog('[data-testid="cloud-pair-class-mismatch"]')?.textContent).toContain('Desktop');
+    expect(dialog('[data-testid="cloud-pair-class-mismatch"]')?.textContent).toContain('Mobile');
+    const approveBtn = dialog('[data-action="approve"]') as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(true);
+    await act(async () => approveBtn.click());
+    await flush();
+    expect(hub.calls.some((c) => c.url.endsWith('/confirm'))).toBe(false);
   });
 });
 

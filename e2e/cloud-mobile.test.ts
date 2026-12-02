@@ -9,7 +9,7 @@
 
 import { afterAll, describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -766,6 +766,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       session: { id: string; status: string; confirmedDeviceId: string | null };
     }>(composed, 'POST', `/api/remote/cloud/pair/${encodeURIComponent(pairSessionId)}/confirm`, {
       user: 'owner',
+      deviceClass: 'mobile',
       expectedDevicePubkey: claimed.deviceKeys.noisePublicKeyB64Url,
     });
     expect(confirmPairRes.status).toBe(200);
@@ -974,6 +975,11 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       'Hub active WebRTC + hublink sessions dropped to 0 after Cloud revocation',
     );
     expect(hubAuditRecords.some((rec) => rec.event === 'hublink.session_close' && rec.transport === 'rtc')).toBe(true);
+    // Cloud device revocation also propagates to Hub's local PairedDevices and cleans hub-cloud.json.
+    expect(composed.devices.findByPubkey(claimed.deviceKeys.noisePublicKeyRaw)).toBeUndefined();
+    expect(composed.devices.isRevoked(claimed.deviceKeys.noisePublicKeyRaw)).toBe(true);
+    expect(hubAuditRecords.some((rec) => rec.event === 'device.revoke' && rec.via === 'cloud_revocation')).toBe(true);
+    expect(readFileSync(cloudCredsFile, 'utf8')).not.toContain(pairingRecord.deviceId);
 
     // Subsequent signaling ticket issuance fails (`403 device_revoked`).
     let ticketErr: unknown;

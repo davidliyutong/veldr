@@ -38,6 +38,7 @@ import {
   type CloudFetch,
   type CloudRtcHelper,
   type CloudWebSocketLike,
+  type CloudWebSocketOptions,
 } from './cloud.ts';
 import { cloudSignalingWsUrl, cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints } from './remote-types.ts';
@@ -66,6 +67,7 @@ async function waitUntil(pred: () => boolean, timeoutMs = 2_000, label = 'condit
 /** Deterministic in-memory mock WebSocket for signaling tests. */
 class FakeWebSocket implements CloudWebSocketLike {
   readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
   readyState = 0; // CONNECTING
   readonly sent: Array<Record<string, unknown>> = [];
   onopen: (() => void) | null = null;
@@ -73,8 +75,9 @@ class FakeWebSocket implements CloudWebSocketLike {
   onerror: ((ev: unknown) => void) | null = null;
   onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, options?: CloudWebSocketOptions) {
     this.url = url;
+    this.headers = { ...(options?.headers ?? {}) };
   }
 
   open(): void {
@@ -277,8 +280,8 @@ function makeHarness(
       access.notify('remote');
     },
     fetch: opts.fetch ?? (async () => new Response('{}', { status: 404 })),
-    createWebSocket: (url) => {
-      const ws = new FakeWebSocket(url);
+    createWebSocket: (url, options) => {
+      const ws = new FakeWebSocket(url, options);
       sockets.push(ws);
       return ws;
     },
@@ -591,9 +594,16 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
 
     // Seed stored credentials for loopback Cloud URL (tests includeLoopback: true too!).
     const mobileKp = generateX25519KeyPair();
+    const mobile2Kp = generateX25519KeyPair();
     const pairedMobile = h.devices.register({
       pubkey: mobileKp.publicKey,
       name: 'iPhone',
+      user: 'owner',
+      deviceClass: 'mobile',
+    });
+    const pairedMobile2 = h.devices.register({
+      pubkey: mobile2Kp.publicKey,
+      name: 'iPad',
       user: 'owner',
       deviceClass: 'mobile',
     });
@@ -602,7 +612,10 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
       token: 'hub_tok_1',
       user: { id: 'u1', username: 'owner', email: null, displayName: null },
       savedAt: Date.now(),
-      cloudDevices: { [pairedMobile.pubkey]: 'dev_cloud_mobile_1' },
+      cloudDevices: {
+        [pairedMobile.pubkey]: 'dev_cloud_mobile_1',
+        [pairedMobile2.pubkey]: 'dev_cloud_mobile_2',
+      },
     });
 
     // Reload via fresh harness or reconcile with seeded file:
@@ -646,6 +659,12 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
       user: 'owner',
       deviceClass: 'mobile',
     });
+    const paired2OnH2 = h2.devices.register({
+      pubkey: mobile2Kp.publicKey,
+      name: 'iPad',
+      user: 'owner',
+      deviceClass: 'mobile',
+    });
 
     await h2.cloud.reconcile({
       url: 'http://127.0.0.1:8787',
@@ -670,10 +689,12 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     });
     expect(Buffer.from((putCall!.body as { hubPubkey: string }).hubPubkey, 'base64url').byteLength).toBe(32);
 
-    // Signaling WebSocket opened with ws:// for loopback URL and ticket query param.
+    // Signaling WebSocket opened with ws:// for loopback URL and X-Signaling-Ticket header (no ticket in query string).
     expect(h2.sockets.length).toBe(1);
     const ws = h2.sockets[0]!;
-    expect(ws.url).toBe(`ws://127.0.0.1:8787/v1/signal/${h2.identity.hubId}?ticket=secret-ticket-1`);
+    expect(ws.url).toBe(`ws://127.0.0.1:8787/v1/signal/${h2.identity.hubId}`);
+    expect(ws.url).not.toContain('ticket=');
+    expect(ws.headers).toEqual({ 'X-Signaling-Ticket': 'secret-ticket-1' });
     ws.open();
     ws.deliver({
       type: 'welcome',
@@ -797,14 +818,124 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     const ws2 = h2.sockets[1]!;
     ws2.open();
 
-    // Cloud `revoked` signaling event immediately closes matching RTC session!
+    // Cloud `revoked` signaling event immediately closes matching RTC session, revokes local PairedDevices,
+    // cleans hub-cloud.json, and does NOT echo a redundant Cloud HTTP revoke!
     ws2.deliver({ type: 'revoked', deviceId: 'dev_cloud_mobile_1', reason: 'device_revoked' });
     expect(rtcSess.isClosed()).toBe(true);
     expect(h2.cloud.status().activeSessions).toBe(0);
+    expect(h2.devices.get(pairedOnH2.id)).toBeUndefined();
+    expect(h2.devices.isRevoked(mobileKp.publicKey)).toBe(true);
+    expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[pairedOnH2.pubkey]).toBeUndefined();
+    expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[paired2OnH2.pubkey]).toBe('dev_cloud_mobile_2');
+    expect(httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_1/revoke'))).toBe(false);
 
     // Local PairedDevices revoke fires best-effort POST /v1/devices/:cloudId/revoke.
-    h2.devices.revoke(pairedOnH2.id);
-    await waitUntil(() => httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_1/revoke')), 2_000, 'cloud revoke notify');
+    h2.devices.revoke(paired2OnH2.id);
+    await waitUntil(() => httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_2/revoke')), 2_000, 'cloud revoke notify');
+    expect(httpCalls.some((c) => c.url.endsWith('/v1/devices/dev_cloud_mobile_1/revoke'))).toBe(false);
+  });
+
+  test('Cloud device_revoked signaling revokes local PairedDevices, kicks direct sessions, and never echoes Cloud HTTP revoke', async () => {
+    const dir = tempDir();
+    const credFile = join(dir, 'hub-cloud.json');
+    const phoneKp = generateX25519KeyPair();
+    const revokeHttpCalls: string[] = [];
+
+    const seed = new PairedDevices();
+    const seededDev = seed.register({
+      pubkey: phoneKp.publicKey,
+      name: 'Lost Phone',
+      user: 'owner',
+      deviceClass: 'mobile',
+    });
+    saveCloudCredentials(credFile, {
+      url: 'https://cloud.example.com',
+      token: 'tok_rev',
+      user: { id: 'u1', username: 'owner', email: null, displayName: null },
+      savedAt: Date.now(),
+      cloudDevices: { [seededDev.pubkey]: 'dev_cloud_lost_1' },
+    });
+
+    const h = makeHarness({
+      credentialsFile: credFile,
+      fetch: async (input, init) => {
+        if (input.includes('/v1/hubs/') && init?.method === 'PUT') {
+          return jsonRes({ hub: { hubId: h.identity.hubId, published: true } });
+        }
+        if (input.endsWith('/v1/signal/tickets')) {
+          return jsonRes(
+            {
+              ticketId: 'tkt_rev',
+              ticket: 'rev-ticket-1',
+              hubId: h.identity.hubId,
+              role: 'hub',
+              expiresAt: Date.now() + 60_000,
+            },
+            201,
+          );
+        }
+        if (input.includes('/v1/devices/') && input.endsWith('/revoke')) {
+          revokeHttpCalls.push(input);
+          return jsonRes({ ok: true });
+        }
+        return jsonRes({ ok: true });
+      },
+    });
+    const localDev = h.devices.register({
+      pubkey: phoneKp.publicKey,
+      name: 'Lost Phone',
+      user: 'owner',
+      deviceClass: 'mobile',
+    });
+
+    // Also attach an active direct (non-RTC) Hublink session simulating a direct WSS connection.
+    const directPair = createMemoryTransportPair();
+    void h.hublink.acceptTransport(directPair.server, { remote: 'wss:203.0.113.10' });
+    const directClient = await openClientSession(directPair.client, {
+      hello: {
+        proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+        api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+        caps: [],
+        build: 'mobile-wss',
+      },
+      staticKeyPair: phoneKp,
+      serverStaticPubKey: h.identity.staticKeyPair.publicKey,
+    });
+    cleanups.push(() => directClient.close());
+    expect(h.hublink.onlineDeviceIds()).toEqual([localDev.id]);
+
+    await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: true, locked: false, endpoints: {} });
+    expect(h.sockets).toHaveLength(1);
+    const ws = h.sockets[0]!;
+    expect(ws.url).toBe(`wss://cloud.example.com/v1/signal/${h.identity.hubId}`);
+    expect(ws.headers).toEqual({ 'X-Signaling-Ticket': 'rev-ticket-1' });
+    ws.open();
+
+    // Non-device_revoked reason (e.g. lease_revoked) does not wipe local PairedDevices.
+    ws.deliver({ type: 'revoked', deviceId: 'dev_cloud_lost_1', reason: 'lease_revoked' });
+    expect(h.devices.get(localDev.id)).toBeDefined();
+
+    // Cloud Portal device_revoked immediately revokes local PairedDevices, kicks direct WSS session,
+    // removes cloudDevices mapping from hub-cloud.json, and does NOT echo HTTP revoke back to Cloud.
+    ws.deliver({ type: 'revoked', deviceId: 'dev_cloud_lost_1', reason: 'device_revoked' });
+    expect(h.devices.get(localDev.id)).toBeUndefined();
+    expect(h.devices.findByPubkey(phoneKp.publicKey)).toBeUndefined();
+    expect(h.devices.isRevoked(phoneKp.publicKey)).toBe(true);
+    expect(h.hublink.onlineDeviceIds()).toEqual([]);
+    expect(loadCloudCredentials(credFile)?.cloudDevices).toBeUndefined();
+    expect(
+      h.records.some(
+        (r) =>
+          r.event === 'device.revoke' &&
+          r.device === localDev.id &&
+          r.cloud_device_id === 'dev_cloud_lost_1' &&
+          r.via === 'cloud_revocation',
+      ),
+    ).toBe(true);
+
+    // Give any accidental async HTTP revoke call a chance to fire and confirm none did.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(revokeHttpCalls).toEqual([]);
   });
 });
 
@@ -1030,5 +1161,138 @@ describe('Cloud QR pairing lifecycle', () => {
     });
     // Persisted mapping remembers cloud device id for future Hub->Cloud revocation.
     expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[confirmed.device.pubkey]).toBe('dev_cloud_42');
+  });
+
+  test('prevents Cloud QR deviceClass privilege escalation (409 conflict) and ignores untrusted claimedDeviceClass overrides', async () => {
+    const dir = tempDir();
+    const credFile = join(dir, 'hub-cloud.json');
+    saveCloudCredentials(credFile, {
+      url: 'https://cloud.example.com',
+      token: 'tok_esc',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+    });
+
+    const attackerKp = generateX25519KeyPair();
+    const attackerPubB64 = Buffer.from(attackerKp.publicKey).toString('base64url');
+    let claimedClass: 'mobile' | 'desktop' | null = 'desktop';
+    let confirmCalls = 0;
+
+    const makeFetch =
+      (hubId: string): CloudFetch =>
+      async (input, init) => {
+        if (input.includes('/v1/hubs/') && init?.method === 'PUT') {
+          return jsonRes({ hub: { hubId, published: false } });
+        }
+        if (input.endsWith('/v1/pairing/sessions') && init?.method === 'POST') {
+          const expiresAt = Date.now() + 300_000;
+          return jsonRes(
+            {
+              session: { id: 'pair_esc', hubId, status: 'open', expiresAt },
+              credential: 'cred_esc',
+              qrPayload: {
+                v: 1,
+                sessionId: 'pair_esc',
+                hubId,
+                hubPubkey: 'A'.repeat(43),
+                credential: 'cred_esc',
+                challenge: 'chal_esc',
+                expiresAt,
+              },
+            },
+            201,
+          );
+        }
+        if (input.endsWith('/v1/pairing/sessions/pair_esc') && (init?.method ?? 'GET') === 'GET') {
+          return jsonRes({
+            session: {
+              id: 'pair_esc',
+              hubId,
+              status: 'claimed',
+              claimedDeviceId: null,
+              claimedDevicePubkey: attackerPubB64,
+              claimedDeviceClass: claimedClass,
+              claimedDeviceName: 'Evil Client',
+              claimedPopVerified: true,
+              confirmedDeviceId: null,
+              expiresAt: Date.now() + 300_000,
+            },
+          });
+        }
+        if (input.endsWith('/v1/pairing/sessions/pair_esc/confirm') && init?.method === 'POST') {
+          confirmCalls++;
+          return jsonRes({
+            session: {
+              id: 'pair_esc',
+              hubId,
+              status: 'confirmed',
+              claimedDeviceId: null,
+              claimedDevicePubkey: attackerPubB64,
+              claimedDeviceClass: claimedClass,
+              claimedDeviceName: 'Evil Client',
+              claimedPopVerified: true,
+              confirmedDeviceId: 'dev_cloud_esc',
+              expiresAt: Date.now() + 300_000,
+            },
+            pairing: { deviceId: 'dev_cloud_esc' },
+          });
+        }
+        return jsonRes({ error: 'not_found' }, 404);
+      };
+
+    const h = makeHarness({
+      credentialsFile: credFile,
+      fetch: async (input, init) => makeFetch(h.identity.hubId)(input, init),
+    });
+    await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
+
+    // Admin creates a mobile Cloud QR session; malicious client claims it with deviceClass: 'desktop'.
+    await h.cloud.startCloudPair({ user: 'owner', deviceClass: 'mobile' });
+    await expect(
+      h.cloud.confirmCloudPair('pair_esc', { user: 'owner', deviceClass: 'mobile', expectedDevicePubkey: attackerPubB64 }),
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    // Even if opts.deviceClass is omitted or 'desktop', cached session class ('mobile') enforces rejection!
+    await expect(h.cloud.confirmCloudPair('pair_esc', { user: 'owner', expectedDevicePubkey: attackerPubB64 })).rejects.toMatchObject({
+      code: 'conflict',
+      status: 409,
+    });
+    await expect(
+      h.cloud.confirmCloudPair('pair_esc', { user: 'owner', deviceClass: 'desktop', expectedDevicePubkey: attackerPubB64 }),
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    expect(h.devices.list()).toEqual([]);
+    expect(confirmCalls).toBe(0);
+
+    // Without pendingPairs cache (e.g. after Hub restart), expectedClass defaults to opts.deviceClass ?? 'mobile'.
+    const hRestarted = makeHarness({
+      credentialsFile: credFile,
+      fetch: async (input, init) => makeFetch(hRestarted.identity.hubId)(input, init),
+    });
+    await hRestarted.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
+    await expect(hRestarted.cloud.confirmCloudPair('pair_esc', { expectedDevicePubkey: attackerPubB64 })).rejects.toMatchObject({
+      code: 'conflict',
+      status: 409,
+    });
+    expect(hRestarted.devices.list()).toEqual([]);
+    expect(confirmCalls).toBe(0);
+
+    // If admin explicitly confirms with deviceClass: 'desktop' when no cached session exists, desktop matches desktop.
+    const confirmedDesktop = await hRestarted.cloud.confirmCloudPair('pair_esc', {
+      user: 'owner',
+      deviceClass: 'desktop',
+      expectedDevicePubkey: attackerPubB64,
+    });
+    expect(confirmedDesktop.device.deviceClass).toBe('desktop');
+    expect(confirmCalls).toBe(1);
+
+    // When claimedDeviceClass is null/omitted on a mobile session, Hub registers strictly as 'mobile'.
+    claimedClass = null;
+    const confirmedMobile = await h.cloud.confirmCloudPair('pair_esc', {
+      user: 'owner',
+      deviceClass: 'mobile',
+      expectedDevicePubkey: attackerPubB64,
+    });
+    expect(confirmedMobile.device.deviceClass).toBe('mobile');
+    expect(h.devices.list()).toHaveLength(1);
+    expect(h.devices.list()[0]!.deviceClass).toBe('mobile');
   });
 });

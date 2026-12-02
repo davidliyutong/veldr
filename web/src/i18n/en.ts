@@ -1276,6 +1276,8 @@ export const en = {
   'remote.pair.cloud.qr': 'QR code for Cloud pairing',
   'remote.pair.cloud.copyPayload': 'Copy Pairing Payload',
   'remote.pair.cloud.claimed': '{device} scanned the QR code.',
+  'remote.pair.cloud.classMismatch':
+    'This device claimed to be {claimed}, which does not match the {expected} pairing session. Cancel and start a new pairing session if needed.',
   'remote.pair.cloud.unknownDevice': 'Mobile device',
   'remote.pair.cloud.result.expired': 'The Cloud pairing session expired.',
   'remote.pair.cloud.result.cancelled': 'The Cloud pairing session was cancelled.',

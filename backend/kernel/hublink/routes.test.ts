@@ -44,7 +44,7 @@ const HOST = `${SLUG}.localhost`;
 const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-function makeRig(opts: { withPublisher?: boolean } = {}) {
+function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' | 'desktop' } = {}) {
   const dir = tempDir();
   const records: Array<Record<string, unknown>> = [];
   const audit = auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>));
@@ -151,7 +151,7 @@ function makeRig(opts: { withPublisher?: boolean } = {}) {
                     status: 'claimed',
                     claimedDeviceId: null,
                     claimedDevicePubkey: phonePubB64,
-                    claimedDeviceClass: 'mobile',
+                    claimedDeviceClass: opts.claimedDeviceClass ?? 'mobile',
                     claimedDeviceName: 'Test Phone',
                     claimedPopVerified: true,
                     confirmedDeviceId: null,
@@ -167,7 +167,7 @@ function makeRig(opts: { withPublisher?: boolean } = {}) {
                     status: 'confirmed',
                     claimedDeviceId: null,
                     claimedDevicePubkey: phonePubB64,
-                    claimedDeviceClass: 'mobile',
+                    claimedDeviceClass: opts.claimedDeviceClass ?? 'mobile',
                     claimedDeviceName: 'Test Phone',
                     claimedPopVerified: true,
                     confirmedDeviceId: 'dev_cloud_r1',
@@ -301,9 +301,18 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
       devicePubkey: r.phonePubB64,
     });
 
-    // POST /api/remote/cloud/pair/:sid/confirm registers local device & returns { device, session }.
+    // POST /api/remote/cloud/pair/:sid/confirm validates deviceClass and registers local device & returns { device, session }.
+    const badClassRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', desktopAdmin, {
+      user: 'owner',
+      deviceClass: 'admin',
+      expectedDevicePubkey: r.phonePubB64,
+    });
+    expect(badClassRes.status).toBe(400);
+    expect(((await badClassRes.json()) as { error: string }).error).toBe('invalid');
+
     const confirmRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', desktopAdmin, {
       user: 'owner',
+      deviceClass: 'mobile',
       expectedDevicePubkey: r.phonePubB64,
     });
     expect(confirmRes.status).toBe(200);
@@ -334,5 +343,30 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     expect((await r.call('GET', '/api/remote', desktopAdmin)).status).toBe(404);
     expect((await r.call('POST', '/api/remote/cloud/login', desktopAdmin)).status).toBe(404);
     expect((await r.call('POST', '/api/remote/cloud/pair', desktopAdmin)).status).toBe(404);
+  });
+
+  test('rejects Cloud QR confirmation with 409 conflict when claimedDeviceClass escalates from mobile to desktop', async () => {
+    const r = makeRig({ claimedDeviceClass: 'desktop' });
+    await r.publisher!.start();
+    r.settings.set(RemoteKey.CloudUrl, '', 'https://cloud.example.com');
+    await r.publisher!.reconcile();
+
+    await r.call('POST', '/api/remote/cloud/login', desktopAdmin);
+    for (let i = 0; i < 100 && !r.publisher!.status().cloud.signedIn; i++) {
+      await new Promise((res) => setTimeout(res, 15));
+    }
+    expect(r.publisher!.status().cloud.signedIn).toBe(true);
+
+    const pairRes = await r.call('POST', '/api/remote/cloud/pair', desktopAdmin, { user: 'owner', deviceClass: 'mobile' });
+    expect(pairRes.status).toBe(201);
+
+    const confirmRes = await r.call('POST', '/api/remote/cloud/pair/pair_r1/confirm', desktopAdmin, {
+      user: 'owner',
+      deviceClass: 'mobile',
+      expectedDevicePubkey: r.phonePubB64,
+    });
+    expect(confirmRes.status).toBe(409);
+    expect(((await confirmRes.json()) as { error: string }).error).toBe('conflict');
+    expect(r.devices.list()).toEqual([]);
   });
 });

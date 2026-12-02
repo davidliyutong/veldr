@@ -695,6 +695,7 @@ function CloudPairStep({
     try {
       const res = await confirmCloudPair(created.sessionId, {
         user,
+        deviceClass,
         expectedDevicePubkey: status.devicePubkey,
       });
       if (res.ok) {
@@ -717,6 +718,7 @@ function CloudPairStep({
   );
 
   const claimed = status.status === CloudPairState.Claimed && !lapsed && !confirmed;
+  const classMismatch = claimed && Boolean(status.deviceClass && status.deviceClass !== deviceClass);
   const final = !live;
   let body: ReactNode;
   if (status.status === CloudPairState.Open && !lapsed && !confirmed) {
@@ -740,12 +742,25 @@ function CloudPairStep({
         <p>
           <strong>{t('remote.pair.cloud.claimed', { device: deviceLabel })}</strong>
         </p>
-        <Callout kind="warning">{t('remote.pair.compare')}</Callout>
+        {classMismatch ? (
+          <Callout kind="warning">
+            <span data-testid="cloud-pair-class-mismatch">
+              {t('remote.pair.cloud.classMismatch', {
+                claimed: deviceClassLabel(status.deviceClass!),
+                expected: deviceClassLabel(deviceClass),
+              })}
+            </span>
+          </Callout>
+        ) : (
+          <Callout kind="warning">{t('remote.pair.compare')}</Callout>
+        )}
         <div className="remote-fields">
           <span className="remote-label">{t('remote.pair.fingerprint')}</span>
           <code className="remote-fingerprint" data-testid="cloud-pair-fingerprint">
             {status.fingerprint ?? '—'}
           </code>
+          <span className="remote-label">{t('remote.pair.class')}</span>
+          <span data-testid="cloud-pair-device-class">{deviceClassLabel(status.deviceClass ?? deviceClass)}</span>
           <span className="remote-label">{t('remote.pair.transport')}</span>
           <span>{t('remote.pair.transport.cloud')}</span>
         </div>
@@ -795,7 +810,7 @@ function CloudPairStep({
             <button type="button" disabled={busy} onClick={onClose}>
               {t('dialog.cancel')}
             </button>
-            <button type="button" className="primary" data-action="approve" disabled={busy} onClick={() => void approve()}>
+            <button type="button" className="primary" data-action="approve" disabled={busy || classMismatch} onClick={() => void approve()}>
               {t('remote.pair.approve')}
             </button>
           </>
