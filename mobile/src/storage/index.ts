@@ -3,10 +3,17 @@ export {
   generateMobileDeviceKeyBundle,
   generateScopedPushKey,
   signPairingPopMessage,
+  unwrapDeviceKeyRecord,
+  unwrapScopedPushKeyRecord,
   x25519DeriveWithCryptoKey,
   type HpkePushKeyRecord,
   type MobileDeviceKeyBundle,
   type MobileSigningAlg,
+  type PersistedDeviceKeyRecord,
+  type PersistedPushKeyRecord,
+  type WrappedDeviceKeyPersistence,
+  type WrappedPrivateKey,
+  type WrappedPushKeyPersistence,
 } from './keys.ts';
 
 export {

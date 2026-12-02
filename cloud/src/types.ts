@@ -254,12 +254,18 @@ export interface CloudConfig {
   bootstrapSecret?: string;
   /** Optional canonical public origin (e.g. https://cloud.veldr.app). */
   publicUrl?: string;
-  /** Shared secret used for TURN REST HMAC credentials. */
+  /** Public STUN server URIs (returned alone when no TURN is configured, or merged with TURN). */
+  stunUrls?: string[];
+  /** Shared secret used for TURN REST HMAC credentials (coturn). */
   turnSharedSecret?: string;
-  /** TURN server URIs returned alongside credentials. */
+  /** TURN server URIs returned alongside coturn HMAC credentials. */
   turnUrls: string[];
   /** TURN HMAC hash algorithm: SHA-1 (RFC/coturn default) or SHA-256. */
   turnHmacAlgorithm?: 'SHA-1' | 'SHA-256';
+  /** Optional Cloudflare Realtime TURN key ID (used with cfTurnApiToken). */
+  cfTurnKeyId?: string;
+  /** Optional Cloudflare Realtime TURN API token (secret; used with cfTurnKeyId). */
+  cfTurnApiToken?: string;
   /** Whether Set-Cookie emits the Secure attribute. When undefined, inferred from request/publicUrl scheme. */
   secureCookies?: boolean;
   /** Optional cookie domain override (e.g. veldr.app for same-site sharing). */

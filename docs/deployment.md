@@ -238,13 +238,15 @@ CORS_ALLOWED_ORIGINS=https://mobile.xxx.yy \
 make cloud-cf-init
 ```
 
-To regenerate `cloud/wrangler.local.toml` against an existing D1 database instead of creating a new one, run `CF_D1_ID=<d1-uuid> ... make cloud-cf-config` (`scripts/cloud-cf-config.sh`). Optional environment variables: `TURN_URLS` (comma-separated `turns:`/`turn:` URIs), `TURN_HMAC_ALG` (`SHA-1` default or `SHA-256`), `VAPID_SUBJECT` (`mailto:…`), `CF_PUSH_QUEUE`, `CF_PREVIEW_D1_ID` (separate D1 database for `make cloud-preview`), and `SKIP_PUSH_QUEUE=1`.
+To regenerate `cloud/wrangler.local.toml` against an existing D1 database instead of creating a new one, run `CF_D1_ID=<d1-uuid> ... make cloud-cf-config` (`scripts/cloud-cf-config.sh`). Optional environment variables: `STUN_URLS` (comma-separated `stun:`/`stuns:` URIs or `none`; defaults to `stun:stun.cloudflare.com:3478` in the Worker), `CF_TURN_KEY_ID` (Cloudflare Realtime TURN key ID, paired with secret `CF_TURN_API_TOKEN`), `TURN_URLS` (comma-separated coturn `turns:`/`turn:` URIs), `TURN_HMAC_ALG` (`SHA-1` default or `SHA-256`), `VAPID_SUBJECT` (`mailto:…`), `CF_PUSH_QUEUE`, `CF_PREVIEW_D1_ID` (separate D1 database for `make cloud-preview`), and `SKIP_PUSH_QUEUE=1`.
 
 3. Generate and store Worker secrets (`APP_SECRET`, one-off `BOOTSTRAP_SECRET` printed once, optional `TURN_SHARED_SECRET` via prompt / env / `WITH_TURN=auto`, and optional P-256 `VAPID_PUBLIC_KEY` + `VAPID_PRIVATE_KEY_JWK` via prompt / `WITH_VAPID=1`):
 
 ```bash
 make cloud-cf-secrets
 ```
+
+For NAT traversal behind symmetric NAT, cellular networks, or client-isolated Wi-Fi, configure **Cloudflare Realtime TURN** (Cloudflare Dashboard › Realtime › TURN › Create) by storing `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` with `cd cloud && pnpm exec wrangler secret put CF_TURN_KEY_ID --config wrangler.local.toml` and `... secret put CF_TURN_API_TOKEN`, or configure a self-hosted coturn server via `TURN_URLS` + `TURN_SHARED_SECRET`. When neither TURN option is set, the Worker still returns `STUN_URLS` (`stun:stun.cloudflare.com:3478` by default) for direct NAT hole-punching.
 
 4. Apply D1 migrations and deploy (builds `cloud/web/dist` and deploys API + Durable Object + portal assets + cron):
 

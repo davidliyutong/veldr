@@ -10,6 +10,7 @@ import {
   MAX_LEASE_TTL_MS,
   MobileNoiseError,
   MobileTransportError,
+  buildBrowserIceServers,
   connectBrowserWebRtcTransport,
   connectBrowserWssTransport,
   openMobileNoiseSession,
@@ -453,5 +454,45 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
     expect(revokedReason).toBe('device_revoked');
     expect(closeReason).toBe('device_revoked');
     expect(pc.closed).toBe(true);
+  });
+
+  it('buildBrowserIceServers splits STUN (without empty credentials) from authenticated TURN entries for Safari compatibility', () => {
+    // STUN-only response with empty username/credential must NEVER attach username/credential fields
+    expect(
+      buildBrowserIceServers(undefined, {
+        urls: ['stun:stun.cloudflare.com:3478'],
+        username: '',
+        credential: '',
+      }),
+    ).toEqual([{ urls: ['stun:stun.cloudflare.com:3478'] }]);
+
+    // Mixed STUN + TURN response splits into two RTCIceServer objects
+    expect(
+      buildBrowserIceServers(['stun:stun.cloudflare.com:3478'], {
+        urls: [
+          'stun:stun.cloudflare.com:3478',
+          'turn:turn.cloudflare.com:3478?transport=udp',
+          'turns:turn.cloudflare.com:5349?transport=tcp',
+        ],
+        username: 'u1',
+        credential: 'c1',
+      }),
+    ).toEqual([
+      { urls: ['stun:stun.cloudflare.com:3478'] },
+      {
+        urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:5349?transport=tcp'],
+        username: 'u1',
+        credential: 'c1',
+      },
+    ]);
+
+    // Unauthenticated TURN URIs are omitted rather than crashing Safari RTCPeerConnection
+    expect(
+      buildBrowserIceServers(undefined, {
+        urls: ['stun:stun.cloudflare.com:3478', 'turn:broken.example.test:3478'],
+        username: '',
+        credential: '',
+      }),
+    ).toEqual([{ urls: ['stun:stun.cloudflare.com:3478'] }]);
   });
 });

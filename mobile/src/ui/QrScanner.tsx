@@ -1,7 +1,10 @@
-// Scanning the Hub's pairing QR code with the camera, where the browser has
-// the Shape Detection API's BarcodeDetector; elsewhere the Hubs view offers
-// only pasting the pairing text.
+// Scanning the Hub's pairing QR code with the camera.
+//
+// Uses the native Shape Detection API (`BarcodeDetector`) when available and
+// falls back to pure-JS `jsqr` decoding over an offscreen canvas so camera QR
+// scanning works across iOS/iPadOS Safari, macOS Safari, Firefox, and Chrome.
 import { useEffect, useRef, useState } from 'react';
+import jsQR from 'jsqr';
 import { t } from '../i18n/index.ts';
 
 interface DetectedBarcode {
@@ -12,17 +15,72 @@ interface BarcodeDetectorLike {
   detect(source: HTMLVideoElement): Promise<readonly DetectedBarcode[]>;
 }
 
-type BarcodeDetectorConstructor = new (opts?: { readonly formats?: readonly string[] }) => BarcodeDetectorLike;
+interface BarcodeDetectorConstructor {
+  new (opts?: { readonly formats?: readonly string[] }): BarcodeDetectorLike;
+  getSupportedFormats?: () => Promise<readonly string[]>;
+}
 
-/** How often a video frame is looked at for a QR code. */
-const SCAN_INTERVAL_MS = 250;
+/** How often a video frame is inspected for a QR code. */
+const SCAN_INTERVAL_MS = 200;
+/** Cap offscreen decode canvas dimension so dense pairing QRs stay crisp while decoding fast on mobile. */
+const MAX_SCAN_DIMENSION = 960;
 
 const barcodeDetector = (): BarcodeDetectorConstructor | undefined =>
   (globalThis as { BarcodeDetector?: BarcodeDetectorConstructor }).BarcodeDetector;
 
-/** Whether this browser can scan a QR code with the camera. */
+/** Whether this browser can open the camera to scan a QR code. */
 export function qrScanSupported(): boolean {
-  return typeof barcodeDetector() === 'function' && typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
+  return typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function';
+}
+
+async function createNativeQrDetector(): Promise<BarcodeDetectorLike | null> {
+  const Detector = barcodeDetector();
+  if (typeof Detector !== 'function') return null;
+  try {
+    if (typeof Detector.getSupportedFormats === 'function') {
+      const formats = await Detector.getSupportedFormats();
+      if (!formats.includes('qr_code')) return null;
+    }
+    return new Detector({ formats: ['qr_code'] });
+  } catch {
+    return null;
+  }
+}
+
+async function openCameraStream(): Promise<MediaStream> {
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+      return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+    throw err;
+  }
+}
+
+/** Decodes a QR code from an RGBA image buffer using pure-JS `jsqr` (works on Safari/Firefox without BarcodeDetector). */
+export function decodeQrFromImageData(data: Uint8ClampedArray, width: number, height: number): string | null {
+  if (width <= 0 || height <= 0) return null;
+  const decoded = jsQR(data, width, height, { inversionAttempts: 'attemptBoth' });
+  return decoded?.data ? decoded.data : null;
+}
+
+function decodeQrFromCanvas(video: HTMLVideoElement, canvas: HTMLCanvasElement): string | null {
+  if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return null;
+  const maxSide = Math.max(video.videoWidth, video.videoHeight);
+  const scale = maxSide > MAX_SCAN_DIMENSION ? MAX_SCAN_DIMENSION / maxSide : 1;
+  const width = Math.max(1, Math.round(video.videoWidth * scale));
+  const height = Math.max(1, Math.round(video.videoHeight * scale));
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, width, height);
+  const frame = ctx.getImageData(0, 0, width, height);
+  return decodeQrFromImageData(frame.data, width, height);
 }
 
 export interface QrScannerProps {
@@ -39,7 +97,6 @@ export function QrScanner({ onResult }: QrScannerProps) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const Detector = barcodeDetector();
     let stopped = false;
     let stream: MediaStream | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -47,33 +104,55 @@ export function QrScanner({ onResult }: QrScannerProps) {
       stopped = true;
       if (timer !== undefined) clearTimeout(timer);
       for (const track of stream?.getTracks() ?? []) track.stop();
+      stream = null;
+      const video = videoRef.current;
+      if (video && video.srcObject) {
+        video.srcObject = null;
+      }
     };
 
     void (async () => {
       try {
-        if (!Detector) throw new Error('BarcodeDetector is unavailable');
-        const detector = new Detector({ formats: ['qr_code'] });
-        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+        if (!qrScanSupported()) throw new Error('Camera API is unavailable');
+        const [nativeDetector, mediaStream] = await Promise.all([createNativeQrDetector(), openCameraStream()]);
+        stream = mediaStream;
         const video = videoRef.current;
         if (stopped || !video) {
           stop();
           return;
         }
+        video.muted = true;
+        video.playsInline = true;
         video.srcObject = stream;
         await video.play();
+
+        const canvas = document.createElement('canvas');
         const tick = async () => {
           if (stopped) return;
           try {
-            const hit = (await detector.detect(video)).find((code) => code.rawValue);
-            if (hit && !stopped) {
+            let value: string | null = null;
+            if (nativeDetector) {
+              try {
+                const hit = (await nativeDetector.detect(video)).find((code) => code.rawValue);
+                if (hit?.rawValue) value = hit.rawValue;
+              } catch {
+                // Fall back to canvas decoding below on transient native detector errors.
+              }
+            }
+            if (!value) {
+              value = decodeQrFromCanvas(video, canvas);
+            }
+            if (value && !stopped) {
               stop();
-              resultRef.current(hit.rawValue);
+              resultRef.current(value);
               return;
             }
           } catch {
             // A frame that cannot be read yet; the next one may.
           }
-          timer = setTimeout(() => void tick(), SCAN_INTERVAL_MS);
+          if (!stopped) {
+            timer = setTimeout(() => void tick(), SCAN_INTERVAL_MS);
+          }
         };
         void tick();
       } catch {
@@ -90,7 +169,7 @@ export function QrScanner({ onResult }: QrScannerProps) {
         <div className="error-text">{error}</div>
       ) : (
         <>
-          <video ref={videoRef} className="qr-video" muted playsInline />
+          <video ref={videoRef} className="qr-video" muted playsInline autoPlay />
           <div className="card-subtitle">{t('pair.scanHint')}</div>
         </>
       )}

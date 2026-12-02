@@ -5,7 +5,9 @@
 #   PUBLIC_URL            Canonical origin, e.g. https://cloud.veldr.app (optional)
 #   COOKIE_DOMAIN         Cookie domain for same-site sharing, e.g. veldr.app (optional)
 #   CORS_ALLOWED_ORIGINS  Comma-separated allowed origins, e.g. https://m.veldr.app (optional)
-#   TURN_URLS             Comma-separated TURN URIs (optional)
+#   STUN_URLS             Comma-separated STUN URIs or "none" (optional; Worker defaults to stun:stun.cloudflare.com:3478)
+#   CF_TURN_KEY_ID        Cloudflare Realtime TURN key ID (optional; pair with secret CF_TURN_API_TOKEN)
+#   TURN_URLS             Comma-separated coturn TURN URIs (optional)
 #   TURN_HMAC_ALG         TURN HMAC hash algorithm: SHA-1 or SHA-256 (optional)
 #   VAPID_SUBJECT         VAPID contact URI, e.g. mailto:push@veldr.app (optional)
 #   CF_PUSH_QUEUE         Optional Cloudflare Queue name for async push relay delivery
@@ -31,6 +33,8 @@ assert_single_line CF_DOMAIN "${CF_DOMAIN:-}"
 assert_single_line PUBLIC_URL "${PUBLIC_URL:-}"
 assert_single_line COOKIE_DOMAIN "${COOKIE_DOMAIN:-}"
 assert_single_line CORS_ALLOWED_ORIGINS "${CORS_ALLOWED_ORIGINS:-}"
+assert_single_line STUN_URLS "${STUN_URLS:-}"
+assert_single_line CF_TURN_KEY_ID "${CF_TURN_KEY_ID:-}"
 assert_single_line TURN_URLS "${TURN_URLS:-}"
 assert_single_line TURN_HMAC_ALG "${TURN_HMAC_ALG:-}"
 assert_single_line VAPID_SUBJECT "${VAPID_SUBJECT:-}"
@@ -106,6 +110,12 @@ if [ -n "${COOKIE_DOMAIN:-}" ]; then
 fi
 if [ -n "${CORS_ALLOWED_ORIGINS:-}" ]; then
   vars_lines+=("CORS_ALLOWED_ORIGINS = \"$(toml_escape "$CORS_ALLOWED_ORIGINS")\"")
+fi
+if [ -n "${STUN_URLS:-}" ]; then
+  vars_lines+=("STUN_URLS = \"$(toml_escape "$STUN_URLS")\"")
+fi
+if [ -n "${CF_TURN_KEY_ID:-}" ]; then
+  vars_lines+=("CF_TURN_KEY_ID = \"$(toml_escape "$CF_TURN_KEY_ID")\"")
 fi
 if [ -n "${TURN_URLS:-}" ]; then
   vars_lines+=("TURN_URLS = \"$(toml_escape "$TURN_URLS")\"")

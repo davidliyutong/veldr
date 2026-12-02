@@ -82,8 +82,47 @@ export interface BrowserWebRtcTransport extends Transport {
 
 const DEFAULT_HIGH_WATER = 512 * 1024;
 const DEFAULT_LOW_WATER = 128 * 1024;
-const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 25_000;
 const WS_OPEN = 1;
+
+/**
+ * Builds Safari/Chrome/Firefox-compliant `RTCIceServer` entries from optional
+ * caller STUN URLs and Cloud-issued ICE/TURN credentials:
+ *   - `stun:` / `stuns:` URIs go into a credential-free entry (avoiding Safari
+ *     `InvalidAccessError` on empty username/credential).
+ *   - `turn:` / `turns:` URIs are included only when both `username` and
+ *     `credential` are non-empty strings.
+ */
+export function buildBrowserIceServers(
+  stunUrls: readonly string[] | undefined,
+  turn: { readonly urls: readonly string[]; readonly username: string; readonly credential: string },
+): Array<{ urls: string[]; username?: string; credential?: string }> {
+  const stuns: string[] = [];
+  const turns: string[] = [];
+  const seen = new Set<string>();
+
+  const pushUrl = (raw: string) => {
+    const u = raw.trim();
+    if (!u || seen.has(u)) return;
+    seen.add(u);
+    if (/^stuns?:/i.test(u)) stuns.push(u);
+    else if (/^turns?:/i.test(u)) turns.push(u);
+  };
+
+  for (const u of stunUrls ?? []) pushUrl(u);
+  for (const u of turn.urls) pushUrl(u);
+
+  const out: Array<{ urls: string[]; username?: string; credential?: string }> = [];
+  if (stuns.length > 0) {
+    out.push({ urls: stuns });
+  }
+  const username = turn.username.trim();
+  const credential = turn.credential.trim();
+  if (turns.length > 0 && username && credential) {
+    out.push({ urls: turns, username, credential });
+  }
+  return out;
+}
 
 function randomSessionId(): string {
   const bytes = new Uint8Array(12);
@@ -130,17 +169,7 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
   const connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const renewRatio = Math.max(0.2, Math.min(0.85, opts.leaseRenewRatio ?? 0.6));
 
-  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [];
-  if (opts.stunUrls?.length) {
-    iceServers.push({ urls: [...opts.stunUrls] });
-  }
-  if (ticketRes.turn.urls.length > 0) {
-    iceServers.push({
-      urls: [...ticketRes.turn.urls],
-      username: ticketRes.turn.username,
-      credential: ticketRes.turn.credential,
-    });
-  }
+  const iceServers = buildBrowserIceServers(opts.stunUrls, ticketRes.turn);
 
   const pc = (opts.createPeerConnection ?? defaultPeerConnectionFactory)({ iceServers });
   const ws = (opts.createWebSocket ?? defaultWebSocketFactory)(signalUrl);

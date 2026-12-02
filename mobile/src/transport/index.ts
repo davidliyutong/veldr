@@ -70,6 +70,7 @@ export {
 
 export {
   MAX_LEASE_TTL_MS,
+  buildBrowserIceServers,
   connectBrowserWebRtcTransport,
   type BrowserDataChannelLike,
   type BrowserPeerConnectionLike,

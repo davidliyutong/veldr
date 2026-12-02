@@ -1585,11 +1585,24 @@ export class HubCloudConnector implements HubCloudActions {
     }
     const servers: RtcIceServer[] = [];
     if (this.lastTurn && this.lastTurn.urls.length > 0) {
-      servers.push({
-        urls: [...this.lastTurn.urls],
-        ...(this.lastTurn.username ? { username: this.lastTurn.username } : {}),
-        ...(this.lastTurn.credential ? { credential: this.lastTurn.credential } : {}),
-      });
+      const stunUrls: string[] = [];
+      const turnUrls: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of this.lastTurn.urls) {
+        const u = raw.trim();
+        if (!u || seen.has(u)) continue;
+        seen.add(u);
+        if (/^stuns?:/i.test(u)) stunUrls.push(u);
+        else if (/^turns?:/i.test(u)) turnUrls.push(u);
+      }
+      if (stunUrls.length > 0) {
+        servers.push({ urls: stunUrls });
+      }
+      const username = this.lastTurn.username.trim();
+      const credential = this.lastTurn.credential.trim();
+      if (turnUrls.length > 0 && username && credential) {
+        servers.push({ urls: turnUrls, username, credential });
+      }
     }
     return servers;
   }

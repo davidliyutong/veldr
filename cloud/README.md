@@ -14,7 +14,7 @@ Self-contained Cloudflare Worker (Hono + D1 + Hibernatable Durable Objects + Wor
   - `devices.ts` & `directory.ts` — Account device registry (`desktop` | `mobile`), immediate cascading cloud revocation, and opt-in Hub directory publishing.
   - `pairing.ts` — QR pairing with strict 5-minute TTL, Ed25519 / P-256 Proof-of-Possession verification, and atomic single-winner confirmation.
   - `leases.ts` — Short-lived cloud discovery session authorization leases (hard 5-minute max TTL) with live revocation checks on every renewal.
-  - `signaling.ts` & `signalingProtocol.ts` — Rate-limited one-time signaling tickets, short-lived TURN REST HMAC credentials, and validated SDP/ICE relay routing.
+  - `signaling.ts` & `signalingProtocol.ts` — Rate-limited one-time signaling tickets, short-lived ICE/TURN credentials (Cloudflare Realtime TURN API, coturn REST HMAC, or public STUN fallback), and validated SDP/ICE relay routing.
   - `push.ts` — Zero-knowledge Web Push relay accepting strictly `{ routingId, eventId, ciphertext }` (HPKE ciphertext from Hub; plaintext rejected), `eventId` deduplication, RFC 8291 `aes128gcm` encryption, and RFC 8292 `ES256` VAPID signing.
 - `src/db/retention.ts` — Runtime-agnostic retention sweep (`pruneExpiredRecords`, run by the `*/15 * * * *` Worker cron and local Bun server).
 - `src/do/hubSignaling.ts` — Hibernatable Durable Object (`HubSignalingDO`) maintaining per-Hub online presence, relaying SDP/ICE messages without in-memory state, and kicking revoked devices/accounts immediately (notifying the Hub even when a revoked client's signaling WS has already closed).
@@ -74,6 +74,7 @@ From the repository root (after `make deps` and `pnpm -C cloud exec wrangler log
    ```bash
    make cloud-cf-secrets
    ```
+   For NAT traversal across symmetric NAT / cellular / strict firewalls, configure **Cloudflare Realtime TURN** by creating a TURN app in the Cloudflare Dashboard (Realtime › TURN) and setting `CF_TURN_KEY_ID` + `CF_TURN_API_TOKEN` via `wrangler secret put` (or configure self-hosted coturn via `TURN_URLS` + `TURN_SHARED_SECRET`). Without TURN, the Worker defaults `STUN_URLS` to `stun:stun.cloudflare.com:3478` (set `STUN_URLS=none` to disable).
 3. Apply D1 schema migrations:
    ```bash
    cd cloud && pnpm exec wrangler d1 migrations apply DB --remote --config wrangler.local.toml && cd ..

@@ -12,6 +12,7 @@
     "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" vite.config.ts vite.sw.config.ts vitest.config.ts"
   },
   "dependencies": {
+    "jsqr": "^1.4.0",
     "lucide-react": "^1.78.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

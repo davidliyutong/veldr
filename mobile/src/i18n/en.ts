@@ -12,6 +12,7 @@ export const en = {
   'status.revoked': 'Revoked',
   'status.notPaired':
     'This Hub does not know this phone: pair it again with a code from the Hub (Settings › Remote access › Pair a device).',
+  'status.deviceKeysMissing': 'This phone lost its saved device keys in browser storage: remove this Hub pairing and pair again.',
   'status.hubUnreachable': 'Could not reach the Hub at any of its WSS addresses.',
   'status.transport.rtc': 'WebRTC P2P',
   'status.transport.wss': 'Direct WSS',

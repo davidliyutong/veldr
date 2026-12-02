@@ -19,6 +19,12 @@ export const MAX_TICKET_TTL_MS = 120_000;
 
 export const DEFAULT_TURN_TTL_SECONDS = 300;
 export const MAX_TURN_TTL_SECONDS = 600;
+export const DEFAULT_CLOUDFLARE_STUN_URL = 'stun:stun.cloudflare.com:3478';
+
+const CF_TURN_API_ORIGIN = 'https://rtc.live.cloudflare.com';
+const CF_TURN_KEY_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const ICE_URI_SCHEME_RE = /^(?:stuns?|turns?):/i;
+const MAX_ICE_URLS = 16;
 
 interface TicketRow {
   id: string;
@@ -59,6 +65,28 @@ export interface RedeemedSignalingPeer {
   leaseId: string | null;
 }
 
+function normalizeIceUrls(raw: readonly string[] | undefined): string[] {
+  if (!raw?.length) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const u = typeof item === 'string' ? item.trim() : '';
+    if (!u || !ICE_URI_SCHEME_RE.test(u) || seen.has(u)) continue;
+    seen.add(u);
+    out.push(u);
+    if (out.length >= MAX_ICE_URLS) break;
+  }
+  return out;
+}
+
+function clampTurnTtl(config: CloudConfig, requested?: number): number {
+  const ttl = requested ?? config.turnTtlSeconds ?? DEFAULT_TURN_TTL_SECONDS;
+  if (!Number.isFinite(ttl) || ttl <= 0) {
+    throw new CloudError(400, 'invalid_turn_ttl', 'TURN TTL must be positive');
+  }
+  return Math.max(1, Math.min(Math.floor(ttl), MAX_TURN_TTL_SECONDS));
+}
+
 /**
  * Generates short-lived TURN REST API HMAC credentials (draft-uberti-behave-turn-rest / coturn).
  * Username format: "<expiryUnixSec>:<subject>".
@@ -70,11 +98,7 @@ export async function generateTurnCredentials(
   if (!config.turnSharedSecret) {
     throw new CloudError(500, 'turn_not_configured', 'TURN shared secret is not configured');
   }
-  const requestedTtl = input.ttlSeconds ?? config.turnTtlSeconds ?? DEFAULT_TURN_TTL_SECONDS;
-  if (!Number.isFinite(requestedTtl) || requestedTtl <= 0) {
-    throw new CloudError(400, 'invalid_turn_ttl', 'TURN TTL must be positive');
-  }
-  const ttlSeconds = Math.min(Math.floor(requestedTtl), MAX_TURN_TTL_SECONDS);
+  const ttlSeconds = clampTurnTtl(config, input.ttlSeconds);
   const expiresAtSec = Math.floor(input.now / 1000) + ttlSeconds;
   const safeSubject = input.subject.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 96);
   const username = `${expiresAtSec}:${safeSubject}`;
@@ -82,11 +106,155 @@ export async function generateTurnCredentials(
   const credential = await hmacBase64(config.turnSharedSecret, username, alg);
 
   return {
-    urls: [...config.turnUrls],
+    urls: normalizeIceUrls([...(config.stunUrls ?? []), ...config.turnUrls]),
     username,
     credential,
     ttlSeconds,
     expiresAt: expiresAtSec * 1000,
+  };
+}
+
+/**
+ * Calls Cloudflare Realtime TURN API to mint ephemeral STUN/TURN/TURNS credentials:
+ *   POST https://rtc.live.cloudflare.com/v1/turn/keys/{keyId}/credentials/generate-ice-servers
+ */
+export async function generateCloudflareTurnCredentials(
+  ctx: Pick<CloudServiceContext, 'config' | 'fetchImpl'>,
+  input: { now: number; ttlSeconds?: number },
+): Promise<TurnCredentials> {
+  const keyId = ctx.config.cfTurnKeyId?.trim() ?? '';
+  const apiToken = ctx.config.cfTurnApiToken?.trim() ?? '';
+  if (!keyId || !apiToken) {
+    throw new CloudError(500, 'turn_not_configured', 'Cloudflare Realtime TURN credentials are not configured');
+  }
+  if (!CF_TURN_KEY_ID_RE.test(keyId)) {
+    throw new CloudError(500, 'invalid_turn_config', 'Invalid Cloudflare TURN key ID');
+  }
+
+  const ttlSeconds = clampTurnTtl(ctx.config, input.ttlSeconds);
+  const endpoint = `${CF_TURN_API_ORIGIN}/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`;
+  const res = await ctx.fetchImpl(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ ttl: ttlSeconds }),
+    redirect: 'error',
+  });
+
+  if (!res.ok) {
+    throw new CloudError(502, 'turn_provider_error', `Cloudflare TURN API returned HTTP ${res.status}`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await res.json();
+  } catch {
+    throw new CloudError(502, 'turn_provider_error', 'Cloudflare TURN API returned invalid JSON');
+  }
+
+  const root = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  const rawIce = root?.iceServers;
+  const entries: Array<Record<string, unknown>> = Array.isArray(rawIce)
+    ? rawIce.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+    : rawIce && typeof rawIce === 'object'
+      ? [rawIce as Record<string, unknown>]
+      : [];
+
+  const collectedUrls: string[] = [...(ctx.config.stunUrls ?? [])];
+  let username = '';
+  let credential = '';
+
+  for (const entry of entries) {
+    const rawUrls = entry.urls;
+    if (typeof rawUrls === 'string') {
+      collectedUrls.push(rawUrls);
+    } else if (Array.isArray(rawUrls)) {
+      for (const u of rawUrls) {
+        if (typeof u === 'string') collectedUrls.push(u);
+      }
+    }
+    if (!username && typeof entry.username === 'string' && entry.username.trim()) {
+      username = entry.username.trim();
+    }
+    if (!credential && typeof entry.credential === 'string' && entry.credential.trim()) {
+      credential = entry.credential.trim();
+    }
+  }
+
+  const urls = normalizeIceUrls(collectedUrls);
+  if (urls.length === 0) {
+    throw new CloudError(502, 'turn_provider_error', 'Cloudflare TURN API returned no usable ICE servers');
+  }
+
+  return {
+    urls,
+    username,
+    credential,
+    ttlSeconds,
+    expiresAt: input.now + ttlSeconds * 1000,
+  };
+}
+
+/**
+ * Resolves ICE/TURN credentials in priority order:
+ *   1. Cloudflare Realtime TURN API (`CF_TURN_KEY_ID` + `CF_TURN_API_TOKEN`)
+ *   2. Coturn HMAC REST credentials (`TURN_SHARED_SECRET` + `TURN_URLS`)
+ *   3. STUN-only fallback (`STUN_URLS`, e.g. `stun:stun.cloudflare.com:3478`)
+ *   4. Empty (for signaling tickets) or `turn_not_configured` (for standalone `/v1/turn/credentials`)
+ */
+async function resolveIceCredentials(
+  ctx: Pick<CloudServiceContext, 'config' | 'fetchImpl'>,
+  input: { subject: string; now: number; ttlSeconds?: number; throwIfEmpty?: boolean },
+): Promise<TurnCredentials> {
+  const { config } = ctx;
+  const stunOnly = normalizeIceUrls(config.stunUrls);
+
+  if (config.cfTurnKeyId && config.cfTurnApiToken) {
+    try {
+      return await generateCloudflareTurnCredentials(ctx, {
+        now: input.now,
+        ttlSeconds: input.ttlSeconds,
+      });
+    } catch (err) {
+      // Fall back to coturn or STUN if Cloudflare Realtime TURN API is temporarily unavailable.
+      if (!config.turnSharedSecret && stunOnly.length === 0 && input.throwIfEmpty) {
+        throw err;
+      }
+    }
+  }
+
+  if (config.turnSharedSecret || config.turnUrls.length > 0) {
+    return generateTurnCredentials(config, {
+      subject: input.subject,
+      now: input.now,
+      ttlSeconds: input.ttlSeconds,
+    });
+  }
+
+  if (stunOnly.length > 0) {
+    const ttlSeconds = clampTurnTtl(config, input.ttlSeconds);
+    return {
+      urls: stunOnly,
+      username: '',
+      credential: '',
+      ttlSeconds,
+      expiresAt: input.now + ttlSeconds * 1000,
+    };
+  }
+
+  if (input.throwIfEmpty) {
+    throw new CloudError(500, 'turn_not_configured', 'TURN shared secret is not configured');
+  }
+
+  return {
+    urls: [],
+    username: '',
+    credential: '',
+    ttlSeconds: 0,
+    expiresAt: input.now,
   };
 }
 
@@ -193,13 +361,11 @@ export async function issueSignalingTicket(
     [ticketId, ticketHash, input.accountId, input.hubId, deviceId, input.role, leaseBundle?.lease.id ?? null, expiresAt, now],
   );
 
-  const turn: TurnCredentials =
-    ctx.config.turnSharedSecret || ctx.config.turnUrls.length > 0
-      ? await generateTurnCredentials(ctx.config, {
-          subject: deviceId ? `${input.hubId}:${deviceId}` : `${input.hubId}:hub`,
-          now,
-        })
-      : { urls: [], username: '', credential: '', ttlSeconds: 0, expiresAt: now };
+  const turn: TurnCredentials = await resolveIceCredentials(ctx, {
+    subject: deviceId ? `${input.hubId}:${deviceId}` : `${input.hubId}:hub`,
+    now,
+    throwIfEmpty: false,
+  });
 
   return {
     ticketId,
@@ -238,10 +404,11 @@ export async function issueTurnCredentialsForAccount(
     }
   }
 
-  return generateTurnCredentials(ctx.config, {
+  return resolveIceCredentials(ctx, {
     subject: input.deviceId ? `${input.hubId}:${input.deviceId}` : `${input.hubId}:hub`,
     now,
     ttlSeconds: input.ttlSeconds,
+    throwIfEmpty: true,
   });
 }
 

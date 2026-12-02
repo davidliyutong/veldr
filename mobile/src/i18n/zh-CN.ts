@@ -13,6 +13,7 @@ export const zhCN: Messages = {
   'status.disconnected': '已断开',
   'status.revoked': '已撤销',
   'status.notPaired': '该 Hub 不认识这台手机：请在 Hub 上（设置 › 远程访问 › 配对设备）生成配对码后重新配对。',
+  'status.deviceKeysMissing': '本机浏览器中未找到已保存的设备密钥：请先移除此 Hub 配对记录后重新配对。',
   'status.hubUnreachable': '无法通过任何 WSS 地址连接到该 Hub。',
   'status.transport.rtc': 'WebRTC 直连',
   'status.transport.wss': 'WSS 直连',

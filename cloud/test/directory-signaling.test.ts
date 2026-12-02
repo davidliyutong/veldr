@@ -3,8 +3,11 @@ import { base64UrlEncode, randomBytes } from '../src/core/crypto';
 import { registerDevice, revokeDevice } from '../src/core/devices';
 import { listPublishedDirectoryHubs, registerHub, setHubPublished } from '../src/core/directory';
 import {
+  DEFAULT_CLOUDFLARE_STUN_URL,
+  generateCloudflareTurnCredentials,
   generateTurnCredentials,
   issueSignalingTicket,
+  issueTurnCredentialsForAccount,
   MAX_TURN_TTL_SECONDS,
   redeemSignalingTicket,
   verifyTurnCredentials,
@@ -17,7 +20,7 @@ import {
   DO_HEADER_PEER_ID,
   DO_HEADER_ROLE,
 } from '../src/do/hubSignaling';
-import { handleWorkerFetch } from '../src/worker';
+import { buildWorkerConfig, handleWorkerFetch } from '../src/worker';
 import { createMockSignalingDOHarness, createMockWorkerEnv, createTestHarness, createTestUser, type TestHarness } from './helpers';
 
 let harness: TestHarness | null = null;
@@ -379,5 +382,86 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     // Confirm already-revoked device revocation is idempotent
     const second = await revokeDevice(harness.ctx, { accountId: auth.account.id, deviceId: device.id });
     expect(second.device.revokedAt).not.toBeNull();
+  });
+
+  test('resolves Cloudflare Realtime TURN credentials, falls back to STUN on provider error, and defaults Worker STUN', async () => {
+    let fetchCalls = 0;
+    let shouldFail = false;
+    harness = await createTestHarness({
+      config: {
+        turnSharedSecret: undefined,
+        turnUrls: [],
+        stunUrls: [DEFAULT_CLOUDFLARE_STUN_URL],
+        cfTurnKeyId: 'cf_turn_key_123',
+        cfTurnApiToken: 'cf-turn-secret-token',
+      },
+      fetchImpl: async (input, init) => {
+        fetchCalls++;
+        expect(String(input)).toBe('https://rtc.live.cloudflare.com/v1/turn/keys/cf_turn_key_123/credentials/generate-ice-servers');
+        expect(init?.method).toBe('POST');
+        expect(init?.redirect).toBe('error');
+        const headers = new Headers(init?.headers as Record<string, string> | undefined);
+        expect(headers.get('authorization')).toBe('Bearer cf-turn-secret-token');
+        if (shouldFail) {
+          return new Response(JSON.stringify({ error: 'upstream_down' }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            iceServers: [
+              { urls: ['stun:stun.cloudflare.com:3478'] },
+              {
+                urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:5349?transport=tcp'],
+                username: 'cf_user_1',
+                credential: 'cf_cred_1',
+              },
+            ],
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    const { auth, hub, device } = await setupUserHubDevice(harness);
+    await setHubPublished(harness.ctx, { accountId: auth.account.id, hubId: hub.hubId, published: true });
+
+    const cfTurn = await generateCloudflareTurnCredentials(harness.ctx, { now: harness.clock.now(), ttlSeconds: 99999 });
+    expect(cfTurn.ttlSeconds).toBe(MAX_TURN_TTL_SECONDS);
+    expect(cfTurn.username).toBe('cf_user_1');
+    expect(cfTurn.credential).toBe('cf_cred_1');
+    expect(cfTurn.urls).toEqual([
+      'stun:stun.cloudflare.com:3478',
+      'turn:turn.cloudflare.com:3478?transport=udp',
+      'turns:turn.cloudflare.com:5349?transport=tcp',
+    ]);
+
+    // Ticket issuance uses Cloudflare Realtime TURN when configured
+    const issued = await issueSignalingTicket(harness.ctx, {
+      accountId: auth.account.id,
+      hubId: hub.hubId,
+      role: 'client',
+      deviceId: device.id,
+    });
+    expect(issued.turn.username).toBe('cf_user_1');
+    expect(issued.turn.urls).toContain('turns:turn.cloudflare.com:5349?transport=tcp');
+    expect(fetchCalls).toBe(2);
+
+    // If Cloudflare Realtime TURN API temporarily fails, fall back cleanly to configured STUN
+    shouldFail = true;
+    const fallbackTurn = await issueTurnCredentialsForAccount(harness.ctx, {
+      accountId: auth.account.id,
+      hubId: hub.hubId,
+      deviceId: device.id,
+    });
+    expect(fallbackTurn.urls).toEqual([DEFAULT_CLOUDFLARE_STUN_URL]);
+    expect(fallbackTurn.username).toBe('');
+    expect(fallbackTurn.credential).toBe('');
+
+    // Worker config defaults STUN_URLS to Cloudflare STUN and supports STUN_URLS=none
+    const { env } = createMockWorkerEnv({ sqlite: harness.db, now: harness.clock.now });
+    expect(buildWorkerConfig(env).stunUrls).toEqual([DEFAULT_CLOUDFLARE_STUN_URL]);
+    expect(buildWorkerConfig({ ...env, STUN_URLS: 'none' }).stunUrls).toEqual([]);
+    expect(buildWorkerConfig({ ...env, STUN_URLS: 'stun:stun1.example.test:3478, stun:stun2.example.test:3478' }).stunUrls).toEqual([
+      'stun:stun1.example.test:3478',
+      'stun:stun2.example.test:3478',
+    ]);
   });
 });

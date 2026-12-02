@@ -5,6 +5,10 @@ import {
   encodeNamespaceKey,
   generateMobileDeviceKeyBundle,
   generateScopedPushKey,
+  signPairingPopMessage,
+  x25519DeriveWithCryptoKey,
+  type MobileIdbDriver,
+  type StoreName,
 } from '../storage/index.ts';
 
 describe('IndexedDB Non-Extractable Keys & (accountId, hubId) State Isolation', () => {
@@ -189,5 +193,78 @@ describe('IndexedDB Non-Extractable Keys & (accountId, hubId) State Isolation', 
     expect(await store.listPairingsForAccount('acc_A')).toEqual([]);
     expect((await store.listPairingsForAccount('acc_B')).length).toBe(1);
     expect((await store.getUiState('acc_B', 'hub_shared'))?.selectedTerminalId).toBe('%bob');
+  });
+
+  it('persists only AES-GCM wrapped private keys in IndexedDB (bypassing Safari/WebKit X25519 Bug #312279) and unwraps non-extractable keys identically', async () => {
+    const driver = new MemoryIndexedDbDriver();
+    const store = new MobileNamespaceStore(driver);
+
+    const bundle = await generateMobileDeviceKeyBundle('acc_safari');
+    await store.saveDeviceKeys(bundle);
+
+    const scoped = await generateScopedPushKey('pk_safari', 'acc_safari', 'hub_1');
+    await store.savePushKey(scoped);
+
+    // Inspect the raw persisted IndexedDB records: ZERO X25519/ECDSA/Ed25519 CryptoKeys may be stored.
+    const rawDevice = await driver.get<Record<string, unknown>>('device_keys', 'acc_safari');
+    expect(rawDevice).toBeDefined();
+    expect(rawDevice?.version).toBe(1);
+    expect((rawDevice?.wrapKey as CryptoKey).algorithm.name).toBe('AES-GCM');
+    expect((rawDevice?.wrapKey as CryptoKey).extractable).toBe(false);
+    expect(rawDevice?.noisePrivateKey).toBeUndefined();
+    expect(rawDevice?.signingPrivateKey).toBeUndefined();
+    expect(rawDevice?.pushPrivateKey).toBeUndefined();
+
+    const rawPush = await driver.get<Record<string, unknown>>('push_keys', encodeNamespaceKey('acc_safari', 'hub_1'));
+    expect(rawPush).toBeDefined();
+    expect(rawPush?.version).toBe(1);
+    expect((rawPush?.wrapKey as CryptoKey).algorithm.name).toBe('AES-GCM');
+    expect((rawPush?.wrapKey as CryptoKey).extractable).toBe(false);
+    expect(rawPush?.privateKey).toBeUndefined();
+
+    // Unwrapped keys must remain non-extractable and produce identical DH & signatures.
+    const loaded = (await store.getDeviceKeys('acc_safari'))!;
+    expect(loaded).toBeDefined();
+    expect(loaded.noisePrivateKey.extractable).toBe(false);
+    expect(loaded.signingPrivateKey.extractable).toBe(false);
+    expect(loaded.pushPrivateKey.extractable).toBe(false);
+    expect(loaded.noisePublicKeyB64Url).toBe(bundle.noisePublicKeyB64Url);
+
+    const peer = (await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits'])) as CryptoKeyPair;
+    const peerPubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', peer.publicKey));
+    const dhOriginal = await x25519DeriveWithCryptoKey(bundle.noisePrivateKey, peerPubRaw);
+    const dhReloaded = await x25519DeriveWithCryptoKey(loaded.noisePrivateKey, peerPubRaw);
+    expect(dhReloaded).toEqual(dhOriginal);
+
+    const sig = await signPairingPopMessage(loaded, 'test-pop-message');
+    expect(sig.length).toBeGreaterThan(20);
+
+    const loadedScoped = (await store.getPushKey('acc_safari', 'hub_1'))!;
+    expect(loadedScoped.privateKey.extractable).toBe(false);
+    const pushDhOriginal = await x25519DeriveWithCryptoKey(scoped.privateKey, peerPubRaw);
+    const pushDhReloaded = await x25519DeriveWithCryptoKey(loadedScoped.privateKey, peerPubRaw);
+    expect(pushDhReloaded).toEqual(pushDhOriginal);
+
+    const allPush = await store.listAllPushKeys();
+    expect(allPush).toHaveLength(2);
+    expect(allPush.every((k) => k.privateKey.extractable === false)).toBe(true);
+  });
+
+  it('fails loudly in saveDeviceKeys if browser IndexedDB read-back returns empty', async () => {
+    const brokenDriver: MobileIdbDriver = {
+      async get<T>(_store: StoreName, _key: string): Promise<T | undefined> {
+        return undefined;
+      },
+      async put(): Promise<void> {},
+      async delete(): Promise<void> {},
+      async getAll<T>(): Promise<T[]> {
+        return [];
+      },
+      async clear(): Promise<void> {},
+      close(): void {},
+    };
+    const store = new MobileNamespaceStore(brokenDriver);
+    const bundle = await generateMobileDeviceKeyBundle('acc_broken');
+    await expect(store.saveDeviceKeys(bundle)).rejects.toThrow(/persistence verification failed/i);
   });
 });

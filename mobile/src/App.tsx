@@ -8,7 +8,6 @@ import {
   MobileCloudClient,
   PairingInputKind,
   claimQrPairing,
-  ensureAccountDeviceKeys,
   finalizeConfirmedPairing,
   pairWithOffer,
   readPairingInput,
@@ -331,7 +330,12 @@ export function App({
       setStatusMessage(null);
 
       try {
-        const deviceKeys = await ensureAccountDeviceKeys(storage, pairing.accountId);
+        const deviceKeys = await storage.getDeviceKeys(pairing.accountId);
+        if (!deviceKeys) {
+          setConnection({ status: 'disconnected', noiseVerified: false });
+          setStatusMessage(t('status.deviceKeysMissing'));
+          return;
+        }
         const wssUrls = pairing.directEndpoints
           .filter((ep) => ep.kind === 'wss' && ep.url?.startsWith('wss://'))
           .sort((a, b) => a.priority - b.priority)

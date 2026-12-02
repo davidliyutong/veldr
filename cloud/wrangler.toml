@@ -54,6 +54,8 @@ crons = ["*/15 * * * *"]
 # PUBLIC_URL = "https://cloud.veldr.app"
 # COOKIE_DOMAIN = "veldr.app"
 # CORS_ALLOWED_ORIGINS = "https://m.veldr.app"
+# STUN_URLS = "stun:stun.cloudflare.com:3478"   # Defaults to stun:stun.cloudflare.com:3478; set "none" to disable
+# CF_TURN_KEY_ID = ""                            # Optional: Cloudflare Realtime TURN key ID (with secret CF_TURN_API_TOKEN)
 # TURN_URLS = "turns:turn.veldr.app:5349?transport=tcp,turn:turn.veldr.app:3478?transport=udp"
 # TURN_HMAC_ALG = "SHA-1"
 # VAPID_SUBJECT = "mailto:push@veldr.app"
@@ -61,6 +63,8 @@ crons = ["*/15 * * * *"]
 # Configure secrets with `wrangler secret put` (never commit secrets here):
 #   APP_SECRET            # Required: random 32+ bytes (AES-GCM secret encryption & OIDC state JWTs)
 #   BOOTSTRAP_SECRET      # Required for initial /setup: one-off secret to create the first admin
-#   TURN_SHARED_SECRET    # Optional: shared HMAC secret for TURN REST credentials
+#   CF_TURN_KEY_ID        # Optional (var or secret): Cloudflare Realtime TURN key ID
+#   CF_TURN_API_TOKEN     # Optional: Cloudflare Realtime TURN API token (preferred managed TURN)
+#   TURN_SHARED_SECRET    # Optional: shared HMAC secret for self-hosted coturn TURN REST credentials
 #   VAPID_PUBLIC_KEY      # Optional: base64url uncompressed 65-byte P-256 public key for Web Push
 #   VAPID_PRIVATE_KEY_JWK # Optional: JSON-encoded P-256 JWK private key for Web Push

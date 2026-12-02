@@ -11,7 +11,14 @@
 // open and read the exact same IndexedDB stores cleanly.
 
 import { MOBILE_IDB_NAME } from '../brand.ts';
-import type { HpkePushKeyRecord, MobileDeviceKeyBundle } from './keys.ts';
+import {
+  unwrapDeviceKeyRecord,
+  unwrapScopedPushKeyRecord,
+  type HpkePushKeyRecord,
+  type MobileDeviceKeyBundle,
+  type PersistedDeviceKeyRecord,
+  type PersistedPushKeyRecord,
+} from './keys.ts';
 
 export const IDB_VERSION = 1;
 
@@ -236,6 +243,43 @@ export class MemoryIndexedDbDriver implements MobileIdbDriver {
   }
 }
 
+function isPersistedDeviceKeyRecord(val: unknown): val is PersistedDeviceKeyRecord {
+  if (!val || typeof val !== 'object') return false;
+  const o = val as Record<string, unknown>;
+  return (
+    o.version === 1 &&
+    Boolean(o.wrapKey) &&
+    Boolean(o.wrappedNoise) &&
+    Boolean(o.wrappedSigning) &&
+    Boolean(o.wrappedPush) &&
+    typeof o.accountId === 'string'
+  );
+}
+
+function isPersistedPushKeyRecord(val: unknown): val is PersistedPushKeyRecord {
+  if (!val || typeof val !== 'object') return false;
+  const o = val as Record<string, unknown>;
+  return o.version === 1 && Boolean(o.wrapKey) && Boolean(o.wrappedKey) && typeof o.accountId === 'string' && typeof o.hubId === 'string';
+}
+
+function isDirectDeviceKeyBundle(val: unknown): val is MobileDeviceKeyBundle {
+  if (!val || typeof val !== 'object') return false;
+  const o = val as Record<string, unknown>;
+  return (
+    Boolean(o.noisePrivateKey) &&
+    Boolean(o.signingPrivateKey) &&
+    Boolean(o.pushPrivateKey) &&
+    typeof o.accountId === 'string' &&
+    typeof o.noisePublicKeyB64Url === 'string'
+  );
+}
+
+function isDirectPushKeyRecord(val: unknown): val is HpkePushKeyRecord {
+  if (!val || typeof val !== 'object') return false;
+  const o = val as Record<string, unknown>;
+  return Boolean(o.privateKey) && typeof o.accountId === 'string' && typeof o.hubId === 'string';
+}
+
 /**
  * High-level Mobile vault & state store enforcing strict `(accountId, hubId)`
  * isolation across pairings, sessions, UI state, and non-extractable keys.
@@ -250,14 +294,52 @@ export class MobileNamespaceStore {
   // ---- Per-account non-extractable device keys ----
 
   async getDeviceKeys(accountId: string): Promise<MobileDeviceKeyBundle | undefined> {
-    return this.driver.get<MobileDeviceKeyBundle>('device_keys', accountId.trim());
+    const raw = await this.driver.get<unknown>('device_keys', accountId.trim());
+    if (!raw) return undefined;
+    if (isPersistedDeviceKeyRecord(raw)) {
+      return unwrapDeviceKeyRecord(raw);
+    }
+    if (isDirectDeviceKeyBundle(raw)) {
+      return raw;
+    }
+    return undefined;
   }
 
   async saveDeviceKeys(bundle: MobileDeviceKeyBundle): Promise<void> {
     if (bundle.noisePrivateKey.extractable || bundle.signingPrivateKey.extractable || bundle.pushPrivateKey.extractable) {
       throw new Error('Refusing to persist extractable private CryptoKey');
     }
-    await this.driver.put('device_keys', bundle.accountId.trim(), bundle);
+    const key = bundle.accountId.trim();
+    if (bundle.wrappedPersistence) {
+      if (bundle.wrappedPersistence.wrapKey.extractable) {
+        throw new Error('Refusing to persist extractable wrapping CryptoKey');
+      }
+      const record: PersistedDeviceKeyRecord = {
+        version: 1,
+        accountId: bundle.accountId,
+        createdAt: bundle.createdAt,
+        wrapKey: bundle.wrappedPersistence.wrapKey,
+        wrappedNoise: bundle.wrappedPersistence.noise,
+        noisePublicKeyRaw: bundle.noisePublicKeyRaw,
+        noisePublicKeyB64Url: bundle.noisePublicKeyB64Url,
+        signingAlg: bundle.signingAlg,
+        wrappedSigning: bundle.wrappedPersistence.signing,
+        signingPublicKeyRaw: bundle.signingPublicKeyRaw,
+        signingPublicKeyB64Url: bundle.signingPublicKeyB64Url,
+        wrappedPush: bundle.wrappedPersistence.push,
+        pushPublicKeyRaw: bundle.pushPublicKeyRaw,
+        pushPublicKeyB64Url: bundle.pushPublicKeyB64Url,
+      };
+      await this.driver.put('device_keys', key, record);
+    } else {
+      await this.driver.put('device_keys', key, bundle);
+    }
+    // Verify the persisted record reads back cleanly (catches browser structured-clone
+    // bugs such as Safari Private/Lockdown Mode before pairing pins an unusable key).
+    const readBack = await this.driver.get<unknown>('device_keys', key);
+    if (!readBack) {
+      throw new Error('Device key persistence verification failed (browser IndexedDB returned empty record)');
+    }
   }
 
   // ---- Scoped non-extractable HPKE push keys (accessible from Service Worker) ----
@@ -267,30 +349,77 @@ export class MobileNamespaceStore {
       throw new Error('Refusing to persist extractable HPKE push private CryptoKey');
     }
     const key = encodeNamespaceKey(record.accountId, record.hubId);
-    await this.driver.put('push_keys', key, record);
+    if (record.wrappedPersistence) {
+      if (record.wrappedPersistence.wrapKey.extractable) {
+        throw new Error('Refusing to persist extractable HPKE push wrapping CryptoKey');
+      }
+      const persisted: PersistedPushKeyRecord = {
+        version: 1,
+        id: record.id,
+        accountId: record.accountId,
+        hubId: record.hubId,
+        wrapKey: record.wrappedPersistence.wrapKey,
+        wrappedKey: record.wrappedPersistence.key,
+        publicKeyRaw: record.publicKeyRaw,
+        publicKeyB64Url: record.publicKeyB64Url,
+        createdAt: record.createdAt,
+      };
+      await this.driver.put('push_keys', key, persisted);
+    } else {
+      await this.driver.put('push_keys', key, record);
+    }
   }
 
   async getPushKey(accountId: string, hubId: string): Promise<HpkePushKeyRecord | undefined> {
-    return this.driver.get<HpkePushKeyRecord>('push_keys', encodeNamespaceKey(accountId, hubId));
+    const raw = await this.driver.get<unknown>('push_keys', encodeNamespaceKey(accountId, hubId));
+    if (!raw) return undefined;
+    if (isPersistedPushKeyRecord(raw)) {
+      return unwrapScopedPushKeyRecord(raw);
+    }
+    if (isDirectPushKeyRecord(raw)) {
+      return raw;
+    }
+    return undefined;
   }
 
   /** Lists all stored non-extractable HPKE push keys (used by Service Worker on incoming push). */
   async listAllPushKeys(): Promise<HpkePushKeyRecord[]> {
-    const scoped = await this.driver.getAll<HpkePushKeyRecord>('push_keys');
-    const bundles = await this.driver.getAll<MobileDeviceKeyBundle>('device_keys');
-    const seen = new Set(scoped.map((k) => k.publicKeyB64Url));
-    const combined: HpkePushKeyRecord[] = [...scoped];
-    for (const b of bundles) {
-      if (!seen.has(b.pushPublicKeyB64Url)) {
-        combined.push({
-          id: `acct:${b.accountId}`,
-          accountId: b.accountId,
-          hubId: '*',
-          privateKey: b.pushPrivateKey,
-          publicKeyRaw: b.pushPublicKeyRaw,
-          publicKeyB64Url: b.pushPublicKeyB64Url,
-          createdAt: b.createdAt,
-        });
+    const [rawScoped, rawBundles] = await Promise.all([
+      this.driver.getAll<unknown>('push_keys'),
+      this.driver.getAll<unknown>('device_keys'),
+    ]);
+    const combined: HpkePushKeyRecord[] = [];
+    const seen = new Set<string>();
+
+    for (const item of rawScoped) {
+      try {
+        const rec = isPersistedPushKeyRecord(item) ? await unwrapScopedPushKeyRecord(item) : isDirectPushKeyRecord(item) ? item : null;
+        if (rec && !seen.has(rec.publicKeyB64Url)) {
+          seen.add(rec.publicKeyB64Url);
+          combined.push(rec);
+        }
+      } catch {
+        // Ignore unreadable legacy/corrupt records so other valid push keys still decrypt.
+      }
+    }
+
+    for (const item of rawBundles) {
+      try {
+        const b = isPersistedDeviceKeyRecord(item) ? await unwrapDeviceKeyRecord(item) : isDirectDeviceKeyBundle(item) ? item : null;
+        if (b && !seen.has(b.pushPublicKeyB64Url)) {
+          seen.add(b.pushPublicKeyB64Url);
+          combined.push({
+            id: `acct:${b.accountId}`,
+            accountId: b.accountId,
+            hubId: '*',
+            privateKey: b.pushPrivateKey,
+            publicKeyRaw: b.pushPublicKeyRaw,
+            publicKeyB64Url: b.pushPublicKeyB64Url,
+            createdAt: b.createdAt,
+          });
+        }
+      } catch {
+        // Ignore unreadable legacy/corrupt records.
       }
     }
     return combined;

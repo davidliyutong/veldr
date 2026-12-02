@@ -2,7 +2,7 @@ import { createCloudApp, errorResponse } from './app';
 import { DEFAULT_VAPID_SUBJECT } from './brand';
 import { setHubOnlinePresence } from './core/directory';
 import { deliverPushJob } from './core/push';
-import { redeemSignalingTicket } from './core/signaling';
+import { DEFAULT_CLOUDFLARE_STUN_URL, redeemSignalingTicket } from './core/signaling';
 import { D1SqlAdapter } from './db/adapter';
 import { pruneExpiredRecords } from './db/retention';
 import {
@@ -31,6 +31,9 @@ export interface WorkerEnv {
   TURN_SHARED_SECRET?: string;
   TURN_URLS?: string;
   TURN_HMAC_ALG?: 'SHA-1' | 'SHA-256';
+  STUN_URLS?: string;
+  CF_TURN_KEY_ID?: string;
+  CF_TURN_API_TOKEN?: string;
   VAPID_SUBJECT?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY_JWK?: string;
@@ -58,6 +61,16 @@ export function buildWorkerConfig(env: WorkerEnv): CloudConfig {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const rawStun = env.STUN_URLS?.trim();
+  const stunUrls =
+    rawStun === undefined
+      ? [DEFAULT_CLOUDFLARE_STUN_URL]
+      : rawStun.toLowerCase() === 'none' || rawStun === ''
+        ? []
+        : rawStun
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
   const allowedOrigins = (env.CORS_ALLOWED_ORIGINS ?? '')
     .split(',')
     .map((s) => s.trim())
@@ -67,9 +80,12 @@ export function buildWorkerConfig(env: WorkerEnv): CloudConfig {
     appSecret: env.APP_SECRET || '',
     bootstrapSecret: env.BOOTSTRAP_SECRET || undefined,
     publicUrl: env.PUBLIC_URL || undefined,
+    stunUrls,
     turnSharedSecret: env.TURN_SHARED_SECRET || undefined,
     turnUrls,
     turnHmacAlgorithm: env.TURN_HMAC_ALG === 'SHA-256' ? 'SHA-256' : 'SHA-1',
+    cfTurnKeyId: env.CF_TURN_KEY_ID?.trim() || undefined,
+    cfTurnApiToken: env.CF_TURN_API_TOKEN?.trim() || undefined,
     cookieDomain: env.COOKIE_DOMAIN || undefined,
     allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : undefined,
     vapid: parseVapidConfig(env),
