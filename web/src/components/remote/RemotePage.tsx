@@ -209,7 +209,7 @@ function RemoteAdmin({ visit }: { visit: number }) {
           users={slots.access.value?.users ?? []}
           grants={slots.access.value?.grants ?? []}
           onClose={() => setPairing(false)}
-          onChanged={() => load(['access'])}
+          onChanged={() => load(['access', 'devices', 'status'])}
           onGo={(target) => {
             setPairing(false);
             if (target === PairTarget.Grants) go(RemoteTab.Access, AccessTab.Grants);

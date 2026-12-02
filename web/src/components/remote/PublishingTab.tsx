@@ -4,16 +4,27 @@
 // key to it) and the WSS direct endpoint, each with its settings
 // (remote.*, written like any setting) and what the hub reports of it
 // (GET /api/remote).
-import { useEffect, useState, type ReactNode } from 'react';
-import { Lock, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ExternalLink, Lock, X } from 'lucide-react';
 import { APP_SLUG } from '../../brand';
 import { t, type MessageKey } from '../../i18n';
 import { codeText } from '../../lib/api';
+import { safeWebUrl } from '../../lib/webUrl';
 import { setSetting, useSettings, type SettingValue } from '../../settings';
-import { CopyValue } from './CopyButton';
-import { formatTime } from './labels';
-import { Callout } from './ui';
-import { DEFAULT_WSS_LISTEN, RemoteSetting, SSH_SETTINGS, type RemoteStatus, type SshSetting } from './remoteApi';
+import { CopyButton, CopyValue } from './CopyButton';
+import { formatCountdown, formatTime } from './labels';
+import { Callout, useNow } from './ui';
+import {
+  cancelCloudLogin,
+  DEFAULT_WSS_LISTEN,
+  logoutCloud,
+  RemoteSetting,
+  SSH_SETTINGS,
+  startCloudLogin,
+  type CloudLoginPending,
+  type RemoteStatus,
+  type SshSetting,
+} from './remoteApi';
 
 /** The key types an authorized_keys line takes without options of their own. */
 const KEY_TYPES: ReadonlySet<string> = new Set([
@@ -72,6 +83,27 @@ export function authorizedKeyLine(prefix: string, input: string): { line: string
 export const validListen = (v: string): boolean =>
   /^(\[[0-9A-Fa-f:.]+\]|[^\s:[\]/]+):\d{1,5}$/.test(v) && Number(v.split(':').pop()) <= 65535;
 
+/** A Cloud server base URL (`remote.cloud.url`), matching backend cloudUrlRefusal:
+ * empty disables Cloud; otherwise https:// (or loopback http:// for local dev),
+ * without credentials, query or fragment. */
+export function validCloudUrl(raw: string): boolean {
+  if (raw === '') return true;
+  if (raw !== raw.trim() || raw.length > 512) return false;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.username || u.password || u.search || raw.includes('?') || u.hash || raw.includes('#') || !u.hostname) return false;
+  if (u.protocol === 'https:') return true;
+  if (u.protocol === 'http:') {
+    const h = u.hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1';
+  }
+  return false;
+}
+
 /** A remote.* setting's value: the hub's settings', else what its status says. */
 function useRemoteValue<T extends SettingValue>(key: RemoteSetting, fallback: T): { value: T; locked: boolean } {
   const state = useSettings((s) => s.values[key]);
@@ -93,6 +125,7 @@ export function PublishingTab({ status, error, onChanged }: { status: RemoteStat
       <IdentityCard status={status} />
       <SshCard status={status} onChanged={onChanged} />
       <WssCard status={status} onChanged={onChanged} />
+      {status.cloud && <CloudCard status={status} onChanged={onChanged} />}
     </div>
   );
 }
@@ -499,5 +532,323 @@ function Advertise({ value, disabled, onChange }: { value: readonly string[]; di
         </button>
       </div>
     </div>
+  );
+}
+
+/** Opens an external Cloud verification URL safely in the system browser
+ * (Electron's setWindowOpenHandler intercepts window.open for external URLs). */
+function openVerificationUrl(url: string): void {
+  const safe = safeWebUrl(url);
+  if (safe) window.open(safe, '_blank', 'noopener,noreferrer');
+}
+
+function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): void }) {
+  const { cloud } = status;
+  const urlState = useSettings((s) => s.values[RemoteSetting.CloudUrl]);
+  const publishState = useSettings((s) => s.values[RemoteSetting.CloudPublish]);
+  const locked = cloud.locked || urlState?.locked === true;
+  const configuredUrl = urlState && urlState.source !== 'default' && typeof urlState.value === 'string' ? urlState.value : cloud.url;
+  const publishOn =
+    publishState && publishState.source !== 'default' && typeof publishState.value === 'boolean' ? publishState.value : cloud.publish;
+
+  const [urlDraft, setUrlDraft] = useState(configuredUrl);
+  useEffect(() => setUrlDraft(configuredUrl), [configuredUrl]);
+  const [err, save] = useSave(onChanged);
+  const [actionErr, setActionErr] = useState<string>();
+  const [busy, setBusy] = useState(false);
+
+  const [localPending, setLocalPending] = useState<CloudLoginPending | undefined>(cloud.pendingLogin);
+  const prevServerPending = useRef(cloud.pendingLogin);
+  useEffect(() => {
+    if (cloud.signedIn || !configuredUrl) {
+      setLocalPending(undefined);
+    } else if (cloud.pendingLogin) {
+      setLocalPending(cloud.pendingLogin);
+    } else if (prevServerPending.current && !cloud.pendingLogin) {
+      setLocalPending(undefined);
+    }
+    prevServerPending.current = cloud.pendingLogin;
+  }, [cloud.pendingLogin, cloud.signedIn, configuredUrl]);
+
+  const pending = !cloud.signedIn && configuredUrl ? (cloud.pendingLogin ?? localPending) : undefined;
+  const now = useNow(Boolean(pending));
+  const remaining = pending ? pending.expiresAt - now : 0;
+  const pendingExpired = Boolean(pending && remaining <= 0);
+
+  const trimmedUrl = urlDraft.trim();
+  const urlProblem = trimmedUrl && !validCloudUrl(trimmedUrl) ? t('remote.cloud.urlInvalid') : undefined;
+  const canSaveUrl = !locked && !busy && !urlProblem && trimmedUrl !== configuredUrl;
+  const canClearUrl = !locked && !busy && (configuredUrl !== '' || urlDraft !== '');
+
+  const saveUrl = async () => {
+    if (!canSaveUrl) return;
+    setActionErr(undefined);
+    setBusy(true);
+    try {
+      await save(RemoteSetting.CloudUrl, trimmedUrl);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearUrl = async () => {
+    if (!canClearUrl) return;
+    setActionErr(undefined);
+    setUrlDraft('');
+    setLocalPending(undefined);
+    if (configuredUrl !== '') {
+      setBusy(true);
+      try {
+        await save(RemoteSetting.CloudUrl, '');
+      } finally {
+        setBusy(false);
+      }
+    }
+  };
+
+  const doStartLogin = async () => {
+    if (busy) return;
+    setActionErr(undefined);
+    setBusy(true);
+    try {
+      const res = await startCloudLogin();
+      if (res.ok) {
+        setLocalPending(res.data);
+        onChanged();
+      } else {
+        setActionErr(codeText(res.error));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doCancelLogin = async () => {
+    if (busy) return;
+    setActionErr(undefined);
+    setBusy(true);
+    try {
+      const res = await cancelCloudLogin();
+      if (res.ok) {
+        setLocalPending(undefined);
+        onChanged();
+      } else {
+        setActionErr(codeText(res.error));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doLogout = async () => {
+    if (busy) return;
+    setActionErr(undefined);
+    setBusy(true);
+    try {
+      const res = await logoutCloud();
+      if (res.ok) {
+        setLocalPending(undefined);
+        onChanged();
+      } else {
+        setActionErr(codeText(res.error));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const togglePublish = async () => {
+    if (publishState?.locked === true || busy) return;
+    setActionErr(undefined);
+    setBusy(true);
+    try {
+      await save(RemoteSetting.CloudPublish, !publishOn);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const badges = (
+    <>
+      {cloud.signedIn ? (
+        <>
+          {cloud.published ? (
+            <span className="tag remote-on" data-testid="remote-cloud-published">
+              {t('remote.cloud.published')}
+            </span>
+          ) : (
+            <span className="tag" data-testid="remote-cloud-published">
+              {t('remote.off')}
+            </span>
+          )}
+          <span className={`tag ${cloud.connected ? 'remote-on' : ''}`} data-testid="remote-cloud-connection">
+            {t(cloud.connected ? 'remote.cloud.connected' : 'remote.cloud.offline')}
+          </span>
+          <span className={`tag ${cloud.rtcAvailable ? 'remote-on' : 'remote-warn'}`} data-testid="remote-cloud-rtc">
+            {t(cloud.rtcAvailable ? 'remote.cloud.rtcReady' : 'remote.cloud.rtcUnavailableBadge')}
+          </span>
+          <span className="tag" data-testid="remote-cloud-sessions">
+            {t('remote.cloud.activeSessions', { n: cloud.activeSessions })}
+          </span>
+        </>
+      ) : (
+        <span className="tag">{t('remote.off')}</span>
+      )}
+      {locked && (
+        <span className="tag" data-testid="remote-cloud-locked">
+          <Lock aria-hidden /> {t('remote.locked')}
+        </span>
+      )}
+    </>
+  );
+
+  return (
+    <Card title={t('remote.cloud.title')} badges={badges} desc={t('remote.cloud.desc')} testId="remote-cloud">
+      <div className="remote-fields">
+        <label className="remote-label" htmlFor="remote-cloud-url">
+          {t('remote.cloud.url')}
+        </label>
+        <div className="remote-field">
+          <div className="remote-inline">
+            <input
+              id="remote-cloud-url"
+              className="settings-input"
+              value={urlDraft}
+              disabled={locked || busy}
+              spellCheck={false}
+              aria-label={t('remote.cloud.url')}
+              aria-invalid={urlProblem ? true : undefined}
+              placeholder={t('remote.cloud.urlPlaceholder')}
+              onChange={(e) => setUrlDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void saveUrl();
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setUrlDraft(configuredUrl);
+                }
+              }}
+            />
+            <button type="button" className="sm primary" data-action="cloud-url-save" disabled={!canSaveUrl} onClick={() => void saveUrl()}>
+              {t('remote.cloud.save')}
+            </button>
+            <button type="button" className="sm" data-action="cloud-url-clear" disabled={!canClearUrl} onClick={() => void clearUrl()}>
+              {t('remote.cloud.clear')}
+            </button>
+          </div>
+          {urlProblem && <span className="error small">{urlProblem}</span>}
+          <span className="setting-desc">{t('remote.cloud.urlDesc')}</span>
+        </div>
+      </div>
+      {locked && <Locked />}
+
+      {configuredUrl !== '' && !cloud.signedIn && (
+        <div className="remote-subcard remote-cloud-login">
+          {pending ? (
+            <div className="remote-cloud-login" data-testid="remote-cloud-login-pending">
+              <div className="setting-title">{t('remote.cloud.loginTitle')}</div>
+              <p className="setting-desc">{t('remote.cloud.loginDesc')}</p>
+              <div className="remote-pair-secret">
+                <code data-testid="remote-cloud-user-code">{pending.userCode}</code>
+                <CopyButton text={pending.userCode} label={t('remote.cloud.copyCode')} />
+              </div>
+              <div className="remote-inline">
+                <button
+                  type="button"
+                  className="sm primary remote-copy-text"
+                  data-action="cloud-open-verify"
+                  disabled={pendingExpired}
+                  onClick={() => openVerificationUrl(pending.verificationUrlComplete)}
+                >
+                  <ExternalLink aria-hidden />
+                  <span>{t('remote.cloud.openVerification')}</span>
+                </button>
+                <button type="button" className="sm" data-action="cloud-login-cancel" disabled={busy} onClick={() => void doCancelLogin()}>
+                  {t('dialog.cancel')}
+                </button>
+                <span className="muted small" data-testid="remote-cloud-login-countdown">
+                  {pendingExpired ? t('remote.cloud.loginExpired') : t('remote.pair.expiresIn', { time: formatCountdown(remaining) })}
+                </span>
+              </div>
+              <div className="remote-fields">
+                <span className="remote-label">{t('remote.cloud.verificationUrl')}</span>
+                <CopyValue value={pending.verificationUrlComplete} label={t('remote.cloud.copyUrl')} testId="remote-cloud-verify-url" />
+              </div>
+              {!pendingExpired ? (
+                <p className="muted small">{t('remote.cloud.loginWaiting')}</p>
+              ) : (
+                <div className="remote-inline">
+                  <button
+                    type="button"
+                    className="sm primary"
+                    data-action="cloud-login"
+                    disabled={busy}
+                    onClick={() => void doStartLogin()}
+                  >
+                    {t('remote.cloud.signIn')}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="remote-inline">
+              <button type="button" className="sm primary" data-action="cloud-login" disabled={busy} onClick={() => void doStartLogin()}>
+                {t('remote.cloud.signIn')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {cloud.signedIn && (
+        <div className="remote-subcard">
+          <div className="remote-row" data-testid="remote-cloud-account">
+            <span className="remote-label">{t('remote.cloud.account')}</span>
+            <span className="remote-cloud-user">
+              <strong>{cloud.user?.displayName || cloud.user?.username}</strong>
+              {cloud.user?.displayName && cloud.user.displayName !== cloud.user.username && (
+                <span className="muted remote-mono"> @{cloud.user.username}</span>
+              )}
+              {cloud.user?.email && <span className="muted"> ({cloud.user.email})</span>}
+            </span>
+            <span className="spacer" />
+            <button type="button" className="sm" data-action="cloud-logout" disabled={busy} onClick={() => void doLogout()}>
+              {t('remote.cloud.signOut')}
+            </button>
+          </div>
+          <div className="remote-row">
+            <span className="remote-label">{t('remote.cloud.publish')}</span>
+            <button
+              type="button"
+              role="switch"
+              className="switch"
+              data-testid="remote-cloud-publish-switch"
+              aria-checked={publishOn}
+              aria-label={t('remote.cloud.publish')}
+              disabled={publishState?.locked === true || busy}
+              onClick={() => void togglePublish()}
+            />
+          </div>
+          <p className="setting-desc">{t('remote.cloud.publishDesc')}</p>
+          {!cloud.rtcAvailable && (
+            <Callout kind="warning">
+              <span data-testid="remote-cloud-rtc-warning">{t('remote.cloud.rtcUnavailable')}</span>
+            </Callout>
+          )}
+        </div>
+      )}
+
+      {cloud.error && (
+        <Callout kind="error">
+          <span data-testid="remote-cloud-error" data-error={cloud.error}>
+            {codeText(cloud.error)}
+          </span>
+        </Callout>
+      )}
+      {(err || actionErr) && (
+        <p className="error small" role="alert">
+          {err || actionErr}
+        </p>
+      )}
+    </Card>
   );
 }

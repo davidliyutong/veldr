@@ -24,10 +24,10 @@ import { APP_SLUG } from '../brand';
 import { useDialog } from '../dialog';
 import type { PairedDevicesSnapshot } from '../components/hubs/devicesApi';
 import { RemotePage } from '../components/remote/RemotePage';
-import { authorizedKeyLine, KeyError, validListen } from '../components/remote/PublishingTab';
-import { defaultAdminGrant, userLevel } from '../components/remote/PairDeviceDialog';
+import { authorizedKeyLine, KeyError, validCloudUrl, validListen } from '../components/remote/PublishingTab';
+import { defaultAdminGrant, isCloudPublished, userLevel } from '../components/remote/PairDeviceDialog';
 import { QrCode, qrPath } from '../components/remote/QrCode';
-import { formatPairingCode, type PairCodeView, type RemoteStatus } from '../components/remote/remoteApi';
+import { formatPairingCode, type CloudPairStatus, type PairCodeView, type RemoteStatus } from '../components/remote/remoteApi';
 import { SettingsPage } from '../components/SettingsPage';
 import { builtinDefaults, useSettings, type SettingState } from '../settings';
 import { useStore } from '../state/store';
@@ -96,6 +96,16 @@ function remoteStatus(): RemoteStatus {
     },
     wss: { listen: '', locked: false, listening: false, urls: [] },
     pairing: { code: true, requests: true, codeTtlMs: 300_000, maxCodes: 4, liveCodes: 0, pendingRequests: 0 },
+    cloud: {
+      url: '',
+      locked: false,
+      publish: false,
+      signedIn: false,
+      published: false,
+      connected: false,
+      activeSessions: 0,
+      rtcAvailable: true,
+    },
   };
 }
 
@@ -103,6 +113,7 @@ function remoteStatus(): RemoteStatus {
 interface Hub {
   status: RemoteStatus;
   codes: PairCodeView[];
+  cloudPairs: Record<string, CloudPairStatus>;
   access: AccessAdminSnapshot;
   devices: PairedDevicesSnapshot;
   issue?: { status: number; body: unknown };
@@ -113,6 +124,7 @@ function fakeHub(admin = true): Hub {
   const hub: Hub = {
     status: remoteStatus(),
     codes: [],
+    cloudPairs: {},
     access: {
       rev: 1,
       readOnly: false,
@@ -148,6 +160,83 @@ function fakeHub(admin = true): Hub {
       if (url === '/api/remote') return Response.json(hub.status);
       if (url === '/api/access') return Response.json(hub.access);
       if (url === '/api/devices') return Response.json(hub.devices);
+      if (url === '/api/remote/cloud/login' && method === 'POST') {
+        const pending = {
+          userCode: 'ABCD-1234',
+          verificationUrl: 'https://cloud.example.com/device',
+          verificationUrlComplete: 'https://cloud.example.com/device?code=ABCD-1234',
+          expiresAt: Date.now() + 600_000,
+        };
+        hub.status.cloud = { ...hub.status.cloud, pendingLogin: pending, error: undefined };
+        return Response.json(pending);
+      }
+      if (url === '/api/remote/cloud/login' && method === 'DELETE') {
+        const { pendingLogin: _drop, ...rest } = hub.status.cloud;
+        hub.status.cloud = rest;
+        return Response.json({ ok: true });
+      }
+      if (url === '/api/remote/cloud/logout' && method === 'POST') {
+        hub.status.cloud = {
+          ...hub.status.cloud,
+          signedIn: false,
+          user: undefined,
+          pendingLogin: undefined,
+          published: false,
+          connected: false,
+          activeSessions: 0,
+        };
+        return Response.json({ ok: true });
+      }
+      if (url === '/api/remote/cloud/pair' && method === 'POST') {
+        const sid = 'ps-cloud-1';
+        const expiresAt = Date.now() + 300_000;
+        const qrPayload = {
+          v: 1 as const,
+          sessionId: sid,
+          hubId: hub.status.hubId,
+          hubPubkey: 'hubpub-b64url',
+          credential: 'cred-1',
+          challenge: 'chal-1',
+          expiresAt,
+        };
+        const qrText = JSON.stringify(qrPayload);
+        hub.cloudPairs[sid] = { sessionId: sid, status: 'open', expiresAt };
+        return Response.json({ sessionId: sid, qrPayload, qrText, expiresAt }, { status: 201 });
+      }
+      const cm = /^\/api\/remote\/cloud\/pair\/([^/]+)(\/confirm)?$/.exec(url);
+      if (cm && hub.cloudPairs[cm[1]]) {
+        const sid = cm[1];
+        const st = hub.cloudPairs[sid]!;
+        if (cm[2] && method === 'POST') {
+          st.status = 'confirmed';
+          const dev = {
+            id: 'dev-cloud-phone',
+            pubkey: body?.expectedDevicePubkey ?? st.devicePubkey ?? '99'.repeat(32),
+            name: st.deviceName ?? 'iPhone',
+            user: body?.user ?? 'alice',
+            deviceClass: 'mobile' as const,
+            createdAt: Date.now(),
+            lastSeen: Date.now(),
+          };
+          hub.devices.devices.push(dev);
+          return Response.json({
+            device: dev,
+            session: {
+              id: sid,
+              hubId: hub.status.hubId,
+              status: 'confirmed',
+              claimedDeviceId: 'cloud-dev-1',
+              claimedDevicePubkey: dev.pubkey,
+              claimedDeviceClass: 'mobile',
+              claimedDeviceName: dev.name,
+              claimedPopVerified: true,
+              confirmedDeviceId: 'cloud-dev-1',
+              expiresAt: st.expiresAt,
+            },
+          });
+        }
+        return Response.json(st);
+      }
       if (url === '/api/access/pair-codes' && method === 'GET')
         return Response.json({ rev: 1, codes: hub.codes, limits: { max: 4, ttlMs: 300_000 } });
       if (url === '/api/access/pair-codes' && method === 'POST') {
@@ -182,8 +271,14 @@ function fakeHub(admin = true): Hub {
         }
         return Response.json({ rev: 2, code: c });
       }
-      if (url === '/api/settings' && method === 'PUT')
+      if (url === '/api/settings' && method === 'PUT') {
+        if (body.key === 'remote.cloud.url') {
+          hub.status.cloud = { ...hub.status.cloud, url: String(body.value) };
+        } else if (body.key === 'remote.cloud.publish') {
+          hub.status.cloud = { ...hub.status.cloud, publish: Boolean(body.value) };
+        }
         return Response.json({ values: { [body.key]: { value: body.value, source: 'global' } }, problems: [] });
+      }
       if (url === '/api/devices/dev-mac' && method === 'DELETE') return Response.json({ rev: 2, revoked: 'dev-mac', disconnected: 1 });
       return Response.json({ error: 'not_found' }, { status: 404 });
     }),
@@ -210,6 +305,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await act(async () => root.unmount());
   host.remove();
   resetAccessForTests();
@@ -269,6 +365,28 @@ describe('helpers', () => {
 
     expect(['0.0.0.0:8443', '[::]:8443', 'hub.lan:443'].map(validListen)).toEqual([true, true, true]);
     expect(['8443', '0.0.0.0:', '0.0.0.0:99999', 'a b:1'].map(validListen)).toEqual([false, false, false, false]);
+
+    expect(['', 'https://cloud.example.com', 'http://127.0.0.1:8787', 'http://localhost:8787'].map(validCloudUrl)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(
+      [
+        'http://cloud.example.com',
+        'https://user:pass@cloud.example.com',
+        'https://cloud.example.com?a=1',
+        'https://cloud.example.com#frag',
+        'ftp://cloud.example.com',
+        'not a url',
+      ].map(validCloudUrl),
+    ).toEqual([false, false, false, false, false, false]);
+
+    expect(isCloudPublished(remoteStatus())).toBe(false);
+    const pub = remoteStatus();
+    pub.cloud = { ...pub.cloud, signedIn: true, publish: true, published: true };
+    expect(isCloudPublished(pub)).toBe(true);
 
     const users = [{ id: 'bob', name: 'Bob', defaultLevel: 'view' as const, disabled: false, createdAt: 1, updatedAt: 1 }];
     expect(userLevel('bob', users, [{ subject: 'bob', tag: 'gpu', level: 'admin' }])).toEqual({ level: 'view', tagged: true });
@@ -395,9 +513,9 @@ describe('Settings › Remote Access', () => {
     expect(dialog()!.textContent).toContain('Every user is an administrator');
     await type(dialog('select')! as HTMLSelectElement, 'alice');
     expect(dialog('[data-testid="pair-level"]')?.textContent).toContain('Admin');
-    // A phone needs WSS, which is off.
+    // A phone needs Cloud or WSS, both of which are off.
     await click(dialog('[role="radio"][data-value="mobile"]'));
-    expect(dialog()!.textContent).toContain('Phones reach the Hub over WSS only');
+    expect(dialog()!.textContent).toContain('Phones reach the Hub over Cloud or WSS');
     expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(true);
     await click(dialog('[role="radio"][data-value="desktop"]'));
     expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(false);
@@ -524,6 +642,304 @@ describe('Settings › Remote Access', () => {
     await renderPage();
     expect(tab('access').getAttribute('aria-selected')).toBe('true');
     expect(tab('grants').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('configures Cloud URL, runs device-code login/cancel, publishes, signs out, and shows errors', async () => {
+    const hub = fakeHub();
+    await renderPage();
+
+    const cloudCard = () => q('[data-testid="remote-cloud"]')!;
+    const urlInput = () => q<HTMLInputElement>('#remote-cloud-url')!;
+    const saveBtn = () => q<HTMLButtonElement>('[data-action="cloud-url-save"]')!;
+    const clearBtn = () => q<HTMLButtonElement>('[data-action="cloud-url-clear"]')!;
+
+    expect(cloudCard()).not.toBeNull();
+    expect(urlInput().value).toBe('');
+    expect(urlInput().placeholder).toBe('https://cloud.example.com');
+    expect(saveBtn().disabled).toBe(true);
+    expect(q('[data-action="cloud-login"]')).toBeNull();
+
+    // Invalid non-HTTPS non-loopback URL is rejected before saving.
+    await type(urlInput(), 'http://cloud.example.com');
+    expect(cloudCard().textContent).toContain('Use an https:// URL');
+    expect(saveBtn().disabled).toBe(true);
+
+    // Save a valid Cloud URL.
+    await type(urlInput(), 'https://cloud.example.com');
+    expect(saveBtn().disabled).toBe(false);
+    await click(saveBtn());
+    expect(hub.calls.filter((c) => c.method === 'PUT').at(-1)).toEqual({
+      method: 'PUT',
+      url: '/api/settings',
+      body: { key: 'remote.cloud.url', value: 'https://cloud.example.com' },
+    });
+
+    // Device-code login start -> renders user code, verification URL, countdown, open link button.
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    await click(q('[data-action="cloud-login"]'));
+    expect(hub.calls.some((c) => c.method === 'POST' && c.url === '/api/remote/cloud/login')).toBe(true);
+    expect(q('[data-testid="remote-cloud-user-code"]')?.textContent).toBe('ABCD-1234');
+    expect(q('[data-testid="remote-cloud-verify-url"]')?.textContent).toBe('https://cloud.example.com/device?code=ABCD-1234');
+    expect(q('[data-testid="remote-cloud-login-countdown"]')?.textContent).toMatch(/Expires in (9|10):\d\d/);
+
+    await click(q('[data-action="cloud-open-verify"]'));
+    expect(openSpy).toHaveBeenCalledWith('https://cloud.example.com/device?code=ABCD-1234', '_blank', 'noopener,noreferrer');
+
+    // Cancel pending login.
+    await click(q('[data-action="cloud-login-cancel"]'));
+    expect(hub.calls.some((c) => c.method === 'DELETE' && c.url === '/api/remote/cloud/login')).toBe(true);
+    expect(q('[data-testid="remote-cloud-login-pending"]')).toBeNull();
+
+    // Signed-in state with publish toggle, status badges, WebRTC warning, active session count, and error callout.
+    hub.status.cloud = {
+      url: 'https://cloud.example.com',
+      locked: false,
+      publish: false,
+      signedIn: true,
+      user: { id: 'u1', username: 'alice', email: 'alice@example.com', displayName: 'Alice' },
+      published: true,
+      connected: true,
+      activeSessions: 2,
+      rtcAvailable: false,
+      error: 'cloud_rtc_unavailable',
+    };
+    await act(async () => notifyAccessChanged({ rev: 10, kind: 'remote' }));
+    await settle();
+
+    expect(q('[data-testid="remote-cloud-account"]')?.textContent).toContain('Alice');
+    expect(q('[data-testid="remote-cloud-account"]')?.textContent).toContain('@alice');
+    expect(q('[data-testid="remote-cloud-account"]')?.textContent).toContain('alice@example.com');
+    expect(q('[data-testid="remote-cloud-published"]')?.textContent).toBe('Published');
+    expect(q('[data-testid="remote-cloud-connection"]')?.textContent).toBe('Connected');
+    expect(q('[data-testid="remote-cloud-rtc"]')?.textContent).toBe('WebRTC Unavailable');
+    expect(q('[data-testid="remote-cloud-sessions"]')?.textContent).toContain('2');
+    expect(q('[data-testid="remote-cloud-rtc-warning"]')?.textContent).toContain('WebRTC helper binary is not available');
+    expect(q('[data-testid="remote-cloud-error"]')?.getAttribute('data-error')).toBe('cloud_rtc_unavailable');
+    expect(q('[data-testid="remote-cloud-error"]')?.textContent).toContain('WebRTC transport helper is unavailable');
+
+    // Toggle publish switch on.
+    const pubSwitch = q<HTMLButtonElement>('[data-testid="remote-cloud-publish-switch"]')!;
+    expect(pubSwitch.getAttribute('aria-checked')).toBe('false');
+    await click(pubSwitch);
+    expect(hub.calls.filter((c) => c.method === 'PUT').at(-1)).toEqual({
+      method: 'PUT',
+      url: '/api/settings',
+      body: { key: 'remote.cloud.publish', value: true },
+    });
+    expect(pubSwitch.getAttribute('aria-checked')).toBe('true');
+
+    // Sign out.
+    await click(q('[data-action="cloud-logout"]'));
+    expect(hub.calls.some((c) => c.method === 'POST' && c.url === '/api/remote/cloud/logout')).toBe(true);
+    expect(q('[data-testid="remote-cloud-account"]')).toBeNull();
+
+    // Clear URL.
+    await click(clearBtn());
+    expect(hub.calls.filter((c) => c.method === 'PUT').at(-1)).toEqual({
+      method: 'PUT',
+      url: '/api/settings',
+      body: { key: 'remote.cloud.url', value: '' },
+    });
+    expect(urlInput().value).toBe('');
+
+    // Locked URL set by command-line flag.
+    hub.status.cloud = {
+      ...hub.status.cloud,
+      url: 'https://locked.example.com',
+      locked: true,
+      error: 'cloud_unreachable',
+    };
+    await act(async () => {
+      useSettings.setState({
+        values: {
+          ...defaultSettingValues(),
+          'remote.cloud.url': { value: 'https://locked.example.com', source: 'flag', locked: true },
+        },
+      });
+      notifyAccessChanged({ rev: 11, kind: 'remote' });
+    });
+    await settle();
+    expect(q('[data-testid="remote-cloud-locked"]')).not.toBeNull();
+    expect(urlInput().disabled).toBe(true);
+    expect(saveBtn().disabled).toBe(true);
+    expect(clearBtn().disabled).toBe(true);
+    expect(q('[data-testid="remote-cloud-error"]')?.textContent).toContain('Could not reach the Cloud server');
+  });
+
+  it('pairs a mobile device via Cloud QR: choice with trusted WSS, issue, poll claimed, fingerprint, confirm and stop polling', async () => {
+    vi.useFakeTimers();
+    const hub = fakeHub();
+    hub.status.cloud = {
+      url: 'https://cloud.example.com',
+      locked: false,
+      publish: true,
+      signedIn: true,
+      user: { id: 'u1', username: 'alice', email: 'alice@example.com', displayName: null },
+      published: true,
+      connected: true,
+      activeSessions: 0,
+      rtcAvailable: true,
+    };
+    // Both Cloud and trusted WSS are available -> segmented choice appears with Cloud selected by default.
+    hub.status.wss = {
+      listen: '0.0.0.0:8443',
+      locked: false,
+      listening: true,
+      urls: ['wss://hub.example.com:8443/hublink'],
+      selfSigned: false,
+    };
+    hub.status.pairing.code = false;
+
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) await act(async () => Promise.resolve());
+    };
+
+    useAccess.setState({ loaded: true, rev: 1, capabilities: caps(true) });
+    await act(async () => root.render(createElement(RemotePage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+
+    await act(async () => tab('pairing').click());
+    await flush();
+    await act(async () => q<HTMLButtonElement>('[data-action="pair"]')!.click());
+    await flush();
+    await act(async () => {
+      const sel = dialog('select') as HTMLSelectElement;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sel, 'alice');
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => dialog('[role="radio"][data-value="mobile"]')!.click());
+    await flush();
+
+    // Segmented choice offered with Cloud (WebRTC) as default; Direct WSS is also selectable.
+    const methodGroup = dialog('[data-testid="pair-mobile-method"]')!;
+    expect(methodGroup).not.toBeNull();
+    expect(methodGroup.querySelector('[data-value="cloud"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(methodGroup.querySelector('[data-value="wss"]')?.getAttribute('aria-checked')).toBe('false');
+    expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(false);
+    // Cloud QR does not require pairing codes to be turned on; switching to Direct WSS shows the codesOff warning.
+    expect(dialog()!.textContent).not.toContain('Pairing codes are off');
+    await act(async () => methodGroup.querySelector<HTMLButtonElement>('[data-value="wss"]')!.click());
+    expect(dialog()!.textContent).toContain('Pairing codes are off');
+    await act(async () => methodGroup.querySelector<HTMLButtonElement>('[data-value="cloud"]')!.click());
+    expect(dialog()!.textContent).not.toContain('Pairing codes are off');
+
+    // Issue Cloud QR pairing session.
+    await act(async () => dialog('[data-action="issue"]')!.click());
+    await flush();
+    expect(hub.calls.some((c) => c.method === 'POST' && c.url === '/api/remote/cloud/pair')).toBe(true);
+    expect(hub.calls.find((c) => c.url === '/api/remote/cloud/pair')?.body).toEqual({ user: 'alice', deviceClass: 'mobile' });
+    expect(dialog('[data-testid="cloud-pair-qr"] svg.qr-code')).not.toBeNull();
+    expect(dialog('[data-testid="cloud-pair-countdown"]')?.textContent).toMatch(/Expires in [45]:\d\d/);
+
+    // Copy pairing payload copies the exact qrText JSON.
+    const writeText = vi.fn((_text: string) => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const copyPayload =
+      [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === 'Copy Pairing Payload') ?? null;
+    expect(copyPayload).not.toBeNull();
+    await act(async () => copyPayload!.click());
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(writeText.mock.calls[0]![0])).toMatchObject({ v: 1, sessionId: 'ps-cloud-1' });
+
+    // Poll every 1500ms: first poll still open.
+    const pairPolls = () => hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/remote/cloud/pair/ps-cloud-1').length;
+    expect(pairPolls()).toBe(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(pairPolls()).toBe(1);
+    expect(dialog('[data-testid="cloud-pair-qr"]')).not.toBeNull();
+
+    // Phone claims the session -> next poll renders claimed device name & fingerprint.
+    const devicePubkey = '99'.repeat(32);
+    hub.cloudPairs['ps-cloud-1'] = {
+      sessionId: 'ps-cloud-1',
+      status: 'claimed',
+      deviceName: 'iPhone 16',
+      fingerprint: 'ABCD 1234 EFGH 5678',
+      devicePubkey,
+      deviceClass: 'mobile',
+      expiresAt: Date.now() + 250_000,
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(pairPolls()).toBe(2);
+    expect(dialog('[data-testid="cloud-pair-claim"]')?.textContent).toContain('iPhone 16');
+    expect(dialog('[data-testid="cloud-pair-fingerprint"]')?.textContent).toBe('ABCD 1234 EFGH 5678');
+
+    const deviceFetchesBefore = hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/devices').length;
+
+    // Approve -> calls confirmCloudPair with user + expectedDevicePubkey, shows success, refreshes devices, stops polling.
+    await act(async () => dialog('[data-action="approve"]')!.click());
+    await flush();
+    const confirmCall = hub.calls.find((c) => c.method === 'POST' && c.url === '/api/remote/cloud/pair/ps-cloud-1/confirm');
+    expect(confirmCall?.body).toEqual({ user: 'alice', expectedDevicePubkey: devicePubkey });
+    expect(dialog('[data-testid="cloud-pair-result"]')?.getAttribute('data-state')).toBe('confirmed');
+    expect(dialog('[data-testid="cloud-pair-result"]')?.textContent).toContain('iPhone 16 is paired as alice.');
+    expect(hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/devices').length).toBeGreaterThan(deviceFetchesBefore);
+
+    // Polling stopped cleanly after confirmation.
+    const pollsAfterConfirm = pairPolls();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(pairPolls()).toBe(pollsAfterConfirm);
+  });
+
+  it('uses Cloud QR directly when only Cloud is published and stops polling on close', async () => {
+    vi.useFakeTimers();
+    const hub = fakeHub();
+    hub.status.ssh = { ...hub.status.ssh, enabled: false, listening: false };
+    hub.status.wss = { listen: '', locked: false, listening: false, urls: [] };
+    hub.status.cloud = {
+      url: 'https://cloud.example.com',
+      locked: false,
+      publish: true,
+      signedIn: true,
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      published: true,
+      connected: true,
+      activeSessions: 0,
+      rtcAvailable: true,
+    };
+
+    const flush = async () => {
+      for (let i = 0; i < 4; i++) await act(async () => Promise.resolve());
+    };
+
+    useAccess.setState({ loaded: true, rev: 1, capabilities: caps(true) });
+    await act(async () => root.render(createElement(RemotePage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+
+    await act(async () => tab('pairing').click());
+    await flush();
+    await act(async () => q<HTMLButtonElement>('[data-action="pair"]')!.click());
+    await flush();
+    await act(async () => dialog('[role="radio"][data-value="mobile"]')!.click());
+    await flush();
+
+    // Only Cloud is available -> no segmented choice, not blocked, directly issues Cloud QR.
+    expect(dialog('[data-testid="pair-mobile-method"]')).toBeNull();
+    expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(false);
+
+    await act(async () => dialog('[data-action="issue"]')!.click());
+    await flush();
+    expect(dialog('[data-testid="cloud-pair-qr"] svg.qr-code')).not.toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    const pollsBeforeClose = hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/remote/cloud/pair/ps-cloud-1').length;
+    expect(pollsBeforeClose).toBe(1);
+
+    // Closing dialog stops polling cleanly.
+    await act(async () => dialog('.modal-head button')!.click());
+    expect(dialog()).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(hub.calls.filter((c) => c.method === 'GET' && c.url === '/api/remote/cloud/pair/ps-cloud-1').length).toBe(pollsBeforeClose);
   });
 });
 

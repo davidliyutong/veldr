@@ -68,9 +68,21 @@
   border-color: var(--done);
   color: var(--done);
 }
+.tag.remote-warn {
+  border-color: var(--warning);
+  color: var(--warning);
+}
 .tag .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
+}
+.remote-cloud-login {
+  gap: 8px;
+}
+.remote-cloud-user {
+  font-size: var(--fs-md);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Labels and their values, in two columns where there is room. */

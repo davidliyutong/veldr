@@ -1,12 +1,13 @@
-// Pairing a device with a one-time code (docs/features/46-remote-mode.md):
-// the administrator chooses the user and the device class, the hub issues
-// a code (POST /api/access/pair-codes) shown here with its pairing offer's
-// text (`<slug>-pair:…`) as a QR code and to copy; a device that enters
-// either waits for the administrator, who
-// compares the device key's fingerprint with the one the device shows and
-// approves or rejects it. The code is followed live ({t: 'access', kind:
-// 'pair_code'} on /ws); closing before a decision withdraws it (DELETE).
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+// Pairing a device with a one-time code or Cloud QR session
+// (docs/features/46-remote-mode.md): the administrator chooses the user and
+// device class; for direct pairing the hub issues a code
+// (POST /api/access/pair-codes) shown here with its pairing offer's text
+// (`<slug>-pair:…`) as a QR code and to copy, followed live on /ws; for
+// mobile devices when Cloud is published the hub opens a Cloud QR pairing
+// session (POST /api/remote/cloud/pair), polls GET /api/remote/cloud/pair/:sid
+// every 1500ms, shows the claimed device's name and key fingerprint, and
+// confirms via POST /api/remote/cloud/pair/:sid/confirm.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CheckCircle2, X, XCircle } from 'lucide-react';
 import { subscribeAccessChanges, useAccess, type DeviceClass, type Level } from '../../access';
 import { accessErrorText, createAccessUser, type AccessGrant, type AccessUser } from '../../accessApi';
@@ -20,6 +21,9 @@ import { Callout, useNow } from './ui';
 import {
   approvePairCode,
   cancelPairCode,
+  CloudPairState,
+  confirmCloudPair,
+  fetchCloudPair,
   fetchPairCode,
   formatPairingCode,
   isLiveCode,
@@ -28,6 +32,10 @@ import {
   PairCodeError,
   PairCodeState,
   RemoteSetting,
+  startCloudPair,
+  type CloudPairConfirmed,
+  type CloudPairCreated,
+  type CloudPairStatus,
   type IssuedPairCode,
   type PairCodeView,
   type RemoteStatus,
@@ -35,12 +43,27 @@ import {
 
 const LEVELS: readonly Level[] = ['view', 'operate', 'admin'];
 const DEVICE_CLASSES: readonly DeviceClass[] = ['desktop', 'mobile'];
+const MobileMethod = { Cloud: 'cloud', Wss: 'wss' } as const;
+type MobileMethod = (typeof MobileMethod)[keyof typeof MobileMethod];
+const MOBILE_METHODS: readonly MobileMethod[] = [MobileMethod.Cloud, MobileMethod.Wss];
+const CLOUD_PAIR_POLL_MS = 1500;
 /** The user select's item that creates a user. */
 const NEW_USER = '\0new';
 
 /** Where the dialog sends the administrator: the Publishing tab, or the grants. */
 export const PairTarget = { Publishing: 'publishing', Grants: 'grants' } as const;
 export type PairTarget = (typeof PairTarget)[keyof typeof PairTarget];
+
+/** Whether Cloud publishing is active and ready to pair mobile devices. */
+export function isCloudPublished(status: RemoteStatus | undefined): boolean {
+  const c = status?.cloud;
+  return Boolean(c && c.signedIn && c.publish && c.published);
+}
+
+/** Whether a trusted (non-self-signed) direct WSS endpoint is listening. */
+function isTrustedWss(status: RemoteStatus | undefined): boolean {
+  return Boolean(status?.wss.listening && !status.wss.selfSigned);
+}
 
 /** A user's level on every resource: the highest of their default level
  * and the grants on `*` of them and of every user; whether grants on tags
@@ -80,10 +103,15 @@ function endpointProblem(status: RemoteStatus | undefined, cls: DeviceClass): Pr
   if (!status) return undefined;
   const ssh = status.ssh.enabled && status.ssh.listening;
   const wss = status.wss.listening;
+  const cloud = isCloudPublished(status);
+  if (cls === 'mobile') {
+    if (cloud) return undefined;
+    if (!ssh && !wss) return Problem.NotPublished;
+    if (!wss) return Problem.MobileNoWss;
+    if (status.wss.selfSigned) return Problem.MobileSelfSigned;
+    return undefined;
+  }
   if (!ssh && !wss) return Problem.NotPublished;
-  if (cls !== 'mobile') return undefined;
-  if (!wss) return Problem.MobileNoWss;
-  if (status.wss.selfSigned) return Problem.MobileSelfSigned;
   return undefined;
 }
 
@@ -92,6 +120,17 @@ interface Shown {
   issued: IssuedPairCode;
   code: PairCodeView;
   skew: number;
+}
+
+/** An open Cloud QR pairing session created by POST /api/remote/cloud/pair. */
+interface CloudShown {
+  created: CloudPairCreated;
+  user: string;
+  deviceClass: DeviceClass;
+  level: Level | null;
+  defaultGrant: boolean;
+  status: CloudPairStatus;
+  confirmed?: CloudPairConfirmed;
 }
 
 export function PairDeviceDialog({
@@ -108,10 +147,11 @@ export function PairDeviceDialog({
   onClose(): void;
   /** Closes the dialog and shows a place of the page. */
   onGo(target: PairTarget): void;
-  /** Something the page shows changed (a user was created). */
+  /** Something the page shows changed (a user was created or a Cloud device was paired). */
   onChanged(): void;
 }) {
   const [shown, setShown] = useState<Shown>();
+  const [cloudShown, setCloudShown] = useState<CloudShown>();
   // A code that may still be claimed is withdrawn when the dialog goes away.
   const live = useRef<string | undefined>(undefined);
   const liveId = shown && isLiveCode(shown.code.state) ? shown.code.id : undefined;
@@ -125,6 +165,27 @@ export function PairDeviceDialog({
     [],
   );
   useClosable(onClose);
+
+  const updateCloud = useCallback((next: CloudPairStatus) => {
+    setCloudShown((prev) => (prev && prev.created.sessionId === next.sessionId ? { ...prev, status: next } : prev));
+  }, []);
+
+  const confirmCloud = useCallback((res: CloudPairConfirmed) => {
+    setCloudShown((prev) =>
+      prev && prev.created.sessionId === res.session.id
+        ? {
+            ...prev,
+            confirmed: res,
+            status: {
+              ...prev.status,
+              status: CloudPairState.Confirmed,
+              deviceName: res.device.name || prev.status.deviceName,
+              deviceClass: res.device.deviceClass,
+            },
+          }
+        : prev,
+    );
+  }, []);
 
   const title = t('remote.pair.title');
   return (
@@ -153,6 +214,15 @@ export function PairDeviceDialog({
             onAnother={() => setShown(undefined)}
             onClose={onClose}
           />
+        ) : cloudShown ? (
+          <CloudPairStep
+            shown={cloudShown}
+            onUpdate={updateCloud}
+            onConfirmed={confirmCloud}
+            onChanged={onChanged}
+            onAnother={() => setCloudShown(undefined)}
+            onClose={onClose}
+          />
         ) : (
           <ChooseStep
             status={status}
@@ -162,6 +232,16 @@ export function PairDeviceDialog({
             onCancel={onClose}
             onChanged={onChanged}
             onIssued={(issued) => setShown({ issued, code: issued.code, skew: issued.code.createdAt - Date.now() })}
+            onCloudIssued={(created, user, level, defaultGrant) =>
+              setCloudShown({
+                created,
+                user,
+                deviceClass: 'mobile',
+                level,
+                defaultGrant,
+                status: { sessionId: created.sessionId, status: CloudPairState.Open, expiresAt: created.expiresAt },
+              })
+            }
           />
         )}
       </div>
@@ -177,6 +257,7 @@ function ChooseStep({
   onCancel,
   onChanged,
   onIssued,
+  onCloudIssued,
 }: {
   status: RemoteStatus | undefined;
   users: readonly AccessUser[];
@@ -185,6 +266,7 @@ function ChooseStep({
   onCancel(): void;
   onChanged(): void;
   onIssued(issued: IssuedPairCode): void;
+  onCloudIssued(created: CloudPairCreated, user: string, level: Level | null, defaultGrant: boolean): void;
 }) {
   const me = useAccess((s) => s.capabilities?.user);
   const active = useMemo(() => users.filter((u) => !u.disabled), [users]);
@@ -197,6 +279,7 @@ function ChooseStep({
   const [newId, setNewId] = useState('');
   const [newName, setNewName] = useState('');
   const [cls, setCls] = useState<DeviceClass>('desktop');
+  const [mobileMethod, setMobileMethod] = useState<MobileMethod>(MobileMethod.Cloud);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [saveError, setSaveError] = useState<string>();
@@ -205,9 +288,13 @@ function ChooseStep({
   const creating = user === NEW_USER;
   const target = creating ? newId.trim() : user;
   const { level, tagged } = userLevel(target, users, grants);
+  const cloudReady = isCloudPublished(status);
+  const wssTrusted = isTrustedWss(status);
+  const showMobileMethod = cls === 'mobile' && cloudReady && wssTrusted;
+  const useCloud = cls === 'mobile' && cloudReady && (!wssTrusted || mobileMethod === MobileMethod.Cloud);
   const problem = endpointProblem(status, cls);
   const blocked = problem !== undefined && NO_ENDPOINT.has(problem);
-  const codesOff = status !== undefined && !status.pairing.code && !codesOn;
+  const codesOff = !useCloud && status !== undefined && !status.pairing.code && !codesOn;
 
   const issue = async () => {
     if (!target || busy || blocked) return;
@@ -223,6 +310,13 @@ function ChooseStep({
       // Made: chosen from the list from now on, so trying again does not make it twice.
       setUser(target);
       onChanged();
+    }
+    if (useCloud) {
+      const res = await startCloudPair(target, 'mobile');
+      setBusy(false);
+      if (res.ok) onCloudIssued(res.data, target, level, defaultAdminGrant(grants));
+      else setError(res.error);
+      return;
     }
     const res = await issuePairCode(target, cls);
     setBusy(false);
@@ -305,6 +399,26 @@ function ChooseStep({
             ))}
           </div>
         </div>
+        {showMobileMethod && (
+          <div className="remote-row" data-testid="pair-mobile-method">
+            <span className="remote-label">{t('remote.pair.method')}</span>
+            <div className="segmented sm" role="radiogroup" aria-label={t('remote.pair.method')}>
+              {MOBILE_METHODS.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  data-value={m}
+                  aria-checked={mobileMethod === m}
+                  className={mobileMethod === m ? 'on' : ''}
+                  onClick={() => setMobileMethod(m)}
+                >
+                  {t(`remote.pair.method.${m}` as MessageKey)}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         {target && (
           <p className="setting-desc" data-testid="pair-level">
             {t(tagged ? 'remote.pair.levelTagged' : 'remote.pair.level', { level: levelLabel(level) })}
@@ -318,6 +432,7 @@ function ChooseStep({
             </button>
           </Callout>
         )}
+        {useCloud && status?.cloud && !status.cloud.rtcAvailable && <Callout kind="warning">{t('remote.cloud.rtcUnavailable')}</Callout>}
         {problem && !(problem === Problem.NotPublished && error === PairCodeError.NotPublished) && (
           <Callout kind="warning">
             {problem === Problem.NotPublished ? t('error.remote_not_published') : t(`remote.pair.${problem}` as MessageKey)} {toPublishing}
@@ -343,7 +458,7 @@ function ChooseStep({
           {t('dialog.cancel')}
         </button>
         <button type="button" className="primary" data-action="issue" disabled={!target || busy || blocked} onClick={() => void issue()}>
-          {t('remote.pair.issue')}
+          {t(useCloud ? 'remote.pair.issueCloud' : 'remote.pair.issue')}
         </button>
       </div>
     </>
@@ -495,6 +610,192 @@ function CodeStep({
               {t('remote.pair.reject')}
             </button>
             <button type="button" className="primary" data-action="approve" disabled={busy} onClick={() => void decide(true)}>
+              {t('remote.pair.approve')}
+            </button>
+          </>
+        ) : (
+          <button type="button" onClick={onClose}>
+            {t('dialog.cancel')}
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
+function CloudPairStep({
+  shown,
+  onUpdate,
+  onConfirmed,
+  onChanged,
+  onAnother,
+  onClose,
+}: {
+  shown: CloudShown;
+  onUpdate(status: CloudPairStatus): void;
+  onConfirmed(res: CloudPairConfirmed): void;
+  onChanged(): void;
+  onAnother(): void;
+  onClose(): void;
+}) {
+  const { created, user, deviceClass, level, defaultGrant, status, confirmed } = shown;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const confirmingRef = useRef(false);
+  const notifiedRef = useRef(false);
+  const onChangedRef = useRef(onChanged);
+  useEffect(() => {
+    onChangedRef.current = onChanged;
+  }, [onChanged]);
+  const notifyConfirmed = useCallback(() => {
+    if (!notifiedRef.current) {
+      notifiedRef.current = true;
+      onChangedRef.current();
+    }
+  }, []);
+
+  const isPending = !confirmed && (status.status === CloudPairState.Open || status.status === CloudPairState.Claimed);
+  const now = useNow(isPending);
+  const lapsed = isPending && now >= status.expiresAt;
+  const live = isPending && !lapsed;
+
+  useEffect(() => {
+    if (!live) return;
+    let active = true;
+    let inFlight = false;
+    const poll = async () => {
+      if (!active || inFlight || confirmingRef.current) return;
+      inFlight = true;
+      try {
+        const res = await fetchCloudPair(created.sessionId);
+        if (!active) return;
+        if (res.ok) {
+          setError(undefined);
+          onUpdate(res.data);
+          if (res.data.status === CloudPairState.Confirmed) notifyConfirmed();
+        } else {
+          setError(res.error);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    const id = window.setInterval(() => void poll(), CLOUD_PAIR_POLL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [live, created.sessionId, onUpdate, notifyConfirmed]);
+
+  const approve = async () => {
+    if (busy || confirmingRef.current) return;
+    confirmingRef.current = true;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const res = await confirmCloudPair(created.sessionId, {
+        user,
+        expectedDevicePubkey: status.devicePubkey,
+      });
+      if (res.ok) {
+        onConfirmed(res.data);
+        notifyConfirmed();
+      } else {
+        setError(res.error);
+      }
+    } finally {
+      confirmingRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const head = (
+    <p className="setting-desc remote-pair-for">
+      {t('remote.pair.for', { user, cls: deviceClassLabel(deviceClass) })}
+      {` · ${levelLabel(level)}`}
+    </p>
+  );
+
+  const claimed = status.status === CloudPairState.Claimed && !lapsed && !confirmed;
+  const final = !live;
+  let body: ReactNode;
+  if (status.status === CloudPairState.Open && !lapsed && !confirmed) {
+    body = (
+      <div className="remote-pair-code" data-testid="cloud-pair-qr">
+        <p>{t('remote.pair.cloud.scan', { user })}</p>
+        <QrCode text={created.qrText} label={t('remote.pair.cloud.qr')} />
+        <div className="remote-inline">
+          <CopyButton text={created.qrText} label={t('remote.pair.cloud.copyPayload')} withText />
+          <span className="muted small" data-testid="cloud-pair-countdown">
+            {t('remote.pair.expiresIn', { time: formatCountdown(status.expiresAt - now) })}
+          </span>
+        </div>
+        <p className="muted small">{t('remote.pair.waiting')}</p>
+      </div>
+    );
+  } else if (claimed) {
+    const deviceLabel = status.deviceName || t('remote.pair.cloud.unknownDevice');
+    body = (
+      <div className="remote-pair-claim" data-testid="cloud-pair-claim">
+        <p>
+          <strong>{t('remote.pair.cloud.claimed', { device: deviceLabel })}</strong>
+        </p>
+        <Callout kind="warning">{t('remote.pair.compare')}</Callout>
+        <div className="remote-fields">
+          <span className="remote-label">{t('remote.pair.fingerprint')}</span>
+          <code className="remote-fingerprint" data-testid="cloud-pair-fingerprint">
+            {status.fingerprint ?? '—'}
+          </code>
+          <span className="remote-label">{t('remote.pair.transport')}</span>
+          <span>{t('remote.pair.transport.cloud')}</span>
+        </div>
+        <span className="muted small" data-testid="cloud-pair-countdown">
+          {t('remote.pair.expiresIn', { time: formatCountdown(status.expiresAt - now) })}
+        </span>
+      </div>
+    );
+  } else {
+    const finalState =
+      confirmed || status.status === CloudPairState.Confirmed ? CloudPairState.Confirmed : lapsed ? CloudPairState.Expired : status.status;
+    const ok = finalState === CloudPairState.Confirmed;
+    const deviceLabel = confirmed?.device.name || status.deviceName || t('remote.pair.cloud.unknownDevice');
+    const resultText = ok
+      ? t('remote.pair.result.approved', { device: deviceLabel, user: confirmed?.device.user ?? user })
+      : finalState === CloudPairState.Cancelled
+        ? t('remote.pair.cloud.result.cancelled')
+        : t('remote.pair.cloud.result.expired');
+    body = (
+      <div className={`remote-pair-result ${ok ? 'ok' : ''}`} data-testid="cloud-pair-result" data-state={finalState}>
+        {ok ? <CheckCircle2 aria-hidden /> : <XCircle aria-hidden />}
+        <span>{resultText}</span>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <div className="dialog-body remote-pair-step">
+        {head}
+        {defaultGrant && <Callout kind="warning">{t('remote.pair.defaultGrant')}</Callout>}
+        {body}
+        {error && <Callout kind="error">{accessErrorText(error)}</Callout>}
+      </div>
+      <div className="dialog-actions">
+        {final ? (
+          <>
+            <button type="button" onClick={onAnother}>
+              {t('remote.pair.another')}
+            </button>
+            <button type="button" className="primary" onClick={onClose}>
+              {t('remote.pair.done')}
+            </button>
+          </>
+        ) : claimed ? (
+          <>
+            <button type="button" disabled={busy} onClick={onClose}>
+              {t('dialog.cancel')}
+            </button>
+            <button type="button" className="primary" data-action="approve" disabled={busy} onClick={() => void approve()}>
               {t('remote.pair.approve')}
             </button>
           </>
