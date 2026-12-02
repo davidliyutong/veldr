@@ -49,8 +49,8 @@
 - **查找**：按 ⌘F（其他系统为 Ctrl+Shift+F）可在窗格的输出里查找文字，包括滚动回看的内容。
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传并粘贴路径；任何路径都可以下载，文件夹打包成 zip。
   状态栏显示传输进度。
-- **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`），或发布桌面应用的内置 hub，默认都不监听 TCP 端口；已配对的桌面应用（经 SSH 或 WSS）与 Mobile PWA（经管理员发布的 WSS 端点）通过 Noise IK hublink 连接。
-  设备用 hub 管理员批准的一次性配对码配对。
+- **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`），或发布桌面应用的内置 hub，默认不监听 TCP 端口、也不内置任何硬编码 Cloud 地址；已配对的桌面应用（经 SSH 或 WSS）与 Mobile PWA（经直连 WSS，或经可选自建 Cloud Worker `cloud.xxx.yy` 与同站纯静态 PWA `mobile.xxx.yy` 承载的 WebRTC）均通过端到端 Noise IK hublink 连接。
+  设备通过 hub 管理员核对密钥指纹后批准的一次性配对码或 Cloud 二维码配对。
   已配对客户端共享终端、布局与对话，每个用户和设备类别的权限由 hub 数据库中按标签授予的权限决定（在另有授权之前，所有用户都有完全权限）。
 - **插件与右侧栏**：以插件形式提供的功能会添加面板、窗格、命令和状态栏项目；每个插件都可以在“设置 › 插件”中关闭，右侧栏图标也支持在本地拖拽排序或隐藏；按住 Cmd（Windows 和 Linux 上为 Alt）上下来回滑动即可从列表中选择工具，松开按键即切换（macOS 上每走一格触控板会轻震一下）。
 - **文件资源管理器**：机器上文件的树，跟随当前终端，支持全项目文件名筛选（含正则表达式）；把条目拖到终端即粘贴其路径，拖到对话中即作为文件附加；编辑器内置 Markdown 预览/分栏/源码模式，保存时绝不会覆盖在机器上发生的修改；新标签页里的“便笺”可随手记录，保存时再选择位置（[28](docs/features/28-file-explorer.md)）。
@@ -117,7 +117,7 @@
   <tr>
     <td width="50%" valign="top">
       <a href="docs/images/security.zh-CN.png"><img src="docs/images/security.zh-CN.png" width="100%" alt="远程访问设置：用户与按标签授权"></a>
-      <br><b>远程访问：</b>在设置中直接通过 SSH 或 WSS 发布 hub，用一次性配对码及其二维码配对设备，并管理已配对设备、用户和按标签授予的权限。
+      <br><b>远程访问：</b>在设置中直接通过 SSH、WSS 或可选自建 Cloud 发布 hub，用一次性配对码或 Cloud 二维码配对设备，并管理已配对设备、用户和按标签授予的权限。
     </td>
     <td width="50%" valign="top">
       <a href="docs/images/browser.zh-CN.png"><img src="docs/images/browser.zh-CN.png" width="100%" alt="浏览器窗格里的远端训练仪表盘和端口转发列表"></a>
@@ -266,15 +266,14 @@ ARCH=x64 make desktop-dist       # 其他架构；默认使用当前 Node 的架
 
 ## 远程访问
 
-hub 默认不监听任何 TCP 端口，也不提供浏览器 WebUI。
+hub 默认不监听任何 TCP 端口，不内置任何硬编码 Cloud 地址，也不提供浏览器 WebUI。
 Linux 与 macOS 上的无头 `veldr serve` 仅在 `0600` Unix socket（`<run>/client.sock`）上接受端到端加密的 Noise IK hublink 会话，可通过 SSH 访问（`veldr dial`、`veldr pair`、`veldr devices`；非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）。
-管理员在「设置 › 远程访问」中发布 hub：开启 SSH，以及供手机等没有 SSH 的设备使用、承载同样 Noise IK 会话的 WSS 直连端点（也可用 `veldr serve --wss-listen <host:port>`，并用 `--wss-cert`/`--wss-key` 指定手机浏览器信任的证书）。
-桌面应用的内置 hub 在发布之前不监听任何端口，发布方式相同。
-设备用「配对设备」签发的一次性配对码配对：设备扫描二维码或粘贴配对文本，管理员核对两端显示的密钥指纹后批准；有 SSH 登录权限的桌面应用也可以通过 SSH 配对。
+管理员在「设置 › 远程访问」中发布 hub（无头 `veldr serve` 与桌面应用内置 hub 方式完全一致，后者发布前不监听任何端口）：可启用 SSH、直连 WSS 端点（`remote.wss.listen` 或 `veldr serve --wss-listen <host:port>`，配合 `--wss-cert`/`--wss-key` 提供手机浏览器信任的证书），或连接可选自建的 Cloudflare Workers Cloud 服务（`cloud/`，如 `cloud.xxx.yy`，搭配部署在同站子域名 `mobile.xxx.yy` 且通过 `/config.json` 配置的纯静态 Mobile PWA `mobile/`），经 WebRTC DataChannels（`veldr-rtc`）穿透 NAT 连接手机，同时 Noise IK 加密全程端到端。
+设备用「配对设备」签发的一次性直连配对码或 v1 Cloud 二维码配对：设备扫描二维码或粘贴配对文本，管理员核对两端显示的密钥指纹后批准；有 SSH 登录权限的桌面应用也可以通过 SSH 配对。
 已配对的桌面应用与 Mobile PWA（`device_class: "mobile"`，仅限注意力收件箱、聊天与终端）可以同时使用同一个 hub。
 每个用户能做什么（查看、操作、管理）由 hub 数据库中的标签授权与设备类别决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。
 可通过 `--audit-log` 记录安全相关事件；桌面应用的内置 hub 把它们记在 `~/.veldr/audit.log`。
-详见 [docs/deployment.md](docs/deployment.md)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。
+详见 [docs/deployment.md](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare)、[46 号文档](docs/features/46-remote-mode.md) 和 [SECURITY.md](SECURITY.md)。
 
 ## 离线（air-gap）环境
 
@@ -297,7 +296,7 @@ code-server 和扩展在运行 veldr 的主机上准备好，再推送到各台�
 ## 文档
 
 - [docs/reference.md](docs/reference.md)：参数、快捷键、环境变量、文件位置
-- [docs/deployment.md](docs/deployment.md)：无头 hub、远程模式、离线安装、远程资源、作为服务运行
+- [docs/deployment.md](docs/deployment.md)：无头 hub、远程模式、在 Cloudflare 上自建 Cloud 与 Mobile PWA、离线安装、远程资源、作为服务运行
 - [docs/architecture.md](docs/architecture.md)：组件与协议
 - [docs/features/](docs/features/README.md)：每个功能一篇设计文档，包括考虑过的方案与取舍
 - [SECURITY.md](SECURITY.md)：威胁模型与漏洞报告

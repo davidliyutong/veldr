@@ -5,6 +5,7 @@ veldr runs on one host (your laptop inside the desktop app, or an always-on Linu
 - [Headless hub (CLI)](#headless-hub-cli)
 - [Desktop app](#desktop-app)
 - [Remote mode (hublink)](#remote-mode-hublink)
+- [Self-hosting Cloud & Mobile PWA on Cloudflare](#self-hosting-cloud--mobile-pwa-on-cloudflare)
 - [Air-gapped networks](#air-gapped-networks)
 - [Remote resources](#remote-resources)
 - [Running as a service](#running-as-a-service)
@@ -203,13 +204,12 @@ command="veldr dial --instance X",restrict ssh-ed25519 AAAA...
   ```
 
   On a tailnet, Tailscale issues a certificate browsers trust for the host's name: `tailscale cert hub.tail1234.ts.net` writes `hub.tail1234.ts.net.crt` and `.key`; give them as the certificate and key, listen on the Tailscale address (`100.x.y.z:8443`) or every interface, and put `hub.tail1234.ts.net` in `remote.wss.advertise` so pairing offers name it instead of the hub's own addresses. `tailscale cert` renews it when run again (a cron job or timer); the hub serves the renewed files within the hour.
-
-  Neither host accepts WebRTC sessions.
-- **Pairing a phone or a desktop app by code:** in **Settings › Remote Access › Pair a Device** an administrator issues a one-time code for a user and device class; the device scans its QR code or takes the pasted pairing text (`veldr-pair:…`; a desktop app also takes the code typed in with the hub's key and SSH target), and the administrator compares the fingerprint both show and approves ([46](features/46-remote-mode.md#pairing-codes)). A code lives 5 minutes; a phone needs the WSS endpoint with a certificate its browser trusts, a desktop app WSS or SSH. This is how a phone pairs: it shows no key to register with `veldr pair`.
+- **Cloud signaling & WebRTC (optional, both hosts):** to reach a hub across NATs without exposing a public TCP port, configure `remote.cloud.url` in **Settings › Remote Access** (or `veldr serve --cloud-url https://cloud.xxx.yy` / `VELDR_CLOUD_URL`; zero hardcoded default), sign in via RFC 8628 device-code login (`<data>/hub-cloud.json`, mode `0600`), and turn on `remote.cloud.publish`. Both `veldr serve` and `veldr desktop` maintain a signaling WebSocket to the Cloud Worker's `HubSignalingDO` and lazily spawn the Go/Pion `veldr-rtc` helper (`make build-rtc`, bundled beside the hub binary or pointed to via `VELDR_RTC_BIN`) only when an incoming WebRTC offer arrives; Noise IK stays end to end above WebRTC DataChannels ([Self-hosting Cloud & Mobile PWA on Cloudflare](#self-hosting-cloud--mobile-pwa-on-cloudflare), [46](features/46-remote-mode.md#cloud-connectivity-webrtc-answerer-and-cloud-qr-pairing-backendkernelhublinkcloudts-transportswebrtc)).
+- **Pairing a phone or a desktop app:** in **Settings › Remote Access › Pair a Device** an administrator pairs a device either via a **v1 Cloud QR session** (for `mobile` when Cloud is published: scan/paste the QR payload, compare fingerprints, confirm) or via a **one-time direct pairing code** (`veldr-pair:…`; for `desktop` over SSH/WSS or `mobile` over a trusted WSS endpoint without Cloud). Direct codes and Cloud QR sessions live 5 minutes; a phone shows no key to register with `veldr pair` ([46](features/46-remote-mode.md#pairing-codes)).
 
 ### Publishing a hub
 
-The `remote.*` settings, which only an administrator may change, say what a hub opens, the same for `veldr serve` and the desktop app's built-in hub ([46](features/46-remote-mode.md#publishing-a-hub-both-hosts)): `remote.ssh` (`auto`: on for a headless hub, off for the built-in one; `client.sock` and `veldr dial`, Linux and macOS only, so a Windows hub publishes over WSS only), `remote.wss.listen`, `remote.wss.cert`, `remote.wss.key`, `remote.wss.advertise` (the URLs pairing offers name instead of the hub's own), `remote.pairing.code` and `remote.pairing.requests`. They apply at once, without a restart; `GET /api/remote` reports what listens and why not (`ssh_unsupported_platform`, `ssh_listen_failed`, `wss_address_in_use`, `wss_listen_denied`, `wss_cert_unreadable`, `wss_cert_key_pair`). A restricted key's `authorized_keys` line for the hub's binary and instance is shown there too (`command="…",restrict`).
+The `remote.*` settings, which only an administrator may change, say what a hub opens, the same for `veldr serve` and the desktop app's built-in hub ([46](features/46-remote-mode.md#publishing-a-hub-both-hosts)): `remote.ssh` (`auto`: on for a headless hub, off for the built-in one; `client.sock` and `veldr dial`, Linux and macOS only, so a Windows hub publishes over WSS or Cloud WebRTC), `remote.wss.listen`, `remote.wss.cert`, `remote.wss.key`, `remote.wss.advertise` (the URLs pairing offers name instead of the hub's own), `remote.pairing.code`, `remote.pairing.requests`, `remote.cloud.url` (zero hardcoded default; `--cloud-url` / `VELDR_CLOUD_URL`) and `remote.cloud.publish`. They apply at once, without a restart; `GET /api/remote` reports what is active and any error (`ssh_unsupported_platform`, `ssh_listen_failed`, `wss_address_in_use`, `wss_listen_denied`, `wss_cert_unreadable`, `wss_cert_key_pair`, `cloud_unreachable`, `cloud_auth_expired`, `cloud_login_denied`, `cloud_login_expired`, `cloud_publish_failed`, `cloud_rtc_unavailable`). A restricted key's `authorized_keys` line for the hub's binary and instance is shown there too (`command="…",restrict`).
 
 ### Guardrails
 
@@ -218,6 +218,75 @@ The `remote.*` settings, which only an administrator may change, say what a hub 
 - The terminal core's API is reachable only through an allowlist: clients reach terminals and layouts, never the hub's machine, file or server commands.
 
 See [SECURITY.md](../SECURITY.md) for the threat model.
+
+## Self-hosting Cloud & Mobile PWA on Cloudflare
+
+Neither the Hub nor the Mobile PWA hardcodes a Cloud URL. Committed Wrangler configs (`cloud/wrangler.toml`, `mobile/wrangler.toml`, `site/wrangler.jsonc`) are open-source templates free of personal IDs or live domains (enforced by `scripts/check.sh`); your deployment settings live in git-ignored `wrangler.local.toml` files.
+
+### 1. Deploy the Cloud Worker (`cloud.xxx.yy`)
+
+`cloud/` deploys as a single Cloudflare Worker serving both the Account/Admin Portal SPA (`[assets]` from `cloud/web/dist`) and the API, D1 database, per-Hub Hibernatable `HubSignalingDO`, `*/15 * * * *` retention cron, and optional `PUSH_QUEUE` (falling back to inline `ctx.waitUntil()` if Queues is unavailable or `SKIP_PUSH_QUEUE=1`). There is zero Email OTP or mail-server dependency.
+
+1. Authenticate Wrangler (`pnpm -C cloud exec wrangler login`) after running `make deps`.
+2. Provision D1 (and optional `PUSH_QUEUE`) and write git-ignored `cloud/wrangler.local.toml`:
+
+```bash
+CF_DOMAIN=cloud.xxx.yy \
+PUBLIC_URL=https://cloud.xxx.yy \
+COOKIE_DOMAIN=xxx.yy \
+CORS_ALLOWED_ORIGINS=https://mobile.xxx.yy \
+make cloud-cf-init
+```
+
+To regenerate `cloud/wrangler.local.toml` against an existing D1 database instead of creating a new one, run `CF_D1_ID=<d1-uuid> ... make cloud-cf-config` (`scripts/cloud-cf-config.sh`). Optional environment variables: `TURN_URLS` (comma-separated `turns:`/`turn:` URIs), `TURN_HMAC_ALG` (`SHA-1` default or `SHA-256`), `VAPID_SUBJECT` (`mailto:…`), `CF_PUSH_QUEUE`, `CF_PREVIEW_D1_ID` (separate D1 database for `make cloud-preview`), and `SKIP_PUSH_QUEUE=1`.
+
+3. Generate and store Worker secrets (`APP_SECRET`, one-off `BOOTSTRAP_SECRET` printed once, optional `TURN_SHARED_SECRET` via prompt / env / `WITH_TURN=auto`, and optional P-256 `VAPID_PUBLIC_KEY` + `VAPID_PRIVATE_KEY_JWK` via prompt / `WITH_VAPID=1`):
+
+```bash
+make cloud-cf-secrets
+```
+
+4. Apply D1 migrations and deploy (builds `cloud/web/dist` and deploys API + Durable Object + portal assets + cron):
+
+```bash
+cd cloud && pnpm exec wrangler d1 migrations apply DB --remote --config wrangler.local.toml && cd ..
+make cloud-deploy
+```
+
+5. **First-run bootstrap & external OIDC:** open `https://cloud.xxx.yy/setup`, enter the one-off `BOOTSTRAP_SECRET`, and create the initial admin account (atomic single-winner; `/setup` locks once an active admin exists). Optionally open `/admin/settings` to configure an external OIDC provider (`issuer`, `client_id`, `client_secret` encrypted at rest with `APP_SECRET`, `scopes`, `admin_group`, `auto_register`, `allow_email_link`), click **Test Discovery** (`POST /api/admin/oidc/test`) to validate `/.well-known/openid-configuration`, and register the shown callback URL (`https://cloud.xxx.yy/api/auth/oidc/callback`) at your IdP.
+
+### 2. Deploy the static Mobile PWA (`mobile.xxx.yy`)
+
+`mobile/` builds a pure static PWA deployed via Cloudflare Workers Static Assets (`mobile/public/_headers` enforces strict CSP, HSTS, `Permissions-Policy: camera=(self)` and `Cache-Control: no-store` on `/config.json` and `/sw.js`). Generate git-ignored `mobile/wrangler.local.toml` and `mobile/public/config.json`, then build and deploy:
+
+```bash
+MOBILE_DOMAIN=mobile.xxx.yy \
+CLOUD_URL=https://cloud.xxx.yy \
+make mobile-cf-config
+make mobile-deploy
+```
+
+- **Direct WSS-only mode:** omit `CLOUD_URL` (`MOBILE_DOMAIN=mobile.xxx.yy make mobile-cf-config`) to write `{}` into `mobile/public/config.json`; the PWA hides Cloud login and pairs directly over trusted WSS endpoints.
+- **Same-site cookie & Public Suffix List (PSL) rule:** in Cloud mode, `mobile.xxx.yy` sends `credentials: 'include'` requests to `cloud.xxx.yy` using `HttpOnly; Secure; SameSite=Lax` cookies. Both hostnames **must** share a registrable parent domain (`COOKIE_DOMAIN=xxx.yy`) and `CORS_ALLOWED_ORIGINS` on Cloud must list the exact Mobile origin (`https://mobile.xxx.yy`). Domains on the Public Suffix List such as `*.workers.dev` cannot share cookies across subdomains — use a custom domain you control for same-site Cloud + Mobile deployments (`*.workers.dev` remains usable for standalone portal access or direct WSS-only PWA).
+
+### 3. Local testing & real-device HTTPS workflow
+
+```bash
+make build-rtc                        # build Go/Pion WebRTC helper -> dist/webrtc/veldr-rtc
+make dev-cloud                        # local Bun+SQLite Cloud (:8787, dist/cloud-dev.db) + Portal Vite (:5174)
+make dev-mobile                       # Mobile PWA Vite dev server (:5175, proxies /api and /v1 to :8787)
+make dev-cloud-worker                 # build cloud/web and run real wrangler dev (local D1 + DO on :8787; secrets in cloud/.dev.vars)
+make test-cloud                       # unit tests for cloud/, cloud/web/, and mobile/
+bun test e2e/cloud-mobile.test.ts     # offline L4 test: Mobile + Local Cloud + Mock OIDC + real Hub + Go/Pion WebRTC + Noise IK
+```
+
+In local development, point a Hub at the local Cloud server via `remote.cloud.url = http://127.0.0.1:8787` (or `VELDR_CLOUD_URL=http://127.0.0.1:8787`).
+
+Because mobile browsers require HTTPS for WebCrypto, Service Workers, Web Push and the camera QR scanner, test on real phones over HTTPS using one of:
+
+- **Tailscale Serve:** `tailscale serve https / http://127.0.0.1:8787` (or proxy Vite ports over your `*.ts.net` certificate).
+- **Cloudflare Tunnel:** `cloudflared tunnel --url http://127.0.0.1:8787` (or map two hostnames on your domain for same-site cookies).
+- **Cloudflare Worker Preview:** set a separate `CF_PREVIEW_D1_ID` in `cloud/wrangler.local.toml` (distinct from production `CF_D1_ID`) and run `make cloud-preview` (`wrangler preview`).
 
 ## Air-gapped networks
 
@@ -329,6 +398,9 @@ When the usual runtime path would exceed the Unix socket address limit, the node
 | Agent collaboration waits, approvals, prompts and auto-wakes (plugin `collab`, hub host, [47](features/47-agent-collab.md)) | Per-workspace Collaboration MCP calls (default OFF per workspace): `wait_for`/`wait_for_reply` (default 30 s, max 120 s), approvals (≤ 128 pending, `collab.approvalTimeout` 60 s), `ask_user` prompts (≤ 64 pending), and opt-in automatic wakes (≤ 3 per chain, ≤ 1 queued auto-turn per agent). | End on answer, match, completion, timeout, session close, node removal, or immediately when Collaboration MCP is turned off for the workspace or the hub stops. |
 | Hublink socket and remote sessions (`<run>/client.sock`, hub host, Linux/macOS, [46](features/46-remote-mode.md)) | A headless hub binds `<run>/client.sock` (`0600` in the `0700` runtime directory of [40](features/40-shared-homes.md)) always, the desktop app's built-in hub while `remote.ssh` is on; remote clients connect via `veldr dial` (`DIAL_RELAY_MAGIC`, Noise IK) or the WSS endpoint (below). At most 8 concurrent sessions, at most 4 of them pairing-only; per session ≤ 64 concurrent requests, ≤ 32 channels, ≤ 128 `forward` streams (`bulk` lane, `operate` check on `machine:<m>`), and ≤ 16 MiB reassembly buffer. | Socket unlinked on hub shutdown, and on the built-in hub when `remote.ssh` goes off (ending its sessions). Active sessions close immediately on device revocation (`DELETE /api/devices/{did}` or `veldr devices revoke`), user disablement in `access_users`, transport drop, or hub exit; pairing-only sessions time out after 30 s idle, a claimed pairing code's at its `decideBy` (5 minutes). |
 | WSS direct endpoint (TCP, `remote.wss.listen` or `--wss-listen`, hub host, [46](features/46-remote-mode.md)) | Only while an administrator publishes it (or the flag asks for it), on `veldr serve` and the built-in hub alike: a TLS listener on `/hublink` whose connections become hublink sessions under the limits above; at most 16 connections at once, handshaking or not (TLS and WebSocket upgrade within 10 s, Noise IK within 15 s), binary frames only. | Closed when the setting is cleared (restarted when it or the certificate changes, ending its sessions) and when the hub stops; connections end with their sessions (revocation, user disablement, transport drop). |
+| Cloud connector & signaling WebSocket (`HubCloudConnector`, hub host, [46](features/46-remote-mode.md)) | While `remote.cloud.url` is set, credentials exist in `hub-cloud.json`, and `remote.cloud.publish` is on: maintains one auto-reconnecting signaling WebSocket to Cloud `HubSignalingDO` (30 s ping keepalive, 1–30 s backoff), up to 16 concurrent WebRTC peers (≤ 64 pending ICE candidates each, 30 s open timeout), and ≤ 32 cached pending Cloud QR pair metadata entries. | Ends when `remote.cloud.publish` turns off, `remote.cloud.url` changes or clears, on sign-out (`POST /api/remote/cloud/logout`), on revocation close reason (`cloud_auth_expired`), or on hub exit. |
+| WebRTC L0 helper (`veldr-rtc[.exe]`, hub host, `transports/webrtc/`, [46](features/46-remote-mode.md)) | Lazily spawned by `RtcHelperManager` (`backend/shared/proto/hublink-transports/rtc.ts`) only when the first incoming Cloud SDP offer arrives while `remote.cloud.publish` is on (private binary stdio framing; capped at 16 concurrent sessions on the hub). | Exits automatically after 60 s idle once the last WebRTC session closes, when `remote.cloud.publish` turns off (`setEnabled(false)`), on sign-out or Cloud URL change, on `stdin` EOF / `shutdown` command (2 s grace before SIGTERM/SIGKILL), or on hub exit. |
+| Cloud Worker D1 retention & `HubSignalingDO` (`cloud/`, Cloudflare Workers) | Per-Hub Hibernatable `HubSignalingDO` accepts ticket-authenticated signaling WebSockets with zero in-memory state across hibernation; scheduled cron trigger runs every 15 minutes (`*/15 * * * *`, `cloud/src/db/retention.ts`). | Sockets close on disconnect, superseding hub connect, device revocation, or account disable/delete; cron prunes expired `sessions` (and revoked sessions older than 24 h), `device_codes`, unconfirmed `pairing_sessions`, `session_leases`, `signaling_tickets`, `push_deliveries`, and stale `rate_limits` windows. |
 | Pairing codes (hub memory, [46](features/46-remote-mode.md#pairing-codes)) | Issued by an administrator: at most 4 live, each the SHA-256 of its code with its claim; one timer for the next deadline. | A code expires after 5 minutes unclaimed, a claim 5 minutes after it was made; decided codes are forgotten after 10 minutes (at most 16 kept); all are gone when the hub stops. Wrong-code counters last 5 minutes (at most 256 remotes). |
 | Built-in hub's audit log (`<data>/audit.log`, desktop host, 0600) | The desktop app's hub appends security-relevant events as JSON lines. | Rotated before it passes 5 MiB to `audit.log.1`, replacing the one before: at most two files, about 10 MiB. |
 
@@ -373,6 +445,7 @@ When the usual runtime path would exceed the Unix socket address limit, the node
 | Desktop vault unlock key                                                                                                                                                                                                              | Enrolling the desktop authenticator.                                                                                                                                                                                                                                                                                                                                                                  | `vault-unlock.json` in the Electron profile, the macOS keychain item (moved to a rebuilt app after one prompt) or the Windows Hello key `veldr-vault-<install>`; kept until removed by hand.                                                                                                                                                                                                                                                                                                                                       |
 | Hub identity (`hub-identity.json`, hub host, 0600, [46](features/46-remote-mode.md)) | Generated once on first hub start (stable random `hubId` + X25519 static keypair; atomic write, symlinks refused; blocked from generic local file APIs at all authorization levels). | Kept until removed by hand (removing rotates hub identity and invalidates pinned clients). |
 | WSS self-signed certificate (`hub-wss.json`, hub host, 0600, [46](features/46-remote-mode.md)) | Written when the WSS endpoint is first published without an operator certificate: one ECDSA P-256 key and its certificate (365 days; atomic write; blocked from generic local file APIs at all authorization levels). | One file, replaced in place: certified again with the same key 30 days before it expires; kept until removed by hand (removing gives a new key and pin, which pinned clients must take again). |
+| Hub Cloud credentials (`hub-cloud.json`, hub host, 0600, [46](features/46-remote-mode.md)) | Written atomically (`openSync('wx', 0o600)` + `fsync` + `rename`, refusing symlinks and non-regular files on read, write and removal) on Cloud device-code sign-in, bound strictly to the normalized `remote.cloud.url` (also caches up to 128 local pubkey → Cloud deviceId mappings for bidirectional revocation). | Removed automatically on `POST /api/remote/cloud/logout`, when `remote.cloud.url` is cleared or changed to another server, or when Cloud rejects credentials as expired/revoked (`cloud_auth_expired`). |
 | Paired devices and pending pair requests (`hub-<host>[-<id>].db`: `paired_devices`, `access_pending_pair_requests`, 0600) | `veldr pair` (`socket-owner`), an administrator approving a pair request (`POST /api/access/pair-requests/{rid}/approve`; the request is an unknown device's `pair_request` over `veldr dial` or `client.sock`) or a pairing code's claim (`POST /api/access/pair-codes/{cid}/approve`). Bounded to ≤ 32 paired devices and ≤ 16 pending pair requests. | Paired devices are deleted immediately on revoke (`DELETE /api/devices/{did}` or `veldr devices revoke`); pending pair requests are deleted on approval, rejection, or 24 h TTL expiry. |
 | Desktop device key and paired hubs (`<userData>/device-key.json`, `hubs.json`, Electron profile, 0600, [46](features/46-remote-mode.md#desktop-client-desktopsrchubsts-desktopsrchubpairingts)) | The device key at the first pairing (its X25519 private key sealed with `safeStorage`); a hub's entry (its id, pinned static key and one address) when a pairing succeeds; at most 64 hubs. | A hub's entry, with its partition, when the user removes the hub from the app; the key until the Electron profile is removed. |
 | Remote backend window partitions (`persist:hub-<hubId>`, Electron profile) | Opening a remote backend window in the desktop app. | Cleared when the backend is removed from the app; orphaned `hub-*` directories are deleted on startup. |

@@ -16,45 +16,73 @@ Self-contained Cloudflare Worker (Hono + D1 + Hibernatable Durable Objects + Wor
   - `leases.ts` — Short-lived cloud discovery session authorization leases (hard 5-minute max TTL) with live revocation checks on every renewal.
   - `signaling.ts` & `signalingProtocol.ts` — Rate-limited one-time signaling tickets, short-lived TURN REST HMAC credentials, and validated SDP/ICE relay routing.
   - `push.ts` — Zero-knowledge Web Push relay accepting strictly `{ routingId, eventId, ciphertext }` (HPKE ciphertext from Hub; plaintext rejected), `eventId` deduplication, RFC 8291 `aes128gcm` encryption, and RFC 8292 `ES256` VAPID signing.
-- `src/do/hubSignaling.ts` — Hibernatable Durable Object (`HubSignalingDO`) maintaining per-Hub online presence, relaying SDP/ICE messages without in-memory state, and kicking revoked devices/accounts immediately.
-- `src/worker.ts` & `wrangler.toml` — Cloudflare Worker entry (`fetch`, `queue`, and `scheduled` cron pruning) and open-source Wrangler deployment template.
+- `src/db/retention.ts` — Runtime-agnostic retention sweep (`pruneExpiredRecords`, run by the `*/15 * * * *` Worker cron and local Bun server).
+- `src/do/hubSignaling.ts` — Hibernatable Durable Object (`HubSignalingDO`) maintaining per-Hub online presence, relaying SDP/ICE messages without in-memory state, and kicking revoked devices/accounts immediately (notifying the Hub even when a revoked client's signaling WS has already closed).
+- `src/worker.ts` & `wrangler.toml` — Cloudflare Worker entry (`fetch`, `queue`, and `scheduled` cron pruning) and open-source Wrangler deployment template (verified free of personal IDs by `scripts/check.sh`).
+- `web/` (`cloud/web/`) — Self-contained React + Vite Account & Admin Portal SPA (`/setup`, `/login`, `/device`, `/settings`, `/admin/users`, `/admin/settings`), built into `web/dist` and served by the Worker via `[assets]`.
 - `local/server.ts`, `local/mock-oidc.ts`, `local/client.ts` — Local Bun + `bun:sqlite` server (with static `cloud/web/dist` serving), local mock OIDC IdP, and end-to-end debug client.
 
 ## Commands
 
+From the repository root:
+
 ```bash
-# Run offline unit & integration tests (zero network calls)
-cd cloud && bun test
+# Local Bun+SQLite Cloud server (:8787, dist/cloud-dev.db) + Portal Vite dev server (:5174)
+make dev-cloud
 
-# TypeScript check
-cd cloud && pnpm run typecheck
+# Build cloud/web and run real Cloudflare Worker locally (wrangler dev on :8787; secrets in cloud/.dev.vars)
+make dev-cloud-worker
 
-# Format check
-cd cloud && pnpm run format:check
+# Run Mobile PWA Vite dev server (:5175, proxying /api and /v1 to :8787)
+make dev-mobile
 
-# Start local server (127.0.0.1:8787)
-cd cloud && bun run dev:local
+# Run offline unit tests for Cloud Worker, Cloud Portal, and Mobile PWA
+make test-cloud
 
-# Run full end-to-end debug flow against an ephemeral in-process server
-cd cloud && bun run debug:client
+# Run offline full-stack L4 test (Mobile + Local Cloud + Mock OIDC + real Hub + Go/Pion WebRTC + Noise IK)
+make build-rtc && bun test e2e/cloud-mobile.test.ts
+```
+
+Package-level checks and utilities:
+
+```bash
+pnpm -C cloud test                 # runs `bun test test/` (zero network calls)
+pnpm -C cloud/web test             # Portal SPA Vitest suite
+pnpm -C cloud typecheck            # Worker TypeScript check
+pnpm -C cloud/web typecheck        # Portal SPA TypeScript check
+pnpm -C cloud format:check         # Worker Prettier check
+pnpm -C cloud/web format:check     # Portal SPA Prettier check
+cd cloud && bun run dev:local      # standalone local Bun server (127.0.0.1:8787)
+cd cloud && bun run mock-oidc      # standalone local mock OIDC IdP
+cd cloud && bun run debug:client   # end-to-end debug flow against an ephemeral in-process server
 ```
 
 ## Self-Hosting on Cloudflare Workers
 
-1. Provision a D1 database (`wrangler d1 create veldr-cloud`).
-2. Generate git-ignored `cloud/wrangler.local.toml`:
+From the repository root (after `make deps` and `pnpm -C cloud exec wrangler login`):
+
+1. Provision D1 (and optional `PUSH_QUEUE`, falling back to inline `ctx.waitUntil()` if unavailable or `SKIP_PUSH_QUEUE=1`) and generate git-ignored `cloud/wrangler.local.toml`:
    ```bash
-   CF_D1_ID=<your-d1-id> \
    CF_DOMAIN=cloud.example.com \
    PUBLIC_URL=https://cloud.example.com \
    COOKIE_DOMAIN=example.com \
-   CORS_ALLOWED_ORIGINS=https://m.example.com \
-   scripts/cloud-cf-config.sh
+   CORS_ALLOWED_ORIGINS=https://mobile.example.com \
+   make cloud-cf-init
    ```
-3. Apply migrations: `wrangler d1 migrations apply veldr-cloud --remote -c cloud/wrangler.local.toml`.
-4. Set required secrets:
-   - `wrangler secret put APP_SECRET -c cloud/wrangler.local.toml`
-   - `wrangler secret put BOOTSTRAP_SECRET -c cloud/wrangler.local.toml`
-   - Optional: `TURN_SHARED_SECRET`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY_JWK`.
-5. Build the portal UI (`cloud/web/dist`) and deploy: `wrangler deploy -c cloud/wrangler.local.toml`.
-6. Visit `https://cloud.example.com/setup` to create the initial admin account.
+   To regenerate `cloud/wrangler.local.toml` for an existing D1 database, run `CF_D1_ID=<your-d1-id> ... make cloud-cf-config` (`scripts/cloud-cf-config.sh`).
+2. Generate and store required (`APP_SECRET`, one-off `BOOTSTRAP_SECRET`) and optional (`TURN_SHARED_SECRET`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY_JWK`) Worker secrets:
+   ```bash
+   make cloud-cf-secrets
+   ```
+3. Apply D1 schema migrations:
+   ```bash
+   cd cloud && pnpm exec wrangler d1 migrations apply DB --remote --config wrangler.local.toml && cd ..
+   ```
+4. Build `cloud/web/dist` and deploy (API + Durable Object + Portal SPA assets + cron):
+   ```bash
+   make cloud-deploy
+   ```
+   (Set a separate `CF_PREVIEW_D1_ID` in `cloud/wrangler.local.toml` to deploy previews with `make cloud-preview`.)
+5. Visit `https://cloud.example.com/setup` with the printed `BOOTSTRAP_SECRET` to create the initial admin account, then optionally configure external OIDC SSO in `/admin/settings`.
+
+See [docs/deployment.md](../docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare) for pairing with a same-site static Mobile PWA (`make mobile-cf-config`, `make mobile-deploy`) and real-device HTTPS testing.
