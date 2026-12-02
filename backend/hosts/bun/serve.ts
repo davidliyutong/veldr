@@ -15,7 +15,7 @@
 // runs via `<slug> desktop` (desktop.ts) instead.
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { HUB_BIN, NAME, validInstance } from '#shared/lib/brand.ts';
+import { env as brandEnv, HUB_BIN, NAME, validInstance } from '#shared/lib/brand.ts';
 import { stderrLogger, type Logger } from '#shared/lib/log.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { parseDuration } from '#shared/lib/times.ts';
@@ -24,7 +24,7 @@ import { noAudit } from '#kernel/audit.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { settingFlags } from '#kernel/config/settings/index.ts';
 import { Guard } from '#kernel/http/guard.ts';
-import { parseListenAddress } from '#kernel/hublink/listen.ts';
+import { cloudUrlRefusal, parseListenAddress } from '#kernel/hublink/listen.ts';
 import { validTarget, MAX_TARGET_LEN } from '#kernel/machines/spec.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
 import { composeHub, hubFeatures } from '#hosts/common/compose.ts';
@@ -88,6 +88,15 @@ export function wssFlagsRefusal(f: { 'wss-listen'?: unknown; 'wss-cert'?: unknow
   }
   if (!cert !== !key) return '--wss-cert and --wss-key go together';
   return '';
+}
+
+/** Why the Cloud URL flag (`--cloud-url` / `${ENV_PREFIX}CLOUD_URL`) is refused,
+ * "" when valid or empty. Never echoes the URL in case it contains credentials. */
+export function cloudFlagsRefusal(f: { 'cloud-url'?: unknown }): string {
+  const raw = typeof f['cloud-url'] === 'string' ? f['cloud-url'] : '';
+  if (!raw) return '';
+  const why = cloudUrlRefusal(raw);
+  return why ? `--cloud-url: ${why}` : '';
 }
 
 /** The certificate flags' files, made absolute (the settings take absolute paths). */
@@ -173,13 +182,19 @@ export async function serve(argv: string[]): Promise<void> {
   }
   const badWss = wssFlagsRefusal(flags);
   if (badWss) fatal(logger, badWss);
-  const settingValues = Object.fromEntries(
+  const settingValues: Record<string, string> = Object.fromEntries(
     flagDefs.flatMap((d) => {
       const v = flags[d.name];
       if (typeof v !== 'string') return [];
       return [[d.name, v && (PATH_FLAGS as readonly string[]).includes(d.name) ? resolve(v) : v]];
     }),
   );
+  if (flags['cloud-url'] === undefined) {
+    const envCloudUrl = process.env[brandEnv('CLOUD_URL')]?.trim();
+    if (envCloudUrl) settingValues['cloud-url'] = envCloudUrl;
+  }
+  const badCloud = cloudFlagsRefusal(settingValues);
+  if (badCloud) fatal(logger, badCloud);
 
   const audit = f['audit-log'] ? await auditFile(f['audit-log'], logger) : undefined;
   const guard = new Guard({ logger });
@@ -196,6 +211,7 @@ export async function serve(argv: string[]): Promise<void> {
     audit: audit?.audit ?? noAudit,
     serveStaticUI: false,
     publish: { headless: true, strictFlags: true },
+    rtcBin: process.env[brandEnv('RTC_BIN')]?.trim() || undefined,
     logger,
   });
 

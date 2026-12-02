@@ -151,7 +151,8 @@ export function requestTarget(method: string, path: string, access: Access): Req
     path.startsWith('/api/access/') ||
     path === '/api/devices' ||
     path.startsWith('/api/devices/') ||
-    path === '/api/remote'
+    path === '/api/remote' ||
+    path.startsWith('/api/remote/')
   ) {
     return { tags: [], operation: 'access', isBootstrapRead: false };
   }

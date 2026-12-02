@@ -86,6 +86,7 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
     guard: new Guard({ allowedOrigins: [s.origin], logger }),
     audit: audit?.audit ?? noAudit,
     publish: { headless: false, strictFlags: false },
+    rtcBin: s.rtcBin,
     logger,
   });
   // What an administrator published (nothing by default); a failure is

@@ -105,6 +105,12 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/devices', 'backend'),
   r('DELETE', '/api/devices/:did', 'backend'),
   r('GET', '/api/remote', 'backend'),
+  r('POST', '/api/remote/cloud/login', 'backend'),
+  r('DELETE', '/api/remote/cloud/login', 'backend'),
+  r('POST', '/api/remote/cloud/logout', 'backend'),
+  r('POST', '/api/remote/cloud/pair', 'backend'),
+  r('GET', '/api/remote/cloud/pair/:sid', 'backend'),
+  r('POST', '/api/remote/cloud/pair/:sid/confirm', 'backend'),
 
   // AI provider registry.
   r('GET', '/api/p/providers', 'backend'),

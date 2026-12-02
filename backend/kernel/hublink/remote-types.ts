@@ -17,6 +17,18 @@ export const RemoteErrorCode = {
   WssCertUnreadable: 'wss_cert_unreadable',
   /** A certificate without its key, a key without its certificate, or a key not the certificate's. */
   WssCertKeyPair: 'wss_cert_key_pair',
+  /** Cloud server URL is unreachable or signaling disconnected with an error. */
+  CloudUnreachable: 'cloud_unreachable',
+  /** Stored cloud credentials were rejected (expired or revoked). */
+  CloudAuthExpired: 'cloud_auth_expired',
+  /** Device-code login was denied in the browser. */
+  CloudLoginDenied: 'cloud_login_denied',
+  /** Device-code login expired before approval. */
+  CloudLoginExpired: 'cloud_login_expired',
+  /** Cloud rejected hub registration or publication. */
+  CloudPublishFailed: 'cloud_publish_failed',
+  /** The WebRTC transport helper binary is unavailable or failed to start. */
+  CloudRtcUnavailable: 'cloud_rtc_unavailable',
 } as const;
 export type RemoteErrorCode = (typeof RemoteErrorCode)[keyof typeof RemoteErrorCode];
 
@@ -34,6 +46,45 @@ export interface HublinkPolicy {
 export interface OfferEndpoints {
   wss?: { url: string; pin?: string }[];
   ssh?: { user?: string; host?: string; instance?: string; bin?: string };
+}
+
+/** Pending device-code login details returned to the admin UI (never contains device_code). */
+export interface CloudLoginPending {
+  readonly userCode: string;
+  readonly verificationUrl: string;
+  readonly verificationUrlComplete: string;
+  readonly expiresAt: number;
+}
+
+/** Signed-in Cloud account summary (never contains bearer tokens). */
+export interface RemoteCloudUser {
+  readonly id: string;
+  readonly username: string;
+  readonly email: string | null;
+  readonly displayName: string | null;
+}
+
+/** Cloud connectivity and publishing state inside RemoteStatus. */
+export interface RemoteCloudStatus {
+  /** Configured Cloud server base URL ('' when unconfigured). */
+  url: string;
+  /** Set by a command-line flag (--cloud-url) or env, so settings cannot change it. */
+  locked: boolean;
+  /** Whether `remote.cloud.publish` is enabled. */
+  publish: boolean;
+  /** Whether stored credentials exist for the configured URL. */
+  signedIn: boolean;
+  user?: RemoteCloudUser;
+  pendingLogin?: CloudLoginPending;
+  /** Whether the hub is currently registered and published in the Cloud directory. */
+  published: boolean;
+  /** Whether the hub signaling WebSocket is connected to Cloud. */
+  connected: boolean;
+  /** Number of active Cloud WebRTC sessions. */
+  activeSessions: number;
+  /** Whether a WebRTC helper binary or custom RTC helper is available. */
+  rtcAvailable: boolean;
+  error?: string;
 }
 
 /** The hub's remote publishing as its settings page shows it. */
@@ -94,4 +145,5 @@ export interface RemoteStatus {
     liveCodes: number;
     pendingRequests: number;
   };
+  cloud: RemoteCloudStatus;
 }

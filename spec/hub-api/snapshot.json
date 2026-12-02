@@ -1257,6 +1257,36 @@
     },
     {
       "method": "DELETE",
+      "path": "/api/remote/cloud/login",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/remote/cloud/login",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/remote/cloud/logout",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/remote/cloud/pair",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/remote/cloud/pair/:sid",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/remote/cloud/pair/:sid/confirm",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
       "path": "/api/settings",
       "kind": "http"
     },

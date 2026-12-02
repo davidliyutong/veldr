@@ -14,7 +14,7 @@ import { open as openAgent } from '#kernel/agent.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { ephemeralHubIdentity, loadOrCreateHubIdentity, PairedDevices, type HubIdentity } from '#kernel/devices/index.ts';
 import { deviceRoutes } from '#kernel/devices/routes.ts';
-import { HublinkServer, HubPublisher, type OfferEndpoints, type RemoteStatus } from '#kernel/hublink/index.ts';
+import { HublinkServer, HubPublisher, type HubCloudActions, type OfferEndpoints, type RemoteStatus } from '#kernel/hublink/index.ts';
 import { remoteRoutes } from '#kernel/hublink/routes.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import { hubDBBeside } from '#shared/store/hubdb.ts';
@@ -172,8 +172,8 @@ export function hostRoutes(
     sshLogin: boolean;
     web: Files | null;
     /** The hub's remote publishing (kernel/hublink/publisher.ts): its status
-     * (/api/remote) and where pairing offers say it is reached. */
-    remote?: { status(): RemoteStatus; offerEndpoints(): OfferEndpoints };
+     * (/api/remote), Cloud actions and where pairing offers say it is reached. */
+    remote?: { status(): RemoteStatus; offerEndpoints(): OfferEndpoints; cloud?: HubCloudActions };
     /** The ids of the paired devices with an open hublink session. */
     online?: () => readonly string[];
     /** Whether to register static UI routes (GET/HEAD /*). Enabled for the
@@ -207,7 +207,7 @@ export function hostRoutes(
     ...(o.remote ? { offerEndpoints: () => o.remote!.offerEndpoints() } : {}),
   });
   deviceRoutes(hub.http, { identity, devices, ...(o.online ? { online: o.online } : {}) });
-  remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status() } : {});
+  remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status(), cloud: o.remote.cloud } : {});
   const stopPairApproval = o.devices ? devices.wireAccessApproval(hub.http.options.access, hub.http.options.audit) : () => {};
   const capabilitiesOf = (c: Ctx) =>
     hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
@@ -315,6 +315,8 @@ export interface ComposeOptions {
    * (serve) or the desktop app's built-in hub, and whether a failure of
    * what a flag asks for stops it (serve). Default: built-in, not strict. */
   publish?: { headless: boolean; strictFlags: boolean };
+  /** Optional path to the Go/Pion WebRTC L0 transport helper binary (`<slug>-rtc`). */
+  rtcBin?: string;
   logger: Logger;
 }
 
@@ -455,11 +457,14 @@ export function composeHub(o: ComposeOptions): Composed {
     audit: o.audit,
     logger,
     identity,
+    devices,
     host: {
       nodeInstance,
-      // The self-signed certificate is the namespace's, beside its identity;
-      // without a data directory, a new one each start.
+      // The self-signed certificate and Cloud credentials are the namespace's,
+      // beside its identity; without a data directory, ephemeral in memory.
       selfSignedFile: settingsFile && besideSettings(settingsFile, 'hub-wss'),
+      cloudFile: settingsFile && besideSettings(settingsFile, 'hub-cloud'),
+      rtcBin: o.rtcBin,
       headless: o.publish?.headless ?? false,
       strictFlags: o.publish?.strictFlags ?? false,
     },
