@@ -74,6 +74,9 @@ export const zhCN: Messages = {
   'err.mfa_required': '需要完成两步验证。',
   'err.invalid_credentials': '用户名或密码错误。',
   'err.invalid_code': '验证码无效。',
+  'err.mfa_attempts_exceeded': '验证码错误次数过多，请重新登录。',
+  'err.csrf_origin_mismatch': '跨来源请求已被拒绝。',
+  'err.invalid_oidc_issuer': 'OIDC Issuer 必须是公网 HTTPS 地址。',
   'err.forbidden': '没有权限执行此操作。',
   'err.account_disabled': '你的账户已被停用。',
   'err.invalid_secret': '引导密钥错误。',
@@ -189,6 +192,7 @@ export const zhCN: Messages = {
   'totp.enabledToast': '已启用两步验证',
   'totp.disableTitle': '停用两步验证',
   'totp.disablePrompt': '请输入验证器应用当前的 6 位验证码以确认停用。',
+  'totp.disablePromptWithPassword': '请输入当前密码以及验证器应用当前的 6 位验证码以确认停用。',
   'totp.disabledToast': '已停用两步验证',
 
   // Active Sessions

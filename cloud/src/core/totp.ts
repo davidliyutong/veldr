@@ -53,17 +53,32 @@ export async function totpCode(secret: string, counter: number): Promise<string>
   return String(codeInt % 1_000_000).padStart(6, '0');
 }
 
-/** Verifies a 6-digit TOTP code accepting the current 30s window ±1 for clock drift. */
-export async function verifyTotp(secret: string, code: string, atMs = Date.now()): Promise<boolean> {
+/**
+ * Verifies a 6-digit TOTP code accepting the current 30s window ±1 for clock drift.
+ * Returns the matched 30-second time step, or `null` if invalid or if the matched
+ * step is not strictly greater than `lastAcceptedStep` (replay protection).
+ */
+export async function verifyTotp(
+  secret: string,
+  code: string,
+  atMs = Date.now(),
+  lastAcceptedStep: number | null = null,
+): Promise<number | null> {
   const cleaned = code.replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(cleaned)) return false;
+  if (!/^\d{6}$/.test(cleaned)) return null;
   const step = Math.floor(atMs / 30_000);
+  let matchedStep: number | null = null;
   for (const delta of [0, -1, 1]) {
-    if (timingSafeEqualString(await totpCode(secret, step + delta), cleaned)) {
-      return true;
+    const candidateStep = step + delta;
+    if (timingSafeEqualString(await totpCode(secret, candidateStep), cleaned)) {
+      if (matchedStep === null || candidateStep > matchedStep) {
+        matchedStep = candidateStep;
+      }
     }
   }
-  return false;
+  if (matchedStep === null) return null;
+  if (lastAcceptedStep !== null && matchedStep <= lastAcceptedStep) return null;
+  return matchedStep;
 }
 
 export function otpauthUrl(secret: string, account: string, issuer: string): string {

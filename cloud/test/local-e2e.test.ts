@@ -70,10 +70,19 @@ describe('Local Cloud server, static SPA, mock OIDC IdP & client full end-to-end
     });
 
     try {
-      // Static SPA served with fallback on client routes
+      // Static SPA served with fallback on client routes AND strict security headers (no HSTS on HTTP)
       const spaRes = await fetch(`${server.url}/settings`);
       expect(spaRes.status).toBe(200);
       expect(await spaRes.text()).toContain('cloud-portal-spa');
+      const csp = spaRes.headers.get('content-security-policy') ?? '';
+      expect(csp).toContain("default-src 'self'");
+      expect(csp).toContain("script-src 'self'");
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).toContain("object-src 'none'");
+      expect(spaRes.headers.get('x-frame-options')).toBe('DENY');
+      expect(spaRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(spaRes.headers.get('referrer-policy')).toBe('no-referrer');
+      expect(spaRes.headers.get('strict-transport-security')).toBeNull();
 
       // Local dev CORS allows 127.0.0.1:5175 and 127.0.0.1:5174
       const corsRes = await fetch(`${server.url}/api/info`, {

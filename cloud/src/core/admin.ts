@@ -12,6 +12,7 @@ import { requireAppSecret } from './auth';
 import { encryptSecret, hashPassword, randomId } from './crypto';
 import { clearOidcCaches, discoverOidc, oidcCallbackUri, type OidcDiscoveryDocument } from './oidc';
 import { getSettings, putSetting } from './settings';
+import { assertSafeOutboundUrl } from './urlGuard';
 import {
   collectUserSignalingTargets,
   getUserById,
@@ -194,7 +195,10 @@ export async function adminResetUserMfa(ctx: CloudServiceContext, userId: string
     throw new CloudError(404, 'user_not_found', 'User not found');
   }
   await ctx.db.batch([
-    { sql: 'UPDATE users SET totp_enabled = 0, totp_secret = NULL, updated_at = ? WHERE id = ?', params: [now, userId] },
+    {
+      sql: 'UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL, updated_at = ? WHERE id = ?',
+      params: [now, userId],
+    },
     { sql: 'DELETE FROM sessions WHERE user_id = ? AND mfa_pending = 1', params: [userId] },
   ]);
 }
@@ -312,15 +316,13 @@ export async function adminUpdateSettings(
     }
 
     if (nextOidc.issuer) {
-      let parsed: URL;
-      try {
-        parsed = new URL(nextOidc.issuer);
-      } catch {
-        throw new CloudError(400, 'invalid_oidc_issuer', 'issuer must be a valid http(s) URL');
-      }
-      if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) {
-        throw new CloudError(400, 'invalid_oidc_issuer', 'issuer must be an http(s) URL without credentials');
-      }
+      assertSafeOutboundUrl(nextOidc.issuer, {
+        allowLoopbackHttp: Boolean(ctx.config.allowLoopbackOidc),
+        rejectQueryOrFragment: true,
+        errorCode: 'invalid_oidc_issuer',
+        status: 400,
+        label: 'OIDC issuer',
+      });
     }
     if (!nextOidc.scopes.split(/\s+/).includes('openid')) {
       throw new CloudError(400, 'invalid_oidc_scopes', 'scopes must include openid');
@@ -345,8 +347,16 @@ export async function adminTestOidcDiscovery(
   if (typeof rawIssuer !== 'string' || !rawIssuer.trim() || rawIssuer.trim().length > 512) {
     throw new CloudError(400, 'invalid_issuer', 'issuer is required');
   }
+  const allowLoopbackHttp = Boolean(ctx.config.allowLoopbackOidc);
+  assertSafeOutboundUrl(rawIssuer.trim(), {
+    allowLoopbackHttp,
+    rejectQueryOrFragment: true,
+    errorCode: 'invalid_oidc_issuer',
+    status: 400,
+    label: 'OIDC issuer',
+  });
   try {
-    const discovery = await discoverOidc(rawIssuer.trim(), ctx.fetchImpl, ctx.now(), true);
+    const discovery = await discoverOidc(rawIssuer.trim(), ctx.fetchImpl, ctx.now(), true, { allowLoopbackHttp });
     return { ok: true, discovery };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

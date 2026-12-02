@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono';
-import { CLOUD_VERSION, NAME, OIDC_STATE_COOKIE_NAME } from './brand';
+import { CLOUD_VERSION, NAME, OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME } from './brand';
 import {
   adminCreateUser,
   adminDeleteUser,
@@ -29,6 +29,7 @@ import {
   resolveDeviceCodeLogin,
   resolvePublicOrigin,
   resolveSessionToken,
+  resolveWebSessionTtlMs,
   revokeAllUserSessions,
   setupFirstAdmin,
   setupUserTotp,
@@ -56,6 +57,7 @@ import {
 } from './types';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 export interface CloudAppBindings {
   ctx: CloudServiceContext;
@@ -128,6 +130,11 @@ async function readJsonObject(request: Request): Promise<Record<string, unknown>
     throw new CloudError(413, 'payload_too_large', 'Request body exceeds 64 KiB limit');
   }
   if (!text.trim()) return {};
+  const rawContentType = request.headers.get('content-type') ?? '';
+  const mediaType = rawContentType.split(';')[0]!.trim().toLowerCase();
+  if (mediaType !== 'application/json') {
+    throw new CloudError(415, 'unsupported_media_type', 'Content-Type must be application/json');
+  }
   try {
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -169,6 +176,56 @@ function extractBearerToken(request: Request): string | null {
     if (token) return token;
   }
   return null;
+}
+
+function normalizeOrigin(raw: string): string {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return raw.replace(/\/+$/, '');
+  }
+}
+
+/**
+ * Enforces CSRF origin/fetch-metadata checks on all cookie-authenticated mutating
+ * requests (non-Bearer POST/PUT/PATCH/DELETE), defending against sibling-subdomain
+ * same-site simple-request attacks when `COOKIE_DOMAIN` spans an apex domain.
+ */
+function assertCsrfOrigin(request: Request, ctx: CloudServiceContext): void {
+  if (!MUTATING_METHODS.has(request.method.toUpperCase())) return;
+  if (extractBearerToken(request)) return;
+  const cookies = parseCookies(request.headers.get('cookie'));
+  if (!cookies[SESSION_COOKIE_NAME]) return;
+
+  const publicOrigin = normalizeOrigin(resolvePublicOrigin(request, ctx.config));
+  const isAllowedOrigin = (candidate: string): boolean =>
+    candidate === publicOrigin || (ctx.config.allowedOrigins?.includes(candidate) ?? false);
+
+  const origin = request.headers.get('origin');
+  if (origin !== null) {
+    if (!isAllowedOrigin(origin)) {
+      throw new CloudError(403, 'csrf_origin_mismatch', 'Cross-origin request rejected');
+    }
+    return;
+  }
+
+  const secFetchSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    throw new CloudError(403, 'csrf_origin_mismatch', 'Cross-site request rejected');
+  }
+
+  const referer = request.headers.get('referer');
+  if (referer) {
+    let refOrigin: string;
+    try {
+      refOrigin = new URL(referer).origin;
+    } catch {
+      throw new CloudError(403, 'csrf_origin_mismatch', 'Invalid Referer header');
+    }
+    if (!isAllowedOrigin(refOrigin)) {
+      throw new CloudError(403, 'csrf_origin_mismatch', 'Cross-origin request rejected');
+    }
+  }
 }
 
 function requireAuth(c: AppCtx, opts?: { allowMfaPending?: boolean }): Promise<AuthenticatedSession> {
@@ -217,6 +274,7 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
       return new Response(null, { status: 204, headers });
     }
 
+    assertCsrfOrigin(c.req.raw, ctx);
     await next();
     applySecurityAndCorsHeaders(c.req.raw, ctx, c.res.headers);
   });
@@ -285,9 +343,20 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   });
 
   app.post('/api/auth/mfa', async (c) => {
+    const ctx = c.env.ctx;
     const auth = await requireAuth(c, { allowMfaPending: true });
     const body = await readJsonObject(c.req.raw);
-    const result = await verifyMfaStep(c.env.ctx, auth, body.code);
+    const wasPending = auth.session.mfaPending;
+    const result = await verifyMfaStep(ctx, auth, body.code);
+    if (wasPending && !extractBearerToken(c.req.raw)) {
+      const cookies = parseCookies(c.req.header('cookie') ?? null);
+      const cookieToken = cookies[SESSION_COOKIE_NAME];
+      if (cookieToken) {
+        const secure = shouldUseSecureCookie(c.req.raw, ctx.config);
+        const fullTtlSec = Math.floor(resolveWebSessionTtlMs(ctx.config) / 1000);
+        c.header('Set-Cookie', formatSessionCookie(cookieToken, fullTtlSec, ctx.config, secure));
+      }
+    }
     return c.json(result);
   });
 
@@ -341,7 +410,10 @@ export function createCloudApp(): Hono<CloudHonoEnv> {
   app.post('/api/auth/totp/disable', async (c) => {
     const auth = await requireAuth(c);
     const body = await readJsonObject(c.req.raw);
-    await disableUserTotp(c.env.ctx, auth, body.code);
+    await disableUserTotp(c.env.ctx, auth, {
+      code: body.code,
+      current_password: body.current_password,
+    });
     return c.body(null, 204);
   });
 

@@ -32,8 +32,13 @@ import { getUserById, hasActiveAdmin, normalizeOptionalEmail, toPublicUser, vali
 const DAY_MS = 86_400_000;
 export const DEFAULT_WEB_SESSION_TTL_MS = 30 * DAY_MS;
 export const MAX_WEB_SESSION_TTL_MS = 90 * DAY_MS;
+export const MFA_PENDING_SESSION_TTL_MS = 10 * 60_000;
 export const DEFAULT_CLI_SESSION_TTL_MS = 90 * DAY_MS;
 export const MAX_CLI_SESSION_TTL_MS = 365 * DAY_MS;
+
+export function resolveWebSessionTtlMs(config: CloudConfig): number {
+  return Math.min(config.sessionTtlMs ?? DEFAULT_WEB_SESSION_TTL_MS, MAX_WEB_SESSION_TTL_MS);
+}
 
 export const DEFAULT_DEVICE_CODE_TTL_MS = 10 * 60_000;
 export const MAX_DEVICE_CODE_TTL_MS = 15 * 60_000;
@@ -102,11 +107,7 @@ export function resolvePublicOrigin(request: Request, config: CloudConfig): stri
   if (config.publicUrl) {
     return config.publicUrl.replace(/\/+$/, '');
   }
-  const u = new URL(request.url);
-  const rawProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
-  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : u.protocol.slice(0, -1);
-  const host = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim() || u.host;
-  return `${proto}://${host}`;
+  return new URL(request.url).origin;
 }
 
 export function shouldUseSecureCookie(request: Request, config: CloudConfig): boolean {
@@ -208,10 +209,11 @@ export async function createSession(
   },
 ): Promise<{ session: SessionRecord; token: string; ttlSec: number }> {
   const now = ctx.now();
-  const ttlMs =
+  const fullTtlMs =
     input.kind === 'web'
-      ? Math.min(ctx.config.sessionTtlMs ?? DEFAULT_WEB_SESSION_TTL_MS, MAX_WEB_SESSION_TTL_MS)
+      ? resolveWebSessionTtlMs(ctx.config)
       : Math.min(ctx.config.cliSessionTtlMs ?? DEFAULT_CLI_SESSION_TTL_MS, MAX_CLI_SESSION_TTL_MS);
+  const ttlMs = input.mfaPending ? Math.min(fullTtlMs, MFA_PENDING_SESSION_TTL_MS) : fullTtlMs;
   const expiresAt = now + ttlMs;
   const token = randomSessionToken();
   const id = await sha256Hex(token);
@@ -322,6 +324,7 @@ export async function resolveSessionToken(
     status: row.status,
     totp_secret: row.totp_secret,
     totp_enabled: row.totp_enabled,
+    totp_last_step: row.totp_last_step,
     created_at: row.created_at,
     last_login_at: row.last_login_at,
     updated_at: row.updated_at,
@@ -515,15 +518,29 @@ export async function verifyMfaStep(ctx: CloudServiceContext, auth: Authenticate
   }
 
   const now = ctx.now();
-  const ok = auth.user.totp_secret ? await verifyTotp(await decryptSecret(appSecret, auth.user.totp_secret), rawCode.trim(), now) : false;
+  // Atomically reserve an MFA attempt BEFORE checking the TOTP code so concurrent
+  // brute-force requests can never exceed MAX_MFA_FAILURES on a single mfa_pending session.
+  const attempt = await ctx.db.first<{ mfa_failures: number }>(
+    `UPDATE sessions
+     SET mfa_failures = mfa_failures + 1
+     WHERE id = ? AND mfa_pending = 1 AND revoked_at IS NULL AND expires_at > ? AND mfa_failures < ?
+     RETURNING mfa_failures`,
+    [auth.session.id, now, MAX_MFA_FAILURES],
+  );
+  if (!attempt) {
+    await ctx.db.run('DELETE FROM sessions WHERE id = ? AND mfa_pending = 1', [auth.session.id]);
+    throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
+      clearCookie: true,
+    });
+  }
 
-  if (!ok) {
-    const fails = await ctx.db.first<{ mfa_failures: number }>(
-      'UPDATE sessions SET mfa_failures = mfa_failures + 1 WHERE id = ? RETURNING mfa_failures',
-      [auth.session.id],
-    );
-    if ((fails?.mfa_failures ?? 0) >= MAX_MFA_FAILURES) {
-      await ctx.db.run('DELETE FROM sessions WHERE id = ?', [auth.session.id]);
+  const matchedStep = auth.user.totp_secret
+    ? await verifyTotp(await decryptSecret(appSecret, auth.user.totp_secret), rawCode.trim(), now, auth.user.totp_last_step)
+    : null;
+
+  if (matchedStep === null) {
+    if (attempt.mfa_failures >= MAX_MFA_FAILURES) {
+      await ctx.db.run('DELETE FROM sessions WHERE id = ? AND mfa_pending = 1', [auth.session.id]);
       throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
         clearCookie: true,
       });
@@ -531,10 +548,31 @@ export async function verifyMfaStep(ctx: CloudServiceContext, auth: Authenticate
     throw new CloudError(400, 'invalid_code', 'Wrong verification code');
   }
 
-  await ctx.db.batch([
-    { sql: 'UPDATE sessions SET mfa_pending = 0, mfa_failures = 0 WHERE id = ?', params: [auth.session.id] },
-    { sql: 'UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?', params: [now, now, auth.user.id] },
-  ]);
+  // Atomically claim the TOTP time step to prevent same-step/older-step replay (including concurrent races).
+  const stepClaim = await ctx.db.run(
+    'UPDATE users SET totp_last_step = ?, last_login_at = ?, updated_at = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)',
+    [matchedStep, now, now, auth.user.id, matchedStep],
+  );
+  if (stepClaim.changes !== 1) {
+    if (attempt.mfa_failures >= MAX_MFA_FAILURES) {
+      await ctx.db.run('DELETE FROM sessions WHERE id = ? AND mfa_pending = 1', [auth.session.id]);
+      throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
+        clearCookie: true,
+      });
+    }
+    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+  }
+
+  const fullTtlMs = resolveWebSessionTtlMs(ctx.config);
+  const sessUpdate = await ctx.db.run(
+    'UPDATE sessions SET mfa_pending = 0, mfa_failures = 0, expires_at = ? WHERE id = ? AND mfa_pending = 1 AND revoked_at IS NULL AND expires_at > ?',
+    [now + fullTtlMs, auth.session.id, now],
+  );
+  if (sessUpdate.changes !== 1) {
+    throw new CloudError(401, 'mfa_attempts_exceeded', 'Too many invalid codes, please sign in again', {
+      clearCookie: true,
+    });
+  }
 
   const refreshed = await getUserById(ctx.db, auth.user.id);
   return { user: toPublicUser(refreshed ?? auth.user) };
@@ -576,7 +614,11 @@ export async function setupUserTotp(
   }
   const secret = newTotpSecret();
   const encrypted = await encryptSecret(appSecret, secret);
-  await ctx.db.run('UPDATE users SET totp_secret = ?, updated_at = ? WHERE id = ?', [encrypted, ctx.now(), auth.user.id]);
+  await ctx.db.run('UPDATE users SET totp_secret = ?, totp_last_step = NULL, updated_at = ? WHERE id = ?', [
+    encrypted,
+    ctx.now(),
+    auth.user.id,
+  ]);
   const settings = await getSettings(ctx.db);
   return {
     secret,
@@ -586,35 +628,79 @@ export async function setupUserTotp(
 
 export async function enableUserTotp(ctx: CloudServiceContext, auth: AuthenticatedSession, rawCode: unknown): Promise<void> {
   const appSecret = requireAppSecret(ctx.config);
-  if (typeof rawCode !== 'string' || !rawCode.trim() || rawCode.length > 16) {
-    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
-  }
   if (auth.user.totp_enabled === 1) {
     throw new CloudError(409, 'totp_already_enabled', 'Two-factor authentication is already enabled');
   }
   if (!auth.user.totp_secret) {
     throw new CloudError(409, 'totp_not_setup', 'Call /api/auth/totp/setup first');
   }
-  const secret = await decryptSecret(appSecret, auth.user.totp_secret);
-  if (!(await verifyTotp(secret, rawCode.trim(), ctx.now()))) {
-    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
-  }
-  await ctx.db.run('UPDATE users SET totp_enabled = 1, updated_at = ? WHERE id = ?', [ctx.now(), auth.user.id]);
-}
-
-export async function disableUserTotp(ctx: CloudServiceContext, auth: AuthenticatedSession, rawCode: unknown): Promise<void> {
-  const appSecret = requireAppSecret(ctx.config);
+  const now = ctx.now();
+  const limits = resolveRateLimits(ctx.config);
+  await assertRateLimit(
+    ctx.db,
+    `totp_enable:${auth.user.id}`,
+    limits.totpManagePerUser.limit,
+    limits.totpManagePerUser.windowMs,
+    now,
+    'rate_limited',
+  );
   if (typeof rawCode !== 'string' || !rawCode.trim() || rawCode.length > 16) {
     throw new CloudError(400, 'invalid_code', 'Wrong verification code');
   }
+  const secret = await decryptSecret(appSecret, auth.user.totp_secret);
+  const matchedStep = await verifyTotp(secret, rawCode.trim(), now, auth.user.totp_last_step);
+  if (matchedStep === null) {
+    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+  }
+  const res = await ctx.db.run(
+    'UPDATE users SET totp_enabled = 1, totp_last_step = ?, updated_at = ? WHERE id = ? AND totp_enabled = 0 AND (totp_last_step IS NULL OR totp_last_step < ?)',
+    [matchedStep, now, auth.user.id, matchedStep],
+  );
+  if (res.changes !== 1) {
+    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+  }
+}
+
+export async function disableUserTotp(
+  ctx: CloudServiceContext,
+  auth: AuthenticatedSession,
+  input: { code: unknown; current_password?: unknown },
+): Promise<void> {
+  const appSecret = requireAppSecret(ctx.config);
   if (auth.user.totp_enabled !== 1 || !auth.user.totp_secret) {
     throw new CloudError(409, 'totp_not_enabled', 'Two-factor authentication is not enabled');
   }
-  const secret = await decryptSecret(appSecret, auth.user.totp_secret);
-  if (!(await verifyTotp(secret, rawCode.trim(), ctx.now()))) {
+  const now = ctx.now();
+  const limits = resolveRateLimits(ctx.config);
+  await assertRateLimit(
+    ctx.db,
+    `totp_disable:${auth.user.id}`,
+    limits.totpManagePerUser.limit,
+    limits.totpManagePerUser.windowMs,
+    now,
+    'rate_limited',
+  );
+  if (auth.user.password_hash) {
+    const cur = typeof input.current_password === 'string' ? input.current_password : '';
+    if (!(await verifyPassword(cur, auth.user.password_hash))) {
+      throw new CloudError(401, 'invalid_credentials', 'Current password is wrong');
+    }
+  }
+  if (typeof input.code !== 'string' || !input.code.trim() || input.code.length > 16) {
     throw new CloudError(400, 'invalid_code', 'Wrong verification code');
   }
-  await ctx.db.run('UPDATE users SET totp_enabled = 0, totp_secret = NULL, updated_at = ? WHERE id = ?', [ctx.now(), auth.user.id]);
+  const secret = await decryptSecret(appSecret, auth.user.totp_secret);
+  const matchedStep = await verifyTotp(secret, input.code.trim(), now, auth.user.totp_last_step);
+  if (matchedStep === null) {
+    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+  }
+  const res = await ctx.db.run(
+    'UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL, updated_at = ? WHERE id = ? AND totp_enabled = 1 AND (totp_last_step IS NULL OR totp_last_step < ?)',
+    [now, auth.user.id, matchedStep],
+  );
+  if (res.changes !== 1) {
+    throw new CloudError(400, 'invalid_code', 'Wrong verification code');
+  }
 }
 
 // ---- Session Listing & Revocation ----

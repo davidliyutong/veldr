@@ -396,12 +396,38 @@ describe('Health, Info, Bootstrap Setup, Password Auth, TOTP MFA & Sessions', ()
     );
     expect(devicesOk.status).toBe(200);
 
-    // 6. Disable TOTP with valid code
-    const disableRes = await handleCloudHttpRequest(
+    // 6. Disable TOTP requires current_password (when password_hash is set) and a fresh TOTP step (> totp_last_step)
+    const disableNoPw = await handleCloudHttpRequest(
       new Request('https://cloud.example.test/api/auth/totp/disable', {
         method: 'POST',
         headers: { Cookie: cookie2, 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: goodCode }),
+      }),
+      ctx,
+    );
+    expect(disableNoPw.status).toBe(401);
+    expect(await disableNoPw.json()).toMatchObject({ error: 'invalid_credentials' });
+
+    // Replaying an older TOTP step (goodCode from `step`, while totp_last_step is `step + 1`) is rejected
+    const disableReplay = await handleCloudHttpRequest(
+      new Request('https://cloud.example.test/api/auth/totp/disable', {
+        method: 'POST',
+        headers: { Cookie: cookie2, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: goodCode, current_password: 'mfa-password-1234' }),
+      }),
+      ctx,
+    );
+    expect(disableReplay.status).toBe(400);
+    expect(await disableReplay.json()).toMatchObject({ error: 'invalid_code' });
+
+    // Advance into a fresh TOTP step -> disable succeeds with current_password + fresh code
+    clock.advance(60_000);
+    const freshDisableCode = await totpCode(secret, Math.floor(clock.now() / 30_000));
+    const disableRes = await handleCloudHttpRequest(
+      new Request('https://cloud.example.test/api/auth/totp/disable', {
+        method: 'POST',
+        headers: { Cookie: cookie2, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: freshDisableCode, current_password: 'mfa-password-1234' }),
       }),
       ctx,
     );

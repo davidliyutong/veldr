@@ -5,6 +5,7 @@ export const DEFAULT_RATE_LIMITS: RateLimitPolicy = {
   setupPerCaller: { limit: 15, windowMs: 15 * 60_000 },
   loginPerCaller: { limit: 30, windowMs: 15 * 60_000 },
   loginPerIdentity: { limit: 10, windowMs: 15 * 60_000 },
+  totpManagePerUser: { limit: 5, windowMs: 15 * 60_000 },
   deviceCodeStartPerCaller: { limit: 15, windowMs: 15 * 60_000 },
   deviceCodePollPerCode: { limit: 60, windowMs: 10 * 60_000 },
   ticketIssuePerAccount: { limit: 60, windowMs: 60_000 },

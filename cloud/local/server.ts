@@ -76,7 +76,20 @@ function isApiPath(pathname: string): boolean {
   return pathname === '/health' || pathname === '/api' || pathname.startsWith('/api/') || pathname === '/v1' || pathname.startsWith('/v1/');
 }
 
-function serveStaticSpa(webDistDir: string, pathname: string): Response | null {
+const PORTAL_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'";
+
+function applyPortalSecurityHeaders(headers: Headers, isHttps: boolean): void {
+  headers.set('Content-Security-Policy', PORTAL_CSP);
+  headers.set('X-Frame-Options', 'DENY');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'no-referrer');
+  if (isHttps) {
+    headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+}
+
+function serveStaticSpa(webDistDir: string, pathname: string, isHttps: boolean): Response | null {
   if (!existsSync(webDistDir)) return null;
   const rel = normalize(pathname)
     .replace(/^(\.\.[/\\])+/, '')
@@ -85,6 +98,7 @@ function serveStaticSpa(webDistDir: string, pathname: string): Response | null {
   if (candidate.startsWith(webDistDir) && existsSync(candidate) && statSync(candidate).isFile()) {
     const file = Bun.file(candidate);
     const headers = new Headers();
+    applyPortalSecurityHeaders(headers, isHttps);
     if (pathname.startsWith('/assets/')) {
       headers.set('Cache-Control', 'public, max-age=31536000, immutable');
     } else if (rel === '' || rel === 'index.html') {
@@ -96,9 +110,9 @@ function serveStaticSpa(webDistDir: string, pathname: string): Response | null {
   // SPA fallback to index.html for client-side routes.
   const indexPath = join(webDistDir, 'index.html');
   if (existsSync(indexPath) && statSync(indexPath).isFile()) {
-    return new Response(Bun.file(indexPath), {
-      headers: { 'Cache-Control': 'no-cache' },
-    });
+    const headers = new Headers({ 'Cache-Control': 'no-cache' });
+    applyPortalSecurityHeaders(headers, isHttps);
+    return new Response(Bun.file(indexPath), { headers });
   }
   return null;
 }
@@ -184,6 +198,7 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
     turnHmacAlgorithm: 'SHA-1',
     secureCookies: false,
     allowInsecurePushEndpoints: false,
+    allowLoopbackOidc: true,
     ...options.config,
     appSecret: options.config?.appSecret ?? appSecret,
     bootstrapSecret: options.config?.bootstrapSecret ?? bootstrapSecret,
@@ -315,7 +330,7 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
 
       // Serve portal SPA static files for non-API GET/HEAD paths when cloud/web/dist exists.
       if (webDistDir && (request.method === 'GET' || request.method === 'HEAD') && !isApiPath(path)) {
-        const staticRes = serveStaticSpa(webDistDir, url.pathname);
+        const staticRes = serveStaticSpa(webDistDir, url.pathname, url.protocol === 'https:');
         if (staticRes) return staticRes;
       }
 
