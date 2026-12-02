@@ -458,7 +458,7 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     expect(fallbackTurn.urls).toEqual([DEFAULT_CLOUDFLARE_STUN_URL]);
     expect(fallbackTurn.username).toBe('');
     expect(fallbackTurn.credential).toBe('');
-    expect(fallbackTurn.fallbackReason).toBe('cf_turn_http_503');
+    expect(fallbackTurn.fallbackReason).toBe('cf_turn_http_503_upstream_down(k15/t20)');
 
     // createWorkerFetch translates redirect: 'error' -> 'manual' for Workers compatibility and rejects 3xx responses.
     const seenRedirects: Array<string | undefined> = [];

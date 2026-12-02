@@ -117,6 +117,15 @@ export async function generateTurnCredentials(
   };
 }
 
+/** Strips accidental surrounding quotes and whitespace from secret strings. */
+function cleanSecretValue(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed.length >= 2 && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 /**
  * Calls Cloudflare Realtime TURN API to mint ephemeral STUN/TURN/TURNS credentials:
  *   POST https://rtc.live.cloudflare.com/v1/turn/keys/{keyId}/credentials/generate-ice-servers
@@ -125,8 +134,10 @@ export async function generateCloudflareTurnCredentials(
   ctx: Pick<CloudServiceContext, 'config' | 'fetchImpl'>,
   input: { now: number; ttlSeconds?: number },
 ): Promise<TurnCredentials> {
-  const keyId = ctx.config.cfTurnKeyId?.trim() ?? '';
-  const apiToken = ctx.config.cfTurnApiToken?.trim() ?? '';
+  const keyId = cleanSecretValue(ctx.config.cfTurnKeyId);
+  const apiToken = cleanSecretValue(ctx.config.cfTurnApiToken)
+    .replace(/^bearer\s+/i, '')
+    .trim();
   if (!keyId || !apiToken) {
     throw new CloudError(500, 'turn_not_configured', 'Cloudflare Realtime TURN credentials are not configured');
   }
@@ -149,14 +160,30 @@ export async function generateCloudflareTurnCredentials(
 
   if (!res.ok) {
     let upstream = '';
+    let upstreamSlug = '';
     try {
-      const body = (await res.json()) as { error?: unknown; message?: unknown };
-      if (typeof body?.error === 'string' && body.error.trim()) upstream = `: ${body.error.trim().slice(0, 120)}`;
-      else if (typeof body?.message === 'string' && body.message.trim()) upstream = `: ${body.message.trim().slice(0, 120)}`;
+      const text = await res.text();
+      let msg = '';
+      try {
+        const body = JSON.parse(text) as { error?: unknown; message?: unknown };
+        if (typeof body?.error === 'string' && body.error.trim()) msg = body.error.trim();
+        else if (typeof body?.message === 'string' && body.message.trim()) msg = body.message.trim();
+      } catch {
+        msg = text.trim();
+      }
+      if (msg) {
+        upstream = `: ${msg.slice(0, 120)}`;
+        upstreamSlug = msg
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 32);
+      }
     } catch {
-      // ignore non-JSON error body
+      // ignore unreadable error body
     }
-    throw new CloudError(502, `cf_turn_http_${res.status}`, `Cloudflare TURN API returned HTTP ${res.status}${upstream}`);
+    const diagCode = `cf_turn_http_${res.status}${upstreamSlug ? `_${upstreamSlug}` : ''}(k${keyId.length}/t${apiToken.length})`;
+    throw new CloudError(502, diagCode, `Cloudflare TURN API returned HTTP ${res.status}${upstream}`);
   }
 
   let parsed: unknown;
