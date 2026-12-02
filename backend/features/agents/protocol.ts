@@ -3,8 +3,10 @@
 // - resolve: whether a coding agent's session is one to resume in a directory.
 // - tail: reads bounded pages of up to maxTailRefs transcripts (all 6 supported
 //   agents, including read-only SQLite for OpenCode), with optional long-poll wait.
+// - candidates: the sessions the user may choose from for a terminal's agent.
+// - choose: the user's choice of a terminal's agent's session.
 import { z } from 'zod';
-import { TranscriptLimits } from '#shared/proto/agentproto/index.ts';
+import { CandidateLimits, CandidateReason, TranscriptLimits } from '#shared/proto/agentproto/index.ts';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
 /** How long a resolve may take: a search of the machine's session
@@ -60,6 +62,30 @@ export const tailReply = z.object({
 });
 export type TailReplyResult = z.output<typeof tailReply>;
 
+/** A terminal core's address as the page names a terminal. */
+export const terminalAddress = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
+
+export const sessionCandidateSchema = z.object({
+  id: z.string().max(160),
+  reason: z.enum(Object.values(CandidateReason) as [CandidateReason, ...CandidateReason[]]),
+  cwd: z.string().max(4096).optional(),
+  started: z.number().int().optional(),
+  modified: z.number().int().optional(),
+  title: z
+    .string()
+    .max(CandidateLimits.title * 2)
+    .optional(),
+});
+
+/** The machine's answer to candidates: the agent's kind and its candidates,
+ * or a code (unknown_terminal, gone). */
+export const candidatesReply = z.object({
+  kind: z.string(),
+  candidates: z.array(sessionCandidateSchema).max(CandidateLimits.max),
+  code: z.string().optional(),
+});
+export type CandidatesReply = z.output<typeof candidatesReply>;
+
 export const agentsProtocol = defineProtocol('agents', {
   resolve: {
     params: z.object({ kind: z.string(), session: z.string(), cwd: z.string() }),
@@ -73,5 +99,15 @@ export const agentsProtocol = defineProtocol('agents', {
     }),
     result: tailReply,
     timeoutMs: TAIL_MS,
+  },
+  candidates: {
+    params: z.object({ terminal: terminalAddress }),
+    result: candidatesReply,
+    timeoutMs: RESOLVE_MS,
+  },
+  choose: {
+    params: z.object({ terminal: terminalAddress, session: z.string().max(160) }),
+    result: resolveReply,
+    timeoutMs: RESOLVE_MS,
   },
 });

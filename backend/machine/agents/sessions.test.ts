@@ -21,6 +21,7 @@ import { posix } from 'node:path';
 import type { FileHandle } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { sessionCandidates } from './candidates.ts';
 import { ReadOnlySQLiteWorker } from './sqlworker.ts';
 import {
   CLAUDE_MAX_NAME,
@@ -641,6 +642,106 @@ describe('Codex', () => {
     const sub2 = e.subRollout('', sid(7), sid(6), cwd, t - HOUR, t);
     fs.add(500, 1, 500, 'codex', t, ['PATH=/bin'], { '8': sub2, '9': own });
     expect(await e.r.resolve('codex', { pid: 500, argv: [], cwd })).toEqual(found(sid(6), SessionFrom.FD));
+  });
+
+  // Codex 0.173 run in the terminal (its app-server daemon off) holds a
+  // thread's writer lock from the thread's start, before any rollout, and
+  // the rollout once its first turn wrote it; the TUI keeps a thread it
+  // left with /new open, so the newest of several is a correctable
+  // answer.
+  test('the writer locks and rollouts a process holds open', async () => {
+    const e = newEnv();
+    const fs = newProcfs(local(2026, 11, 20, 8));
+    e.procRoot = fs.root;
+    const t = e.now - MIN;
+    const lock = (id: string, mod: number) => e.write(`.codex/thread-writer-locks/${id}.lock`, '', mod);
+    const at = (pid: number): Proc => ({ pid, argv: ['codex'], cwd });
+    // Before the first prompt: the lock alone.
+    fs.add(100, 1, 100, 'codex', t, ['PATH=/bin'], { '43': lock(sid(1), t) });
+    expect(await e.r.resolve('codex', at(100))).toEqual(found(sid(1), SessionFrom.FD));
+    // After /new: the first thread's rollout and lock, and the new
+    // thread's lock, made last.
+    const first = e.rollout('', sid(2), cwd, t, t + 10_000);
+    fs.add(200, 1, 200, 'codex', t, ['PATH=/bin'], { '39': first, '43': lock(sid(2), t), '47': lock(sid(3), t + 20_000) });
+    expect(await e.r.resolve('codex', at(200))).toEqual(found(sid(3), SessionFrom.Recent));
+    expect(await e.r.resolveStatus('codex', at(200))).toEqual({ status: 'resolved', found: found(sid(3), SessionFrom.Recent) });
+    // The first thread written again (resumed): the most recent.
+    const recent = found(sid(3), SessionFrom.Recent);
+    const s0 = await e.r.stamp('codex', at(200), recent);
+    utimesSync(first, (t + 30_000) / 1000, (t + 30_000) / 1000);
+    expect(await e.r.stamp('codex', at(200), recent)).not.toBe(s0);
+    expect(await e.r.resolve('codex', at(200))).toEqual(found(sid(2), SessionFrom.Recent));
+    // A subagent's lock and rollout are its session's.
+    const sub = e.subRollout('', sid(5), sid(4), cwd, t, t + 5000);
+    fs.add(300, 1, 300, 'codex', t, [], { '7': lock(sid(4), t), '8': sub, '9': lock(sid(5), t + 50_000) });
+    expect(await e.r.resolve('codex', at(300))).toEqual(found(sid(4), SessionFrom.FD));
+    // Other locks are no thread's.
+    fs.add(400, 1, 400, 'codex', t, [], {
+      '3': e.write('.codex/tmp/arg0/codex-arg0x/.lock', '', t),
+      '4': e.write(`elsewhere/${sid(6)}.lock`, '', t),
+      '5': e.write('.codex/thread-writer-locks/.coordination.lock', '', t),
+    });
+    expect(await e.r.resolve('codex', { pid: 400, argv: ['codex'], cwd: '/nowhere' })).toBeNull();
+    // The stamp follows a new thread's lock.
+    const fd = found(sid(1), SessionFrom.FD);
+    const s1 = await e.r.stamp('codex', at(100), fd);
+    expect(await e.r.stamp('codex', at(100), fd)).toBe(s1);
+    symlinkSync(lock(sid(7), t + MIN), posix.join(fs.root, '100', 'fd', '48'));
+    expect(await e.r.stamp('codex', at(100), fd)).not.toBe(s1);
+    expect(await e.r.resolve('codex', at(100))).toEqual(found(sid(7), SessionFrom.Recent));
+  });
+
+  // What a heuristic answer looked at goes with it (a session started
+  // since a user's choice ends the choice): the root rollouts of the
+  // directory made since the start, the most recently written first.
+  test('the sessions a heuristic looked at', async () => {
+    const e = setup();
+    e.rollout('', sid(1), cwd, start + 5000, start + MIN);
+    expect(await e.r.resolveStatus('codex', p)).toEqual({ status: 'resolved', found: found(sid(1), SessionFrom.Start), seen: [sid(1)] });
+    e.rollout('', sid(2), cwd, start + 10 * MIN, start + 11 * MIN);
+    e.subRollout('', sid(3), sid(2), cwd, start + 10 * MIN, start + 12 * MIN);
+    expect(await e.r.resolveStatus('codex', p)).toEqual({
+      status: 'ambiguous',
+      found: null,
+      reason: 'multiple_sessions',
+      candidates: 2,
+      seen: [sid(2), sid(1)],
+    });
+    e.peers = 1;
+    expect(await e.r.resolveStatus('codex', p)).toMatchObject({ status: 'ambiguous', reason: 'peers', seen: [sid(2), sid(1)] });
+  });
+
+  // The sessions offered to choose from: those of the directory, the one
+  // made as the process started first, then those written since, then
+  // earlier ones; each named by its first prompt.
+  test('the sessions offered to choose from', async () => {
+    const e = setup();
+    e.vars.set('HOME', e.home);
+    const prompt = (f: string, text: string) =>
+      writeFileSync(
+        f,
+        `{"timestamp":"2026-11-22T14:56:00Z","type":"event_msg","payload":{"type":"user_message","message":${JSON.stringify(text)}}}\n`,
+        {
+          flag: 'a',
+        },
+      );
+    const atStart = e.rollout('', sid(1), cwd, start + 5000, start + MIN);
+    prompt(atStart, 'Fix the   login\nbug');
+    utimesSync(atStart, (start + MIN) / 1000, (start + MIN) / 1000);
+    e.rollout('', sid(2), cwd, start + 10 * MIN, start + 11 * MIN);
+    e.rollout('', sid(3), cwd, start - HOUR, start - HOUR + 1000);
+    e.rollout('', sid(4), '/other', start + 1000, start + MIN);
+    e.subRollout('', sid(6), sid(1), cwd, start + MIN, start + 2 * MIN);
+    const cs = await sessionCandidates(e.r, 'codex', p, new AbortController().signal);
+    expect(cs.map((c) => [c.id, c.reason, c.title ?? ''])).toEqual([
+      [sid(1), 'start', 'Fix the login bug'],
+      [sid(2), 'active', ''],
+      [sid(3), 'recent', ''],
+    ]);
+    expect(cs[0]).toMatchObject({ cwd, started: start + 5000, modified: start + MIN });
+    const inHome = { ...p, cwd: posix.join(e.home, 'proj') };
+    e.rollout('', sid(8), inHome.cwd, start + 1000, start + MIN);
+    expect((await sessionCandidates(e.r, 'codex', inHome, new AbortController().signal)).map((c) => c.cwd)).toEqual(['~/proj']);
   });
 
   // A process's own CODEX_HOME is searched only when the user's own.
@@ -1480,6 +1581,80 @@ describe('Antigravity (agy)', () => {
     mkdirSync(agyDir, { recursive: true, mode: 0o700 });
     symlinkSync(posix.join(outsideDir, 'conversation_summaries.db'), posix.join(agyDir, 'conversation_summaries.db'));
     expect(await e4.r.resolve('agy', { pid: 100, argv: ['agy'], cwd })).toBeNull();
+  });
+
+  // Antigravity CLI 1.5 holds <agy dir>/presence/<id>.lock open for the
+  // conversation it shows, from its creation at startup (moving with /new
+  // or a switch), and only directories and other conversations' files
+  // besides: the lock names the session.
+  test('the presence lock a process holds open names its conversation', async () => {
+    const pf = newProcfs(start - HOUR);
+    const e = newEnv();
+    e.procRoot = pf.root;
+    const s1 = sid(21);
+    const s2 = sid(22);
+    const other = sid(23);
+    writeConvDb(e, s1, start + 1000);
+    writeConvDb(e, other, start - HOUR);
+    writeSummaries(e, [
+      { id: s1, workspaces: [`file://${cwd}`], modified: new Date(start + 1000).toISOString() },
+      { id: other, workspaces: [`file://${cwd}`], modified: new Date(start - HOUR).toISOString() },
+    ]);
+    const lock = (id: string, mod: number) => e.write(`.gemini/antigravity-cli/presence/${id}.lock`, '', mod);
+    const brain = posix.join(e.home, '.gemini/antigravity-cli/brain', other);
+    mkdirSync(brain, { recursive: true });
+    pf.add(100, 1, 100, 'agy', start, [], {
+      '14': brain,
+      '42': posix.join(e.home, '.gemini/antigravity-cli/presence'),
+      '142': lock(s1, start + 14_000),
+      '143': lock(other, start - HOUR),
+    });
+    pf.add(200, 1, 200, 'agy', start, [], { '142': lock(s2, start + 14_000) });
+    const at = (pid: number): Proc => ({ pid, argv: ['agy', '--dangerously-skip-permissions'], cwd: '/elsewhere' });
+    // Two locks held (a switch): the most recently locked.
+    expect(await e.r.resolve('agy', at(100))).toEqual(found(s1, SessionFrom.Recent));
+    // One: the session, before its first prompt wrote anything else.
+    expect(await e.r.resolve('agy', at(200))).toEqual(found(s2, SessionFrom.FD));
+    const fd = found(s2, SessionFrom.FD);
+    const st = await e.r.stamp('agy', at(200), fd);
+    symlinkSync(lock(sid(24), start + MIN), posix.join(pf.root, '200', 'fd', '150'));
+    expect(await e.r.stamp('agy', at(200), fd)).not.toBe(st);
+  });
+
+  // Without a lock to read, the directory's conversations active or
+  // written since the start are what the heuristic looks at; several are
+  // ambiguous, and every root conversation of the directory is offered,
+  // named by its summary's title.
+  test('the conversations a heuristic looked at and those offered', async () => {
+    const e = newEnv();
+    e.procs.set(100, { ppid: 1, pgid: 100, start });
+    const s1 = sid(31);
+    const s2 = sid(32);
+    const old = sid(33);
+    writeConvDb(e, s1, start + 1000);
+    writeConvDb(e, s2, start + 2000);
+    writeConvDb(e, old, start - HOUR);
+    writeSummaries(e, [
+      { id: s1, workspaces: [`file://${cwd}`], modified: new Date(start + 1000).toISOString() },
+      { id: s2, workspaces: [`file://${cwd}`], status: 'CASCADE_RUN_STATUS_RUNNING', modified: new Date(start + 2000).toISOString() },
+      { id: old, workspaces: [`file://${cwd}`], modified: new Date(start - HOUR).toISOString() },
+      { id: sid(34), workspaces: ['file:///other'], modified: new Date(start + 3000).toISOString() },
+    ]);
+    const p: Proc = { pid: 100, argv: ['agy'], cwd };
+    expect(await e.r.resolveStatus('agy', p)).toEqual({
+      status: 'ambiguous',
+      found: null,
+      reason: 'multiple_sessions',
+      candidates: 2,
+      seen: [s2, s1],
+    });
+    const cs = await sessionCandidates(e.r, 'agy', p, new AbortController().signal);
+    expect(cs.map((c) => [c.id, c.reason])).toEqual([
+      [s2, 'active'],
+      [s1, 'active'],
+      [old, 'recent'],
+    ]);
+    expect(cs[0]).toMatchObject({ cwd, modified: start + 2000 });
   });
 
   test('Claude Code readRecord succeeds when ~/.claude is a symlink to a private directory, but still rejects a symlinked record file', async () => {

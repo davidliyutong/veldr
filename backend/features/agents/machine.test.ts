@@ -2,15 +2,25 @@
 // it: resolve with the kernel's call (the protocol's schemas check the
 // answers), and op detect over a fake terminal core (testdata/fakecore.ts).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { readLine, Op, RESOLVE_OTHER_CWD, TranscriptCode, type DetectEvent, type Reply } from '#shared/proto/agentproto/index.ts';
+import {
+  ChoiceCode,
+  readLine,
+  Op,
+  RESOLVE_OTHER_CWD,
+  TranscriptCode,
+  type DetectEvent,
+  type Reply,
+} from '#shared/proto/agentproto/index.ts';
 import { call } from '#kernel/agent.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
+import type { ProcSource } from '#machine/agents/procs.ts';
 import { Resolver } from '#machine/agents/sessions.ts';
 import { machineOf, rig, until, type Rig } from '#machine/testing.ts';
-import { MAX_CWD, agentsMachine, resolveSession, type AgentsMachineOptions } from './machine.ts';
+import { MAX_CWD, agentsMachine, candidatesOf, chooseSession, resolveSession, type AgentsMachineOptions } from './machine.ts';
+import { SessionChoices } from './machine/choices.ts';
 import type { SessionResolver } from './machine/detector.ts';
 import { agentsProtocol } from './protocol.ts';
 import { DetectCore } from './testdata/fakecore.ts';
@@ -120,6 +130,62 @@ describe('resolve', () => {
       ok: false,
       code: TranscriptCode.NotFound,
     });
+  });
+});
+
+// The sessions offered for the agent a detect stream follows in a
+// terminal, and the user's choice of one: only for a terminal followed and
+// a process that runs, of a session of its kind whose transcript exists.
+describe('choosing a session', () => {
+  test('candidates and choose', async () => {
+    const home = (await newRig()).home;
+    const now = Date.now();
+    const start = now - 60_000;
+    const procs: ProcSource = {
+      readsFiles: false,
+      table: async () => [{ pid: 100, ppid: 1, pgid: 100 }],
+      start: async (pid) => (pid === 100 ? start : null),
+      environ: async () => null,
+      fds: async () => null,
+    };
+    const res = new Resolver({ home, procs, now: () => now });
+    const choices = new SessionChoices();
+    const d = new Date(start);
+    const p2 = (n: number) => String(n).padStart(2, '0');
+    const rollout = (id: string, made: number) =>
+      write(posix.join(home, `.codex/sessions/${d.getFullYear()}/${p2(d.getMonth() + 1)}/${p2(d.getDate())}`, `rollout-x-${id}.jsonl`), [
+        `{"timestamp":"${new Date(made).toISOString()}","type":"session_meta","payload":{"id":"${id}","timestamp":"${new Date(made).toISOString()}","cwd":"${VECTOR_CWD}"}}`,
+        '{"timestamp":"2026-11-21T19:44:00.321Z","type":"event_msg","payload":{"type":"user_message","message":"Fix the login bug"}}',
+      ]);
+    rollout(sid(1), start + 2000);
+    const old = rollout(sid(2), start - 3_600_000);
+    utimesSync(old, (start - 3_000_000) / 1000, (start - 3_000_000) / 1000);
+    expect(await candidatesOf(res, choices, { terminal: 't1' })).toEqual({ kind: '', candidates: [], code: ChoiceCode.Unknown });
+    choices.follow('t1', 'codex', { pid: 100, argv: ['codex'], cwd: VECTOR_CWD });
+    const got = await candidatesOf(res, choices, { terminal: 't1' });
+    expect(got.kind).toBe('codex');
+    expect(got.candidates.map((c) => [c.id, c.reason, c.title])).toEqual([
+      [sid(1), 'start', 'Fix the login bug'],
+      [sid(2), 'recent', 'Fix the login bug'],
+    ]);
+    expect(JSON.stringify(got)).not.toContain(home);
+
+    expect(await chooseSession(res, choices, { terminal: 't2', session: sid(1) })).toEqual({ ok: false, code: ChoiceCode.Unknown });
+    expect(await chooseSession(res, choices, { terminal: 't1', session: 'ses_abcdef' })).toEqual({
+      ok: false,
+      code: TranscriptCode.BadRequest,
+    });
+    expect(await chooseSession(res, choices, { terminal: 't1', session: sid(9) })).toEqual({ ok: false, code: TranscriptCode.NotFound });
+    expect(choices.choice('t1')).toBeUndefined();
+    expect(await chooseSession(res, choices, { terminal: 't1', session: sid(2) })).toEqual({ ok: true });
+    expect(choices.choice('t1')).toMatchObject({ kind: 'codex', pid: 100, start, session: sid(2) });
+    expect(await chooseSession(res, choices, { terminal: 't1', session: '' })).toEqual({ ok: true });
+    expect(choices.choice('t1')?.session).toBe('');
+    // The process is gone.
+    choices.follow('t1', 'codex', { pid: 101, argv: ['codex'], cwd: VECTOR_CWD });
+    expect(await chooseSession(res, choices, { terminal: 't1', session: sid(1) })).toEqual({ ok: false, code: ChoiceCode.Gone });
+    expect(await candidatesOf(res, choices, { terminal: 't1' })).toEqual({ kind: 'codex', candidates: [], code: ChoiceCode.Gone });
+    res.close();
   });
 });
 

@@ -6,73 +6,147 @@
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { parseRFC3339 } from '#shared/lib/times.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
 import { resolvedRoot } from './claude.ts';
 import { readMetadata, type FileId } from './files.ts';
-import { LIMITS, Search, TIMING, mtimeOf, sameDir, uniq, type Found, type Location, type Proc } from './common.ts';
+import {
+  LIMITS,
+  Search,
+  TIMING,
+  mtimeOf,
+  sameDir,
+  uniq,
+  type Candidate,
+  type Found,
+  type Location,
+  type Proc,
+  type ResolutionResult,
+} from './common.ts';
 import type { Resolver } from './sessions.ts';
 
-/** The process whose open rollout identified this result, including a child. */
+/** The process whose open rollout or writer lock identified this result,
+ * including a child. */
 const fileOwners = new WeakMap<Found, number>();
 
-function fromFile(id: string, pid: number): Found {
-  const found = { id, source: SessionFrom.FD };
+function fromFile(id: string, pid: number, source: string = SessionFrom.FD): Found {
+  const found = { id, source };
   fileOwners.set(found, pid);
   return found;
 }
 
-/** The command line, then the rollout a candidate process holds open
- * (Linux; a subagent's rollout stands for its parent session, and the
- * session's own wins), then the rollouts of the program's directory made
- * since it started, its subagents' left out: the only one (source start)
- * or the most recently written (a guess), both only when no other
- * terminal runs Codex there. */
+/** The session resolveCodexStatus finds, the newest of several for a
+ * guess (which no page shows). */
 export async function resolveCodex(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<Found | null> {
+  const res = await resolveCodexStatus(r, kind, p, signal);
+  if (res.found) return res.found;
+  if (res.status !== 'ambiguous' || res.reason !== 'multiple_sessions' || !res.seen?.length) return null;
+  return { id: res.seen[0], source: SessionFrom.Guess };
+}
+
+/** The command line, then the threads a candidate process holds open
+ * (codexHeld: Linux's /proc, macOS's libproc), then the root rollouts of
+ * the program's directory made since it started (seen, newest first): the
+ * only one (source start), else ambiguous, as it is while another
+ * terminal runs Codex in the same directory. */
+export async function resolveCodexStatus(r: Resolver, kind: string, p: Proc, signal: AbortSignal): Promise<ResolutionResult> {
+  const none: ResolutionResult = { status: 'none', found: null };
   const argv = codexArgv(p.argv);
-  if (argv) return { id: argv, source: SessionFrom.Argv };
-  if (p.pid <= 0) return null;
+  if (argv) return { status: 'resolved', found: { id: argv, source: SessionFrom.Argv } };
+  if (p.pid <= 0) return none;
   const homes = await codexHomesOf(r, p.pid, p.cwd);
   if (r.procs.readsFiles) {
-    const sessions = await codexSessionDirs(r, homes);
-    let parent = '';
-    let parentPID = 0;
-    const fromFD = async (pid: number): Promise<Found | null> => {
-      if (signal.aborted) return null;
-      for (const t of (await r.procs.fds(pid)) ?? []) {
-        const id = openRollout(t, sessions);
-        if (!id) continue;
+    const held = await codexHeld(r, homes, p.pid, signal);
+    if (held) return { status: 'resolved', found: held };
+    if (signal.aborted) return none;
+  }
+  if (p.cwd === '') return none;
+  const start = await r.startOf(p.pid);
+  if (start === null) return none;
+  let cs = await codexRollouts(r, homes, p.cwd, start, signal);
+  if (cs.length === 0 && codexResumedArgv(p.argv)) cs = await codexRollouts(r, homes, p.cwd, start, signal, true);
+  cs.sort((a, b) => b.mod - a.mod);
+  const seen = cs.map((c) => c.id);
+  if (r.peers(kind, p.cwd) > 0) return { status: 'ambiguous', found: null, reason: 'peers', candidates: cs.length, seen };
+  if (cs.length === 0) return { status: 'none', found: null, seen };
+  if (cs.length === 1) return { status: 'resolved', found: { id: cs[0].id, source: SessionFrom.Start }, seen };
+  return { status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: cs.length, seen };
+}
+
+/** The writer locks' directories of homes (<home>/thread-writer-locks),
+ * as named and resolved through links. */
+async function codexLockDirs(r: Resolver, homes: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const h of homes) {
+    const d = posix.join(h, 'thread-writer-locks');
+    out.push(d);
+    const real = await r.files.realpath(d);
+    if (real) out.push(posix.normalize(real));
+  }
+  return uniq(...out);
+}
+
+/** The thread of a writer lock a Codex process holds open
+ * (<home>/thread-writer-locks/<id>.lock); "" for any other file. */
+function openLock(target: string, locks: string[]): string {
+  const name = posix.basename(target);
+  if (!name.endsWith('.lock')) return '';
+  const id = name.slice(0, -'.lock'.length);
+  return validSessionId(id) && locks.includes(posix.dirname(target)) ? id : '';
+}
+
+/** The files of the threads a process holds open: its rollouts and writer
+ * locks inside homes. */
+async function heldFiles(r: Resolver, homes: string[], pid: number): Promise<string[]> {
+  const sessions = await codexSessionDirs(r, homes);
+  const locks = await codexLockDirs(r, homes);
+  return ((await r.procs.fds(pid)) ?? []).filter((t) => !!openRollout(t, sessions) || !!openLock(t, locks));
+}
+
+/** The thread of the program pid or of a descendant (the first that holds
+ * any): the threads a process holds open are its rollouts (Codex keeps a
+ * thread's open once its first turn wrote it) and its writer locks
+ * (thread-writer-locks/<id>.lock, held from the thread's start, before the
+ * rollout exists); a subagent's rollout stands for its parent session.
+ * One root thread is the session (fd). The TUI keeps a thread it left by
+ * /new or /resume loaded, so with several the one locked or written last
+ * is the session (recent: a loaded thread resumed again shows only at its
+ * next write). null when no candidate holds any: Codex's app-server
+ * daemon holds them for the TUIs connected to it, outside the terminal. */
+async function codexHeld(r: Resolver, homes: string[], pid: number, signal: AbortSignal): Promise<Found | null> {
+  const sessions = await codexSessionDirs(r, homes);
+  const locks = await codexLockDirs(r, homes);
+  let parent = '';
+  let parentPID = 0;
+  for (const c of await r.candidates(pid)) {
+    if (signal.aborted) return null;
+    const threads = new Map<string, number>();
+    const subs = new Set<string>();
+    for (const t of (await r.procs.fds(c)) ?? []) {
+      let id = openRollout(t, sessions);
+      if (id) {
         const m = await r.rolloutMeta(t);
         if (m && m.parent !== '') {
+          subs.add(id);
           if (parent === '' && validSessionId(m.parent)) {
             parent = m.parent;
-            parentPID = pid;
+            parentPID = c;
           }
           continue;
         }
-        return fromFile(id, pid);
-      }
-      return null;
-    };
-    const direct = await fromFD(p.pid);
-    if (direct || signal.aborted) return direct;
-    for (const c of await r.candidates(p.pid)) {
-      if (signal.aborted) return null;
-      if (c === p.pid) continue;
-      const found = await fromFD(c);
-      if (found) return found;
+      } else id = openLock(t, locks);
+      if (!id) continue;
+      const st = await r.files.lstat(t);
+      threads.set(id, Math.max(threads.get(id) ?? 0, st ? mtimeOf(st) : 0));
     }
-    if (parent !== '') return fromFile(parent, parentPID);
+    for (const s of subs) threads.delete(s);
+    if (threads.size === 0) continue;
+    if (threads.size === 1) return fromFile([...threads.keys()][0], c);
+    let best = '';
+    let at = -1;
+    for (const [id, t] of threads) if (t > at || (t === at && id > best)) [best, at] = [id, t];
+    return fromFile(best, c, SessionFrom.Recent);
   }
-  if (p.cwd === '') return null;
-  const start = await r.startOf(p.pid);
-  if (start === null || r.peers(kind, p.cwd) > 0) return null;
-  let cs = await codexRollouts(r, homes, p.cwd, start, signal);
-  if (cs.length === 0 && codexResumedArgv(p.argv)) cs = await codexRollouts(r, homes, p.cwd, start, signal, true);
-  if (cs.length === 0) return null;
-  if (cs.length === 1) return { id: cs[0].id, source: SessionFrom.Start };
-  let newest = cs[0];
-  for (const c of cs.slice(1)) if (c.mod > newest.mod) newest = c;
-  return { id: newest.id, source: SessionFrom.Guess };
+  return parent !== '' ? fromFile(parent, parentPID) : null;
 }
 
 /** Whether Codex's command line resumes an existing session (e.g.
@@ -416,19 +490,22 @@ function valueEnd(s: string, i: number): number {
   return j === i || j === s.length ? -1 : j;
 }
 
-/** What resolve reads for Codex: for each dated directory, the newest
- * rollout's name (names start with the time they were made) and how many
- * there are; while the answer is a guess, the newest one's mtime too. */
+/** What resolve reads for Codex: the rollouts and writer locks the
+ * process holds open (a new thread's lock comes with /new), with their
+ * mtimes while the answer is the most recently active of several; else for
+ * each dated directory the newest rollout's name (names start with the
+ * time they were made) and how many there are, and while the answer is a
+ * guess the newest one's mtime too. */
 export async function codexStamp(r: Resolver, p: Proc, last: Found, out: string[]): Promise<void> {
   if (last.source === SessionFrom.Argv) return;
   const homes = await codexHomesOf(r, p.pid, p.cwd);
-  if (last.source === SessionFrom.FD && r.procs.readsFiles) {
-    const sessions = await codexSessionDirs(r, homes);
-    const fds = (await r.procs.fds(fileOwners.get(last) ?? p.pid))?.filter((path) => !!openRollout(path, sessions));
-    if (fds?.length) {
-      out.push(...fds.sort());
-      return;
+  if (r.procs.readsFiles) {
+    const held = (await heldFiles(r, homes, fileOwners.get(last) ?? p.pid)).sort();
+    for (const f of held) {
+      out.push(`${f}\n`);
+      if (last.source === SessionFrom.Recent) await r.stampFile(out, f);
     }
+    if (held.length > 0 && (last.source === SessionFrom.FD || last.source === SessionFrom.Recent)) return;
   }
   const now = r.now();
   const start = (await r.startOf(p.pid)) ?? now;
@@ -543,5 +620,56 @@ export async function codexSubagents(r: Resolver, loc: Location, id: string): Pr
     const s = new Search();
     if (await s.consider(r.files, loc.root, p)) out.push({ path: s.best!.file, id: s.best!.id });
   }
+  return out;
+}
+
+/** The root sessions the user may choose from for the Codex of p
+ * (Resolver.candidates): the rollouts of the dated directories codexDays
+ * reads, newest first, whose session_meta names p's directory or that the
+ * process holds open, at most LIMITS.offered of them after at most
+ * LIMITS.metaReads first lines. Why each is offered: the process holds it
+ * open (open), it was made as the process started (start, within
+ * TIMING.nearStartMs), written since (active), or earlier (recent). */
+export async function codexCandidates(r: Resolver, p: Proc, signal: AbortSignal): Promise<Candidate[]> {
+  const homes = await codexHomesOf(r, p.pid, p.cwd);
+  const start = p.pid > 0 ? await r.startOf(p.pid) : null;
+  const since = start === null ? Infinity : start - TIMING.startSlackMs;
+  const open = new Set<string>();
+  if (r.procs.readsFiles && p.pid > 0)
+    for (const c of await r.candidates(p.pid))
+      for (const f of await heldFiles(r, homes, c)) {
+        const id = rolloutId(posix.basename(f));
+        if (id) open.add(id);
+      }
+  const out: Candidate[] = [];
+  const ids = new Set<string>();
+  let reads = 0;
+  for (const h of homes)
+    for (const d of codexDays(start ?? r.now(), r.now())) {
+      const dir = posix.join(h, 'sessions', d);
+      const ents = (await r.files.readDir(dir, LIMITS.entries)).sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+      for (const e of ents) {
+        if (out.length >= LIMITS.offered || reads >= LIMITS.metaReads || signal.aborted) return out;
+        const id = rolloutId(e.name);
+        if (!id || !e.isFile() || ids.has(id)) continue;
+        const file = posix.join(dir, e.name);
+        const st = await r.files.lstat(file);
+        if (!st) continue;
+        reads++;
+        const m = await r.rolloutMeta(file);
+        if (!m || m.id !== id || m.parent !== '') continue;
+        if (!open.has(id) && (p.cwd === '' || !(await sameDir(r.files, m.cwd, p.cwd)))) continue;
+        ids.add(id);
+        const mod = mtimeOf(st);
+        const reason = open.has(id)
+          ? CandidateReason.Open
+          : m.started >= since && m.started <= since + TIMING.startSlackMs + TIMING.nearStartMs
+            ? CandidateReason.Start
+            : mod >= since
+              ? CandidateReason.Active
+              : CandidateReason.Recent;
+        out.push({ id, reason, cwd: m.cwd, started: m.started, modified: mod });
+      }
+    }
   return out;
 }

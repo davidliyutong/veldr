@@ -14,22 +14,34 @@
 //   - tail {refs, waitMs?} → {tails}: bounded forward/backward paging of
 //     transcripts for all 6 supported agents (Claude, Codex, agy, Kimi,
 //     Grok JSONL + OpenCode read-only SQLite via ReadOnlySQLiteWorker).
+//   - candidates {terminal} → {kind, candidates, code?}: the sessions the
+//     user may choose from for the agent a detect stream follows in the
+//     terminal (#machine/agents/candidates.ts), ranked, at most
+//     CandidateLimits.max, each with its title or first prompt.
+//   - choose {terminal, session} → {ok, code?}: the user's choice of that
+//     agent's session ("" for none of them), kept in the node's memory for
+//     the agent's process (machine/choices.ts) and taken by the detect
+//     streams; the session must exist (its transcript is located).
 //
 // Replies carry codes, never an error's text: that would name a path of
 // the machine.
 import { byId, validSessionIdFor } from '#shared/agents/kinds.ts';
 import {
+  ChoiceCode,
   Op,
   RESOLVE_OTHER_CWD,
   TranscriptCode,
   TranscriptLimits,
   type ResolveReply,
+  type SessionCandidate,
   type TailReply,
   type TranscriptRef,
 } from '#shared/proto/agentproto/index.ts';
+import { sessionCandidates } from '#machine/agents/candidates.ts';
 import { Resolver, SessionError, clean } from '#machine/agents/sessions.ts';
 import { tailTranscripts } from '#machine/agents/transcript.ts';
 import { defineMachine } from '#machine/feature.ts';
+import { SessionChoices } from './machine/choices.ts';
 import { serveDetect, type DetectOptions } from './machine/detect.ts';
 import { agentsProtocol } from './protocol.ts';
 
@@ -116,18 +128,67 @@ export async function tailSessions(
   return { tails };
 }
 
+/** The sessions the user may choose from for the agent followed in a
+ * terminal (#machine/agents/candidates.ts). */
+export async function candidatesOf(
+  r: Resolver,
+  choices: SessionChoices,
+  req: { terminal: string },
+  signal?: AbortSignal,
+): Promise<{ kind: string; candidates: SessionCandidate[]; code?: string }> {
+  const f = choices.following(req.terminal);
+  if (!f) return { kind: '', candidates: [], code: ChoiceCode.Unknown };
+  if ((await r.startOf(f.proc.pid)) === null) return { kind: f.kind, candidates: [], code: ChoiceCode.Gone };
+  const candidates = await sessionCandidates(r, f.kind, f.proc, signal ?? new AbortController().signal);
+  return { kind: f.kind, candidates };
+}
+
+/** Records the user's choice of the session of the agent followed in a
+ * terminal: a session of its kind whose transcript exists, or "" for none
+ * of the offered ones. */
+export async function chooseSession(
+  r: Resolver,
+  choices: SessionChoices,
+  req: { terminal: string; session: string },
+): Promise<{ ok: boolean; code?: string }> {
+  const f = choices.following(req.terminal);
+  if (!f) return { ok: false, code: ChoiceCode.Unknown };
+  if (req.session !== '') {
+    if (!validSessionIdFor(f.kind, req.session)) return { ok: false, code: TranscriptCode.BadRequest };
+    try {
+      await r.locate(f.kind, req.session);
+    } catch (e) {
+      return {
+        ok: false,
+        code: e instanceof SessionError && e.code === 'compressed' ? TranscriptCode.Compressed : TranscriptCode.NotFound,
+      };
+    }
+  }
+  const start = await r.startOf(f.proc.pid);
+  if (start === null) return { ok: false, code: ChoiceCode.Gone };
+  choices.choose(req.terminal, { kind: f.kind, pid: f.proc.pid, start, session: req.session, at: r.now() });
+  return { ok: true };
+}
+
 export function agentsMachine(o: AgentsMachineOptions = {}) {
   return defineMachine(agentsProtocol, (env) => {
     // One Resolver for every resolve and tail of the agent: it keeps where it
     // found transcripts, its misses, and its shared ReadOnlySQLiteWorker.
     const resolver = new Resolver({ home: env.home });
     const tailSem = new Semaphore(MAX_TAIL_READS);
+    // Listings of candidates have reads of their own: a tail's long poll
+    // does not hold them up.
+    const candidateSem = new Semaphore(MAX_TAIL_READS);
+    // The users' choices, shared by the actions and every detect stream.
+    const choices = new SessionChoices();
     return {
       actions: {
         resolve: (p) => resolveSession(resolver, p),
         tail: (p, ctx) => tailSem.run(ctx.signal, () => tailSessions(resolver, p, ctx.signal)),
+        candidates: (p, ctx) => candidateSem.run(ctx.signal, () => candidatesOf(resolver, choices, p, ctx.signal)),
+        choose: (p) => chooseSession(resolver, choices, p),
       },
-      ops: { [Op.Detect]: serveDetect(o.detect) },
+      ops: { [Op.Detect]: serveDetect({ ...o.detect, choices: o.detect?.choices ?? choices }) },
       close: () => resolver.close(),
     };
   });

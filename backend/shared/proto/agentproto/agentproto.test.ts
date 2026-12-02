@@ -157,9 +157,11 @@ describe('proto', () => {
     expect(JSON.stringify(ev)).toBe('{"terminal":"t1","agent":"claude","status":"idle"}');
     expect(JSON.stringify({ op: Op.Detect } satisfies Header)).toBe('{"op":"detect"}');
     expect(JSON.stringify({ op: Op.Detect, sessions: true } satisfies Header)).toBe('{"op":"detect","sessions":true}');
-    expect(Object.values(SessionFrom)).toEqual(['argv', 'pid', 'fd', 'start', 'hook', 'guess', 'ambiguous']);
+    expect(Object.values(SessionFrom)).toEqual(['argv', 'pid', 'fd', 'start', 'hook', 'guess', 'ambiguous', 'recent', 'user']);
     const amb: DetectEvent = { terminal: 't1', agent: 'claude', status: 'idle', session_status: 'ambiguous' };
     expect(JSON.stringify(amb)).toBe('{"terminal":"t1","agent":"claude","status":"idle","session_status":"ambiguous"}');
+    const declined: DetectEvent = { terminal: 't1', agent: 'codex', status: 'idle', session_status: 'declined' };
+    expect(JSON.stringify(declined)).toBe('{"terminal":"t1","agent":"codex","status":"idle","session_status":"declined"}');
   });
 });
 

@@ -232,6 +232,137 @@
   color: var(--warn, #e5a93c);
 }
 
+/* Choosing the session (SessionPicker.tsx): a list in the curtain, never a
+   dialog over the terminal. */
+.tp-notice-action {
+  margin-top: 4px;
+}
+
+.tp-picker {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 20px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm, 12px);
+}
+
+.tp-picker-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.tp-picker-head .lucide {
+  width: 20px;
+  height: 20px;
+  color: var(--warn, #e5a93c);
+}
+
+.tp-picker-list {
+  list-style: none;
+  margin: 0 auto;
+  padding: 0;
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tp-picker-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'title badge'
+    'meta badge';
+  align-items: center;
+  column-gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 6px);
+  background: transparent;
+  color: var(--fg);
+  text-align: start;
+  cursor: pointer;
+  font: inherit;
+}
+
+.tp-picker-row:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.tp-picker-row:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.tp-picker-row[aria-current='true'] {
+  border-color: var(--accent);
+}
+
+.tp-picker-title {
+  grid-area: title;
+  font-weight: 600;
+}
+
+.tp-picker-meta {
+  grid-area: meta;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs, 11px);
+}
+
+.tp-picker-row .tp-bar-badge {
+  grid-area: badge;
+}
+
+.tp-picker-status,
+.tp-picker-failure {
+  text-align: center;
+}
+
+.tp-picker-failure {
+  color: var(--error, #e5534b);
+}
+
+.tp-picker-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* How the transcript's session was found when the user may correct it
+   (a confident heuristic, the user's choice). */
+.tp-session-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs, 11px);
+  color: var(--fg-dim);
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tp-session-chip:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+
+/* The pane header's preview button while the session is to be chosen. */
+.agents-preview-toggle[data-needs-choice='true'] {
+  color: var(--warn, #e5a93c);
+}
+
 /* The Send to Terminal bar: the chat composer (conversation/Composer.tsx),
    with its own box and padding. */
 .tp-send-bar {

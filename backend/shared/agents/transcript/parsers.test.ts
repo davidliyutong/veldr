@@ -132,6 +132,56 @@ describe('Codex rollout parser', () => {
     expect(page.events.some((e) => e.t === Transcript.Turn && e.state === Turn.End)).toBe(true);
   });
 
+  // Codex 0.172 writes its web searches as extension items (kind
+  // web.search); other extension kinds stay unknown.
+  test('web searches as extension items', () => {
+    const item = (it: Record<string, unknown>) =>
+      JSON.stringify({
+        timestamp: '2026-12-01T13:51:00Z',
+        type: 'event_msg',
+        payload: { type: 'item_completed', thread_id: 't', turn_id: 'u', item: it },
+      });
+    const run = new CodexRun();
+    const search = codexFrame(
+      item({
+        type: 'Extension',
+        kind: 'web.search',
+        id: 'ws1',
+        query: '',
+        action: { type: 'search', query: 'codex config reference', queries: null },
+        results: [],
+      }),
+      run,
+    );
+    expect(search.unknown).toBe(0);
+    expect(search.events.map((e) => e.update)).toEqual([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'ws1',
+        kind: 'fetch',
+        title: 'codex config reference',
+        status: 'completed',
+        rawInput: { query: 'codex config reference' },
+      },
+    ]);
+    const many = codexFrame(
+      item({ type: 'Extension', kind: 'web.search', id: 'ws2', action: { type: 'search', queries: ['first query', 'second'] } }),
+      run,
+    );
+    expect((many.events[0].update as { title: string }).title).toBe('first query');
+    const find = codexFrame(
+      item({
+        type: 'Extension',
+        kind: 'web.search',
+        id: 'ws3',
+        action: { type: 'findInPage', url: 'https://example.com/doc', pattern: 'sandbox' },
+      }),
+      run,
+    );
+    expect((find.events[0].update as { title: string }).title).toBe('sandbox · https://example.com/doc');
+    expect(codexFrame(item({ type: 'Extension', kind: 'other.thing', id: 'x' }), run).unknown).toBe(1);
+  });
+
   test('parses legacy form (response_item + apply_patch + function_call_output + token_count)', () => {
     const run = new CodexRun();
     const uLine = JSON.stringify({

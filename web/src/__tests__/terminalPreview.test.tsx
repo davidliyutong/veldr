@@ -870,6 +870,146 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(fetchTail).not.toHaveBeenCalled();
   });
 
+  // Choosing the session (SessionPicker.tsx): the machine's candidates in
+  // the curtain when it cannot tell the session, a correction of a matched
+  // or chosen one from the header, None of These, and a declined choice's
+  // notice; nothing of it is a dialog, and the terminal keeps its keys.
+  describe('choosing the session', () => {
+    const S2 = '01a2378b-9432-75c2-88a8-d2fa1d9a90e0';
+    const S3 = '01a2378b-d33e-7bc0-8a16-12a18d5e6e05';
+    let calls: Array<{ url: string; method: string; body?: unknown }>;
+    let chooseAnswer: unknown;
+
+    beforeEach(() => {
+      calls = [];
+      chooseAnswer = { ok: true };
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        if (url.includes('/p/agents/candidates')) {
+          return new Response(
+            JSON.stringify({
+              kind: 'codex',
+              candidates: [
+                { id: S2, reason: 'start', cwd: '~/proj', modified: Date.now() - 60_000, title: 'Fix the login bug' },
+                { id: S3, reason: 'active', cwd: '~/proj', modified: Date.now() - 5_000 },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/p/agents/choose')) return new Response(JSON.stringify(chooseAnswer), { status: 200 });
+        return new Response('{}', { status: 404 });
+      });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    const agentEvent = async (data: Record<string, unknown>) => {
+      await act(async () => {
+        hub.event('m', 'agent', 't1', {
+          agent: 'codex',
+          agent_status: 'idle',
+          agent_session: null,
+          agent_session_source: null,
+          agent_session_status: null,
+          ...data,
+        });
+        await settle();
+      });
+    };
+    const render = async (fetchTail = vi.fn(() => new Promise<never>(() => {}))) => {
+      useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);
+      await act(async () => {
+        root.render(
+          createElement(TerminalPreviewCurtain, { m: 'm', terminal: 't1', focused: true, shown: true, sourceOptions: { fetchTail } }),
+        );
+      });
+      await act(settle);
+      return fetchTail;
+    };
+    const rows = () => [...host.querySelectorAll<HTMLButtonElement>('.tp-picker-row')];
+    const click = async (el: Element | null) => {
+      expect(el).not.toBeNull();
+      await act(async () => {
+        (el as HTMLElement).click();
+        await settle();
+      });
+    };
+
+    it('offers the candidates of an ambiguous session and chooses one', async () => {
+      await agentEvent({ agent_session_status: 'ambiguous' });
+      const fetchTail = await render();
+      expect(host.querySelector('[data-preview-state="ambiguous"]')).not.toBeNull();
+      expect(calls[0]).toMatchObject({ url: '/api/m/m/p/agents/candidates?terminal=t1', method: 'GET' });
+      expect(rows().map((r) => r.dataset.session)).toEqual([S2, S3]);
+      expect(rows()[0].textContent).toContain('Fix the login bug');
+      expect(rows()[0].textContent).toContain('Started with this process');
+      expect(rows()[0].textContent).toContain('~/proj');
+      // Untitled: its short id, which tells sessions of the same minute apart.
+      expect(rows()[1].textContent).toContain('Session 01a2378b…6e05');
+      expect(host.querySelector('[role="dialog"]')).toBeNull();
+      await click(rows()[1]);
+      expect(calls.at(-1)).toEqual({ url: '/api/m/m/p/agents/choose', method: 'POST', body: { terminal: 't1', session: S3 } });
+      expect(fetchTail).not.toHaveBeenCalled();
+      // The machine reports the choice: the transcript is read.
+      await agentEvent({ agent_session: S3, agent_session_source: 'user' });
+      expect(host.querySelector('.tp-picker')).toBeNull();
+      expect(fetchTail).toHaveBeenCalled();
+      expect(host.querySelector('.tp-session-chip')?.textContent).toContain('Chosen by you');
+    });
+
+    it('corrects a matched session from the header, and None of These', async () => {
+      await agentEvent({ agent_session: S2, agent_session_source: 'start' });
+      await render();
+      expect(host.querySelector('.tp-picker')).toBeNull();
+      const chip = host.querySelector<HTMLButtonElement>('.tp-session-chip')!;
+      expect(chip.dataset.sessionSource).toBe('start');
+      expect(chip.textContent).toContain('Matched by time');
+      await click(chip);
+      expect(host.querySelector('[data-preview-state="choosing"]')).not.toBeNull();
+      expect(rows()[0].getAttribute('aria-current')).toBe('true');
+      // Cancel goes back to the transcript.
+      await click([...host.querySelectorAll('.tp-picker-actions button')].find((b) => b.textContent === 'Cancel')!);
+      expect(host.querySelector('.tp-picker')).toBeNull();
+      await click(host.querySelector('.tp-session-chip'));
+      await click(host.querySelector('[data-choice="none"]'));
+      expect(calls.at(-1)).toEqual({ url: '/api/m/m/p/agents/choose', method: 'POST', body: { terminal: 't1', session: '' } });
+      // The machine reports it declined: a notice that offers the choice again.
+      await agentEvent({ agent_session_status: 'declined' });
+      expect(host.querySelector('[data-preview-state="declined"]')).not.toBeNull();
+      await click(host.querySelector('[data-preview-state="declined"] button'));
+      expect(host.querySelector('[data-preview-state="choosing"]')).not.toBeNull();
+    });
+
+    it('says why a choice failed, and offers none on a read-only page', async () => {
+      chooseAnswer = { ok: false, code: 'gone' };
+      await agentEvent({ agent_session_status: 'ambiguous' });
+      await render();
+      await click(rows()[0]);
+      expect(host.querySelector('.tp-picker-failure')?.textContent).toBe('The agent in this terminal has exited.');
+      await act(async () => useStore.setState({ viewOnly: true }));
+      expect(rows().every((r) => r.disabled)).toBe(true);
+      expect((host.querySelector('[data-choice="none"]') as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it('marks the pane header button while the session is to be chosen', async () => {
+      await agentEvent({ agent_session_status: 'ambiguous' });
+      const header = document.createElement('div');
+      document.body.append(header);
+      const headerRoot = createRoot(header);
+      const PreviewToggle = agentsPlugin.headerActions![0];
+      await act(async () => headerRoot.render(createElement(PreviewToggle, { m: 'm', terminal: 't1' } as never)));
+      const btn = header.querySelector<HTMLButtonElement>('.agents-preview-toggle')!;
+      expect(btn.dataset.needsChoice).toBe('true');
+      expect(btn.title).toBe('Choose which Codex session this terminal runs');
+      await agentEvent({ agent_session: S2, agent_session_source: 'fd' });
+      expect(btn.dataset.needsChoice).toBeUndefined();
+      await act(async () => headerRoot.unmount());
+      header.remove();
+    });
+  });
+
   it('auto-folds on blocked without stealing focus when tab is hidden (shown=false)', async () => {
     const fetchTail = vi.fn(() => new Promise<never>(() => {}));
     useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);

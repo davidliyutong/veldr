@@ -2,10 +2,20 @@
 // and transcript location (sessions.ts). Each supported transcript format
 // registers one SessionDriver entry in SESSION_DRIVERS.
 import type { FileHandle } from 'node:fs/promises';
-import { agyInfo, agyStamp, resolveAgy, searchAgy, searchAgyTranscript } from './agy.ts';
-import { claudeInfoOf, claudeStamp, claudeSubagents, resolveClaude, searchClaude } from './claude.ts';
-import { codexStamp, codexSubagents, decodeSessionMeta, resolveCodex, searchCodex } from './codex.ts';
-import { Format, LIMITS, type Found, type Info, type Location, type Proc, type ResolutionResult, type Search } from './common.ts';
+import { agyCandidates, agyInfo, agyStamp, resolveAgy, resolveAgyStatus, searchAgy, searchAgyTranscript } from './agy.ts';
+import { claudeCandidates, claudeInfoOf, claudeStamp, claudeSubagents, resolveClaude, searchClaude } from './claude.ts';
+import { codexCandidates, codexStamp, codexSubagents, decodeSessionMeta, resolveCodex, resolveCodexStatus, searchCodex } from './codex.ts';
+import {
+  Format,
+  LIMITS,
+  type Candidate,
+  type Found,
+  type Info,
+  type Location,
+  type Proc,
+  type ResolutionResult,
+  type Search,
+} from './common.ts';
 import { readMetadata, type FileId } from './files.ts';
 import { grokInfo, grokStamp, resolveGrok, resolveGrokStatus, searchGrok } from './grok.ts';
 import { kimiInfo, kimiStamp, kimiSubagents, resolveKimi, resolveKimiStatus, searchKimi } from './kimi.ts';
@@ -40,6 +50,10 @@ export interface SessionDriver {
     locate: () => Promise<Location>,
   ): Promise<Info>;
   subagents?(r: Resolver, loc: Location, id: string): Promise<Array<{ path: string; id: FileId }>>;
+  /** Optional: the sessions the user may choose from for the agent of p
+   * when its own is not known for sure (Resolver.candidates ranks and
+   * bounds them); a driver without it offers none. */
+  candidates?(r: Resolver, p: Proc, signal: AbortSignal): Promise<Candidate[]>;
   /** When true, a miss remembered within missTtlMs preserves its initial `at`
    * timestamp across rechecks (Codex incremental dated-dir search). */
   readonly incrementalMissSearch?: boolean;
@@ -61,6 +75,7 @@ const claudeDriver: SessionDriver = {
     }
   },
   subagents: (r, loc) => claudeSubagents(r, loc),
+  candidates: (r, p, signal) => claudeCandidates(r, p, signal),
 };
 
 const codexDriver: SessionDriver = {
@@ -68,6 +83,7 @@ const codexDriver: SessionDriver = {
   incrementalMissSearch: true,
   cacheKeyExtra: (extraHomes) => (extraHomes?.length ? `|${extraHomes.join('\0')}` : ''),
   resolve: (r, kind, p, signal) => resolveCodex(r, kind, p, signal),
+  resolveStatus: (r, kind, p, signal) => resolveCodexStatus(r, kind, p, signal),
   stamp: (r, p, last, out) => codexStamp(r, p, last, out),
   search: (r, s, id, o) => searchCodex(r, s, id, o.now, o.full, o.extraHomes),
   describe: async (_r, _id, openFile) => {
@@ -80,11 +96,13 @@ const codexDriver: SessionDriver = {
     }
   },
   subagents: (r, loc, id) => codexSubagents(r, loc, id),
+  candidates: (r, p, signal) => codexCandidates(r, p, signal),
 };
 
 const agyDriver: SessionDriver = {
   format: Format.Agy,
   resolve: (r, kind, p, signal) => resolveAgy(r, kind, p, signal),
+  resolveStatus: (r, kind, p, signal) => resolveAgyStatus(r, kind, p, signal),
   stamp: (r, p, last, out) => agyStamp(r, p, last, out),
   search: (r, s, id) => searchAgy(r, s, id),
   searchTranscript: (r, s, id) => searchAgyTranscript(r, s, id),
@@ -92,6 +110,7 @@ const agyDriver: SessionDriver = {
     const loc = await locate();
     return agyInfo(r, id, loc.file);
   },
+  candidates: (r, p, signal) => agyCandidates(r, p, signal),
 };
 
 const kimiDriver: SessionDriver = {

@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { SessionFrom, type DetectEvent } from '#shared/proto/agentproto/index.ts';
 import { waitFor } from '#kernel/testing.ts';
-import { checkSession } from './agents.ts';
+import { checkSession, detectEvent } from './agents.ts';
 import { rig, type Rig, type TestClient } from './testing.ts';
 
 const S1 = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
@@ -358,4 +358,27 @@ test('ambiguous session status propagates to record and clears on resolution', a
   const rec = await record(r);
   expect(rec.agent_session).toBe('ses_live1234');
   expect('agent_session_status' in rec).toBe(false);
+});
+
+// The user's choice reaches the record as its source (user), and a
+// declined choice as the session's status; an unknown status is dropped.
+test('a chosen session and a declined choice', async () => {
+  const r = await start();
+  const c = await r.client();
+  await c.ready();
+  const b = r.backend();
+  const id = '01a2378b-9432-75c2-88a8-d2fa1d9a90e0';
+  b.agents.apply({ terminal: 't1', agent: 'codex', status: 'idle', session: id, session_source: SessionFrom.User });
+  let d = await c.agentData();
+  expect([d.agent_session, d.agent_session_source, d.agent_session_status]).toEqual([id, 'user', null]);
+  b.agents.apply({ terminal: 't1', agent: 'codex', status: 'idle', session_status: 'declined' });
+  d = await c.agentData();
+  expect([d.agent_session, d.agent_session_status]).toEqual([null, 'declined']);
+  expect((await record(r)).agent_session_status).toBe('declined');
+  expect(detectEvent({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'declined' })?.session_status).toBe('declined');
+  expect(detectEvent({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'whatever' })?.session_status).toBeUndefined();
+  expect(checkSession({ terminal: 't1', agent: 'agy', status: 'idle', session: id, session_source: 'recent' })).toMatchObject({
+    session: id,
+    session_source: 'recent',
+  });
 });

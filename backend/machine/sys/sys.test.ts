@@ -7,6 +7,7 @@ import {
   openSync,
   closeSync,
   readFileSync,
+  realpathSync,
   renameSync,
   symlinkSync,
   writeFileSync,
@@ -29,7 +30,7 @@ import {
   unlinkAt,
   closeQuietly,
 } from './fs.ts';
-import { parentOf, peerCred, socketFd } from './proc.ts';
+import { environOf, openFiles, parentOf, peerCred, socketFd } from './proc.ts';
 import { darwin, libcPath, linux } from './libc.ts';
 
 const h = tempHome();
@@ -61,6 +62,42 @@ describe('processes', () => {
     expect(me?.ppid).toBe(process.ppid);
     expect(me?.name.length).toBeGreaterThan(0);
     expect(parentOf(2 ** 22 + 12345)).toBeNull();
+  });
+
+  // macOS: what lsof reads (libproc) and the environment a process
+  // started with (kern.procargs2), of the user's own processes.
+  test.skipIf(!darwin)("a process's open files and environment (macOS)", async () => {
+    const held = join(h.home, 'held.lock');
+    writeFileSync(held, '');
+    const fd = openSync(held, 'r');
+    try {
+      const mine = openFiles(process.pid, 4096);
+      expect(mine).not.toBeNull();
+      // libproc names the file by its real path.
+      expect(mine).toContain(realpathSync(held));
+    } finally {
+      closeSync(fd);
+    }
+    // Apple's own programs (/bin/sleep) show no environment: a program of
+    // the user's.
+    const child = Bun.spawn([process.execPath, '-e', 'setTimeout(() => {}, 30000)'], {
+      env: { PATH: '/bin', SESSIONS_TEST: 'a=b c' },
+      stdout: 'ignore',
+    });
+    try {
+      // Until the child has exec'd, the environment is the parent's.
+      for (let i = 0; i < 200 && environOf(child.pid, 1 << 20)?.get('SESSIONS_TEST') === undefined; i++) await Bun.sleep(5);
+      const env = environOf(child.pid, 1 << 20);
+      expect(env?.get('SESSIONS_TEST')).toBe('a=b c');
+      expect(env?.get('PATH')).toBe('/bin');
+    } finally {
+      child.kill();
+      await child.exited;
+    }
+    expect(openFiles(2 ** 22 + 12345, 16)).toBeNull();
+    expect(environOf(2 ** 22 + 12345, 1 << 20)).toBeNull();
+    // Another user's process (launchd's): not readable.
+    expect(environOf(1, 1 << 20)).toBeNull();
   });
 });
 

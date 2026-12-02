@@ -24,7 +24,7 @@
 // directory (confirmSession), else the directory's latest.
 import * as L from './term/layout';
 import { CORE_ENDED, isLive, type TerminalRecord } from './term/protocol';
-import { agentOf, agentSession } from './lib/machine';
+import { agentOf, agentSession, UNAMBIGUOUS_SESSION_SOURCES } from './lib/machine';
 import { agentKind, isSessionId, resumeCommand } from './conversation/kinds';
 import { jsonBody } from './lib/api';
 
@@ -63,11 +63,12 @@ export function missingOnEmptyCore(layout: L.Layout, records: readonly TerminalR
  * directory's latest conversation (continueLatest). */
 const resumable = (agent: unknown): agent is string => typeof agent === 'string' && resumeCommand(agent) !== undefined;
 
-/** How the machine finds a session from the agent's own process
- * (agentproto's SessionFrom*), the sources a leaf remembers. A guess (the
- * newest session of the agent's directory) may be another terminal's, and
- * a source this page does not know is taken as one. */
-const REMEMBERED_SOURCES: ReadonlySet<string> = new Set(['argv', 'pid', 'fd', 'start', 'hook']);
+/** How the machine finds a session from the agent's own process, by a
+ * confident heuristic or as the user chose it (agentproto's
+ * SessionFrom*): the sources a leaf remembers. A guess (the newest session
+ * of the agent's directory) may be another terminal's, and a source this
+ * page does not know is taken as one. */
+const REMEMBERED_SOURCES: ReadonlySet<string> = UNAMBIGUOUS_SESSION_SOURCES;
 
 /** The session of a terminal's agent that its leaf may remember: the
  * record's, when the machine found it from the agent's process and not by

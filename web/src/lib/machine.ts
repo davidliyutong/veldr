@@ -123,8 +123,18 @@ export function agentOf(r: TerminalRecord | undefined): string | undefined {
   return typeof r?.agent === 'string' && r.agent ? r.agent : undefined;
 }
 
-/** Session sources that unambiguously identify the terminal's session. */
-export const UNAMBIGUOUS_SESSION_SOURCES: ReadonlySet<string> = new Set(['argv', 'pid', 'fd', 'start', 'hook']);
+/** Session sources from the agent's own process (agentproto's
+ * EXACT_SESSION_SOURCES): used without a word. */
+export const EXACT_SESSION_SOURCES: ReadonlySet<string> = new Set(['argv', 'pid', 'fd', 'hook']);
+
+/** Session sources of a confident heuristic (the only session of the
+ * directory made since the process started; the most recently active of
+ * those the process holds open) and of the user's own choice: used, and
+ * open to a correction (components/terminalPreview/SessionPicker.tsx). */
+export const CORRECTABLE_SESSION_SOURCES: ReadonlySet<string> = new Set(['start', 'recent', 'user']);
+
+/** Session sources that identify the terminal's session: never a guess. */
+export const UNAMBIGUOUS_SESSION_SOURCES: ReadonlySet<string> = new Set([...EXACT_SESSION_SOURCES, ...CORRECTABLE_SESSION_SOURCES]);
 
 /** The session of the agent detected in a terminal, and how the machine
  * found it (agentproto's session sources: argv, pid, fd, start, hook,
@@ -152,6 +162,18 @@ export function isAmbiguousSession(r: TerminalRecord | undefined): boolean {
   if (r.agent_session_status === 'ambiguous') return true;
   if (r.agent_session_source === 'guess') return true;
   return false;
+}
+
+/** True when the user said none of the sessions offered is the terminal's
+ * (the machine reports it until the agent's process ends). */
+export function isDeclinedSession(r: TerminalRecord | undefined): boolean {
+  return r?.agent_session_status === 'declined';
+}
+
+/** True when the terminal's session came from a heuristic or the user's
+ * choice, which the user may correct. */
+export function isCorrectableSession(r: TerminalRecord | undefined): boolean {
+  return typeof r?.agent_session_source === 'string' && CORRECTABLE_SESSION_SOURCES.has(r.agent_session_source);
 }
 
 /** Returns `{ kind, session, source }` ONLY when the terminal runs a transcript-capable

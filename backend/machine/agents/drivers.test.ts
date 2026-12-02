@@ -507,7 +507,7 @@ describe('Antigravity (agy) main transcript & strict ambiguity across Claude/Cod
     setMtime(r2, e.now - 1000);
 
     const codexRes = await e.r.resolveStatus('codex', { pid: 400, argv: ['codex'], cwd: e.work });
-    expect(codexRes).toEqual({ status: 'ambiguous', found: null, reason: 'multiple_sessions' });
+    expect(codexRes).toEqual({ status: 'ambiguous', found: null, reason: 'multiple_sessions', candidates: 2, seen: [s2, s1] });
 
     // Claude with peers > 0 and no PID record -> explicit ambiguous!
     peerCount = 1;

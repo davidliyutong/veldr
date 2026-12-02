@@ -11,17 +11,26 @@
 //   - GET /api/m/:id/p/agents/tail?s=<kind>~<session>~<from>[~b]&wait=<ms>:
 //     bounded transcript pages for up to maxTailRefs unambiguous sessions
 //     (read-only, error codes only, no image bytes forwarded).
+//   - GET /api/m/:id/p/agents/candidates?terminal=<address>: the sessions
+//     the user may choose from for the agent in a terminal ({kind,
+//     candidates, code?}: id, reason, directory with "~", times, title or
+//     first prompt), shared with the resolves' limit.
+//   - POST /api/m/:id/p/agents/choose {terminal, session}: the user's
+//     choice of that agent's session ("" for none of the offered ones),
+//     which the machine's detect streams take until the agent's process
+//     ends or a session starts in its directory; operate, audited as
+//     agents.choose.
 //
 // Everything a request names is checked here before the machine is asked
 // (400 bad_request), and the machine checks it again. The request to the
-// machine ends with the HTTP request. Both routes only read: a viewer gets
-// them, and neither is audited.
+// machine ends with the HTTP request. The reading routes are a viewer's
+// and not audited.
 import { byId, validSessionIdFor } from '#shared/agents/kinds.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';
 import { TranscriptLimits, type TranscriptRef } from '#shared/proto/agentproto/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
-import { agentsProtocol } from './protocol.ts';
+import { agentsProtocol, terminalAddress } from './protocol.ts';
 
 /** Resolves a machine serves at once; more are answered 429 busy. */
 export const MAX_RESOLVING = 8;
@@ -46,6 +55,10 @@ export interface AgentsOptions {
   /** Clock function for the hub-side resolve cache (tests). */
   now?: () => number;
 }
+
+/** Whether s can name a session for any kind (the machine checks it
+ * against the agent's): "" (none of them) or a session id. */
+const choosable = (s: unknown): s is string => typeof s === 'string' && (s === '' || validSessionIdFor('opencode', s));
 
 /** Whether kind is an agent whose transcripts are read. */
 const transcriptKind = (kind: string): boolean => !!byId(kind)?.transcript;
@@ -130,6 +143,51 @@ export const agentsFeature = (o: AgentsOptions = {}) =>
         }
         c.header('Cache-Control', 'no-store');
         return c.json(r as object);
+      });
+
+      /** Runs fn as one of the machine's resolves (MAX_RESOLVING). */
+      const asResolve = async <T>(m: string, fn: () => Promise<T>): Promise<T> => {
+        const n = resolving.get(m) ?? 0;
+        if (n >= limit) throw new Fail('busy', 429, "too many resolves of the machine's sessions at once");
+        resolving.set(m, n + 1);
+        try {
+          return await fn();
+        } finally {
+          const left = (resolving.get(m) ?? 1) - 1;
+          if (left > 0) resolving.set(m, left);
+          else resolving.delete(m);
+        }
+      };
+
+      ctx.machineApi.get('/candidates', async (c) => {
+        const terminal = queryOf(c.req.url)?.get('terminal') ?? '';
+        if (!terminalAddress.safeParse(terminal).success) throw new Fail('bad_request', 400, "terminal: a terminal's address");
+        const m = c.var.machine;
+        const r = await asResolve(m.id, () => ctx.call(m, agentsProtocol, 'candidates', { terminal }, { signal: c.req.raw.signal }));
+        c.header('Cache-Control', 'no-store');
+        return c.json(r);
+      });
+
+      ctx.machineApi.post('/choose', ctx.mutating('choose'), async (c) => {
+        let body: unknown;
+        try {
+          body = await c.req.json();
+        } catch {
+          body = null;
+        }
+        const b = (body && typeof body === 'object' ? body : {}) as { terminal?: unknown; session?: unknown };
+        if (!terminalAddress.safeParse(b.terminal).success || !choosable(b.session))
+          throw new Fail('bad_request', 400, "terminal: a terminal's address; session: a session id, or empty for none");
+        const m = c.var.machine;
+        const r = await ctx.call(
+          m,
+          agentsProtocol,
+          'choose',
+          { terminal: b.terminal as string, session: b.session },
+          { signal: c.req.raw.signal },
+        );
+        c.header('Cache-Control', 'no-store');
+        return c.json(r);
       });
 
       ctx.machineApi.get('/tail', async (c) => {

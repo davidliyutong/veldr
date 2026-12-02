@@ -4,7 +4,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { CHAT_HOST_NAME, HIDDEN_CHAT_HOST, HIDDEN_LABEL, SessionFrom, type DetectEvent } from '#shared/proto/agentproto/index.ts';
 import type { AttachParams, Notification, Output, Terminal } from '#shared/proto/hc/index.ts';
-import type { Found, Proc } from '#machine/agents/sessions.ts';
+import type { Found, Proc, ResolutionResult } from '#machine/agents/sessions.ts';
+import { SessionChoices } from './choices.ts';
 import { DETECT_TIMING, Detector, hasSessions, type Clock, type DetectCore, type SessionResolver } from './detector.ts';
 
 const SESS1 = '11111111-1111-4111-8111-111111111111';
@@ -140,7 +141,9 @@ afterEach(() => {
   for (const s of stops.splice(0)) s.abort();
 });
 
-function detector(o: { resolver?: SessionResolver; clock?: Clock; core?: DetectCore; timing?: Partial<typeof T> } = {}) {
+function detector(
+  o: { resolver?: SessionResolver; clock?: Clock; core?: DetectCore; timing?: Partial<typeof T>; choices?: SessionChoices } = {},
+) {
   const stop = new AbortController();
   stops.push(stop);
   const evs = new Events();
@@ -151,6 +154,7 @@ function detector(o: { resolver?: SessionResolver; clock?: Clock; core?: DetectC
     signal: stop.signal,
     clock: o.clock,
     timing: o.timing,
+    choices: o.choices,
   });
   return { d, evs, stop };
 }
@@ -567,4 +571,140 @@ test('strict ambiguity reports session_status ambiguous and recovers once resolv
   stampVal = 's2';
   clk.advance(await clk.wait());
   want(await evs.next(), 'opencode', 'idle', 'ses_oc123456', SessionFrom.Start);
+});
+
+/** A resolver answering what the test sets: a ResolutionResult with what
+ * its heuristic looked at, a stamp, and the processes' starts. */
+class StatusResolver implements SessionResolver {
+  res: ResolutionResult = { status: 'none', found: null };
+  stampVal = 's';
+  starts = new Map<number, number>();
+  async resolve(): Promise<Found | null> {
+    return null;
+  }
+  async resolveStatus(_kind: string, _p: Proc): Promise<ResolutionResult> {
+    return this.res;
+  }
+  async stamp(): Promise<string> {
+    return this.stampVal;
+  }
+  async startOf(pid: number): Promise<number | null> {
+    return this.starts.get(pid) ?? null;
+  }
+}
+
+const ambiguous = (seen: string[]): ResolutionResult => ({ status: 'ambiguous', found: null, reason: 'multiple_sessions', seen });
+
+describe('choices', () => {
+  // The user's choice comes at once and holds over the heuristics until a
+  // session of the directory starts that was not there when it was made.
+  test('taken over the heuristics until a session starts', async () => {
+    const clk = new FakeClock();
+    const r = new StatusResolver();
+    r.starts.set(600, 5);
+    r.res = ambiguous([SESS1, SESS2]);
+    const choices = new SessionChoices();
+    const { d, evs } = detector({ resolver: r, clock: clk, choices });
+    d.resync([agentTerm('t1', 'codex', 600, '/w')]);
+    want(await evs.next(), 'codex', 'idle');
+    // What the actions need: the agent and its process.
+    expect(choices.following('t1')).toEqual({ kind: 'codex', proc: { pid: 600, argv: ['codex'], cwd: '/w' } });
+    clk.advance(await clk.wait());
+    expect(await evs.next()).toEqual({ terminal: 't1', agent: 'codex', status: 'idle', session_status: 'ambiguous' });
+    await clk.wait();
+    choices.choose('t1', { kind: 'codex', pid: 600, start: 5, session: SESS2, at: clk.t });
+    want(await evs.next(), 'codex', 'idle', SESS2, SessionFrom.User);
+    expect(await clk.wait()).toBe(T.codexStampMs);
+    // A confident heuristic does not override it.
+    r.res = { status: 'resolved', found: { id: SESS1, source: SessionFrom.Start }, seen: [SESS1, SESS2] };
+    r.stampVal = 's2';
+    clk.advance(T.codexStampMs);
+    await clk.wait();
+    await evs.none();
+    // A session started since (/new): the choice ends.
+    r.res = ambiguous([SESS3, SESS1, SESS2]);
+    r.stampVal = 's3';
+    clk.advance(T.codexStampMs);
+    expect(await evs.next()).toEqual({ terminal: 't1', agent: 'codex', status: 'idle', session_status: 'ambiguous' });
+    expect(choices.choice('t1')).toBeUndefined();
+  });
+
+  // None of them: declined, and the follower stops retrying at once; the
+  // agent's own process naming a session (an exact source) ends a choice,
+  // as another process, or a process of the same pid started at another
+  // time, does; the agent leaving ends what is followed.
+  test('declined, an exact session, another process', async () => {
+    const clk = new FakeClock();
+    const r = new StatusResolver();
+    r.starts.set(700, 5);
+    r.res = ambiguous([SESS1, SESS2]);
+    const choices = new SessionChoices();
+    const { d, evs } = detector({ resolver: r, clock: clk, choices });
+    d.resync([agentTerm('t1', 'agy', 700, '/w')]);
+    await evs.next();
+    clk.advance(await clk.wait());
+    await evs.next(); // ambiguous
+    await clk.wait();
+    choices.choose('t1', { kind: 'agy', pid: 700, start: 5, session: '', at: clk.t });
+    expect(await evs.next()).toEqual({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'declined' });
+    expect(await clk.wait()).toBe(T.codexStampMs);
+    // The presence lock appears (fd): it wins, and the choice ends.
+    r.res = { status: 'resolved', found: { id: SESS3, source: SessionFrom.FD } };
+    r.stampVal = 's2';
+    clk.advance(T.codexStampMs);
+    want(await evs.next(), 'agy', 'idle', SESS3, SessionFrom.FD);
+    expect(choices.choice('t1')).toBeUndefined();
+    await clk.wait();
+    // A choice for a process that is not the terminal's any more (same
+    // pid, another start) ends without an event.
+    r.res = ambiguous([SESS1, SESS2]);
+    r.stampVal = 's3';
+    choices.choose('t1', { kind: 'agy', pid: 700, start: 4, session: SESS1, at: clk.t });
+    expect(await evs.next()).toEqual({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'ambiguous' });
+    expect(choices.choice('t1')).toBeUndefined();
+    await clk.wait();
+    choices.choose('t1', { kind: 'agy', pid: 700, start: 5, session: SESS1, at: clk.t });
+    want(await evs.next(), 'agy', 'idle', SESS1, SessionFrom.User);
+    await clk.wait();
+    // Another process in the terminal: its choice ends with the change.
+    d.event(foregroundEvent('t1', 701, 'agy', '/w'));
+    expect(choices.choice('t1')).toBeUndefined();
+    expect(choices.following('t1')?.proc.pid).toBe(701);
+    expect(await evs.next()).toEqual({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'ambiguous' });
+    // The agent leaves: nothing is followed there.
+    d.event(foregroundEvent('t1', 50, 'zsh', '/w'));
+    expect(await evs.next()).toEqual({ terminal: 't1', agent: '', status: '' });
+    expect(choices.following('t1')).toBeUndefined();
+  });
+
+  // A session another terminal runs is no new session of this one's
+  // directory.
+  test('a session of another terminal does not end a choice', async () => {
+    const clk = new FakeClock();
+    const r = new StatusResolver();
+    r.starts.set(800, 5);
+    r.starts.set(801, 6);
+    const choices = new SessionChoices();
+    r.resolveStatus = async (_kind: string, p: Proc) =>
+      p.pid === 801 ? { status: 'resolved', found: { id: SESS3, source: SessionFrom.FD } } : r.res;
+    r.res = ambiguous([SESS1, SESS2]);
+    const { d, evs } = detector({ resolver: r, clock: clk, choices });
+    d.resync([agentTerm('t1', 'codex', 800, '/w')]);
+    await evs.next();
+    clk.advance(await clk.wait());
+    await evs.next(); // ambiguous
+    await clk.wait();
+    choices.choose('t1', { kind: 'codex', pid: 800, start: 5, session: SESS1, at: clk.t });
+    want(await evs.next(), 'codex', 'idle', SESS1, SessionFrom.User);
+    await clk.wait();
+    d.resync([agentTerm('t1', 'codex', 800, '/w'), agentTerm('t2', 'codex', 801, '/w')]);
+    want(await evs.next(), 'codex', 'idle');
+    clk.advance(T.startupGraceMs);
+    await evs.next(); // t2's session
+    r.res = ambiguous([SESS3, SESS1, SESS2]);
+    r.stampVal = 's2';
+    clk.advance(T.codexStampMs);
+    await evs.none(150);
+    expect(choices.choice('t1')?.session).toBe(SESS1);
+  });
 });

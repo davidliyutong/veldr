@@ -5,8 +5,8 @@
 Agent detection ([25](25-agent-detection.md)) tells which agent runs in a terminal, not which conversation; without that a restore can only continue the directory's latest one ([33](33-workspace-restore.md)) and users reading long structured responses must read raw ANSI terminal output. Six coding agents persist their sessions locally on disk:
 
 - **Claude Code (`claude`)**: `<config dir>/sessions/<pid>.json` + `<config dir>/projects/<escaped>/<uuid>.jsonl`.
-- **Codex (`codex`)**: `<codex home>/sessions/YYYY/MM/DD/rollout-<time>-<uuid>.jsonl` (and `archived_sessions`).
-- **Antigravity (`agy`)**: `<agy dir>/conversation_summaries.db`, `conversations/<uuid>.db`, and main session transcript `<agy dir>/brain/<uuid>/.system_generated/logs/transcript.jsonl`.
+- **Codex (`codex`)**: `<codex home>/sessions/YYYY/MM/DD/rollout-<time>-<uuid>.jsonl` (and `archived_sessions`); a running thread's writer lock `<codex home>/thread-writer-locks/<uuid>.lock`.
+- **Antigravity (`agy`)**: `<agy dir>/conversation_summaries.db`, `conversations/<uuid>.db`, the CLI's `<agy dir>/presence/<uuid>.lock` of the conversation it shows, and main session transcript `<agy dir>/brain/<uuid>/.system_generated/logs/transcript.jsonl`.
 - **Kimi Code (`kimi`)**: `<kimi home>/sessions/<workspace>/session_<uuid>/[agents/main/]wire.jsonl` + `state.json`.
 - **Grok (`grok`)**: `<grok home>/sessions/<encodeURIComponent(cwd)>/<uuid>/updates.jsonl`.
 - **OpenCode (`opencode`)**: `$OPENCODE_DB` / `$XDG_DATA_HOME/opencode/opencode.db` (`~/.local/share/opencode/opencode.db`) with `ses_*` or UUID session IDs, read strictly through an off-main-thread read-only SQLite worker (`ReadOnlySQLiteWorker`).
@@ -15,8 +15,8 @@ Agent detection ([25](25-agent-detection.md)) tells which agent runs in a termin
 
 Goals:
 
-- Find the session each agent terminal runs without modifying agent configuration.
-- Enforce a **strict ambiguity rule**: only attach a transcript preview when the terminal's session is unambiguously identified (`argv`, `pid`, `fd`, `start`, `hook`). When competing sessions or peer terminals exist in the same working directory without disambiguation, report `session_status: 'ambiguous'` (`agent_session_status: 'ambiguous'`) and display a clear hint instead of guessing.
+- Find the session each agent terminal runs without modifying agent configuration: exact signals of the agent's own process first, used without a word; then a confident heuristic, used and visibly correctable; else the user's choice among ranked candidates.
+- Enforce a **strict ambiguity rule**: only attach a transcript preview when the terminal's session is identified (`argv`, `pid`, `fd`, `hook`; `start`, `recent`; `user`). When competing sessions or peer terminals exist in the same working directory without disambiguation, report `session_status: 'ambiguous'` (`agent_session_status: 'ambiguous'`) and offer the candidates to choose from instead of guessing.
 - Provide a read-only paged transcript endpoint (`GET /api/m/{id}/p/agents/tail`) for all 6 agents, parsed on the machine into bounded ACP-shaped events with no image base64 bytes forwarded.
 - Provide a **Roll-Down Curtain** rich preview overlay inside terminal panes (`cli` / `split` / `fullscreen`) that never resizes the underlying PTY, preserves terminal keyboard focus in `split`, offers a guarded "Send to terminal" bar in `fullscreen` (bracketed paste + 250ms delayed Enter + terminal state rechecks, nothing into a selection list or dialog, input history on ArrowUp), and auto-slides up whenever the agent enters `blocked`.
 - Display crisp colored vector SVG icons per agent kind in Chat panels, terminal tabs, and pane headers, and support bidirectional **Chat <-> Local CLI** switching.
@@ -31,15 +31,27 @@ The registry defines all coding agent kinds (`start`, `newSession`, `continueLat
 
 ### Finding a session (`backend/machine/agents`)
 
-`Resolver` (`sessions.ts`) dispatches to 6 `SessionDriver` implementations in `driver.ts` (`claude.ts`, `codex.ts`, `agy.ts`, `kimi.ts`, `grok.ts`, `opencode.ts`):
+`Resolver` (`sessions.ts`) dispatches to 6 `SessionDriver` implementations in `driver.ts` (`claude.ts`, `codex.ts`, `agy.ts`, `kimi.ts`, `grok.ts`, `opencode.ts`). The sources, in the order tried:
 
 - `argv`: explicit session ID on the command line.
 - `pid` (Claude Code): `<claude dir>/sessions/<pid>.json` owned by the user in a non-world-writable directory matching pid & process start time.
-- `fd` (Linux): open transcript / conversation DB file descriptor in `/proc/<pid>/fd`.
-- `start`: single unambiguous session created/active in `p.cwd` since process start when no peer terminals (`peers === 0`) run the same agent there.
-- `ambiguous`: reported by `resolveStatus()` whenever `peers > 0` or multiple active sessions compete in `p.cwd` without `argv`/`pid`/`fd` disambiguation (never guessed for preview).
+- `fd`: the session's file the program (or a descendant: a launcher's child) holds open, read from `/proc/<pid>/fd` on Linux and through libproc (`proc_pidinfo`, `proc_pidfdinfo`, what `lsof` reads) on macOS, for the user's own processes (`procs.ts`, `backend/machine/sys/proc.ts`); a process's environment (`CODEX_HOME` and the like) comes from `/proc/<pid>/environ` and sysctl `kern.procargs2`. Codex run in the terminal (`codex`, its app-server daemon off: `[features] daemon_auto_start = false`) holds `thread-writer-locks/<id>.lock` from its thread's start, before any rollout exists, and the rollout once its first turn wrote it; Antigravity's CLI holds `presence/<id>.lock` for the conversation it shows from its creation at startup, moving with `/new` and a switch; both verified with Codex CLI 0.173.0 and Antigravity CLI 1.5.21. A subagent's thread or conversation stands for its root session.
+- `recent`: several sessions held open by one process (Codex keeps a thread it left with `/new` or `/resume` loaded): the one locked or written last. Confident and correctable: a thread resumed again while still loaded shows only at its next write.
+- `start`: the only root session of `p.cwd` made or written since the process started (Codex: a rollout whose thread was made at or after the start; Antigravity: a conversation active or modified since), when no peer terminal runs the same agent there. Codex makes its first thread as it starts, so the rollout's time is the process's within seconds.
+- `ambiguous`: reported by `resolveStatus()` whenever `peers > 0` or several sessions compete in `p.cwd` without `argv`/`pid`/`fd` disambiguation; never guessed for the preview. The driver's answer carries the sessions it looked at (`seen`), which the user's choice is held against.
+- `user`: the user's choice ("Choosing a session" below), which only an exact source, the process's end or a new session of the directory overrides.
+
+Codex in daemon mode (the TUI a client of a `codex app-server` daemon outside the terminal, which holds every thread's lock and rollout for all its clients) gives no exact signal from the terminal's process: a fresh TUI's thread is still made as it starts, so a lone one is `start`, and after `/new` or with other clients writing in the same directory the terminal is `ambiguous`, its own startup thread ranked first among the candidates. Without a lock (an Antigravity older than 1.5, a process whose files cannot be read) the same heuristics apply. The heuristics fail when another program (an IDE extension, a desktop app, a daemon client) makes the only new session of the same directory while the terminal's agent has written none yet: `start` then names that session, which the header says was matched by time and offers to change; otherwise a competing session makes the terminal ambiguous rather than wrong.
 
 OpenCode and Antigravity SQLite reads execute exclusively inside `ReadOnlySQLiteWorker` (`sqlworker.ts`), opening databases read-only (`immutable=1` when no `-wal` side file exists), rejecting symlinks/FIFOs/foreign owners on `.db` and `-wal`/`-shm`/`-journal`, and never blocking the node event loop.
+
+### Choosing a session
+
+When the machine cannot tell the session, the user chooses it, inside the preview curtain, never in a dialog over the terminal:
+
+- **Candidates** (`backend/machine/agents/candidates.ts`, each driver's `candidates`: Claude Code, Codex, Antigravity): the root sessions of the terminal's directory (Codex: the rollouts of the dated directories `codexDays` reads, at most 256 first lines; Antigravity: the 512 most recently modified summaries; Claude Code: the directory's project transcripts) and those the process holds open, ranked by why they are offered: held open by the process (`open`), made as it started (`start`, within 60 s, the nearest first), written since (`active`), earlier (`recent`), the most recently written first within each; at most 8, each with its directory (`~` for the home directory), last write, short id (first and last characters: UUIDs of version 7 made the same minute share their start) and title or first prompt (Antigravity's summary title, else the first user prompt of the transcript's first 256 KiB, cut to 120 characters).
+- **The choice** (`backend/features/agents/machine/choices.ts`): `choose {terminal, session}` (`""`: none of these) is checked against the agent a detect stream follows in the terminal and the session's transcript, and kept in the node's memory for the agent's process (pid and start time, at most 1024 choices), shared by the node's detect streams. The detector takes it over the heuristics (`session_source: 'user'`, or `session_status: 'declined'` for none of these) until the process ends or changes, the agent's own process names a session (an exact source), or a root session of the directory appears that the heuristic had not seen when the choice was made (unless another terminal runs it): a new session in the terminal ends the choice, and the question is asked again only then.
+- **Where** (`web/src/components/terminalPreview/SessionPicker.tsx`): the curtain of an ambiguous terminal lists the candidates (the pane header's preview button is marked meanwhile, `PreviewToggle.tsx`); a session matched by `start` or `recent`, or chosen, shows *Matched by time · Change* or *Chosen by you · Change* in the curtain's header, which opens the list with the current one marked and Cancel; a declined terminal and one still waiting for its session show **Choose Session**. A read-only page sees the list without choosing.
 
 ### Sessions in records, leaves and tail API
 
@@ -49,6 +61,8 @@ Two read-only hub routes serve the UI (viewer level, `Cache-Control: no-store`, 
 
 - `GET /api/m/{id}/p/agents/resolve?kind=&session=&cwd=`: confirms transcript existence and matching directory (bounded to 8 concurrent resolves per machine).
 - `GET /api/m/{id}/p/agents/tail?s=<kind>~<session>~<from>[~b]&wait=<ms>`: returns bounded forward/backward pages of up to 8 transcripts (at most 512 KiB per page, 15s max long-poll, 16 concurrent calls / 6 waiting per machine, 2 concurrent reads on the machine).
+- `GET /api/m/{id}/p/agents/candidates?terminal=<address>`: the sessions offered for the terminal's agent (viewer level, sharing the resolves' limit of 8 per machine; at most 2 listings read at once on the machine).
+- `POST /api/m/{id}/p/agents/choose` `{terminal, session}`: the user's choice (operate level, audited as `agents.choose`).
 
 ### Transcript parsers (`backend/shared/agents/transcript`)
 
@@ -68,7 +82,11 @@ All 6 formats map into bounded ACP v1 `TranscriptEvent`s (`claude.ts`, `codex.ts
 
 ## Failure modes
 
-- **Multiple competing sessions or peers in the same folder** → `agent_session_status: 'ambiguous'`; preview shows an explicit hint and makes zero `/tail` requests.
+- **Multiple competing sessions or peers in the same folder** → `agent_session_status: 'ambiguous'`; the preview offers the candidates and makes zero `/tail` requests until one is chosen.
+- **Codex's daemon mode** → no exact signal from the terminal; `start` for a lone new thread, else ambiguous with the terminal's startup thread ranked first.
+- **A heuristic match that is another program's session** (the only new session of the folder, made by an IDE or another daemon client before the terminal's agent wrote any) → shown as matched by time; the user changes it, and the agent's own lock or rollout, once held, takes over.
+- **The agent starts another session after a choice** (`/new`) → a session the choice had not seen ends it; an exact source ends it at once.
+- **Codex with a `CODEX_HOME` of its own outside the user's** → the session is found from its lock, but its transcript is searched in the user's Codex homes (and the usage plugin's extra homes) only: no preview, and it cannot be chosen.
 - **No transcript written yet** → waiting hint; retries as files/DB update.
 - **Compressed or hard-linked transcripts** → `compressed` or `not_found` code.
 - **Read-only SQLite DB / missing write permissions (OpenCode, Antigravity)** → succeeds cleanly via read-only immutable/query-only worker without creating `-wal`/`-shm` side files.
@@ -79,5 +97,5 @@ See [SECURITY.md](../../SECURITY.md) (coding agents' sessions, transcripts, and 
 
 ## Testing
 
-- Backend: `backend/shared/agents/kinds.test.ts`, `backend/machine/agents/{sessions,drivers}.test.ts`, `backend/shared/agents/transcript/{transcript,parsers}.test.ts`, `backend/features/agents/{agents,machine,machine/detector}.test.ts`, `backend/features/terminals/sessions.test.ts`.
-- Web: `web/src/__tests__/{terminalPreview,agentIconsAndSwitch,chatImport,chatHandoff,chatPane,agents,conversation,conversationView,conversationComposer,inputHistory,theme}.test.ts(x)`.
+- Backend: `backend/shared/agents/kinds.test.ts`, `backend/machine/agents/{sessions,drivers,candidates}.test.ts` (Codex's writer locks and `/new`, Antigravity's presence locks, what a heuristic saw, the candidates and their ranking), `backend/machine/sys/sys.test.ts` (macOS: a process's open files and environment), `backend/shared/agents/transcript/{transcript,parsers}.test.ts`, `backend/features/agents/{agents,machine,machine/detector}.test.ts` (the routes, `choosing a session`, `choices`), `backend/features/terminals/sessions.test.ts`.
+- Web: `web/src/__tests__/{terminalPreview,agentIconsAndSwitch,chatImport,chatHandoff,chatPane,agents,conversation,conversationView,conversationComposer,inputHistory,theme,restoreSession}.test.ts(x)` (`terminalPreview`: `choosing the session`).

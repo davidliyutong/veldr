@@ -88,12 +88,13 @@ test('switch', () => {
   expect(new Settings('', { modules: hubModules([f]) }).get('plugins.agents.enabled')).toBe(true);
 });
 
-// The route is a machine's read: answered to a viewer, not audited,
-// and 404 plugin_disabled while the feature is off.
+// The reading routes are a machine's reads: answered to a viewer, not
+// audited, and 404 plugin_disabled while the feature is off; choosing a
+// terminal's session is refused below operate.
 test('routes', async () => {
   const hub = (level: Level) => testHub({ features: [agentsFeature()], level, settings: { 'plugins.agents.enabled': true } });
   const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'local' });
-  expect([problems, checked]).toEqual([[], []]);
+  expect([problems, checked]).toEqual([[], ['POST /api/m/:id/p/agents/choose']]);
   const viewer = hub('view');
   expect(viewer.hub.http.app.routes.filter((r) => r.path.includes('/p/agents')).map((r) => `${r.method} ${r.path}`)).toContain(
     'GET /api/m/:id/p/agents/resolve',
@@ -150,6 +151,60 @@ test('resolve', async () => {
   // No session with the machine: offline.
   const r3 = await resolve(tc, 'far', resolveQuery);
   expect([r3.status, code(r3.body)]).toEqual([409, 'offline']);
+});
+
+// The sessions offered for a terminal's agent: the terminal's address is
+// checked before the machine is asked, and the answer passes as the
+// protocol's schema has it. Choosing one: a terminal and a session id or
+// "" (none of them), audited, the machine's code passed on.
+test('candidates and choose', async () => {
+  const a: Agents = { calls: [] };
+  const tc = await setup(a);
+  for (const terminal of ['', '-t1', 't1/../x', 'x'.repeat(65), 't 1']) {
+    const res = await tc.request('GET', `/api/m/box/p/agents/candidates?${new URLSearchParams({ terminal })}`);
+    expect([terminal, res.status, code(await res.text())]).toEqual([terminal, 400, 'bad_request']);
+  }
+  const offered = { id: sid2, reason: 'start', cwd: '~/proj', started: 1, modified: 2, title: 'Fix the login bug' };
+  a.reply = (action) =>
+    action === 'candidates' ? { ok: true, plugin: { kind: 'codex', candidates: [offered] } } : { ok: true, plugin: { ok: true } };
+  const got = await tc.request('GET', '/api/m/box/p/agents/candidates?terminal=t7');
+  expect([got.status, got.headers.get('Cache-Control'), await got.json()]).toEqual([
+    200,
+    'no-store',
+    { kind: 'codex', candidates: [offered] },
+  ]);
+
+  const origin = 'http://127.0.0.1:7780';
+  const choose = (body: unknown) =>
+    tc.request('POST', '/api/m/box/p/agents/choose', {
+      origin,
+      body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json' },
+    });
+  for (const body of [
+    {},
+    { terminal: 't7' },
+    { terminal: 't7', session: 'x' },
+    { terminal: '../t', session: sid1 },
+    { terminal: 't7', session: 7 },
+  ]) {
+    const res = await choose(body);
+    expect([body, res.status, code(await res.text())]).toEqual([body, 400, 'bad_request']);
+  }
+  for (const session of [sid1, '']) {
+    const res = await choose({ terminal: 't7', session });
+    expect([res.status, await res.json()]).toEqual([200, { ok: true }]);
+  }
+  a.reply = () => ({ ok: true, plugin: { ok: false, code: 'gone' } });
+  const gone = await choose({ terminal: 't7', session: sid1 });
+  expect(await gone.json()).toEqual({ ok: false, code: 'gone' });
+  expect(a.calls.map(({ action, params }) => ({ action, params }))).toEqual([
+    { action: 'candidates', params: { terminal: 't7' } },
+    { action: 'choose', params: { terminal: 't7', session: sid1 } },
+    { action: 'choose', params: { terminal: 't7', session: '' } },
+    { action: 'choose', params: { terminal: 't7', session: sid1 } },
+  ]);
+  expect(tc.audit.records().filter((x) => x.event === 'agents.choose').length).toBe(8);
 });
 
 // The request to the machine ends when the page's request does.

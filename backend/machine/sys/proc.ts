@@ -126,6 +126,83 @@ export function processGroup(pgid: number, max: number): Array<{ pid: number; pp
   return procs;
 }
 
+/** libproc's flavors and sizes (sys/proc_info.h) that openFiles reads:
+ * PROC_PIDLISTFDS lists struct proc_fdinfo { int32 proc_fd; uint32
+ * proc_fdtype; }, PROC_PIDFDVNODEPATHINFO fills struct
+ * vnode_fdinfowithpath { proc_fileinfo (24 bytes); vnode_info (152 bytes);
+ * char vip_path[MAXPATHLEN] }. */
+const LIBPROC = { listFds: 1, fdInfoSize: 8, vnodeType: 1, vnodePathInfo: 2, vnodePathSize: 1200, pathOffset: 176, maxPath: 1024 };
+
+/** The absolute paths of the files and directories pid holds open (macOS:
+ * libproc, which lsof uses; the user's own processes only), at most max of
+ * them; null when they cannot be read (another user's process, or gone). */
+export function openFiles(pid: number, max: number): string[] | null {
+  if (!darwin) throw new Error(`no libproc on ${process.platform}`);
+  const l = libc();
+  // With no buffer: the size the list needs now; a few more may open
+  // before the second call, which reads what fits.
+  const need = l.proc_pidinfo(pid, LIBPROC.listFds, 0n, null, 0);
+  if (need <= 0) return null;
+  const n = Math.min(Math.floor(need / LIBPROC.fdInfoSize) + 16, max);
+  const list = Buffer.alloc(n * LIBPROC.fdInfoSize);
+  const got = l.proc_pidinfo(pid, LIBPROC.listFds, 0n, list, list.length);
+  if (got <= 0) return null;
+  const info = Buffer.alloc(LIBPROC.vnodePathSize);
+  const out: string[] = [];
+  for (let i = 0; i < Math.floor(got / LIBPROC.fdInfoSize) && out.length < max; i++) {
+    const fd = list.readInt32LE(i * LIBPROC.fdInfoSize);
+    if (list.readUInt32LE(i * LIBPROC.fdInfoSize + 4) !== LIBPROC.vnodeType) continue;
+    // Closed meanwhile, or not a vnode with a path: passed over.
+    if (l.proc_pidfdinfo(pid, fd, LIBPROC.vnodePathInfo, info, info.length) !== LIBPROC.vnodePathSize) continue;
+    const p = info.subarray(LIBPROC.pathOffset, LIBPROC.pathOffset + LIBPROC.maxPath);
+    const end = p.indexOf(0);
+    const path = p.subarray(0, end < 0 ? p.length : end).toString('utf8');
+    if (path.startsWith('/')) out.push(path);
+  }
+  return out;
+}
+
+/** The environment pid was started with (macOS: sysctl kern.procargs2,
+ * the user's own processes only), within max bytes; null when it cannot be
+ * read. The buffer holds argc, the executable's path, argv and then the
+ * environment, each NUL-terminated. */
+export function environOf(pid: number, max: number): Map<string, string> | null {
+  if (!darwin) throw new Error(`no kern.procargs2 on ${process.platform}`);
+  // CTL_KERN, KERN_PROCARGS2, pid
+  const mib = Buffer.alloc(12);
+  mib.writeInt32LE(1, 0);
+  mib.writeInt32LE(49, 4);
+  mib.writeInt32LE(pid, 8);
+  const size = Buffer.alloc(8);
+  if (libc().sysctl(mib, 3, null, size, null, 0n) !== 0) return null;
+  const n = Math.min(Number(size.readBigUInt64LE(0)), max);
+  if (n < 4) return null;
+  const out = Buffer.alloc(n);
+  size.writeBigUInt64LE(BigInt(n));
+  if (libc().sysctl(mib, 3, out, size, null, 0n) !== 0) return null;
+  const b = out.subarray(0, Math.min(Number(size.readBigUInt64LE(0)), n));
+  if (b.length < 4) return null;
+  const argc = b.readInt32LE(0);
+  let i = 4;
+  const next = (): string | null => {
+    const end = b.indexOf(0, i);
+    if (end < 0) return null;
+    const s = b.subarray(i, end).toString('utf8');
+    i = end + 1;
+    return s;
+  };
+  // The executable's path, then the NULs that pad it.
+  if (next() === null) return null;
+  while (i < b.length && b[i] === 0) i++;
+  for (let a = 0; a < argc; a++) if (next() === null) return null;
+  const env = new Map<string, string>();
+  for (let s = next(); s !== null && s !== ''; s = next()) {
+    const eq = s.indexOf('=');
+    if (eq > 0) env.set(s.slice(0, eq), s.slice(eq + 1));
+  }
+  return env;
+}
+
 /** pid's process group on macOS (kinfo_proc's e_pgid), null when gone. */
 export function pgidOf(pid: number): number | null {
   if (!darwin) {

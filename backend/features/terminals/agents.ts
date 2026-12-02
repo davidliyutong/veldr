@@ -9,7 +9,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { validSessionIdFor } from '#shared/agents/kinds.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
-import { Op, readLine, SessionFrom, type DetectEvent } from '#shared/proto/agentproto/index.ts';
+import { Op, readLine, SessionFrom, SessionStatus, type DetectEvent } from '#shared/proto/agentproto/index.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import { otherMachine, isObject, type Rec } from './records.ts';
@@ -41,6 +41,12 @@ export interface AgentHost {
 
 const SOURCES: ReadonlySet<string> = new Set(Object.values(SessionFrom).filter((s) => s !== SessionFrom.Ambiguous));
 
+const STATUSES: ReadonlySet<string> = new Set(Object.values(SessionStatus));
+
+/** s when it is a session_status (SessionStatus); undefined otherwise. */
+const sessionStatusOf = (s: unknown): SessionStatus | undefined =>
+  typeof s === 'string' && STATUSES.has(s) ? (s as SessionStatus) : undefined;
+
 /** ev without a session that is not a session id with a known source, for
  * an agent. */
 export function checkSession(ev: DetectEvent): DetectEvent {
@@ -48,8 +54,8 @@ export function checkSession(ev: DetectEvent): DetectEvent {
   if (ev.agent && validSessionIdFor(ev.agent, ev.session ?? '') && SOURCES.has(ev.session_source ?? '')) {
     out.session = ev.session;
     out.session_source = ev.session_source;
-  } else if (ev.agent && ev.session_status === 'ambiguous') {
-    out.session_status = 'ambiguous';
+  } else if (ev.agent && sessionStatusOf(ev.session_status)) {
+    out.session_status = ev.session_status;
   }
   return out;
 }
@@ -70,7 +76,8 @@ export function detectEvent(v: unknown): DetectEvent | undefined {
   };
   if (sessionStatus === undefined || Object.values(ev).some((x) => x === undefined)) return undefined;
   const out: DetectEvent = ev as DetectEvent;
-  if (sessionStatus === 'ambiguous') out.session_status = 'ambiguous';
+  const status = sessionStatusOf(sessionStatus);
+  if (status) out.session_status = status;
   return out;
 }
 
@@ -169,7 +176,7 @@ export class Agents {
       delete next.session_source;
       delete next.session_status;
       if (ev.session) Object.assign(next, { session: ev.session, session_source: ev.session_source });
-      else if (ev.session_status === 'ambiguous') next.session_status = 'ambiguous';
+      else if (ev.session_status) next.session_status = ev.session_status;
       this.byTerminal.set(ev.terminal, next);
       this.merge(ev.terminal);
       h.broadcast(this.message(next));
@@ -255,7 +262,7 @@ export class Agents {
     } else {
       delete t.agent_session;
       delete t.agent_session_source;
-      if (ev?.session_status === 'ambiguous') t.agent_session_status = 'ambiguous';
+      if (ev?.session_status) t.agent_session_status = ev.session_status;
       else delete t.agent_session_status;
     }
   }
@@ -277,8 +284,8 @@ export class Agents {
       if (ev.session) {
         data.agent_session = ev.session;
         data.agent_session_source = ev.session_source ?? '';
-      } else if (ev.session_status === 'ambiguous') {
-        data.agent_session_status = 'ambiguous';
+      } else if (ev.session_status) {
+        data.agent_session_status = ev.session_status;
       }
     }
     return { t: 'event', m: this.host.id, type: 'agent', terminal: ev.terminal, data };

@@ -4,7 +4,7 @@
 import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
 import { byId } from '#shared/agents/kinds.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { SessionFrom, type CandidateReason } from '#shared/proto/agentproto/index.ts';
 import type { FileId, Files } from './files.ts';
 
 /** The foreground program of a terminal, as the terminal core reports it. */
@@ -22,24 +22,44 @@ export interface Found {
 
 export const NO_SESSION: Found = Object.freeze({ id: '', source: '' });
 
-/** Sources that unambiguously identify the terminal's own session (never a guess). */
+/** Sources that identify the terminal's own session (never a guess): the
+ * exact ones (agentproto's EXACT_SESSION_SOURCES) and the confident
+ * heuristics (start, recent), which the page shows as correctable. */
 export const UNAMBIGUOUS_SOURCES: ReadonlySet<string> = new Set([
   SessionFrom.Argv,
   SessionFrom.PID,
   SessionFrom.FD,
   SessionFrom.Start,
   SessionFrom.Hook,
+  SessionFrom.Recent,
 ]);
 
 /** Whether source unambiguously identifies the terminal's session. */
 export const isUnambiguousSource = (source: string): boolean => UNAMBIGUOUS_SOURCES.has(source);
 
 /** Strict session resolution outcome: renders transcripts only on 'resolved',
- * shows an explicit hint on 'ambiguous', and waits on 'none'. */
+ * offers the candidates on 'ambiguous', and waits on 'none'. seen, when a
+ * driver tells it, holds the root sessions of the directory its heuristic
+ * looked at (made or written since the process started): one that was not
+ * there when the user chose a session is a session started since, which
+ * ends that choice (features/agents/machine/choices.ts). */
 export type ResolutionResult =
-  | { status: 'resolved'; found: Found }
-  | { status: 'ambiguous'; found: null; reason: 'peers' | 'multiple_sessions'; candidates?: number }
-  | { status: 'none'; found: null };
+  | { status: 'resolved'; found: Found; seen?: readonly string[] }
+  | { status: 'ambiguous'; found: null; reason: 'peers' | 'multiple_sessions'; candidates?: number; seen?: readonly string[] }
+  | { status: 'none'; found: null; seen?: readonly string[] };
+
+/** A session the user may choose for a terminal's agent, as a driver
+ * finds it (Resolver.candidates ranks them, cuts them to
+ * CandidateLimits.max and adds their titles): cwd is absolute, times are
+ * ms, title is what the driver knows without reading the transcript. */
+export interface Candidate {
+  id: string;
+  reason: CandidateReason;
+  cwd: string;
+  started: number | null;
+  modified: number | null;
+  title?: string;
+}
 
 /** What a transcript says of itself: the directory the session ran in and
  * when it started (ms); empty when it does not say. */
@@ -113,6 +133,8 @@ export const LIMITS = {
    * script, a launcher and the agent), in generations and processes. */
   depth: 3,
   candidates: 32,
+  /** Root sessions a candidates listing looks at before ranking. */
+  offered: 64,
 } as const;
 
 export const TIMING = {
@@ -132,6 +154,11 @@ export const TIMING = {
    * the dated directories of now and of the id's time; Claude Code, which
    * has no others: every project directory). */
   missRecheckMs: 1000,
+  /** A session made this long after its process started was still made
+   * as the process started (Codex makes its first thread once its
+   * configuration and tools are loaded, Antigravity its first
+   * conversation once its language server runs). */
+  nearStartMs: 60_000,
 } as const;
 
 /** A transcript found and the session root it lies in, both resolved

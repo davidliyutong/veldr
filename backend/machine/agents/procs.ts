@@ -1,12 +1,13 @@
 // The processes the sessions are found from (sessions.ts): the process
 // table (a terminal's program may be a wrapper or a launcher whose child
-// is the agent), when a process started, and on Linux its environment and
-// the files it holds open, read from /proc; macOS gives the table and the
-// start times through sysctl, and neither another process's environment
-// nor its open files.
+// is the agent), when a process started, its environment and the files it
+// holds open: on Linux read from /proc; macOS gives the table and the
+// start times through sysctl, a process's environment through sysctl
+// kern.procargs2 and its open files through libproc (proc_pidinfo,
+// proc_pidfdinfo, as lsof reads them), for the user's own processes.
 import { posix } from 'node:path';
 import { readlink } from 'node:fs/promises';
-import { pgidOf, processGroup, startOf as sysStart } from '#machine/sys/proc.ts';
+import { environOf, openFiles, pgidOf, processGroup, startOf as sysStart } from '#machine/sys/proc.ts';
 import type { Files } from './files.ts';
 
 /** A process of the table. */
@@ -30,17 +31,18 @@ export const ENVIRON_KEYS = [
 
 export interface ProcSource {
   /** Whether a process's environment and open files can be read (Linux's
-   * /proc): environ and fds answer null otherwise. */
+   * /proc, macOS's sysctl and libproc): environ and fds answer null
+   * otherwise. */
   readonly readsFiles: boolean;
   /** At least the processes of pid's process group. */
   table(pid: number): Promise<ProcEntry[]>;
   /** When pid started (ms since the epoch); null when it is gone. */
   start(pid: number): Promise<number | null>;
-  /** ENVIRON_KEYS of pid's environment; null when it cannot be read (macOS,
-   * another user's process). */
+  /** ENVIRON_KEYS of pid's environment; null when it cannot be read
+   * (another user's process). */
   environ(pid: number): Promise<Map<string, string> | null>;
   /** The targets of the files pid holds open; null where they cannot be
-   * read (macOS). */
+   * read. */
   fds(pid: number): Promise<string[] | null>;
 }
 
@@ -65,15 +67,38 @@ const TABLE_TTL_MS = 500;
 /** The processes of this system: /proc on Linux, sysctl on macOS. */
 export function systemProcs(files: Files): ProcSource {
   if (process.platform === 'linux') return procfs('/proc', files);
+  const darwin = process.platform === 'darwin';
   return {
-    readsFiles: false,
+    readsFiles: darwin,
     table: async (pid) => {
       const pgid = pid > 0 ? pgidOf(pid) : null;
       return pgid === null ? [] : (processGroup(pgid, PROC_LIMITS.procs) ?? []);
     },
     start: async (pid) => (pid > 0 ? sysStart(pid) : null),
-    environ: async () => null,
-    fds: async () => null,
+    environ: async (pid) => {
+      if (!darwin || pid <= 0) return null;
+      let all: Map<string, string> | null;
+      try {
+        all = environOf(pid, PROC_LIMITS.environ);
+      } catch {
+        return null;
+      }
+      if (!all) return null;
+      const env = new Map<string, string>();
+      for (const k of ENVIRON_KEYS) {
+        const v = all.get(k);
+        if (v !== undefined) env.set(k, v);
+      }
+      return env;
+    },
+    fds: async (pid) => {
+      if (!darwin || pid <= 0) return null;
+      try {
+        return openFiles(pid, PROC_LIMITS.fds)?.map((p) => posix.normalize(p)) ?? null;
+      } catch {
+        return null;
+      }
+    },
   };
 }
 

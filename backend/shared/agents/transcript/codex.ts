@@ -393,6 +393,20 @@ function codexItem(it: Obj, o: LineOut): void {
       o.update(searchCall(o, id, q));
       break;
     }
+    case 'extension': {
+      // Codex 0.172's extension items: its web search is the one known
+      // (kind web.search: a query, or a page searched for a pattern).
+      if (sval(it.kind) !== 'web.search') {
+        o.unknown++;
+        break;
+      }
+      const action = asObj(it.action);
+      let q = sval(it.query) || sval(action?.query);
+      if (q === '') q = stringsOf(action?.queries)?.[0] ?? '';
+      if (q === '') q = [sval(action?.pattern), sval(action?.url)].filter(Boolean).join(' · ');
+      o.update(searchCall(o, id, q));
+      break;
+    }
     case 'todolist': {
       const entries = planEntries(asArr(it.items), 'text', o);
       if (entries) o.update({ sessionUpdate: 'plan', entries });

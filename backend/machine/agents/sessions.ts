@@ -7,11 +7,14 @@
 // resolve maps a terminal's foreground program (its pid, command line and
 // directory, as the terminal core reports them) to the id of its agent's
 // session, trying in order the command line (claude --session-id and
-// --resume, codex resume), Claude Code's record of its process
-// (<claude dir>/sessions/<pid>.json), the rollout a Codex process holds
-// open (Linux), the only Codex rollout of the directory made since the
-// process started, and, as a guess, the newest transcript of the directory
-// written since then (claude.ts, codex.ts). stamp is a cheap fingerprint of
+// --resume, codex resume, agy --resume), Claude Code's record of its
+// process (<claude dir>/sessions/<pid>.json), the files the process holds
+// open (Codex's rollouts and thread-writer-locks, Antigravity's presence
+// locks: Linux's /proc, macOS's libproc), the only session of the
+// directory made since the process started, and, as a guess, the newest
+// transcript of the directory written since then (one driver per format,
+// driver.ts); resolveStatus says how sure that is, and candidates.ts lists
+// the sessions a user may choose from. stamp is a cheap fingerprint of
 // what resolve reads, so a caller polls with a few stats and resolves
 // again on a change (Claude Code's /clear rewrites its record).
 //

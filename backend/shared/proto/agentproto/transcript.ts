@@ -136,6 +136,41 @@ export interface ResolveReply {
 
 export const RESOLVE_OTHER_CWD = 'other_cwd';
 
+/** Why a session is offered for a terminal's agent (the agents feature's
+ * action candidates), best first: the process holds it open (open), it was
+ * made as the process started (start), written since the process started
+ * (active), or an earlier session of the directory (recent). */
+export const CandidateReason = { Open: 'open', Start: 'start', Active: 'active', Recent: 'recent' } as const;
+export type CandidateReason = (typeof CandidateReason)[keyof typeof CandidateReason];
+
+/** A session the user may choose as the one a terminal's agent runs: its
+ * id, why it is offered, its directory (with the home directory as "~"),
+ * when it started and was last written (ms), and its title or first
+ * prompt (cut to CandidateLimits.title characters); what is not known is
+ * left out. */
+export interface SessionCandidate {
+  id: string;
+  reason: CandidateReason;
+  cwd?: string;
+  started?: number;
+  modified?: number;
+  title?: string;
+}
+
+export const CandidateLimits = {
+  /** Candidates offered for one terminal. */
+  max: 8,
+  /** Characters of a candidate's title. */
+  title: 120,
+  /** What is read of a transcript for its first prompt. */
+  headBytes: 256 << 10,
+} as const;
+
+/** The agents feature's codes for a terminal it cannot choose a session
+ * for: no detect stream follows an agent with sessions there (unknown), or
+ * its process is gone (gone). */
+export const ChoiceCode = { Unknown: 'unknown_terminal', Gone: 'gone' } as const;
+
 /** What a session of a coding agent used, at API prices. */
 export interface SessionUsage {
   model?: string;

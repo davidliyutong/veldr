@@ -22,7 +22,11 @@
 // - Auto-slides up to `cli` (and focuses terminal) whenever the agent enters
 //   `blocked` state so confirmation prompts are immediately exposed.
 // - Strict ambiguity rule: NEVER guesses or fetches a transcript when the
-//   terminal's session is ambiguous; renders an explicit localized hint instead.
+//   terminal's session is ambiguous; offers the machine's candidates to
+//   choose from instead (SessionPicker.tsx), in the curtain, never as a
+//   dialog. A session matched by a heuristic or chosen by the user shows how
+//   in the header, where a click chooses another; one declined (none of
+//   them) and one not found yet offer the choice in their notices.
 import { AlertTriangle, ChevronDown, MessagesSquare } from 'lucide-react';
 import {
   memo,
@@ -41,7 +45,14 @@ import { agentKind } from '../../conversation/kinds';
 import type { QueuedMessage } from '../../conversation/model';
 import { t, type MessageKey } from '../../i18n';
 import { isCommandKey } from '../../keymap';
-import { agentOf, agentStatus, confirmedAgentSession, isAmbiguousSession } from '../../lib/machine';
+import {
+  agentOf,
+  agentStatus,
+  confirmedAgentSession,
+  isAmbiguousSession,
+  isCorrectableSession,
+  isDeclinedSession,
+} from '../../lib/machine';
 import { activeChatTarget, switchActiveCliToChat } from '../../plugins/agents/switchToChat';
 import { minimapEnabled } from '../../plugins/chat/api';
 import { useSettings } from '../../settings';
@@ -52,6 +63,7 @@ import { terms, useTerms } from '../../state/terms';
 import { AgentIcon } from '../AgentIcon';
 import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND, takeSendFocus } from './cycle';
 import { animateSpring, resolveSnapTarget, SNAP_CLOSE_THRESHOLD } from './spring';
+import { SessionPicker } from './SessionPicker';
 import { CurtainMode, DEFAULT_SPLIT_RATIO, previewKey, useTerminalPreviewState } from './state';
 import { createTerminalComposerSource } from './terminalComposer';
 import { createTranscriptSource, TranscriptCode, type TranscriptSource, type TranscriptSourceOptions } from './transcript';
@@ -143,7 +155,14 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
 
   const status = agentStatus(record);
   const ambiguous = isAmbiguousSession(record);
+  const declined = isDeclinedSession(record);
   const confirmed = confirmedAgentSession(record);
+  const correctable = !!confirmed && isCorrectableSession(record);
+  // The user asked to choose the session (Change, Choose Session); a
+  // choice, a cancel or another session from the machine ends it.
+  const [picking, setPicking] = useState(false);
+  const recordSession = confirmed?.session;
+  useEffect(() => setPicking(false), [recordSession, ambiguous]);
   const switchTarget = activeChatTarget(record);
 
   // The fraction (0..1) of the pane the curtain covers, and how fast it
@@ -501,6 +520,20 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
               <AgentIcon kind={agent} />
               <span className="tp-bar-title">{agentTitle}</span>
               <span className="tp-bar-badge">{t('agents.preview.badge')}</span>
+              {correctable && !picking && (
+                <button
+                  type="button"
+                  className="tp-session-chip"
+                  data-session-source={confirmed.source}
+                  tabIndex={-1}
+                  title={
+                    confirmed.source === 'user' ? t('agents.session.chosenTitle') : t('agents.session.matchedTitle', { agent: agentTitle })
+                  }
+                  onClick={() => setPicking(true)}
+                >
+                  {confirmed.source === 'user' ? t('agents.session.chosen') : t('agents.session.matched')} · {t('agents.session.change')}
+                </button>
+              )}
             </div>
             <div className="tp-bar-actions">
               {chatOn && !viewOnly && switchTarget && (
@@ -534,17 +567,40 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
           </header>
 
           <div className="tp-body">
-            {ambiguous ? (
-              <div className="tp-notice" role="status" data-preview-state="ambiguous">
-                <AlertTriangle aria-hidden />
-                <div className="tp-notice-title">{t('agents.preview.ambiguousTitle')}</div>
-                <div className="tp-notice-body">{t('agents.preview.ambiguousBody', { agent: agentTitle })}</div>
+            {ambiguous || picking ? (
+              <SessionPicker
+                m={m}
+                terminal={terminal}
+                agentTitle={agentTitle}
+                current={confirmed?.session}
+                intro={ambiguous ? 'ambiguous' : 'change'}
+                viewOnly={viewOnly}
+                onCancel={ambiguous ? undefined : () => setPicking(false)}
+                onChosen={() => setPicking(false)}
+              />
+            ) : declined ? (
+              <div className="tp-notice" role="status" data-preview-state="declined">
+                <AgentIcon kind={agent} className="lg" />
+                <div className="tp-notice-title">{t('agents.session.declinedTitle')}</div>
+                <div className="tp-notice-body">{t('agents.session.declinedBody', { agent: agentTitle })}</div>
+                <button type="button" className="tp-action-btn tp-notice-action" tabIndex={-1} onClick={() => setPicking(true)}>
+                  {t('agents.session.choose')}
+                </button>
               </div>
             ) : !confirmed || !source ? (
               <div className="tp-notice" role="status" data-preview-state="waiting">
                 <AgentIcon kind={agent} className="lg" />
                 <div className="tp-notice-title">{t('agents.preview.waitingTitle', { agent: agentTitle })}</div>
                 <div className="tp-notice-body">{t('agents.preview.waitingBody')}</div>
+                <button
+                  type="button"
+                  className="tp-action-btn tp-notice-action"
+                  tabIndex={-1}
+                  title={t('agents.session.chooseTitle', { agent: agentTitle })}
+                  onClick={() => setPicking(true)}
+                >
+                  {t('agents.session.choose')}
+                </button>
               </div>
             ) : sourceErr && sourceErr !== TranscriptCode.NotFound ? (
               <div className="tp-notice" role="status" data-preview-state="error">

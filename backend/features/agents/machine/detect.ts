@@ -11,6 +11,7 @@ import { write } from '#shared/lib/streamio.ts';
 import { writeLine, type DetectEvent, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Conn as HCConn, Events, Subscribed } from '#shared/proto/hc/index.ts';
 import { Resolver } from '#machine/agents/sessions.ts';
+import type { SessionChoices } from './choices.ts';
 import type { ActionContext, OpHandler } from '#machine/feature.ts';
 import { dialHC } from '#machine/hidden.ts';
 import type { Conn } from '#machine/stream.ts';
@@ -29,6 +30,9 @@ export interface DetectOptions {
   newResolver?: (home: string, peers: (kind: string, cwd: string) => number) => SessionResolver;
   /** Connects to the terminal core (tests). */
   dial?: (socket: string, signal: AbortSignal) => Promise<HCConn>;
+  /** The node's users' choices of sessions (agentsMachine shares one with
+   * its actions). */
+  choices?: SessionChoices;
 }
 
 const SILENCE_MS = 45_000;
@@ -97,7 +101,7 @@ export function serveDetect(o: DetectOptions = {}): OpHandler {
     }
     const end = () => ended.abort();
     const out = new Outbox(conn.stream, o.maxQueued ?? MAX_QUEUED, end);
-    const d = new Detector({ core: hc, send: (ev) => out.push(ev), signal, clock: o.clock, timing: o.timing });
+    const d = new Detector({ core: hc, send: (ev) => out.push(ev), signal, clock: o.clock, timing: o.timing, choices: o.choices });
     let watchdog: ReturnType<typeof setInterval> | undefined;
     try {
       await writeLine(conn.stream, { ok: true } satisfies Reply);

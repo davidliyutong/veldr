@@ -82,6 +82,10 @@ const darwinOnly = {
   __error: { args: [], returns: FFIType.ptr },
   renamex_np: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   sysctl: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  /** libproc's proc_pidinfo(pid, flavor, arg, buffer, size) */
+  proc_pidinfo: { args: [FFIType.i32, FFIType.i32, FFIType.u64, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+  /** libproc's proc_pidfdinfo(pid, fd, flavor, buffer, size) */
+  proc_pidfdinfo: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
 } as const;
 
 type Lib = ReturnType<typeof dlopen<typeof common & typeof linuxOnly & typeof darwinOnly>>['symbols'];

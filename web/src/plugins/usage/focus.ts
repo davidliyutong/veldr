@@ -5,7 +5,7 @@ import { useTerms } from '../../state/terms';
 import { useSettings } from '../../settings';
 import * as L from '../../term/layout';
 import { directoryOf, isLive, type TerminalRecord } from '../../term/protocol';
-import { agentOf, agentStatus, type AgentStatus } from '../../lib/machine';
+import { agentOf, agentStatus, UNAMBIGUOUS_SESSION_SOURCES, type AgentStatus } from '../../lib/machine';
 import { rememberedSession } from '../../restore';
 import { chatAdapter, isSessionId, usageProvider } from '../../conversation/kinds';
 import { useUsage } from './state';
@@ -16,7 +16,7 @@ import { targetKey } from './session';
  * OpenCode, Antigravity, plus Codex for extra Codex homes / resumed sessions). */
 const CWD_SESSION_KINDS = new Set(['claude', 'grok', 'kimi', 'opencode', 'agy', 'codex']);
 const OPENCODE_SESSION_ID = /^ses_[A-Za-z0-9_-]{4,128}$/;
-const CONFIRMED_SOURCES: ReadonlySet<string> = new Set(['argv', 'pid', 'fd', 'start', 'hook']);
+const CONFIRMED_SOURCES: ReadonlySet<string> = UNAMBIGUOUS_SESSION_SOURCES;
 
 const cleanDir = (p: string) => p.replace(/\/+$/, '') || '/';
 

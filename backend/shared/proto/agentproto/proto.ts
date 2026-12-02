@@ -119,11 +119,22 @@ export interface DetectEvent {
   status: string;
   session?: string;
   session_source?: string;
-  /** Explicit 'ambiguous' status when multiple active sessions match in the same directory without PID/argv/FD disambiguation. */
-  session_status?: 'ambiguous';
+  /** Why an event of an agent names no session (SessionStatus): several
+   * sessions or peer terminals compete in the directory and nothing tells
+   * them apart (ambiguous: the page offers the candidates to choose from),
+   * or the user said none of them is the terminal's (declined). */
+  session_status?: SessionStatus;
 }
 
-/** How a DetectEvent's session was found. */
+/** DetectEvent's session_status. */
+export const SessionStatus = { Ambiguous: 'ambiguous', Declined: 'declined' } as const;
+export type SessionStatus = (typeof SessionStatus)[keyof typeof SessionStatus];
+
+/** How a DetectEvent's session was found: from the agent's own process
+ * (argv, pid, fd, hook: exact), by the time the process started (start:
+ * the only session of its directory made since), as the most recently
+ * active of the sessions the process holds open (recent), chosen by the
+ * user (user), or the newest of several (guess, which no page shows). */
 export const SessionFrom = {
   Argv: 'argv',
   PID: 'pid',
@@ -132,7 +143,13 @@ export const SessionFrom = {
   Hook: 'hook',
   Guess: 'guess',
   Ambiguous: 'ambiguous',
+  Recent: 'recent',
+  User: 'user',
 } as const;
+
+/** The sources that come from the agent's own process, which a choice of
+ * the user's never overrides and which need no confirmation. */
+export const EXACT_SESSION_SOURCES: ReadonlySet<string> = new Set([SessionFrom.Argv, SessionFrom.PID, SessionFrom.FD, SessionFrom.Hook]);
 
 /** The first line a client writes on a node's socket. */
 export interface NodeHello {

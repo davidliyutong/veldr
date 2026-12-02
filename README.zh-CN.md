@@ -30,6 +30,7 @@
 - **为 agent 设计**：汇总所有机器上 blocked 和 done 的 agent，并发通知、播放提示音。
   每台机器都能识别 Claude Code、Codex、Antigravity、Gemini、OpenCode 等，以及它们是在工作、等待还是已完成。
   还能找出 Claude Code、Codex 和 Antigravity 正在使用的会话，并在状态栏显示实时上下文用量（[35](docs/features/35-agent-native-view.md)）。
+  会话依据智能体进程自己打开的文件确定，否则按其启动时间匹配；仍有多个候选时，可在终端的预览里自行选择。
 - **对话**：标签页可以是与 Claude Code、Codex、Antigravity（ACP）、Kimi Code 或 Grok 的对话，智能体在任意机器上不经终端运行。
   文字（含公式和 Mermaid 图表的 Markdown）边生成边显示，权限请求、提问和计划在卡片里回答；支持按服务商筛选可见模型、设置新对话的启动模型（固定模型或沿用上次选择）、切换思考强度和模式（只有机器允许时才能完全访问）。
   输入框支持图片、递归 `@` 文件补全与文件选择器、Markdown 编辑辅助与预览、用 ↑/↓ 调出之前的提示词、可逐条撤回与显式打断/引导的排队消息，以及点击上下文用量手动压缩、后台任务与子智能体控制，还有分叉、编辑回退与跨智能体切换。
