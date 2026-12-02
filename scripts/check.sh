@@ -39,6 +39,10 @@
 #      `backend/scripts/hub-api.ts`) stays in sync with live backend routes,
 #      WS protocols and error codes, requiring an `api` version bump on
 #      breaking removals or changes
+#  18. committed Wrangler deployment templates (cloud/wrangler.toml,
+#      mobile/wrangler.toml, site/wrangler.jsonc) contain no non-commented
+#      account_id, no non-placeholder database_id, and no custom-domain
+#      routes, and no wrangler.local.* files are tracked in git
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -51,11 +55,11 @@ slug=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.
 echo "==> brand literals"
 # String literals containing the slug outside the brand files, ignoring
 # comments.
-hits=$(grep -rnE --include='*.ts' --include='*.tsx' "[\"'\`][^\"'\`]*\b${slug}\b" web/src extensions/*/src desktop/src backend site/src --exclude-dir=node_modules 2>/dev/null \
-  | grep -vE '(web/src/brand\.ts|backend/shared/lib/brand\.ts|extensions/[^/]+/src/brand\.ts|\.test\.ts:|__tests__/|/testdata/|/testing\.ts:)' \
+hits=$(grep -rnE --include='*.ts' --include='*.tsx' "[\"'\`][^\"'\`]*\b${slug}\b" web/src extensions/*/src desktop/src backend site/src cloud/src cloud/web/src mobile/src --exclude-dir=node_modules 2>/dev/null \
+  | grep -vE '(web/src/brand\.ts|backend/shared/lib/brand\.ts|extensions/[^/]+/src/brand\.ts|cloud/src/brand\.ts|cloud/web/src/brand\.ts|mobile/src/brand\.ts|\.test\.tsx?:|__tests__/|/testdata/|/testing\.ts:)' \
   | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
 if [[ -n "$hits" ]]; then
-  echo "hardcoded '${slug}' (use backend/shared/lib/brand.ts, web/src/brand.ts or the extension's src/brand.ts):"
+  echo "hardcoded '${slug}' (use the package's brand.ts):"
   echo "$hits"
   fail=1
 fi
@@ -159,6 +163,72 @@ bun backend/scripts/fetch-deps.ts --check || fail=1
 
 echo "==> CLI installer shell syntax"
 sh -n scripts/install.sh || fail=1
+
+echo "==> wrangler templates free of personal IDs"
+# Committed Wrangler templates must remain safe for open-source distribution:
+# no non-commented account_id, no real non-zero database_id (placeholder
+# 00000000-0000-0000-0000-000000000000 only), and no non-commented routes.
+bun - <<'EOF' || fail=1
+import { readFileSync } from 'node:fs';
+
+const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+const templates = ['cloud/wrangler.toml', 'mobile/wrangler.toml', 'site/wrangler.jsonc'];
+let bad = false;
+
+function inspect(file: string, value: unknown, path: string): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => inspect(file, item, `${path}[${i}]`));
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const loc = path ? `${path}.${k}` : k;
+    if (k === 'account_id') {
+      console.error(`${file}: forbidden non-commented ${loc} (move personal account IDs to git-ignored wrangler.local.*)`);
+      bad = true;
+    } else if (k === 'database_id' || k === 'preview_database_id') {
+      if (v !== ZERO_UUID) {
+        console.error(`${file}: forbidden non-placeholder ${loc}=${JSON.stringify(v)} (template must use ${ZERO_UUID})`);
+        bad = true;
+      }
+    } else if (k === 'routes' || k === 'route' || k === 'custom_domain') {
+      console.error(`${file}: forbidden non-commented ${loc} (move live custom-domain routes to git-ignored wrangler.local.*)`);
+      bad = true;
+    }
+    inspect(file, v, loc);
+  }
+}
+
+for (const file of templates) {
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (err) {
+    console.error(`${file}: failed to read template (${(err as Error).message})`);
+    bad = true;
+    continue;
+  }
+  let parsed: unknown;
+  try {
+    parsed = file.endsWith('.toml') ? Bun.TOML.parse(raw) : Bun.JSONC.parse(raw);
+  } catch (err) {
+    console.error(`${file}: failed to parse template (${(err as Error).message})`);
+    bad = true;
+    continue;
+  }
+  inspect(file, parsed, '');
+}
+
+if (bad) process.exit(1);
+EOF
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  tracked_local=$(git ls-files '*wrangler.local.toml' '*wrangler.local.jsonc' 2>/dev/null || true)
+  if [[ -n "$tracked_local" ]]; then
+    echo "git tracks local Wrangler config file(s) (remove from index; must stay git-ignored):"
+    echo "$tracked_local"
+    fail=1
+  fi
+fi
 
 echo "==> hublink L1+ import boundary"
 # L0 files (and the top-level barrel index.ts) may use Node built-ins and

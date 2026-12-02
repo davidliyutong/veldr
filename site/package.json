@@ -7,8 +7,8 @@
   "packageManager": "pnpm@12.8.1",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "sh -c 'cfg=wrangler.jsonc; [ -f wrangler.local.jsonc ] && cfg=wrangler.local.jsonc; exec wrangler dev --config \"$cfg\" \"$@\"' --",
+    "deploy": "sh -c 'cfg=wrangler.jsonc; [ -f wrangler.local.jsonc ] && cfg=wrangler.local.jsonc; exec wrangler deploy --config \"$cfg\" \"$@\"' --",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write .",

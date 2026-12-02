@@ -66,15 +66,20 @@ function expectAllSecurityHeaders(res: Response) {
 describe('veldr.app worker routes', () => {
   const rawInstall = readFileSync(INSTALL_SH_PATH, 'utf8');
 
-  test('wrangler.jsonc routes all asset requests through the worker first', () => {
+  test('wrangler.jsonc routes all asset requests through the worker first and contains no personal IDs or live routes', () => {
     const raw = readFileSync(WRANGLER_PATH, 'utf8');
-    // Strip trailing commas (JSONC) before parsing.
-    const parsed = JSON.parse(raw.replace(/,\s*([}\]])/g, '$1')) as {
+    // Strip single-line comments and trailing commas (JSONC) before parsing.
+    const stripped = raw.replace(/^\s*\/\/.*$/gm, '').replace(/,\s*([}\]])/g, '$1');
+    const parsed = JSON.parse(stripped) as {
+      account_id?: unknown;
+      routes?: unknown;
       workers_dev?: boolean;
       assets?: { run_worker_first?: unknown };
     };
     expect(parsed.assets?.run_worker_first).toBe(true);
     expect(parsed.workers_dev).toBe(false);
+    expect(parsed.account_id).toBeUndefined();
+    expect(parsed.routes).toBeUndefined();
   });
 
   test('serves the shared install.sh at /cli/install.sh for GET and HEAD', async () => {
