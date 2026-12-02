@@ -5,8 +5,7 @@ import { PairingErrorCode, keyFingerprint } from '../../../backend/shared/proto/
 import { PairingOfferErrorCode } from '../../../backend/shared/proto/pairing/offer.ts';
 import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import { App } from '../App.tsx';
-import { DirectPairingErrorCode } from '../auth/index.ts';
-import { MobileCloudClient } from '../auth/cloudClient.ts';
+import { DirectPairingErrorCode, MobileCloudClient, type CloudUser } from '../auth/index.ts';
 import { en } from '../i18n/en.ts';
 import { setLocale, t } from '../i18n/index.ts';
 import { zhCN } from '../i18n/zh-CN.ts';
@@ -23,6 +22,18 @@ let mountedRoot: Root | null = null;
 let container: HTMLDivElement | null = null;
 
 const cleanups: Cleanups = [];
+
+const DEV_USER: CloudUser = {
+  id: 'acc_1',
+  username: 'dev',
+  email: 'dev@example.com',
+  display_name: 'Dev',
+  role: 'admin',
+  status: 'active',
+  totp_enabled: false,
+  has_password: true,
+  oidc_linked: false,
+};
 
 afterEach(async () => {
   if (mountedRoot) {
@@ -42,8 +53,24 @@ afterEach(async () => {
 /** A cloud with no signed-in session. */
 const signedOutCloud = () =>
   new MobileCloudClient({
-    baseUrl: 'https://api.example.test',
-    fetchImpl: async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }),
+    baseUrl: 'https://cloud.example.test',
+    fetchImpl: async (input) => {
+      if (String(input).endsWith('/api/info')) {
+        return new Response(
+          JSON.stringify({
+            name: 'Cloud',
+            version: '1.0.0',
+            setup_required: false,
+            oidc_enabled: false,
+            oidc_button_label: 'Sign in with SSO',
+            public_url: 'https://cloud.example.test',
+            vapid_public_key: null,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+    },
   });
 
 /** Lets React and the in-process Hub run until check holds. */
@@ -55,6 +82,16 @@ async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
       await new Promise((r) => setTimeout(r, 10));
     });
   }
+}
+
+/** Sets a controlled input's value cleanly in React 19 + jsdom. */
+async function setInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void> {
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 
 /** Renders the app signed out on the Hubs tab. */
@@ -78,6 +115,7 @@ async function renderSignedOut(props: Partial<Parameters<typeof App>[0]> = {}) {
   await act(async () => {
     mountedRoot!.render(<App cloud={signedOutCloud()} store={store} {...props} />);
     await Promise.resolve();
+    await Promise.resolve();
   });
   return { store, root: container };
 }
@@ -85,11 +123,7 @@ async function renderSignedOut(props: Partial<Parameters<typeof App>[0]> = {}) {
 /** Pastes text into the pairing field and submits it. */
 async function pastePairing(root: HTMLElement, text: string): Promise<void> {
   const textarea = root.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-  await act(async () => {
-    setter.call(textarea, text);
-    textarea.dispatchEvent(new Event('input', { bubbles: true }));
-  });
+  await setInputValue(textarea, text);
   await act(async () => {
     textarea.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await Promise.resolve();
@@ -111,10 +145,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
   });
 
   it('hydrates persisted uncertainActions after reload so Dismiss & Resend work, and switches EN/zh-CN cleanly', async () => {
-    const cloud = new MobileCloudClient({
-      baseUrl: 'https://api.example.test',
-      fetchImpl: async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }),
-    });
+    const cloud = signedOutCloud();
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     await store.saveSession({
       accountId: 'acc_1',
@@ -149,7 +180,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     useMobileStore.setState({
       locale: 'en',
       tab: 'inbox',
-      account: { id: 'acc_1', email: 'dev@example.com', emailVerified: true, displayName: 'Dev' },
+      account: DEV_USER,
       activeHubId: 'hub_1',
       connectionStatus: 'connected',
       transportKind: 'rtc',
@@ -213,10 +244,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
   });
 
   it('prevents uncertainActions from leaking across Hub/Account switches in App + IndexedDB', async () => {
-    const cloud = new MobileCloudClient({
-      baseUrl: 'https://api.example.test',
-      fetchImpl: async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }),
-    });
+    const cloud = signedOutCloud();
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     const hub1Pub = base64UrlEncode(new Uint8Array(32).fill(0x11));
     const hub2Pub = base64UrlEncode(new Uint8Array(32).fill(0x22));
@@ -250,7 +278,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     useMobileStore.setState({
       locale: 'en',
       tab: 'hubs',
-      account: { id: 'acc_1', email: 'dev@example.com', emailVerified: true, displayName: 'Dev' },
+      account: DEV_USER,
       pairings: [p1, p2],
       activeHubId: 'hub_1',
       connectionStatus: 'connected',
@@ -319,7 +347,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     let pollCalls = 0;
 
     const cloud = new MobileCloudClient({
-      baseUrl: 'https://api.example.test',
+      baseUrl: 'https://cloud.example.test',
       fetchImpl: async (input) => {
         const url = String(input);
         if (url.endsWith('/v1/pairing/sessions/pair_ui_1/claim')) {
@@ -378,7 +406,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     useMobileStore.setState({
       locale: 'en',
       tab: 'hubs',
-      account: { id: 'acc_1', email: 'dev@example.com', emailVerified: true, displayName: 'Dev' },
+      account: DEV_USER,
       pairings: [],
       activeHubId: null,
       connectionStatus: 'disconnected',
@@ -405,11 +433,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     });
 
     const textarea = container.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-    await act(async () => {
-      setter.call(textarea, qrJson);
-      textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    await setInputValue(textarea, qrJson);
 
     const form = textarea.closest('form')!;
     await act(async () => {
@@ -422,6 +446,429 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     const pinned = await store.getPairing('acc_1', 'hub_new');
     expect(pinned?.hubPubkey).toBe(hubPubkey);
     expect(pinned?.deviceId).toBe('dev_ui_99');
+  });
+});
+
+describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud Mode', () => {
+  it('supports password login -> TOTP 2FA -> published hubs + account link, OIDC redirect, and sign out', async () => {
+    const publishedHubPub = base64UrlEncode(new Uint8Array(32).fill(0x77));
+    const user: CloudUser = {
+      id: 'usr_1',
+      username: 'alice',
+      email: 'alice@example.com',
+      display_name: 'Alice Chen',
+      role: 'admin',
+      status: 'active',
+      totp_enabled: true,
+      has_password: true,
+      oidc_linked: true,
+    };
+
+    let state: 'out' | 'mfa' | 'in' = 'out';
+    let directoryCalls = 0;
+    let logoutCalls = 0;
+
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.selfhost.test',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+
+        if (method === 'GET' && url.endsWith('/api/info')) {
+          return new Response(
+            JSON.stringify({
+              name: 'My Cloud',
+              version: '1.0.0',
+              setup_required: false,
+              oidc_enabled: true,
+              oidc_button_label: 'Continue with Corp SSO',
+              public_url: 'https://cloud.selfhost.test',
+              vapid_public_key: 'BTestVapidKeyFromApiInfo',
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === 'GET' && url.endsWith('/api/auth/me')) {
+          if (state === 'out') return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+          return new Response(JSON.stringify({ user, mfa_pending: state === 'mfa' }), { status: 200 });
+        }
+        if (method === 'POST' && url.endsWith('/api/auth/login')) {
+          const body = JSON.parse(String(init?.body)) as { username: string; password: string };
+          expect(body).toEqual({ username: 'alice', password: 's3cret-password' });
+          state = 'mfa';
+          return new Response(JSON.stringify({ user, mfa_required: true }), { status: 200 });
+        }
+        if (method === 'POST' && url.endsWith('/api/auth/mfa')) {
+          const body = JSON.parse(String(init?.body)) as { code: string };
+          expect(body).toEqual({ code: '123456' });
+          state = 'in';
+          return new Response(JSON.stringify({ user }), { status: 200 });
+        }
+        if (method === 'POST' && url.endsWith('/api/auth/logout')) {
+          logoutCalls++;
+          state = 'out';
+          return new Response(null, { status: 204 });
+        }
+        if (method === 'GET' && url.endsWith('/v1/directory/hubs')) {
+          directoryCalls++;
+          return new Response(
+            JSON.stringify({
+              hubs: [
+                {
+                  hubId: 'hub_gpu_01',
+                  name: 'GPU Workstation',
+                  hubPubkey: publishedHubPub,
+                  published: true,
+                  endpoints: [],
+                  version: '1.2.0',
+                  online: true,
+                  lastSeenAt: Date.now(),
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+      },
+    });
+
+    const navigated: string[] = [];
+    const { root } = await renderSignedOut({
+      cloud,
+      navigate: (url) => navigated.push(url),
+    });
+
+    // Wait for /api/info to render the OIDC SSO button with custom label
+    await until(() => root.textContent!.includes('Continue with Corp SSO'));
+    expect(root.querySelector('#mobile-auth-username')).not.toBeNull();
+    expect(root.querySelector('#mobile-auth-password')).not.toBeNull();
+
+    // Clicking OIDC SSO triggers top-level browser redirect to /api/auth/oidc/start?redirect=...
+    await act(async () => {
+      buttonByText(root, 'Continue with Corp SSO')!.click();
+    });
+    expect(navigated).toEqual([
+      `https://cloud.selfhost.test/api/auth/oidc/start?redirect=${encodeURIComponent(`${window.location.origin}/`)}`,
+    ]);
+
+    // Step 1: Username + password login returns mfa_required: true -> TOTP step renders
+    await setInputValue(root.querySelector('#mobile-auth-username') as HTMLInputElement, 'alice');
+    await setInputValue(root.querySelector('#mobile-auth-password') as HTMLInputElement, 's3cret-password');
+    await act(async () => {
+      root
+        .querySelector('#mobile-auth-username')!
+        .closest('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+
+    await until(() => root.querySelector('#mobile-auth-mfa-code') !== null);
+    expect(root.textContent).toContain(t('auth.mfaTitle'));
+    expect(directoryCalls).toBe(0);
+
+    // Step 2: Submit TOTP code -> signed in, settings link & published hubs shown!
+    await setInputValue(root.querySelector('#mobile-auth-mfa-code') as HTMLInputElement, '123456');
+    await act(async () => {
+      root
+        .querySelector('#mobile-auth-mfa-code')!
+        .closest('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+
+    await until(() => root.textContent!.includes('GPU Workstation'));
+    expect(root.textContent).toContain('Alice Chen');
+    expect(root.textContent).toContain('alice@example.com');
+    const settingsLink = root.querySelector('a[href="https://cloud.selfhost.test/settings"]') as HTMLAnchorElement | null;
+    expect(settingsLink).not.toBeNull();
+    expect(settingsLink!.textContent).toContain(t('auth.manageAccount'));
+
+    const publishedCard = root.querySelector('[data-testid="published-hubs-card"]');
+    expect(publishedCard).not.toBeNull();
+    expect(publishedCard!.textContent).toContain('GPU Workstation');
+    expect(publishedCard!.textContent).toContain(t('hubs.online'));
+
+    // Sign out clears account and published hubs cleanly
+    await act(async () => {
+      buttonByText(root, t('auth.signOut'))!.click();
+      await Promise.resolve();
+    });
+    await until(() => root.querySelector('#mobile-auth-username') !== null);
+    expect(logoutCalls).toBe(1);
+    expect(root.querySelector('[data-testid="published-hubs-card"]')).toBeNull();
+  });
+
+  it('resumes TOTP 2FA verification step automatically when GET /api/auth/me reports mfa_pending and cancels cleanly', async () => {
+    let logoutCalled = 0;
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.selfhost.test',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/info')) {
+          return new Response(
+            JSON.stringify({
+              name: 'My Cloud',
+              version: '1.0.0',
+              setup_required: false,
+              oidc_enabled: false,
+              oidc_button_label: 'SSO',
+              public_url: 'https://cloud.selfhost.test',
+              vapid_public_key: null,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/api/auth/me')) {
+          return new Response(JSON.stringify({ user: { ...DEV_USER, totp_enabled: true }, mfa_pending: true }), { status: 200 });
+        }
+        if (method === 'POST' && url.endsWith('/api/auth/logout')) {
+          logoutCalled++;
+          return new Response(null, { status: 204 });
+        }
+        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+      },
+    });
+
+    const { root } = await renderSignedOut({ cloud });
+    await until(() => root.querySelector('#mobile-auth-mfa-code') !== null);
+    expect(root.textContent).toContain(t('auth.mfaTitle'));
+
+    // Cancelling MFA clears the pending session and returns to username/password login
+    await act(async () => {
+      buttonByText(root, t('auth.mfaCancel'))!.click();
+      await Promise.resolve();
+    });
+    await until(() => root.querySelector('#mobile-auth-username') !== null);
+    expect(logoutCalled).toBe(1);
+  });
+
+  it('signs in directly with password when mfa_required is false', async () => {
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.selfhost.test',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.endsWith('/api/info')) {
+          return new Response(
+            JSON.stringify({
+              name: 'My Cloud',
+              version: '1.0.0',
+              setup_required: false,
+              oidc_enabled: false,
+              oidc_button_label: 'SSO',
+              public_url: 'https://cloud.selfhost.test',
+              vapid_public_key: null,
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === 'POST' && url.endsWith('/api/auth/login')) {
+          return new Response(JSON.stringify({ user: DEV_USER, mfa_required: false }), { status: 200 });
+        }
+        if (method === 'GET' && url.endsWith('/v1/directory/hubs')) {
+          return new Response(JSON.stringify({ hubs: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+      },
+    });
+
+    const { root } = await renderSignedOut({ cloud });
+    await setInputValue(root.querySelector('#mobile-auth-username') as HTMLInputElement, 'dev@example.com');
+    await setInputValue(root.querySelector('#mobile-auth-password') as HTMLInputElement, 'pw-123456');
+    await act(async () => {
+      root
+        .querySelector('#mobile-auth-username')!
+        .closest('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+
+    await until(() => root.textContent!.includes(t('auth.signedInAs', { user: 'Dev' })));
+    expect(root.querySelector('#mobile-auth-mfa-code')).toBeNull();
+    expect(root.querySelector('a[href="https://cloud.selfhost.test/settings"]')).not.toBeNull();
+  });
+
+  it('hides the Cloud Sign-In card cleanly when Cloud is disabled (cloud=null or runtime config returns null) and supports direct WSS pairing', async () => {
+    const rig = hubRig(cleanups);
+    const hub = rig.issueCode();
+
+    const { root, store } = await renderSignedOut({
+      cloud: undefined,
+      loadConfig: async () => ({ cloudUrl: null }),
+      connectWss: rig.connectTransport,
+    });
+
+    // Cloud Sign-In card must not render in direct WSS-only mode
+    expect(root.querySelector('[data-testid="cloud-auth-card"]')).toBeNull();
+    expect(root.textContent).not.toContain(t('auth.signInTitle'));
+    expect(root.textContent).toContain(t('pair.title'));
+
+    // Pasting a v1 cloud QR payload explains Cloud is not configured
+    const v1 = JSON.stringify({
+      v: 1,
+      sessionId: 'pair_1',
+      hubId: 'hub_1',
+      hubPubkey: base64UrlEncode(new Uint8Array(32).fill(7)),
+      credential: 'cred',
+      challenge: 'chal',
+      expiresAt: Date.now() + 60_000,
+    });
+    await pastePairing(root, v1);
+    await until(() => root.textContent!.includes(t('pair.error.cloud_unavailable')));
+
+    // Direct v2 WSS pairing offer works seamlessly with no Cloud configured
+    await pastePairing(root, rig.offerLink());
+    await until(() => root.querySelector('.pair-fingerprint') !== null);
+    await act(async () => {
+      await hub.approve();
+    });
+    await until(() => root.textContent!.includes(t('pair.paired', { hub: 'Lab Hub' })));
+    await until(() => useMobileStore.getState().connectionStatus === 'connected');
+    expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toHaveLength(1);
+  });
+
+  it('wires vapid_public_key dynamically from GET /api/info into PushManager.subscribe and Cloud registration', async () => {
+    const vapidKp = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+    const vapidRaw = new Uint8Array(await crypto.subtle.exportKey('raw', vapidKp.publicKey));
+    const vapidB64Url = base64UrlEncode(vapidRaw);
+    const hubPub = base64UrlEncode(new Uint8Array(32).fill(0x99));
+    let pushRegisterCalls = 0;
+
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.selfhost.test',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/info')) {
+          return new Response(
+            JSON.stringify({
+              name: 'My Cloud',
+              version: '1.0.0',
+              setup_required: false,
+              oidc_enabled: false,
+              oidc_button_label: 'SSO',
+              public_url: 'https://cloud.selfhost.test',
+              vapid_public_key: vapidB64Url,
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/api/auth/me')) {
+          return new Response(JSON.stringify({ user: DEV_USER, mfa_pending: false }), { status: 200 });
+        }
+        if (url.endsWith('/v1/directory/hubs')) {
+          return new Response(JSON.stringify({ hubs: [] }), { status: 200 });
+        }
+        if (method === 'POST' && url.endsWith('/v1/push/subscriptions')) {
+          pushRegisterCalls++;
+          expect(init?.credentials).toBe('include');
+          return new Response(
+            JSON.stringify({
+              subscription: {
+                routingId: 'rt_from_info_1',
+                accountId: DEV_USER.id,
+                deviceId: 'dev_1',
+                hubId: 'hub_push_1',
+                endpoint: 'https://push.example.test/sub1',
+                disabledAt: null,
+              },
+            }),
+            { status: 201 },
+          );
+        }
+        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+      },
+    });
+
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    await store.savePairing({
+      accountId: DEV_USER.id,
+      hubId: 'hub_push_1',
+      hubName: 'Push Hub',
+      hubPubkey: hubPub,
+      deviceId: 'dev_1',
+      deviceName: 'Phone',
+      directEndpoints: [],
+      pushRoutingId: null,
+      pushPubkey: null,
+      pairedAt: 100,
+      revoked: false,
+    });
+
+    // Stub browser Push APIs cleanly for this test only
+    let subscribedKey: Uint8Array | null = null;
+    const p256dh = new Uint8Array(65);
+    p256dh[0] = 0x04;
+    const authBytes = new Uint8Array(16).fill(9);
+    const origNotification = globalThis.Notification;
+    const origPushManager = (window as unknown as { PushManager?: unknown }).PushManager;
+    const origSw = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    Object.defineProperty(globalThis, 'Notification', {
+      configurable: true,
+      value: { permission: 'granted', requestPermission: async () => 'granted' },
+    });
+    Object.defineProperty(window, 'PushManager', { configurable: true, value: function PushManager() {} });
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        register: async () => ({
+          pushManager: {
+            getSubscription: async () => null,
+            subscribe: async (opts: { applicationServerKey: Uint8Array }) => {
+              subscribedKey = opts.applicationServerKey;
+              return {
+                endpoint: 'https://push.example.test/sub1',
+                getKey: (name: 'p256dh' | 'auth') => (name === 'p256dh' ? p256dh.buffer : authBytes.buffer),
+                unsubscribe: async () => true,
+              };
+            },
+          },
+        }),
+      },
+    });
+    cleanups.push(() => {
+      Object.defineProperty(globalThis, 'Notification', { configurable: true, value: origNotification });
+      if (origPushManager === undefined) delete (window as unknown as { PushManager?: unknown }).PushManager;
+      else Object.defineProperty(window, 'PushManager', { configurable: true, value: origPushManager });
+      if (origSw) Object.defineProperty(navigator, 'serviceWorker', origSw);
+      else delete (navigator as unknown as { serviceWorker?: unknown }).serviceWorker;
+    });
+
+    useMobileStore.setState({
+      locale: 'en',
+      tab: 'hubs',
+      account: null,
+      pairings: [],
+      activeHubId: null,
+      connectionStatus: 'disconnected',
+      uncertainActions: [],
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<App cloud={cloud} store={store} />);
+      await Promise.resolve();
+    });
+
+    // Wait for /api/info + /api/auth/me -> push enable button becomes enabled without passing vapidPublicKey prop!
+    await until(() => {
+      const btn = buttonByText(container!, t('push.enable'));
+      return btn !== undefined && !btn.disabled;
+    });
+
+    await act(async () => {
+      buttonByText(container!, t('push.enable'))!.click();
+      await Promise.resolve();
+    });
+
+    await until(() => pushRegisterCalls === 1);
+    expect(subscribedKey).not.toBeNull();
+    expect(base64UrlEncode(subscribedKey!)).toBe(vapidB64Url);
+    expect((await store.getPairing(DEV_USER.id, 'hub_push_1'))?.pushRoutingId).toBe('rt_from_info_1');
   });
 });
 

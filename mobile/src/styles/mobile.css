@@ -322,6 +322,7 @@ body,
   color: var(--ds-color-foreground);
   font-size: 13px;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
 }
 
@@ -538,4 +539,20 @@ body,
   border-radius: var(--ds-metric-radius);
   background: #000;
   object-fit: cover;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ds-color-muted);
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--ds-color-border);
 }

@@ -10,12 +10,25 @@ import {
   finalizeConfirmedPairing,
   parseQrPairingPayload,
   waitForPairingConfirmation,
+  type CloudUser,
 } from '../auth/index.ts';
 import { APP_DOMAIN } from '../brand.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 
-describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () => {
-  it('parses QR payload, signs PoP with non-extractable key verifiable by cloud/src/core/crypto.ts, and pins Hub pubkey in IndexedDB', async () => {
+const ALICE_USER: CloudUser = {
+  id: 'usr_alice_1',
+  username: 'alice',
+  email: 'alice@example.com',
+  display_name: 'Alice',
+  role: 'admin',
+  status: 'active',
+  totp_enabled: true,
+  has_password: true,
+  oidc_linked: false,
+};
+
+describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud Contract', () => {
+  it('authenticates via /api/auth/{login,mfa,me,logout}, signs PoP verifiable by cloud/src/core/crypto.ts, and pins Hub pubkey', async () => {
     const now = 1_700_000_000_000;
     const hubPubBytes = new Uint8Array(32).fill(0x2a);
     const hubPubkey = base64UrlEncode(hubPubBytes);
@@ -43,12 +56,64 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     let capturedClaimBody: Record<string, unknown> | null = null;
     const credentialsSeen: Array<RequestCredentials | undefined> = [];
+    let sessionState: 'signed_out' | 'mfa_pending' | 'signed_in' = 'signed_out';
 
     const cloud = new MobileCloudClient({
-      baseUrl: 'https://api.example.test',
+      baseUrl: 'https://cloud.example.test',
       fetchImpl: async (input, init) => {
         credentialsSeen.push(init?.credentials);
         const url = String(input);
+        const method = init?.method ?? 'GET';
+
+        if (method === 'GET' && url.endsWith('/api/info')) {
+          return new Response(
+            JSON.stringify({
+              name: 'Cloud',
+              version: '1.0.0',
+              setup_required: false,
+              oidc_enabled: true,
+              oidc_button_label: 'Sign in with SSO',
+              public_url: 'https://cloud.example.test',
+              vapid_public_key: 'vapid-pub-key-b64url',
+            }),
+            { status: 200 },
+          );
+        }
+
+        if (method === 'POST' && url.endsWith('/api/auth/login')) {
+          const body = JSON.parse(String(init?.body)) as { username: string; password: string };
+          expect(body).toEqual({ username: 'alice', password: 'correct-horse-battery' });
+          sessionState = 'mfa_pending';
+          return new Response(
+            JSON.stringify({
+              user: ALICE_USER,
+              mfa_required: true,
+              // Even if a response ever included a token field, mobile PWA MUST NOT persist it!
+              token: 'should-never-be-stored-in-localStorage',
+            }),
+            { status: 200 },
+          );
+        }
+
+        if (method === 'POST' && url.endsWith('/api/auth/mfa')) {
+          const body = JSON.parse(String(init?.body)) as { code: string };
+          expect(body).toEqual({ code: '654321' });
+          sessionState = 'signed_in';
+          return new Response(JSON.stringify({ user: ALICE_USER }), { status: 200 });
+        }
+
+        if (method === 'GET' && url.endsWith('/api/auth/me')) {
+          if (sessionState === 'signed_out') {
+            return new Response(JSON.stringify({ error: 'unauthorized', message: 'Not signed in' }), { status: 401 });
+          }
+          return new Response(JSON.stringify({ user: ALICE_USER, mfa_pending: sessionState === 'mfa_pending' }), { status: 200 });
+        }
+
+        if (method === 'POST' && url.endsWith('/api/auth/logout')) {
+          sessionState = 'signed_out';
+          return new Response(null, { status: 204 });
+        }
+
         if (url.endsWith('/v1/pairing/sessions/pair_sess_01/claim')) {
           capturedClaimBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
           return new Response(
@@ -56,7 +121,7 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
               session: {
                 id: 'pair_sess_01',
                 hubId: 'hub_studio',
-                accountId: 'acc_1',
+                accountId: ALICE_USER.id,
                 hubPubkey,
                 challenge: 'challenge-nonce-xyz',
                 status: 'claimed',
@@ -73,26 +138,32 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
             { status: 200 },
           );
         }
-        if (url.endsWith('/v1/auth/otp/verify')) {
-          return new Response(
-            JSON.stringify({
-              account: { id: 'acc_1', email: 'alice@example.com', emailVerified: true, displayName: 'Alice' },
-              session: { id: 'sess_cookie_1', accountId: 'acc_1', deviceId: null, expiresAt: now + 86_400_000 },
-              // Even if Cloud returns a CLI token field, mobile PWA MUST NOT persist it to localStorage!
-              token: 'should-never-be-stored-in-localStorage',
-            }),
-            { status: 200 },
-          );
-        }
         return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
       },
     });
 
+    // Verify GET /api/info returns public metadata + VAPID key.
+    const info = await cloud.getInfo();
+    expect(info.vapid_public_key).toBe('vapid-pub-key-b64url');
+    expect(info.oidc_enabled).toBe(true);
+
     // Verify cookie auth uses `credentials: 'include'` and never writes tokens to localStorage/sessionStorage.
     localStorage.clear();
     sessionStorage.clear();
-    const auth = await cloud.verifyEmailOtp('alice@example.com', '123456');
-    expect(auth.account.id).toBe('acc_1');
+    expect(await cloud.getMe()).toBeNull();
+
+    const loginRes = await cloud.login('alice', 'correct-horse-battery');
+    expect(loginRes.user.id).toBe(ALICE_USER.id);
+    expect(loginRes.mfa_required).toBe(true);
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+
+    const pendingMe = await cloud.getMe();
+    expect(pendingMe).toEqual({ user: ALICE_USER, mfa_pending: true });
+
+    const mfaRes = await cloud.verifyMfa('654321');
+    expect(mfaRes.user.id).toBe(ALICE_USER.id);
+    expect(await cloud.getMe()).toEqual({ user: ALICE_USER, mfa_pending: false });
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
 
@@ -100,7 +171,7 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
     const claimed = await claimQrPairing({
       cloud,
       store,
-      accountId: 'acc_1',
+      accountId: ALICE_USER.id,
       qr: parsedFromJson,
       deviceName: 'Alice iPhone 16',
       now: () => now,
@@ -143,7 +214,7 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
     await expect(
       finalizeConfirmedPairing({
         store,
-        accountId: 'acc_1',
+        accountId: ALICE_USER.id,
         qr: parsedFromJson,
         confirmedSession: {
           ...claimed.session,
@@ -160,7 +231,7 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
     // Finalizing with matching Hub pubkey pins it cleanly into isolated (accountId, hubId) namespace.
     const pinned = await finalizeConfirmedPairing({
       store,
-      accountId: 'acc_1',
+      accountId: ALICE_USER.id,
       qr: parsedFromJson,
       confirmedSession: {
         ...claimed.session,
@@ -176,8 +247,12 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
     expect(pinned.hubPubkey).toBe(hubPubkey);
     expect(pinned.deviceId).toBe('dev_mobile_99');
     expect(pinned.directEndpoints.length).toBe(1);
-    const persisted = await store.getPairing('acc_1', 'hub_studio');
+    const persisted = await store.getPairing(ALICE_USER.id, 'hub_studio');
     expect(persisted?.hubPubkey).toBe(hubPubkey);
+
+    // Logout handles 204 No Content cleanly.
+    await cloud.logout();
+    expect(await cloud.getMe()).toBeNull();
   });
 
   it('polls GET /v1/pairing/sessions/:id until confirmed and stops cleanly on expired, cancelled, or AbortSignal', async () => {
@@ -187,7 +262,7 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
     // 1. Polls claimed -> claimed -> confirmed
     let pollCount = 0;
     const cloudConfirm = new MobileCloudClient({
-      baseUrl: 'https://api.example.test',
+      baseUrl: 'https://cloud.example.test',
       fetchImpl: async () => {
         pollCount++;
         const status = pollCount >= 3 ? 'confirmed' : 'claimed';
@@ -196,7 +271,7 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
             session: {
               id: 'pair_poll_1',
               hubId: 'hub_poll',
-              accountId: 'acc_1',
+              accountId: ALICE_USER.id,
               hubPubkey,
               challenge: 'ch',
               status,
@@ -228,14 +303,14 @@ describe('QR Pairing Claim + PoP Flow & Cookie Auth against Cloud Contract', () 
 
     // 2. Stops cleanly on cancelled
     const cloudCancelled = new MobileCloudClient({
-      baseUrl: 'https://api.example.test',
+      baseUrl: 'https://cloud.example.test',
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
             session: {
               id: 'pair_poll_2',
               hubId: 'hub_poll',
-              accountId: 'acc_1',
+              accountId: ALICE_USER.id,
               hubPubkey,
               challenge: 'ch',
               status: 'cancelled',

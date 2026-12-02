@@ -9,9 +9,6 @@ export const APP_SLUG = SLUG;
 export const APP_DOMAIN = DOMAIN;
 export const APP_ENV_PREFIX = ENV_PREFIX;
 
-/** Production Cloud API base URL (`https://api.<domain>`). */
-export const CLOUD_API_BASE_URL = `https://api.${DOMAIN}`;
-
 /** Canonical domain-separation tag for QR pairing proof-of-possession signatures (matches cloud/src/brand.ts). */
 export const PAIR_POP_DOMAIN = `${SLUG}-pair-pop-v1`;
 

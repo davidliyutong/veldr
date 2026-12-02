@@ -40,6 +40,8 @@ function mobilePwaManifest(): Plugin {
   };
 }
 
+const cloudDevTarget = process.env.CLOUD_DEV_URL || 'http://127.0.0.1:8787';
+
 export default defineConfig({
   plugins: [react(), mobilePwaManifest()],
   server: {
@@ -47,6 +49,17 @@ export default defineConfig({
     port: 5175,
     fs: {
       allow: [resolve(import.meta.dirname, '..')],
+    },
+    proxy: {
+      '/api': {
+        target: cloudDevTarget,
+        changeOrigin: true,
+      },
+      '/v1': {
+        target: cloudDevTarget,
+        changeOrigin: true,
+        ws: true,
+      },
     },
   },
   build: {
