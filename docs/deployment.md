@@ -221,57 +221,101 @@ See [SECURITY.md](../SECURITY.md) for the threat model.
 
 ## Self-hosting Cloud & Mobile PWA on Cloudflare
 
-Neither the Hub nor the Mobile PWA hardcodes a Cloud URL. Committed Wrangler configs (`cloud/wrangler.toml`, `mobile/wrangler.toml`, `site/wrangler.jsonc`) are open-source templates free of personal IDs or live domains (enforced by `scripts/check.sh`); your deployment settings live in git-ignored `wrangler.local.toml` files.
+Neither the Hub nor the Mobile PWA hardcodes a Cloud URL. Committed Wrangler configs (`cloud/wrangler.toml`, `mobile/wrangler.toml`, `site/wrangler.jsonc`) are open-source templates free of personal IDs or live domains (enforced by `scripts/check.sh`); your deployment settings live in git-ignored `wrangler.local.toml` files and `mobile/public/config.json`.
+
+Package-level operator guides with full configuration tables, static-host instructions, and troubleshooting live in [cloud/README.md](../cloud/README.md) and [mobile/README.md](../mobile/README.md).
+
+### Domain layout & prerequisites
+
+- **Same-site custom domain:** pick two hostnames under one registrable domain you control in Cloudflare DNS, such as `cloud.xxx.yy` and `mobile.xxx.yy` (parent cookie domain `COOKIE_DOMAIN=xxx.yy`). In Cloud mode, the Mobile PWA sends `credentials: 'include'` requests using `HttpOnly; Secure; SameSite=Lax` cookies; Public Suffix List domains such as `*.workers.dev` or `*.pages.dev` cannot share cookies across subdomains (`*.workers.dev` still works for standalone portal access or direct WSS-only PWA).
+- **Tooling & auth:** run `make deps`, then `pnpm -C cloud exec wrangler login`. If your login spans multiple Cloudflare accounts, export `CLOUDFLARE_ACCOUNT_ID=<account-id>` before running Wrangler commands.
+- **Cloudflare plan notes:** D1, Workers Static Assets, Cron Triggers, and SQLite-backed Durable Objects (`HubSignalingDO`) work on Workers Free and Paid plans. Cloudflare Queues (`PUSH_QUEUE`) is optional; without it (or with `SKIP_PUSH_QUEUE=1`), Web Push delivery falls back automatically to inline `ctx.waitUntil()`.
 
 ### 1. Deploy the Cloud Worker (`cloud.xxx.yy`)
 
-`cloud/` deploys as a single Cloudflare Worker serving both the Account/Admin Portal SPA (`[assets]` from `cloud/web/dist`) and the API, D1 database, per-Hub Hibernatable `HubSignalingDO`, `*/15 * * * *` retention cron, and optional `PUSH_QUEUE` (falling back to inline `ctx.waitUntil()` if Queues is unavailable or `SKIP_PUSH_QUEUE=1`). There is zero Email OTP or mail-server dependency.
+`cloud/` deploys as a single Cloudflare Worker serving both the Account/Admin Portal SPA (`[assets]` from `cloud/web/dist`) and the API (`/health`, `/api/*`, `/v1/*`), D1 database, per-Hub Hibernatable `HubSignalingDO`, `*/15 * * * *` retention cron, and optional `PUSH_QUEUE`. There is zero Email OTP or mail-server dependency.
 
-1. Authenticate Wrangler (`pnpm -C cloud exec wrangler login`) after running `make deps`.
-2. Provision D1 (and optional `PUSH_QUEUE`) and write git-ignored `cloud/wrangler.local.toml`:
+1. Provision D1 (and optional `PUSH_QUEUE`) and write git-ignored `cloud/wrangler.local.toml`:
 
 ```bash
 CF_DOMAIN=cloud.xxx.yy \
 PUBLIC_URL=https://cloud.xxx.yy \
 COOKIE_DOMAIN=xxx.yy \
 CORS_ALLOWED_ORIGINS=https://mobile.xxx.yy \
+VAPID_SUBJECT=mailto:admin@xxx.yy \
 make cloud-cf-init
 ```
 
-To regenerate `cloud/wrangler.local.toml` against an existing D1 database instead of creating a new one, run `CF_D1_ID=<d1-uuid> ... make cloud-cf-config` (`scripts/cloud-cf-config.sh`). Optional environment variables: `STUN_URLS` (comma-separated `stun:`/`stuns:` URIs or `none`; defaults to `stun:stun.cloudflare.com:3478` in the Worker), `CF_TURN_KEY_ID` (Cloudflare Realtime TURN key ID, paired with secret `CF_TURN_API_TOKEN`), `TURN_URLS` (comma-separated coturn `turns:`/`turn:` URIs), `TURN_HMAC_ALG` (`SHA-1` default or `SHA-256`), `VAPID_SUBJECT` (`mailto:…`), `CF_PUSH_QUEUE`, `CF_PREVIEW_D1_ID` (separate D1 database for `make cloud-preview`), and `SKIP_PUSH_QUEUE=1`.
+To regenerate `cloud/wrangler.local.toml` against an existing D1 database instead of creating a new one, run `CF_D1_ID=<d1-uuid> ... make cloud-cf-config` (`scripts/cloud-cf-config.sh`).
 
-3. Generate and store Worker secrets (`APP_SECRET`, one-off `BOOTSTRAP_SECRET` printed once, optional `TURN_SHARED_SECRET` via prompt / env / `WITH_TURN=auto`, and optional P-256 `VAPID_PUBLIC_KEY` + `VAPID_PRIVATE_KEY_JWK` via prompt / `WITH_VAPID=1`):
+2. Generate and store Worker secrets (`APP_SECRET`, one-off `BOOTSTRAP_SECRET` printed once, optional coturn `TURN_SHARED_SECRET`, and optional P-256 `VAPID_PUBLIC_KEY` + `VAPID_PRIVATE_KEY_JWK`):
 
 ```bash
 make cloud-cf-secrets
 ```
 
-For NAT traversal behind symmetric NAT, cellular networks, or client-isolated Wi-Fi, configure **Cloudflare Realtime TURN** (Cloudflare Dashboard › Realtime › TURN › Create) by storing `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` with `cd cloud && pnpm exec wrangler secret put CF_TURN_KEY_ID --config wrangler.local.toml` and `... secret put CF_TURN_API_TOKEN`, or configure a self-hosted coturn server via `TURN_URLS` + `TURN_SHARED_SECRET`. When neither TURN option is set, the Worker still returns `STUN_URLS` (`stun:stun.cloudflare.com:3478` by default) for direct NAT hole-punching.
+| Variable / Secret | Where | Required | Default / Notes |
+| --- | --- | --- | --- |
+| `PUBLIC_URL` | `[vars]` | Recommended | Canonical HTTPS origin (`https://cloud.xxx.yy`) for CSRF, OIDC `redirect_uri`, and device-code URLs. |
+| `COOKIE_DOMAIN` | `[vars]` | Same-site PWA | Registrable parent domain (`xxx.yy`) for sharing `SameSite=Lax` cookies with `mobile.xxx.yy`. |
+| `CORS_ALLOWED_ORIGINS` | `[vars]` | Same-site PWA | Comma-separated exact origins allowed for credentialed CORS & OIDC redirects (`https://mobile.xxx.yy`). |
+| `STUN_URLS` | `[vars]` | Optional | Comma-separated `stun:`/`stuns:` URIs or `none`; Worker defaults to `stun:stun.cloudflare.com:3478`. |
+| `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN` | var or secret / secret | Recommended | Managed **Cloudflare Realtime TURN** credentials (Dashboard › Realtime › TURN › Create). |
+| `TURN_URLS` / `TURN_SHARED_SECRET` / `TURN_HMAC_ALG` | `[vars]` / secret / `[vars]` | Optional | Self-hosted coturn TURN REST HMAC credentials (`SHA-1` default or `SHA-256`). |
+| `VAPID_SUBJECT` / `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY_JWK` | `[vars]` / secrets | Optional | RFC 8292 VAPID keys for zero-knowledge HPKE Web Push relay. |
+| `APP_SECRET` | secret | **Yes** | 32+ random bytes encrypting D1 `totp_secret` and OIDC `client_secret`; keep stable across deploys. |
+| `BOOTSTRAP_SECRET` | secret | First run | One-off secret for `POST /api/setup`; locks permanently once the first admin exists. |
 
-4. Apply D1 migrations and deploy (builds `cloud/web/dist` and deploys API + Durable Object + portal assets + cron):
+3. Apply D1 migrations, deploy, and smoke-check:
 
 ```bash
 cd cloud && pnpm exec wrangler d1 migrations apply DB --remote --config wrangler.local.toml && cd ..
 make cloud-deploy
+curl -fsS https://cloud.xxx.yy/health
+curl -fsS https://cloud.xxx.yy/api/info
 ```
 
-5. **First-run bootstrap & external OIDC:** open `https://cloud.xxx.yy/setup`, enter the one-off `BOOTSTRAP_SECRET`, and create the initial admin account (atomic single-winner; `/setup` locks once an active admin exists). Optionally open `/admin/settings` to configure an external OIDC provider (`issuer`, `client_id`, `client_secret` encrypted at rest with `APP_SECRET`, `scopes`, `admin_group`, `auto_register`, `allow_email_link`), click **Test Discovery** (`POST /api/admin/oidc/test`) to validate `/.well-known/openid-configuration`, and register the shown callback URL (`https://cloud.xxx.yy/api/auth/oidc/callback`) at your IdP.
+4. **First-run bootstrap & external OIDC:** open `https://cloud.xxx.yy/setup`, enter the one-off `BOOTSTRAP_SECRET`, and create the initial admin account (atomic single-winner; `/setup` locks once an active admin exists). Optionally open `/admin/settings` to configure an external OIDC provider (`issuer`, `client_id`, `client_secret` encrypted at rest with `APP_SECRET`, `scopes`, `admin_group`, `auto_register`, `allow_email_link`), click **Test Discovery** (`POST /api/admin/oidc/test`) to validate `/.well-known/openid-configuration`, and register the shown callback URL (`https://cloud.xxx.yy/api/auth/oidc/callback`) at your IdP.
 
-### 2. Deploy the static Mobile PWA (`mobile.xxx.yy`)
+### 2. Configure NAT traversal (STUN & TURN)
 
-`mobile/` builds a pure static PWA deployed via Cloudflare Workers Static Assets (`mobile/public/_headers` enforces strict CSP, HSTS, `Permissions-Policy: camera=(self)` and `Cache-Control: no-store` on `/config.json` and `/sw.js`). Generate git-ignored `mobile/wrangler.local.toml` and `mobile/public/config.json`, then build and deploy:
+By default the Worker returns `stun:stun.cloudflare.com:3478`, which handles direct hole-punching across full-cone/restricted-cone NATs without extra setup. For symmetric NATs, cellular carriers, or client-isolated Wi-Fi networks, configure TURN (no code rebuild needed; running Hubs refresh `/v1/turn/credentials` automatically):
+
+- **Cloudflare Realtime TURN (recommended):** create a TURN app in Cloudflare Dashboard (**Realtime › TURN › Create**) and store its Key ID and API Token as Worker secrets:
+  ```bash
+  cd cloud
+  pnpm exec wrangler secret put CF_TURN_KEY_ID --config wrangler.local.toml
+  pnpm exec wrangler secret put CF_TURN_API_TOKEN --config wrangler.local.toml
+  ```
+- **Self-hosted coturn:** set `TURN_URLS` (comma-separated `turns:`/`turn:` URIs) in `cloud/wrangler.local.toml` and `TURN_SHARED_SECRET` matching coturn's `static-auth-secret`.
+
+Resolution priority is Cloudflare Realtime TURN → coturn HMAC → `STUN_URLS`.
+
+### 3. Deploy the static Mobile PWA (`mobile.xxx.yy`)
+
+`mobile/` builds a pure static PWA (`mobile/dist/`, including `dist/sw.js`) deployed via Cloudflare Workers Static Assets — or any static HTTPS host ([mobile/README.md](../mobile/README.md#option-b-any-static-file-host-cloudflare-pages-nginx-caddy-s3cloudfront)). `mobile/public/_headers` enforces strict CSP, HSTS, `Permissions-Policy: camera=(self)` (for the cross-browser camera QR scanner), and `Cache-Control: no-store` on `/config.json` and `/sw.js`.
+
+Generate git-ignored `mobile/wrangler.local.toml` and `mobile/public/config.json`, build, deploy, and verify:
 
 ```bash
 MOBILE_DOMAIN=mobile.xxx.yy \
 CLOUD_URL=https://cloud.xxx.yy \
 make mobile-cf-config
 make mobile-deploy
+
+curl -fsS https://mobile.xxx.yy/config.json
 ```
 
-- **Direct WSS-only mode:** omit `CLOUD_URL` (`MOBILE_DOMAIN=mobile.xxx.yy make mobile-cf-config`) to write `{}` into `mobile/public/config.json`; the PWA hides Cloud login and pairs directly over trusted WSS endpoints.
-- **Same-site cookie & Public Suffix List (PSL) rule:** in Cloud mode, `mobile.xxx.yy` sends `credentials: 'include'` requests to `cloud.xxx.yy` using `HttpOnly; Secure; SameSite=Lax` cookies. Both hostnames **must** share a registrable parent domain (`COOKIE_DOMAIN=xxx.yy`) and `CORS_ALLOWED_ORIGINS` on Cloud must list the exact Mobile origin (`https://mobile.xxx.yy`). Domains on the Public Suffix List such as `*.workers.dev` cannot share cookies across subdomains — use a custom domain you control for same-site Cloud + Mobile deployments (`*.workers.dev` remains usable for standalone portal access or direct WSS-only PWA).
+- **Direct WSS-only mode:** omit `CLOUD_URL` (`MOBILE_DOMAIN=mobile.xxx.yy make mobile-cf-config`) to write `{}` into `mobile/public/config.json`; the PWA hides Cloud login and pairs directly over browser-trusted WSS endpoints.
+- **Updating:** re-run `make cloud-deploy` (after applying any new D1 migrations) and/or `make mobile-deploy`; refresh or reopen the PWA on phones to pick up the new static assets and Service Worker.
 
-### 3. Local testing & real-device HTTPS workflow
+### 4. Connect a Hub & pair phones
+
+1. On a Desktop app (which bundles `veldr-rtc`) or headless Hub (`make build-rtc`, or set `VELDR_RTC_BIN`), configure `remote.cloud.url = https://cloud.xxx.yy` in **Settings › Remote Access** (or `--cloud-url` / `VELDR_CLOUD_URL`).
+2. Complete device-code sign-in at `https://cloud.xxx.yy/device` (`<data>/hub-cloud.json`, mode `0600`) and enable `remote.cloud.publish`.
+3. Open `https://mobile.xxx.yy` on a phone (on iOS/iPadOS 16.4+, add to Home Screen if you also want Web Push), sign in, scan the **Pair a Device › Cloud QR** code with the built-in camera scanner, verify the fingerprint on the Hub, and connect.
+
+### 5. Local testing & real-device HTTPS workflow
 
 ```bash
 make build-rtc                        # build Go/Pion WebRTC helper -> dist/webrtc/veldr-rtc

@@ -227,6 +227,7 @@ Machines need no internet access. A machine that has it downloads its platform's
 
 - [docs/reference.md](docs/reference.md) – flags, shortcuts, environment, files
 - [docs/deployment.md](docs/deployment.md) – headless hubs, remote mode, self-hosting Cloud & Mobile PWA on Cloudflare, air-gapped installs, remote resources, services
+- [cloud/README.md](cloud/README.md) & [mobile/README.md](mobile/README.md) – deploying the self-hostable Cloud Worker (Account/Admin Portal, D1, signaling, STUN/TURN) and static Mobile PWA
 - [docs/architecture.md](docs/architecture.md) – components and protocols
 - [docs/features/](docs/features/README.md) – one design document per feature, with the alternatives considered
 - [SECURITY.md](SECURITY.md) – threat model and reporting

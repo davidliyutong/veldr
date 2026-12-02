@@ -297,6 +297,7 @@ code-server 和扩展在运行 veldr 的主机上准备好，再推送到各台�
 
 - [docs/reference.md](docs/reference.md)：参数、快捷键、环境变量、文件位置
 - [docs/deployment.md](docs/deployment.md)：无头 hub、远程模式、在 Cloudflare 上自建 Cloud 与 Mobile PWA、离线安装、远程资源、作为服务运行
+- [cloud/README.md](cloud/README.md) 与 [mobile/README.md](mobile/README.md)：自建 Cloud Worker（账号/管理门户、D1、信令、STUN/TURN）与纯静态 Mobile PWA 部署指南
 - [docs/architecture.md](docs/architecture.md)：组件与协议
 - [docs/features/](docs/features/README.md)：每个功能一篇设计文档，包括考虑过的方案与取舍
 - [SECURITY.md](SECURITY.md)：威胁模型与漏洞报告
