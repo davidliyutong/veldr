@@ -2,9 +2,12 @@
 // shows among the advanced settings): whether a machine downloads its
 // build from the release itself, also per machine, for sites that forbid
 // machines to reach it (the hub uploads it then).
-import { bool, defineModule } from '#kernel/config/settings/index.ts';
+import { bool, defineModule, enumOf } from '#kernel/config/settings/index.ts';
 
 export const DOWNLOAD = 'machines.download';
+export const TRANSPORT = 'machines.transport';
+export const TRANSPORT_MODES = ['auto', 'quic', 'yamux'] as const;
+export type TransportMode = (typeof TRANSPORT_MODES)[number];
 
 export const settings = defineModule({
   sections: [{ id: 'machines', order: 95, advanced: true }],
@@ -18,6 +21,13 @@ export const settings = defineModule({
       flag: 'machine-download',
       usage:
         "whether a machine downloads its build (the TypeScript machine executable of the hub's release) from the release itself, checked by its digest; else, and when it cannot, the hub uploads it",
+    }),
+    [TRANSPORT]: enumOf(TRANSPORT_MODES, {
+      owner: 'backend',
+      default: 'auto',
+      section: 'machines',
+      scope: 'remote-machine',
+      order: 55,
     }),
   },
 });

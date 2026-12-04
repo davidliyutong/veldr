@@ -2,9 +2,9 @@
 // stream, and a Reader of what follows the header (reader.release() hands
 // the rest on to a pipe).
 import type { Reader } from '#shared/lib/streamio.ts';
-import type { Stream } from '#shared/proto/yamux.ts';
+import type { MuxStream } from '#shared/proto/mux.ts';
 
 export interface Conn {
-  readonly stream: Stream;
+  readonly stream: MuxStream;
   readonly reader: Reader;
 }

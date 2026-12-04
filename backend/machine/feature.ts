@@ -10,7 +10,7 @@ import type { Reader } from '#shared/lib/streamio.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { Header, NodeInfo, Reply } from '#shared/proto/agentproto/index.ts';
 import type { Action, Protocol } from '#shared/proto/protocol.ts';
-import type { Stream } from '#shared/proto/yamux.ts';
+import type { MuxStream } from '#shared/proto/mux.ts';
 import type { Conn } from './stream.ts';
 
 /** One hub's session of the agent, as the machine sides of features see
@@ -78,7 +78,7 @@ export interface ActionContext extends Omit<MachineEnv, 'signal'> {
 
 /** The stream of a streaming action, after its params. */
 export interface ActionStream {
-  readonly stream: Stream;
+  readonly stream: MuxStream;
   /** What follows the header on the stream. */
   readonly reader: Reader;
   /** The reply line: ok, with the result when there is one. */

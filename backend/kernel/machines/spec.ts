@@ -19,6 +19,8 @@ export interface Spec {
 
 export type Status = 'connecting' | 'ready' | 'auth_required' | 'error' | 'disabled';
 
+export type MachineTransport = 'local' | 'yamux' | 'quic';
+
 /** Why a machine in error is never dialed. */
 export const Unusable = {
   /** A stored ssh target validTarget refuses. */
@@ -63,6 +65,8 @@ export interface State extends Spec {
    * for manual Retry or Disable. */
   stopped?: boolean;
   platform?: string;
+  /** Active transport when ready ('local', 'yamux', or 'quic'). */
+  transport?: MachineTransport;
   info?: Info;
   hc?: HCState;
   /** Milliseconds since the epoch. */

@@ -109,6 +109,8 @@ export const Op = {
   /** Opened by the agent towards a hub for `<slug> open` in a terminal:
    * probe, then open in the window that typed into it last (open.ts). */
   TermOpen: 'term.open',
+  /** Negotiates an alternate multiplexed transport (e.g. QUIC) over an existing session. */
+  TransportUpgrade: 'transport.upgrade',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -210,6 +212,8 @@ export interface Header {
   process?: VaultProcess[];
   // detect
   sessions?: boolean;
+  // transport.upgrade
+  transport_upgrade?: TransportUpgradeRequest;
 }
 
 /** The first line written back by the acceptor. */
@@ -241,6 +245,21 @@ export interface Reply {
   plugin?: unknown;
   plugin_length?: number;
   entries_length?: number;
+  transport_upgrade?: TransportUpgradeReply;
+}
+
+export interface TransportUpgradeRequest {
+  protocol: 'quic';
+  client_spki_sha256: string;
+  token: string;
+  accept_timeout_ms?: number;
+}
+
+export interface TransportUpgradeReply {
+  protocol: 'quic';
+  udp_port: number;
+  server_spki_sha256: string;
+  host_hint?: string;
 }
 
 export interface TermEnvStageParams {

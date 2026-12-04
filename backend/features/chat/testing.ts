@@ -11,7 +11,7 @@ import { discard } from '#shared/lib/log.ts';
 import { write, type Reader } from '#shared/lib/streamio.ts';
 import { Op, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import type { Stream } from '#shared/proto/yamux.ts';
+import type { MuxStream } from '#shared/proto/mux.ts';
 import { Access, type Grant, type Level } from '#kernel/access/index.ts';
 import { channelPair, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
@@ -34,7 +34,7 @@ export const FAST: Partial<Timing> = { tickMs: 5, retryMs: 10, againMs: 10 };
 
 /** One connection to the fake host. */
 export class HostSide {
-  readonly stream: Stream;
+  readonly stream: MuxStream;
   readonly reader: Reader;
 
   constructor(conn: AgentStream) {

@@ -1,12 +1,13 @@
-// Yamux sessions to machines' agents, which machines' nodes serve: through
-// the node's socket for the local machine (local.ts), over ssh stdio and
-// `node dial` for remote machines (ssh.ts).
+// Multiplexed sessions to machines' agents, which machines' nodes serve:
+// Yamux over the node's socket (local.ts) or ssh stdio (ssh.ts), or QUIC
+// via QuicMux after a hitless transport upgrade.
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { MAX_BODY, readBody, readLine, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { Reader } from '#shared/lib/streamio.ts';
-import { Session as Yamux, closeStream, type Stream } from '#shared/proto/yamux.ts';
+import { isStreamMux, type MuxStream, type StreamMux, type TransportKind } from '#shared/proto/mux.ts';
+import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 
 /** Names this hub to the nodes it reaches (NodeHello.client): random, the
  * same for all its sessions while the process runs. */
@@ -23,7 +24,7 @@ export function setReplyTimeout(ms: number): void {
 /** A stream the agent answered: write to stream; read what follows the
  * reply from reader (reader.release() hands the rest on to a pipe). */
 export interface AgentStream {
-  stream: Stream;
+  stream: MuxStream;
   reader: Reader;
 }
 
@@ -41,20 +42,40 @@ export class AgentError extends Error {
 
 /** A live connection to one agent. */
 export class Session {
-  private readonly ys: Yamux;
+  private readonly mux: StreamMux;
+  readonly transport: TransportKind;
+  readonly sendDatagram?: (data: Uint8Array) => boolean;
+  readonly onDatagram?: (fn: (data: Uint8Array) => void) => () => void;
   private ended = false;
+  private lostSuppressed = false;
   private reason: Error | null = null;
   private waiters: Array<() => void> = [];
 
   private readonly closer?: () => void;
 
-  /** Starts yamux over conn. lost runs when the session ends on its own (the
-   * connection failed or the keepalive timed out), before closer; not when
-   * it is closed with close(). */
-  constructor(conn: Duplex, closer?: () => void, lost?: () => void | Promise<void>) {
+  /** Starts a session over conn (a StreamMux directly, or a raw Duplex wrapped
+   * in Yamux). lost runs when the session ends on its own (the connection
+   * failed or the keepalive timed out), before closer; not when it is closed
+   * with close() or after suppressLost(). */
+  constructor(conn: Duplex | StreamMux, closer?: () => void, lost?: () => void | Promise<void>) {
     this.closer = closer;
-    this.ys = new Yamux(conn, true);
-    this.ys.onClose(() => void this.finish(new Error('agent session closed'), lost));
+    this.mux = isStreamMux(conn) ? conn : new Yamux(conn, true);
+    this.transport = this.mux.kind;
+    if (this.mux.sendDatagram) {
+      const send = this.mux.sendDatagram.bind(this.mux);
+      this.sendDatagram = (data: Uint8Array) => (this.ended ? false : send(data));
+    }
+    if (this.mux.onDatagram) {
+      const on = this.mux.onDatagram.bind(this.mux);
+      this.onDatagram = (fn: (data: Uint8Array) => void) => on(fn);
+    }
+    this.mux.onClose(() => void this.finish(new Error('agent session closed'), this.lostSuppressed ? undefined : lost));
+  }
+
+  /** Marks this session as superseded so its lost callback does not fire if
+   * the underlying transport drops while draining. */
+  suppressLost(): void {
+    this.lostSuppressed = true;
   }
 
   /** Ends the session once; before runs only for the call that ends it. */
@@ -63,7 +84,7 @@ export class Session {
     this.ended = true;
     this.reason = err;
     if (before) await before();
-    this.ys.close();
+    this.mux.close();
     this.closer?.();
     for (const w of this.waiters) w();
     this.waiters = [];
@@ -100,7 +121,7 @@ export class Session {
   ): Promise<{ conn: AgentStream; reply: Reply }> {
     const { signal } = opts;
     if (signal?.aborted) throw signal.reason;
-    const st = await this.ys.open();
+    const st = await this.mux.open();
     // Avoid unhandled 'error' events when abort/timeout destroys st before
     // Reader attaches or after reader.release() detaches its listener.
     st.on('error', () => {});
@@ -152,7 +173,7 @@ export class Session {
 
   /** Streams the agent opens (VS Code bridge connections, vault requests,
    * a node's drain). */
-  accept(): Promise<Stream> {
-    return this.ys.accept();
+  accept(): Promise<MuxStream> {
+    return this.mux.accept();
   }
 }

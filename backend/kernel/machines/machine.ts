@@ -147,6 +147,10 @@ export class Machine {
   private readonly enable = new Wait();
   private readonly deps: MachineDeps;
   private readonly timing: Timing;
+  /** Active handoff notifier while serve() runs, used by upgradeSession(). */
+  private handoff: ((next: { session: Session; drained: Promise<void> }) => void) | null = null;
+  /** Superseded sessions waiting out drainGraceMs before closing. */
+  private readonly draining = new Set<{ session: Session; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(spec: Spec, deps: MachineDeps) {
     this.deps = deps;
@@ -242,6 +246,7 @@ export class Machine {
       }
       delete st.deploy;
       delete st.stopped;
+      if (status !== 'ready') delete st.transport;
       if (opts?.retrying) st.retrying = true;
       else delete st.retrying;
       // Why the machine build could not be deployed, which the UI explains.
@@ -301,6 +306,52 @@ export class Machine {
     return this.live().request(h, opts);
   }
 
+  /** Performs a hitless live session handoff (e.g. Yamux -> QUIC) while staying
+   * ready: replaces the active session, starts serving agent-opened streams on
+   * next, publishes the new transport, and drains/closes the superseded session
+   * after drainGraceMs without firing its lost callback. Returns false if the
+   * machine is not ready or next is already closed. */
+  upgradeSession(next: Session): boolean {
+    const old = this.session;
+    if (!old || old.closed || old === next || next.closed || this.st.status !== 'ready' || !this.handoff) {
+      return false;
+    }
+    old.suppressLost();
+    this.session = next;
+    const nextDrained = this.accept(next);
+    this.update((st) => {
+      st.transport = this.kind === 'local' ? 'local' : next.transport;
+    });
+    this.deps.logger(`machine ${this.label}: upgraded transport to ${next.transport}`);
+    this.scheduleDrain(old);
+    this.handoff({ session: next, drained: nextDrained });
+    return true;
+  }
+
+  private scheduleDrain(old: Session): void {
+    const entry = {
+      session: old,
+      timer: setTimeout(() => {
+        this.draining.delete(entry);
+        old.close();
+      }, this.timing.drainGraceMs),
+    };
+    entry.timer.unref?.();
+    this.draining.add(entry);
+    void old.done().then(() => {
+      clearTimeout(entry.timer);
+      this.draining.delete(entry);
+    });
+  }
+
+  private closeDraining(): void {
+    for (const entry of [...this.draining]) {
+      clearTimeout(entry.timer);
+      this.draining.delete(entry);
+      entry.session.close();
+    }
+  }
+
   /** Keeps the machine connected while it is enabled, until signal ends. A
    * machine that is never dialed waits for signal only. */
   async run(signal: AbortSignal): Promise<void> {
@@ -356,6 +407,7 @@ export class Machine {
         delete st.failure;
         delete st.retrying;
         delete st.stopped;
+        delete st.transport;
       });
       this.enable.wake();
       return true;
@@ -374,6 +426,7 @@ export class Machine {
       delete st.deploy;
       delete st.retrying;
       delete st.stopped;
+      delete st.transport;
     });
   }
 
@@ -389,6 +442,7 @@ export class Machine {
         st.stopped = true;
         delete st.retrying;
         delete st.deploy;
+        delete st.transport;
         if (this.lastError) st.error = this.lastError;
         else delete st.error;
         if (this.lastFailure) st.failure = this.lastFailure;
@@ -496,6 +550,7 @@ export class Machine {
       const wasReady = this.readyAt !== undefined;
       if (this.session && this.session !== dialed.session) this.session.close();
       this.session = null;
+      this.closeDraining();
       if (!signal.aborted && !this.paused && err instanceof SSHTimeoutError) void dialed.session.finish(err);
       else dialed.session.close();
       if (signal.aborted) return;
@@ -534,45 +589,97 @@ export class Machine {
     onReady();
     let drained = this.accept(sess);
     let upgraded = dialed.upgraded ?? never;
-    for (;;) {
-      const why = await Promise.race([
-        sess.done().then(() => 'ended' as const),
-        drained.then(() => 'drain' as const),
-        upgraded.then(() => 'upgrade' as const),
-        new Promise<'aborted'>((r) =>
-          signal.aborted ? r('aborted') : signal.addEventListener('abort', () => r('aborted'), { once: true }),
-        ),
-      ]);
-      if (why === 'aborted') throw signal.reason;
-      if (why === 'ended') throw sess.err ?? new Error('session ended');
-      // Each is taken once: a failed move waits for the next session.
-      if (why === 'drain') drained = never;
-      else upgraded = never;
-      const what = why === 'drain' ? 'its node drains' : 'its new build is in place';
-      let next: Dialed;
-      try {
-        // The machine stays ready meanwhile: no progress to show.
-        next = await this.deps.dial(this.spec(), signal, () => {});
-      } catch (e) {
-        this.deps.logger(`machine ${this.label}: ${what}; connecting again failed: ${errorText(e)}`);
-        continue;
+
+    type Handoff = { session: Session; drained: Promise<void> };
+    const pendingHandoffs: Handoff[] = [];
+    let wakeHandoff: ((h: Handoff) => void) | null = null;
+    const nextHandoff = (): Promise<Handoff> => {
+      const queued = pendingHandoffs.shift();
+      if (queued) return Promise.resolve(queued);
+      return new Promise<Handoff>((r) => {
+        wakeHandoff = r;
+      });
+    };
+    this.handoff = (h) => {
+      if (wakeHandoff) {
+        const w = wakeHandoff;
+        wakeHandoff = null;
+        w(h);
+      } else {
+        pendingHandoffs.push(h);
       }
-      try {
-        await this.hello(next.session, next.platform, signal);
-      } catch (e) {
-        if (!signal.aborted && e instanceof SSHTimeoutError) void next.session.finish(e);
-        else next.session.close();
-        this.deps.logger(`machine ${this.label}: ${what}; the new node did not answer: ${errorText(e)}`);
-        continue;
+    };
+
+    const aborted = new Promise<'aborted'>((r) =>
+      signal.aborted ? r('aborted') : signal.addEventListener('abort', () => r('aborted'), { once: true }),
+    );
+
+    try {
+      for (;;) {
+        let handoff: Handoff | undefined;
+        const why = await Promise.race([
+          nextHandoff().then((h) => {
+            handoff = h;
+            return 'handoff' as const;
+          }),
+          sess.done().then(() => 'ended' as const),
+          drained.then(() => 'drain' as const),
+          upgraded.then(() => 'upgrade' as const),
+          aborted,
+        ]);
+        wakeHandoff = null;
+        if (why === 'aborted') throw signal.reason;
+        if (why === 'handoff') {
+          if (handoff && handoff.session === this.session) {
+            sess = handoff.session;
+            drained = handoff.drained;
+          }
+          continue;
+        }
+        if (why === 'ended') {
+          if (this.session && this.session !== sess) continue;
+          throw sess.err ?? new Error('session ended');
+        }
+        // Each is taken once: a failed move waits for the next session.
+        if (why === 'drain') drained = never;
+        else upgraded = never;
+        const what = why === 'drain' ? 'its node drains' : 'its new build is in place';
+        let next: Dialed;
+        try {
+          // The machine stays ready meanwhile: no progress to show.
+          next = await this.deps.dial(this.spec(), signal, () => {});
+        } catch (e) {
+          this.deps.logger(`machine ${this.label}: ${what}; connecting again failed: ${errorText(e)}`);
+          continue;
+        }
+        const prev = this.session ?? sess;
+        try {
+          await this.hello(next.session, next.platform, signal);
+        } catch (e) {
+          if (!signal.aborted && e instanceof SSHTimeoutError) void next.session.finish(e);
+          else next.session.close();
+          this.deps.logger(`machine ${this.label}: ${what}; the new node did not answer: ${errorText(e)}`);
+          continue;
+        }
+        this.deps.logger(
+          `machine ${this.label}: ${why === 'drain' ? 'moved to the node that took over' : 'moved to the node of its new build'}`,
+        );
+        if (prev !== next.session) {
+          prev.suppressLost();
+          this.scheduleDrain(prev);
+        }
+        if (sess !== prev && sess !== next.session) {
+          sess.suppressLost();
+          this.scheduleDrain(sess);
+        }
+        pendingHandoffs.length = 0;
+        sess = next.session;
+        drained = this.accept(sess);
+        upgraded = next.upgraded ?? never;
       }
-      this.deps.logger(
-        `machine ${this.label}: ${why === 'drain' ? 'moved to the node that took over' : 'moved to the node of its new build'}`,
-      );
-      const old = sess;
-      setTimeout(() => old.close(), this.timing.drainGraceMs).unref?.();
-      sess = next.session;
-      drained = this.accept(sess);
-      upgraded = next.upgraded ?? never;
+    } finally {
+      this.handoff = null;
+      wakeHandoff = null;
     }
   }
 
@@ -597,6 +704,7 @@ export class Machine {
       else delete st.info;
       st.platform = platform || (rep.info ? `${rep.info.os}/${rep.info.arch}` : '');
       if (!st.platform) delete st.platform;
+      st.transport = this.kind === 'local' ? 'local' : sess.transport;
       st.status = 'ready';
       delete st.error;
       delete st.failure;

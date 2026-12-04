@@ -6,6 +6,7 @@
 // stream not ACKed within the open timeout or an unanswered keepalive
 // closes the session. Node APIs only: it runs under Bun and in Electron.
 import { Duplex } from 'node:stream';
+import type { StreamMux } from './mux.ts';
 
 const VERSION = 0;
 const T_DATA = 0;
@@ -304,7 +305,8 @@ export class Stream extends Duplex {
   }
 }
 
-export class Session {
+export class Session implements StreamMux {
+  readonly kind = 'yamux' as const;
   readonly config: Config;
   closed = false;
   private streams = new Map<number, Stream>();
