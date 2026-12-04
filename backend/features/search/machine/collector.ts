@@ -27,6 +27,7 @@ export interface Result {
   matchCount: number;
   truncated?: boolean;
   reason?: string;
+  skippedLongLines?: number;
 }
 
 export class Collector {

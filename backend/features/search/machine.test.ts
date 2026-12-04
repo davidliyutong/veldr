@@ -9,9 +9,9 @@ import { rig, machineOf, type Rig } from '#machine/testing.ts';
 import { searchMachine, type SearchMachineOptions } from './machine.ts';
 import { Collector } from './machine/collector.ts';
 import { MAX_PREVIEW, excerpt } from './machine/excerpt.ts';
-import { Matcher, SKIPPED, rgGlobs, splitGlobs } from './machine/glob.ts';
+import { DEFAULT_IGNORED_DIRS, Matcher, SKIPPED, VCS_DIRS, rgGlobs, splitGlobs } from './machine/glob.ts';
 import { MAX_FILE_SIZE } from './machine/query.ts';
-import { RgParser, bundledRg, lookPath, rgArgs, rgEnviron, rgPlatform } from './machine/rg.ts';
+import { MAX_RG_LINE, RgParser, bundledRg, lookPath, rgArgs, rgEnviron, rgPlatform } from './machine/rg.ts';
 import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, searchProtocol, type SearchParams } from './protocol.ts';
 
 let r: Rig | undefined;
@@ -128,6 +128,58 @@ describe('search', () => {
     expect(summary(res)).toEqual(['ok.txt:1:1', 'sub/top.log:1:1']);
     expect(res.engine).toBe('builtin');
     expect(await codeOf(search({ dir, query: '(', regex: true }))).toBe('bad_regex');
+  });
+
+  async function noIgnoreCases(rg: string) {
+    const rr = await start({ findRg: () => rg });
+    const dir = join(rr.home, 'repo');
+    tree(dir, {
+      '.git/HEAD': 'ref: refs/heads/main\n',
+      '.git/config': 'needle\n',
+      '.gitignore': 'dist/\nignored.log\n',
+      'src/app.ts': 'needle\n',
+      'dist/bundle.js': 'needle\n',
+      'ignored.log': 'needle\n',
+      'node_modules/pkg/index.js': 'needle\n',
+      'excluded/skip.txt': 'needle\n',
+    });
+    // Default (noIgnore omitted or false): .gitignore, node_modules and .git are skipped.
+    const def = await search({ dir, query: 'needle' });
+    expect(summary(def)).toEqual(['excluded/skip.txt:1:1', 'src/app.ts:1:1']);
+    expect(summary(await search({ dir, query: 'needle', noIgnore: false }))).toEqual(['excluded/skip.txt:1:1', 'src/app.ts:1:1']);
+
+    // noIgnore: true searches .gitignore-ignored files and node_modules, while .git stays skipped.
+    const all = await search({ dir, query: 'needle', noIgnore: true });
+    expect(summary(all)).toEqual([
+      'dist/bundle.js:1:1',
+      'excluded/skip.txt:1:1',
+      'ignored.log:1:1',
+      'node_modules/pkg/index.js:1:1',
+      'src/app.ts:1:1',
+    ]);
+    // Explicit user excludes still apply even when noIgnore is true.
+    const filtered = await search({ dir, query: 'needle', noIgnore: true, exclude: 'excluded' });
+    expect(summary(filtered)).toEqual(['dist/bundle.js:1:1', 'ignored.log:1:1', 'node_modules/pkg/index.js:1:1', 'src/app.ts:1:1']);
+  }
+
+  test('noIgnore includes .gitignore and node_modules in the walker while keeping .git skipped', () => noIgnoreCases(''));
+
+  test.skipIf(!rg)('noIgnore includes .gitignore and node_modules in ripgrep while keeping .git skipped', () => noIgnoreCases(rg));
+
+  test.skipIf(!rg)('ripgrep skips huge minified lines safely and reports long_line truncation', async () => {
+    const rr = await start({ findRg: () => rg });
+    const dir = join(rr.home, 'minified');
+    tree(dir, {
+      'src/ok.ts': 'const x = "needle";\n',
+      // Exceeds MAX_RG_LINE (256 KiB) on a single line while staying under RG_MAX_FILE_SIZE (4 MiB).
+      'dist/bundle.min.js': 'a'.repeat(MAX_RG_LINE + 4096) + 'needle' + 'b'.repeat(1024) + '\n',
+    });
+    const res = await search({ dir, query: 'needle', noIgnore: true });
+    expect(res.engine).toBe('rg');
+    expect(summary(res)).toEqual(['src/ok.ts:1:12']);
+    expect(res.truncated).toBe(true);
+    expect(res.reason).toBe('long_line');
+    expect(res.skippedLongLines).toBe(1);
   });
 
   test('the walker’s expressions are RE2’s: no expression or text holds the node; lookaround and backreferences are bad_regex', async () => {
@@ -282,13 +334,43 @@ describe('ripgrep', () => {
     p.push(Buffer.from('x'.repeat(200 << 10) + '\n' + RG_OUTPUT.split('\n')[1] + '\n'));
     p.end();
     expect(c.res.matchCount).toBe(2);
+    expect(p.skippedLongLines).toBe(0);
   });
 
-  test('its arguments: the query after --, no configuration, the globs', () => {
+  test('overlong ripgrep match JSON lines are dropped before JSON.parse and counted', () => {
+    const c = new Collector('rg', 100);
+    const p = new RgParser(c, 8 << 10);
+    const hugeMatch =
+      '{"type":"match","data":{"path":{"text":"./bundle.min.js"},"lines":{"text":"' +
+      'z'.repeat(64 << 10) +
+      'needle"},"line_number":1,"submatches":[{"match":{"text":"needle"},"start":65536,"end":65542}]}}\n';
+    const nextMatch = RG_OUTPUT.split('\n')[1] + '\n';
+    const raw = Buffer.from(hugeMatch + nextMatch);
+    // Feed in small chunks to verify streaming O(1) discard across chunk boundaries.
+    for (let i = 0; i < raw.length; i += 512) p.push(raw.subarray(i, i + 512));
+    p.end();
+    expect(p.seen).toBe(true);
+    expect(p.skippedLongLines).toBe(1);
+    expect(c.res.matchCount).toBe(2);
+    expect(c.res.files.map((f) => f.path)).toEqual(['src/a.go']);
+  });
+
+  test('its arguments: the query after --, no configuration, the globs, and noIgnore', () => {
     const args = rgArgs({ query: '-e', includes: [], excludes: [] });
     expect(args.slice(-3)).toEqual(['--', '-e', '.']);
-    for (const a of ['--no-config', '--fixed-strings', '--ignore-case', '--json']) expect(args).toContain(a);
+    for (const a of ['--no-config', '--fixed-strings', '--ignore-case', '--json', '--max-filesize']) expect(args).toContain(a);
+    expect(args).not.toContain('--no-ignore');
+    for (const d of SKIPPED) expect(args).toContain(`--glob=!${d}`);
     expect(rgEnviron({ A: '1', RIPGREP_CONFIG_PATH: '/x' })).toEqual({ A: '1' });
+
+    const ignoredArgs = rgArgs({ query: '-e', noIgnore: true, includes: [], excludes: ['dist'] });
+    expect(ignoredArgs).toContain('--no-ignore');
+    expect(ignoredArgs).toContain('--no-config');
+    expect(ignoredArgs).toContain('--max-filesize');
+    for (const d of VCS_DIRS) expect(ignoredArgs).toContain(`--glob=!${d}`);
+    for (const d of DEFAULT_IGNORED_DIRS) expect(ignoredArgs).not.toContain(`--glob=!${d}`);
+    expect(ignoredArgs).toContain('--glob=!dist');
+    expect(ignoredArgs.slice(-3)).toEqual(['--', '-e', '.']);
   });
 
   test("the copy of code-server's newest install", async () => {
@@ -343,6 +425,12 @@ describe('patterns', () => {
       '--glob=/a/b/**',
       '--glob=!*.min.js',
       '--glob=!/out',
+    ]);
+    expect(rgGlobs(['src'], ['dist'], true)).toEqual([
+      ...VCS_DIRS.map((d) => `--glob=!${d}`),
+      '--glob=src',
+      '--glob=**/src/**',
+      '--glob=!dist',
     ]);
   });
 });

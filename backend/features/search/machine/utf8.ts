@@ -39,6 +39,11 @@ export function runeStart(b: Uint8Array, i: number): number {
 export function u16(b: Uint8Array, lo = 0, hi = b.length): number {
   let n = 0;
   for (let i = lo; i < hi;) {
+    if (b[i] < 0x80) {
+      n++;
+      i++;
+      continue;
+    }
     const [r, w] = decodeRune(b, i, hi);
     n += r >= 0x10000 ? 2 : 1;
     i += w;

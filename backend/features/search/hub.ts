@@ -1,9 +1,9 @@
 // Project Search's hub side (docs/features/41-project-search.md):
 //
 //   - POST /api/m/:id/p/search/search {dir, query, regex, caseSensitive,
-//     wholeWord, include, exclude, maxResults}: the files below dir of the
-//     machine with their matching lines, the engine that ran and whether
-//     the search stopped early, as the machine's agent answered.
+//     wholeWord, noIgnore, include, exclude, maxResults}: the files below dir
+//     of the machine with their matching lines, the engine that ran and
+//     whether the search stopped early, as the machine's agent answered.
 //
 // A POST for the length of its query and patterns; it only reads, so it is
 // not mutating and a viewer searches too. A search the machine
@@ -14,6 +14,7 @@ import { defineFeature } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type SearchParams } from './protocol.ts';
+import { settings } from './settings.ts';
 
 /** Bounds a search's JSON. */
 export const MAX_BODY = 16 << 10;
@@ -35,6 +36,7 @@ const body = z
     regex: flag,
     caseSensitive: flag,
     wholeWord: flag,
+    noIgnore: flag,
     include: str,
     exclude: str,
     maxResults: z.int().optional(),
@@ -44,6 +46,7 @@ const body = z
     if (b.regex) p.regex = true;
     if (b.caseSensitive) p.caseSensitive = true;
     if (b.wholeWord) p.wholeWord = true;
+    if (b.noIgnore) p.noIgnore = true;
     if (b.include) p.include = b.include;
     if (b.exclude) p.exclude = b.exclude;
     if (b.maxResults) p.maxResults = b.maxResults;
@@ -79,6 +82,7 @@ export async function searchOf(req: Request): Promise<SearchParams> {
 export const searchFeature = (o: SearchOptions = {}) =>
   defineFeature({
     id: 'search',
+    settings,
     setup(ctx) {
       const limit = o.timeoutMs ?? SEARCH_MS;
       ctx.machineApi.post('/search', async (c) => {

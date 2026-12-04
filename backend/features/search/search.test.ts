@@ -50,6 +50,7 @@ test('params', async () => {
     '{"dir":"~","query":"a","maxResults":-1}',
     '{"dir":"~","query":"a","maxResults":5001}',
     '{"dir":"~","query":"a","regex":"yes"}',
+    '{"dir":"~","query":"a","noIgnore":"yes"}',
     `{"dir":"~","query":"${'x'.repeat(MAX_BODY)}"}`,
   ]) {
     expect([body.slice(0, 50), ...(await errorOf(await tc.request('POST', '/api/m/far/p/search/search', { body })))]).toEqual([
@@ -106,24 +107,48 @@ test('through the machine', async () => {
       : { ok: true, plugin: result },
   );
   let res = await tc.request('POST', '/api/m/x/p/search/search', {
-    body: '{"dir":"~/p","query":"ab","regex":false,"caseSensitive":true,"include":"","maxResults":0,"other":1}',
+    body: '{"dir":"~/p","query":"ab","regex":false,"caseSensitive":true,"noIgnore":false,"include":"","maxResults":0,"other":1}',
   });
   expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([200, 'no-store', result]);
+  res = await tc.request('POST', '/api/m/x/p/search/search', {
+    body: '{"dir":"~/p","query":"ab","noIgnore":true}',
+  });
+  expect(res.status).toBe(200);
   res = await tc.request('POST', '/api/m/x/p/search/search', { body: '{"dir":"~","query":"bad(","regex":true,"maxResults":10}' });
   // The engine's words reach the UI as the failure's detail.
   expect([res.status, await res.json()]).toEqual([400, { error: 'bad_regex', message: 'bad_regex: missing )', detail: 'missing )' }]);
   expect(calls).toEqual([
     { dir: '~/p', query: 'ab', caseSensitive: true },
+    { dir: '~/p', query: 'ab', noIgnore: true },
     { dir: '~', query: 'bad(', regex: true, maxResults: 10 },
   ]);
 });
 
 // A node of v0.7 or earlier sends null for a line without ranges in its
-// preview: the page gets an empty list.
+// preview: the page gets an empty list; skippedLongLines passes through.
 test('ranges are a list', () => {
   const match = { line: 1, col: 1, preview: 'x', ranges: null };
-  const r = searchProtocol.actions.search.result.parse({ engine: 'rg', dir: '/', files: [{ path: 'a', matches: [match] }], matchCount: 1 });
+  const r = searchProtocol.actions.search.result.parse({
+    engine: 'rg',
+    dir: '/',
+    files: [{ path: 'a', matches: [match] }],
+    matchCount: 1,
+    truncated: true,
+    reason: 'long_line',
+    skippedLongLines: 2,
+  });
   expect(r.files[0].matches[0].ranges).toEqual([]);
+  expect(r.skippedLongLines).toBe(2);
+  expect(r.reason).toBe('long_line');
+});
+
+test('settings: search.respectIgnoreFiles is UI-owned and defaults to true', () => {
+  const f = searchFeature();
+  const def = f.settings?.settings?.['search.respectIgnoreFiles'];
+  expect(def).toBeDefined();
+  expect(def?.owner).toBe('ui');
+  expect(def?.scope).toBe('app');
+  expect(def?.default).toBe(true);
 });
 
 // A search the machine does not answer in time is a 504; the machine's

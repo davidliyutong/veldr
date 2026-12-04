@@ -12,5 +12,6 @@ export const searchPlugin: PluginDef = {
   title: 'search.title',
   description: 'search.description',
   icon: TextSearch,
+  settings: { section: 'search' },
   panels: [{ id: 'search', title: 'search.title', icon: TextSearch, component: SearchPanel, command: 'view.panel.search' }],
 };

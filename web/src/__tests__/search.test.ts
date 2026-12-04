@@ -24,8 +24,8 @@ import { vscodePlugin } from '../plugins/vscode';
 import { useSettings } from '../settings';
 import { vscodeOn } from './fakeSettings';
 import { SearchPanel, DEBOUNCE_MS } from '../plugins/search/SearchPanel';
-import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
-import { openMatch, paramsFor, runSearch, setSearch, useSearch } from '../plugins/search/state';
+import { joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
+import { openMatch, paramsFor, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../plugins/search/state';
 import type { SearchParams, SearchResult } from '../plugins/search/api';
 
 definePlugins([filesPlugin, searchPlugin, vscodePlugin]);
@@ -73,9 +73,30 @@ describe('model', () => {
     expect(shortDir('/home/uu', '/home/u')).toBe('/home/uu');
   });
 
-  it('sends only the options that are on', () => {
-    setSearch({ query: 'x', regex: false, caseSensitive: true, wholeWord: false, include: ' *.go ', exclude: '' });
+  it('sends only the options that are on and distinguishes noIgnore in paramsKey', () => {
+    setSearch({ query: 'x', regex: false, caseSensitive: true, wholeWord: false, noIgnore: false, include: ' *.go ', exclude: '' });
     expect(paramsFor('/d')).toEqual({ dir: '/d', query: 'x', caseSensitive: true, include: '*.go' });
+    const kOff = paramsKey('a', paramsFor('/d'));
+    expect(paramsKey('a', { dir: '/d', query: 'x', caseSensitive: true, include: '*.go', noIgnore: false })).toBe(kOff);
+
+    setSearch({ noIgnore: true });
+    const pOn = paramsFor('/d');
+    expect(pOn).toEqual({ dir: '/d', query: 'x', caseSensitive: true, noIgnore: true, include: '*.go' });
+    expect(paramsKey('a', pOn)).not.toBe(kOff);
+  });
+
+  it('syncs noIgnore from search.respectIgnoreFiles setting changes', () => {
+    const prev = useSettings.getState().values;
+    try {
+      setSearch({ noIgnore: false });
+      useSettings.setState({ values: { ...prev, [RESPECT_IGNORE_SETTING]: { value: false, source: 'global' } } });
+      expect(useSearch.getState().noIgnore).toBe(true);
+      useSettings.setState({ values: { ...prev, [RESPECT_IGNORE_SETTING]: { value: true, source: 'global' } } });
+      expect(useSearch.getState().noIgnore).toBe(false);
+    } finally {
+      useSettings.setState({ values: prev });
+      setSearch({ noIgnore: false });
+    }
   });
 });
 
@@ -124,6 +145,7 @@ describe('the panel', () => {
       regex: false,
       caseSensitive: false,
       wholeWord: false,
+      noIgnore: false,
       include: '',
       exclude: '',
       scope: undefined,
@@ -166,6 +188,43 @@ describe('the panel', () => {
     const marks = [...host.querySelectorAll('.search-match')][0].querySelectorAll('mark.match');
     expect([...marks].map((m) => m.textContent)).toEqual(['Needle', 'needle']);
     expect(host.querySelector('.search-status')!.textContent).toContain('3');
+    expect(host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg'));
+  });
+
+  it('toggles noIgnore, bypasses cache, re-runs immediately and updates engine status', async () => {
+    setSearch({ query: 'needle' });
+    await act(async () => root.render(createElement(SearchPanel)));
+    await act(async () => settle());
+    expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
+    const btn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('search.noIgnore')}"]`)!;
+    expect(btn).not.toBeNull();
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(btn.classList.contains('on')).toBe(false);
+
+    await act(async () => btn.click());
+    await act(async () => settle());
+    expect(useSearch.getState().noIgnore).toBe(true);
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+    expect(btn.classList.contains('on')).toBe(true);
+    expect(requests.map((r) => r.p)).toEqual([
+      { dir: '/home/u/w1', query: 'needle' },
+      { dir: '/home/u/w1', query: 'needle', noIgnore: true },
+    ]);
+    expect(host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg.noIgnore'));
+  });
+
+  it('shows a warning when overlong lines were skipped', async () => {
+    setSearch({
+      query: 'needle',
+      result: {
+        m: 'a',
+        key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }),
+        data: { ...result, truncated: true, reason: 'long_line', skippedLongLines: 2 },
+      },
+    });
+    await act(async () => root.render(createElement(SearchPanel)));
+    const warnings = [...host.querySelectorAll('.search-warning')].map((el) => el.textContent);
+    expect(warnings).toEqual([t('search.truncated.long_line', { n: 2 })]);
   });
 
   it('cancels the search in flight for a new one, and says why one failed', async () => {

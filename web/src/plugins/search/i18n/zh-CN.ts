@@ -3,6 +3,10 @@
 import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'settings.section.search': '搜索',
+  'settings.search.respectIgnoreFiles': '遵循忽略文件',
+  'settings.search.respectIgnoreFiles.desc':
+    '跳过 .gitignore（以及 .ignore、.rgignore）匹配的文件与 node_modules 等默认忽略目录。在搜索面板中切换按钮会在当前会话中覆盖此设置。',
   'search.title': '搜索',
   'search.description': '像 VS Code 的搜索视图一样，搜索主机上某个文件夹中各文件的内容。',
   'search.noMachine': '未选择主机。',
@@ -10,6 +14,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'search.matchCase': '区分大小写',
   'search.wholeWord': '全字匹配',
   'search.regex': '使用正则表达式',
+  'search.noIgnore': '包含 .gitignore 忽略的文件',
   'search.details': '切换搜索详细信息',
   'search.include': '包含的文件',
   'search.exclude': '排除的文件',
@@ -27,11 +32,17 @@ export const zhCN: Record<keyof typeof en, string> = {
   'search.summary.one': '1 个文件中有 1 个结果',
   'search.noResults': '未找到结果。',
   'search.hint': '输入内容以搜索该文件夹下的文件。.git、node_modules 等文件夹会被跳过。',
+  'search.hint.noIgnore':
+    '输入内容以搜索该文件夹下的所有文件，包括 .gitignore 忽略的文件和 node_modules（.git 等版本控制目录仍会被跳过）。',
   'search.engine.rg': 'ripgrep（遵循 .gitignore）',
+  'search.engine.rg.noIgnore': 'ripgrep（包含被忽略的文件）',
   'search.engine.builtin': '内置搜索（主机上没有 ripgrep）：仅搜索不超过 1 MiB 的文件，遵循顶层 .gitignore',
+  'search.engine.builtin.noIgnore': '内置搜索（主机上没有 ripgrep）：仅搜索不超过 1 MiB 的文件，包含被忽略的文件',
   'search.truncated.max_results': '仅显示前 {n} 个结果；请缩小搜索范围以查看更多。',
   'search.truncated.timeout': '搜索耗时过长已停止，结果不完整。',
   'search.truncated.max_files': '读取的文件过多，搜索已停止，结果不完整。',
+  'search.truncated.long_line': '已跳过 {n} 行过长的匹配（例如压缩后的文件）。',
+  'search.truncated.long_line.one': '已跳过 1 行过长的匹配（例如压缩后的文件）。',
   'search.line': '第 {line} 行',
   'search.error.bad_regex': '正则表达式无效。',
   'search.error.bad_glob': '包含或排除的模式无效。',

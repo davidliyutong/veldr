@@ -11,7 +11,7 @@ import { RE2JS } from 're2js';
 import { Fail } from '#shared/lib/fail.ts';
 import { Collector, type Result } from './collector.ts';
 import type { Span } from './excerpt.ts';
-import { Matcher, SKIPPED } from './glob.ts';
+import { Matcher, SKIPPED, VCS_DIRS } from './glob.ts';
 import { MAX_FILE_SIZE, MAX_FILES, type Query, type Stop } from './query.ts';
 import { decodeMapped } from './utf8.ts';
 
@@ -200,7 +200,7 @@ const byBytes = (a: Dirent, b: Dirent) => Buffer.compare(Buffer.from(a.name), Bu
 export async function walk(q: Query, stop: Stop): Promise<Result> {
   const re = compile(q);
   const include = new Matcher(q.includes);
-  const exclude = new Matcher([...SKIPPED, ...(await gitignore(q.dir)), ...q.excludes]);
+  const exclude = new Matcher(q.noIgnore ? [...VCS_DIRS, ...q.excludes] : [...SKIPPED, ...(await gitignore(q.dir)), ...q.excludes]);
   const c = new Collector('builtin', q.limit);
   const buf = Buffer.alloc(MAX_FILE_SIZE);
   let files = 0;

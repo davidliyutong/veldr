@@ -8,7 +8,19 @@
 // there; the arrows move between rows, ← and → collapse and expand files.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { CaseSensitive, ChevronsDownUp, ChevronsUpDown, Ellipsis, LocateFixed, Regex, RefreshCw, WholeWord, X } from 'lucide-react';
+import {
+  CaseSensitive,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Ellipsis,
+  Eye,
+  EyeOff,
+  LocateFixed,
+  Regex,
+  RefreshCw,
+  WholeWord,
+  X,
+} from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { current } from '../../actions';
@@ -66,14 +78,18 @@ export function SearchPanel() {
     input.current?.select();
   }, []);
 
-  // A search after a pause in typing (or a change of folder or option).
+  const prevText = useRef({ query: s.query, include: s.include, exclude: s.exclude });
+  // A search after a pause in typing (or right away when a folder or option toggles).
   useEffect(() => {
+    const typing = prevText.current.query !== s.query || prevText.current.include !== s.include || prevText.current.exclude !== s.exclude;
+    prevText.current = { query: s.query, include: s.include, exclude: s.exclude };
     if (!m || !dir) return;
-    const timer = setTimeout(() => void runSearch(m, dir), s.query ? DEBOUNCE_MS : 0);
+    const timer = setTimeout(() => void runSearch(m, dir), s.query && typing ? DEBOUNCE_MS : 0);
     return () => clearTimeout(timer);
-  }, [m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.include, s.exclude]);
+  }, [m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.noIgnore, s.include, s.exclude]);
 
   const result = s.result && s.result.m === m ? s.result.data : undefined;
+  const resultNoIgnore = s.result && s.result.m === m ? !!s.result.noIgnore : s.noIgnore;
   const rows = useMemo(() => resultRows(result, s.collapsed), [result, s.collapsed]);
 
   // Keep the cursor's row in view.
@@ -152,7 +168,7 @@ export function SearchPanel() {
 
   const [first, last] = visibleRange(rows.length, ROW_HEIGHT, view.top, view.height || rows.length * ROW_HEIGHT);
 
-  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
+  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex' | 'noIgnore', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
     <button
       className={`icon ${s[key] ? 'on' : ''}`}
       title={t(label)}
@@ -217,6 +233,7 @@ export function SearchPanel() {
         {toggle('caseSensitive', 'search.matchCase', CaseSensitive)}
         {toggle('wholeWord', 'search.wholeWord', WholeWord)}
         {toggle('regex', 'search.regex', Regex)}
+        {toggle('noIgnore', 'search.noIgnore', s.noIgnore ? Eye : EyeOff)}
       </div>
       <div className="search-scope">
         <PathInput
@@ -284,15 +301,37 @@ export function SearchPanel() {
         ) : s.busy && !result ? (
           <div className="muted">{t('search.searching')}</div>
         ) : !s.query ? (
-          <div className="muted">{t('search.hint')}</div>
+          <div className="muted">{t(s.noIgnore ? 'search.hint.noIgnore' : 'search.hint')}</div>
         ) : result ? (
           <>
             <div className="muted">
               {matches ? (matches === 1 ? t('search.summary.one') : t('search.summary', { matches, files })) : t('search.noResults')}
               {s.busy && ` · ${t('search.searching')}`}
             </div>
-            {result.truncated && result.reason && <div className="search-warning">{t(truncatedKey(result.reason), { n: matches })}</div>}
-            <div className="search-engine muted">{t(result.engine === 'rg' ? 'search.engine.rg' : 'search.engine.builtin')}</div>
+            {result.truncated && result.reason && result.reason !== 'long_line' && (
+              <div className="search-warning">{t(truncatedKey(result.reason), { n: matches })}</div>
+            )}
+            {!!result.skippedLongLines && (
+              <div className="search-warning">
+                {t(result.skippedLongLines === 1 ? 'search.truncated.long_line.one' : 'search.truncated.long_line', {
+                  n: result.skippedLongLines,
+                })}
+              </div>
+            )}
+            {result.truncated && result.reason === 'long_line' && !result.skippedLongLines && (
+              <div className="search-warning">{t('search.truncated.long_line.one')}</div>
+            )}
+            <div className="search-engine muted">
+              {t(
+                result.engine === 'rg'
+                  ? resultNoIgnore
+                    ? 'search.engine.rg.noIgnore'
+                    : 'search.engine.rg'
+                  : resultNoIgnore
+                    ? 'search.engine.builtin.noIgnore'
+                    : 'search.engine.builtin',
+              )}
+            </div>
           </>
         ) : null}
       </div>

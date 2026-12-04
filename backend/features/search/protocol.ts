@@ -27,6 +27,10 @@ export const searchParams = z.object({
   regex: z.boolean().optional(),
   caseSensitive: z.boolean().optional(),
   wholeWord: z.boolean().optional(),
+  /** Also search files excluded by ignore files (.gitignore, .ignore,
+   * .rgignore) and default ignored folders such as node_modules. Version
+   * control folders (.git, .hg, ...) remain skipped. */
+  noIgnore: z.boolean().optional(),
   /** Comma-separated glob patterns, as VS Code's files to include and to
    * exclude. */
   include: z.string().optional(),
@@ -57,8 +61,10 @@ export const searchResult = z.looseObject({
   files: z.array(z.looseObject({ path: z.string(), matches: z.array(match) })),
   matchCount: z.number(),
   truncated: z.boolean().optional(),
-  /** Why the search stopped early: max_results, timeout or max_files. */
+  /** Why the search stopped early: max_results, timeout, max_files or long_line. */
   reason: z.string().optional(),
+  /** Match lines skipped because they exceeded MAX_RG_LINE (e.g. minified files). */
+  skippedLongLines: z.int().optional(),
 });
 
 export const searchProtocol = defineProtocol('search', {

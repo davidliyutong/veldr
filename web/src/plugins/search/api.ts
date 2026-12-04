@@ -9,6 +9,9 @@ export interface SearchParams {
   regex?: boolean;
   caseSensitive?: boolean;
   wholeWord?: boolean;
+  /** Also search files excluded by .gitignore / ignore files and
+   * default ignored folders such as node_modules (VCS dirs stay skipped). */
+  noIgnore?: boolean;
   /** Comma-separated glob patterns, as VS Code's files to include and to
    * exclude. */
   include?: string;
@@ -40,8 +43,10 @@ export interface SearchResult {
   files: SearchFile[];
   matchCount: number;
   truncated?: boolean;
-  /** Why the search stopped early: max_results, timeout or max_files. */
+  /** Why the search stopped early: max_results, timeout, max_files or long_line. */
   reason?: string;
+  /** Match lines skipped because they exceeded MAX_RG_LINE (e.g. minified files). */
+  skippedLongLines?: number;
 }
 
 export class SearchError extends ApiError {

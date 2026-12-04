@@ -4,14 +4,20 @@
 // at a time: a new one cancels the one in flight (the machine stops it).
 import { create } from 'zustand';
 import { actions } from '../../actions';
+import { settingValue, useSettings } from '../../settings';
 import { errorText, search, type SearchParams, type SearchResult } from './api';
 import { paramsKey } from './model';
+
+export const RESPECT_IGNORE_SETTING = 'search.respectIgnoreFiles';
+
+const defaultNoIgnore = () => settingValue(RESPECT_IGNORE_SETTING) === false;
 
 export interface SearchState {
   query: string;
   regex: boolean;
   caseSensitive: boolean;
   wholeWord: boolean;
+  noIgnore: boolean;
   include: string;
   exclude: string;
   /** The include and exclude fields are shown. */
@@ -20,7 +26,7 @@ export interface SearchState {
    * searches the folder it follows. */
   scope?: { m: string; dir: string };
   /** The last search's result, of machine m with the key of its params. */
-  result?: { m: string; key: string; data: SearchResult };
+  result?: { m: string; key: string; noIgnore?: boolean; data: SearchResult };
   error?: string;
   /** A search is in flight. */
   busy: boolean;
@@ -35,6 +41,7 @@ export const useSearch = create<SearchState>(() => ({
   regex: false,
   caseSensitive: false,
   wholeWord: false,
+  noIgnore: defaultNoIgnore(),
   include: '',
   exclude: '',
   details: false,
@@ -44,12 +51,19 @@ export const useSearch = create<SearchState>(() => ({
 
 export const setSearch = (patch: Partial<SearchState>) => useSearch.setState(patch);
 
+useSettings.subscribe((st, prev) => {
+  const next = st.values[RESPECT_IGNORE_SETTING]?.value === false;
+  const was = prev.values[RESPECT_IGNORE_SETTING]?.value === false;
+  if (next !== was) setSearch({ noIgnore: next });
+});
+
 /** The params of a search of dir with the panel's query and options. */
 export function paramsFor(dir: string, s: SearchState = useSearch.getState()): SearchParams {
   const p: SearchParams = { dir, query: s.query };
   if (s.regex) p.regex = true;
   if (s.caseSensitive) p.caseSensitive = true;
   if (s.wholeWord) p.wholeWord = true;
+  if (s.noIgnore) p.noIgnore = true;
   if (s.include.trim()) p.include = s.include.trim();
   if (s.exclude.trim()) p.exclude = s.exclude.trim();
   return p;
@@ -79,7 +93,12 @@ export async function runSearch(m: string, dir: string, force = false): Promise<
     const data = await search(m, p, ctl.signal);
     if (inflight?.ctl !== ctl) return;
     const same = useSearch.getState().result?.key === key;
-    setSearch({ result: { m, key, data }, error: undefined, busy: false, ...(same ? {} : { collapsed: {}, cursor: undefined }) });
+    setSearch({
+      result: { m, key, noIgnore: !!p.noIgnore, data },
+      error: undefined,
+      busy: false,
+      ...(same ? {} : { collapsed: {}, cursor: undefined }),
+    });
   } catch (e) {
     if (inflight?.ctl !== ctl || ctl.signal.aborted) return;
     setSearch({ result: undefined, error: errorText(e), busy: false });
