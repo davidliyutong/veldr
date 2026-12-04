@@ -6,7 +6,7 @@
 // nothing to open, download or reveal).
 
 import type { MenuEntry } from '../../contextMenu';
-import { fileMenuEntries } from '../files/ops';
+import { FileExplorerService, serviceRegistry } from '../platform';
 
 export interface FileTargets {
   /** Absolute paths of the machine, the one pointed at first: files, and
@@ -26,7 +26,9 @@ export interface FileTargets {
  * key hints: in the Git panel Enter opens the changes, not the file. */
 export function fileEntries(m: string, o: FileTargets): MenuEntry[] {
   const there = o.paths.filter((p) => !o.gone?.has(p));
-  return fileMenuEntries(m, there, { root: o.root, isDir: (p) => !!o.dirs?.has(p), el: o.el }).map((e) =>
-    e === 'sep' ? e : { ...e, hint: undefined },
-  );
+  const explorer = serviceRegistry.get(FileExplorerService);
+  if (!explorer) return [];
+  return explorer
+    .fileMenuEntries(m, there, { root: o.root, isDir: (p) => !!o.dirs?.has(p), el: o.el })
+    .map((e) => (e === 'sep' ? e : { ...e, hint: undefined }));
 }

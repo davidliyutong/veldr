@@ -8,7 +8,16 @@
 //   - Mailbox tab: session inbox viewer (16 KiB / 500 / 7d)
 //   - Managed Config tab: Git-backed skills/agents/rules/mcp publisher with executable MCP confirmation & node activation,
 //     the repository's and the nodes' folders shown in the system's file manager or the file explorer
-import { useEffect, useMemo, useState, type ComponentProps, type FormEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+  type FormEvent,
+  type ReactNode,
+} from 'react';
 import {
   Bot,
   CircleAlert,
@@ -39,8 +48,7 @@ import type { Layout } from '../../term/layout';
 import { AgentIcon } from '../../components/AgentIcon';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { agentKind } from '../../conversation/kinds';
-import { loadRevealable, revealInExplorer, revealInSystem, useRevealable } from '../files/ops';
-import { FILES_PLUGIN } from '../files/view';
+import { FileExplorerService, useService } from '../platform';
 import { usePluginOn } from '../registry';
 import {
   activateManagedConfig,
@@ -686,37 +694,42 @@ function MailboxTab() {
  * and data directories) are its administrators'. */
 function FolderActions({ node, path, viewOnly }: { node: string; path: string; viewOnly: boolean }) {
   const machine = useStore((s) => s.machines[node]);
-  const revealable = useRevealable((s) => s[node] === true);
-  const explorer = usePluginOn(FILES_PLUGIN);
+  const explorerSvc = useService(FileExplorerService);
+  const revealable = useSyncExternalStore(
+    useCallback((onChange) => explorerSvc?.useRevealable.subscribe(onChange) ?? (() => {}), [explorerSvc]),
+    () => explorerSvc?.useRevealable.getState()[node] === true,
+    () => false,
+  );
+  const explorer = usePluginOn('files');
   const admin = useCanAdmin();
   useEffect(() => {
-    loadRevealable(node);
-  }, [node]);
+    explorerSvc?.loadRevealable(node);
+  }, [explorerSvc, node]);
   const reachable = machine?.kind !== 'local' || admin;
   const system = t(machine?.info?.os === 'darwin' ? 'files.revealInFinder' : 'files.revealInFileManager');
   const inApp = t('files.revealInExplorer');
   return (
     <span className="collab-folder-actions">
-      {revealable && reachable && !viewOnly && (
+      {revealable && reachable && !viewOnly && explorerSvc && (
         <button
           type="button"
           className="icon sm"
           data-reveal="system"
           title={system}
           aria-label={system}
-          onClick={() => void revealInSystem(node, path)}
+          onClick={() => void explorerSvc.revealInSystem(node, path)}
         >
           <FolderOpen />
         </button>
       )}
-      {explorer && reachable && machine?.status === 'ready' && (
+      {explorer && reachable && machine?.status === 'ready' && explorerSvc && (
         <button
           type="button"
           className="icon sm"
           data-reveal="explorer"
           title={inApp}
           aria-label={inApp}
-          onClick={() => revealInExplorer(node, path)}
+          onClick={() => explorerSvc.revealInExplorer(node, path)}
         >
           <FolderTree />
         </button>

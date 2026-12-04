@@ -12,7 +12,7 @@
 //   File" sends ONLY cache misses.
 // - Reviews run in diffReviews.ts, not in the pane's components: they go on
 //   while the pane is not shown and show in any pane of the same diff.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
 import type * as MonacoNs from 'monaco-editor';
@@ -20,8 +20,8 @@ import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
 import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
-import { consumeDiffJump, useGitAiHooks, type GitDiffReviewContext } from '../git/aiHooks';
-import { hasBinaryNul, isDiffSafeText, MAX_DIFF_BYTES } from '../files/quickDiff';
+import { hasBinaryNul, isDiffSafeText, MAX_DIFF_BYTES } from '../../lib/lineDiff';
+import { GitAiHooksService, serviceRegistry, useService, type GitDiffReviewContext } from '../platform';
 import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel, type ReviewItemResult } from './api';
 import { chunkReviewFiles, extractReviewHunks, hunkKey, type ReviewHunk } from './hunks';
 import { useAi } from './state';
@@ -452,7 +452,12 @@ export class ReviewZones {
 export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   const viewOnly = useStore((s) => s.viewOnly);
   const reviewTask = useAi((s) => s.status?.tasks.review);
-  const pendingJump = useGitAiHooks((s) => s.pendingJump);
+  const gitAiHooks = useService(GitAiHooksService);
+  const pendingJump = useSyncExternalStore(
+    useCallback((onChange) => gitAiHooks?.useHooks.subscribe(onChange) ?? (() => {}), [gitAiHooks]),
+    () => gitAiHooks?.useHooks.getState().pendingJump,
+    () => undefined,
+  );
   const key = fileKey(ctx);
   // The diff's reviews (diffReviews.ts): they outlive this component and
   // show in every pane of the diff.
@@ -633,7 +638,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   // Jump to a clicked hunk opened from BatchReview and expand it if cached.
   useEffect(() => {
     if (!ctx.ready || !ctx.editor || hunks.length === 0) return;
-    const jump = consumeDiffJump({
+    const jump = serviceRegistry.get(GitAiHooksService)?.consumeDiffJump({
       machine: ctx.machine,
       repo: ctx.repo,
       path: ctx.path,

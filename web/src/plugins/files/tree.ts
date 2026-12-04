@@ -15,7 +15,7 @@ import { loadPref, savePref } from '../../state/store';
 import { settingValue, useSettings } from '../../settings';
 import { selectAll, selectOnly, selectRange, selectToggle, type NavRow } from '../../components/tree/selection';
 import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
-import { explorerRefreshed } from './decorations';
+import { attachTreeBridge, explorerRefreshed } from './decorations';
 import { followFile, isPushed } from './gone';
 
 /** A directory's listing; error is why the last listing failed (the
@@ -921,3 +921,22 @@ export async function poll() {
   }
   await Promise.all(changed.map(([p, mtime]) => loadDir(p, mtime)));
 }
+
+attachTreeBridge({
+  isExcluded: excluded,
+  getTreeOptions: () => {
+    const st = useTree.getState();
+    return { hidden: st.hidden, exclude: st.exclude };
+  },
+  onTreeOptionsChange: (fn) =>
+    useTree.subscribe((st, prev) => {
+      if (st.hidden !== prev.hidden || st.exclude !== prev.exclude) {
+        fn({ hidden: st.hidden, exclude: st.exclude }, { hidden: prev.hidden, exclude: prev.exclude });
+      }
+    }),
+  listedNames: (m, dir) => {
+    const st = useTree.getState();
+    if (st.m !== m) return [];
+    return (st.dirs[dir]?.entries ?? []).map((e) => e.name);
+  },
+});

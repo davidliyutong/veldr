@@ -30,6 +30,10 @@ export interface ServiceRegistry {
   get<T>(token: ServiceToken<T>): T | undefined;
   /** Pure read of the current implementation without triggering activation. */
   peek<T>(token: ServiceToken<T>): T | undefined;
+  /** Async variant of get(): awaits any in-flight lazy activation hooks
+   * (`onService:<id>`) before returning the active implementation or undefined
+   * when no enabled provider registers it. */
+  resolve<T>(token: ServiceToken<T>): Promise<T | undefined>;
   /** Whether an implementation is currently registered for token. */
   has<T>(token: ServiceToken<T>): boolean;
   /** Subscribes to provider changes for token; returns an unsubscribe fn. */
@@ -54,7 +58,7 @@ interface ProviderEntry {
 
 interface ActivatorEntry {
   fn: ServiceActivator;
-  pending: boolean;
+  pending?: Promise<void>;
 }
 
 /** Creates an isolated ServiceRegistry instance (used for tests and the global
@@ -64,7 +68,7 @@ export function createServiceRegistry(): ServiceRegistry {
   const listeners = new Map<string, Set<(impl: unknown) => void>>();
   const activators = new Map<string, Set<ActivatorEntry>>();
   const activeRequests = new Set<string>();
-  const defaultPending = new Set<string>();
+  const defaultPending = new Map<string, Promise<void>>();
   let defaultActivator: ((serviceId: string) => void | Promise<void>) | undefined;
 
   const notify = (id: string, impl: unknown) => {
@@ -79,47 +83,67 @@ export function createServiceRegistry(): ServiceRegistry {
     }
   };
 
-  const triggerRequest = (id: string) => {
-    if (providers.has(id) || activeRequests.has(id)) return;
+  const triggerRequest = (id: string): Promise<void> | undefined => {
+    if (providers.has(id)) return undefined;
+    const wait: Promise<void>[] = [];
+    if (activeRequests.has(id)) {
+      const existing = activators.get(id);
+      if (existing) for (const e of existing) if (e.pending) wait.push(e.pending);
+      const dp = defaultPending.get(id);
+      if (dp) wait.push(dp);
+      return wait.length ? Promise.all(wait).then(() => undefined) : undefined;
+    }
     activeRequests.add(id);
     try {
       const registered = activators.get(id);
       if (registered && registered.size > 0) {
         for (const entry of [...registered]) {
-          if (providers.has(id) || entry.pending) continue;
+          if (providers.has(id)) break;
+          if (entry.pending) {
+            wait.push(entry.pending);
+            continue;
+          }
           try {
             const res = entry.fn();
             if (res && typeof (res as PromiseLike<void>).then === 'function') {
-              entry.pending = true;
-              Promise.resolve(res)
+              const p = Promise.resolve(res)
                 .catch((err) => console.warn(`ServiceRegistry: activator for ${id} failed`, err))
                 .finally(() => {
-                  entry.pending = false;
+                  if (entry.pending === p) entry.pending = undefined;
                 });
+              entry.pending = p;
+              wait.push(p);
             }
           } catch (err) {
             console.warn(`ServiceRegistry: activator for ${id} threw`, err);
           }
         }
       }
-      if (!providers.has(id) && defaultActivator && !defaultPending.has(id)) {
-        try {
-          const res = defaultActivator(id);
-          if (res && typeof (res as PromiseLike<void>).then === 'function') {
-            defaultPending.add(id);
-            Promise.resolve(res)
-              .catch((err) => console.warn(`ServiceRegistry: default activator for ${id} failed`, err))
-              .finally(() => {
-                defaultPending.delete(id);
-              });
+      if (!providers.has(id) && defaultActivator) {
+        const curDefault = defaultPending.get(id);
+        if (curDefault) {
+          wait.push(curDefault);
+        } else {
+          try {
+            const res = defaultActivator(id);
+            if (res && typeof (res as PromiseLike<void>).then === 'function') {
+              const p = Promise.resolve(res)
+                .catch((err) => console.warn(`ServiceRegistry: default activator for ${id} failed`, err))
+                .finally(() => {
+                  if (defaultPending.get(id) === p) defaultPending.delete(id);
+                });
+              defaultPending.set(id, p);
+              wait.push(p);
+            }
+          } catch (err) {
+            console.warn(`ServiceRegistry: default activator for ${id} threw`, err);
           }
-        } catch (err) {
-          console.warn(`ServiceRegistry: default activator for ${id} threw`, err);
         }
       }
     } finally {
       activeRequests.delete(id);
     }
+    return wait.length ? Promise.all(wait).then(() => undefined) : undefined;
   };
 
   const registry: ServiceRegistry = {
@@ -143,6 +167,13 @@ export function createServiceRegistry(): ServiceRegistry {
     },
 
     peek<T>(token: ServiceToken<T>): T | undefined {
+      return providers.get(token.id)?.impl as T | undefined;
+    },
+
+    async resolve<T>(token: ServiceToken<T>): Promise<T | undefined> {
+      const existing = providers.get(token.id);
+      if (existing) return existing.impl as T;
+      await triggerRequest(token.id);
       return providers.get(token.id)?.impl as T | undefined;
     },
 
@@ -172,7 +203,7 @@ export function createServiceRegistry(): ServiceRegistry {
         set = new Set();
         activators.set(token.id, set);
       }
-      const entry: ActivatorEntry = { fn: activator, pending: false };
+      const entry: ActivatorEntry = { fn: activator };
       set.add(entry);
       return toDisposable(() => {
         const cur = activators.get(token.id);
@@ -211,6 +242,12 @@ export function createServiceRegistry(): ServiceRegistry {
 
 /** Global cross-plugin service registry singleton. */
 export const serviceRegistry: ServiceRegistry = createServiceRegistry();
+
+/** Resolves a service from the global registry, awaiting any lazy
+ * `onService:<id>` activation if not yet registered. */
+export function resolveService<T>(token: ServiceToken<T>, registry: ServiceRegistry = serviceRegistry): Promise<T | undefined> {
+  return registry.resolve(token);
+}
 
 /** React hook consuming a typed service via useSyncExternalStore. Lazily
  * requests `onService:<id>` activation when mounted and unprovided. */

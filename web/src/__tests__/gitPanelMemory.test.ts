@@ -27,10 +27,6 @@ const here = () => {
   const layout = m ? useTerms.getState().machines[m]?.layout : undefined;
   return places?.[`${m}/${layout?.workspaces[layout.selected]?.id}`];
 };
-vi.mock('../plugins/files/FilesPanel', () => ({
-  followedDir: () => (places ? here()?.focused : followed),
-  recentDirectory: () => (places ? here()?.recent : undefined),
-}));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 
@@ -40,11 +36,17 @@ import type { Layout } from '../term/layout';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
 import { useSettings } from '../settings';
+import { FileExplorerService, serviceRegistry, type FileExplorerApi } from '../plugins/platform';
 import { GitPanel } from '../plugins/git/GitPanel';
 import { forgetPanels } from '../plugins/git/memory';
 import { forgetRepos, useGit } from '../plugins/git/state';
 import type { StatusFile } from '../plugins/git/api';
 import { settle } from './fakeTerms';
+
+serviceRegistry.provide(FileExplorerService, {
+  followedDir: () => (places ? here()?.focused : followed),
+  recentDirectory: () => (places ? here()?.recent : undefined),
+} as FileExplorerApi);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

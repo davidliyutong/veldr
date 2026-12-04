@@ -25,7 +25,9 @@ import {
 } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import { current } from '../../actions';
+import { current, paneDirectory } from '../../actions';
+import { recentSpots } from '../../paneHistory';
+import * as L from '../../term/layout';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { panelFindKey, useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
@@ -34,7 +36,7 @@ import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
 import { FileIcon } from '../../fileIcons';
 import { PathInput } from '../../components/PathInput';
-import { followedDir, recentDirectory } from '../files/FilesPanel';
+import { FileExplorerService, serviceRegistry } from '../platform';
 import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
 import { cancelSearch, openMatch, runSearch, setSearch, useSearch } from './state';
 import './search.css';
@@ -46,6 +48,39 @@ export const DEBOUNCE_MS = 300;
 const placeOf = (): string => {
   const m = useStore.getState().machineId;
   return m ? `${m}\u0000${current()?.ws?.id ?? ''}` : '';
+};
+
+const fallbackFollowedDir = (): string | undefined => {
+  const c = current();
+  if (!c) return undefined;
+  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
+  if (!leaf) return c.ws?.cwd || undefined;
+  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
+  return undefined;
+};
+
+const fallbackRecentDirectory = (): string | undefined => {
+  const c = current();
+  if (!c?.ws) return undefined;
+  for (const s of recentSpots()) {
+    if (s.m !== c.m) continue;
+    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
+    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
+      const dir = paneDirectory(c.m, leaf);
+      if (dir) return dir;
+    }
+  }
+  return c.ws.cwd || undefined;
+};
+
+const followedDir = () => {
+  const explorer = serviceRegistry.peek(FileExplorerService);
+  return explorer ? explorer.followedDir() : fallbackFollowedDir();
+};
+
+const recentDirectory = () => {
+  const explorer = serviceRegistry.peek(FileExplorerService);
+  return explorer ? explorer.recentDirectory() : fallbackRecentDirectory();
 };
 
 /** The folder the panel follows: the focused terminal's or VS Code pane's,

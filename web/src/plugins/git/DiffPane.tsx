@@ -37,7 +37,7 @@ import {
   type Monaco,
   type TextModel,
 } from '../monaco';
-import { ConflictError, FilesError, filesApi, errorText as filesError } from '../files/api';
+import { FileExplorerService, resolveService, serviceRegistry } from '../platform';
 import { gitApi, errorText, type Blob, type StatusFile } from './api';
 import { baseName, discard, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
 import { BinaryNote, MediaDiff, binaryKind, type SideSpec, type Sides } from './BinaryDiff';
@@ -432,8 +432,13 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const at = model.getAlternativeVersionId();
       const r = sides.current.right;
       const text = toSave(model.getValue(), r);
+      const explorer = serviceRegistry.get(FileExplorerService) ?? (await resolveService(FileExplorerService));
+      if (!explorer) {
+        useStore.getState().toast(t('git.diff.saveFailed', { error: t('error.plugin_disabled') }), undefined, undefined, 'error');
+        return false;
+      }
       try {
-        const res = await filesApi.write(
+        const res = await explorer.write(
           m,
           join(d.repo, d.path),
           text,
@@ -447,18 +452,18 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         void refresh(m, d.repo, { fresh: true });
         return true;
       } catch (e) {
-        if (e instanceof ConflictError) {
+        if (explorer.isConflictError?.(e)) {
           useStore
             .getState()
             .toast(t('git.diff.conflict', { name: baseName(d.path) }), { label: t('git.diff.reload'), run: () => void show() });
         } else {
           // A write that stopped partway changed the file: saving again
           // overwrites it, whatever it holds now.
-          const again =
-            e instanceof FilesError && e.code === 'partial_write'
-              ? { label: t('files.saveAgain'), run: () => void saveRef.current(true) }
-              : undefined;
-          useStore.getState().toast(t('git.diff.saveFailed', { error: filesError(e) }), again, undefined, 'error');
+          const again = explorer.isPartialWriteError?.(e)
+            ? { label: t('files.saveAgain'), run: () => void saveRef.current(true) }
+            : undefined;
+          const msg = explorer.errorText?.(e) ?? errorText(e);
+          useStore.getState().toast(t('git.diff.saveFailed', { error: msg }), again, undefined, 'error');
         }
         return false;
       }
@@ -616,8 +621,13 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         right,
         savedAt: savedAt.current,
         save: async () => {
+          const explorer = serviceRegistry.get(FileExplorerService) ?? (await resolveService(FileExplorerService));
+          if (!explorer) {
+            useStore.getState().toast(t('git.diff.saveFailed', { error: t('error.plugin_disabled') }), undefined, undefined, 'error');
+            return false;
+          }
           try {
-            await filesApi.write(
+            await explorer.write(
               m,
               join(d.repo, d.path),
               keep ? restoreEols(right.text, modified.getValue()) : modified.getValue(),
@@ -627,7 +637,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
             void refresh(m, d.repo, { fresh: true });
             return true;
           } catch (e) {
-            useStore.getState().toast(t('git.diff.saveFailed', { error: filesError(e) }), undefined, undefined, 'error');
+            const msg = explorer.errorText?.(e) ?? errorText(e);
+            useStore.getState().toast(t('git.diff.saveFailed', { error: msg }), undefined, undefined, 'error');
             return false;
           }
         },
@@ -704,15 +715,19 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       return false;
     };
     if (!r.exists || r.mtime !== undefined) {
-      try {
-        const [entry] = await filesApi.stat(m, [join(d.repo, d.path)]);
-        if (entry && !entry.error) {
-          const unchanged = entry.exists === r.exists && !entry.is_dir && (!r.exists || (entry.size === r.size && entry.mtime === r.mtime));
-          if (unchanged) return true;
-          return await notifyChanged();
+      const explorer = serviceRegistry.get(FileExplorerService) ?? (await resolveService(FileExplorerService));
+      if (explorer) {
+        try {
+          const [entry] = await explorer.stat(m, [join(d.repo, d.path)]);
+          if (entry && !entry.error) {
+            const unchanged =
+              entry.exists === r.exists && !entry.is_dir && (!r.exists || (entry.size === r.size && entry.mtime === r.mtime));
+            if (unchanged) return true;
+            return await notifyChanged();
+          }
+        } catch {
+          // Fall back to gitApi.blob when FileExplorerService.stat is unavailable.
         }
-      } catch {
-        // Fall back to gitApi.blob when filesApi.stat is unavailable.
       }
     }
     let now: Blob;

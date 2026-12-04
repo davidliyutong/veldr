@@ -4,17 +4,16 @@
 // calls refreshDecorations when its answers change.
 
 import { create } from 'zustand';
+import {
+  FileDecorationsService,
+  serviceRegistry,
+  type DecorationProvider,
+  type FileDecoration,
+  type FileDecorationsApi,
+  type FileTreeOptions,
+} from '../platform';
 
-export interface FileDecoration {
-  /** A CSS color for the name (a variable such as var(--working)). */
-  color?: string;
-  /** One or two characters shown at the row's end. */
-  badge?: string;
-  tooltip?: string;
-}
-
-/** Decorations of the entries of directory dir of machine m, by name. */
-export type DecorationProvider = (m: string, dir: string) => Record<string, FileDecoration> | undefined;
+export type { DecorationProvider, FileDecoration };
 
 const providers = new Set<DecorationProvider>();
 
@@ -87,3 +86,44 @@ export function setTreeNote(id: string, text: string | undefined) {
   else delete notes[id];
   useTreeNotes.setState({ notes });
 }
+
+interface TreeBridge {
+  isExcluded(patterns: readonly string[] | undefined, name: string): boolean;
+  getTreeOptions(): FileTreeOptions;
+  onTreeOptionsChange(fn: (next: FileTreeOptions, prev: FileTreeOptions) => void): () => void;
+  listedNames(m: string, dir: string): readonly string[];
+}
+
+let treeBridge: TreeBridge | undefined;
+let offTreeBridge: (() => void) | undefined;
+const treeOptionsListeners = new Set<(next: FileTreeOptions, prev: FileTreeOptions) => void>();
+
+/** Wires files/tree.ts metadata into FileDecorationsService without creating an
+ * import cycle (tree.ts imports decorations.ts). */
+export function attachTreeBridge(bridge: TreeBridge): void {
+  offTreeBridge?.();
+  treeBridge = bridge;
+  offTreeBridge = bridge.onTreeOptionsChange((next, prev) => {
+    for (const fn of [...treeOptionsListeners]) fn(next, prev);
+  });
+}
+
+export const fileDecorationsApi: FileDecorationsApi = {
+  registerProvider: registerFileDecorations,
+  refresh: refreshDecorations,
+  onExplorerRefresh,
+  setTreeNote,
+  useShownDirs,
+  useDecorationVersion,
+  isExcluded: (patterns, name) => treeBridge?.isExcluded(patterns, name) ?? false,
+  getTreeOptions: () => treeBridge?.getTreeOptions() ?? { hidden: false, exclude: [] },
+  onTreeOptionsChange: (fn) => {
+    treeOptionsListeners.add(fn);
+    return () => {
+      treeOptionsListeners.delete(fn);
+    };
+  },
+  listedNames: (m, dir) => treeBridge?.listedNames(m, dir) ?? [],
+};
+
+serviceRegistry.provide(FileDecorationsService, fileDecorationsApi);

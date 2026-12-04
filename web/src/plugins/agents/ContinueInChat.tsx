@@ -20,7 +20,7 @@ import { terms, useTerms } from '../../state/terms';
 import type { TerminalLeaf } from '../../term/layout';
 import { isLive, type TerminalRecord } from '../../term/protocol';
 import type { HeaderActionsComponent } from '../api';
-import { importSession } from '../chat/imports';
+import { ChatImportService, resolveService, serviceRegistry } from '../platform';
 import { usePluginOn } from '../registry';
 import { activeChatTarget, switchActiveCliToChat } from './switchToChat';
 
@@ -38,9 +38,10 @@ export function chatTarget(leaf: TerminalLeaf, record: TerminalRecord | undefine
  * chat that has it already, else a new one in the directory the terminal
  * is in (where the agent ran), in a new tab of the terminal's workspace
  * (importSession). */
-export function continueInChat(m: string, terminal: string, target: { kind: string; session: string }): Promise<string | undefined> {
+export async function continueInChat(m: string, terminal: string, target: { kind: string; session: string }): Promise<string | undefined> {
   const cwd = terms.directory(m, terminal) ?? useStore.getState().machines[m]?.info?.home ?? '';
-  return importSession(m, { ...target, cwd }, terminal);
+  const chatImport = serviceRegistry.get(ChatImportService) ?? (await resolveService(ChatImportService));
+  return chatImport?.importSession(m, { ...target, cwd }, terminal);
 }
 
 export const ContinueInChat: HeaderActionsComponent = ({ m, terminal, leaf }) => {

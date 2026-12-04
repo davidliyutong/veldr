@@ -17,8 +17,10 @@ export const monitorPlugin: PluginDef = {
   title: 'monitor.title',
   description: 'monitor.description',
   icon: Activity,
+  activationEvents: ['onStartupFinished'],
   settings: { section: 'monitor' },
   panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, component: TaskManagerPanel, command: 'view.panel.monitor' }],
-  statusItems: [MachineHoverMonitor, { id: 'monitor', title: 'monitor.title', component: MonitorStatusItem }],
+  overlays: [{ id: 'monitor.hover', component: MachineHoverMonitor }],
+  statusItems: [{ id: 'monitor', title: 'monitor.title', component: MonitorStatusItem }],
   newTabItems: () => [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, run: (m) => void openTaskManagerTab(m) }],
 };

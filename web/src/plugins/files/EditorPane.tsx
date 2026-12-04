@@ -88,7 +88,7 @@ import {
   type MarkdownScrollSync,
 } from '../../markdown/scrollSync';
 import { isMixed, restoreEols, useMixedLineEndings } from '../../eol';
-import { hasSqliteHeader, sniffSqliteFile } from '../databases/sqliteFile';
+import { hasSqliteHeader, sniffSqliteFile } from '../../lib/sqliteSniff';
 import { SqliteNote } from './SqliteNote';
 import './files.css';
 

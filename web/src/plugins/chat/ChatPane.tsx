@@ -5,7 +5,7 @@
 // that keep the chat from going on (deleted, offline, attach failure, failed
 // agent stderr) and the conversation itself.
 import { useProviders } from '../../ai/providers';
-import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { TriangleAlert, WifiOff } from 'lucide-react';
 import { actions } from '../../actions';
 import { paneFindKey } from '../../findTarget';
@@ -18,7 +18,7 @@ import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PluginView } from '../../term/layout';
 import type { PaneViewProps } from '../api';
-import { useRepoBranch, useReposOf } from '../git/state';
+import { GitRepoService, serviceRegistry } from '../platform';
 import { pluginOn, usePluginList } from '../registry';
 import { compactOptionsEnabled, failureText, fullAccessAllowed, minimapEnabled, rememberModel } from './api';
 import { stateLabel, useChatKind } from './ChatHeader';
@@ -29,6 +29,47 @@ import { chatRef } from './view';
 import './chat.css';
 
 export { stateLabel, useChatKind };
+
+/** Consumes GitRepoService reactively without importing the Git plugin,
+ * degrading cleanly to undefined while Git is disabled, suspended, or loading. */
+function useChatGitBranch(m: string | undefined, cwd: string | undefined, enabled: boolean): string | undefined {
+  const git = useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => {
+        const off = serviceRegistry.subscribe(GitRepoService, () => onChange());
+        if (enabled && cwd && !serviceRegistry.has(GitRepoService)) serviceRegistry.request(GitRepoService);
+        return off;
+      },
+      [enabled, cwd],
+    ),
+    () => (enabled ? serviceRegistry.peek(GitRepoService) : undefined),
+    () => undefined,
+  );
+
+  const root = useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => {
+        if (!enabled || !git?.watchReposOf || !m || !cwd) return () => {};
+        return git.watchReposOf(m, cwd, onChange);
+      },
+      [enabled, git, m, cwd],
+    ),
+    () => (enabled && git?.getReposOf && m && cwd ? git.getReposOf(m, cwd).roots?.[0] : undefined),
+    () => undefined,
+  );
+
+  return useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => {
+        if (!enabled || !git?.watchRepoBranch || !m || !root) return () => {};
+        return git.watchRepoBranch(m, root, onChange);
+      },
+      [enabled, git, m, root],
+    ),
+    () => (enabled && git?.getRepoBranch && m && root ? git.getRepoBranch(m, root) : undefined),
+    () => undefined,
+  );
+}
 
 export function ChatPane({ m, pane, view, shown = true }: PaneViewProps) {
   const chat = chatRef(view).chat;
@@ -82,9 +123,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   }, []);
   const gitPluginDef = usePluginList((s) => s.list.find((p) => p.id === 'git'));
   const gitEnabled = useSettings((s) => !!gitPluginDef && pluginOn(gitPluginDef, s.values, s.client));
-  const { roots: gitRoots } = useReposOf(gitEnabled && cwd ? m : undefined, gitEnabled && cwd ? cwd : undefined);
-  const gitRoot = gitRoots?.[0];
-  const branch = useRepoBranch(gitEnabled ? m : undefined, gitRoot);
+  const branch = useChatGitBranch(m, cwd || undefined, gitEnabled);
   const state = live?.state ?? st?.state;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');
   const failed = !gone && live?.link === 'failed' ? live.linkError : undefined;

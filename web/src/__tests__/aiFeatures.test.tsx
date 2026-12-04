@@ -60,7 +60,8 @@ import { t } from '../i18n';
 import { useStore } from '../state/store';
 import { useGitAiHooks } from '../plugins/git/aiHooks';
 import { gitApi } from '../plugins/git/api';
-import * as gitOps from '../plugins/git/ops';
+import '../plugins/git/ops';
+import { GitRepoService, serviceRegistry } from '../plugins/platform';
 import { BatchReviewButton, chunkReviewFiles, loadBatchBlobPair } from '../plugins/ai/BatchReview';
 import { DictationHud } from '../plugins/ai/DictationHud';
 import { useDictation } from '../plugins/ai/dictation';
@@ -725,7 +726,7 @@ describe('BatchReviewButton (commit loadPair, chunking, misses-only, jump)', () 
     vi.spyOn(gitApi, 'blob').mockImplementation(async (_m, _repo, _path, source) =>
       source === 'head' ? { exists: true, text: 'a\nold\nc\n', size: 8 } : { exists: true, text: 'a\nnew\nc\n', size: 8 },
     );
-    const openDiffSpy = vi.spyOn(gitOps, 'openDiff').mockResolvedValue(undefined as never);
+    const openDiffSpy = vi.spyOn(serviceRegistry.get(GitRepoService)!, 'openDiff').mockResolvedValue(undefined as never);
     const runBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       if (!init?.body) return cacheFilesResponse();

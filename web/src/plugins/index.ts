@@ -30,7 +30,7 @@ import { hostCaps } from '../host';
 import { t } from '../i18n';
 import { useStore } from '../state/store';
 import * as L from '../term/layout';
-import { definePlugins, ensurePluginLoaded, setPanelCommand } from './registry';
+import { definePlugins, setPanelCommand } from './registry';
 import { lazyPlugin } from './lazy';
 import { NewTabGroup } from './api';
 import { togglePanel } from '../components/RightBar';
@@ -141,6 +141,7 @@ const filesPlugin = lazyPlugin(
     title: 'files.title',
     description: 'files.description',
     icon: Files,
+    activationEvents: ['onService:files.decorations', 'onService:files.quickDiff', 'onService:files.explorer'],
     settings: { section: 'files' },
     panels: [{ id: 'files', title: 'files.title', icon: Files, command: 'view.panel.files' }],
     paneViews: {
@@ -156,13 +157,7 @@ const filesPlugin = lazyPlugin(
     },
     newTabItems: [{ id: SCRATCH_KIND, title: 'files.scratch.title', icon: StickyNote, group: NewTabGroup.Notes }],
   },
-  // Load git in parallel before files resolves so file-tree decorations,
-  // useShownDirs listeners and editor quick-diff providers are registered
-  // before FilesPanel or EditorPane mounts.
-  async () => {
-    const [filesMod] = await Promise.all([import('./files'), ensurePluginLoaded('git').catch(() => undefined)]);
-    return filesMod.filesPlugin;
-  },
+  () => import('./files').then((m) => m.filesPlugin),
 );
 
 const searchPlugin = lazyPlugin(
@@ -182,6 +177,7 @@ const gitPlugin = lazyPlugin(
     title: 'git.title',
     description: 'git.description',
     icon: GitBranch,
+    activationEvents: ['onService:git.repo', 'onView:files', 'onPane:files.editor'],
     settings: { section: 'git' },
     panels: [{ id: 'git', title: 'git.title', icon: GitBranch, command: 'view.panel.git' }],
     paneViews: {
@@ -210,11 +206,12 @@ const monitorPlugin = lazyPlugin(
     title: 'monitor.title',
     description: 'monitor.description',
     icon: Activity,
+    activationEvents: ['onStartupFinished'],
     settings: { section: 'monitor' },
     panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, command: 'view.panel.monitor' }],
+    overlays: [{ id: 'monitor.hover' }],
     statusWidgets: [{ id: 'monitor', title: 'monitor.title' }],
     newTabItems: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity }],
-    hasBackgroundStatus: true,
   },
   () => import('./monitor').then((m) => m.monitorPlugin),
 );
@@ -242,9 +239,10 @@ const vaultPlugin = lazyPlugin(
     title: 'plugins.vault.title',
     description: 'plugins.vault.description',
     icon: KeyRound,
+    activationEvents: ['onStartupFinished'],
     settings: { section: 'vault', hasExtra: true },
     panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, command: 'view.panel.vault' }],
-    hasBackgroundStatus: true,
+    overlays: [{ id: 'vault.approvals' }, { id: 'vault.dialogs' }],
     onMessage: vaultMessage,
   },
   () => import('./vault').then((m) => m.vaultPlugin),
@@ -256,6 +254,7 @@ const chatPlugin = lazyPlugin(
     title: 'chat.title',
     description: 'chat.description',
     icon: BotMessageSquare,
+    activationEvents: ['onStartupFinished', 'onService:chat.import'],
     settings: { section: 'chat', hasLayout: true, hasExtra: true },
     panels: [{ id: 'chat', title: 'chat.panel.chats', icon: MessagesSquare }],
     paneViews: {
@@ -268,7 +267,6 @@ const chatPlugin = lazyPlugin(
       'chat.new': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
     },
     statusWidgets: [{ id: 'chat.usage', title: 'chat.usage.title' }],
-    hasBackgroundStatus: true,
     hasWorkspaceCreated: true,
     receivesMessages: true,
   },
@@ -281,8 +279,9 @@ const historyPlugin = lazyPlugin(
     title: 'history.title',
     description: 'history.description',
     icon: History,
+    activationEvents: ['onStartupFinished'],
     settings: { section: 'history', hasExtra: true },
-    hasBackgroundStatus: true,
+    overlays: [{ id: 'history.follower' }],
   },
   () => import('./history').then((m) => m.historyPlugin),
 );
@@ -301,12 +300,13 @@ const aiPlugin = lazyPlugin(
     title: 'ai.title',
     description: 'ai.description',
     icon: Sparkles,
+    activationEvents: ['onStartupFinished'],
     settings: { section: 'ai', hasLayout: true, controlKeys: ['ai.translate.defaultLanguage', 'ai.commit.language'] },
+    overlays: [{ id: 'ai.host' }],
     statusWidgets: [{ id: 'ai.translate', title: 'ai.translate.statusWidget' }],
     // Push-to-talk's command (plugins/ai/index.ts): a chord or a key a
     // browser pane forwards runs it, before the plugin loads too.
     commands: { 'ai.pushToTalk': { enabled: dictationAvailable } },
-    hasBackgroundStatus: true,
     receivesMessages: true,
   },
   () => import('./ai').then((m) => m.aiPlugin),
@@ -340,6 +340,7 @@ const databasesPlugin = lazyPlugin(
     title: 'databases.title',
     description: 'databases.description',
     icon: Database,
+    activationEvents: ['onService:databases'],
     settings: { section: 'databases' },
     paneViews: {
       [DATABASES_VIEW]: {
@@ -362,9 +363,10 @@ const collabPlugin = lazyPlugin(
     title: 'plugins.collab.title',
     description: 'plugins.collab.description',
     icon: Handshake,
+    activationEvents: ['onStartupFinished'],
     settings: { section: 'collab' },
     panels: [{ id: COLLAB_PLUGIN, title: 'plugins.collab.title', icon: Handshake, command: COLLAB_PANEL_COMMAND }],
-    hasBackgroundStatus: true,
+    overlays: [{ id: 'collab.overlays' }],
     onMessage: collabMessage,
   },
   () => import('./collab').then((m) => m.collabPlugin),

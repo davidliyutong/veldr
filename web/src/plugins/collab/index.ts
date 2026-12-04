@@ -11,8 +11,9 @@ export const collabPlugin: PluginDef = {
   title: 'plugins.collab.title',
   description: 'plugins.collab.description',
   icon: Handshake,
+  activationEvents: ['onStartupFinished'],
   panels: [{ id: COLLAB_PLUGIN, title: 'plugins.collab.title', icon: Handshake, component: CollabPanel, command: COLLAB_PANEL_COMMAND }],
-  statusItems: [CollabOverlays],
+  overlays: [{ id: 'collab.overlays', component: CollabOverlays }],
   settings: { section: COLLAB_PLUGIN },
   onMessage: collabMessage,
 };

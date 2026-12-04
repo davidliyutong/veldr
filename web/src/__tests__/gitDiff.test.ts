@@ -163,6 +163,7 @@ import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
 import { DiffPane, diffScrollKey, diffScrollStore, diffTitle, followed } from '../plugins/git/DiffPane';
+import '../plugins/files/ops';
 import { refresh, repoKey, useGit } from '../plugins/git/state';
 import type { StatusFile } from '../plugins/git/api';
 import { applySettings, useSettings } from '../settings';

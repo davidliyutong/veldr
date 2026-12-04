@@ -8,9 +8,19 @@ import { t } from '../../i18n';
 import { useSize } from '../../lib/sizes';
 import { Section, TreeRow } from '../../components/tree';
 import { pullFrom, pushTo } from './pickers';
-import { copyText } from '../files/ops';
+import { FileExplorerService, serviceRegistry } from '../platform';
 import { runGit } from './state';
 import type { RepoInfo } from './api';
+
+async function copyRemoteText(text: string) {
+  const explorer = serviceRegistry.get(FileExplorerService);
+  if (explorer) return explorer.copyText(text);
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    useStore.getState().toast(t('files.copyFailed'), undefined, undefined, 'error');
+  }
+}
 
 /** The remotes, each with its URL (without a credential): fetch from one,
  * pull one's branch, push the branch to it; closed by default. */
@@ -48,8 +58,8 @@ export function Remotes({
         run: () => void pushTo(m, root, anchor, only(remote), branch!),
       },
       'sep',
-      { label: t('git.remote.copyUrl'), disabled: !url, run: () => void copyText(url!) },
-      { label: t('git.graph.copyName'), run: () => void copyText(remote) },
+      { label: t('git.remote.copyUrl'), disabled: !url, run: () => void copyRemoteText(url!) },
+      { label: t('git.graph.copyName'), run: () => void copyRemoteText(remote) },
     ];
   };
   return (

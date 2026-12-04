@@ -30,7 +30,7 @@ import { paneHandle } from '../../state/panes';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import { isLive, type TerminalRecord } from '../../term/protocol';
-import { importSession } from '../chat/imports';
+import { ChatImportService, resolveService, serviceRegistry } from '../platform';
 
 const encoder = new TextEncoder();
 
@@ -202,5 +202,6 @@ export async function switchActiveCliToChat(
   }
 
   const cwd = terms.directory(m, terminal) ?? store.machines[m]?.info?.home ?? '';
-  return importSession(m, { ...target, cwd }, terminal);
+  const chatImport = serviceRegistry.get(ChatImportService) ?? (await resolveService(ChatImportService));
+  return chatImport?.importSession(m, { ...target, cwd }, terminal);
 }

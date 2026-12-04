@@ -10,16 +10,22 @@ import { Database, Power } from 'lucide-react';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { setPluginSwitch, usePluginOn } from '../registry';
-import { showSqliteInPane } from '../databases/api';
-import { DATABASES_PLUGIN } from '../databases/view';
+import { DatabasesService, resolveService, serviceRegistry } from '../platform';
+
+const DATABASES_PLUGIN_ID = DatabasesService.id;
 
 export function SqliteNote({ m, pane, path, children }: { m: string; pane: string; path: string; children?: ReactNode }) {
-  const on = usePluginOn(DATABASES_PLUGIN);
+  const on = usePluginOn(DATABASES_PLUGIN_ID);
   const viewOnly = useStore((s) => s.viewOnly);
   const name = path.slice(path.lastIndexOf('/') + 1) || path;
   const turnOn = async () => {
-    const error = await setPluginSwitch(DATABASES_PLUGIN, true);
+    const error = await setPluginSwitch(DATABASES_PLUGIN_ID, true);
     if (error) useStore.getState().toast(error, undefined, undefined, 'error');
+  };
+  const openInViewer = () => {
+    const db = serviceRegistry.get(DatabasesService);
+    if (db) db.showSqliteInPane(m, pane, path);
+    else void resolveService(DatabasesService).then((loaded) => loaded?.showSqliteInPane(m, pane, path));
   };
   return (
     <div className="files-editor-note muted">
@@ -27,7 +33,7 @@ export function SqliteNote({ m, pane, path, children }: { m: string; pane: strin
       {!on && <p>{t('files.sqlite.pluginOff')}</p>}
       <div className="files-editor-actions">
         {on ? (
-          <button className="btn primary" onClick={() => showSqliteInPane(m, pane, path)}>
+          <button className="btn primary" onClick={openInViewer}>
             <Database /> {t('files.openInDatabaseViewer')}
           </button>
         ) : (

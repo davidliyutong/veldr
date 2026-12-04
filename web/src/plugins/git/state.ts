@@ -17,8 +17,9 @@ import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { directoryOf, type TerminalRecord } from '../../term/protocol';
 import { t } from '../../i18n';
-import { refreshDecorations } from '../files/decorations';
+import { FileDecorationsService, serviceRegistry } from '../platform';
 import {
+  attachGitState,
   errorText,
   gitApi,
   GitError,
@@ -30,6 +31,8 @@ import {
   type StatusFile,
   type Watch,
 } from './api';
+
+const refreshDecorations = () => serviceRegistry.peek(FileDecorationsService)?.refresh();
 
 /** How often a shown repository's watch token is read; ACTIVE_POLL_MS
  * while the repository is active. */
@@ -777,3 +780,117 @@ export function forgetRepos() {
   repoOfDir.setState({ dirs: {} });
   for (const fn of forgetListeners) fn();
 }
+
+const EMPTY_REPOS: { roots?: string[]; error?: string } = Object.freeze({});
+
+/** Synchronous snapshot of cached repository roots for (m, dir). */
+export function getReposOf(m: string, dir: string): { roots?: string[]; error?: string } {
+  const k = `${m}\u0000${dir}`;
+  const found = repoOfDir.getState().dirs[k];
+  if (!found) return EMPTY_REPOS;
+  return 'roots' in found ? { roots: found.roots } : { roots: [], error: found.error };
+}
+
+/** Non-hook subscription fetching and watching repositories for (m, dir). */
+export function watchReposOf(m: string, dir: string, onChange: () => void): () => void {
+  const k = `${m}\u0000${dir}`;
+  let gone = false;
+  let ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let unsubVis: (() => void) | undefined;
+
+  const stopRetry = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    unsubVis?.();
+    unsubVis = undefined;
+  };
+
+  const ask = () => {
+    ac.abort();
+    ac = new AbortController();
+    const sig = ac.signal;
+    void limitGitRead(m, () => gitApi.repo(m, dir, sig), sig)
+      .then((info) => {
+        if (gone) return;
+        repoOfDir.setState((s) => ({ dirs: { ...s.dirs, [k]: { roots: rootsOf(info) } } }));
+        patch(m, info.root, () => ({ info }));
+      })
+      .catch((e) => {
+        if (gone || isAbortError(e)) return;
+        repoOfDir.setState((s) => ({ dirs: { ...s.dirs, [k]: noRepo(e) ? { roots: [] } : { error: errorText(e) } } }));
+      });
+  };
+
+  const sync = () => {
+    const found = repoOfDir.getState().dirs[k];
+    if (found && 'roots' in found) {
+      stopRetry();
+      return;
+    }
+    if (!found) {
+      stopRetry();
+      ask();
+      return;
+    }
+    if (unsubVis) return;
+    const arm = () => {
+      if (gone || timer !== undefined || !isPageVisible()) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!gone && isPageVisible()) ask();
+      }, RETRY_MS);
+    };
+    unsubVis = onVisibilityChange((vis) => {
+      if (!vis) {
+        clearTimeout(timer);
+        timer = undefined;
+      } else {
+        arm();
+      }
+    });
+    arm();
+  };
+
+  const offStore = repoOfDir.subscribe((s, prev) => {
+    if (s.dirs[k] !== prev.dirs[k]) {
+      sync();
+      onChange();
+    }
+  });
+  sync();
+  return () => {
+    gone = true;
+    ac.abort();
+    stopRetry();
+    offStore();
+  };
+}
+
+/** Synchronous snapshot of displayed branch name (or 7-char HEAD sha). */
+export function getRepoBranch(m: string, root: string): string | undefined {
+  const r = useGit.getState().repos[repoKey(m, root)];
+  const b = r?.status?.branch ?? r?.info?.branch;
+  if (b) return b;
+  const head = r?.status?.head ?? r?.info?.head;
+  return head ? head.slice(0, 7) : undefined;
+}
+
+/** Non-hook subscription watching a repository's branch name only. */
+export function watchRepoBranch(m: string, root: string, onChange: () => void): () => void {
+  let prev = getRepoBranch(m, root);
+  const offStore = useGit.subscribe(() => {
+    const next = getRepoBranch(m, root);
+    if (next !== prev) {
+      prev = next;
+      onChange();
+    }
+  });
+  const offWatch = watchRepo(m, root);
+  return () => {
+    offWatch();
+    offStore();
+  };
+}
+
+attachGitState({ useRepoBranch, useReposOf, getRepoBranch, watchRepoBranch, getReposOf, watchReposOf });

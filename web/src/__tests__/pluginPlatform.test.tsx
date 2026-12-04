@@ -742,4 +742,52 @@ describe('registry, lazyPlugin, overlays & PluginBoundary integration', () => {
     expect(isPluginSuspended('buggy')).toBe(false);
     expect(domHost.querySelector('.recovered-view')).not.toBeNull();
   });
+
+  it('resolve() awaits concurrent lazy onService activation, returns undefined when disabled, and GitAiHooksService is platform-hosted', async () => {
+    const reg = createServiceRegistry();
+    const host = createPluginHost({ services: reg, isEnabled: (id) => id === 'enabled-svc' });
+    const EnabledTok = createServiceToken<string>('demo.enabled');
+    const DisabledTok = createServiceToken<string>('demo.disabled');
+
+    let loads = 0;
+    host.register({
+      id: 'enabled-svc',
+      activationEvents: ['onService:demo.enabled'],
+      load: async () => {
+        loads++;
+        await Promise.resolve();
+        return {
+          activate(ctx) {
+            ctx.services.provide(EnabledTok, 'ready-value');
+          },
+        };
+      },
+    });
+    host.register({
+      id: 'disabled-svc',
+      activationEvents: ['onService:demo.disabled'],
+      load: async () => ({
+        activate(ctx) {
+          ctx.services.provide(DisabledTok, 'never');
+        },
+      }),
+    });
+
+    // Concurrent resolve() calls coalesce onto a single lazy activation.
+    const [a, b] = await Promise.all([reg.resolve(EnabledTok), reg.resolve(EnabledTok)]);
+    expect(a).toBe('ready-value');
+    expect(b).toBe('ready-value');
+    expect(loads).toBe(1);
+
+    // Disabled or absent service resolves immediately to undefined without hanging.
+    expect(await reg.resolve(DisabledTok)).toBeUndefined();
+    expect(await reg.resolve(createServiceToken<string>('demo.missing'))).toBeUndefined();
+
+    // GitAiHooksService is pre-provided by platform without loading Git.
+    const hooks = serviceRegistry.peek(GitAiHooksService);
+    expect(hooks).toBeDefined();
+    hooks!.requestDiffJump({ machine: 'm', repo: '/r', path: 'a.ts', mode: 'worktree', startLine: 7 });
+    expect(hooks!.consumeDiffJump({ machine: 'm', repo: '/r', path: 'a.ts', mode: 'worktree' })?.startLine).toBe(7);
+    expect(hooks!.consumeDiffJump({ machine: 'm', repo: '/r', path: 'a.ts', mode: 'worktree' })).toBeUndefined();
+  });
 });

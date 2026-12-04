@@ -5,13 +5,16 @@
 import { FilePen, Files, StickyNote } from 'lucide-react';
 import { useEffect } from 'react';
 import { NewTabGroup, type PluginDef } from '../api';
+import { activateByEvent, FileDecorationsService, FileExplorerService, QuickDiffService } from '../platform';
 import type { PluginView } from '../../term/layout';
 import { t } from '../../i18n';
+import { fileDecorationsApi } from './decorations';
 import { FilesPanel } from './FilesPanel';
 import { EditorPane } from './EditorPane';
 import { followFile, useFileGone, watchMessage } from './gone';
-import { openFolder, revealEntries } from './ops';
+import { fileExplorerApi, openFolder, revealEntries } from './ops';
 import { FileProperties } from './PropertiesDialog';
+import { quickDiffApi } from './quickDiff';
 import { ScratchPane } from './ScratchPane';
 import { followScratches, openScratchpad } from './scratch';
 import { baseName, parentOf } from './tree';
@@ -37,6 +40,15 @@ export const filesPlugin: PluginDef = {
   description: 'files.description',
   icon: Files,
   settings: { section: 'files' },
+  activationEvents: ['onService:files.decorations', 'onService:files.quickDiff', 'onService:files.explorer'],
+  activate(ctx) {
+    ctx.services.provide(FileDecorationsService, fileDecorationsApi);
+    ctx.services.provide(QuickDiffService, quickDiffApi);
+    ctx.services.provide(FileExplorerService, fileExplorerApi);
+    // Notify plugins contributing explorer decorations or editor quick-diff
+    // providers (e.g. Git declaring activationEvents: ['onView:files']).
+    void activateByEvent('onView:files');
+  },
   // The previews' titles too, with the editors' checks (gone.ts).
   useFileGone: goneNote,
   // What the previews show, followed as the editors' files are (gone.ts).
@@ -50,8 +62,11 @@ export const filesPlugin: PluginDef = {
   newTabItems: () => [
     { id: SCRATCH_KIND, title: 'files.scratch.title', icon: StickyNote, group: NewTabGroup.Notes, run: (m) => void openScratchpad(m) },
   ],
-  // The Properties dialog (PropertiesDialog.tsx), drawn while it is asked for.
-  statusItems: [ScratchKeeper, FileProperties],
+  // Background scratchpad persistence and the Properties dialog.
+  overlays: [
+    { id: 'files.scratchKeeper', component: ScratchKeeper },
+    { id: 'files.properties', component: FileProperties },
+  ],
   paneViews: {
     [EDITOR_VIEW]: {
       icon: FilePen,

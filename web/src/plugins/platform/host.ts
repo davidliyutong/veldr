@@ -37,6 +37,7 @@ export interface ScopedServiceAccess {
   provide<T>(token: ServiceToken<T>, impl: T): Disposable;
   get<T>(token: ServiceToken<T>): T | undefined;
   peek<T>(token: ServiceToken<T>): T | undefined;
+  resolve<T>(token: ServiceToken<T>): Promise<T | undefined>;
   has<T>(token: ServiceToken<T>): boolean;
   subscribe<T>(token: ServiceToken<T>, fn: (impl: T | undefined) => void): () => void;
   onServiceRequest<T>(token: ServiceToken<T>, activator: ServiceActivator): Disposable;
@@ -313,6 +314,10 @@ export class PluginHost {
       peek: <T>(token: ServiceToken<T>): T | undefined => {
         this.#requireCap(manifest, 'services:consume');
         return reg.peek(token);
+      },
+      resolve: <T>(token: ServiceToken<T>): Promise<T | undefined> => {
+        this.#requireCap(manifest, 'services:consume');
+        return reg.resolve(token);
       },
       has: <T>(token: ServiceToken<T>): boolean => {
         this.#requireCap(manifest, 'services:consume');

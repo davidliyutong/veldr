@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Sparkles, Square, X } from 'lucide-react';
 import { locale, t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
-import type { GitCommitActionProps } from '../git/aiHooks';
+import type { GitCommitActionProps } from '../platform';
 import { aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel } from './api';
 import { useAi } from './state';
 

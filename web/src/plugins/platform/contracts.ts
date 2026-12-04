@@ -4,7 +4,10 @@
 import type { ComponentType } from 'react';
 import type * as MonacoNs from 'monaco-editor';
 import type { MenuEntry } from '../../contextMenu';
+import type { LineChange } from '../../lib/lineDiff';
 import { createServiceToken } from './services';
+
+export type { LineChange };
 
 /** Minimal read-only reactive store interface satisfied by Zustand stores. */
 export interface ReadonlyServiceStore<T> {
@@ -35,6 +38,11 @@ export interface DecorationVersionState {
   v: number;
 }
 
+export interface FileTreeOptions {
+  hidden: boolean;
+  exclude?: readonly string[];
+}
+
 export interface FileDecorationsApi {
   registerProvider(provider: DecorationProvider): () => void;
   refresh(): void;
@@ -44,8 +52,8 @@ export interface FileDecorationsApi {
   useDecorationVersion: ReadonlyServiceStore<DecorationVersionState>;
   isExcluded(patterns: readonly string[] | undefined, name: string): boolean;
   /** Optional explorer tree metadata used by decoration providers. */
-  getTreeOptions?(): { hidden: boolean; exclude?: readonly string[] };
-  onTreeOptionsChange?(fn: () => void): () => void;
+  getTreeOptions?(): FileTreeOptions;
+  onTreeOptionsChange?(fn: (next: FileTreeOptions, prev: FileTreeOptions) => void): () => void;
   listedNames?(m: string, dir: string): readonly string[];
 }
 
@@ -58,8 +66,6 @@ export interface QuickDiffProvider {
   original(m: string, path: string): Promise<string | undefined>;
   openChanges?(m: string, path: string): void;
 }
-
-export type LineChange = { kind: 'added' | 'modified'; start: number; end: number } | { kind: 'deleted'; after: number };
 
 export interface QuickDiffApi {
   registerProvider(provider: QuickDiffProvider): () => void;
@@ -172,6 +178,12 @@ export interface GitDiffStat {
 export interface GitRepoApi {
   useRepoBranch(m: string | undefined, root: string | undefined): string | undefined;
   useReposOf(m: string | undefined, dir: string | undefined): { roots?: string[]; error?: string };
+  /** Non-hook reactive accessors so consumers can subscribe safely via
+   * useSyncExternalStore while Git loads lazily or is disabled/suspended. */
+  getRepoBranch?(m: string, root: string): string | undefined;
+  watchRepoBranch?(m: string, root: string, onChange: () => void): () => void;
+  getReposOf?(m: string, dir: string): { roots?: string[]; error?: string };
+  watchReposOf?(m: string, dir: string, onChange: () => void): () => void;
   openDiff(m: string, view: GitDiffView, from?: string, opts?: { own?: boolean; beside?: boolean }): void | Promise<unknown>;
   readBlob(
     m: string,

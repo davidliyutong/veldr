@@ -9,8 +9,8 @@ import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { confirmUnsaved } from '../../unsaved';
 import { t, type MessageKey } from '../../i18n';
-import { openEditor } from '../files/ops';
-import type { Stash, StatusFile } from './api';
+import { FileExplorerService, serviceRegistry } from '../platform';
+import { attachGitOps, type Stash, type StatusFile } from './api';
 import { badRefName, promptDialog } from './prompt';
 import { runGit } from './state';
 
@@ -68,7 +68,9 @@ export function openGraph(m: string, repo: string) {
 
 /** Opens a file of the working tree in the file explorer's editor. */
 export function openFile(m: string, repo: string, path: string) {
-  return openEditor(m, join(repo, path));
+  const full = join(repo, path);
+  const explorer = serviceRegistry.get(FileExplorerService);
+  return explorer ? explorer.openEditor(m, full) : actions.openEditor(m, full);
 }
 
 /** The diff of a file of the status: of the index (staged) or of the
@@ -242,3 +244,5 @@ export function copy(text: string) {
     () => undefined,
   );
 }
+
+attachGitOps(openDiff);

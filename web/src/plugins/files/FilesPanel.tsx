@@ -67,6 +67,7 @@ import {
   type TreeState,
 } from './tree';
 import {
+  attachFollowedDir,
   copyInto,
   create,
   dirOf,
@@ -146,6 +147,8 @@ export function recentDirectory(): string | undefined {
   }
   return c.ws.cwd || undefined;
 }
+
+attachFollowedDir(followedDir, recentDirectory);
 
 /** The workspace shown (its id), of the machine shown. */
 const shownWorkspace = (): string | undefined => current()?.ws?.id;

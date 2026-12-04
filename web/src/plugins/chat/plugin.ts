@@ -10,7 +10,9 @@ import { openMenu } from '../../contextMenu';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import type { PaneViewProps, PluginDef, PluginSettingsLayoutProps, PluginSettingsProps } from '../api';
+import { ChatImportService } from '../platform';
 import { ChatHeader } from './ChatHeader';
+import { chatImportApi } from './imports';
 import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
 import { chatViewStatus } from './status';
 import { agentsKnown, applyMessage, chatCwd, chatGone, chatTitle, follow, loadAgents, offeredKinds, probeAgents, useChats } from './state';
@@ -53,6 +55,10 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
     title: 'chat.title',
     description: 'chat.description',
     icon: BotMessageSquare,
+    activationEvents: ['onStartupFinished', 'onService:chat.import'],
+    activate(ctx) {
+      ctx.services.provide(ChatImportService, chatImportApi);
+    },
     settings: { section: 'chat', ...(ui.ChatSettingsLayout ? { layout: ui.ChatSettingsLayout } : {}), extra: ui.ChatSettingsExtra },
     panels: [{ id: CHAT_PLUGIN, title: 'chat.panel.chats', icon: MessagesSquare, component: ui.ChatsPanel }],
     paneViews: {

@@ -57,15 +57,14 @@ import {
 import { FileIcon } from '../../fileIcons';
 import { Picker } from '../../components/Picker';
 import { confirmSync, fetchFrom, pickBranch, pullFrom, pushTo, repoItems } from './pickers';
-import { followedDir, recentDirectory } from '../files/FilesPanel';
-import { current, paneDirectory } from '../../actions';
+import { actions, current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import * as L from '../../term/layout';
+import { FileExplorerService, serviceRegistry } from '../platform';
 import { gitApi, type StatusFile, type WorktreeInfo } from './api';
 import { folderOf, leafName, letterColor, letterMark } from './shared';
 import { baseName, createBranch, discard, join, openGraph, openStatusDiff, short, stashPush } from './ops';
 import { fileEntries } from './fileMenu';
-import { openFiles as openEditors } from '../files/ops';
 import { History } from './History';
 import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, type RepoState } from './state';
 import { lastShown, panelMemory, pickedRepo, useKept } from './memory';
@@ -221,11 +220,35 @@ function gitPaneDir(m: string, leaf: L.Leaf): string | undefined {
   return undefined;
 }
 
+function fallbackFollowedDir(): string | undefined {
+  const c = current();
+  if (!c) return undefined;
+  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
+  if (!leaf) return c.ws?.cwd || undefined;
+  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
+  return undefined;
+}
+
+function fallbackRecentDirectory(): string | undefined {
+  const c = current();
+  if (!c?.ws) return undefined;
+  for (const s of recentSpots()) {
+    if (s.m !== c.m) continue;
+    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
+    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
+      const dir = paneDirectory(c.m, leaf);
+      if (dir) return dir;
+    }
+  }
+  return c.ws.cwd || undefined;
+}
+
 /** Focused directory for Git tracking: terminals and VS Code panes (from
- * FilesPanel's followedDir), plus file editors, previews, and Git
- * diff/graph panes. */
+ * FileExplorerService.followedDir when present), plus file editors, previews,
+ * and Git diff/graph panes. */
 export function gitFollowedDir(): string | undefined {
-  const dir = followedDir();
+  const explorer = serviceRegistry.peek(FileExplorerService);
+  const dir = explorer ? explorer.followedDir() : fallbackFollowedDir();
   if (dir) return dir;
   const c = current();
   if (!c?.tab || !c.focused) return undefined;
@@ -247,7 +270,8 @@ export function gitRecentDir(): string | undefined {
       }
     }
   }
-  return recentDirectory();
+  const explorer = serviceRegistry.peek(FileExplorerService);
+  return explorer ? explorer.recentDirectory() : fallbackRecentDirectory();
 }
 
 export function GitPanel() {
@@ -731,11 +755,15 @@ function RepoView({
     if (back) list.current?.focus();
   };
   /** Opens files in the explorer's editors (deleted ones have none). */
-  const openFiles = (files: GroupedFile[]) =>
-    void openEditors(
-      m,
-      files.filter((g) => g.letter !== 'D').map((g) => join(root, g.file.path)),
-    );
+  const openFiles = (files: GroupedFile[]) => {
+    const paths = files.filter((g) => g.letter !== 'D').map((g) => join(root, g.file.path));
+    const explorer = serviceRegistry.get(FileExplorerService);
+    if (explorer) {
+      void explorer.openFiles(m, paths);
+      return;
+    }
+    void paths.reduce((p, path) => p.then(() => actions.openEditor(m, path)), Promise.resolve<unknown>(undefined));
+  };
 
   const toggleDir = (id: string, expand?: boolean) =>
     setCollapsed((c) => {

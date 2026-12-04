@@ -9,7 +9,7 @@
 // as before.
 
 import { create } from 'zustand';
-import { refreshDecorations } from '../files/decorations';
+import { FileDecorationsService, serviceRegistry } from '../platform';
 import { gitApi, isAbortError, limitGitRead, unknownAction, type Summary } from './api';
 import { onForgetRepos, repoKey, watching } from './state';
 
@@ -156,7 +156,7 @@ function keep(m: string, got: readonly Summary[]) {
   const keys = Object.keys(repos);
   for (const k of keys.slice(0, Math.max(0, keys.length - MAX_KEPT))) delete repos[k];
   useSummaries.setState({ repos });
-  if (got.length) refreshDecorations();
+  if (got.length) serviceRegistry.peek(FileDecorationsService)?.refresh();
 }
 
 /** How a summary shows in the explorer, as a folder with these changes

@@ -2,6 +2,7 @@
 // GETs with their parameters in the query, changes POSTs with a JSON body.
 // The types are those of the machine side (backend/features/git/protocol.ts).
 import { answer, ApiError, failureOf, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
+import { GitRepoService, serviceRegistry, type GitDiffView, type GitRepoApi } from '../platform';
 
 /** A nested repository's own .git directory, a linked worktree, or a
  * submodule in its parent's .git/modules. */
@@ -351,3 +352,42 @@ export const gitApi = {
   /** A change (Params of backend/features/git/protocol.ts). */
   run: (m: string, repo: string, action: string, params: Record<string, unknown> = {}) => post(m, action, { ...params, repo }),
 };
+
+interface GitStateBridge {
+  useRepoBranch: GitRepoApi['useRepoBranch'];
+  useReposOf: GitRepoApi['useReposOf'];
+  getRepoBranch: NonNullable<GitRepoApi['getRepoBranch']>;
+  watchRepoBranch: NonNullable<GitRepoApi['watchRepoBranch']>;
+  getReposOf: NonNullable<GitRepoApi['getReposOf']>;
+  watchReposOf: NonNullable<GitRepoApi['watchReposOf']>;
+}
+
+let gitStateBridge: GitStateBridge | undefined;
+let openDiffHook:
+  ((m: string, view: GitDiffView, from?: string, opts?: { own?: boolean; beside?: boolean }) => void | Promise<unknown>) | undefined;
+
+/** Wires git/state.ts hooks into GitRepoService without an import cycle. */
+export function attachGitState(bridge: GitStateBridge): void {
+  gitStateBridge = bridge;
+}
+
+/** Wires git/ops.ts openDiff into GitRepoService without an import cycle. */
+export function attachGitOps(openDiff: GitRepoApi['openDiff']): void {
+  openDiffHook = openDiff;
+}
+
+const EMPTY_REPOS_RESULT: { roots?: string[]; error?: string } = Object.freeze({});
+
+export const gitRepoApi: GitRepoApi = {
+  useRepoBranch: (m, root) => (gitStateBridge ? gitStateBridge.useRepoBranch(m, root) : undefined),
+  useReposOf: (m, dir) => (gitStateBridge ? gitStateBridge.useReposOf(m, dir) : EMPTY_REPOS_RESULT),
+  getRepoBranch: (m, root) => gitStateBridge?.getRepoBranch(m, root),
+  watchRepoBranch: (m, root, onChange) => gitStateBridge?.watchRepoBranch(m, root, onChange) ?? (() => {}),
+  getReposOf: (m, dir) => gitStateBridge?.getReposOf(m, dir) ?? EMPTY_REPOS_RESULT,
+  watchReposOf: (m, dir, onChange) => gitStateBridge?.watchReposOf(m, dir, onChange) ?? (() => {}),
+  openDiff: (m, view, from, opts) => openDiffHook?.(m, view, from, opts),
+  readBlob: (...args) => gitApi.blob(...args),
+  diffStat: (...args) => gitApi.diffStat(...args),
+};
+
+serviceRegistry.provide(GitRepoService, gitRepoApi);

@@ -18,12 +18,14 @@ export const aiPlugin: PluginDef = {
   title: 'ai.title',
   description: 'ai.description',
   icon: Sparkles,
+  activationEvents: ['onStartupFinished'],
   settings: {
     section: 'ai',
     layout: AiSettingsPage,
     controls: { 'ai.translate.defaultLanguage': DefaultLanguageControl, 'ai.commit.language': DefaultLanguageControl },
   },
-  statusItems: [AiHostBridge, { id: 'ai.translate', title: 'ai.translate.statusWidget', component: TranslateLanguageItem }],
+  overlays: [{ id: 'ai.host', component: AiHostBridge }],
+  statusItems: [{ id: 'ai.translate', title: 'ai.translate.statusWidget', component: TranslateLanguageItem }],
   headerActions: [TerminalSpeechButton],
   commands: {
     // Its keys are held or tapped (pushToTalk.ts); a chord of several

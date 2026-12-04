@@ -18,8 +18,12 @@ export const vaultPlugin: PluginDef = {
   title: 'plugins.vault.title',
   description: 'plugins.vault.description',
   icon: KeyRound,
+  activationEvents: ['onStartupFinished'],
   panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, component: VaultPanel, command: 'view.panel.vault' }],
-  statusItems: [VaultApprovals, VaultDialogs],
+  overlays: [
+    { id: 'vault.approvals', component: VaultApprovals },
+    { id: 'vault.dialogs', component: VaultDialogs },
+  ],
   settings: { section: 'vault', extra: VaultSettingsExtra },
   onMessage: vaultMessage,
 };

@@ -282,6 +282,7 @@ import { docViewState } from '../lib/docViewState';
 import { dropEdit } from '../unsaved';
 import { useDownloads } from '../download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
+import '../plugins/databases/api';
 import { useGoneFiles, watchMessage } from '../plugins/files/gone';
 import { useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';

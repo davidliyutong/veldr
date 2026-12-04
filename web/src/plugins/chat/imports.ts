@@ -21,6 +21,7 @@ import { chatAdapter } from '../../conversation/kinds';
 import { t } from '../../i18n';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
+import { ChatImportService, serviceRegistry, type ChatImportApi } from '../platform';
 import { ChatFailure, chatApi, isChatProviderEnabled, reasonText } from './api';
 import { chatWorkspaceFor, openChat, reportChatVault } from './ops';
 import type { ChatState, Session } from './protocol';
@@ -195,3 +196,9 @@ export async function importSession(m: string, target: ImportTarget, from?: stri
     importing.delete(key);
   }
 }
+
+export const chatImportApi: ChatImportApi = {
+  importSession,
+};
+
+serviceRegistry.provide(ChatImportService, chatImportApi);

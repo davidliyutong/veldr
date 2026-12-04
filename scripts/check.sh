@@ -44,6 +44,9 @@
 #      mobile/wrangler.toml, site/wrangler.jsonc) contain no non-commented
 #      account_id, no non-placeholder database_id, and no custom-domain
 #      routes, and no wrangler.local.* files are tracked in git
+#  19. web plugin import boundaries (backend/scripts/plugin-boundaries.ts):
+#      no plugin under web/src/plugins/<id>/ imports from another plugin's
+#      directory, and web/src/plugins/platform/ imports no plugin directory
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -292,6 +295,9 @@ if [[ -d "$hl_dir" ]]; then
     done <<< "$specs"
   done
 fi
+
+echo "==> web plugin import boundaries"
+bun backend/scripts/plugin-boundaries.ts --check || fail=1
 
 echo "==> shared test vectors"
 # The web UI's tests, or the desktop shell's for vectors the hub shares

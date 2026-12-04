@@ -91,7 +91,12 @@ export function definePlugins(list: PluginDef[]) {
   for (const old of prev) {
     if (!seen.has(old.id)) pluginHost.unregister(old.id);
   }
-  for (const p of list) registerInHost(p);
+  for (const p of list) {
+    registerInHost(p);
+    if (p.activate && lazyStubs.get(p.id) !== p && pluginHost.getState(p.id) === 'registered' && pluginOn(p)) {
+      void pluginHost.activate(p.id);
+    }
+  }
   usePluginList.setState({ list });
 }
 
@@ -140,8 +145,11 @@ useSettings.subscribe((st, prev) => {
   if (st.values === prev.values) return;
   for (const p of plugins) {
     const state = pluginHost.getState(p.id);
-    if ((state === 'active' || state === 'activating') && !pluginSwitchOn(p, st.values)) {
+    const enabled = pluginSwitchOn(p, st.values);
+    if ((state === 'active' || state === 'activating') && !enabled) {
       pluginHost.deactivate(p.id);
+    } else if (state === 'deactivated' && enabled && p.activate && lazyStubs.get(p.id) !== p && !isPluginSuspended(p.id)) {
+      void pluginHost.activate(p.id);
     }
   }
 });

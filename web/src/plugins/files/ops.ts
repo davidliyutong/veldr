@@ -21,15 +21,16 @@ import { withView } from '../../state/panes';
 import { useStore, type ToastKind } from '../../state/store';
 import { useTransfers } from '../../transfers';
 import type { MenuEntry } from '../../contextMenu';
-import { errorText, filesApi, type Result } from './api';
+import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
 import { recheckGone } from './gone';
 import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
 import { isPluginOn } from '../registry';
-import { openDatabaseTab } from '../databases/api';
-import { hasSqliteExtension } from '../databases/sqliteFile';
-import { DATABASES_PLUGIN } from '../databases/view';
+import { hasSqliteExtension } from '../../lib/sqliteSniff';
+import { DatabasesService, FileExplorerService, resolveService, serviceRegistry, type FileExplorerApi } from '../platform';
+import { paneDirectory } from '../../actions';
+import { recentSpots } from '../../paneHistory';
 import { settingValue } from '../../settings';
 import {
   chooseFiles,
@@ -471,8 +472,15 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
     });
   }
   if (one && files.length) out.push({ label: t('files.quickLook'), hint: keyLabel('space'), run: () => void quickLook(m, one, o.el) });
-  if (one && !isDir(one) && isPluginOn(DATABASES_PLUGIN) && hasSqliteExtension(one)) {
-    out.push({ label: t('files.openInDatabaseViewer'), run: () => void openDatabaseTab(m, { path: one }) });
+  if (one && !isDir(one) && isPluginOn(DatabasesService.id) && hasSqliteExtension(one)) {
+    out.push({
+      label: t('files.openInDatabaseViewer'),
+      run: () => {
+        const db = serviceRegistry.get(DatabasesService);
+        if (db) void db.openDatabaseTab(m, { path: one });
+        else void resolveService(DatabasesService).then((loaded) => loaded?.openDatabaseTab(m, { path: one }));
+      },
+    });
   }
   if (one && isPluginOn('vscode'))
     out.push({ label: t('files.openInCode'), run: () => void (isDir(one) ? actions.openCode(m, one) : actions.openInCode(m, one)) });
@@ -612,3 +620,57 @@ export function panelMenu(m: string, isDir: (p: string) => boolean): MenuEntry[]
   out.push('sep', ...transferEntries());
   return out;
 }
+
+const defaultFollowedDir = (): string | undefined => {
+  const c = current();
+  if (!c) return undefined;
+  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
+  if (!leaf) return c.ws?.cwd || undefined;
+  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
+  return undefined;
+};
+
+const defaultRecentDirectory = (): string | undefined => {
+  const c = current();
+  if (!c?.ws) return undefined;
+  for (const s of recentSpots()) {
+    if (s.m !== c.m) continue;
+    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
+    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
+      const dir = paneDirectory(c.m, leaf);
+      if (dir) return dir;
+    }
+  }
+  return c.ws.cwd || undefined;
+};
+
+let followedDirHook: () => string | undefined = defaultFollowedDir;
+let recentDirectoryHook: () => string | undefined = defaultRecentDirectory;
+
+/** Wires FilesPanel's directory accessors into FileExplorerService without an
+ * import cycle (FilesPanel imports ops.ts). */
+export function attachFollowedDir(followed: () => string | undefined, recent: () => string | undefined): void {
+  followedDirHook = followed;
+  recentDirectoryHook = recent;
+}
+
+export const fileExplorerApi: FileExplorerApi = {
+  openEditor,
+  openFiles,
+  reveal,
+  revealInExplorer,
+  revealInSystem,
+  loadRevealable,
+  useRevealable,
+  fileMenuEntries,
+  followedDir: () => followedDirHook(),
+  recentDirectory: () => recentDirectoryHook(),
+  copyText,
+  stat: (m, paths) => filesApi.stat(m, paths),
+  write: (m, path, text, expect) => filesApi.write(m, path, text, expect),
+  errorText,
+  isConflictError: (err): err is ConflictError => err instanceof ConflictError,
+  isPartialWriteError: (err) => err instanceof FilesError && err.code === 'partial_write',
+};
+
+serviceRegistry.provide(FileExplorerService, fileExplorerApi);

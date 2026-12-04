@@ -20,7 +20,7 @@ import { registerSelectionAction, type SelectionAction, type SelectionContext, t
 import { registerConversationAiHooks, useConversationAiHooks } from '../../conversation/aiHooks';
 import { useTerminalAiHooks } from '../../term/aiHooks';
 import { useProviders } from '../../ai/providers';
-import { registerGitAiHooks } from '../git/aiHooks';
+import { GitAiHooksService, serviceRegistry } from '../platform';
 import { registerMonacoEditorHook } from '../monacoHooks';
 import { addEditorMenuItems, editorSelection } from '../monacoMenu';
 import { sliceUtf8Head, sliceUtf8Tail } from './api';
@@ -190,7 +190,7 @@ export function AiHostBridge() {
     // selection that is not only white space.
     const offSelection = [registerSelectionAction(EXPLAIN), registerSelectionAction(TRANSLATE)];
 
-    const offGit = registerGitAiHooks({
+    const offGit = serviceRegistry.get(GitAiHooksService)?.register({
       commitAction: CommitButton,
       diffToolbarAction: DiffToolbarReview,
       diffOverlay: DiffHunkOverlay,
@@ -251,7 +251,7 @@ export function AiHostBridge() {
       offMonaco();
       for (const off of offSelection) off();
       inlineMgr.dispose();
-      offGit();
+      offGit?.();
       // Reviews of diffs that went on while their panes were away end with the plugin.
       resetDiffReviews();
       offConv();

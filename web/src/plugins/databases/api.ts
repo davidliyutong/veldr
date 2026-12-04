@@ -12,8 +12,10 @@
 import { actions } from '../../actions';
 import { t } from '../../i18n';
 import { answer, ApiError, failureCode, jsonInit, makeErrorText, request, type AnswerBody } from '../../lib/api';
+import { hasSqliteExtension, hasSqliteHeader, sniffSqliteFile } from '../../lib/sqliteSniff';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { DatabasesService, serviceRegistry, type DatabasesApi } from '../platform';
 import { connectionViewFields, sqlitePathOf, sqliteViewFields } from './view';
 
 /** The engines of the databases the viewer shows. */
@@ -304,6 +306,16 @@ export async function openDatabaseTab(m: string, opts: { connId?: string; path?:
 export function showSqliteInPane(m: string, pane: string, path: string): void {
   terms.mutate(m, (l) => L.setViewKind(l, pane, sqliteViewFields(path)));
 }
+
+export const databasesServiceApi: DatabasesApi = {
+  openDatabaseTab,
+  showSqliteInPane,
+  hasSqliteExtension,
+  hasSqliteHeader,
+  sniffSqliteFile,
+};
+
+serviceRegistry.provide(DatabasesService, databasesServiceApi);
 
 /** The tag of binary data as the hub sends it: {$type: 'bytes', base64}. */
 const BYTES_TAG = 'bytes';

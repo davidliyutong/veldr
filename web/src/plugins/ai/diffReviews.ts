@@ -15,7 +15,7 @@
 // reviews), which a pane reads again when it shows.
 
 import { create } from 'zustand';
-import type { GitDiffReviewContext } from '../git/aiHooks';
+import type { GitDiffReviewContext } from '../platform';
 import { aiApi, aiErrorText, type ReviewItemResult } from './api';
 import { chunkReviewFiles, hunkKey, type ReviewHunk } from './hunks';
 

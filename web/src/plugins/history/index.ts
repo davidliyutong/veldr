@@ -13,7 +13,8 @@ export const historyPlugin: PluginDef = {
   title: 'history.title',
   description: 'history.description',
   icon: History,
+  activationEvents: ['onStartupFinished'],
   settings: { section: 'history', extra: HistorySettingsExtra },
   // Draws nothing: it follows the snapshots while the plugin is on.
-  statusItems: [HistoryFollower],
+  overlays: [{ id: 'history.follower', component: HistoryFollower }],
 };

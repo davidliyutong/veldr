@@ -11,7 +11,7 @@
 // (and the hub's cached explanation, tasks/review.ts); the same change in
 // another file gets another hunkId (the hub keys its cache by path too).
 // Identical hunks of one file are told apart by `~2`, `~3`… in their order.
-import { matchLines } from '../files/quickDiff';
+import { matchLines } from '../../lib/lineDiff';
 import { sliceUtf8Head, sliceUtf8Tail, type ReviewFileInput } from './api';
 
 export const MAX_REVIEW_HUNK_BYTES = 16 << 10;

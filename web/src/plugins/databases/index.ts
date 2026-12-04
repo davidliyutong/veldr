@@ -4,7 +4,8 @@
 import { Database } from 'lucide-react';
 import { actions } from '../../actions';
 import type { PluginDef } from '../api';
-import { openDatabaseTab } from './api';
+import { DatabasesService } from '../platform';
+import { databasesServiceApi, openDatabaseTab } from './api';
 import { DatabasePane } from './DatabasePane';
 import { DATABASES_OPEN_COMMAND, DATABASES_PLUGIN, DATABASES_VIEW, databaseViewTitle, sqlitePathOf } from './view';
 
@@ -14,6 +15,10 @@ export const databasesPlugin: PluginDef = {
   description: 'databases.description',
   icon: Database,
   settings: { section: DATABASES_PLUGIN },
+  activationEvents: ['onService:databases'],
+  activate(ctx) {
+    ctx.services.provide(DatabasesService, databasesServiceApi);
+  },
   paneViews: {
     [DATABASES_VIEW]: {
       icon: Database,

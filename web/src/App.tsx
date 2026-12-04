@@ -42,7 +42,17 @@ import { bridgeDownload, downloadEvent, resyncDownloads } from './download';
 import { noteFocusedTerminal, sendTarget } from './lib/bridge';
 import { windowFocused } from './codeFrames';
 import { isStatusWidget, type StatusWidgetDef } from './plugins/api';
-import { describedView, describeView, pluginMessage, useActivePlugins, usePanels, usePluginOn, useViewsOf } from './plugins/registry';
+import { activateByEvent } from './plugins/platform';
+import {
+  describedView,
+  describeView,
+  pluginMessage,
+  PluginOverlays,
+  useActivePlugins,
+  usePanels,
+  usePluginOn,
+  useViewsOf,
+} from './plugins/registry';
 import { RightBar } from './components/RightBar';
 import { PanelSwitcher } from './components/PanelSwitcher';
 import { PluginBoundary } from './components/PluginBoundary';
@@ -236,6 +246,7 @@ export function App() {
     const offFolders = takeOpenedFolders();
     const offWindows = initMainWindowSync({ onDock: (dm, dpane) => actions.focusPane(dm, dpane) });
     const offSwipe = followSwipe();
+    void activateByEvent('onStartupFinished');
     // Scratchpads' texts kept by an earlier page are asked about when their
     // panes close and go with them, before the file explorer's plugin loads
     // (plugins/files/scratch.ts).
@@ -298,6 +309,7 @@ export function App() {
       <PanelSwitcher />
       <RemoteDisconnectBanner />
       <StatusBar connected={connected} chord={chord} />
+      <PluginOverlays />
       {paletteOpen && (
         <Suspense fallback={null}>
           <Palette />
@@ -504,7 +516,7 @@ function PluginStatusItems({ hidden }: { hidden: ReadonlySet<string> }) {
             const Item = entry.component;
             return (
               <span key={`${p.id}:${entry.id}`} className="status-widget" data-status-widget={entry.id}>
-                <PluginBoundary plugin={t(p.title)} compact>
+                <PluginBoundary plugin={t(p.title)} pluginId={p.id} compact>
                   <Item />
                 </PluginBoundary>
               </span>
@@ -512,7 +524,7 @@ function PluginStatusItems({ hidden }: { hidden: ReadonlySet<string> }) {
           }
           const Item = entry;
           return (
-            <PluginBoundary key={`${p.id}:${i}`} plugin={t(p.title)} compact>
+            <PluginBoundary key={`${p.id}:${i}`} plugin={t(p.title)} pluginId={p.id} compact>
               <Item />
             </PluginBoundary>
           );

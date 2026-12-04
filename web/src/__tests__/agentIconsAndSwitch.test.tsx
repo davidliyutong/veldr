@@ -11,6 +11,7 @@ import { TerminalTabAgentIcon } from '../components/terminalPreview/TerminalTabA
 import { CurtainMode, previewKey, useTerminalPreviewState } from '../components/terminalPreview/state';
 import { confirmDialog } from '../dialog';
 import { activeChatTarget, EXIT_COMMAND, switchActiveCliToChat } from '../plugins/agents/switchToChat';
+import '../plugins/chat/imports';
 import { ChatHeader } from '../plugins/chat/ChatHeader';
 import { kindIcon, brandKindIcon } from '../plugins/chat/ops';
 import { applyStates, useChats } from '../plugins/chat/state';

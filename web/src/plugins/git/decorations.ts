@@ -7,8 +7,7 @@
 // as a collapsed row (or inside one) colors that row from its changes
 // counted (summaries.ts) when they are newer than its status.
 
-import type { FileDecoration } from '../files/decorations';
-import { useTree } from '../files/tree';
+import { FileDecorationsService, serviceRegistry, type FileDecoration } from '../platform';
 import { t, type MessageKey } from '../../i18n';
 import type { StatusFile } from './api';
 import { useGit } from './state';
@@ -178,9 +177,7 @@ export function decorate(repos: readonly DecoratedRepo[], dir: string, names?: (
 
 /** The names the explorer lists in a directory of machine m. */
 function listed(m: string, dir: string): readonly string[] {
-  const tree = useTree.getState();
-  if (tree.m !== m) return [];
-  return (tree.dirs[dir]?.entries ?? []).map((e) => e.name);
+  return serviceRegistry.peek(FileDecorationsService)?.listedNames?.(m, dir) ?? [];
 }
 
 const NO_FILES: readonly StatusFile[] = [];

@@ -14,12 +14,14 @@ export {
 export {
   createServiceRegistry,
   createServiceToken,
+  resolveService,
   serviceRegistry,
   useService,
   type ServiceActivator,
   type ServiceRegistry,
   type ServiceToken,
 } from './services';
+export { consumeDiffJump, gitAiHooksApi, registerGitAiHooks, requestDiffJump, useGitAiHooks } from './gitAiHooks';
 export {
   ChatImportService,
   DatabasesService,
@@ -40,6 +42,7 @@ export {
   type FileExplorerApi,
   type FileMenuOptions,
   type FileStatEntry,
+  type FileTreeOptions,
   type FileWriteExpect,
   type FileWriteResult,
   type GitAiHooksApi,
