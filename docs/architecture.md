@@ -1,5 +1,7 @@
 # Architecture
 
+See [glossary.md](glossary.md) for a shared bilingual glossary of the components, protocols, state machines, and UI mechanisms referenced throughout the docs.
+
 ```
 desktop app (Electron shell)         ──stdio mux (local)───────────▶  hub (TypeScript on Bun, `veldr`; `desktop` over stdio, `serve` headless on `client.sock`)
 remote desktop                       ──hublink (SSH/WSS)───────────▶      ├─ kernel: guards, access & paired devices, event channel, machines (registry + connection state machine)
