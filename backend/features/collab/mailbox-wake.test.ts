@@ -3,7 +3,9 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
+import { running, testHub } from '#kernel/testing.ts';
 import { SLUG } from '#shared/lib/brand.ts';
+import { collabFeature } from './hub.ts';
 import { defaultPermissions } from './policy.ts';
 import { CollabStore } from './store.ts';
 import { DESKTOP_PRINCIPAL, MAILBOX_RETENTION_MS, MAX_MESSAGE_BYTES, MAX_MESSAGES_PER_MAILBOX } from './types.ts';
@@ -247,5 +249,49 @@ describe('SQLite mailbox & wake controller (§9.4)', () => {
     } finally {
       store.close();
     }
+  });
+
+  test('collabFeature arms retention prune timer only after unexpired messages exist', async () => {
+    const feature = collabFeature({ hubId: 'hub_ret' });
+    const h = testHub({
+      features: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcpDefault': true },
+    });
+    const stop = running(h.hub);
+    try {
+      // Zero messages at startup -> zero retention timer armed.
+      expect(feature.hasPruneTimer()).toBe(false);
+
+      const svc = feature.service()!;
+      svc.setWorkspace('local', 'ws1', { mcpEnabled: true });
+      const s1 = svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_ret_1',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      const s2 = svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_ret_2',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'codex',
+        cwd: '/repo',
+      });
+      expect(feature.hasPruneTimer()).toBe(false);
+
+      await svc.callTool(
+        s1.sessionId,
+        'message_agent',
+        { toSessionId: s2.sessionId, body: 'hello retention' },
+        { principal: DESKTOP_PRINCIPAL, client: 'desktop' },
+      );
+      expect(feature.hasPruneTimer()).toBe(true);
+    } finally {
+      await stop();
+    }
+    expect(feature.hasPruneTimer()).toBe(false);
   });
 });

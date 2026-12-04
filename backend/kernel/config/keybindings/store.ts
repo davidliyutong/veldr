@@ -7,6 +7,7 @@
 // docs/features/04-layout-and-keyboard.md.
 import { getNodeValue } from 'jsonc-parser';
 import { z } from 'zod';
+import { watchFile } from '#shared/host/userfile.ts';
 import { ConfigFail, detailed, saveFailed } from '../fail.ts';
 import { insertValue, parseText, removeValue, UserFile } from '../jsonc.ts';
 import { COMMANDS, PLATFORMS, WHENS, type Command, type Platform, type When } from './commands.ts';
@@ -210,21 +211,11 @@ export class Keybindings {
     this.#notify();
   }
 
-  /** Reloads the file when it is edited by hand, looking every pollMs (or
-   * everyMs) until signal aborts. */
+  /** Reloads the file when it is edited by hand, watching its directory until
+   * signal aborts (falling back to polling every pollMs / everyMs only when
+   * filesystem watching is unavailable). */
   watch(signal: AbortSignal, everyMs = this.#pollMs): Promise<void> {
-    return new Promise((resolve) => {
-      if (signal.aborted) return resolve();
-      const t = setInterval(() => this.reload(), everyMs);
-      signal.addEventListener(
-        'abort',
-        () => {
-          clearInterval(t);
-          resolve();
-        },
-        { once: true },
-      );
-    });
+    return watchFile(signal, this.path, () => this.reload(), { fallbackPollMs: everyMs });
   }
 
   /** Validates and saves the user's rules (JSON values), replacing them.

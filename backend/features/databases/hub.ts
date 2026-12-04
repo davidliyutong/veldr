@@ -86,7 +86,11 @@ export interface DatabasesOptions {
 export interface DatabasesFeature extends FeatureDef {
   store(): ConnectionStore | undefined;
   sessions(): SessionManager | undefined;
+  /** Whether a single-shot idle-reap timer is currently armed (for tests). */
+  hasReapTimer(): boolean;
 }
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const noStore = (c: Ctx) => c.header('Cache-Control', 'no-store');
 const json = (c: Ctx, body: object, status: 200 | 201 = 200) => {
@@ -216,6 +220,7 @@ export function mapMachineError(e: unknown): never {
 export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
   let storeRef: ConnectionStore | undefined;
   let sessionsRef: SessionManager | undefined;
+  let hasReapTimerRef = () => false;
 
   const def = defineFeature({
     id: 'databases',
@@ -224,6 +229,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
     setup(ctx) {
       const settingsFile = ctx.settings.path;
       const openDriver = o.openDriver ?? defaultOpenDriver;
+      const now = o.now ?? Date.now;
 
       const store =
         o.store ??
@@ -256,15 +262,59 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         });
       sessionsRef = sessions;
 
-      ctx.service('sessions', async (signal) => {
-        const reap = () => {
+      let reapTimer: ReturnType<typeof setTimeout> | undefined;
+      let serviceActive = false;
+      hasReapTimerRef = () => reapTimer !== undefined;
+
+      const clearReapTimer = () => {
+        if (reapTimer !== undefined) {
+          clearTimeout(reapTimer);
+          reapTimer = undefined;
+        }
+      };
+
+      const scheduleReap = () => {
+        clearReapTimer();
+        if (!serviceActive || sessions.size === 0) return;
+        const idleMs = readIdleMs();
+        let earliest = Infinity;
+        for (const s of sessions.list()) {
+          if (s.inFlight > 0) continue;
+          const t = Date.parse(s.lastUsed);
+          if (Number.isFinite(t) && t < earliest) earliest = t;
+        }
+        if (!Number.isFinite(earliest)) return;
+        let delay = Math.max(1, earliest + idleMs - now());
+        if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
+        delay = Math.min(delay, MAX_TIMEOUT_MS);
+        reapTimer = setTimeout(() => {
+          reapTimer = undefined;
+          if (!serviceActive) return;
           const disabled = !(ctx.enabledFor('desktop') || ctx.enabledFor('browser'));
-          void sessions.reap(readIdleMs(), disabled);
-        };
-        const timer = setInterval(reap, o.reapEveryMs ?? 30_000);
-        timer.unref?.();
+          void sessions.reap(readIdleMs(), disabled).finally(() => scheduleReap());
+        }, delay);
+        reapTimer.unref?.();
+      };
+
+      ctx.service('sessions', async (signal) => {
+        serviceActive = true;
+        const unsubSettings = ctx.settings.onChange((changes) => {
+          if (!serviceActive) return;
+          if (changes.some((ch) => ch.key === 'plugins.databases.enabled')) {
+            if (!(ctx.enabledFor('desktop') || ctx.enabledFor('browser'))) {
+              void sessions.reap(readIdleMs(), true).finally(() => scheduleReap());
+              return;
+            }
+          }
+          if (changes.some((ch) => ch.key === 'databases.sessionIdle')) {
+            scheduleReap();
+          }
+        });
+        scheduleReap();
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        clearInterval(timer);
+        serviceActive = false;
+        clearReapTimer();
+        unsubSettings();
         await sessions.closeAll();
         store.close();
       });
@@ -274,12 +324,16 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         fn: (driver: DbDriver, summary: DbConnectionSummary) => Promise<T>,
       ): Promise<T> => {
         const { summary, credentials } = store.resolve(connId);
-        return sessions.withSession(
-          connId,
-          summary.engine,
-          () => openDriver(summary, credentials),
-          (driver) => fn(driver, summary),
-        );
+        try {
+          return await sessions.withSession(
+            connId,
+            summary.engine,
+            () => openDriver(summary, credentials),
+            (driver) => fn(driver, summary),
+          );
+        } finally {
+          scheduleReap();
+        }
       };
 
       // ---- External database connection management & browsing (/api/p/databases/*) ----
@@ -315,6 +369,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           const patch = c.req.valid('json');
           const updated = store.update(connId, patch);
           await sessions.close(connId);
+          scheduleReap();
           Object.assign(c.var.audit, {
             connId: updated.id,
             engine: updated.engine,
@@ -329,6 +384,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
       ctx.api.delete('/connections/:connId', ctx.mutating('connection_delete'), async (c) => {
         const connId = parseConnId(c.req.param('connId'));
         await sessions.close(connId);
+        scheduleReap();
         if (!store.delete(connId)) throw new Fail('not_found', 404, 'unknown database connection');
         c.var.audit.connId = connId;
         return json(c, { ok: true });
@@ -352,6 +408,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         const connId = parseConnId(c.req.param('connId'));
         c.var.audit.connId = connId;
         const closed = await sessions.close(connId);
+        scheduleReap();
         return json(c, { ok: true, closed });
       });
 
@@ -561,5 +618,6 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
   return Object.assign(def, {
     store: () => storeRef,
     sessions: () => sessionsRef,
+    hasReapTimer: () => hasReapTimerRef(),
   });
 }

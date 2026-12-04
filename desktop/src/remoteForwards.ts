@@ -39,8 +39,8 @@ export const MAX_REMOTE_FORWARD_CONNS = 128;
 export const MAX_REMOTE_FORWARD_LABEL_LEN = 64;
 const MAX_CHUNK_BYTES = 32 * 1024;
 const DEFAULT_IDLE_MINUTES = 30;
-const DEFAULT_REAP_EVERY_MS = 30_000;
 const DEFAULT_USE_EVERY_MS = 1_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Strips control & format chars, trims whitespace, caps to 64 code points. */
 export function sanitizeForwardLabel(raw: string | null | undefined): string | undefined {
@@ -233,7 +233,9 @@ export class RemoteForwardsManager {
   private readonly maxForwards: number;
   private readonly maxConns: number;
   private readonly useEveryMs: number;
-  private reapTimer?: ReturnType<typeof setInterval>;
+  private reaperEnabled = false;
+  private reapTimer?: ReturnType<typeof setTimeout>;
+  private reapDueAt?: number;
   private closed = false;
 
   constructor(private readonly opts: RemoteForwardsOptions) {
@@ -243,13 +245,65 @@ export class RemoteForwardsManager {
     this.useEveryMs = opts.useEveryMs ?? DEFAULT_USE_EVERY_MS;
   }
 
-  /** Starts periodic idle reaping of `'auto'` forwards (never reaps `'manual'` forwards). */
+  /** Enables event-driven idle reaping of `'auto'` forwards (never reaps `'manual'`
+   * forwards). Arms a single-shot expiry timer ONLY while at least one `'auto'`
+   * forward exists, and disarms immediately when count reaches 0. */
   startReaper(): void {
-    if (this.reapTimer !== undefined || this.closed) return;
-    this.reapTimer = setInterval(() => {
-      const idleMs = this.opts.idleMs ? this.opts.idleMs() : DEFAULT_IDLE_MINUTES * 60_000;
-      this.reap(idleMs);
-    }, this.opts.reapEveryMs ?? DEFAULT_REAP_EVERY_MS);
+    if (this.closed) return;
+    this.reaperEnabled = true;
+    this.scheduleReap();
+  }
+
+  /** Whether an idle-reap timer is currently armed (for unit tests). */
+  get hasReapTimer(): boolean {
+    return this.reapTimer !== undefined;
+  }
+
+  private clearReapTimer(): void {
+    if (this.reapTimer !== undefined) {
+      clearTimeout(this.reapTimer);
+      this.reapTimer = undefined;
+    }
+    this.reapDueAt = undefined;
+  }
+
+  private scheduleReap(): void {
+    if (!this.reaperEnabled || this.closed) {
+      this.clearReapTimer();
+      return;
+    }
+    const idleMs = this.opts.idleMs ? this.opts.idleMs() : DEFAULT_IDLE_MINUTES * 60_000;
+    if (idleMs <= 0) {
+      this.clearReapTimer();
+      return;
+    }
+    let earliest = Infinity;
+    for (const entry of this.entries.values()) {
+      if (entry.closed || entry.mode === 'manual') continue;
+      if (entry.used < earliest) earliest = entry.used;
+    }
+    if (!Number.isFinite(earliest)) {
+      this.clearReapTimer();
+      return;
+    }
+    // reap() expires when `now - used > idleMs` (strict >).
+    const dueAt = earliest + idleMs + 1;
+    if (this.reapTimer !== undefined && this.opts.reapEveryMs === undefined && this.reapDueAt === dueAt) {
+      return;
+    }
+    this.clearReapTimer();
+    let delay = Math.max(1, dueAt - this.now());
+    if (this.opts.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, this.opts.reapEveryMs));
+    delay = Math.min(delay, MAX_TIMEOUT_MS);
+    this.reapDueAt = dueAt;
+    this.reapTimer = setTimeout(() => {
+      this.reapTimer = undefined;
+      this.reapDueAt = undefined;
+      if (this.closed || !this.reaperEnabled) return;
+      const currentIdleMs = this.opts.idleMs ? this.opts.idleMs() : DEFAULT_IDLE_MINUTES * 60_000;
+      this.reap(currentIdleMs);
+      this.scheduleReap();
+    }, delay);
     (this.reapTimer as { unref?: () => void }).unref?.();
   }
 
@@ -409,6 +463,7 @@ export class RemoteForwardsManager {
         this.entries.set(k, next);
         this.attachServers(k, next);
         have.end('rebound');
+        this.scheduleReap();
         this.emitChanged(keyObj.hubId);
         return { ok: true, forward: next.public() };
       }
@@ -416,6 +471,7 @@ export class RemoteForwardsManager {
       have.mode = nextMode;
       have.label = nextLabel;
       have.used = this.now();
+      this.scheduleReap();
       if (changed) this.emitChanged(keyObj.hubId);
       return { ok: true, forward: have.public() };
     }
@@ -442,6 +498,7 @@ export class RemoteForwardsManager {
     this.grants.add(k);
     this.entries.set(k, entry);
     this.attachServers(k, entry);
+    this.scheduleReap();
     this.emitChanged(keyObj.hubId);
     return { ok: true, forward: entry.public() };
   }
@@ -471,6 +528,7 @@ export class RemoteForwardsManager {
           this.entries.delete(k);
           this.grants.delete(k);
           entry.end('listener_error');
+          this.scheduleReap();
           this.emitChanged(entry.hubId);
         }
       });
@@ -495,6 +553,7 @@ export class RemoteForwardsManager {
     const session = check.session;
     entry.conns++;
     entry.used = this.now();
+    if (entry.mode === 'auto') this.scheduleReap();
     entry.sockets.add(sock);
     sock.once('close', () => {
       entry.conns = Math.max(0, entry.conns - 1);
@@ -520,7 +579,10 @@ export class RemoteForwardsManager {
 
     const noteUse = () => {
       const t = this.now();
-      if (t - entry.used >= this.useEveryMs) entry.used = t;
+      if (t - entry.used >= this.useEveryMs) {
+        entry.used = t;
+        if (entry.mode === 'auto') this.scheduleReap();
+      }
     };
 
     const cleanup = (cancelStream: boolean, reason = '') => {
@@ -610,6 +672,7 @@ export class RemoteForwardsManager {
     this.entries.delete(k);
     this.grants.delete(k);
     entry.end('stopped');
+    this.scheduleReap();
     this.emitChanged(hubId, [{ m, port }]);
     return true;
   }
@@ -653,7 +716,10 @@ export class RemoteForwardsManager {
         resumed++;
       }
     }
-    if (resumed > 0 || closedWrongDevice > 0) this.emitChanged(hubId);
+    if (resumed > 0 || closedWrongDevice > 0) {
+      this.scheduleReap();
+      this.emitChanged(hubId);
+    }
     return resumed;
   }
 
@@ -676,7 +742,10 @@ export class RemoteForwardsManager {
       entry.end(reason);
       stopped.push({ m: entry.m, port: entry.port });
     }
-    if (stopped.length > 0) this.emitChanged(hubId, stopped);
+    if (stopped.length > 0) {
+      this.scheduleReap();
+      this.emitChanged(hubId, stopped);
+    }
     return stopped.length;
   }
 
@@ -696,6 +765,7 @@ export class RemoteForwardsManager {
         reaped++;
       }
     }
+    if (reaped > 0) this.scheduleReap();
     for (const hubId of touchedHubs) this.emitChanged(hubId);
     return reaped;
   }
@@ -703,10 +773,8 @@ export class RemoteForwardsManager {
   /** Closes all listeners and active connections on app exit. */
   closeAll(): void {
     this.closed = true;
-    if (this.reapTimer !== undefined) {
-      clearInterval(this.reapTimer);
-      this.reapTimer = undefined;
-    }
+    this.reaperEnabled = false;
+    this.clearReapTimer();
     for (const entry of this.entries.values()) entry.end('app_quit');
     this.entries.clear();
     this.grants.clear();

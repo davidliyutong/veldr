@@ -1,7 +1,7 @@
 // UI-side Web Apps and Profile definitions stored in the hub state directory
 // as web-apps.json (mode 0600). Only served to desktop clients (/api/web-apps).
 import { z } from 'zod';
-import { poll, read, sameSig, stat, write, type Sig } from '#shared/host/userfile.ts';
+import { read, sameSig, stat, watchFile, write, type Sig } from '#shared/host/userfile.ts';
 import { Fail } from '../fail.ts';
 import {
   DEFAULT_WEB_APP_USER_AGENT,
@@ -268,10 +268,11 @@ export class WebApps {
     }
   }
 
-  /** Polls for hand edits until signal aborts. */
+  /** Watches web-apps.json for hand edits until signal aborts (falling back
+   * to polling every pollMs / everyMs only when fs.watch is unavailable). */
   watch(signal: AbortSignal, everyMs = this.pollMs): Promise<void> {
     if (!this.path) return Promise.resolve();
-    return poll(signal, everyMs, () => this.reload());
+    return watchFile(signal, this.path, () => this.reload(), { fallbackPollMs: everyMs });
   }
 
   /** Validates, saves atomically (mode 0600), increments rev, and notifies

@@ -8,7 +8,7 @@ import { NodeOp, Op, newer, readLine, writeLine, type Header, type NodeInfo } fr
 import { extended } from '#shared/testdata/extended.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
 import { dialNodeSocket, nodeSocket, stopNodes } from './dial.ts';
-import { runNode, type NodeOptions } from './node.ts';
+import { nodeWatchHooks, runNode, type NodeOptions } from './node.ts';
 import { until, withHome } from './testing.ts';
 
 const FAST = { idleMs: 300, takeoverWaitMs: 3000, drainMaxMs: 60_000, buildCheckMs: 50 };
@@ -84,7 +84,8 @@ describe('the node', () => {
     withHome(async (home) => {
       const file = join(home, 'bundle.js');
       writeFileSync(file, '');
-      const n = startNode({ build: file });
+      // Use default relaxed 60s fallback buildCheckMs to prove retirement is driven by fs.watch, not polling.
+      const n = startNode({ build: file, timing: { ...FAST, buildCheckMs: 60_000 } });
       await until(() => existsSync(sock()), 'the node to listen');
       const c = await helloThrough();
       rmSync(file);
@@ -92,6 +93,27 @@ describe('the node', () => {
       expect((await c.s.request({ op: Op.Hello })).ok).toBe(true);
       c.s.close();
       await n.done;
+    }));
+
+  test('falls back to polling build file retirement when fs.watch fails', () =>
+    withHome(async (home) => {
+      const origWatch = nodeWatchHooks.watch;
+      nodeWatchHooks.watch = () => {
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      };
+      try {
+        const file = join(home, 'bundle.js');
+        writeFileSync(file, '');
+        const n = startNode({ build: file, timing: { ...FAST, buildCheckMs: 30 } });
+        await until(() => existsSync(sock()), 'the node to listen');
+        const c = await helloThrough();
+        rmSync(file);
+        await until(() => !existsSync(sock()), 'the node to leave its socket via fallback poll');
+        c.s.close();
+        await n.done;
+      } finally {
+        nodeWatchHooks.watch = origWatch;
+      }
     }));
 
   test('a node taking over gets the socket: the old one tells its hubs to move and ends once they left', () =>

@@ -516,6 +516,20 @@ describe('settings', () => {
     writeFileSync(path, `{"a.size": 15}`);
     touchAhead(path, 5);
     expect(await changed).toEqual([{ key: 'a.size', machine: '' }]);
+    // A broken hand edit triggers the single-shot #unsure recheck and falls back
+    // to defaults without requiring periodic polling.
+    const fellBack = new Promise<Change[]>((resolve) => {
+      const off = s.onChange((c) => {
+        if (s.state().problems.some((p) => p.code === 'parse')) {
+          off();
+          resolve(c);
+        }
+      });
+    });
+    writeFileSync(path, `{"a.size": `);
+    touchAhead(path, 10);
+    expect(await fellBack).toEqual([{ key: 'a.size', machine: '' }]);
+    expect(s.get('a.size')).toBe(13);
     ac.abort();
     await Promise.all([done, mine]);
   });

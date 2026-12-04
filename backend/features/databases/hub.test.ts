@@ -228,6 +228,57 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
     expect(h.audit.records().some((r) => r.event === 'databases.row_update')).toBe(true);
   });
 
+  test('arms single-shot session reap timer only while sessions are open and disarms when empty or disabled', async () => {
+    const dir = tempDir();
+    const dbPath = join(dir, 'ext.db');
+    const d = new DatabaseSync(dbPath);
+    d.exec('CREATE TABLE t (id INTEGER PRIMARY KEY);');
+    d.close();
+
+    const opener = sqliteBackedOpener(dbPath);
+    const feature = databasesFeature({ openDriver: opener.openDriver });
+    const h = testHub({ features: [feature], settings: { [SWITCH]: true } });
+    const stop = running(h.hub);
+    try {
+      // Zero sessions at startup -> zero reap timer.
+      expect(feature.hasReapTimer()).toBe(false);
+
+      const createRes = await h.request('POST', '/api/p/databases/connections', {
+        origin: ORIGIN,
+        body: JSON.stringify({
+          name: 'Local PG',
+          engine: 'postgres',
+          host: '127.0.0.1',
+          port: 5432,
+          database: 'db',
+          username: 'u',
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { id } = (await body<{ connection: { id: string } }>(createRes)).connection;
+      expect(feature.hasReapTimer()).toBe(false);
+
+      // Opening a session arms the single-shot reap timer.
+      expect((await h.request('GET', `/api/p/databases/connections/${id}/schema`)).status).toBe(200);
+      expect(feature.sessions()?.size).toBe(1);
+      expect(feature.hasReapTimer()).toBe(true);
+
+      // Closing the last session disarms the timer immediately.
+      expect((await h.request('DELETE', `/api/p/databases/connections/${id}/session`, { origin: ORIGIN })).status).toBe(200);
+      expect(feature.sessions()?.size).toBe(0);
+      expect(feature.hasReapTimer()).toBe(false);
+
+      // Disabling the plugin immediately reaps open sessions and disarms the timer.
+      expect((await h.request('GET', `/api/p/databases/connections/${id}/schema`)).status).toBe(200);
+      expect(feature.hasReapTimer()).toBe(true);
+      h.setSetting(SWITCH, false);
+      await waitFor('sessions reaped on disable', () => feature.sessions()?.size === 0 && !feature.hasReapTimer());
+    } finally {
+      await stop();
+    }
+    expect(feature.hasReapTimer()).toBe(false);
+  });
+
   test('machine SQLite routes bridge to databasesMachine with read-only default and 409 conflict propagation', async () => {
     const root = tempDir();
     const home = join(root, 'home');

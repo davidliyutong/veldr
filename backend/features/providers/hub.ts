@@ -5,6 +5,7 @@
 import { besideSettings } from '#kernel/config/paths.ts';
 import { defineModule } from '#kernel/config/settings/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import { watchFiles } from '#shared/host/userfile.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
 import { MemoryModelCache, WorkerModelCache, type ModelCache } from './modelcache.ts';
 import { PURPOSES_SECTION } from './purpose.ts';
@@ -19,32 +20,13 @@ export interface ProvidersOptions {
   fetch?: FetchLike;
   /** Tests: the model cache (memory). */
   cache?: ModelCache;
-  /** How often the files are checked for hand edits. */
+  /** Fallback poll interval (ms) when fs.watch is unavailable. */
   pollMs?: number;
 }
 
 export interface ProvidersFeature extends FeatureDef {
   /** The registry, once setup ran (compose passes it to chat and ai). */
   readonly registry: () => Registry;
-}
-
-/** Waits ms milliseconds or resolves early when signal aborts, always removing
- * its abort listener when the timer finishes normally so long-running poll
- * loops never accumulate listeners on signal. */
-export function waitPollTick(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(t);
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    };
-    const t = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 export function providersFeature(o: ProvidersOptions): ProvidersFeature {
@@ -57,10 +39,12 @@ export function providersFeature(o: ProvidersOptions): ProvidersFeature {
       settings,
       setup(ctx) {
         const file = ctx.settings.path;
+        const providersFile = file ? besideSettings(file, 'ai-providers') : '';
+        const credentialsFile = file ? besideSettings(file, 'ai-credentials') : '';
         const cache = o.cache ?? (file ? new WorkerModelCache(hubDBBeside(file, 'settings'), ctx.logger) : new MemoryModelCache());
         registry = new Registry({
-          providersFile: file ? besideSettings(file, 'ai-providers') : '',
-          credentialsFile: file ? besideSettings(file, 'ai-credentials') : '',
+          providersFile,
+          credentialsFile,
           cache,
           fetch: o.fetch,
           logger: ctx.logger,
@@ -70,11 +54,15 @@ export function providersFeature(o: ProvidersOptions): ProvidersFeature {
         routes(ctx, registry);
         const reg = registry;
         ctx.service('files', async (signal) => {
-          const every = o.pollMs ?? 2000;
-          while (!signal.aborted) {
-            await waitPollTick(every, signal);
-            if (!signal.aborted) reg.reload();
-          }
+          const paths = [providersFile, credentialsFile].filter(Boolean);
+          await watchFiles(
+            signal,
+            paths,
+            () => {
+              reg.reload();
+            },
+            o.pollMs !== undefined ? { fallbackPollMs: o.pollMs } : undefined,
+          );
           await reg.close();
         });
       },

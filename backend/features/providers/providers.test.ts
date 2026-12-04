@@ -14,7 +14,8 @@ import { listModels, MAX_MODELS_ANSWER, readBoundedText } from './clients.ts';
 import { MAX_EXTERNAL_TEXT, sanitize } from '#shared/lib/redact.ts';
 import { parseErrorBody, ProviderFail, upstreamFail } from './errors.ts';
 import { parseEntries } from './files.ts';
-import { providersFeature, waitPollTick } from './hub.ts';
+import { hooks as userfileHooks } from '#shared/host/userfile.ts';
+import { providersFeature } from './hub.ts';
 import { MemoryModelCache } from './modelcache.ts';
 import { checkPurpose, parsePurpose, purposeSettings } from './purpose.ts';
 import { Registry } from './registry.ts';
@@ -413,7 +414,7 @@ describe('streaming response byte cap', () => {
   });
 });
 
-describe('file poll abort listener lifecycle', () => {
+describe('file watch lifecycle', () => {
   type AbortListener = Parameters<AbortSignal['addEventListener']>[1];
 
   function spyAbortSignal() {
@@ -450,32 +451,76 @@ describe('file poll abort listener lifecycle', () => {
     };
   }
 
-  test('waitPollTick removes its abort listener on every tick and cleans up on abort', async () => {
-    const spy = spyAbortSignal();
-    for (let i = 0; i < 10; i++) {
-      await waitPollTick(2, spy.sig);
-      expect(spy.active()).toBe(0);
-    }
-    expect(spy.added()).toBe(10);
-    expect(spy.removed()).toBe(10);
-    expect(spy.peak()).toBe(1);
+  test('providersFeature files service uses one directory watcher for both files and cleans up abort listeners & watcher on abort', async () => {
+    const dir = tempDir();
+    const origWatch = userfileHooks.watch;
+    let opened = 0;
+    let closed = 0;
+    userfileHooks.watch = (d, o, l) => {
+      opened++;
+      const w = origWatch(d, o, l);
+      const origClose = w.close.bind(w);
+      w.close = () => {
+        closed++;
+        return origClose();
+      };
+      return w;
+    };
+    try {
+      const feature = providersFeature({ purposes: PURPOSES, cache: new MemoryModelCache() });
+      const demo = defineFeature({
+        id: 'demo',
+        toggle: false,
+        settings: defineModule({ settings: purposeSettings(PURPOSES) }),
+        setup() {},
+      });
+      const settings = new Settings(join(dir, 'settings.json'), { modules: hubModules([feature, demo]) });
+      let filesService: ((signal: AbortSignal) => Promise<void>) | undefined;
+      const origSetup = feature.setup.bind(feature);
+      const wrapped = {
+        ...feature,
+        setup(ctx: Parameters<typeof feature.setup>[0]) {
+          origSetup({
+            ...ctx,
+            service(name, fn) {
+              if (name === 'files') filesService = fn;
+              ctx.service(name, fn);
+            },
+          });
+        },
+      };
+      createHub({
+        guard: new Guard(),
+        audit: memoryAudit().audit,
+        access: new Access([{ subject: '*', tag: '*', level: 'admin' }]),
+        logger: discard,
+        machines: testMachines([]),
+        settings,
+        features: [wrapped, demo],
+      });
+      expect(filesService).toBeDefined();
 
-    // Abort mid-tick: listener removed and resolves immediately without waiting 60s.
-    const pending = waitPollTick(60_000, spy.sig);
-    expect(spy.active()).toBe(1);
-    spy.ac.abort();
-    await pending;
-    expect(spy.active()).toBe(0);
-    expect(spy.peak()).toBe(1);
-    expect(spy.added()).toBe(11);
-    expect(spy.removed()).toBe(11);
+      const spy = spyAbortSignal();
+      const done = filesService!(spy.sig);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(opened).toBe(1);
+      expect(spy.added()).toBe(1);
+      expect(spy.peak()).toBe(1);
+      expect(spy.active()).toBe(1);
+      spy.ac.abort();
+      await done;
+      expect(closed).toBe(1);
+      expect(spy.active()).toBe(0);
+      expect(spy.removed()).toBe(spy.added());
+    } finally {
+      userfileHooks.watch = origWatch;
+    }
   });
 
-  test('providersFeature file poll loop keeps abort listeners bounded at <= 1 and returns to 0 on abort', async () => {
-    const feature = providersFeature({ purposes: PURPOSES, cache: new MemoryModelCache(), pollMs: 5 });
+  test('providersFeature files service with in-memory settings attaches no fs watcher and cleans up on abort', async () => {
+    const feature = providersFeature({ purposes: PURPOSES, cache: new MemoryModelCache() });
     const demo = defineFeature({ id: 'demo', toggle: false, settings: defineModule({ settings: purposeSettings(PURPOSES) }), setup() {} });
     const settings = new Settings('', { modules: hubModules([feature, demo]) });
-    // Capture the exact 'files' service registered by providersFeature.
     let filesService: ((signal: AbortSignal) => Promise<void>) | undefined;
     const origSetup = feature.setup.bind(feature);
     const wrapped = {
@@ -503,10 +548,9 @@ describe('file poll abort listener lifecycle', () => {
 
     const spy = spyAbortSignal();
     const done = filesService!(spy.sig);
-    await new Promise((r) => setTimeout(r, 60));
-    expect(spy.added()).toBeGreaterThanOrEqual(5);
-    expect(spy.peak()).toBeLessThanOrEqual(1);
-    expect(spy.active()).toBeLessThanOrEqual(1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(spy.added()).toBe(1);
+    expect(spy.peak()).toBe(1);
     spy.ac.abort();
     await done;
     expect(spy.active()).toBe(0);

@@ -1,8 +1,9 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hooks, poll, read, sameSig, stat, write } from './userfile.ts';
+import { hooks, poll, read, sameSig, stat, watchFile, watchFiles, write } from './userfile.ts';
 
 const dirs: string[] = [];
 const temp = () => {
@@ -100,6 +101,211 @@ test('poll', async () => {
   await new Promise((r) => setTimeout(r, 30));
   expect(n).toBe(after);
   expect(after).toBe(3);
+});
+
+describe('watchFiles / watchFile', () => {
+  const waitUntil = async (cond: () => boolean, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for watch event');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  test('shares one directory watcher across sibling files, detects atomic renames, ignores unrelated files, and closes on abort', async () => {
+    const dir = temp();
+    const a = join(dir, 'a.json');
+    const b = join(dir, 'b.json');
+    const unrelated = join(dir, 'other.json');
+    write(a, '{"v":1}');
+    write(b, '{"v":1}');
+
+    let opened = 0;
+    let closed = 0;
+    hooks.watch = (d, o, listener) => {
+      opened++;
+      const real = original.watch(d, o, listener);
+      const origClose = real.close.bind(real);
+      real.close = () => {
+        closed++;
+        return origClose();
+      };
+      return real;
+    };
+
+    const ac = new AbortController();
+    let checks = 0;
+    const done = watchFiles(ac.signal, [a, b], () => checks++, { debounceMs: 15, fallbackPollMs: 5000 });
+    expect(opened).toBe(1);
+
+    // Wait briefly so any pre-watch macOS FSEvents from initial fixture writes settle.
+    await new Promise((r) => setTimeout(r, 80));
+    const beforeUnrelated = checks;
+
+    // Unrelated file changes in the same directory do not trigger check.
+    fs.writeFileSync(unrelated, 'noise');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(checks).toBe(beforeUnrelated);
+
+    // Atomic rename replacement (userfile.write) on a triggers check.
+    write(a, '{"v":2}');
+    await waitUntil(() => checks > beforeUnrelated);
+    const afterA = checks;
+
+    // Atomic rename replacement on b triggers check too.
+    write(b, '{"v":2}');
+    await waitUntil(() => checks > afterA);
+
+    ac.abort();
+    await done;
+    expect(closed).toBe(1);
+    const afterAbort = checks;
+    write(a, '{"v":3}');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(checks).toBe(afterAbort);
+  });
+
+  test('triggers check when platform emits null filename and coalesces bursts', async () => {
+    const dir = temp();
+    const a = join(dir, 'settings.json');
+    let emit!: (event: string, filename: string | null) => void;
+    let closed = 0;
+    hooks.watch = (_d, _o, listener) => {
+      emit = (ev, name) => listener(ev, name);
+      const ee = Object.assign(new EventEmitter(), {
+        close() {
+          closed++;
+        },
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      });
+      return ee as unknown as fs.FSWatcher;
+    };
+
+    const ac = new AbortController();
+    let checks = 0;
+    const done = watchFile(ac.signal, a, () => checks++, { debounceMs: 20 });
+    emit('change', null);
+    emit('rename', 'settings.json');
+    emit('change', 'settings.json');
+    await waitUntil(() => checks === 1);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(checks).toBe(1);
+
+    // Unrelated filename is ignored.
+    emit('rename', '.settings.json-tmp123');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(checks).toBe(1);
+
+    ac.abort();
+    await done;
+    expect(closed).toBe(1);
+  });
+
+  test('falls back to poll when fs.watch throws, emits error, parent dir is missing, or forcePoll is true', async () => {
+    // 1. Synchronous throw (e.g. ENOSPC).
+    const dir = temp();
+    const file = join(dir, 'a.json');
+    hooks.watch = () => {
+      throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+    };
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        file,
+        () => {
+          if (++checks >= 2) ac.abort();
+        },
+        { fallbackPollMs: 5 },
+      );
+      await done;
+      expect(checks).toBe(2);
+    }
+
+    // 2. Async error event from watcher.
+    let fake!: EventEmitter & { close: () => void };
+    let closed = 0;
+    hooks.watch = () => {
+      fake = Object.assign(new EventEmitter(), {
+        close() {
+          closed++;
+        },
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      });
+      return fake as unknown as fs.FSWatcher;
+    };
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        file,
+        () => {
+          if (++checks >= 2) ac.abort();
+        },
+        { fallbackPollMs: 5 },
+      );
+      fake.emit('error', new Error('watcher died'));
+      await done;
+      expect(closed).toBe(1);
+      expect(checks).toBe(2);
+    }
+
+    // 3. Missing parent directory falls back and upgrades once dir exists.
+    Object.assign(hooks, original);
+    const missingDir = join(temp(), 'not-yet');
+    const missingFile = join(missingDir, 'cfg.json');
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        missingFile,
+        () => {
+          checks++;
+        },
+        { fallbackPollMs: 10, debounceMs: 10 },
+      );
+      await waitUntil(() => checks >= 1);
+      write(missingFile, '{"ok":true}');
+      await waitUntil(() => checks >= 2);
+      ac.abort();
+      await done;
+    }
+
+    // 4. forcePoll skips fs.watch entirely.
+    let watchCalls = 0;
+    hooks.watch = (...args) => {
+      watchCalls++;
+      return original.watch(...args);
+    };
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        file,
+        () => {
+          if (++checks >= 2) ac.abort();
+        },
+        { fallbackPollMs: 5, forcePoll: true },
+      );
+      await done;
+      expect(watchCalls).toBe(0);
+      expect(checks).toBe(2);
+    }
+  });
 });
 
 describe.skipIf(process.platform === 'win32')('unix', () => {

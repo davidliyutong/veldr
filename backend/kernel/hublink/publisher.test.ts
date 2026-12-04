@@ -396,4 +396,44 @@ describe('the endpoints follow the settings', () => {
       error: RemoteErrorCode.WssAddressInUse,
     });
   });
+
+  test('cert monitor is armed only while WSS is active, and operator cert file edits reload event-driven', async () => {
+    const r = rig();
+    await r.publisher.start();
+    // Default hub with WSS disabled: no cert renewal timer or file watcher armed.
+    expect(r.publisher.hasCertMonitor).toBe(false);
+
+    // Self-signed WSS arms the single-shot renewal timer; stopping WSS clears it.
+    r.settings.set(RemoteKey.WssListen, '', '127.0.0.1:0');
+    await r.publisher.reconcile();
+    expect(r.publisher.hasCertMonitor).toBe(true);
+    r.settings.reset(RemoteKey.WssListen, '');
+    await r.publisher.reconcile();
+    expect(r.publisher.hasCertMonitor).toBe(false);
+
+    // Operator cert/key files: watchFiles reloads the endpoint when cert files change on disk.
+    const cert1 = generateSelfSignedCert({ dnsNames: ['first.example'] });
+    const certPath = join(r.dir, 'op-cert.pem');
+    const keyPath = join(r.dir, 'op-key.pem');
+    writeFileSync(certPath, cert1.certPem);
+    writeFileSync(keyPath, cert1.keyPem);
+    r.settings.set(RemoteKey.WssCert, '', certPath);
+    r.settings.set(RemoteKey.WssKey, '', keyPath);
+    r.settings.set(RemoteKey.WssListen, '', '127.0.0.1:0');
+    await r.publisher.reconcile();
+    expect(r.publisher.status().wss.cert?.dnsNames).toEqual(['first.example']);
+    expect(r.publisher.hasCertMonitor).toBe(true);
+
+    const cert2 = generateSelfSignedCert({ dnsNames: ['second.example'] });
+    writeFileSync(certPath, cert2.certPem);
+    writeFileSync(keyPath, cert2.keyPem);
+    const deadline = Date.now() + 3000;
+    while (r.publisher.status().wss.cert?.dnsNames[0] !== 'second.example' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(r.publisher.status().wss.cert?.dnsNames).toEqual(['second.example']);
+
+    await r.publisher.close();
+    expect(r.publisher.hasCertMonitor).toBe(false);
+  });
 });

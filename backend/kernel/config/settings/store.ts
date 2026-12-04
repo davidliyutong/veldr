@@ -17,6 +17,7 @@
 // watch reads what the other hubs change.
 import type { Node } from 'jsonc-parser';
 import { getNodeValue, parseTree } from 'jsonc-parser';
+import { watchFile } from '#shared/host/userfile.ts';
 import { ConfigFail, detailed, saveFailed } from '../fail.ts';
 import { members, parseText, removeValue, setValue, UserFile } from '../jsonc.ts';
 import {
@@ -356,20 +357,50 @@ export class Settings<S extends Defs = Defs> {
     if (changes.length > 0 || JSON.stringify(this.#problems) !== problems) this.#notify(changes);
   }
 
-  /** Reloads the file when it is edited by hand, looking every pollMs (or
-   * everyMs) until signal aborts. */
+  /** Reloads the file when it is edited by hand, watching its directory until
+   * signal aborts (falling back to polling every pollMs / everyMs only when
+   * filesystem watching is unavailable). */
   watch(signal: AbortSignal, everyMs = this.#pollMs): Promise<void> {
-    return new Promise((resolve) => {
-      if (signal.aborted) return resolve();
-      const t = setInterval(() => this.reload(), everyMs);
-      signal.addEventListener(
-        'abort',
-        () => {
-          clearInterval(t);
+    if (signal.aborted) return Promise.resolve();
+    if (!this.path) {
+      return new Promise((resolve) => {
+        const onAbort = () => {
+          signal.removeEventListener('abort', onAbort);
           resolve();
-        },
-        { once: true },
-      );
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    let recheck: ReturnType<typeof setTimeout> | undefined;
+    const clearRecheck = () => {
+      if (recheck !== undefined) {
+        clearTimeout(recheck);
+        recheck = undefined;
+      }
+    };
+    const onAbort = () => {
+      clearRecheck();
+      signal.removeEventListener('abort', onAbort);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    const check = () => {
+      clearRecheck();
+      this.reload();
+      // A half-written or broken edit is seen once (#unsure) before falling
+      // back to defaults; arm one single-shot confirmation check only then.
+      if (this.#unsure !== undefined && !signal.aborted) {
+        recheck = setTimeout(
+          () => {
+            recheck = undefined;
+            if (!signal.aborted && this.#unsure !== undefined) this.reload();
+          },
+          Math.min(everyMs, 500),
+        );
+      }
+    };
+    return watchFile(signal, this.path, check, { fallbackPollMs: everyMs }).finally(() => {
+      clearRecheck();
+      signal.removeEventListener('abort', onAbort);
     });
   }
 

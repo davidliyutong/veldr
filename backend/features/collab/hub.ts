@@ -6,6 +6,7 @@
 //   - Workspace scoping, permission intersection, strict (session, object, action) approvals (§9.2)
 //   - SQLite mailbox (16 KiB/msg, 500/mailbox, 7-day retention) & wake controller (§9.4)
 //   - Git-backed managed config publishing & atomic node activation (§9.4)
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { atLeast } from '#kernel/access/index.ts';
@@ -30,6 +31,8 @@ import {
   DESKTOP_PRINCIPAL,
   devicePrincipal,
   FIRST_WAVE_AGENT_KINDS,
+  MAILBOX_RETENTION_MS,
+  MAX_MESSAGES_PER_MAILBOX,
   nodePrincipal,
   type BrowserCaller,
   type BrowserCdpBridge,
@@ -43,7 +46,7 @@ import {
 
 const MAX_JSON_BODY = 5 * 1024 * 1024;
 const MAX_SMALL_BODY = 64 * 1024;
-const RETENTION_INTERVAL_MS = 60 * 60 * 1000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 async function parseJson<S extends z.ZodType>(c: Ctx, schema: S, limit = MAX_SMALL_BODY): Promise<z.output<S>> {
   const bytes = await readBody(c.req.raw, limit);
@@ -210,6 +213,8 @@ export interface CollabOptions {
 
 export interface CollabFeature extends FeatureDef {
   service(): CollabService | undefined;
+  /** Whether an on-demand retention prune timer is currently armed (for tests). */
+  hasPruneTimer(): boolean;
   /** Returns session-only managed config env vars for chat-host sessions when
    * Managed Config is enabled for (nodeId, workspaceId); empty when OFF. */
   workspaceConfigEnv(
@@ -256,16 +261,84 @@ function lazyChatBridge(src?: ChatBridge | (() => ChatBridge | undefined)): Chat
 
 export function collabFeature(opts: CollabOptions = {}): CollabFeature {
   let svc: CollabService | undefined;
+  let hasPruneTimerRef = () => false;
 
   const def = defineFeature({
     id: 'collab',
     settings,
     setup(ctx: FeatureContext) {
+      const now = opts.now ?? Date.now;
       const settingsFile = ctx.settings.path;
       const dbPath = opts.dbPath ?? (settingsFile ? hubDBBeside(settingsFile, 'settings') : '');
       const configDir = opts.configRepoDir ?? (settingsFile ? join(dirname(settingsFile), 'collab-config') : '');
       const store = new CollabStore({ dbPath, hubId: opts.hubId, now: opts.now });
       const configRepo = configDir ? new ManagedConfigRepo(configDir, opts.now) : undefined;
+
+      // On-demand retention pruning: arm one single-shot timer ONLY while at
+      // least one unexpired mailbox message exists, scheduled for its expiry.
+      let pruneTimer: ReturnType<typeof setTimeout> | undefined;
+      let retentionActive = false;
+      let earliestExpiry: number | undefined;
+      let sawMessages = false;
+      hasPruneTimerRef = () => pruneTimer !== undefined;
+
+      const clearPruneTimer = () => {
+        if (pruneTimer !== undefined) {
+          clearTimeout(pruneTimer);
+          pruneTimer = undefined;
+        }
+      };
+
+      const findEarliestExpiry = (): number | undefined => {
+        if (!sawMessages && (!dbPath || !existsSync(dbPath))) return undefined;
+        store.pruneExpiredMessages();
+        let oldest = Infinity;
+        for (const s of store.listSessions({ includeClosed: true })) {
+          const msgs = store.listInbox(s.sessionId, { limit: MAX_MESSAGES_PER_MAILBOX, markRead: false });
+          // listInbox orders newest-first; the tail holds the oldest message.
+          const tail = msgs[msgs.length - 1];
+          if (tail && tail.createdAt < oldest) oldest = tail.createdAt;
+        }
+        if (!Number.isFinite(oldest)) {
+          sawMessages = false;
+          return undefined;
+        }
+        sawMessages = true;
+        return oldest + MAILBOX_RETENTION_MS;
+      };
+
+      const schedulePrune = () => {
+        clearPruneTimer();
+        if (!retentionActive || earliestExpiry === undefined) return;
+        const dueAt = earliestExpiry;
+        // store.pruneExpiredMessages deletes created_at < now - MAILBOX_RETENTION_MS (strict <).
+        const delay = Math.min(MAX_TIMEOUT_MS, Math.max(1, dueAt - now() + 1));
+        pruneTimer = setTimeout(() => {
+          pruneTimer = undefined;
+          if (!retentionActive) return;
+          if (now() <= dueAt) {
+            schedulePrune();
+            return;
+          }
+          try {
+            earliestExpiry = findEarliestExpiry();
+          } catch (e) {
+            ctx.logger(`collab retention: ${(e as Error).message}`);
+            earliestExpiry = undefined;
+          }
+          schedulePrune();
+        }, delay);
+        pruneTimer.unref?.();
+      };
+
+      const noteMessage = (createdAt: number) => {
+        sawMessages = true;
+        const expiresAt = createdAt + MAILBOX_RETENTION_MS;
+        if (earliestExpiry === undefined || expiresAt < earliestExpiry) {
+          earliestExpiry = expiresAt;
+          schedulePrune();
+        }
+      };
 
       const listNodes = (): NodeSummary[] =>
         ctx.machines.states().map((st) => ({
@@ -325,7 +398,13 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         defaultWaitSeconds: () => readInt(COLLAB_WAIT_TIMEOUT, 30),
         pollIntervalMs: opts.pollIntervalMs,
         now: opts.now,
-        broadcast: (data, machine) => ctx.broadcast(data, machine),
+        broadcast: (data, machine) => {
+          if (data.kind === 'mailbox_message') {
+            const msg = data.message as { createdAt?: unknown } | undefined;
+            noteMessage(typeof msg?.createdAt === 'number' ? msg.createdAt : now());
+          }
+          ctx.broadcast(data, machine);
+        },
       });
       svc = service;
 
@@ -609,18 +688,22 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         return c.env.upgrade((ch) => adopt(ch, { user: c.var.who.user ?? '', deviceId }));
       });
 
-      // Background retention pruning & graceful shutdown.
+      // Background retention pruning (on-demand single-shot timer only while
+      // unexpired messages exist) & graceful shutdown.
       ctx.service('retention', async (signal) => {
-        const timer = setInterval(() => {
-          try {
-            store.pruneExpiredMessages();
-          } catch (e) {
-            ctx.logger(`collab retention: ${(e as Error).message}`);
+        retentionActive = true;
+        try {
+          const diskEarliest = findEarliestExpiry();
+          if (diskEarliest !== undefined && (earliestExpiry === undefined || diskEarliest < earliestExpiry)) {
+            earliestExpiry = diskEarliest;
           }
-        }, RETENTION_INTERVAL_MS);
-        timer.unref?.();
+          schedulePrune();
+        } catch (e) {
+          ctx.logger(`collab retention: ${(e as Error).message}`);
+        }
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        clearInterval(timer);
+        retentionActive = false;
+        clearPruneTimer();
         unsubSettings();
         service.disableAll();
         store.close();
@@ -637,6 +720,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
   return Object.assign(def, {
     service: () => svc,
+    hasPruneTimer: () => hasPruneTimerRef(),
     workspaceConfigEnv: (nodeId: string, workspaceId: string, agentKind = 'claude', sessionId?: string, signal?: AbortSignal) =>
       svc ? svc.resolveSessionConfigEnv(nodeId, workspaceId, agentKind, sessionId, signal) : Promise.resolve({}),
   });

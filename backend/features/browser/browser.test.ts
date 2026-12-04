@@ -77,6 +77,7 @@ const browserAgent = (listening: () => Reply, probe?: (params: { ports?: number[
 interface Setup {
   request(method: string, path: string, o?: { body?: string; remote?: string }): Promise<{ status: number; body: Record<string, unknown> }>;
   forwards: Forwards;
+  hasReapTimer(): boolean;
   settings: Settings;
   audit: ReturnType<typeof memoryAudit>;
   events: Array<Record<string, unknown>>;
@@ -129,6 +130,7 @@ async function setup(
       return { status: res.status, body: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
     },
     forwards: feature.forwards()!,
+    hasReapTimer: () => feature.hasReapTimer(),
     settings: st,
     audit,
     events,
@@ -938,4 +940,37 @@ test('settings', () => {
   const st = load('{"browser.openLinks": "tab"}');
   expect([st.get('browser.openLinks'), st.state().problems.length]).toEqual(['loopback', 1]);
   expect(new Settings('', { modules: [settings] }).get('browser.forwardIdle')).toBe(DEFAULT_IDLE);
+});
+
+test('reap timer is armed only while auto forwards exist and disarmed when empty or idle=0', async () => {
+  const t = await setup({ run: true });
+  const portA = await echo();
+  const portM = await echo();
+
+  // Startup with 0 forwards: no idle timer armed.
+  expect(t.hasReapTimer()).toBe(false);
+
+  // Manual forward alone does not arm an idle timer.
+  expect((await t.request('PUT', `/api/m/x/p/browser/forwards/${portM}`, { body: JSON.stringify({ mode: 'manual' }) })).status).toBe(200);
+  expect(t.hasReapTimer()).toBe(false);
+
+  // Auto forward arms the single-shot timer.
+  await forward(t, portA);
+  expect(t.hasReapTimer()).toBe(true);
+
+  // Setting idle timeout to 0 disarms the timer immediately.
+  t.settings.set('browser.forwardIdle', '', 0);
+  expect(t.hasReapTimer()).toBe(false);
+  t.settings.set('browser.forwardIdle', '', 5);
+  expect(t.hasReapTimer()).toBe(true);
+
+  // Switching the auto forward to manual disarms the timer.
+  expect((await t.request('PUT', `/api/m/x/p/browser/forwards/${portA}`, { body: JSON.stringify({ mode: 'manual' }) })).status).toBe(200);
+  expect(t.hasReapTimer()).toBe(false);
+
+  // Switching back to auto arms it; stopping disarms it.
+  expect((await t.request('PUT', `/api/m/x/p/browser/forwards/${portA}`, { body: JSON.stringify({ mode: 'auto' }) })).status).toBe(200);
+  expect(t.hasReapTimer()).toBe(true);
+  expect((await t.request('DELETE', `/api/m/x/p/browser/forwards/${portA}`)).status).toBe(200);
+  expect(t.hasReapTimer()).toBe(false);
 });

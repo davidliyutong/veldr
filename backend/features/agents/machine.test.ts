@@ -306,4 +306,19 @@ describe('op detect', () => {
     await until(() => core.conns.size === 0, 'the stream to end', 5000);
     expect(await conn.reader.chunk()).toBeNull();
   });
+
+  // Periodic notifications reset the single-shot silence watchdog, keeping
+  // the stream alive well past silenceMs until notifications actually stop.
+  test('events reset the single-shot silence watchdog', async () => {
+    const { r, core } = await setup({ detect: { silenceMs: 120 } });
+    core.terminals = [];
+    const { conn } = await open(r, false);
+    for (let i = 1; i <= 4; i++) {
+      await new Promise((res) => setTimeout(res, 50));
+      core.notify('heartbeat', { seq: i });
+    }
+    expect(core.conns.size).toBe(1);
+    await until(() => core.conns.size === 0, 'the stream to end after silence', 5000);
+    expect(await conn.reader.chunk()).toBeNull();
+  });
 });

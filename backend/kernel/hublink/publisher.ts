@@ -19,6 +19,7 @@
 // of a headless hub, is thrown (the hub does not start).
 import { hostname, networkInterfaces, userInfo, type NetworkInterfaceInfo } from 'node:os';
 import { basename } from 'node:path';
+import { watchFiles } from '#shared/host/userfile.ts';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { keyFingerprint } from '#shared/proto/hublink/pairing.ts';
@@ -33,11 +34,13 @@ import { advertisedUrl, isWildcardHost, MAX_ADVERTISED, MAX_ADVERTISED_URL, pars
 import { RemoteErrorCode, type OfferEndpoints, type RemoteStatus } from './remote-types.ts';
 import { HublinkCloseReason, type HublinkServer } from './server.ts';
 import { clientSocketPath } from './socket-owner.ts';
-import { startWssEndpoint, WssEndpointError, type WssEndpoint } from './wss.ts';
+import { RENEW_BEFORE_DAYS, startWssEndpoint, WssEndpointError, type WssEndpoint } from './wss.ts';
 
-/** How often the WSS certificate is read again (a renewed operator
- * certificate, the self-signed one certified again when due). */
+/** Fallback/retry interval (ms) when checking or renewing a WSS certificate. */
 export const CERT_CHECK_MS = 60 * 60_000;
+
+const RENEW_LEAD_MS = RENEW_BEFORE_DAYS * 86_400_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Why sessions end when an endpoint is turned off. */
 export const PublishCloseReason = {
@@ -182,6 +185,7 @@ export function offerUrlsFor(i: OfferUrlInput): string[] {
 export class HubPublisher {
   private readonly o: HubPublisherOptions;
   private readonly sys: PublisherSystem;
+  private readonly certCheckOverride?: number;
   private readonly settings: Settings<(typeof REMOTE)['settings']>;
   readonly cloud: HubCloudConnector;
   private wss?: WssEndpoint;
@@ -191,12 +195,14 @@ export class HubPublisher {
   private sshError?: RemoteErrorCode;
   private chain: Promise<void> = Promise.resolve();
   private unsubscribe?: () => void;
-  private timer?: ReturnType<typeof setInterval>;
+  private certTimer?: ReturnType<typeof setTimeout>;
+  private certWatchAc?: AbortController;
   private started = false;
   private closed = false;
 
   constructor(o: HubPublisherOptions) {
     this.o = o;
+    this.certCheckOverride = o.system?.certCheckMs;
     const platform = o.system?.platform ?? process.platform;
     this.sys = {
       platform,
@@ -238,8 +244,11 @@ export class HubPublisher {
       if (changes.some((c) => c.key.startsWith('remote.'))) this.schedule();
     });
     await this.enqueue(() => this.apply(this.o.host.strictFlags));
-    this.timer = setInterval(() => this.checkCert(), this.sys.certCheckMs);
-    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  /** Whether a certificate renewal timer or file watcher is active (for tests). */
+  get hasCertMonitor(): boolean {
+    return this.certTimer !== undefined || this.certWatchAc !== undefined;
   }
 
   /** Applies the settings again (as a change of them does); resolves once applied. */
@@ -252,7 +261,7 @@ export class HubPublisher {
     if (this.closed) return;
     this.closed = true;
     this.unsubscribe?.();
-    if (this.timer !== undefined) clearInterval(this.timer);
+    this.clearCertMonitor();
     await this.chain;
     await this.cloud.close();
     await this.stopWss(HublinkCloseReason.ServerShutdown);
@@ -351,7 +360,69 @@ export class HubPublisher {
     }
   }
 
+  private clearCertMonitor(): void {
+    if (this.certTimer !== undefined) {
+      clearTimeout(this.certTimer);
+      this.certTimer = undefined;
+    }
+    if (this.certWatchAc) {
+      this.certWatchAc.abort();
+      this.certWatchAc = undefined;
+    }
+  }
+
+  /** Arms certificate monitoring ONLY while WSS is active:
+   *  - Self-signed cert: one single-shot timer scheduled for `notAfter - renewLead`
+   *    (stepped by MAX_TIMEOUT_MS if farther than ~24.8 days away), zero hourly polling.
+   *  - Operator cert/key files: event-driven directory watch via watchFiles().
+   *  - Explicit `system.certCheckMs` override (tests): capped single-shot timer. */
+  private armCertMonitor(ep: WssEndpoint, d: Desired, retryAfterMs?: number): void {
+    this.clearCertMonitor();
+    if (this.closed || this.wss !== ep) return;
+
+    if (!ep.selfSigned && this.certCheckOverride === undefined && retryAfterMs === undefined) {
+      const files = [d.cert, d.key].filter(Boolean);
+      if (files.length === 0) return;
+      const ac = new AbortController();
+      this.certWatchAc = ac;
+      void watchFiles(
+        ac.signal,
+        files,
+        () => {
+          if (!ac.signal.aborted && this.wss === ep) this.checkCert();
+        },
+        { debounceMs: 250, fallbackPollMs: this.sys.certCheckMs },
+      );
+      return;
+    }
+
+    const renewAt = Number.isFinite(ep.cert.notAfter) ? ep.cert.notAfter - RENEW_LEAD_MS + 1000 : Number.NaN;
+    let delay: number;
+    if (retryAfterMs !== undefined) {
+      delay = Math.max(1, retryAfterMs);
+    } else if (this.certCheckOverride !== undefined) {
+      delay = Math.max(1, this.certCheckOverride);
+    } else if (Number.isFinite(renewAt)) {
+      delay = Math.max(1, renewAt - Date.now());
+    } else {
+      delay = Math.max(1, this.sys.certCheckMs);
+    }
+    delay = Math.min(delay, MAX_TIMEOUT_MS);
+
+    this.certTimer = setTimeout(() => {
+      this.certTimer = undefined;
+      if (this.closed || this.wss !== ep) return;
+      if (this.certCheckOverride === undefined && retryAfterMs === undefined && Number.isFinite(renewAt) && Date.now() < renewAt) {
+        this.armCertMonitor(ep, this.desired());
+        return;
+      }
+      this.checkCert();
+    }, delay);
+    (this.certTimer as { unref?: () => void }).unref?.();
+  }
+
   private async stopWss(reason: string): Promise<void> {
+    this.clearCertMonitor();
     const ep = this.wss;
     if (!ep) return;
     this.wss = undefined;
@@ -389,6 +460,7 @@ export class HubPublisher {
         return;
       }
       this.wss = ep;
+      this.armCertMonitor(ep, d);
       logger(`WSS endpoint ${ep.url} (${ep.selfSigned ? 'self-signed certificate' : `certificate ${d.cert}`}, pin ${ep.spkiPin})`);
       audit.log(null, 'remote.publish', { endpoint: 'wss', state: 'listening', address: ep.url, self_signed: ep.selfSigned });
     } catch (e) {
@@ -416,9 +488,17 @@ export class HubPublisher {
         this.wssError = e instanceof WssEndpointError ? e.code : RemoteErrorCode.WssCertUnreadable;
         this.o.logger(`WSS endpoint ${ep.url}: the certificate cannot be read again, the one served stays: ${(e as Error).message}`);
         this.o.access.notify('remote');
+        if (this.wss === ep && !this.closed && (ep.selfSigned || this.certCheckOverride !== undefined)) {
+          this.armCertMonitor(ep, this.desired(), this.certCheckOverride ?? this.sys.certCheckMs);
+        }
         return;
       }
-      if (!changed) return;
+      if (!changed) {
+        if (this.wss === ep && !this.closed && (ep.selfSigned || this.certCheckOverride !== undefined)) {
+          this.armCertMonitor(ep, this.desired(), this.certCheckOverride ?? this.sys.certCheckMs);
+        }
+        return;
+      }
       await this.applyWss(this.desired(), false, { port: ep.port });
       const next = this.wss;
       if (next) {

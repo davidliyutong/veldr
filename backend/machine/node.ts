@@ -11,7 +11,7 @@
 // tells its sessions' hubs to move (Op.NodeDrain), and ends once they
 // left, at the latest after DRAIN_MAX_MS. A client of an older build uses
 // the node as it is: the protocol only grows.
-import { closeSync, openSync, rmSync } from 'node:fs';
+import { closeSync, openSync, rmSync, watch, type FSWatcher } from 'node:fs';
 import { access } from 'node:fs/promises';
 import type { Server, Socket } from 'node:net';
 import { posix } from 'node:path';
@@ -36,7 +36,7 @@ export interface NodeTiming {
   /** How long a node that was taken over serves the sessions that have
    * not moved: the longest bounded request. */
   drainMaxMs: number;
-  /** How often a node checks that its build is still there. */
+  /** Fallback interval (ms) to check that this build still exists when fs.watch is unavailable. */
   buildCheckMs: number;
   /** How long a client has to say hello. */
   helloMs: number;
@@ -46,8 +46,15 @@ export const NODE_TIMING: NodeTiming = {
   idleMs: 15_000,
   takeoverWaitMs: 5000,
   drainMaxMs: 10 * 60_000,
-  buildCheckMs: 5000,
+  buildCheckMs: 60_000,
   helloMs: 10_000,
+};
+
+/** Hook for tests to simulate fs.watch failures on the build file's directory. */
+export const nodeWatchHooks = {
+  watch(dir: string, options: { persistent?: boolean }, listener: (event: string, filename: string | Buffer | null) => void): FSWatcher {
+    return watch(dir, options, listener);
+  },
 };
 
 export interface NodeOptions {
@@ -211,6 +218,8 @@ export async function runNode(o: NodeOptions): Promise<void> {
     setTimeout(stop, t.drainMaxMs).unref();
   };
 
+  let stopBuildWatch: () => void = () => {};
+
   try {
     // Holding the lock, what is at the path is a dead node's or the one a
     // node taking leave left for this one.
@@ -219,33 +228,90 @@ export async function runNode(o: NodeOptions): Promise<void> {
     agent = new Agent({ instance: o.instance, dirs, logger: log, features: o.features, peerCred: o.peerCred, mcpExe: o.mcpExe });
     idleFrom();
     const build = o.build;
-    // The check is asynchronous, and one that has not returned (a home that
-    // stopped answering) is not stacked: the node's thread never waits.
+    // Watch the build file's directory for removal/rename so the node retires
+    // immediately without polling; fall back to a relaxed poll only if fs.watch
+    // cannot watch the directory or emits an error. The check is asynchronous
+    // and never stacked: the node's thread never waits on a hung home.
     let checking = false;
-    const retire = build
-      ? setInterval(() => {
-          if (checking || gone) return;
-          checking = true;
-          access(build)
-            .then(
-              () => {},
-              (e: NodeJS.ErrnoException) => {
-                if (e.code !== 'ENOENT' || gone) return;
-                // A build removed (a development build, an uninstalled one):
-                // a node started from another file takes the new clients.
-                log(`${build} is gone; taking no new client`);
-                leave(true);
-                if (clients === 0) stop();
-                else draining = true;
-              },
-            )
-            .finally(() => (checking = false));
-        }, t.buildCheckMs)
-      : undefined;
+    let recheck = false;
+    let buildWatcher: FSWatcher | undefined;
+    let retirePoll: ReturnType<typeof setInterval> | undefined;
+    stopBuildWatch = () => {
+      if (retirePoll !== undefined) {
+        clearInterval(retirePoll);
+        retirePoll = undefined;
+      }
+      if (buildWatcher) {
+        try {
+          buildWatcher.close();
+        } catch {
+          // already closed
+        }
+        buildWatcher = undefined;
+      }
+    };
+    const checkBuild = () => {
+      if (gone || !build) return;
+      if (checking) {
+        recheck = true;
+        return;
+      }
+      checking = true;
+      access(build)
+        .then(
+          () => {},
+          (e: NodeJS.ErrnoException) => {
+            if (e.code !== 'ENOENT' || gone) return;
+            // A build removed (a development build, an uninstalled one):
+            // a node started from another file takes the new clients.
+            log(`${build} is gone; taking no new client`);
+            stopBuildWatch();
+            leave(true);
+            if (clients === 0) stop();
+            else draining = true;
+          },
+        )
+        .finally(() => {
+          checking = false;
+          if (recheck && !gone) {
+            recheck = false;
+            checkBuild();
+          }
+        });
+    };
+    if (build) {
+      const startBuildFallback = () => {
+        if (gone || stopped.signal.aborted || retirePoll !== undefined) return;
+        stopBuildWatch();
+        retirePoll = setInterval(checkBuild, t.buildCheckMs);
+        retirePoll.unref?.();
+      };
+      const buildDir = posix.dirname(build);
+      const buildBase = posix.basename(build);
+      const matchBase = process.platform === 'darwin' ? buildBase.toLowerCase() : buildBase;
+      try {
+        buildWatcher = nodeWatchHooks.watch(buildDir, { persistent: false }, (_event, filename) => {
+          if (gone || stopped.signal.aborted) return;
+          if (filename == null || filename === '') {
+            checkBuild();
+            return;
+          }
+          const name = posix.basename(typeof filename === 'string' ? filename : filename.toString('utf8'));
+          if ((process.platform === 'darwin' ? name.toLowerCase() : name) === matchBase) checkBuild();
+        });
+        buildWatcher.on('error', startBuildFallback);
+        // Close any race where the build vanished before fs.watch attached.
+        checkBuild();
+      } catch {
+        checkBuild();
+        startBuildFallback();
+      }
+    }
     await new Promise<void>((r) => (stopped.signal.aborted ? r() : stopped.signal.addEventListener('abort', () => r(), { once: true })));
-    clearInterval(retire);
+    stopBuildWatch();
     clearTimeout(idle);
   } finally {
+    stopBuildWatch();
     leave(true);
     o.signal?.removeEventListener('abort', stop);
     await agent?.close();

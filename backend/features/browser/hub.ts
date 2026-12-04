@@ -55,7 +55,11 @@ export interface BrowserOptions extends Pick<ForwardsOptions, 'now' | 'maxForwar
 export interface BrowserFeature extends FeatureDef {
   /** The forwards, once the feature is set up. */
   forwards(): Forwards | undefined;
+  /** Whether a single-shot idle-reap timer is currently armed (for tests). */
+  hasReapTimer(): boolean;
 }
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const forwardMode = z.enum(['auto', 'manual']);
 
@@ -119,15 +123,58 @@ interface ListedPort {
 
 export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
   let forwards: Forwards | undefined;
+  let hasReapTimerRef = () => false;
   const def = defineFeature({
     id: 'browser',
     settings,
     setup(ctx) {
+      const now = o.now ?? Date.now;
+      const idleMsOf = () => {
+        const idle = ctx.settings.number('browser.forwardIdle');
+        return (Number.isFinite(idle) ? idle : DEFAULT_IDLE) * 60_000;
+      };
+      let reapTimer: ReturnType<typeof setTimeout> | undefined;
+      let serviceActive = false;
+      hasReapTimerRef = () => reapTimer !== undefined;
+
+      const clearReapTimer = () => {
+        if (reapTimer !== undefined) {
+          clearTimeout(reapTimer);
+          reapTimer = undefined;
+        }
+      };
+
+      const scheduleReap = () => {
+        clearReapTimer();
+        if (!serviceActive || !forwards) return;
+        const idleMs = idleMsOf();
+        if (idleMs <= 0) return;
+        let earliest = Infinity;
+        for (const f of forwards.list()) {
+          if (f.mode !== 'auto') continue;
+          const used = forwards.entry(f.m, f.port)?.used;
+          if (used !== undefined && used < earliest) earliest = used;
+        }
+        if (!Number.isFinite(earliest)) return;
+        // Forwards.reap expires when `now - used > idleMs` (strict >).
+        let delay = Math.max(1, earliest + idleMs - now() + 1);
+        if (o.reapEveryMs !== undefined) delay = Math.min(delay, Math.max(1, o.reapEveryMs));
+        delay = Math.min(delay, MAX_TIMEOUT_MS);
+        reapTimer = setTimeout(() => {
+          reapTimer = undefined;
+          if (!serviceActive || !forwards) return;
+          forwards.reap(idleMsOf(), !ctx.enabledFor('desktop'));
+          scheduleReap();
+        }, delay);
+        reapTimer.unref?.();
+      };
+
       const fw = new Forwards({
         ...o,
         logger: ctx.logger,
         onChange: (rev, stopped) => {
           ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
+          scheduleReap();
         },
         // A connection of a forward: a stream to the machine's agent, which
         // dials the port on the machine's own loopback.
@@ -148,16 +195,27 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
       });
       forwards = fw;
 
-      // Idle auto forwards end while the hub runs, all forwards (manual
-      // included) while the feature is off, and every one when the hub stops.
+      // Idle auto forwards end on a single-shot expiry timer armed only while
+      // at least one auto forward exists; disabling the feature closes all
+      // forwards immediately, and every forward ends when the hub stops.
       ctx.service('forwards', async (signal) => {
-        const reap = () => {
-          const idle = ctx.settings.number('browser.forwardIdle');
-          fw.reap((Number.isFinite(idle) ? idle : DEFAULT_IDLE) * 60_000, !ctx.enabledFor('desktop'));
-        };
-        const t = setInterval(reap, o.reapEveryMs ?? 30_000);
+        serviceActive = true;
+        const unsubSettings = ctx.settings.onChange((changes) => {
+          if (!serviceActive) return;
+          if (changes.some((ch) => ch.key === 'plugins.browser.enabled')) {
+            if (!ctx.enabledFor('desktop')) fw.reap(idleMsOf(), true);
+            scheduleReap();
+            return;
+          }
+          if (changes.some((ch) => ch.key === 'browser.forwardIdle')) {
+            scheduleReap();
+          }
+        });
+        scheduleReap();
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
-        clearInterval(t);
+        serviceActive = false;
+        clearReapTimer();
+        unsubSettings();
         fw.close();
       });
       const listeningCache = new CoalesceCache<ListedPort[]>({
@@ -243,5 +301,8 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
       });
     },
   });
-  return Object.assign(def, { forwards: () => forwards });
+  return Object.assign(def, {
+    forwards: () => forwards,
+    hasReapTimer: () => hasReapTimerRef(),
+  });
 }

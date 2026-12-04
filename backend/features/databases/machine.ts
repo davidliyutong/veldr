@@ -18,6 +18,7 @@ import { databasesProtocol } from './protocol.ts';
 import { ConflictFail } from './types.ts';
 
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
+const MAX_TIMEOUT_MS = 2_147_483_647;
 export const MAX_SQLITE_SESSIONS = 16;
 export const SQLITE_IDLE_MS = 10 * 60_000;
 
@@ -84,26 +85,53 @@ export const databasesMachine = (o: DatabasesMachineOptions = {}) =>
     const idleMs = Math.max(1_000, o.idleMs ?? SQLITE_IDLE_MS);
     const now = o.now ?? (() => Date.now());
     const sessions = new Map<string, SqliteSession>();
+    let reapTimer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+
+    const clearReapTimer = () => {
+      if (reapTimer !== undefined) {
+        clearTimeout(reapTimer);
+        reapTimer = undefined;
+      }
+    };
+
+    const scheduleReap = () => {
+      clearReapTimer();
+      if (closed || env.signal.aborted || sessions.size === 0) return;
+      let earliest = Infinity;
+      for (const s of sessions.values()) {
+        if (s.lastUsed < earliest) earliest = s.lastUsed;
+      }
+      if (!Number.isFinite(earliest)) return;
+      const delay = Math.min(MAX_TIMEOUT_MS, Math.max(1, earliest + idleMs - now()));
+      reapTimer = setTimeout(() => {
+        reapTimer = undefined;
+        void reap().finally(() => scheduleReap());
+      }, delay);
+      reapTimer.unref?.();
+    };
 
     const closePath = async (resolvedPath: string): Promise<boolean> => {
       const s = sessions.get(resolvedPath);
       if (!s) return false;
       sessions.delete(resolvedPath);
+      scheduleReap();
       await s.driver.close().catch(() => {});
       return true;
     };
 
     const reap = async (cutoffMs = idleMs): Promise<number> => {
       const cutoff = now() - cutoffMs;
-      let closed = 0;
+      let closedCount = 0;
       for (const [key, s] of [...sessions.entries()]) {
         if (s.lastUsed <= cutoff) {
           sessions.delete(key);
           await s.driver.close().catch(() => {});
-          closed++;
+          closedCount++;
         }
       }
-      return closed;
+      scheduleReap();
+      return closedCount;
     };
 
     const openDriver = async (resolvedPath: string, readOnly: boolean): Promise<SqliteDriver> => {
@@ -111,6 +139,7 @@ export const databasesMachine = (o: DatabasesMachineOptions = {}) =>
       if (existing) {
         if (existing.readOnly === readOnly) {
           existing.lastUsed = now();
+          scheduleReap();
           return existing.driver;
         }
         // Switching between read-only and read-write: close the prior handle
@@ -131,16 +160,13 @@ export const databasesMachine = (o: DatabasesMachineOptions = {}) =>
         driver,
         lastUsed: now(),
       });
+      scheduleReap();
       return driver;
     };
 
-    const reapTimer = setInterval(() => {
-      void reap();
-    }, 30_000);
-    reapTimer.unref?.();
-
     const closeAll = async () => {
-      clearInterval(reapTimer);
+      closed = true;
+      clearReapTimer();
       const list = [...sessions.values()];
       sessions.clear();
       await Promise.all(list.map((s) => s.driver.close().catch(() => {})));

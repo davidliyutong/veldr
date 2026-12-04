@@ -43,13 +43,16 @@ export function read(path: string): { data: Buffer | null; sig: Sig } {
   }
 }
 
-/** How a file's content and a directory's entries are flushed to disk
- * (tests replace them). */
+/** How a file's content and a directory's entries are flushed to disk, and
+ * how a directory is watched (tests replace them). */
 export const hooks = {
   syncFile(fd: number, _path: string): void {
     fs.fsyncSync(fd);
   },
   syncDir,
+  watch(dir: string, options: { persistent?: boolean }, listener: (event: string, filename: string | Buffer | null) => void): fs.FSWatcher {
+    return fs.watch(dir, options, listener);
+  },
 };
 
 /** Replaces the file atomically (mode 0600) and returns its new
@@ -131,19 +134,190 @@ function syncDir(dir: string): void {
 }
 
 /** Calls check every everyMs until signal aborts; resolves then. Stores use
- * it to notice edits made by hand: check compares the file's Sig with the
- * one it last read or wrote, and reloads when they differ. */
+ * it as a fallback when filesystem watching is unavailable: check compares
+ * the file's Sig with the one it last read or wrote, and reloads when they
+ * differ. */
 export function poll(signal: AbortSignal, everyMs: number, check: () => void): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve();
     const t = setInterval(check, everyMs);
-    signal.addEventListener(
-      'abort',
-      () => {
-        clearInterval(t);
-        resolve();
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearInterval(t);
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+export interface WatchFilesOptions {
+  /** Coalesce bursty filesystem events before calling check (default 75 ms;
+   * capped at fallbackPollMs when a smaller fallback interval is passed). */
+  debounceMs?: number;
+  /** Fallback polling interval used only when a parent directory does not
+   * exist yet, fs.watch fails/errors, or forcePoll is true (default 2000 ms). */
+  fallbackPollMs?: number;
+  /** Skip fs.watch and fall back directly to poll(). */
+  forcePoll?: boolean;
+}
+
+const DEFAULT_DEBOUNCE_MS = 75;
+const DEFAULT_FALLBACK_POLL_MS = 2000;
+const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+
+/** Watches paths for external edits (including atomic-rename saves) by
+ * watching each unique parent directory with fs.watch({ persistent: false })
+ * and coalescing bursts via debounceMs. Automatically falls back to poll()
+ * only when a parent directory does not exist yet, fs.watch throws or emits
+ * an error, or forcePoll is set. Always closes all watchers and clears timers
+ * on signal abort. */
+export function watchFiles(signal: AbortSignal, paths: readonly string[], check: () => void, opts: WatchFilesOptions = {}): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  const targets = paths.filter((p) => p.length > 0);
+  if (targets.length === 0) {
+    return new Promise<void>((resolve) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  const fallbackPollMs = Math.max(1, opts.fallbackPollMs ?? DEFAULT_FALLBACK_POLL_MS);
+  const debounceMs = opts.debounceMs !== undefined ? Math.max(0, opts.debounceMs) : Math.min(DEFAULT_DEBOUNCE_MS, fallbackPollMs);
+  if (opts.forcePoll) return poll(signal, fallbackPollMs, check);
+
+  // Group target basenames by unique parent directory so sibling files share
+  // one watcher and atomic renames replacing the file's inode are always seen.
+  const byDir = new Map<string, Set<string>>();
+  for (const p of targets) {
+    const dir = dirname(p);
+    const name = basename(p);
+    const key = CASE_INSENSITIVE_FS ? name.toLowerCase() : name;
+    let names = byDir.get(dir);
+    if (!names) byDir.set(dir, (names = new Set()));
+    names.add(key);
+  }
+
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const watchers: fs.FSWatcher[] = [];
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let settled = false;
+    let polling = false;
+    let retryWatchOnDir = false;
+
+    const clearDebounce = () => {
+      if (debounceTimer !== undefined) {
+        clearTimeout(debounceTimer);
+        debounceTimer = undefined;
+      }
+    };
+
+    const closeAll = (list: fs.FSWatcher[]) => {
+      for (const w of list.splice(0)) {
+        try {
+          w.close();
+        } catch {
+          // already closed
+        }
+      }
+    };
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', cleanup);
+      if (pollTimer !== undefined) {
+        clearInterval(pollTimer);
+        pollTimer = undefined;
+      }
+      clearDebounce();
+      closeAll(watchers);
+      resolve();
+    };
+
+    const scheduleCheck = () => {
+      if (settled || signal.aborted || polling) return;
+      clearDebounce();
+      if (debounceMs === 0) {
+        check();
+        return;
+      }
+      debounceTimer = setTimeout(() => {
+        debounceTimer = undefined;
+        if (!settled && !signal.aborted) check();
+      }, debounceMs);
+    };
+
+    const tryAttachWatchers = (): 'ok' | 'missing' | 'error' => {
+      const opened: fs.FSWatcher[] = [];
+      try {
+        for (const [dir, names] of byDir) {
+          let st: fs.Stats;
+          try {
+            st = fs.statSync(dir);
+          } catch (e) {
+            closeAll(opened);
+            return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'error';
+          }
+          if (!st.isDirectory()) {
+            closeAll(opened);
+            return 'error';
+          }
+          const w = hooks.watch(dir, { persistent: false }, (_event, filename) => {
+            if (settled || signal.aborted || polling) return;
+            if (filename == null || filename === '') {
+              scheduleCheck();
+              return;
+            }
+            const base = basename(typeof filename === 'string' ? filename : filename.toString('utf8'));
+            const key = CASE_INSENSITIVE_FS ? base.toLowerCase() : base;
+            if (names.has(key)) scheduleCheck();
+          });
+          w.on('error', () => startFallback(false));
+          opened.push(w);
+        }
+      } catch (e) {
+        closeAll(opened);
+        return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'error';
+      }
+      watchers.push(...opened);
+      return 'ok';
+    };
+
+    const startFallback = (allowUpgrade: boolean) => {
+      if (settled || signal.aborted || polling) return;
+      polling = true;
+      retryWatchOnDir = allowUpgrade;
+      clearDebounce();
+      closeAll(watchers);
+      pollTimer = setInterval(() => {
+        if (settled || signal.aborted) return;
+        check();
+        if (settled || signal.aborted || !retryWatchOnDir) return;
+        const res = tryAttachWatchers();
+        if (res === 'ok') {
+          polling = false;
+          retryWatchOnDir = false;
+          if (pollTimer !== undefined) {
+            clearInterval(pollTimer);
+            pollTimer = undefined;
+          }
+        } else if (res === 'error') {
+          retryWatchOnDir = false;
+        }
+      }, fallbackPollMs);
+    };
+
+    signal.addEventListener('abort', cleanup, { once: true });
+    const initial = tryAttachWatchers();
+    if (initial !== 'ok') startFallback(initial === 'missing');
+  });
+}
+
+/** Convenience wrapper over watchFiles for a single file path. */
+export function watchFile(signal: AbortSignal, path: string, check: () => void, opts?: WatchFilesOptions): Promise<void> {
+  return watchFiles(signal, path ? [path] : [], check, opts);
 }

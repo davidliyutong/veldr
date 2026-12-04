@@ -33,6 +33,7 @@ const tests = [
   'privacy',
   'protocol',
   'relay',
+  'remoteForwards',
   'screenshotMode',
   'startup',
   'titlebar',

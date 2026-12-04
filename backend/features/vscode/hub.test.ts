@@ -215,6 +215,19 @@ extended('idle code-servers are released', async () => {
   expect([s.ready, s.phase]).toEqual([false, 'idle']);
 });
 
+// Event-driven per-machine idle timer fires after idleMs (without waiting for
+// the old 60 s idleCheckMs poll) and is cancelled while a connection is open.
+test('per-machine idle timer arms when refs drop to 0 and cancels on new connection', async () => {
+  const vc = await newHub({ idle: 80, timing: { idleCheckMs: 60_000 } });
+  await ready(vc);
+  const ws = await vc.websocket('/m/local/code/stable');
+  await sleep(140);
+  expect(vc.agent.headers.some((h) => h.action === 'release')).toBe(false);
+  ws.ch!.close(1000, '');
+  await waitFor('released by per-machine timer', () => vc.agent.headers.some((h) => h.action === 'release'), 2000);
+  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
+});
+
 // The browsers' WebSocket channel holds code-server back while it is
 // behind: code-server's stream is not read until the channel drains.
 test('backpressure', async () => {

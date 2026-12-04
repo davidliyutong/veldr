@@ -102,7 +102,12 @@ export function serveDetect(o: DetectOptions = {}): OpHandler {
     const end = () => ended.abort();
     const out = new Outbox(conn.stream, o.maxQueued ?? MAX_QUEUED, end);
     const d = new Detector({ core: hc, send: (ev) => out.push(ev), signal, clock: o.clock, timing: o.timing, choices: o.choices });
-    let watchdog: ReturnType<typeof setInterval> | undefined;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const resetWatchdog = () => {
+      if (watchdog !== undefined) clearTimeout(watchdog);
+      if (signal.aborted) return;
+      watchdog = setTimeout(end, silence);
+    };
     try {
       await writeLine(conn.stream, { ok: true } satisfies Reply);
       // The hub sends nothing more: the stream ends when it closes it.
@@ -116,17 +121,16 @@ export function serveDetect(o: DetectOptions = {}): OpHandler {
       })();
       if (h.sessions) d.resolver = newResolver(ctx.home, (kind, cwd) => d.peers(kind, cwd));
       d.resync(sub.subscribed.terminals ?? []);
-      let heard = Date.now();
-      watchdog = setInterval(() => Date.now() - heard > silence && end(), Math.max(silence / 3, 10));
+      resetWatchdog();
       for (;;) {
         const n = await sub.events.recv(signal);
-        heard = Date.now();
+        resetWatchdog();
         d.event(n);
       }
     } catch {
       // the stream, the subscription or the agent ended
     } finally {
-      clearInterval(watchdog);
+      clearTimeout(watchdog);
       end();
       d.stopAll();
       sub.events.close();

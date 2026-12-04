@@ -165,6 +165,25 @@ describe('WebApps store', () => {
     expect(second.state()).toEqual({ version: 1, apps: [], profiles: [], rev: 1 });
   });
 
+  test('watch reloads event-driven on external file edit and stops cleanly on abort', async () => {
+    const file = tempFile();
+    const store = new WebApps(file);
+    store.load();
+    const ac = new AbortController();
+    const changed = new Promise<number>((resolve) => {
+      const off = store.onChange((rev) => {
+        off();
+        resolve(rev);
+      });
+    });
+    const done = store.watch(ac.signal, 10);
+    writeFileSync(file, JSON.stringify({ version: 1, profiles: [], apps: [{ id: 'a1', name: 'A1', url: 'https://example.com/' }] }));
+    expect(await changed).toBe(1);
+    expect(store.state().apps.map((a) => a.id)).toEqual(['a1']);
+    ac.abort();
+    await done;
+  });
+
   test('enforces 64 apps / 64 profiles limits and schema validation', () => {
     const store = new WebApps('');
     const makeProfiles = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `p${i}`, name: `Profile ${i}`, color: 'blue' }));
