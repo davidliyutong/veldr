@@ -22,7 +22,8 @@ import {
   type NodeInfo,
   type Reply,
 } from '#shared/proto/agentproto/index.ts';
-import { Session as Yamux, closeStream, type Stream } from '#shared/proto/yamux.ts';
+import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
+import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
 import { cleanEnv } from './env.ts';
 import type { ActionContext, MachineEnv, MachineSession, MachineSide, OpHandler } from './feature.ts';
@@ -33,6 +34,7 @@ import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
 import { linkCLI, serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
+import { serveTransportUpgrade } from './quic.ts';
 import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
 import { defaultShell } from './shell.ts';
 import { linkMCP, serveVault } from './vault.ts';
@@ -69,19 +71,24 @@ export class AgentSession implements MachineSession {
   /** SSH_CONNECTION of the ssh session the hub came through; "" for the
    * local machine. */
   readonly sshConn: string;
-  readonly ys: Yamux;
+  readonly mux: StreamMux;
   /** Its pipes to unix sockets (dial-unix), by path. */
   private readonly pipes = new Map<string, { open: number; last: number }>();
 
-  constructor(id: number, ys: Yamux, client: string, sshConn: string) {
+  constructor(id: number, mux: StreamMux, client: string, sshConn: string) {
     this.id = id;
-    this.ys = ys;
+    this.mux = mux;
     this.client = client;
     this.sshConn = sshConn;
   }
 
+  /** Alias for mux kept for callers inspecting the session multiplexer. */
+  get ys(): StreamMux {
+    return this.mux;
+  }
+
   get live(): boolean {
-    return !this.ys.closed;
+    return !this.mux.closed;
   }
 
   dialed(path: string): { open: number; last: number } {
@@ -107,7 +114,7 @@ export class AgentSession implements MachineSession {
   /** Opens a stream towards the hub with header h and reads its reply
    * within timeoutMs; the stream and its reader after the reply. */
   async ask(h: Header, timeoutMs: number, signal?: AbortSignal): Promise<{ conn: Conn; reply: Reply }> {
-    const stream = await this.ys.open();
+    const stream = await this.mux.open();
     const reader = new Reader(stream);
     const kill = () => stream.destroy(new Error('no answer'));
     const t = setTimeout(kill, timeoutMs);
@@ -146,6 +153,10 @@ export interface AgentOptions {
    * build's, when it is a compiled executable; none for a run from the
    * sources, whose entry module is no program. */
   mcpExe?: string;
+  /** Optional explicit path to the QUIC transport helper binary. */
+  quicBin?: string;
+  /** Optional UDP bind address for ephemeral QUIC listeners (default ':0'). */
+  quicBind?: string;
 }
 
 export class Agent {
@@ -165,11 +176,15 @@ export class Agent {
   private readonly termEnvs = new TermEnvStore();
   /** <data dir>/bin when the agent links its commands there (Info.cli_dir). */
   private readonly binDir: string | undefined;
+  private readonly quicBin?: string;
+  private readonly quicBind?: string;
 
   constructor(o: AgentOptions) {
     this.instance = o.instance;
     this.dirs = o.dirs;
     this.logger = o.logger;
+    this.quicBin = o.quicBin;
+    this.quicBind = o.quicBind;
     this.hc = new TerminalCore(o.instance, o.dirs, o.carryHC);
     this.fs = { ...FS_CALLS, ...o.fs };
     const env = this.env();
@@ -224,7 +239,7 @@ export class Agent {
   async close(): Promise<void> {
     this.stop.abort();
     this.termEnvs.clear();
-    for (const s of this.sessions) s.ys.close();
+    for (const s of this.sessions) s.mux.close();
     await Promise.race([Promise.allSettled([...this.running]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
     for (const [id, f] of this.features)
       try {
@@ -301,22 +316,23 @@ export class Agent {
     return [...this.sessions].filter((s) => s.live).sort((a, b) => a.id - b.id);
   }
 
-  /** Serves one hub's session over conn until it ends: the hub's process
-   * is client ("" when unknown), and it came through the ssh session
+  /** Serves one hub's session over conn (a raw Duplex wrapped in Yamux, or an
+   * already-established StreamMux such as QuicMux) until it ends: the hub's
+   * process is client ("" when unknown), and it came through the ssh session
    * sshConn ("" for the local machine). */
-  async serve(conn: Duplex, client: string, sshConn: string): Promise<void> {
-    const ys = new Yamux(conn, false, yamuxConfig);
-    const s = new AgentSession(++this.seq, ys, client, sshConn);
+  async serve(conn: Duplex | StreamMux, client: string, sshConn: string): Promise<void> {
+    const mux: StreamMux = isStreamMux(conn) ? conn : new Yamux(conn, false, yamuxConfig);
+    const s = new AgentSession(++this.seq, mux, client, sshConn);
     this.sessions.add(s);
     const ended = new AbortController();
-    const onStop = () => ys.close();
+    const onStop = () => mux.close();
     this.stop.signal.addEventListener('abort', onStop, { once: true });
     const requests = new Set<Promise<void>>();
     try {
       for (;;) {
-        let st: Stream;
+        let st: MuxStream;
         try {
-          st = await ys.accept();
+          st = await mux.accept();
         } catch {
           break;
         }
@@ -328,7 +344,7 @@ export class Agent {
       // The requests still running fail with their streams; they are waited
       // for, so that what they staged is gone.
       ended.abort();
-      ys.close();
+      mux.close();
       this.stop.signal.removeEventListener('abort', onStop);
       await Promise.race([Promise.allSettled([...requests]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
       this.sessions.delete(s);
@@ -358,7 +374,7 @@ export class Agent {
     return { ...env, client: s.client, session: s, signal };
   }
 
-  private async handle(s: AgentSession, stream: Stream, ended: AbortSignal): Promise<void> {
+  private async handle(s: AgentSession, stream: MuxStream, ended: AbortSignal): Promise<void> {
     const reader = new Reader(stream);
     const conn: Conn = { stream, reader };
     const t = setTimeout(() => stream.destroy(new Error('no header in time')), HEADER_MS);
@@ -416,6 +432,20 @@ export class Agent {
         }
         case Op.TermEnv:
           await serveTermEnvOp(conn, h, this.termEnvs, signal);
+          break;
+        case Op.TransportUpgrade:
+          await serveTransportUpgrade(conn, h, {
+            hostDir: this.dirs.host,
+            quicBin: this.quicBin,
+            quicBind: this.quicBind,
+            client: s.client,
+            sshConn: s.sshConn,
+            logger: this.logger,
+            signal,
+            agentSignal: this.stop.signal,
+            track: (p) => this.spawn(p),
+            serve: (mux, client, sshConn) => this.serve(mux, client, sshConn),
+          });
           break;
         case Op.Plugin:
           close = false;

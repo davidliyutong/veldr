@@ -293,6 +293,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `remote.cloud.url` | string | `""` | `--cloud-url` | – | `backend` |
 | `remote.cloud.publish` | `true`, `false` | `false` | – | – | `backend` |
 | `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
+| `machines.transport` | `auto`, `quic`, `yamux` | `"auto"` | – | per remote machine | `backend` |
 | `deps.channel` | `pinned`, `stable`, `beta` | `"pinned"` | – | – | `backend` |
 | `deps.manifestUrl` | string | `""` | – | – | `backend` |
 | `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |

@@ -817,6 +817,12 @@ export const zhCN: Messages = {
   'settings.machines.download': '机器自行下载构建',
   'settings.machines.download.desc':
     '缺少当前版本机器端构建的机器自行从发布页下载（按摘要校验），省下这台电脑的上传。关闭时，或机器无法下载时，由这台电脑通过 ssh 上传。',
+  'settings.machines.transport': '连接传输协议',
+  'settings.machines.transport.desc':
+    '中心服务与远端 SSH 机器之间复用数据流的方式。“自动”在可用时通过 UDP 升级到 QUIC，若 UDP 被阻断则静默回退到 SSH+Yamux。',
+  'settings.machines.transport.auto': '自动（优先 QUIC，失败回退 SSH）',
+  'settings.machines.transport.quic': '优先 QUIC（UDP）',
+  'settings.machines.transport.yamux': '仅 SSH+Yamux',
   'settings.performance.keptTerminals': '后台保留的终端数',
   'settings.performance.keptTerminals.desc': '切走后仍保持连接的终端数量，切回时立即显示并停在原来的位置。每个都占用内存；0 表示不保留。',
   'perf.usage': '当前占用',

@@ -839,6 +839,12 @@ export const en = {
   'settings.machines.download': 'Machines download their build',
   'settings.machines.download.desc':
     'A machine that lacks the machine build of this version downloads it from the release itself (checked by its digest), sparing this computer’s upload. Off, or when it cannot, this computer uploads it over ssh.',
+  'settings.machines.transport': 'Connection transport',
+  'settings.machines.transport.desc':
+    'How the hub multiplexes streams to remote SSH machines. Automatic upgrades to QUIC over UDP when available and falls back silently to SSH+Yamux if UDP is blocked.',
+  'settings.machines.transport.auto': 'Automatic (QUIC with SSH fallback)',
+  'settings.machines.transport.quic': 'Prefer QUIC (UDP)',
+  'settings.machines.transport.yamux': 'SSH+Yamux only',
   'settings.performance.keptTerminals': 'Terminals kept in the background',
   'settings.performance.keptTerminals.desc':
     'Terminals that stay connected after you switch away, so they come back at once where you left them. Each takes memory; 0 keeps none.',

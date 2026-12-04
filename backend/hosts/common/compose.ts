@@ -39,8 +39,9 @@ import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, validTarget, type Spec } from '#kernel/machines/spec.ts';
 import { dialNode } from '#kernel/machines/transport/local.ts';
+import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel/machines/transport/quic.ts';
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
-import { DOWNLOAD } from '#features/machines/settings.ts';
+import { DOWNLOAD, TRANSPORT } from '#features/machines/settings.ts';
 import { machinesFeature } from '#features/machines/hub.ts';
 import { terminalsFeature } from '#features/terminals/hub.ts';
 import { guiFeature } from '#features/gui/hub.ts';
@@ -330,6 +331,8 @@ export interface ComposeOptions {
   publish?: { headless: boolean; strictFlags: boolean };
   /** Optional path to the Go/Pion WebRTC L0 transport helper binary (`<slug>-rtc`). */
   rtcBin?: string;
+  /** Optional path to the Go/quic-go Hub↔Node QUIC transport helper binary (`<slug>-quic`). */
+  quicBin?: string;
   logger: Logger;
 }
 
@@ -426,6 +429,15 @@ export function composeHub(o: ComposeOptions): Composed {
         signal,
       );
       return { session, platform: `${platform.os}/${platform.arch}`, ...(upgraded ? { upgraded } : {}) };
+    },
+    upgradeTransport: async (spec, session, sshConn, signal) => {
+      const mode = settings.string(TRANSPORT, spec.id);
+      if (mode === 'yamux') return null;
+      const quicBin = resolveHubQuicBinary({ quicBin: o.quicBin });
+      if (!quicBin) return null;
+      const host = resolveQuicHost(spec, sshConn);
+      if (!host) return null;
+      return tryUpgradeToQuic(session, { host, quicBin, logger, signal });
     },
   });
 
