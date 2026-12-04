@@ -4,24 +4,16 @@
 //     `backend/shared/host/loopback.ts`) inside the Desktop main process.
 //   - Each accepted loopback TCP connection opens a hublink `forward` stream
 //     on the `bulk` lane (`{ t: 'forward', m, port }`) and pipes raw bytes
-//     bidirectionally with backpressure.
+//     bidirectionally with backpressure (via `./remoteForwards/loopback`).
 //   - Requires backend capability `forward.stream`; returns `upgrade_required`
 //     when a connected remote Hub lacks it.
 //   - Grants & entries are strictly scoped to `(hubId, deviceId, machineId, port)`:
 //     never shared across hubs even with identical machine IDs.
-//   - Matches P3a limits & semantics: max 32 forwards, max 128 concurrent
-//     connections per forward, `auto` (idle-expiring) vs `manual` (exempt from
-//     idle expiry), strict local port binding returning `port_in_use` while
-//     preserving the existing listener on rebind failure.
-//   - Lifecycle:
-//       * Transient disconnect: keeps local loopback listener open, destroys
-//         in-flight connections, refuses new connections cleanly, and resumes
-//         forwarding on the SAME local port when reconnected.
-//       * Device revocation, hub removal, explicit stop, or app exit: closes
-//         local loopback listeners and revokes grants immediately.
-import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
-import { inUse, other } from '../../backend/shared/host/loopback';
-import { CancelCode, type HublinkSession, type MuxStream } from '../../backend/shared/proto/hublink/index';
+//   - Lifecycle: transient disconnect keeps local listeners open and resumes on
+//     reconnect; revocation, removal, stop, or exit closes listeners immediately.
+import type { Socket } from 'node:net';
+import { inUse } from '../../backend/shared/host/loopback';
+import type { HublinkSession, MuxStream } from '../../backend/shared/proto/hublink/index';
 import type {
   RemoteForward,
   RemoteForwardListResult,
@@ -31,92 +23,28 @@ import type {
   RemoteForwardSetArgs,
   RemoteForwardsChangedEvent,
 } from '../../web/src/host/contract';
+import {
+  grantKey,
+  listenLocalLoopback,
+  MAX_REMOTE_FORWARD_LABEL_LEN,
+  pipeSocketAndStream,
+  RemoteForwardEntry,
+  sanitizeForwardLabel,
+  temporaryListenError,
+  type ForwardGrantKey,
+  type ListenLoopbackOptions,
+  type LoopbackListening,
+} from './remoteForwards/loopback';
 import { openHublinkForwardStream, type RemoteSessionProvider } from './remoteRouter';
+
+export { listenLocalLoopback, MAX_REMOTE_FORWARD_LABEL_LEN, sanitizeForwardLabel, type ListenLoopbackOptions, type LoopbackListening };
 
 export const FORWARD_STREAM_CAPABILITY = 'forward.stream';
 export const MAX_REMOTE_FORWARDS = 32;
 export const MAX_REMOTE_FORWARD_CONNS = 128;
-export const MAX_REMOTE_FORWARD_LABEL_LEN = 64;
-const MAX_CHUNK_BYTES = 32 * 1024;
 const DEFAULT_IDLE_MINUTES = 30;
 const DEFAULT_USE_EVERY_MS = 1_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
-
-/** Strips control & format chars, trims whitespace, caps to 64 code points. */
-export function sanitizeForwardLabel(raw: string | null | undefined): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const cleaned = raw.replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
-  if (!cleaned) return undefined;
-  return Array.from(cleaned).slice(0, MAX_REMOTE_FORWARD_LABEL_LEN).join('');
-}
-
-export interface LoopbackListening {
-  readonly servers: Server[];
-  readonly local: number;
-}
-
-export interface ListenLoopbackOptions {
-  readonly strict?: boolean;
-}
-
-function listenOn(host: string, port: number): Promise<Server> {
-  return new Promise((resolve, reject) => {
-    const s = createServer({ pauseOnConnect: false });
-    s.once('error', reject);
-    s.listen({ host, port, ipv6Only: host.includes(':'), exclusive: true }, () => {
-      s.off('error', reject);
-      resolve(s);
-    });
-  });
-}
-
-function temporaryListenError(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException | null)?.code;
-  return code === 'EMFILE' || code === 'ENFILE' || code === 'ECONNABORTED' || code === 'ETIMEDOUT';
-}
-
-/** Binds strictly on `127.0.0.1` and `::1` (matching P3a `listenLoopback`). */
-export async function listenLocalLoopback(pref: number, opts?: ListenLoopbackOptions): Promise<LoopbackListening> {
-  const attempt = async (port: number, strict: boolean): Promise<LoopbackListening> => {
-    let l4: Server;
-    try {
-      l4 = await listenOn('127.0.0.1', port);
-    } catch (err) {
-      if (strict && inUse(err)) throw Object.assign(new Error(`local port ${port} is already in use`), { code: 'port_in_use' });
-      throw err;
-    }
-    const local = (l4.address() as AddressInfo).port;
-    const o = await other(l4.address(), listenOn);
-    if (o.other) return { servers: [l4, o.other], local };
-    if (o.owned) return { servers: [l4], local };
-    l4.close();
-    if (strict && inUse(o.err)) throw Object.assign(new Error(`local port ${port} is already in use`), { code: 'port_in_use' });
-    throw o.err ?? new Error('the other loopback address of the port is unavailable');
-  };
-
-  if (opts?.strict) {
-    if (!Number.isInteger(pref) || pref < 1024 || pref > 65535) {
-      throw Object.assign(new Error('local port must be 1024 to 65535'), { code: 'bad_request' });
-    }
-    return attempt(pref, true);
-  }
-  if (pref >= 1024) {
-    try {
-      return await attempt(pref, false);
-    } catch {
-      // fall through to ephemeral port
-    }
-  }
-  let lastErr: unknown;
-  for (let i = 0; i < 5; i++) {
-    try {
-      return await attempt(0, false);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  throw lastErr;
-}
 
 export interface RemoteForwardsOptions {
   readonly sessions: RemoteSessionProvider;
@@ -131,96 +59,6 @@ export interface RemoteForwardsOptions {
   readonly useEveryMs?: number;
   readonly idleMs?: () => number;
   readonly reapEveryMs?: number;
-}
-
-interface ForwardGrantKey {
-  readonly hubId: string;
-  readonly deviceId: string;
-  readonly m: string;
-  readonly port: number;
-}
-
-function grantKey(k: ForwardGrantKey): string {
-  return `${k.hubId}\0${k.deviceId}\0${k.m}\0${k.port}`;
-}
-
-class RemoteForwardEntry {
-  readonly hubId: string;
-  readonly deviceId: string;
-  readonly m: string;
-  readonly port: number;
-  readonly local: number;
-  readonly servers: Server[];
-  readonly created: string;
-  mode: RemoteForwardMode;
-  label?: string;
-  used: number;
-  suspended: boolean;
-  conns = 0;
-  readonly sockets = new Set<Socket>();
-  readonly streams = new Set<MuxStream>();
-  closed = false;
-
-  constructor(
-    k: ForwardGrantKey,
-    l: LoopbackListening,
-    now: number,
-    o: { mode: RemoteForwardMode; label?: string; created?: string; suspended: boolean },
-  ) {
-    this.hubId = k.hubId;
-    this.deviceId = k.deviceId;
-    this.m = k.m;
-    this.port = k.port;
-    this.local = l.local;
-    this.servers = l.servers;
-    this.mode = o.mode;
-    this.label = o.label;
-    this.created = o.created ?? new Date(now).toISOString();
-    this.used = now;
-    this.suspended = o.suspended;
-  }
-
-  public(): RemoteForward {
-    return {
-      hubId: this.hubId,
-      m: this.m,
-      port: this.port,
-      local: this.local,
-      mode: this.mode,
-      ...(this.label ? { label: this.label } : {}),
-      created: this.created,
-      connections: this.conns,
-      ...(this.suspended ? { suspended: true } : {}),
-    };
-  }
-
-  /** Destroys all active piped sockets/streams while keeping the loopback listeners open. */
-  dropActiveConnections(reason = 'hub_disconnected'): void {
-    for (const s of [...this.sockets]) s.destroy();
-    for (const st of [...this.streams]) {
-      try {
-        st.cancel(CancelCode.CANCELLED, reason);
-      } catch {
-        // ignore
-      }
-    }
-    this.sockets.clear();
-    this.streams.clear();
-  }
-
-  /** Closes the loopback listeners AND destroys all active sockets/streams permanently. */
-  end(reason = 'stopped'): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.dropActiveConnections(reason);
-    for (const srv of this.servers) {
-      try {
-        srv.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
 }
 
 /** Manages local loopback listeners for all remote Hub windows in the Desktop main process. */
@@ -569,98 +407,11 @@ export class RemoteForwardsManager {
       return;
     }
     entry.streams.add(stream);
-    this.pipeSocketAndStream(entry, sock, stream);
-  }
-
-  private pipeSocketAndStream(entry: RemoteForwardEntry, sock: Socket, stream: MuxStream): void {
-    let finished = false;
-    let sockEnded = false;
-    let streamEnded = false;
-
-    const noteUse = () => {
-      const t = this.now();
-      if (t - entry.used >= this.useEveryMs) {
-        entry.used = t;
-        if (entry.mode === 'auto') this.scheduleReap();
-      }
-    };
-
-    const cleanup = (cancelStream: boolean, reason = '') => {
-      if (finished) return;
-      finished = true;
-      entry.streams.delete(stream);
-      if (!sock.destroyed) sock.destroy();
-      if (cancelStream && !stream.closed) {
-        try {
-          stream.cancel(CancelCode.CANCELLED, reason);
-        } catch {
-          // ignore
-        }
-      }
-    };
-
-    const maybeFinish = () => {
-      if (sockEnded && streamEnded) cleanup(false);
-    };
-
-    // Hublink forward stream -> local loopback socket
-    stream.onMessage((chunk) => {
-      if (finished || chunk.byteLength === 0) return;
-      noteUse();
-      if (sock.destroyed) {
-        cleanup(true, 'socket closed');
-        return;
-      }
-      const ok = sock.write(chunk);
-      if (!ok) {
-        stream.pause();
-        sock.once('drain', () => {
-          if (!finished) stream.resume();
-        });
-      }
+    pipeSocketAndStream(entry, sock, stream, {
+      now: this.now,
+      useEveryMs: this.useEveryMs,
+      onAutoUsed: () => this.scheduleReap(),
     });
-
-    stream.onEnd(() => {
-      streamEnded = true;
-      try {
-        sock.end();
-      } catch {
-        // ignore
-      }
-      maybeFinish();
-    });
-
-    stream.onCancel(() => cleanup(false));
-
-    // Local loopback socket -> hublink forward stream (bulk lane, chunked with flow control)
-    const pumpInbound = async () => {
-      try {
-        for await (const raw of sock) {
-          if (finished) break;
-          noteUse();
-          const buf = raw instanceof Uint8Array ? raw : Buffer.from(String(raw));
-          for (let off = 0; off < buf.byteLength; off += MAX_CHUNK_BYTES) {
-            if (finished) break;
-            const slice = buf.subarray(off, Math.min(off + MAX_CHUNK_BYTES, buf.byteLength));
-            await stream.send(slice);
-          }
-        }
-        if (!finished) {
-          sockEnded = true;
-          stream.end();
-          maybeFinish();
-        }
-      } catch {
-        if (!finished) cleanup(true, 'socket read error');
-      }
-    };
-
-    sock.once('error', () => cleanup(true, 'socket error'));
-    sock.once('close', () => {
-      if (!sockEnded && !finished) cleanup(true, 'socket closed');
-    });
-
-    void pumpInbound();
   }
 
   /** Explicitly stops one forward, closing its loopback listener and revoking its grant. */

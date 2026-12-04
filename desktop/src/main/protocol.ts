@@ -1,0 +1,131 @@
+// Session permissions, remote hub protocol routing, web-contents navigation guards,
+// and renderer MessagePort channel dispatch for the desktop main process.
+import { app, ipcMain, MessageChannelMain, session, shell, systemPreferences, type Session } from 'electron';
+import { electronPort, refuseChannel, type ElectronPort } from '../../../backend/hosts/desktop/bridge';
+import { channels } from '../bridge';
+import { createViteProxy } from '../devMode';
+import { channelHead, isChannelId } from '../hub';
+import { parseRemoteHubOrigin, remoteHubOrigin, remoteHubPartition } from '../origin';
+import type { Platform } from '../platform';
+import { allowPermission, APP_PARTITION, appWindowPreferences, isExternal, isInternal } from '../policy';
+import { serveRemoteHub, windowChannelHead } from '../protocol';
+import { RemoteWindowRouter } from '../remoteRouter';
+import { DEFAULT_LOCAL_HUB_ID } from '../vscodeHost';
+import type { MainState } from './state';
+
+export function openExternal(url: string): void {
+  if (isExternal(url)) void shell.openExternal(url).catch(console.error);
+}
+
+export function installWindowPermissions(ses: Session, winOrigin: string, platform: Platform): void {
+  ses.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const ok = allowPermission(permission, details.requestingUrl, contents.getURL(), winOrigin, details);
+    if (!ok) {
+      callback(false);
+      return;
+    }
+    if (permission === 'media' && platform === 'darwin') {
+      void systemPreferences
+        .askForMediaAccess('microphone')
+        .then((granted) => callback(granted))
+        .catch(() => callback(false));
+      return;
+    }
+    callback(true);
+  });
+  ses.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+    return allowPermission(permission, details.requestingUrl || requestingOrigin, contents?.getURL() || '', winOrigin, details);
+  });
+}
+
+export function ensureRemoteHubRouter(state: MainState, hubId: string): RemoteWindowRouter | undefined {
+  if (!state.hub || !state.remoteHubs || hubId === DEFAULT_LOCAL_HUB_ID) return undefined;
+  let router = state.remoteRouters.get(hubId);
+  if (!router) {
+    router = new RemoteWindowRouter({
+      hubId,
+      localHub: state.hub,
+      remote: state.remoteHubs,
+      portOf: (end) => electronPort(end as ElectronPort),
+    });
+    state.remoteRouters.set(hubId, router);
+  }
+  const part = remoteHubPartition(hubId);
+  const ses = session.fromPartition(part);
+  if (!state.configuredHubSessions.has(ses)) {
+    state.configuredHubSessions.add(ses);
+    const hubOrigin = remoteHubOrigin(hubId);
+    state.sessionOrigins.set(ses, { origin: hubOrigin, partition: part });
+    serveRemoteHub(ses, router, hubOrigin, state.devViteOrigin ? { devProxy: createViteProxy(state.devViteOrigin) } : undefined);
+    installWindowPermissions(ses, hubOrigin, state.platform);
+  }
+  return router;
+}
+
+/** Installs navigation, redirect, and window.open guards on every app window
+ * (program windows, standalone windows); native browser WebContentsViews and
+ * isolated VS Code WebContentsViews install their own stricter handlers. */
+export function installWebContentsGuard(state: MainState): void {
+  app.on('web-contents-created', (_event, contents) => {
+    if (state.adapters.isManagedGuestSession(contents.session)) return;
+    // The app's own windows keep Electron's user agent (the fallback is the browser views').
+    contents.setUserAgent(state.electronUserAgent);
+    const info = state.sessionOrigins.get(contents.session) ?? { origin: state.origin, partition: APP_PARTITION };
+    contents.on('will-navigate', (event, url) => {
+      if (!isInternal(url, info.origin)) {
+        event.preventDefault();
+        openExternal(url);
+      }
+    });
+    contents.on('will-redirect', (event, url, _inPlace, isMainFrame) => {
+      if (isMainFrame && !isInternal(url, info.origin)) event.preventDefault();
+    });
+    contents.setWindowOpenHandler(({ url }) => {
+      // The app's other windows (program windows, standalone windows): its
+      // session, and the channels to the hub in each frame.
+      if (isInternal(url, info.origin)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: { webPreferences: appWindowPreferences(state.framePreloadPath, info.partition) },
+        };
+      }
+      openExternal(url);
+      return { action: 'deny' };
+    });
+  });
+}
+
+/** Registers the MessagePort channel bridge (`channels.openChannel`) for local,
+ * remote hub, and isolated VS Code frames. */
+export function registerOpenChannelIpc(state: MainState): void {
+  ipcMain.on(channels.openChannel, (event, id: unknown, path: unknown, protocols: unknown) => {
+    const frame = event.senderFrame;
+    if (!frame || !isChannelId(id)) return;
+    const { port1, port2 } = new MessageChannelMain();
+    const appHead = channelHead(frame.origin, path, protocols);
+    if (appHead && state.hub) {
+      void state.hub.connect(appHead, port1);
+    } else {
+      const remoteParsed = parseRemoteHubOrigin(frame.origin);
+      if (remoteParsed) {
+        const remoteOrigin = remoteHubOrigin(remoteParsed.hubId);
+        const remoteHead = windowChannelHead(frame.origin, remoteOrigin, path, protocols);
+        const router = remoteHead ? ensureRemoteHubRouter(state, remoteParsed.hubId) : undefined;
+        if (remoteHead && router) void router.connectChannel(remoteHead, port1);
+        else refuseChannel(electronPort(port1), 'refused');
+      } else {
+        const codeResolved = state.vscodeHost?.resolveChannelHead(frame.origin, path, protocols);
+        if (codeResolved && codeResolved.hubId === DEFAULT_LOCAL_HUB_ID && state.hub) {
+          void state.hub.connect(codeResolved.head, port1);
+        } else if (codeResolved) {
+          const router = ensureRemoteHubRouter(state, codeResolved.hubId);
+          if (router) void router.dispatchBackendChannel(codeResolved.head, port1);
+          else refuseChannel(electronPort(port1), 'refused');
+        } else {
+          refuseChannel(electronPort(port1), 'refused');
+        }
+      }
+    }
+    frame.postMessage(channels.channelPort, id, [port2]);
+  });
+}
