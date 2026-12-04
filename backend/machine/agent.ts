@@ -185,7 +185,7 @@ export class Agent {
     this.logger = o.logger;
     this.quicBin = o.quicBin;
     this.quicBind = o.quicBind;
-    this.hc = new TerminalCore(o.instance, o.dirs, o.carryHC);
+    this.hc = new TerminalCore(o.instance, o.dirs, o.carryHC, { logger: o.logger });
     this.fs = { ...FS_CALLS, ...o.fs };
     const env = this.env();
     for (const side of o.features) {
@@ -247,6 +247,11 @@ export class Agent {
       } catch (e) {
         this.logger(`${id}: close: ${(e as Error).message}`);
       }
+    try {
+      await this.hc.close();
+    } catch (e) {
+      this.logger(`termcore: close: ${(e as Error).message}`);
+    }
   }
 
   get signal(): AbortSignal {
@@ -271,6 +276,7 @@ export class Agent {
       environ: cleanEnv(),
       logger: this.logger,
       signal,
+      detached: { runDir: this.dirs.run, useDetached: this.hc.internalActive },
     });
     return {
       instance: this.instance,
