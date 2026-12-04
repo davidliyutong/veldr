@@ -412,8 +412,8 @@ export async function addDiffGutterActions(actions: readonly DiffGutterAction[])
 }
 
 /** A diff editor in el (original left, modified right); whether it
- * collapses unchanged regions and shows the sides inline is the caller's
- * (the Git plugin's settings). */
+ * collapses unchanged regions, shows the sides inline, and wraps long lines
+ * is the caller's (the Git plugin's settings). */
 export async function createDiffEditor(
   el: HTMLElement,
   opts: MonacoNs.editor.IStandaloneDiffEditorConstructionOptions = {},
@@ -423,6 +423,7 @@ export async function createDiffEditor(
     ...defaultEditorOptions,
     ...unicodeOptions(),
     ...fontOptions(),
+    diffWordWrap: 'off',
     theme: themeName(),
     ...opts,
   });

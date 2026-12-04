@@ -98,7 +98,7 @@ import { binaryKind, contentChange, sideLabel } from '../plugins/git/BinaryDiff'
 import type { Blob as GitBlob, StatusFile } from '../plugins/git/api';
 import { repoKey, useGit } from '../plugins/git/state';
 import { useSettings } from '../settings';
-import { DIFF_FOLD, DIFF_INLINE, resetDiffPrefs } from '../plugins/git/diffPrefs';
+import { DIFF_FOLD, DIFF_INLINE, DIFF_WORD_WRAP, resetDiffPrefs } from '../plugins/git/diffPrefs';
 import { MAX_MEDIA_FILE_BYTES, resetMediaCache } from '../lib/mediaCache';
 import { confirmDialog } from '../dialog';
 import { keptEdit } from '../unsaved';
@@ -195,7 +195,9 @@ describe('binary diffs', () => {
     await flush();
   };
   const button = (label: string) =>
-    [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.title === label || b.textContent?.trim() === label);
+    [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.title === label || b.getAttribute('aria-label') === label || b.textContent?.trim() === label,
+    );
   const heads = () => [...host.querySelectorAll('.git-media-head')].map((h) => h.textContent);
   const sides = () => [...host.querySelectorAll<HTMLElement>('.git-media-body')].map((b) => b.dataset.side);
   const layout = () => host.querySelector<HTMLElement>('.git-media')?.dataset.layout;
@@ -217,6 +219,7 @@ describe('binary diffs', () => {
       const values = { ...st.values };
       delete values[DIFF_FOLD];
       delete values[DIFF_INLINE];
+      delete values[DIFF_WORD_WRAP];
       return { values };
     });
     stubFetch();
@@ -256,6 +259,7 @@ describe('binary diffs', () => {
     for (const label of [
       t('git.diff.next'),
       t('git.diff.fold'),
+      t('git.diff.wordWrap'),
       t('git.diff.stageRanges'),
       t('git.diff.discardRanges.button'),
       t('git.diff.save'),
@@ -418,10 +422,75 @@ describe('binary diffs', () => {
   it('an SVG that is text is compared as text', async () => {
     versions['index:logo.svg'] = { text: '<svg/>\n' };
     versions['worktree:logo.svg'] = { text: '<svg></svg>\n' };
+    // Even with status size/mtime metadata present, SVG still reads blob and diffs as text.
+    statusFiles = [{ path: 'logo.svg', x: '.', y: 'M', kind: 'changed', size: 12, mtime: 100 }];
     await render({ mode: 'worktree', path: 'logo.svg' });
     expect(host.querySelector('.git-media')).toBeNull();
     expect(host.querySelector<HTMLElement>('.git-diff-host')!.hidden).toBe(false);
     expect(editor.model!.modified.getValue()).toBe('<svg></svg>\n');
+    expect(
+      requests
+        .filter((r) => r.kind === 'blob')
+        .map((r) => r.key)
+        .sort(),
+    ).toEqual(['index:logo.svg', 'worktree:logo.svg']);
+  });
+
+  it('skips worktree gitApi.blob for known binary images/PDFs when status metadata is already present', async () => {
+    const img = PNG('large-worktree');
+    versions['index:photo.png'] = { body: PNG('old') };
+    versions['worktree:photo.png'] = { body: img };
+    statusFiles = [{ path: 'photo.png', x: '.', y: 'M', kind: 'changed', size: img.length, mtime: 4200 }];
+    const k = repoKey('m', ROOT);
+    useGit.setState({
+      repos: {
+        [k]: {
+          status: { ahead: 0, behind: 0, files: statusFiles },
+          version: 1,
+          refs: 1,
+          readAt: Date.now(),
+        },
+      },
+    });
+    await render({ mode: 'worktree', path: 'photo.png' });
+    expect(layout()).toBe('side');
+    expect(heads()).toEqual([`${t('git.diff.side.index')}${PNG('old').length} B`, `${t('git.diff.side.worktree')}${img.length} B`]);
+    // Only the index side asked gitApi.blob; worktree reused status metadata and rendered via /file.
+    expect(requests.filter((r) => r.kind === 'blob').map((r) => r.key)).toEqual(['index:photo.png']);
+    expect(requests.filter((r) => r.kind === 'file').map((r) => r.key)).toEqual(['worktree:photo.png']);
+
+    // Explicit Reload still fetches fresh blobs for both sides.
+    requests.length = 0;
+    await act(async () => button(t('git.diff.reload'))!.click());
+    await flush();
+    expect(
+      requests
+        .filter((r) => r.kind === 'blob')
+        .map((r) => r.key)
+        .sort(),
+    ).toEqual(['index:photo.png', 'worktree:photo.png']);
+
+    // Untracked binary PDF skips blob completely (0 blob requests).
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    requests.length = 0;
+    const untrackedPdf = PDF('untracked-doc');
+    versions['worktree:new.pdf'] = { body: untrackedPdf };
+    statusFiles = [{ path: 'new.pdf', x: '?', y: '?', kind: 'untracked', size: untrackedPdf.length, mtime: 5000 }];
+    useGit.setState({
+      repos: {
+        [k]: {
+          status: { ahead: 0, behind: 0, files: statusFiles },
+          version: 1,
+          refs: 1,
+          readAt: Date.now(),
+        },
+      },
+    });
+    await render({ mode: 'worktree', path: 'new.pdf', untracked: true });
+    expect(heads()).toEqual([`${t('git.diff.side.worktree')}${untrackedPdf.length} B${t('git.diff.added')}`]);
+    expect(requests.filter((r) => r.kind === 'blob')).toEqual([]);
+    expect(requests.filter((r) => r.kind === 'file').map((r) => r.key)).toEqual(['worktree:new.pdf']);
   });
 });
 

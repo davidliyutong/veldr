@@ -11,7 +11,7 @@ import type { Level } from '#kernel/access/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, checkGuarded, localSpec, running, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
-import { auditFields, blobTag, gitFeature, MAX_BODY, queryParams } from './hub.ts';
+import { auditFields, blobTag, estimateCacheBytes, gitFeature, MAX_BODY, queryParams } from './hub.ts';
 import { BODY_READS, gitProtocol, MAX_RAW, READ_MS, READS, STREAM_READS, WRITE_MS, WRITES } from './protocol.ts';
 import { settings } from './settings.ts';
 
@@ -36,7 +36,12 @@ interface Call {
  * action's reply with the bytes of bytes after it. */
 async function withMachine(
   reply: (action: string, params: Record<string, unknown>) => Reply,
-  o: { level?: Level; local?: Info; bytes?: (action: string, params: Record<string, unknown>) => Buffer | undefined } = {},
+  o: {
+    level?: Level;
+    local?: Info;
+    bytes?: (action: string, params: Record<string, unknown>) => Buffer | undefined;
+    stream?: (action: string, params: Record<string, unknown>, s: AgentStream['stream']) => Promise<void>;
+  } = {},
 ) {
   const calls: Call[] = [];
   const serve = async (h: Header, conn: AgentStream) => {
@@ -51,8 +56,11 @@ async function withMachine(
         await writeLine(conn.stream, { ok: true, plugin_length: body.length });
         await write(conn.stream, body);
       } else await writeLine(conn.stream, rep);
-      const after = o.bytes?.(h.action ?? '', params);
-      if (after) await write(conn.stream, after);
+      if (o.stream) await o.stream(h.action ?? '', params, conn.stream);
+      else {
+        const after = o.bytes?.(h.action ?? '', params);
+        if (after) await write(conn.stream, after);
+      }
     } finally {
       conn.reader.release();
       closeStream(conn.stream);
@@ -275,13 +283,19 @@ test('raw', async () => {
   const oid = 'ab'.repeat(20);
   const bytes = Buffer.from('%PDF-1.7\n\u0000\u00ffbinary\n%%EOF\n', 'latin1');
   const big = Buffer.alloc(300 << 10, 7);
+  const overRawSize = MAX_RAW + 16;
+  const chunk1M = Buffer.alloc(1 << 20, 0x42);
   const { tc, calls } = await withMachine(
     (_a, p) => {
       switch (p.path) {
         case 'gone.png':
           return { ok: true, plugin: { exists: false, size: 0 } };
         case 'huge.pdf':
+          // Older node replying with tooLarge: true and sending no body.
           return { ok: true, plugin: { exists: true, oid, size: MAX_RAW + 1, tooLarge: true } };
+        case 'streamed-over-64m.pdf':
+          // Node streaming a >64 MiB blob directly with no Hub-side MAX_RAW rejection.
+          return { ok: true, plugin: { exists: true, oid, size: overRawSize } };
         case 'big.png':
           return { ok: true, plugin: { exists: true, oid, size: big.length } };
       }
@@ -289,7 +303,19 @@ test('raw', async () => {
     },
     {
       level: 'view',
-      bytes: (_a, p) => (p.hash === oid || p.path === 'gone.png' || p.path === 'huge.pdf' ? undefined : p.path === 'big.png' ? big : bytes),
+      stream: async (_a, p, s) => {
+        if (p.hash === oid || p.path === 'gone.png' || p.path === 'huge.pdf') return;
+        if (p.path === 'streamed-over-64m.pdf') {
+          let left = overRawSize;
+          while (left > 0) {
+            const n = Math.min(left, chunk1M.length);
+            await write(s, n === chunk1M.length ? chunk1M : chunk1M.subarray(0, n));
+            left -= n;
+          }
+          return;
+        }
+        await write(s, p.path === 'big.png' ? big : bytes);
+      },
     },
   );
   let res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=d/a.pdf&source=abc1234&parent=1');
@@ -326,7 +352,13 @@ test('raw', async () => {
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([404, 'not_found']);
   res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=huge.pdf&source=head');
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([413, 'too_large']);
-  expect(calls.map((c) => c.action)).toEqual(Array(7).fill('raw'));
+  // Files larger than MAX_RAW stream directly through the hub without artificial rejection.
+  res = await tc.request('GET', '/api/m/x/p/git/raw?repo=/r&path=streamed-over-64m.pdf&source=head');
+  expect([res.status, res.headers.get('Content-Length')]).toEqual([200, String(overRawSize)]);
+  let streamed = 0;
+  for await (const chunk of res.body!) streamed += chunk.byteLength;
+  expect(streamed).toBe(overRawSize);
+  expect(calls.map((c) => c.action)).toEqual(Array(8).fill('raw'));
   expect(calls[0].params).toEqual({ repo: '/r', path: 'd/a.pdf', source: 'abc1234', parent: 1 });
   expect(calls[3].params).toEqual({ repo: '/r', path: 'a.pdf', source: 'head', hash: oid });
   expect(calls[4].params).toEqual({ repo: '/r', path: 'a.pdf', source: 'head' });
@@ -391,6 +423,7 @@ test('settings', () => {
     'git.untrackedChanges': 'mixed',
     'git.diffCollapseUnchanged': true,
     'git.diffInline': false,
+    'git.diffWordWrap': false,
     'git.autoFetch': 0,
     'git.confirmSync': false,
     'git.graphPageSize': 300,
@@ -400,6 +433,7 @@ test('settings', () => {
     ['git.autoFetch', -1],
     ['git.graphPageSize', 10],
     ['git.diffCollapseUnchanged', 'yes'],
+    ['git.diffWordWrap', 'yes'],
   ] as const)
     expect(() => st.set(k, '', bad)).toThrow();
   st.set('git.graphPageSize', '', 500);
@@ -453,4 +487,59 @@ test('caches reads within TTL, coalesces concurrent reads, and invalidates on wr
   now += 5000;
   const r5 = await tc.request('GET', '/api/m/x/p/git/status?repo=/r');
   expect([r5.status, statusCalls]).toEqual([200, 3]);
+});
+
+test('bounds read cache memory with maxBytes so large blobs evict LRU and oversized entries are not cached', async () => {
+  const now = 20_000;
+  const blobCalls: string[] = [];
+  const makeBlob = (ch: string, len: number) => ({ exists: true, text: ch.repeat(len), size: len });
+  const serve = async (h: Header, conn: AgentStream) => {
+    try {
+      const p = (h.params ?? {}) as Record<string, unknown>;
+      if (h.action === 'blob') {
+        const path = String(p.path ?? '');
+        blobCalls.push(path);
+        const len = path === 'oversized' ? 2000 : 300;
+        await writeLine(conn.stream, { ok: true, plugin: makeBlob(path[0] ?? 'x', len) });
+      } else {
+        await writeLine(conn.stream, { ok: true, plugin: {} });
+      }
+    } finally {
+      conn.reader.release();
+      closeStream(conn.stream);
+    }
+  };
+  const oneBlobBytes = estimateCacheBytes(makeBlob('a', 300));
+  const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
+  // Budget fits two 300-char blobs, not three, and rejects the 2000-char blob.
+  const tc = testHub({
+    features: [gitFeature({ now: () => now, cacheMaxBytes: oneBlobBytes * 2 + 16 })],
+    machines,
+    settings: { ...ON },
+  });
+  stops.push(running(tc.hub));
+  await waitFor('x ready', () => machines.get('x')!.ready);
+
+  const read = (path: string) => tc.request('GET', `/api/m/x/p/git/blob?repo=/r&path=${path}&source=head`);
+
+  expect((await read('a')).status).toBe(200);
+  expect((await read('b')).status).toBe(200);
+  // Both 'a' and 'b' fit and hit cache; touching 'a' makes 'b' LRU.
+  expect((await read('a')).status).toBe(200);
+  expect(blobCalls).toEqual(['a', 'b']);
+
+  // Reading 'c' evicts LRU ('b'), keeping 'a' and 'c'.
+  expect((await read('c')).status).toBe(200);
+  expect((await read('a')).status).toBe(200);
+  expect(blobCalls).toEqual(['a', 'b', 'c']);
+  expect((await read('b')).status).toBe(200);
+  expect(blobCalls).toEqual(['a', 'b', 'c', 'b']);
+
+  // Oversized single blob is returned cleanly without caching or evicting 'a'/'b'.
+  const big = await read('oversized');
+  expect(big.status).toBe(200);
+  expect(((await big.json()) as { text: string }).text.length).toBe(2000);
+  expect((await read('oversized')).status).toBe(200);
+  expect((await read('b')).status).toBe(200);
+  expect(blobCalls).toEqual(['a', 'b', 'c', 'b', 'oversized', 'oversized']);
 });

@@ -286,6 +286,28 @@ body.resizing-row .git-history-resizer {
   height: calc(var(--h-row) * 12);
   min-height: calc(var(--h-row) * 2);
 }
+.git-history-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+  overflow: hidden;
+}
+.git-history-bar .segmented.sm button {
+  min-height: 20px;
+  line-height: 18px;
+  padding: 0 7px;
+  font-size: var(--fs-xs);
+}
+.git-history-remotes {
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  user-select: none;
+}
 .git-history-body .callout {
   margin: 4px 8px;
 }

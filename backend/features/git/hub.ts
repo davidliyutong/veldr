@@ -23,7 +23,7 @@ import { CoalesceCache } from '#shared/lib/cache.ts';
 import { agentBody } from '#features/files/body.ts';
 import { HubFileAction, isLocalHubPathDenied } from '#features/files/guard.ts';
 import { FILE_CSP, contentType } from '#features/files/serve.ts';
-import { BODY_READS, gitProtocol, MAX_RAW, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from './protocol.ts';
+import { BODY_READS, gitProtocol, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from './protocol.ts';
 import { settings } from './settings.ts';
 
 /** Bounds a change's JSON (a patch or a commit message with the rest). */
@@ -48,10 +48,44 @@ export const GIT_CACHE_TTL: Record<Read | BodyRead, number> = {
 };
 
 const GIT_CACHE_MAX = 512;
+/** Total estimated heap bytes kept in Git's hub-side read cache (prevents
+ * large git.blob text responses from bloating Hub RAM). */
+export const GIT_CACHE_MAX_BYTES = 64 << 20;
+
+/** Rough heap-byte estimate for a cached JSON-like git read result, O(nodes)
+ * without re-serializing large strings. */
+export function estimateCacheBytes(v: unknown, depth = 0): number {
+  if (v === null || v === undefined) return 0;
+  switch (typeof v) {
+    case 'string':
+      return v.length * 2;
+    case 'number':
+    case 'boolean':
+      return 8;
+    case 'object': {
+      if (v instanceof Uint8Array) return v.byteLength;
+      if (depth >= 16) return 64;
+      if (Array.isArray(v)) {
+        let n = 32;
+        for (let i = 0; i < v.length; i++) n += estimateCacheBytes(v[i], depth + 1);
+        return n;
+      }
+      let n = 64;
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        n += k.length * 2 + estimateCacheBytes(val, depth + 1);
+      }
+      return n;
+    }
+    default:
+      return 0;
+  }
+}
 
 export interface GitOptions {
   /** Clock function for the hub-side read cache (tests). */
   now?: () => number;
+  /** Byte budget for the hub-side read cache (defaults to GIT_CACHE_MAX_BYTES; tests). */
+  cacheMaxBytes?: number;
 }
 
 const canonicalParams = (p: Params): string => {
@@ -169,7 +203,13 @@ export const gitFeature = (o: GitOptions = {}) =>
     id: 'git',
     settings,
     setup(ctx) {
-      const cache = new CoalesceCache<unknown>({ ttlMs: 0, maxEntries: GIT_CACHE_MAX, now: o.now });
+      const cache = new CoalesceCache<unknown>({
+        ttlMs: 0,
+        maxEntries: GIT_CACHE_MAX,
+        maxBytes: o.cacheMaxBytes ?? GIT_CACHE_MAX_BYTES,
+        sizeOf: estimateCacheBytes,
+        now: o.now,
+      });
       ctx.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
 
       /** Refuses a file of the hub's own state on its host (its path from
@@ -208,8 +248,10 @@ export const gitFeature = (o: GitOptions = {}) =>
           return cached(c, action, p);
         });
 
-      // A file's bytes of the index, HEAD or a revision, at most MAX_RAW
-      // (413 above), not kept: 304 when the client holds that blob.
+      // A file's bytes of the index, HEAD or a revision, streamed directly
+      // without buffering or a Hub-side size cap: 304 when the client holds
+      // that blob. Older nodes that still enforce a size cap reply with
+      // tooLarge: true and send no body, which surfaces as 413.
       ctx.machineApi.get('/raw', async (c) => {
         const p = queryParams(new URL(c.req.url).searchParams);
         hubState(c, p);
@@ -228,7 +270,7 @@ export const gitFeature = (o: GitOptions = {}) =>
           closeStream(conn.stream);
         }
         if (!result.exists || !result.oid) throw new Fail('not_found', 404, 'the file is not in this version');
-        if (result.tooLarge) throw new Fail('too_large', 413, `the file is larger than ${MAX_RAW} bytes`);
+        if (result.tooLarge) throw new Fail('too_large', 413, 'the node refused to stream a file of this size');
         const type = contentType(p.path ?? '');
         const headers = new Headers({
           ETag: blobTag(result.oid),
@@ -238,7 +280,7 @@ export const gitFeature = (o: GitOptions = {}) =>
         });
         // The browser's PDF viewer refuses sandboxed documents.
         if (type !== 'application/pdf') headers.set('Content-Security-Policy', FILE_CSP);
-        if (!follows) return new Response(null, { status: 304, headers });
+        if (known && result.oid === known) return new Response(null, { status: 304, headers });
         headers.set('Content-Length', String(result.size));
         return breakableResponse(agentBody(conn, { length: result.size }, { request: signal }), { status: 200, headers });
       });

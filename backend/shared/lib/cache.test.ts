@@ -160,3 +160,91 @@ test('refresh: true flights are tracked by invalidate/invalidatePrefix/clear and
   expect(await oldP).toBe('older-v1');
   expect(await cache.get('k', { signal: sig }, async () => 'unexpected')).toBe('fresh-v2');
 });
+
+test('enforces maxBytes byte budget via LRU eviction and skips oversized single entries', async () => {
+  let now = 1000;
+  const cache = new CoalesceCache<string>({
+    ttlMs: 5000,
+    maxEntries: 100,
+    maxBytes: 10,
+    sizeOf: (v) => v.length,
+    now: () => now,
+  });
+  const sig = new AbortController().signal;
+  let calls = 0;
+
+  // Fill to exact budget: a (4) + b (4) = 8 <= 10.
+  expect(await cache.get('a', { signal: sig }, async () => (++calls, 'aaaa'))).toBe('aaaa');
+  expect(await cache.get('b', { signal: sig }, async () => (++calls, 'bbbb'))).toBe('bbbb');
+  expect([cache.size, cache.bytes]).toEqual([2, 8]);
+
+  // Touch 'a' so 'b' becomes LRU.
+  expect(await cache.get('a', { signal: sig }, async () => (++calls, 'nope'))).toBe('aaaa');
+  expect(calls).toBe(2);
+
+  // Adding 'c' (5) exceeds 10 -> evicts 'b' (4), leaving 'a' (4) + 'c' (5) = 9.
+  expect(await cache.get('c', { signal: sig }, async () => (++calls, 'ccccc'))).toBe('ccccc');
+  expect([cache.size, cache.bytes]).toEqual([2, 9]);
+  expect(await cache.get('a', { signal: sig }, async () => (++calls, 'nope'))).toBe('aaaa');
+  expect(calls).toBe(3);
+
+  // Oversized single entry (> maxBytes) is returned without caching or evicting existing entries.
+  expect(await cache.get('huge', { signal: sig }, async () => (++calls, 'x'.repeat(11)))).toBe('x'.repeat(11));
+  expect([cache.size, cache.bytes]).toEqual([2, 9]);
+  expect(await cache.get('a', { signal: sig }, async () => (++calls, 'nope'))).toBe('aaaa');
+  expect(await cache.get('c', { signal: sig }, async () => (++calls, 'nope'))).toBe('ccccc');
+  expect(calls).toBe(4);
+  // Asking for 'huge' again misses cache and calls fetch again.
+  expect(await cache.get('huge', { signal: sig }, async () => (++calls, 'y'.repeat(11)))).toBe('y'.repeat(11));
+  expect(calls).toBe(5);
+
+  // Replacing an existing key updates byte count accurately; overwriting with an oversized entry removes the old entry.
+  cache.put('c', 'cc');
+  expect([cache.size, cache.bytes]).toEqual([2, 6]);
+  cache.put('c', 'z'.repeat(12));
+  expect([cache.size, cache.bytes]).toEqual([1, 4]);
+  expect(await cache.get('c', { signal: sig }, async () => (++calls, 'cc2'))).toBe('cc2');
+  expect(calls).toBe(6);
+  expect([cache.size, cache.bytes]).toEqual([2, 7]);
+});
+
+test('reclaims byte budget on TTL expiry, invalidate, invalidatePrefix, and clear', async () => {
+  let now = 1000;
+  const cache = new CoalesceCache<string>({
+    ttlMs: 100,
+    maxEntries: 10,
+    maxBytes: 10,
+    sizeOf: (v) => v.length,
+    now: () => now,
+  });
+  const sig = new AbortController().signal;
+
+  cache.put('p:1', '1234');
+  cache.put('p:2', '5678');
+  expect(cache.bytes).toBe(8);
+
+  cache.invalidate('p:1');
+  expect([cache.size, cache.bytes]).toEqual([1, 4]);
+
+  cache.put('q:1', 'abcd');
+  expect(cache.bytes).toBe(8);
+  cache.invalidatePrefix('p:');
+  expect([cache.size, cache.bytes]).toEqual([1, 4]);
+
+  // TTL expiry reclaims bytes on miss.
+  now += 200;
+  expect(await cache.get('q:1', { signal: sig }, async () => 'xy')).toBe('xy');
+  expect([cache.size, cache.bytes]).toEqual([1, 2]);
+
+  cache.clear();
+  expect([cache.size, cache.bytes]).toEqual([0, 0]);
+
+  // Non-positive maxBytes disables caching; negative/NaN sizeOf clamps to 0.
+  const zero = new CoalesceCache<string>({ ttlMs: 1000, maxEntries: 10, maxBytes: 0, sizeOf: (v) => v.length });
+  zero.put('a', 'hi');
+  expect([zero.size, zero.bytes]).toEqual([0, 0]);
+
+  const weird = new CoalesceCache<string>({ ttlMs: 1000, maxEntries: 10, maxBytes: 10, sizeOf: () => Number.NaN });
+  weird.put('a', 'hi');
+  expect([weird.size, weird.bytes]).toEqual([1, 0]);
+});

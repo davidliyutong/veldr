@@ -17,10 +17,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { saveHandlers } from '../saveKey';
 import { APP_SLUG } from '../../brand';
-import { ArrowDown, ArrowUp, Columns2, FileText, FoldVertical, Minus, Plus, RefreshCw, Rows2, Save, Undo2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Columns2, FileText, FoldVertical, Minus, Plus, RefreshCw, Rows2, Save, Undo2, WrapText } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
+import { keyLabel } from '../../keys';
+import { mediaType } from '../../lib/mediaCache';
 import type { PaneViewProps } from '../api';
 import { keepEdit, keptEdit, takeEdit, useUnsaved, type KeptEdit } from '../../unsaved';
 import { eolName, hasLoneCR, isMixed, restoreEols, unifiedEol, useMixedLineEndings, type MixedLineEndings } from '../../eol';
@@ -41,7 +43,7 @@ import { BinaryNote, MediaDiff, binaryKind, type SideSpec, type Sides } from './
 import { changePatch, lineChangeOf, rangePatch, type Direction, type LineChange, type LineRange, type Side } from './patch';
 import { refresh, runGit, useRepo } from './state';
 import { useGitAiHooks, type GitDiffReviewContext } from './aiHooks';
-import { setDiffPref, useDiffPrefs } from './diffPrefs';
+import { setDiffPref, toggleDiffWordWrap, useDiffPrefs } from './diffPrefs';
 import './git.css';
 
 export function diffOf(view: Record<string, unknown>): DiffView {
@@ -76,11 +78,19 @@ export function diffTitle(d: DiffView): string {
 const EMPTY: Blob = { exists: false, text: '', size: 0 };
 
 /** The editor's options that follow the settings and the pane. */
-const viewOptions = (o: { inline: boolean; fold: boolean; gutter: boolean }) => ({
+const viewOptions = (o: { inline: boolean; fold: boolean; diffWordWrap: boolean; gutter: boolean }) => ({
   renderSideBySide: !o.inline,
   hideUnchangedRegions: { enabled: o.fold },
+  diffWordWrap: (o.diffWordWrap ? 'on' : 'off') as 'on' | 'off',
   renderGutterMenu: o.gutter,
 });
+
+/** Whether path is a non-text image or PDF rendered by BinaryDiff via /file or
+ * /raw (SVG is excluded because text SVGs are compared as text in Monaco). */
+export function isBinaryMediaPath(path: string): boolean {
+  const type = mediaType(path);
+  return !!type && type !== 'image/svg+xml';
+}
 
 /** The URI scheme of a diff's models: git-l the left side, git-r the right. */
 const scheme = (side: 'l' | 'r') => `git-${side}`;
@@ -135,11 +145,26 @@ export function sideSpecs(d: DiffView): { left?: SideSpec; right: SideSpec } {
   }
 }
 
-/** Both sides of a diff, with where they were read from. */
-export async function loadSides(m: string, d: DiffView, signal?: AbortSignal): Promise<Sides> {
+/** Both sides of a diff, with where they were read from. For known binary
+ * images and PDFs in the working tree, reuses size/mtime metadata from git
+ * status when available to avoid reading up to 8 MiB through gitApi.blob right
+ * before BinaryDiff loads the file via /file. */
+export async function loadSides(m: string, d: DiffView, signal?: AbortSignal, statusFiles?: readonly StatusFile[]): Promise<Sides> {
   const specs = sideSpecs(d);
+  const mediaPair = isBinaryMediaPath(specs.right.path) && (!specs.left || isBinaryMediaPath(specs.left.path));
+  const worktreeMeta = (): Blob | undefined => {
+    if (!mediaPair || !statusFiles || specs.right.source !== 'worktree') return undefined;
+    const f = statusFiles.find((x) => x.path === specs.right.path);
+    if (!f || f.submodule) return undefined;
+    if (f.y === 'D') return EMPTY;
+    if (f.y !== '.' && typeof f.size === 'number' && f.size > 0) {
+      return { exists: true, binary: true, text: '', size: f.size, mtime: f.mtime };
+    }
+    return undefined;
+  };
   const read = (s: SideSpec | undefined) => (s ? gitApi.blob(m, d.repo, s.path, s.source, s.parent, signal) : Promise.resolve(EMPTY));
-  const [left, right] = await Promise.all([read(specs.left), read(specs.right)]);
+  const rightMeta = worktreeMeta();
+  const [left, right] = await Promise.all([read(specs.left), rightMeta ? Promise.resolve(rightMeta) : read(specs.right)]);
   if (d.mode === 'worktree' && specs.left && !left.exists) {
     // A conflicted file has no entry of its own in the index: HEAD's.
     const head: SideSpec = { path: d.path, source: 'head' };
@@ -216,7 +241,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
   // How the diff is shown, as chosen for every diff (diffPrefs.ts); the
   // editor, made asynchronously, takes what holds once it is made.
-  const { inline, fold } = useDiffPrefs();
+  const { inline, fold, diffWordWrap } = useDiffPrefs();
   const [dirty, setDirty] = useState(false);
   const [changes, setChanges] = useState(0);
   const [diffVersion, setDiffVersion] = useState(0);
@@ -231,8 +256,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   // The gutter beside changes: its Stage and Unstage, and Revert in a
   // writable side; a viewer has neither.
   const gutter = !viewOnly;
-  const shown = useRef({ inline, fold, gutter });
-  shown.current = { inline, fold, gutter };
+  const shown = useRef({ inline, fold, diffWordWrap, gutter });
+  shown.current = { inline, fold, diffWordWrap, gutter };
+  const statusFilesRef = useRef(st?.status?.files);
+  statusFilesRef.current = st?.status?.files;
   /** The text a save writes: each line's own ending kept (keep), else as
    * the editor has it. */
   const toSave = (text: string, right: Blob) => (eolMode === 'keep' ? restoreEols(right.text, text) : text);
@@ -257,7 +284,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   useEffect(() => () => showAbort.current?.abort(), []);
 
   const show = useCallback(
-    async (keepDirty = false) => {
+    async (keepDirty = false, fresh = false) => {
       showAbort.current?.abort();
       const ac = new AbortController();
       showAbort.current = ac;
@@ -265,7 +292,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const stale = () => call !== shows.current || keyNow.current !== key || ac.signal.aborted;
       let s: Sides;
       try {
-        s = await loadSides(m, d, ac.signal);
+        s = await loadSides(m, d, ac.signal, fresh ? undefined : statusFilesRef.current);
       } catch (e) {
         if (!stale()) setStatus({ kind: 'error', message: errorText(e) });
         return;
@@ -385,6 +412,18 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const chord = monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS;
       // The read-only left side saves the right side too.
       keys = [editor.getModifiedEditor(), editor.getOriginalEditor()].map((side) => side.onKeyDown((e) => saveKeys.editor(e, chord)));
+      // Alt+Z toggles soft-wrap from either side of the diff, matching EditorPane.
+      if (monaco.KeyMod?.Alt && monaco.KeyCode?.KeyZ) {
+        for (const side of [editor.getModifiedEditor(), editor.getOriginalEditor()]) {
+          const wrapAction = side.addAction?.({
+            id: `${APP_SLUG}.git.toggleDiffWordWrap`,
+            label: t('git.diff.wordWrap'),
+            keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.KeyZ],
+            run: () => void toggleDiffWordWrap(),
+          });
+          if (wrapAction) keys.push(wrapAction);
+        }
+      }
       editor.getModifiedEditor().onDidFocusEditorText(() => (lastSide.current = 'modified'));
       editor.getOriginalEditor().onDidFocusEditorText(() => (lastSide.current = 'original'));
       sub = modified.onDidChangeContent(() => setDirty(modified.getAlternativeVersionId() !== savedAt.current));
@@ -455,8 +494,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   }, [m, key]);
 
   useEffect(() => {
-    ed.current?.editor.updateOptions(viewOptions({ inline, fold, gutter }));
-  }, [inline, fold, gutter]);
+    ed.current?.editor.updateOptions(viewOptions({ inline, fold, diffWordWrap, gutter }));
+  }, [inline, fold, diffWordWrap, gutter]);
   useEffect(() => {
     ed.current?.editor.getModifiedEditor().updateOptions({ readOnly: !editable });
   }, [editable]);
@@ -571,7 +610,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     if (what === 'stage' && dirty && !(await save())) return;
     // A rename is unstaged with its old path, or its deletion stays staged.
     const paths = what === 'unstage' && d.orig ? [d.path, d.orig] : [d.path];
-    if (await runGit(m, d.repo, what, { paths })) await show(dirty);
+    if (await runGit(m, d.repo, what, { paths })) await show(dirty, true);
   };
 
   /** Discards the working tree's changes of the whole file (a binary
@@ -672,17 +711,30 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           </button>
         )}
         {!binary && (
-          <button
-            className={`icon${fold ? ' on' : ''}`}
-            title={t('git.diff.fold')}
-            aria-label={t('git.diff.fold')}
-            aria-pressed={fold}
-            onClick={() => setDiffPref('fold', !fold)}
-          >
-            <FoldVertical />
-          </button>
+          <>
+            <button
+              type="button"
+              className={`icon${fold ? ' on' : ''}`}
+              title={t('git.diff.fold')}
+              aria-label={t('git.diff.fold')}
+              aria-pressed={fold}
+              onClick={() => setDiffPref('fold', !fold)}
+            >
+              <FoldVertical />
+            </button>
+            <button
+              type="button"
+              className={`icon${diffWordWrap ? ' on' : ''}`}
+              title={`${t('git.diff.wordWrap')} (${keyLabel('alt+z')})`}
+              aria-label={t('git.diff.wordWrap')}
+              aria-pressed={diffWordWrap}
+              onClick={() => void toggleDiffWordWrap()}
+            >
+              <WrapText />
+            </button>
+          </>
         )}
-        <button className="icon" title={t('git.diff.reload')} aria-label={t('git.diff.reload')} onClick={() => void show(false)}>
+        <button className="icon" title={t('git.diff.reload')} aria-label={t('git.diff.reload')} onClick={() => void show(false, true)}>
           <RefreshCw />
         </button>
         {d.mode === 'worktree' && (

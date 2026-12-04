@@ -20,6 +20,9 @@ export const settings = defineModule({
     'git.diffCollapseUnchanged': bool({ owner: 'ui', default: true, section, order: 22 }),
     /** Diffs inline rather than side by side; the diff's toolbar sets it. */
     'git.diffInline': bool({ owner: 'ui', default: false, section, order: 23 }),
+    /** Diffs wrap long lines at the viewport width (Monaco's diffWordWrap);
+     * the diff's toolbar or Alt+Z sets it. */
+    'git.diffWordWrap': bool({ owner: 'ui', default: false, section, order: 24 }),
     /** Minutes between fetches of every remote while the panel shows a
      * repository (0: never). */
     'git.autoFetch': int({ owner: 'ui', default: 0, min: 0, max: 240, section, order: 30 }),

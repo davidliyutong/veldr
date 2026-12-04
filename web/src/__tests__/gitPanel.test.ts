@@ -16,6 +16,7 @@ import type { MachineState } from '../lib/machine';
 import { useDialog } from '../dialog';
 import { t } from '../i18n';
 import { GitPanel, groupFiles, groupRows, rowId } from '../plugins/git/GitPanel';
+import { HISTORY_REMOTES_KEY, HISTORY_SCOPE_KEY } from '../plugins/git/History';
 import { useMenu, isItem, type MenuEntry, type MenuItem } from '../contextMenu';
 import { fileMenuEntries } from '../plugins/files/ops';
 import { useSettings } from '../settings';
@@ -232,6 +233,8 @@ describe('GitPanel', () => {
     postImpl = undefined;
     forgetRepos();
     forgetPanels();
+    localStorage.removeItem(HISTORY_SCOPE_KEY);
+    localStorage.removeItem(HISTORY_REMOTES_KEY);
     useGit.setState({ repos: {} });
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
@@ -335,6 +338,8 @@ describe('GitPanel', () => {
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+    localStorage.removeItem(HISTORY_SCOPE_KEY);
+    localStorage.removeItem(HISTORY_REMOTES_KEY);
     useMenu.setState({ menu: undefined });
     useSettings.setState((st) => {
       const values = { ...st.values };
@@ -470,6 +475,8 @@ describe('GitPanel', () => {
     // The list is short: the next page loads at once, after the first.
     await flush();
     expect(logs.map((q) => q.get('skip'))).toContain('1');
+    // Passes remotes=1 by default on both initial load and pagination.
+    expect(logs.every((q) => q.get('remotes') === '1')).toBe(true);
     expect([...history.querySelectorAll('.git-history-row')].map((r) => r.textContent)).toEqual([
       expect.stringContaining('first commit'),
       expect.stringContaining('older commit'),
@@ -477,6 +484,111 @@ describe('GitPanel', () => {
     await act(async () => history.querySelector<HTMLElement>('.git-history-row')!.click());
     await flush();
     expect(history.querySelector('.git-history-file')?.textContent).toContain('a.ts');
+  });
+
+  it('filters Recent Commits by All branches vs Current branch and Remotes toggle, persisted cleanly', async () => {
+    logImpl = async (q) => {
+      logs.push(q);
+      const skip = Number(q.get('skip') ?? 0);
+      const branches = q.getAll('branch');
+      const withRemotes = q.get('remotes') === '1';
+      const refs = [
+        { name: 'refs/heads/main', hash: 'h1' },
+        { name: 'refs/remotes/origin/feature', hash: 'h2' },
+      ];
+      if (branches.includes('HEAD')) {
+        if (!head) return new Response(JSON.stringify({ error: 'bad_ref', message: 'HEAD is not a commit' }), { status: 400 });
+        return new Response(
+          JSON.stringify({
+            commits: skip === 0 ? [commit('h1', 'h0')] : [commit('h0')],
+            more: skip === 0,
+            refs: skip === 0 ? refs : undefined,
+          }),
+        );
+      }
+      if (withRemotes) {
+        return new Response(
+          JSON.stringify({
+            commits: skip === 0 ? [commit('h2', 'h1'), commit('h1', 'h0')] : [commit('h0')],
+            more: skip === 0,
+            refs: skip === 0 ? refs : undefined,
+          }),
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          commits: skip === 0 ? [commit('h1', 'h0')] : [],
+          more: false,
+          refs: skip === 0 ? refs : undefined,
+        }),
+      );
+    };
+
+    // Remount to observe fresh filter responses from custom logImpl.
+    logs.length = 0;
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(createElement(GitPanel)));
+    await flush();
+    await flush();
+
+    const hSec = () => section(t('git.group.recent'));
+    expect(button(t('git.history.allBranches'), hSec())!.getAttribute('aria-pressed')).toBe('true');
+    expect(hSec().querySelector<HTMLInputElement>('.git-history-remotes input')!.checked).toBe(true);
+    // All branches + Remotes includes origin/feature commit and remote badge across pages.
+    expect(logs.every((q) => q.get('remotes') === '1' && q.getAll('branch').length === 0)).toBe(true);
+    expect([...hSec().querySelectorAll('.git-history-row')].map((r) => r.textContent)).toEqual([
+      expect.stringContaining('origin/feature'),
+      expect.stringContaining('commit h1'),
+      expect.stringContaining('commit h0'),
+    ]);
+
+    // Unchecking Remotes omits remotes param, hides remote badges, and persists to localStorage.
+    logs.length = 0;
+    await act(async () => hSec().querySelector<HTMLInputElement>('.git-history-remotes input')!.click());
+    await flush();
+    expect(localStorage.getItem(HISTORY_REMOTES_KEY)).toBe('false');
+    expect(logs.every((q) => q.get('remotes') === null && q.getAll('branch').length === 0)).toBe(true);
+    expect(hSec().querySelector('.git-ref.remote')).toBeNull();
+    expect([...hSec().querySelectorAll('.git-history-row')]).toHaveLength(1);
+
+    // Switching to Current branch passes branch=HEAD on both first page and pagination, and persists.
+    logs.length = 0;
+    await act(async () => button(t('git.history.currentBranch'), hSec())!.click());
+    await flush();
+    await flush();
+    expect(localStorage.getItem(HISTORY_SCOPE_KEY)).toBe('"current"');
+    expect(button(t('git.history.currentBranch'), hSec())!.getAttribute('aria-pressed')).toBe('true');
+    expect(logs.length).toBeGreaterThanOrEqual(2);
+    expect(logs.every((q) => q.getAll('branch').join(',') === 'HEAD' && q.get('remotes') === null)).toBe(true);
+    expect(logs.map((q) => q.get('skip'))).toContain('1');
+    expect([...hSec().querySelectorAll('.git-history-row')].map((r) => r.textContent)).toEqual([
+      expect.stringContaining('commit h1'),
+      expect.stringContaining('commit h0'),
+    ]);
+
+    // Refresh (refs version bump) preserves Current branch filter.
+    logs.length = 0;
+    const k = Object.keys(useGit.getState().repos).find((x) => x.endsWith(ROOT))!;
+    await act(async () => useGit.setState((s) => ({ repos: { ...s.repos, [k]: { ...s.repos[k], refs: s.repos[k].refs + 1 } } })));
+    await flush();
+    expect(logs.length).toBeGreaterThanOrEqual(1);
+    expect(logs[0].getAll('branch')).toEqual(['HEAD']);
+
+    // Unborn repository on Current branch shows empty state cleanly without an error banner.
+    head = undefined;
+    await act(async () => useGit.setState((s) => ({ repos: { ...s.repos, [k]: { ...s.repos[k], refs: s.repos[k].refs + 1 } } })));
+    await flush();
+    expect(hSec().querySelector('.callout.error')).toBeNull();
+    expect(hSec().textContent).toContain(t('git.noCommits'));
+
+    // Persistence survives remount.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(createElement(GitPanel)));
+    await flush();
+    expect(button(t('git.history.currentBranch'), section(t('git.group.recent')))!.getAttribute('aria-pressed')).toBe('true');
+    expect(section(t('git.group.recent')).querySelector<HTMLInputElement>('.git-history-remotes input')!.checked).toBe(false);
   });
 
   // A page asked before the list was read again (new commits) belongs to

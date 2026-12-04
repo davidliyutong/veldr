@@ -4,11 +4,16 @@
 // and when all waiters abort, the shared upstream signal aborts immediately so
 // remote slots and child processes are freed.
 
-export interface CacheOptions {
+export interface CacheOptions<T = unknown> {
   /** Default TTL in ms (0 = in-flight coalescing only, no post-completion cache). */
   ttlMs: number;
   /** Maximum cached entries kept (LRU eviction). */
   maxEntries: number;
+  /** Optional total byte budget for cached entries (LRU eviction). Requires
+   * sizeOf; single entries larger than maxBytes are not cached. */
+  maxBytes?: number;
+  /** Estimates an entry's byte size for maxBytes accounting. */
+  sizeOf?: (value: T) => number;
   /** Clock function (injectable for tests). */
   now?: () => number;
 }
@@ -26,6 +31,7 @@ export interface CacheGetOptions {
 interface Entry<T> {
   value: T;
   at: number;
+  bytes: number;
 }
 
 interface InFlight<T> {
@@ -68,12 +74,40 @@ export class CoalesceCache<T> {
   private readonly active = new Map<string, Set<InFlight<T>>>();
   private readonly ttlMs: number;
   private readonly maxEntries: number;
+  private readonly maxBytes?: number;
+  private readonly sizeOf?: (value: T) => number;
   private readonly now: () => number;
+  private totalBytes = 0;
 
-  constructor(o: CacheOptions) {
+  constructor(o: CacheOptions<T>) {
     this.ttlMs = o.ttlMs;
     this.maxEntries = o.maxEntries;
+    this.maxBytes = o.maxBytes;
+    this.sizeOf = o.sizeOf;
     this.now = o.now ?? Date.now;
+  }
+
+  /** Number of entries currently held in the cache. */
+  get size(): number {
+    return this.entries.size;
+  }
+
+  /** Total estimated bytes currently held in the cache. */
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
+  private measure(value: T): number {
+    if (!this.sizeOf) return 0;
+    const n = this.sizeOf(value);
+    return Number.isFinite(n) && n > 0 ? Math.ceil(n) : 0;
+  }
+
+  private deleteEntry(key: string): void {
+    const prev = this.entries.get(key);
+    if (!prev) return;
+    this.entries.delete(key);
+    this.totalBytes -= prev.bytes;
   }
 
   /** Returns a fresh cached value, coalesces onto an active in-flight probe,
@@ -91,7 +125,7 @@ export class CoalesceCache<T> {
             this.entries.set(key, hit);
             return hit.value;
           }
-          this.entries.delete(key);
+          this.deleteEntry(key);
         }
       }
       const pending = this.inflight.get(key);
@@ -161,20 +195,24 @@ export class CoalesceCache<T> {
   }
 
   put(key: string, value: T): void {
+    this.deleteEntry(key);
     if (this.maxEntries <= 0) return;
-    this.entries.delete(key);
-    this.entries.set(key, { value, at: this.now() });
-    while (this.entries.size > this.maxEntries) {
+    if (this.maxBytes !== undefined && this.maxBytes <= 0) return;
+    const bytes = this.measure(value);
+    if (this.maxBytes !== undefined && bytes > this.maxBytes) return;
+    this.entries.set(key, { value, at: this.now(), bytes });
+    this.totalBytes += bytes;
+    while (this.entries.size > this.maxEntries || (this.maxBytes !== undefined && this.totalBytes > this.maxBytes)) {
       const oldest = this.entries.keys().next().value;
       if (oldest === undefined) break;
-      this.entries.delete(oldest);
+      this.deleteEntry(oldest);
     }
   }
 
   /** Drops key from the cache and detaches any in-flight probe so it will not
    * repopulate stale data when it resolves. */
   invalidate(key: string, o: { abort?: boolean } = {}): void {
-    this.entries.delete(key);
+    this.deleteEntry(key);
     this.inflight.delete(key);
     const set = this.active.get(key);
     if (set) {
@@ -190,7 +228,7 @@ export class CoalesceCache<T> {
    * with prefix. */
   invalidatePrefix(prefix: string, o: { abort?: boolean } = {}): void {
     for (const k of [...this.entries.keys()]) {
-      if (k.startsWith(prefix)) this.entries.delete(k);
+      if (k.startsWith(prefix)) this.deleteEntry(k);
     }
     for (const k of [...this.inflight.keys()]) {
       if (k.startsWith(prefix)) this.inflight.delete(k);
@@ -208,6 +246,7 @@ export class CoalesceCache<T> {
 
   clear(o: { abort?: boolean } = {}): void {
     this.entries.clear();
+    this.totalBytes = 0;
     this.inflight.clear();
     const sets = [...this.active.values()];
     this.active.clear();

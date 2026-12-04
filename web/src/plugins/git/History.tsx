@@ -15,7 +15,7 @@ import { t } from '../../i18n';
 import { useSize } from '../../lib/sizes';
 import { useScrollView, visibleRange } from '../../lib/windowed';
 import { useSectionOpen } from '../../components/tree';
-import { gitApi, errorText, type Change, type Commit, type Ref } from './api';
+import { gitApi, errorText, GitError, type Change, type Commit, type Ref } from './api';
 import { appendCommits, layoutGraph, newPaging, type Paging } from './graph';
 import { GraphCell, laneColor } from './GraphCell';
 import { ago, badgesOf, folderOf, leafName, letterColor, type Badge } from './shared';
@@ -34,6 +34,24 @@ const HEIGHT_KEY = 'git.historyHeight';
 /** Where earlier versions kept whether the history is open: the default
  * of its section's state (section.git.history). */
 const OPEN_KEY = 'git.historyOpen';
+/** Persisted branch scope ('all' | 'current') and remote-tracking toggle. */
+export const HISTORY_SCOPE_KEY = 'git.historyScope';
+export const HISTORY_REMOTES_KEY = 'git.historyRemotes';
+
+export type HistoryScope = 'all' | 'current';
+
+/** Remembers which filter produced each repository's cached panelMemory.history
+ * so changing scope while unmounted never flashes commits from another scope. */
+const memoryFilter = new Map<string, string>();
+
+function loadScope(): HistoryScope {
+  return stored<unknown>(HISTORY_SCOPE_KEY, 'all') === 'current' ? 'current' : 'all';
+}
+
+function loadRemotes(): boolean {
+  const v = stored<unknown>(HISTORY_REMOTES_KEY, true);
+  return typeof v === 'boolean' ? v : true;
+}
 
 function stored<T>(key: string, fallback: T): T {
   try {
@@ -63,12 +81,18 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
   // Kept as the panel's sections are (components/tree useSectionOpen).
   const [open, setOpen] = useSectionOpen('git.history', stored(OPEN_KEY, true));
   const [height, setHeight] = useState(() => stored<number | undefined>(HEIGHT_KEY, undefined));
+  const [scope, setScope] = useState<HistoryScope>(loadScope);
+  const [remotes, setRemotes] = useState<boolean>(loadRemotes);
+  const logScopeKey = `${m}\u0000${root}\u0000${scope}\u0000${scope === 'all' ? remotes : ''}`;
   // The list, the commit opened and the scroll position are kept while the
-  // panel is away (memory.ts): shown again at once, then read again.
+  // panel is away (memory.ts): shown again at once if the filter matches, then
+  // read again.
   const mem = panelMemory(m, root);
-  const [commits, setCommits] = useState<Commit[]>(() => mem.history?.commits ?? []);
-  const [refs, setRefs] = useState<Ref[]>(() => mem.history?.refs ?? []);
-  const [more, setMore] = useState(() => mem.history?.more ?? false);
+  const memMatches = memoryFilter.get(`${m}\u0000${root}`) === logScopeKey;
+  const [commits, setCommits] = useState<Commit[]>(() => (memMatches ? (mem.history?.commits ?? []) : []));
+  const [refs, setRefs] = useState<Ref[]>(() => (memMatches ? (mem.history?.refs ?? []) : []));
+  const [more, setMore] = useState(() => (memMatches ? (mem.history?.more ?? false) : false));
+  const [loaded, setLoaded] = useState(() => memMatches && !!mem.history);
   const [error, setError] = useState<string>();
   const [expanded, setExpanded] = useKept(m, root, 'opened');
   const [files, setFiles] = useState<{ hash: string; files?: Change[]; error?: string } | undefined>(() =>
@@ -79,25 +103,44 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
   const section = useRef<HTMLElement>(null);
   // The list's paging, replaced when the first page is read again: an
   // answer for an earlier one is dropped. The list kept is read again as
-  // long as it was.
-  const page = useRef<Paging>({ ...newPaging(), next: mem.history?.commits.length ?? 0 });
+  // long as it was when the filter stayed the same.
+  const page = useRef<Paging>({ ...newPaging(), next: memMatches ? (mem.history?.commits.length ?? 0) : 0 });
+  const prevLogScope = useRef(logScopeKey);
   useEffect(() => {
+    memoryFilter.set(`${m}\u0000${root}`, logScopeKey);
     panelMemory(m, root).history = { commits, refs, more };
-  }, [m, root, commits, refs, more]);
+  }, [m, root, logScopeKey, commits, refs, more]);
 
-  // The first page (as many commits as were loaded, up to MAX_RELOAD),
-  // again whenever the refs changed.
+  const updateScope = (next: HistoryScope) => {
+    setScope(next);
+    store(HISTORY_SCOPE_KEY, next);
+  };
+  const updateRemotes = (next: boolean) => {
+    setRemotes(next);
+    store(HISTORY_REMOTES_KEY, next);
+  };
+
+  // The first page (as many commits as were loaded, up to MAX_RELOAD, when
+  // refreshing the same filter; fresh PAGE when the filter changed), again
+  // whenever the refs or filter changed.
   const pageAbort = useRef<AbortController | undefined>(undefined);
   useEffect(() => {
     if (!open) return;
     pageAbort.current?.abort();
     const ac = new AbortController();
     pageAbort.current = ac;
+    const sameScope = prevLogScope.current === logScopeKey;
+    prevLogScope.current = logScopeKey;
+    if (!sameScope) {
+      panelMemory(m, root).historyScroll = 0;
+      if (list.current) list.current.scrollTop = 0;
+    }
     const pg = newPaging();
-    const limit = Math.min(MAX_RELOAD, Math.max(PAGE, page.current.next));
+    const limit = sameScope ? Math.min(MAX_RELOAD, Math.max(PAGE, page.current.next)) : PAGE;
     page.current = pg;
+    const logOpts = scope === 'current' ? { limit, branches: ['HEAD'], signal: ac.signal } : { limit, remotes, signal: ac.signal };
     gitApi
-      .log(m, root, { limit, signal: ac.signal })
+      .log(m, root, logOpts)
       .then((l) => {
         if (page.current !== pg || ac.signal.aborted) return;
         pg.next = l.commits.length;
@@ -105,19 +148,38 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
         setCommits(l.commits);
         setRefs(l.refs ?? []);
         setMore(l.more);
+        setLoaded(true);
         setError(undefined);
       })
-      .catch((e) => page.current === pg && !ac.signal.aborted && setError(errorText(e)));
+      .catch((e) => {
+        if (page.current !== pg || ac.signal.aborted) return;
+        // On an unborn branch, HEAD points to no commit yet: show an empty list cleanly.
+        if (scope === 'current' && e instanceof GitError && e.code === 'bad_ref') {
+          pg.next = 0;
+          pg.ready = true;
+          setCommits([]);
+          setRefs([]);
+          setMore(false);
+          setLoaded(true);
+          setError(undefined);
+          return;
+        }
+        setError(errorText(e));
+      });
     return () => ac.abort();
-  }, [m, root, version, open]);
+    // scope and remotes (when scope === 'all') are captured in logScopeKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [m, root, version, open, logScopeKey]);
 
   const loadMore = async () => {
     const pg = page.current;
     if (!more || !pg.ready || pg.loading || pg.failed) return;
     pg.loading = true;
     const signal = pageAbort.current?.signal;
+    const logOpts =
+      scope === 'current' ? { skip: pg.next, limit: PAGE, branches: ['HEAD'], signal } : { skip: pg.next, limit: PAGE, remotes, signal };
     try {
-      const l = await gitApi.log(m, root, { skip: pg.next, limit: PAGE, signal });
+      const l = await gitApi.log(m, root, logOpts);
       if (page.current !== pg || signal?.aborted) return;
       pg.next += l.commits.length;
       setCommits((c) => appendCommits(c, l.commits));
@@ -154,7 +216,7 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
   }, [m, root, expanded]);
 
   const graph = useMemo(() => layoutGraph(commits), [commits]);
-  const badges = useMemo(() => badgesOf(refs, branch, head, true), [refs, branch, head]);
+  const badges = useMemo(() => badgesOf(refs, branch, head, remotes), [refs, branch, head, remotes]);
   const lines = useMemo(() => {
     const out: Line[] = [];
     commits.forEach((c, i) => {
@@ -291,6 +353,31 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
       </div>
       {open && (
         <div className="git-history-body" style={height ? { height } : undefined}>
+          <div className="git-history-bar" role="toolbar" aria-label={t('git.history.filter')}>
+            <div className="segmented sm" role="group" aria-label={t('git.history.scope')}>
+              <button
+                type="button"
+                className={scope === 'all' ? 'on' : undefined}
+                aria-pressed={scope === 'all'}
+                title={t('git.history.allBranchesTitle')}
+                onClick={() => updateScope('all')}
+              >
+                {t('git.history.allBranches')}
+              </button>
+              <button
+                type="button"
+                className={scope === 'current' ? 'on' : undefined}
+                aria-pressed={scope === 'current'}
+                title={branch ? t('git.history.currentBranchName', { branch }) : t('git.history.currentBranchTitle')}
+                onClick={() => updateScope('current')}
+              >
+                {t('git.history.currentBranch')}
+              </button>
+            </div>
+            <label className="small git-check git-history-remotes" title={t('git.history.remotesTitle')}>
+              <input type="checkbox" checked={remotes} onChange={(e) => updateRemotes(e.target.checked)} /> {t('git.history.remotes')}
+            </label>
+          </div>
           {error && <div className="callout error">{error}</div>}
           <div
             className="git-history-list"
@@ -300,19 +387,23 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
               scroll.onScroll(e);
             }}
           >
-            <div style={{ position: 'relative', height: lines.length * rowH }}>
-              {lines.slice(first, last).map((l, k) => {
-                const top = (first + k) * rowH;
-                if (l.kind === 'commit') return commitRow(commits[l.i], l.i, top);
-                if (l.kind === 'file') return fileRow(l, top);
-                return (
-                  <div key={`note:${first + k}`} className="git-history-file muted" style={{ top, height: rowH }}>
-                    <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />
-                    {l.text}
-                  </div>
-                );
-              })}
-            </div>
+            {loaded && !error && commits.length === 0 ? (
+              <div className="git-note muted small">{t('git.noCommits')}</div>
+            ) : (
+              <div style={{ position: 'relative', height: lines.length * rowH }}>
+                {lines.slice(first, last).map((l, k) => {
+                  const top = (first + k) * rowH;
+                  if (l.kind === 'commit') return commitRow(commits[l.i], l.i, top);
+                  if (l.kind === 'file') return fileRow(l, top);
+                  return (
+                    <div key={`note:${first + k}`} className="git-history-file muted" style={{ top, height: rowH }}>
+                      <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />
+                      {l.text}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}

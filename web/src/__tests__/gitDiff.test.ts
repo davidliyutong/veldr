@@ -53,6 +53,7 @@ class FakeModel {
 const side = () => ({
   selections: [] as { startLineNumber: number; endLineNumber: number; endColumn: number }[],
   commands: [] as Array<() => void>,
+  actions: [] as Array<{ id: string; label: string; keybindings?: number[]; run(): void }>,
   focusListener: undefined as (() => void) | undefined,
   readOnly: undefined as boolean | undefined,
   onKeyDown(
@@ -61,6 +62,10 @@ const side = () => ({
     this.commands.push(() =>
       f({ equals: (k) => k === (2048 | 49), browserEvent: { repeat: false }, preventDefault() {}, stopPropagation() {} }),
     );
+    return { dispose() {} };
+  },
+  addAction(a: { id: string; label: string; keybindings?: number[]; run(): void }) {
+    this.actions.push(a);
     return { dispose() {} };
   },
   onDidFocusEditorText(f: () => void) {
@@ -108,8 +113,8 @@ const editor = {
 };
 const monaco = {
   Uri: { from: fakeUri },
-  KeyMod: { CtrlCmd: 2048 },
-  KeyCode: { KeyS: 49 },
+  KeyMod: { CtrlCmd: 2048, Alt: 512 },
+  KeyCode: { KeyS: 49, KeyZ: 56 },
   editor: { getModel: () => null, createModel: (_v: string, _l: unknown, uri: ReturnType<typeof fakeUri>) => new FakeModel('', uri) },
 };
 vi.mock('../plugins/monaco', () => ({
@@ -130,7 +135,7 @@ import type { StatusFile } from '../plugins/git/api';
 import { applySettings, useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';
 import { addDiffGutterActions, createDiffEditor, type DiffGutterAction } from '../plugins/monaco';
-import { DIFF_FOLD, DIFF_INLINE, resetDiffPrefs } from '../plugins/git/diffPrefs';
+import { DIFF_FOLD, DIFF_INLINE, DIFF_WORD_WRAP, resetDiffPrefs } from '../plugins/git/diffPrefs';
 import { settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -174,7 +179,9 @@ describe('DiffPane', () => {
     await flush();
   };
   const button = (label: string) =>
-    [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.title === label || b.textContent?.trim() === label);
+    [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.title === label || b.getAttribute('aria-label') === label || b.textContent?.trim() === label,
+    );
 
   beforeEach(() => {
     posts.length = 0;
@@ -194,6 +201,7 @@ describe('DiffPane', () => {
       const values = { ...st.values };
       delete values[DIFF_FOLD];
       delete values[DIFF_INLINE];
+      delete values[DIFF_WORD_WRAP];
       return { values };
     });
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
@@ -417,6 +425,54 @@ describe('DiffPane', () => {
     expect(useSettings.getState().values[DIFF_FOLD]?.value).toBe(true);
     expect(editor.opts).toMatchObject({ hideUnchangedRegions: { enabled: false } });
     expect(pressed()).toBe('false');
+  });
+
+  it('toggles diff soft-wrap via toolbar button, Alt+Z on both sides, and git.diffWordWrap setting', async () => {
+    const created = () => vi.mocked(createDiffEditor).mock.calls.at(-1)![1] as Record<string, unknown>;
+    const wrapBtn = () => button(t('git.diff.wordWrap'))!;
+    await render({ mode: 'worktree' });
+    expect(created()).toMatchObject({ diffWordWrap: 'off' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('false');
+
+    // Toolbar button turns diffWordWrap on and persists git.diffWordWrap.
+    await act(async () => wrapBtn().click());
+    await flush();
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'on' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('true');
+    expect(puts).toEqual([{ key: DIFF_WORD_WRAP, value: true }]);
+    expect(useSettings.getState().values[DIFF_WORD_WRAP]?.value).toBe(true);
+
+    // Alt+Z Monaco action is registered on both modified and original sides and toggles wrap.
+    const modAction = editor.modifiedSide.actions.find((a) => a.label === t('git.diff.wordWrap'))!;
+    const origAction = editor.originalSide.actions.find((a) => a.label === t('git.diff.wordWrap'))!;
+    expect(modAction).toBeDefined();
+    expect(origAction).toBeDefined();
+    expect(modAction.keybindings).toEqual([monaco.KeyMod.Alt | monaco.KeyCode.KeyZ]);
+    expect(origAction.keybindings).toEqual([monaco.KeyMod.Alt | monaco.KeyCode.KeyZ]);
+
+    await act(async () => modAction.run());
+    await flush();
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'off' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => origAction.run());
+    await flush();
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'on' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('true');
+
+    // Newly opened diff picks up persisted git.diffWordWrap setting.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await render({ mode: 'staged' });
+    expect(created()).toMatchObject({ diffWordWrap: 'on' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('true');
+
+    // Pushed setting update from another window updates the open diff.
+    await act(async () =>
+      applySettings({ values: { ...useSettings.getState().values, [DIFF_WORD_WRAP]: { value: false, source: 'global' } } }),
+    );
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'off' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('false');
   });
 
   // Monaco's gutter beside each change holds Revert; Stage (a diff of the
