@@ -1021,6 +1021,31 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/p/deps/check",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/deps/doctor",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/p/deps/override",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/p/deps/override/:id",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/p/deps/status",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/p/providers",
       "kind": "http"
@@ -1668,6 +1693,7 @@
     "bad_window",
     "busy",
     "cancelled",
+    "channel_pinned",
     "chat_unavailable",
     "checksum_mismatch",
     "code_server_unavailable",
@@ -1679,6 +1705,7 @@
     "config_not_found",
     "config_repo_unavailable",
     "config_too_many_files",
+    "confirmation_required",
     "conflict",
     "conflicts",
     "connect_failed",
@@ -1729,6 +1756,7 @@
     "invalid_session",
     "invalid_session_id",
     "invalid_signal",
+    "invalid_tarball",
     "invalid_target",
     "invalid_terminal",
     "invalid_timeout",
@@ -1750,6 +1778,10 @@
     "machine_exists",
     "machine_offline",
     "machines_changed",
+    "manifest_fetch_failed",
+    "manifest_redirect_refused",
+    "manifest_too_large",
+    "manifest_url_refused",
     "message_not_found",
     "message_too_large",
     "model_not_installed",
@@ -1816,6 +1848,7 @@
     "read_only_fs",
     "recipient_not_found",
     "refused",
+    "registry_fetch_failed",
     "remote_not_published",
     "reveal_failed",
     "reveal_unavailable",

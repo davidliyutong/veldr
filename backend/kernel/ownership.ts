@@ -57,6 +57,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/ui/settings', 'ui'),
   r('PUT', '/api/ui/settings', 'ui'),
   r('DELETE', '/api/ui/settings', 'ui'),
+  r('DELETE', '/api/ui/settings/unknown', 'ui'),
   r('GET', '/api/keybindings', 'ui'),
   r('PUT', '/api/keybindings', 'ui'),
   r('GET', '/api/web-apps', 'ui'),
@@ -111,6 +112,13 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('POST', '/api/remote/cloud/pair', 'backend'),
   r('GET', '/api/remote/cloud/pair/:sid', 'backend'),
   r('POST', '/api/remote/cloud/pair/:sid/confirm', 'backend'),
+
+  // Managed external dependency channels, manual overrides, fallback & doctor.
+  r('GET', '/api/p/deps/status', 'backend'),
+  r('POST', '/api/p/deps/check', 'backend'),
+  r('PUT', '/api/p/deps/override', 'backend'),
+  r('DELETE', '/api/p/deps/override/:id', 'backend'),
+  r('GET', '/api/p/deps/doctor', 'backend'),
 
   // AI provider registry.
   r('GET', '/api/p/providers', 'backend'),

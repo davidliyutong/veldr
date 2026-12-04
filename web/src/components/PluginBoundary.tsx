@@ -103,7 +103,9 @@ export class PluginBoundary extends Component<PluginBoundaryProps, State> {
       const lastErr = error ?? (this.props.pluginId ? getPluginLastError(this.props.pluginId) : undefined);
       const vars = { plugin: this.props.plugin, error: lastErr ? lastErr.message || lastErr.name : '' };
       if (this.props.compact) {
-        const label = `${t('plugins.crashedShort', vars)} ${t('plugins.retry')}`;
+        const label = lastErr
+          ? `${t('plugins.suspended', vars)} ${t('plugins.crashedShort', vars)} ${t('plugins.resume')}`
+          : `${t('plugins.suspended', vars)} ${t('plugins.resume')}`;
         return (
           <button
             className="plugin-error-item plugin-suspended"
@@ -118,9 +120,10 @@ export class PluginBoundary extends Component<PluginBoundaryProps, State> {
       }
       return (
         <div className="plugin-error plugin-suspended" role="alert" data-plugin-suspended={this.props.pluginId}>
-          <p>{t('plugins.crashed', vars)}</p>
+          <p>{t('plugins.suspended', vars)}</p>
+          {lastErr && <p className="muted small">{t('plugins.crashed', vars)}</p>}
           <button className="btn" onClick={this.resume}>
-            <RotateCcw /> {t('plugins.retry')}
+            <RotateCcw /> {t('plugins.resume')}
           </button>
         </div>
       );

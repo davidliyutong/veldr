@@ -16,6 +16,7 @@ import { zhCN as databasesZhCN } from '../plugins/databases/i18n/zh-CN';
 import { zhCN as collabZhCN } from '../plugins/collab/i18n/zh-CN';
 import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
+import { depsZhCN } from './deps.zh-CN';
 import { errorsZhCN } from './errors.zh-CN';
 
 export const zhCN: Messages = {
@@ -867,7 +868,6 @@ export const zhCN: Messages = {
   'settings.list.addValue': '添加“{value}”',
   'settings.sections': '分类',
   'settings.section.advanced': '高级',
-  'settings.section.deps': '托管依赖',
   'settings.domain.general': '通用与外观',
   'settings.domain.terminal': '终端',
   'settings.domain.ai': 'AI 与智能体',
@@ -1049,6 +1049,8 @@ export const zhCN: Messages = {
   'plugins.crashed': '插件“{plugin}”出错：{error}',
   'plugins.crashedShort': '“{plugin}”出错：{error}',
   'plugins.retry': '重试',
+  'plugins.suspended': '插件“{plugin}”因连续出错已暂停。',
+  'plugins.resume': '恢复',
   'plugins.vscode.title': 'VS Code',
   'plugins.vscode.description': '在窗格里打开任意机器上某个文件夹的 VS Code（code-server）：编辑器、更改和 Git Graph。',
   'settings.plugins.vscode.enabled': 'VS Code',
@@ -1531,5 +1533,6 @@ export const zhCN: Messages = {
   ...collabZhCN,
   ...aiProvidersZhCN,
   ...conversationZhCN,
+  ...depsZhCN,
   ...errorsZhCN,
 };

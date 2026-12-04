@@ -17,6 +17,7 @@ import { SettingsPage } from '../components/SettingsPage';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { allPlugins, definePlugins, pluginSection, sectionPlugin } from '../plugins/registry';
+import { FAULT_THRESHOLD, isPluginSuspended, resetPluginHost } from '../plugins/platform';
 import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
@@ -88,9 +89,11 @@ describe("plugins' settings pages", () => {
     await act(async () => useStore.getState().openSettings(false));
     await act(async () => root.unmount());
     host.remove();
+    resetPluginHost();
     definePlugins(saved);
     applySettings({ values: state(), problems: [] });
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it('knows which plugin a section belongs to, either way round', () => {
@@ -198,5 +201,90 @@ describe("plugins' settings pages", () => {
     // No switch in a machine's scope: the switch is the User setting.
     expect(host.querySelector('.plugin-header[data-plugin="files"] input')).toBeNull();
     expect(host.querySelector('[data-key="files.thing"]')).not.toBeNull();
+  });
+
+  it('contains crashing plugin settings layout, extra, and custom control inside PluginSettingsBoundary and supports suspended recovery', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    let crashLayout = true;
+    const BadLayout = () => {
+      if (crashLayout) throw new Error('layout boom');
+      return createElement('div', { className: 'ok-layout' }, 'Recovered layout');
+    };
+    const BadExtra = () => {
+      throw new Error('extra boom');
+    };
+    const BadControl = () => {
+      throw new Error('control boom');
+    };
+
+    const badLayoutPlugin: PluginDef = {
+      id: 'badlayout',
+      title: 'plugins.gui.title',
+      icon: Box,
+      enableSetting: null,
+      settings: { section: 'badlayout', layout: BadLayout },
+    };
+    const badExtraPlugin: PluginDef = {
+      id: 'badextra',
+      title: 'plugins.transfers.title',
+      icon: Box,
+      enableSetting: null,
+      settings: { section: 'badextra', extra: BadExtra },
+    };
+    const badControlPlugin: PluginDef = {
+      id: 'badctrl',
+      title: 'files.title',
+      icon: Box,
+      enableSetting: null,
+      settings: { section: 'badctrl', controls: { 'badctrl.custom': BadControl } },
+    };
+
+    definePlugins([...saved, badLayoutPlugin, badExtraPlugin, badControlPlugin]);
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        { key: 'badlayout.flag', type: 'bool', default: true, scope: 'app', section: 'badlayout', order: 10 },
+        { key: 'badextra.flag', type: 'bool', default: true, scope: 'app', section: 'badextra', order: 10 },
+        { key: 'badctrl.custom', type: 'string', default: 'x', scope: 'app', section: 'badctrl', order: 10 },
+        { key: 'badctrl.normal', type: 'bool', default: false, scope: 'app', section: 'badctrl', order: 20 },
+      ],
+      sections: [
+        ...s.sections,
+        { id: 'badlayout', order: 80, plugin: 'badlayout' },
+        { id: 'badextra', order: 81, plugin: 'badextra' },
+        { id: 'badctrl', order: 82, plugin: 'badctrl' },
+      ],
+    }));
+
+    // 1. Crashing layout is isolated; Settings nav stays alive; 5 faults trip circuit breaker into suspended recovery UI.
+    await act(async () => useStore.getState().openSettings({ page: 'badlayout' }));
+    expect(host.querySelector('.settings-nav')).not.toBeNull();
+    expect(host.querySelector('.plugin-error')?.textContent).toContain('layout boom');
+    for (let i = 1; i < FAULT_THRESHOLD; i++) {
+      expect(isPluginSuspended('badlayout')).toBe(false);
+      await act(async () => host.querySelector<HTMLButtonElement>('.plugin-error button')!.click());
+    }
+    expect(isPluginSuspended('badlayout')).toBe(true);
+    const suspended = host.querySelector('[data-plugin-suspended="badlayout"]')!;
+    expect(suspended).not.toBeNull();
+    expect(suspended.textContent).toContain(t('plugins.suspended', { plugin: t('plugins.gui.title') }));
+    expect(suspended.querySelector('button')?.textContent).toContain(t('plugins.resume'));
+
+    crashLayout = false;
+    await act(async () => suspended.querySelector<HTMLButtonElement>('button')!.click());
+    expect(isPluginSuspended('badlayout')).toBe(false);
+    expect(host.querySelector('.ok-layout')?.textContent).toBe('Recovered layout');
+
+    // 2. Crashing extra is isolated while section header and setting rows keep rendering.
+    await act(async () => useStore.getState().openSettings({ page: 'badextra' }));
+    expect(host.querySelector('[data-key="badextra.flag"]')).not.toBeNull();
+    expect(host.querySelector('.plugin-error')?.textContent).toContain('extra boom');
+
+    // 3. Crashing custom setting control is isolated while sibling setting rows keep rendering.
+    await act(async () => useStore.getState().openSettings({ page: 'badctrl' }));
+    expect(host.querySelector('[data-key="badctrl.custom"] .plugin-error')?.textContent).toContain('control boom');
+    expect(host.querySelector('[data-key="badctrl.normal"] input[type="checkbox"]')).not.toBeNull();
   });
 });

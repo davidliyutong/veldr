@@ -34,6 +34,7 @@ const PLUGIN_OPS: Record<string, Operation> = {
   whiteboard: 'whiteboard',
   databases: 'databases',
   collab: 'collab',
+  deps: 'settings',
   transfers: 'files',
 };
 
@@ -175,6 +176,7 @@ export function requestTarget(method: string, path: string, access: Access): Req
     path === '/api/settings' ||
     path.startsWith('/api/settings/') ||
     path === '/api/ui/settings' ||
+    path.startsWith('/api/ui/settings/') ||
     path === '/api/backend/settings' ||
     path.startsWith('/api/backend/settings/') ||
     path === '/api/keybindings'

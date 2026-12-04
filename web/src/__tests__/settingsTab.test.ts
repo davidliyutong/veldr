@@ -22,6 +22,7 @@ import { activeFindTarget, SETTINGS_FIND_KEY } from '../findTarget';
 import { registerCorePage } from '../components/settings/pages';
 import { Workspace } from '../components/Workspace';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
+import { resetAccessForTests, useAccess } from '../access';
 import { useKeys } from '../keybindings';
 import { allPlugins, definePlugins } from '../plugins/registry';
 import { Globe } from 'lucide-react';
@@ -148,6 +149,7 @@ afterEach(async () => {
   await act(async () => useStore.getState().openSettings(false));
   await act(async () => root.unmount());
   host.remove();
+  resetAccessForTests();
   applySettings({ values: state(), problems: [] });
   vi.unstubAllGlobals();
 });
@@ -613,6 +615,120 @@ describe('settings page', () => {
       definePlugins(prevPlugins);
       useKeys.setState(prevKeys);
     }
+  });
+
+  it('mounts DependenciesPanel on the deps page under System & Maintenance alongside deps settings', async () => {
+    const depsStatus = {
+      channel: 'stable',
+      manifestUrl: '',
+      autoCheck: false,
+      offline: false,
+      lastCheckedAt: '2026-12-05T00:00:00Z',
+      manifestSeq: 7,
+      manifestPublishedAt: '2026-12-04T00:00:00Z',
+      manifestExpiresAt: '2027-01-01T00:00:00Z',
+      manifestChannel: 'stable',
+      manifestActive: true,
+      overrides: {},
+      effective: {
+        'claude-agent-sdk': {
+          version: '0.3.322',
+          file: 'claude-agent-sdk-0.3.322.tgz',
+          integrity: 'sha512-abc',
+          entrySha256: 'a'.repeat(64),
+          source: 'compiled',
+        },
+        'subscription-gates': { version: 'claude>=2.1.0', gates: {}, source: 'compiled' },
+        'code-server': { version: '4.144.0', source: 'compiled' },
+        'ai-runtime': { version: '0.1.0', source: 'compiled' },
+        'model-catalog': { version: 'abi-1', sha256: 'b'.repeat(64), source: 'compiled' },
+      },
+      fallback: {
+        enabled: true,
+        preferred: '',
+        available: true,
+        recommended: 'sub_kimi',
+        candidates: ['sub_kimi'],
+        outcome: 'priority_selected',
+      },
+    };
+    const depsDoctor = {
+      generatedAt: '2026-12-05T00:00:00Z',
+      channel: 'stable',
+      manifestUrl: '',
+      autoCheck: false,
+      offline: false,
+      manifest: {
+        seq: 7,
+        channel: 'stable',
+        publishedAt: '2026-12-04T00:00:00Z',
+        expiresAt: '2027-01-01T00:00:00Z',
+        checkedAt: '2026-12-05T00:00:00Z',
+        keyId: 'release-2026-v1',
+        active: true,
+      },
+      fallback: depsStatus.fallback,
+      dependencies: [
+        {
+          id: 'code-server',
+          compiledVersion: '4.144.0',
+          manifestVersion: null,
+          overrideVersion: null,
+          effectiveVersion: '4.144.0',
+          source: 'compiled',
+          status: 'ok',
+        },
+      ],
+      hubProviders: [],
+      machines: [],
+    };
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === '/api/p/deps/status') return new Response(JSON.stringify(depsStatus), { status: 200 });
+      if (u === '/api/p/deps/doctor') return new Response(JSON.stringify(depsDoctor), { status: 200 });
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ method: init?.method ?? 'GET', url: u, body });
+      return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }), { status: 200 });
+    });
+    useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: true } as never });
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        {
+          key: 'deps.channel',
+          type: 'enum',
+          enum: ['pinned', 'stable', 'beta'],
+          default: 'pinned',
+          owner: 'backend',
+          admin: true,
+          scope: 'app',
+          section: 'deps',
+          group: 'depsChannel',
+          order: 10,
+        },
+        {
+          key: 'deps.fallbackToAcp',
+          type: 'bool',
+          default: true,
+          owner: 'backend',
+          scope: 'app',
+          section: 'deps',
+          group: 'depsFallback',
+          order: 20,
+        },
+      ],
+      sections: [...s.sections, { id: 'deps', order: 96, advanced: true }],
+    }));
+
+    await act(async () => useStore.getState().openSettings({ page: 'deps' }));
+    expect(q('[data-domain="system"] [data-page="deps"]')?.textContent).toBe('Dependencies');
+    expect(q('.setting[data-key="deps.channel"]')).not.toBeNull();
+    expect(q('.setting[data-key="deps.fallbackToAcp"]')).not.toBeNull();
+    await vi.waitFor(() => expect(q('[data-deps-panel]')).not.toBeNull());
+    expect(q('[data-deps-manifest-seq]')?.textContent).toBe('#7');
+    expect(q('[data-dep-row="code-server"]')).not.toBeNull();
+    expect(q('[data-deps-fallback-recommended]')?.textContent).toBe('sub_kimi');
+    expect(q<HTMLButtonElement>('[data-deps-check-btn]')!.disabled).toBe(false);
   });
 });
 

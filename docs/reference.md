@@ -293,6 +293,11 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `remote.cloud.url` | string | `""` | `--cloud-url` | – | `backend` |
 | `remote.cloud.publish` | `true`, `false` | `false` | – | – | `backend` |
 | `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
+| `deps.channel` | `pinned`, `stable`, `beta` | `"pinned"` | – | – | `backend` |
+| `deps.manifestUrl` | string | `""` | – | – | `backend` |
+| `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |
+| `deps.fallbackToAcp` | `true`, `false` | `true` | – | – | `backend` |
+| `deps.fallbackProvider` | string | `""` | – | – | `backend` |
 
 <!-- end of make tokens: settings -->
 
@@ -439,6 +444,7 @@ Hubs accept these endpoints over authenticated hublink sessions on `client.sock`
 | `GET /api/ui/settings` | – | UI-owned setting definitions (`owner: "ui"`, `scope: "app"`), values, problems, `level`, `file`, and `client`. |
 | `PUT /api/ui/settings` | writes | Sets one UI-owned value (`{"key", "value"}`); refuses backend-owned keys (`400 owner`) and per-machine scopes (`400 scope`). |
 | `DELETE /api/ui/settings` | writes | Removes one UI-owned value (`?key=`). |
+| `DELETE /api/ui/settings/unknown` | writes | Removes unknown keys from the UI settings file, returning UI settings state. |
 | `GET /api/backend/settings` | – | Backend-owned setting definitions (`owner: "backend"`), values (per machine too), problems, `level`, `file`, and `client`. |
 | `PUT /api/backend/settings` | writes | Sets one backend-owned value (`{"key", "value", "machine"?}`); refuses UI-owned keys (`400 owner`). |
 | `DELETE /api/backend/settings` | writes | Removes one backend-owned value (`?key=&machine=`). |
@@ -727,6 +733,18 @@ The collaboration plugin ([47](features/47-agent-collab.md)). All routes are `ba
 | `POST /api/p/collab/browser/{viewId}/reauthorize` | writes | Explicitly clears a user takeover lockout on browser view `{viewId}` so future per-action approved `browser_act` calls may run again. |
 | `GET /api/p/collab/desktop` | writes | WebSocket: a paired `desktop` device's browser control channel over its hublink session (hello capability `browser.control`); the hub's `read_browser`, `list_browser`, `browser_act` and takeover calls reach the browser views of this hub's windows in that app ([48](features/48-agent-browser-cdp.md)). Other callers get `403 forbidden`; audited as `collab.desktop_attach`. |
 
+### Managed dependencies
+
+Always-on Hub feature (`backend/features/deps/`, `owner: "backend"`, operation category `settings`, refused to mobile devices with `403 device_class_denied`). Defaults to air-gapped `deps.channel = "pinned"` and `deps.autoCheck = false` (zero outbound network traffic until an administrator opts into `stable`, `beta`, or a custom HTTPS mirror). Signed manifests (`deps-manifest.v1.json` + `.sig`) are verified against compiled-in Ed25519 release public keys (zero TOFU, monotonic anti-downgrade `seq`, HTTPS-only with zero redirects and SSRF guard).
+
+| Endpoint | Writes | Purpose |
+| --- | --- | --- |
+| `GET /api/p/deps/status` | – | Active update channel (`pinned` \| `stable` \| `beta`), custom mirror URL, auto-check/offline flags, latest verified manifest metadata (`seq`, `publishedAt`, `expiresAt`), admin overrides, effective pins for all 5 managed dependencies (`claude-agent-sdk`, `subscription-gates`, `code-server`, `ai-runtime`, `model-catalog`), and offline ACP fallback policy. Read-only; never reads macOS Keychain or spawns CLIs. |
+| `POST /api/p/deps/check` | admin | Fetches and verifies the signed `deps-manifest.v1.json` + `.sig` pair for the configured channel or custom HTTPS mirror (refused in `pinned` mode without a mirror URL or when `--offline`), persists the verified manifest and monotonic `lastSeq` in `<data>/artifacts/manifest-cache.json`, and returns changed pins (`deps.check`). |
+| `PUT /api/p/deps/override` | admin | Pins an explicit manual version and cryptographic digest override for a managed dependency in `deps-overrides.json` (`0600`), superseding manifest and compiled pins immediately on the next session; optional `resolveFromRegistry: true` for `claude-agent-sdk` requires `confirmUnverifiedPin: true` and caches the verified tarball in `<data>/artifacts/` (`deps.override`). |
+| `DELETE /api/p/deps/override/{id}` | admin | Atomically removes the manual override for `{id}` (or restores the previous override when `?toPrevious=1`) so resolution returns to the verified manifest or compiled pin immediately (`deps.rollback`). |
+| `GET /api/p/deps/doctor` | – | Read-only Dependency Doctor matrix across all 5 managed dependencies, Hub AI providers (with isolation tiers), offline fallback candidates, and cached machine SDK/CLI states; never reads macOS Keychain or spawns external CLIs. |
+
 ## Environment variables
 
 | Variable | Where | Description |
@@ -830,13 +848,15 @@ On the hub host, in the data directory of the hub's namespace (`--node-instance`
 | `hub-identity.json` | Stable random DNS-safe `hubId` and X25519 static keypair for Noise IK hublink sessions (0600, atomic write, symlinks refused, [46](features/46-remote-mode.md)); blocked from generic local-machine file routes at all authorization levels (`403 forbidden`, `denied.hub_file`). |
 | `audit.log` (with `audit.log.1`) | The desktop app's built-in hub's audit log: security-relevant events as JSON lines (0600), rotated at 5 MiB with one earlier file kept, so at most about 10 MiB ([16](features/16-desktop-packaging.md)). `serve` writes its own to `--audit-log`. |
 | `hub-wss.json` | The WSS endpoint's self-signed ECDSA P-256 certificate and its private key, written when the endpoint is first published without `remote.wss.cert` (0600, atomic write) and certified again with the same key 30 days before it expires, so its SPKI pin stays ([46](features/46-remote-mode.md)); blocked from generic local-machine file routes like `hub-identity.json`. |
+| `deps-overrides.json` | Admin-pinned manual version and cryptographic digest overrides (with `previous` rollback snapshots) for managed dependencies (0600, atomic write, symlink-refused; written via `PUT`/`DELETE /api/p/deps/override`). |
+| `artifacts/` | Unified content-verified `ArtifactStore` (0700 dirs, 0600 files): `manifest-cache.json` (latest Ed25519-verified `deps-manifest.v1.json` and persistent monotonic anti-downgrade `lastSeq`) plus SHA-256/SHA-512-verified cached dependency artifacts (unused entries pruned after 14 days). |
 | `hub-<host>[-<id>].db` (with `-wal`, `-shm`) | The hub's SQLite database ([38](features/38-sqlite-state.md)), one per host of a shared home, opened by the hub of the namespace on this host: authorization (`access_users`, `access_grants`, `access_resource_tags`, `access_pending_pair_requests`; a new database grants every user `admin`, [08](features/08-web-access-and-security.md#users-and-authorization)), paired hublink devices (`paired_devices`, max 32, deleted immediately on revoke, [46](features/46-remote-mode.md)), the vault's access log (last 1000 releases, 500 other records; never values), the AI usage history (30 days of windows' use, alert periods), the Hub AI Assistant's long-term daily usage aggregates (`ai_usage_daily`) and review explanation cache (`ai_review_cache`: 30-day TTL, ≤ 1024 MiB, a viewer's review writes none; [43](features/43-ai-assistant.md)), and the Whiteboard plugin's scenes and multi-workspace bindings (`whiteboards`, `whiteboard_workspaces`: ≤ 16 MiB per save, ≤ 500 boards, optimistic concurrency versions). The hub removes this host's `core-<host>[-<id>].db` beside it, if there is one, when it starts, without reading it. |
 
 Also on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance, `h-<hash>` for one longer than 16 characters; Linux and macOS; owned by you, 0700), code-server downloads with `.sha256` sidecars (`~/Library/Caches/veldr/code-server`, `~/.cache/veldr/code-server`, `%LocalAppData%\veldr\code-server`), SHA-256-verified local AI model weights (`~/Library/Caches/veldr/models`, `~/.cache/veldr/models`, `%LocalAppData%\veldr\models`, 0700) and Hub-downloaded AI runtime binaries (`~/Library/Caches/veldr/ai-runtime/<version>/<platform>`, `~/.cache/veldr/ai-runtime/<version>/<platform>`, `%LocalAppData%\veldr\ai-runtime\<version>\<platform>`, 0700; managed by the Hub via `/api/p/ai/runtime*`) in the user cache directory, and what the hub fetched from its release (`~/.veldr/cache/machine/`: `SHA256SUMS-<version>` and the archives machines needed, `veldr-<platform>-<digest>.tar.gz`, checked when read, removed unused for 14 days).
 
 A release directory holds the hub, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses.md` and `licenses/` (`herdr-core/`, `herdr-detect/`, `encoder/`). These are not copied to SSH machines.
 
-In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents), the last 30 whiteboards this client opened (`whiteboard.recent`; ids and times) and the whiteboard panel's workspace filter (`whiteboard.panel.hereOnly`). Settings and layouts are the hub's.
+In the UI, `localStorage` under `veldr.*` holds only that client's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-client editor word-wrap override (`files.wordWrap`), last-used chat models (`chat.lastModel.<kind>`, migrated from `settings.json` with one-way fallback), the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents), the last 30 whiteboards this client opened (`whiteboard.recent`; ids and times) and the whiteboard panel's workspace filter (`whiteboard.panel.hereOnly`). Settings and layouts are the hub's.
 
 Desktop artifacts in `dist/desktop/` (`make desktop-app` unpacked, `make desktop-dist` installers):
 

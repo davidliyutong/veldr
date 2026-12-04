@@ -18,6 +18,7 @@ import { en as databasesEn } from '../plugins/databases/i18n/en';
 import { en as collabEn } from '../plugins/collab/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
+import { depsEn } from './deps.en';
 import { errorsEn } from './errors.en';
 
 export const en = {
@@ -891,7 +892,6 @@ export const en = {
   'settings.list.addValue': 'Add “{value}”',
   'settings.sections': 'Sections',
   'settings.section.advanced': 'Advanced',
-  'settings.section.deps': 'Managed Dependencies',
   'settings.domain.general': 'General & Appearance',
   'settings.domain.terminal': 'Terminal',
   'settings.domain.ai': 'AI & Agents',
@@ -1076,6 +1076,8 @@ export const en = {
   'plugins.crashed': 'Something went wrong in the plugin “{plugin}”: {error}',
   'plugins.crashedShort': '“{plugin}” failed: {error}',
   'plugins.retry': 'Try Again',
+  'plugins.suspended': 'The plugin “{plugin}” was suspended after repeated errors.',
+  'plugins.resume': 'Resume',
   'plugins.vscode.title': 'VS Code',
   'plugins.vscode.description': 'VS Code (code-server) in panes, for a folder of any machine: its editor, its changes and Git Graph.',
   'settings.plugins.vscode.enabled': 'VS Code',
@@ -1584,6 +1586,7 @@ export const en = {
   ...collabEn,
   ...aiProvidersEn,
   ...conversationEn,
+  ...depsEn,
   ...errorsEn,
 } as const;
 

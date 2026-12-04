@@ -75,6 +75,7 @@ import { FullDiskAccess, fullDiskAccessMatches } from './settings/FullDiskAccess
 import { fullDiskAccessAvailable, localMachine } from '../fullDiskAccess';
 import { PluginHeader, PluginsPage, PluginSwitch } from './settings/PluginsPage';
 import { Performance } from './settings/Performance';
+import { DependenciesPanel } from './settings/DependenciesPanel';
 import { Picker, type PickerItem } from './Picker';
 import {
   DOMAIN_LABEL_KEYS,
@@ -92,8 +93,8 @@ import {
   type Page,
   type SettingsDomainId,
 } from './settings/pages';
-import { enableSetting, ensurePluginLoaded, pluginSwitch, usePluginList } from '../plugins/registry';
-import type { PluginSettingsDef } from '../plugins/api';
+import { enableSetting, ensurePluginLoaded, PluginSettingsBoundary, pluginSwitch, usePluginList } from '../plugins/registry';
+import type { PluginDef, PluginSettingsDef } from '../plugins/api';
 
 export function settingLabel(key: string): string {
   const k = `settings.${key}`;
@@ -197,6 +198,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const query = view.query ?? '';
   const setQuery = (q: string) => setView({ query: q });
   const [visit, setVisit] = useState(0);
+  const [depsRev, setDepsRev] = useState(0);
   const [searchPluginError, setSearchPluginError] = useState<string>();
   const keysState = useKeys();
   const keysFile = keysState.file;
@@ -569,7 +571,9 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 viewOnly={effectiveViewOnly}
                 fullDiskAccess={current === 'terminal' && !machine}
                 layout={currentLayout}
+                plugin={currentPlugin}
                 visit={visit}
+                onSaved={current === 'deps' ? (k) => k.startsWith('deps.') && setDepsRev((n) => n + 1) : undefined}
                 header={
                   currentPlugin && (
                     <PluginHeader
@@ -580,8 +584,19 @@ function SettingsBody({ view }: { view: SettingsView }) {
                   )
                 }
                 footer={
-                  (CurrentExtra && !machine && <CurrentExtra viewOnly={viewOnly} />) ||
-                  (current === 'performance' && !machine && <Performance />)
+                  (CurrentExtra && !machine && currentPlugin && (
+                    <PluginSettingsBoundary
+                      plugin={t(currentPlugin.title)}
+                      pluginId={currentPlugin.id}
+                      resetKey={`extra:${current}:${visit}`}
+                    >
+                      <CurrentExtra viewOnly={viewOnly} />
+                    </PluginSettingsBoundary>
+                  )) ||
+                  (current === 'performance' && !machine && <Performance />) ||
+                  (current === 'deps' && !machine && (
+                    <DependenciesPanel key={depsRev} viewOnly={viewOnly} isAdmin={caps?.canAdmin === true} />
+                  ))
                 }
               />
             )}
@@ -665,7 +680,9 @@ function SectionView({
   viewOnly,
   fullDiskAccess,
   layout: Layout,
+  plugin,
   visit = 0,
+  onSaved,
   header,
   footer,
 }: {
@@ -679,7 +696,10 @@ function SectionView({
    * draws the header where its first page starts, and how often the page
    * was chosen in the list. */
   layout?: PluginSettingsDef['layout'];
+  /** The plugin owning this section's layout, wrapped in PluginSettingsBoundary. */
+  plugin?: PluginDef;
   visit?: number;
+  onSaved?: (key: string) => void;
   defs: SettingDef[];
   heading?: boolean;
   machine?: MachineState;
@@ -702,10 +722,22 @@ function SectionView({
           problems={problems.filter((p) => p.key === d.key && (machine ? p.machine === machine.id : !p.machine))}
           machine={machine}
           viewOnly={viewOnly}
+          onSaved={onSaved}
         />
       </div>
     ));
   const plain = rows.filter((d) => !schemes.includes(d));
+  const layoutEl = Layout ? (
+    <Layout
+      viewOnly={viewOnly}
+      defs={plain}
+      rows={rowsOf}
+      lead={header}
+      footer={footer ? <Suspense fallback={null}>{footer}</Suspense> : undefined}
+      machine={machine?.id}
+      visit={visit}
+    />
+  ) : null;
   return (
     <section className="settings-section">
       {heading && <h3>{sectionLabel(id)}</h3>}
@@ -719,17 +751,13 @@ function SectionView({
           <ThemeColors key={d.key} theme={d.key.endsWith('.dark') ? 'dark' : 'light'} scheme={d} viewOnly={viewOnly} onError={setError} />
         ))}
       {Layout ? (
-        <Suspense fallback={null}>
-          <Layout
-            viewOnly={viewOnly}
-            defs={plain}
-            rows={rowsOf}
-            lead={header}
-            footer={footer ? <Suspense fallback={null}>{footer}</Suspense> : undefined}
-            machine={machine?.id}
-            visit={visit}
-          />
-        </Suspense>
+        plugin ? (
+          <PluginSettingsBoundary plugin={t(plugin.title)} pluginId={plugin.id} resetKey={`layout:${id}:${machine?.id ?? ''}:${visit}`}>
+            {layoutEl}
+          </PluginSettingsBoundary>
+        ) : (
+          <Suspense fallback={null}>{layoutEl}</Suspense>
+        )
       ) : (
         <>
           {rowsOf(plain)}
@@ -761,12 +789,14 @@ function SettingRow({
   problems,
   machine,
   viewOnly,
+  onSaved,
 }: {
   d: SettingDef;
   state?: SettingState;
   problems: SettingProblem[];
   machine?: MachineState;
   viewOnly: boolean;
+  onSaved?: (key: string) => void;
 }) {
   const [error, setError] = useState<string>();
   // Opened at this row (openSettings({row: key})): it is brought into view.
@@ -796,7 +826,10 @@ function SettingRow({
   // The language is read once, when the page starts.
   const done = (err: string | undefined) => {
     if (err) setError(err);
-    else if (d.key === 'appearance.language') location.reload();
+    else {
+      onSaved?.(d.key);
+      if (d.key === 'appearance.language') location.reload();
+    }
   };
   const save = async (v: SettingValue | undefined) => {
     setError(undefined);
@@ -902,13 +935,20 @@ function Control({
   // The app's own control for the setting (pages.ts registerCoreControl),
   // else a plugin's (PluginSettingsDef.controls).
   const plugins = usePluginList((s) => s.list);
-  const core = useCoreControls((s) => s.list.find((c) => c.matches(d.key))?.component);
-  const Own = core ?? plugins.find((p) => p.settings?.controls?.[d.key])?.settings?.controls?.[d.key];
-  if (Own)
+  const CoreControl = useCoreControls((s) => s.list.find((c) => c.matches(d.key))?.component);
+  if (CoreControl)
     return (
       <Suspense fallback={null}>
-        <Own d={d} value={value} disabled={disabled} onChange={onChange} />
+        <CoreControl d={d} value={value} disabled={disabled} onChange={onChange} />
       </Suspense>
+    );
+  const ownerPlugin = plugins.find((p) => p.settings?.controls?.[d.key]);
+  const PluginControl = ownerPlugin?.settings?.controls?.[d.key];
+  if (ownerPlugin && PluginControl)
+    return (
+      <PluginSettingsBoundary plugin={t(ownerPlugin.title)} pluginId={ownerPlugin.id} resetKey={`control:${d.key}`}>
+        <PluginControl d={d} value={value} disabled={disabled} onChange={onChange} />
+      </PluginSettingsBoundary>
     );
   switch (d.type) {
     case 'bool':
