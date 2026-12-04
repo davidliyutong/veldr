@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Fail } from '#shared/lib/fail.ts';
 import { MAX_ARG_BYTES, MAX_IGNORED, cleanPath, literal, pathArgs, plainName, redactURL, remoteURLs } from './check.ts';
-import { logical, parseStatus } from './read.ts';
+import { logical, parseRawDiff, parseStatus, parseWorktrees } from './read.ts';
 import { classify, gitEnv } from './run.ts';
 
 const codeOf = (f: () => unknown): string => {
@@ -252,4 +252,56 @@ test('the top level as the directory spells it', async () => {
     ['/a/b/c', '/x', 'b/c/', '/x'],
   ])
     expect(await logical(dir, top, prefix)).toBe(want);
+});
+
+describe('worktree and raw diff parsers', () => {
+  test('parseWorktrees parses main, linked, detached, bare and prunable stanzas', () => {
+    const out = [
+      'worktree /home/u/repo',
+      'HEAD 1111111111111111111111111111111111111111',
+      'branch refs/heads/main',
+      '',
+      'worktree /home/u/repo-feat',
+      'HEAD 2222222222222222222222222222222222222222',
+      'branch refs/heads/feat/x',
+      '',
+      'worktree /home/u/repo-det',
+      'HEAD 3333333333333333333333333333333333333333',
+      'detached',
+      '',
+      'worktree /home/u/repo-gone',
+      'HEAD 0000000000000000000000000000000000000000',
+      'prunable gitdir file points to non-existent location',
+      '',
+    ].join('\n');
+    expect(parseWorktrees(out)).toEqual([
+      { path: '/home/u/repo', head: '1111111111111111111111111111111111111111', branch: 'main', main: true },
+      { path: '/home/u/repo-feat', head: '2222222222222222222222222222222222222222', branch: 'feat/x' },
+      { path: '/home/u/repo-det', head: '3333333333333333333333333333333333333333' },
+      { path: '/home/u/repo-gone', prunable: true },
+    ]);
+    expect(parseWorktrees('worktree /bare.git\nbare\n\nworktree /wt\nHEAD ' + 'a'.repeat(40) + '\nbranch refs/heads/dev\n')).toEqual([
+      { path: '/bare.git', bare: true, main: true },
+      { path: '/wt', head: 'a'.repeat(40), branch: 'dev' },
+    ]);
+  });
+
+  test('parseRawDiff extracts status, renames, and 160000 submodule SHAs', () => {
+    const z = '0'.repeat(40);
+    const a = 'a'.repeat(40);
+    const b = 'b'.repeat(40);
+    const raw =
+      `:100644 100644 ${a} ${b} M\0src/a.ts\0` +
+      `:100644 100644 ${a} ${a} R100\0old.ts\0new.ts\0` +
+      `:160000 160000 ${a} ${b} M\0libs/sub\0` +
+      `:000000 160000 ${z} ${b} A\0libs/added\0` +
+      `:160000 000000 ${a} ${z} D\0libs/gone\0`;
+    expect(parseRawDiff(raw)).toEqual([
+      { path: 'src/a.ts', orig: '', status: 'M', added: 0, deleted: 0, binary: false, submodule: false, oldSha: '', newSha: '' },
+      { path: 'new.ts', orig: 'old.ts', status: 'R', added: 0, deleted: 0, binary: false, submodule: false, oldSha: '', newSha: '' },
+      { path: 'libs/sub', orig: '', status: 'M', added: 0, deleted: 0, binary: false, submodule: true, oldSha: a, newSha: b },
+      { path: 'libs/added', orig: '', status: 'A', added: 0, deleted: 0, binary: false, submodule: true, oldSha: '', newSha: b },
+      { path: 'libs/gone', orig: '', status: 'D', added: 0, deleted: 0, binary: false, submodule: true, oldSha: a, newSha: '' },
+    ]);
+  });
 });

@@ -15,9 +15,9 @@ import { settingValue } from '../../settings';
 import { pick, type PickAnchor, type PickerItem } from '../../components/Picker';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
-import { gitApi, errorText, type Branch, type NestedKind, type RepoInfo, type Tag } from './api';
+import { gitApi, errorText, type Branch, type NestedKind, type RepoInfo, type Tag, type WorktreeInfo } from './api';
 import { ago } from './shared';
-import { baseName, checkoutRemote, createBranch } from './ops';
+import { baseName, checkoutRemote, createBranch, short } from './ops';
 import { badRefName } from './prompt';
 import { runGit } from './state';
 
@@ -51,9 +51,18 @@ const KIND_GROUP: Record<NestedKind, 'git.repos.nested' | 'git.repos.submodules'
  * after the outermost. */
 export function repoItems(
   roots: readonly string[],
-  o: { kinds?: Readonly<Record<string, NestedKind>>; info?: (root: string) => RepoInfo | undefined; home?: string } = {},
+  o: {
+    kinds?: Readonly<Record<string, NestedKind>>;
+    worktrees?: Readonly<Record<string, WorktreeInfo>>;
+    info?: (root: string) => RepoInfo | undefined;
+    home?: string;
+  } = {},
 ): PickerItem[] {
-  const top = roots.find((r) => roots.every((x) => x === r || inside(x, r))) ?? roots[0];
+  const wts = o.worktrees;
+  const top =
+    roots.find((r) => roots.every((x) => x === r || inside(x, r) || (!!wts?.[x] && !wts[x].main))) ??
+    roots.find((r) => wts?.[r]?.main) ??
+    roots[0];
   const home = o.home && o.home !== '/' ? o.home.replace(/\/+$/, '') : undefined;
   const where = (r: string) =>
     r !== top && top && inside(r, top)
@@ -61,17 +70,22 @@ export function repoItems(
       : home && (r === home || inside(r, home))
         ? '~' + r.slice(home.length)
         : r;
+  const hasLinkedWorktrees = !!wts && roots.some((x) => !!wts[x] && !wts[x].main);
   const rows = roots.map((r) => {
     const info = o.info?.(r);
-    const kind = r === top ? undefined : (o.kinds?.[r] ?? (info?.gitDir ? kindOfInfo(info) : undefined));
-    const branch = info?.branch;
+    const wt = wts?.[r];
+    const kind = r === top ? undefined : (o.kinds?.[r] ?? (wt && !wt.main ? 'worktree' : info?.gitDir ? kindOfInfo(info) : undefined));
+    const branch = info?.branch ?? wt?.branch;
+    const detached = !branch && wt?.head ? `${t('git.worktree.detached')} ${short(wt.head)}` : undefined;
+    const refLabel = branch ?? detached;
+    const mainTag = wt?.main && hasLinkedWorktrees ? t('git.repos.mainWorktree') : undefined;
     return {
       value: r,
       label: baseName(r),
-      description: [where(r), branch].filter(Boolean).join(' · '),
+      description: [where(r), refLabel, mainTag].filter(Boolean).join(' · '),
       clipStart: true,
-      title: branch ? `${r}\n${branch}` : r,
-      keywords: [r, branch].filter(Boolean).join(' '),
+      title: [r, refLabel, mainTag].filter(Boolean).join('\n'),
+      keywords: [r, branch, wt?.head, mainTag].filter(Boolean).join(' '),
       icon: kind === 'worktree' ? <GitFork /> : kind === 'submodule' ? <Package /> : <FolderGit2 />,
       group: kind && t(KIND_GROUP[kind]),
     };

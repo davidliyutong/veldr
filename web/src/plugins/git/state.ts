@@ -701,7 +701,8 @@ const repoOfDir = create<{ dirs: Record<string, Found> }>(() => ({ dirs: {} }));
 export function rootsOf(info: RepoInfo): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const r of [info.root, ...(info.parents ?? []), ...(info.nested ?? [])]) {
+  const worktrees = (info.worktrees ?? []).filter((w) => !w.bare).map((w) => w.path);
+  for (const r of [info.root, ...(info.parents ?? []), ...(info.nested ?? []), ...worktrees]) {
     if (r && !seen.has(r)) {
       seen.add(r);
       out.push(r);

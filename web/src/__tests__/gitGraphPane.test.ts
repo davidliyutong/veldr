@@ -201,7 +201,7 @@ describe('GraphPane', () => {
     await flush();
     await act(async () => release!());
     await flush();
-    expect(rows().map((r) => r.querySelector('.git-graph-hash')!.textContent)).toEqual(['f1']);
+    expect(rows().map((r) => r.querySelector('.git-graph-hash')!.textContent)).toEqual(['', 'f1']);
   });
 
   it('cherry-picks and creates branches from the commit’s menu', async () => {
@@ -223,8 +223,9 @@ describe('GraphPane', () => {
     await flush();
     expect(logs[logs.length - 1].getAll('branch')).toEqual(['refs/heads/feature', 'refs/tags/v1']);
     expect(loadPref(filterKey('m', ROOT), [])).toEqual(['refs/heads/feature', 'refs/tags/v1']);
-    // The working tree and the stashes are not shown with a filter.
-    expect(rows()[0].querySelector('.git-graph-desc')!.textContent).toBe('mainMerge feature');
+    // Working-tree uncommitted changes stay visible at the top even with a branch filter active.
+    expect(rows()[0].querySelector('.git-graph-desc')!.textContent).toBe(t('git.graph.uncommitted', { n: 1 }));
+    expect(rows()[1].querySelector('.git-graph-desc')!.textContent).toBe('mainMerge feature');
     await mount();
     expect(logs[logs.length - 1].getAll('branch')).toEqual(['refs/heads/feature', 'refs/tags/v1']);
     expect(host.querySelector('.git-graph-filter')!.textContent).toBe(t('picker.selected', { count: 2 }));
@@ -282,5 +283,95 @@ describe('GraphPane', () => {
 
     await act(async () => target!.close?.());
     expect(input.value).toBe('');
+  });
+
+  it('keeps stashes reachable via toolbar indicator and uncommitted row visible when branch filter excludes HEAD and stash base', async () => {
+    const stashOnMain = { index: 0, hash: 's0'.repeat(20), base: 'm1', date: 35, message: 'WIP on main' };
+    const stashOnFeature = { index: 1, hash: 's1'.repeat(20), base: 'f1', date: 25, message: 'WIP on feature' };
+    const refs = [
+      { name: 'refs/heads/main', hash: 'm1' },
+      { name: 'refs/heads/feature', hash: 'f1' },
+    ];
+    logImpl = async (q) => {
+      const branches = q.getAll('branch');
+      const filtered = branches.includes('refs/heads/feature');
+      return new Response(
+        JSON.stringify({
+          commits: filtered
+            ? [commit('f1', 20, 'feature work', 'b1'), commit('b1', 10, 'base')]
+            : [commit('m1', 30, 'Merge feature', 'b1', 'f1'), commit('f1', 20, 'feature work', 'b1'), commit('b1', 10, 'base')],
+          more: false,
+          refs,
+          stashes: [stashOnMain, stashOnFeature],
+          head: 'm1',
+          branch: 'main',
+        }),
+      );
+    };
+    savePref(filterKey('m', ROOT), ['refs/heads/feature']);
+    await mount();
+
+    // Uncommitted row stays at top (standalone since HEAD m1 is filtered out), and feature stash stays in graph.
+    const descs = rows().map((r) => r.querySelector('.git-graph-desc')!.textContent);
+    expect(descs[0]).toBe(t('git.graph.uncommitted', { n: 1 }));
+    expect(descs.some((d) => d?.includes('stash@{1}'))).toBe(true);
+    expect(descs.some((d) => d?.includes('stash@{0}'))).toBe(false);
+
+    // Toolbar stash indicator highlights filtered stashes and lets user act on all stashes or clear filter.
+    const stashBtn = host.querySelector<HTMLButtonElement>('.git-graph-stashes')!;
+    expect(stashBtn).not.toBeNull();
+    expect(stashBtn.classList.contains('filtered')).toBe(true);
+    expect(stashBtn.textContent).toContain(t('git.graph.stashes', { n: 2 }));
+
+    await act(async () => stashBtn.click());
+    const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(entries.map((e) => e.label)).toEqual(['stash@{0}: WIP on main', 'stash@{1}: WIP on feature', t('git.graph.showAllBranches')]);
+    // Applying the out-of-filter stash works directly from its submenu.
+    const mainStashActions = (entries[0].submenu ?? []).filter(isItem);
+    await act(async () => mainStashActions.find((a) => a.label === t('git.stash.apply'))!.run!());
+    await flush();
+    expect(posts[0]).toEqual({ action: 'stashApply', body: { index: 0, hash: stashOnMain.hash, repo: ROOT } });
+
+    // Clicking "Show All Branches" clears the filter and reveals stash@{0} in the graph.
+    await act(async () => stashBtn.click());
+    const clearItem = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('git.graph.showAllBranches'))!;
+    await act(async () => clearItem.run!());
+    await flush();
+    expect(loadPref(filterKey('m', ROOT), [])).toEqual([]);
+    expect(rows().some((r) => r.querySelector('.git-graph-desc')!.textContent?.includes('stash@{0}'))).toBe(true);
+  });
+
+  it('collapses crowded commit refs into an interactive +N overflow menu with full ref actions', async () => {
+    logImpl = async () =>
+      new Response(
+        JSON.stringify({
+          commits: [commit('m1', 30, 'Release commit')],
+          more: false,
+          refs: [
+            { name: 'refs/heads/main', hash: 'm1' },
+            { name: 'refs/heads/release', hash: 'm1' },
+            { name: 'refs/remotes/origin/main', hash: 'm1' },
+            { name: 'refs/tags/v1.0', hash: 'm1' },
+            { name: 'refs/tags/v1.1', hash: 'm1' },
+          ],
+          stashes: [],
+          head: 'm1',
+          branch: 'main',
+        }),
+      );
+    await mount();
+
+    const moreBtn = host.querySelector<HTMLButtonElement>('.git-ref-more')!;
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn.textContent).toBe('+2');
+
+    await act(async () => moreBtn.click());
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual(['main', 'release', 'origin/main', 'v1.0', 'v1.1']);
+    // Filter or act on an overflowed tag directly via its submenu.
+    const tagActions = (items[4].submenu ?? []).filter(isItem);
+    await act(async () => tagActions.find((a) => a.label === t('git.graph.showOnly'))!.run!());
+    await flush();
+    expect(logs.at(-1)!.getAll('branch')).toEqual(['refs/tags/v1.1']);
   });
 });

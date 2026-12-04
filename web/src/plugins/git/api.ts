@@ -7,6 +7,15 @@ import { answer, ApiError, failureOf, httpCode, jsonInit, makeErrorText, request
  * submodule in its parent's .git/modules. */
 export type NestedKind = 'repo' | 'worktree' | 'submodule';
 
+/** A worktree reported by `git worktree list --porcelain`. */
+export interface WorktreeInfo {
+  path: string;
+  branch?: string;
+  head?: string;
+  bare?: boolean;
+  main?: boolean;
+}
+
 export interface RepoInfo {
   root: string;
   gitDir: string;
@@ -30,6 +39,9 @@ export interface RepoInfo {
   nestedKinds?: Record<string, NestedKind>;
   /** The search for them stopped at its bounds: there may be more. */
   nestedTruncated?: boolean;
+  /** Worktrees of this repository (main first, including external/sibling
+   * linked worktrees), present when linked worktrees exist. */
+  worktrees?: WorktreeInfo[];
 }
 
 /** The repositories below a directory that is in none (repos);
@@ -133,6 +145,9 @@ export interface Change {
   added: number;
   deleted: number;
   binary?: boolean;
+  submodule?: boolean;
+  oldSha?: string;
+  newSha?: string;
 }
 
 export interface Shown {
@@ -152,6 +167,17 @@ export interface Blob {
   /** A binary file's contents' SHA-256 (a node of an earlier release says
    * nothing). */
   digest?: string;
+  /** True when the entry is a gitlink submodule (mode 160000). */
+  submodule?: boolean;
+  /** Submodule commit SHA when submodule is true. */
+  commit?: string;
+}
+
+export interface DiffStat {
+  worktree: Record<string, [number, number]>;
+  staged: Record<string, [number, number]>;
+  worktreeBinary?: string[];
+  stagedBinary?: string[];
 }
 
 export interface Branch {
@@ -300,8 +326,10 @@ export const gitApi = {
     get<LogPage>(m, 'log', { repo, skip: o.skip, limit: o.limit, branch: o.branches, remotes: o.remotes }, o.signal),
   show: (m: string, repo: string, rev: string, o: { parent?: number; rev2?: string; noFiles?: boolean; signal?: AbortSignal } = {}) =>
     get<Shown>(m, 'show', { repo, rev, parent: o.parent, rev2: o.rev2, noFiles: o.noFiles }, o.signal),
-  blob: (m: string, repo: string, path: string, source: Source, parent?: number, signal?: AbortSignal) =>
-    get<Blob>(m, 'blob', { repo, path, source, parent }, signal),
+  blob: (m: string, repo: string, path: string, source: Source, parent?: number, signal?: AbortSignal, maxBytes?: number) =>
+    get<Blob>(m, 'blob', { repo, path, source, parent, maxBytes }, signal),
+  diffStat: (m: string, repo: string, o: { stagedOnly?: boolean; signal?: AbortSignal } = {}) =>
+    get<DiffStat>(m, 'diffStat', { repo, stagedOnly: o.stagedOnly }, o.signal),
   /** The URL of a file's bytes in the index, HEAD or a revision (not the
    * working tree: the file route), typed by its name, its ETag the blob's
    * id; the hub refuses one over 64 MiB (413). */

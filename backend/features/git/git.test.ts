@@ -163,7 +163,14 @@ test('query params', () => {
     limit: 64,
     hidden: true,
   });
-  for (const bad of ['skip=a', 'limit=1.5', 'parent=99999999999999999999', 'depth=x'])
+  expect(queryParams(new URLSearchParams('repo=/r&path=a.txt&source=index&maxBytes=4096&stagedOnly=1'))).toEqual({
+    repo: '/r',
+    path: 'a.txt',
+    source: 'index',
+    maxBytes: 4096,
+    stagedOnly: true,
+  });
+  for (const bad of ['skip=a', 'limit=1.5', 'parent=99999999999999999999', 'depth=x', 'maxBytes=-1'])
     expect(() => queryParams(new URLSearchParams(bad))).toThrow(expect.objectContaining({ code: 'bad_request', status: 400 }));
 });
 

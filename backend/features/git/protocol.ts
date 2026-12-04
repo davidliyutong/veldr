@@ -102,6 +102,15 @@ export type Params = z.input<typeof params>;
 
 const list = <T extends z.ZodType>(t: T) => z.array(t);
 
+/** A worktree reported by `git worktree list --porcelain`. */
+const worktree = z.looseObject({
+  path: z.string(),
+  branch: str,
+  head: str,
+  bare: flag,
+  main: flag,
+});
+
 /** The repository a directory is in. */
 export const repoResult = z.looseObject({
   root: z.string(),
@@ -125,6 +134,9 @@ export const repoResult = z.looseObject({
   /** The search for nested repositories stopped at one of its bounds:
    * there may be more than nested lists. */
   nestedTruncated: flag,
+  /** Worktrees of this repository (main first, including external/sibling
+   * linked worktrees), omitted when there are no linked worktrees. */
+  worktrees: z.array(worktree).optional(),
 });
 
 /** The repositories below a directory, it excluded (repos); truncated: the
@@ -196,7 +208,19 @@ export const showResult = z.looseObject({
   commit: commit.extend({ committer: z.string(), committerEmail: z.string(), commitDate: z.number(), message: z.string() }).optional(),
   base: z.string(),
   target: z.string(),
-  files: list(z.looseObject({ path: z.string(), orig: str, status: z.string(), added: z.number(), deleted: z.number(), binary: flag })),
+  files: list(
+    z.looseObject({
+      path: z.string(),
+      orig: str,
+      status: z.string(),
+      added: z.number(),
+      deleted: z.number(),
+      binary: flag,
+      submodule: flag,
+      oldSha: str,
+      newSha: str,
+    }),
+  ),
 });
 
 export const blobResult = z.looseObject({
@@ -209,6 +233,10 @@ export const blobResult = z.looseObject({
   /** A binary file's contents' SHA-256 (hex): the diff pane says whether
    * they changed (nodes of earlier releases leave it out). */
   digest: str,
+  /** True when the entry is a gitlink submodule (mode 160000). */
+  submodule: flag,
+  /** Submodule commit SHA when submodule is true. */
+  commit: str,
 });
 
 /** Bounds a file's bytes raw sends: the largest file the UI's media cache

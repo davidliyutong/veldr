@@ -192,6 +192,22 @@ describe('the list of repositories', () => {
     expect(kindOfInfo({ gitDir: `${top}/.git/modules/pym`, commonDir: `${top}/.git/modules/pym` })).toBe('submodule');
     expect(kindOfInfo({ gitDir: `${top}/.git`, commonDir: `${top}/.git` })).toBe('repo');
   });
+
+  it('surfaces external sibling worktrees with branch labels and places main worktree first', () => {
+    const sib = '/home-ldap/u/Projects/shake-feat';
+    const det = '/home-ldap/u/Projects/shake-det';
+    const wts = {
+      [top]: { path: top, branch: 'main', head: '1111111', main: true },
+      [sib]: { path: sib, branch: 'feat', head: '2222222' },
+      [det]: { path: det, head: 'abcdef1234567890' },
+    };
+    const items = repoItems([sib, top, det], { worktrees: wts, home: '/home-ldap/u' });
+    expect(items.map((i) => [i.label, i.description, i.group])).toEqual([
+      ['shake', `~/Projects/shake · main · ${t('git.repos.mainWorktree')}`, undefined],
+      ['shake-feat', '~/Projects/shake-feat · feat', t('git.repos.worktrees')],
+      ['shake-det', `~/Projects/shake-det · ${t('git.worktree.detached')} abcdef1`, t('git.repos.worktrees')],
+    ]);
+  });
 });
 
 describe('GitPanel', () => {
@@ -201,6 +217,7 @@ describe('GitPanel', () => {
   let status: StatusFile[];
   let parents: string[] | undefined;
   let nested: string[] | undefined;
+  let worktrees: Array<{ path: string; branch?: string; head?: string; bare?: boolean; main?: boolean }> | undefined;
   /** The repository's remotes and the branch's upstream. */
   let remotes: string[];
   let upstream: string | undefined;
@@ -225,6 +242,7 @@ describe('GitPanel', () => {
     status = files.slice(0, 4);
     parents = undefined;
     nested = undefined;
+    worktrees = undefined;
     remotes = ['origin'];
     upstream = 'origin/main';
     head = 'h1';
@@ -261,6 +279,7 @@ describe('GitPanel', () => {
               remoteUrls: Object.fromEntries(remotes.map((r) => [r, `https://example.com/${r}.git`])),
               parents,
               nested,
+              worktrees,
             }),
           );
         case 'status': {
@@ -1280,5 +1299,64 @@ describe('GitPanel', () => {
       await flush();
       expect(groupsEl.scrollTop).toBe(144);
     });
+  });
+
+  it('opens an interactive +N ref-badge overflow menu in History to act on crowded commit refs', async () => {
+    logImpl = async () =>
+      new Response(
+        JSON.stringify({
+          commits: [commit('h1')],
+          more: false,
+          refs: [
+            { name: 'refs/heads/main', hash: 'h1' },
+            { name: 'refs/heads/release', hash: 'h1' },
+            { name: 'refs/heads/hotfix', hash: 'h1' },
+            { name: 'refs/tags/v2.0', hash: 'h1' },
+          ],
+        }),
+      );
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(createElement(GitPanel)));
+    await flush();
+
+    const history = section(t('git.group.recent'));
+    const moreBtn = history.querySelector<HTMLButtonElement>('.git-ref-more')!;
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn.textContent).toBe('+2');
+
+    await act(async () => moreBtn.click());
+    const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(entries.map((e) => e.label)).toEqual(['main', 'release', 'hotfix', 'v2.0']);
+    // Check out an overflowed local branch directly from its submenu.
+    const hotfixActions = (entries[2].submenu ?? []).filter(isItem);
+    await act(async () => hotfixActions.find((a) => a.label === t('git.graph.checkoutBranch', { branch: 'hotfix' }))!.run!());
+    await flush();
+    expect(posts[0]).toEqual({ action: 'checkout', body: { name: 'hotfix', repo: ROOT } });
+  });
+
+  it('surfaces external sibling worktrees in the repo picker and displays the worktree badge when switched', async () => {
+    const SIB = '/home/u/repo-side';
+    worktrees = [
+      { path: ROOT, branch: 'main', head: 'h1', main: true },
+      { path: SIB, branch: 'side', head: 'h1' },
+    ];
+    await act(async () => button(t('git.refresh'))!.click());
+    await flush();
+
+    // Repo picker is visible with the external sibling worktree grouped under Worktrees.
+    const pickerBtn = host.querySelector<HTMLButtonElement>('.git-repo-pick')!;
+    expect(pickerBtn).not.toBeNull();
+    expect(host.querySelector('.git-worktree-badge')).toBeNull();
+
+    await act(async () => pickerBtn.click());
+    expect([...document.querySelectorAll('.picker-group')].map((g) => g.textContent)).toContain(t('git.repos.worktrees'));
+    const sibRow = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.includes('repo-side'))!;
+    expect(sibRow.textContent).toContain('side');
+    await act(async () => sibRow.click());
+    await flush();
+
+    expect(host.querySelector('.git-title')!.textContent).toBe('repo-side');
+    expect(host.querySelector('.git-worktree-badge')!.textContent).toBe(t('git.worktree.badge'));
   });
 });

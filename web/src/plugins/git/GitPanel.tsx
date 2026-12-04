@@ -21,6 +21,7 @@ import {
   FileText,
   FolderGit2,
   GitBranch,
+  GitFork,
   GitGraph,
   List,
   ListTree,
@@ -60,7 +61,7 @@ import { followedDir, recentDirectory } from '../files/FilesPanel';
 import { current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import * as L from '../../term/layout';
-import { gitApi, type StatusFile } from './api';
+import { gitApi, type StatusFile, type WorktreeInfo } from './api';
 import { folderOf, leafName, letterColor, letterMark } from './shared';
 import { baseName, createBranch, discard, join, openGraph, openStatusDiff, short, stashPush } from './ops';
 import { fileEntries } from './fileMenu';
@@ -269,19 +270,32 @@ export function GitPanel() {
   const shownDir = dir ?? kept ?? gitRecentDir() ?? home;
   const { roots, error } = useShownRepos(m ?? undefined, place, shownDir);
   const reposMap = useGit((s) => s.repos);
-  const allRoots = useMemo(() => {
-    if (!m || !roots?.length) return roots;
+  const { allRoots, worktreesMap } = useMemo(() => {
+    if (!m || !roots?.length) return { allRoots: roots, worktreesMap: {} as Record<string, WorktreeInfo> };
     const seen = new Set(roots);
     const out = [...roots];
-    for (const r of roots) {
-      for (const n of reposMap[repoKey(m, r)]?.info?.nested ?? []) {
+    const wts: Record<string, WorktreeInfo> = {};
+    const collect = (r: string) => {
+      const info = reposMap[repoKey(m, r)]?.info;
+      for (const n of info?.nested ?? []) {
         if (!seen.has(n)) {
           seen.add(n);
           out.push(n);
         }
       }
-    }
-    return out;
+      for (const w of info?.worktrees ?? []) {
+        if (w.bare || !w.path) continue;
+        if (!wts[w.path] || w.main) wts[w.path] = w;
+        if (!seen.has(w.path)) {
+          seen.add(w.path);
+          out.push(w.path);
+        }
+      }
+    };
+    for (const r of roots) collect(r);
+    // Also inspect worktrees reported by the currently selected repo (e.g. a nested repo with sibling worktrees).
+    for (let i = roots.length; i < out.length; i++) collect(out[i]);
+    return { allRoots: out, worktreesMap: wts };
   }, [m, roots, reposMap]);
   // A repository whose search for nested ones stopped at its bounds.
   const cutShort = m ? roots?.map((r) => reposMap[repoKey(m, r)]?.info).find((i) => i?.nestedTruncated) : undefined;
@@ -316,6 +330,7 @@ export function GitPanel() {
           label={t('git.repository')}
           items={repoItems(allRoots, {
             kinds: Object.assign({}, ...allRoots.map((r) => reposMap[repoKey(m, r)]?.info?.nestedKinds)),
+            worktrees: Object.keys(worktreesMap).length ? worktreesMap : undefined,
             info: (r) => reposMap[repoKey(m, r)]?.info,
             home,
           })}
@@ -332,6 +347,7 @@ export function GitPanel() {
         root={root}
         st={st}
         allRoots={allRoots}
+        worktrees={worktreesMap}
         onOpenRepo={allRoots.length > 1 ? setPicked : undefined}
       />
     </div>
@@ -364,12 +380,14 @@ function RepoView({
   root,
   st,
   allRoots,
+  worktrees,
   onOpenRepo,
 }: {
   m: string;
   root: string;
   st?: RepoState;
   allRoots?: readonly string[];
+  worktrees?: Readonly<Record<string, WorktreeInfo>>;
   onOpenRepo?(repo: string): void;
 }) {
   const viewOnly = useStore((s) => s.viewOnly);
@@ -990,6 +1008,9 @@ function RepoView({
   };
 
   const commitKey = isMac ? '⌘↵' : 'Ctrl+Enter';
+  const isLinkedWorktree =
+    (!!info?.gitDir && !!info?.commonDir && info.gitDir !== info.commonDir) || (!!worktrees?.[root] && !worktrees[root].main);
+  const mainWorktreePath = Object.values(worktrees ?? {}).find((w) => w.main)?.path;
 
   return (
     <>
@@ -997,6 +1018,15 @@ function RepoView({
         <span className="git-title ellipsis" title={root}>
           {baseName(root)}
         </span>
+        {isLinkedWorktree && (
+          <span
+            className="git-worktree-badge"
+            title={mainWorktreePath ? t('git.worktree.badgeTitle', { main: baseName(mainWorktreePath) }) : t('git.worktree.badge')}
+          >
+            <GitFork />
+            <span>{t('git.worktree.badge')}</span>
+          </span>
+        )}
         <span className="spacer" />
         {tree && (
           <button className="icon" title={t('git.collapseAll')} aria-label={t('git.collapseAll')} onClick={collapseAll}>

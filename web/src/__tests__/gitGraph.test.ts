@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { appendCommits, layoutGraph, type GraphCommit } from '../plugins/git/graph';
-import { graphRows, matches, UNCOMMITTED } from '../plugins/git/GraphPane';
+import { graphRows, hiddenStashes, matches, UNCOMMITTED } from '../plugins/git/GraphPane';
 import { badgesOf } from '../plugins/git/shared';
 import type { Commit, StatusFile } from '../plugins/git/api';
 
@@ -115,6 +115,22 @@ describe('graph rows', () => {
     expect(rows.find((r) => r.hash === 's0')!.parents).toEqual(['c2']);
     // Without changes no working-tree row; ignored files do not count.
     expect(graphRows(commits, [], 'c3', [{ path: 'x', x: '!', y: '!', kind: 'ignored' }])[0].hash).toBe('c3');
+    // Unplaced stashes whose base is outside the commits are reported by hiddenStashes.
+    expect(hiddenStashes(stashes, commits).map((s) => s.hash)).toEqual(['s2']);
+  });
+
+  it('keeps uncommitted working-tree changes visible with standalone parents when HEAD is outside filtered commits', () => {
+    const commits = [commit('f2', 25, 'f1'), commit('f1', 15)];
+    const files: StatusFile[] = [{ path: 'w.ts', x: '.', y: 'M', kind: 'changed' }];
+    const rows = graphRows(commits, [], 'other-head', files);
+    expect(rows.map((r) => r.hash)).toEqual([UNCOMMITTED, 'f2', 'f1']);
+    expect(rows[0].parents).toEqual([]);
+    // Layout draws uncommitted as a standalone dot in lane 0 without dangling edges.
+    const g = layoutGraph(rows);
+    expect(g.rows[0].lane).toBe(0);
+    expect(g.rows[0].down).toEqual([]);
+    // Also works when HEAD is undefined (unborn branch).
+    expect(graphRows([], [], undefined, files)).toEqual([{ kind: 'uncommitted', hash: UNCOMMITTED, parents: [], files }]);
   });
 
   it('lays the rows out with the stash as a branch of its base', () => {

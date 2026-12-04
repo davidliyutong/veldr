@@ -820,3 +820,76 @@ body.resizing-row .git-history-resizer {
   color: var(--fg);
   opacity: 1;
 }
+/* Linked worktree badge beside the repository title in the panel toolbar. */
+.git-worktree-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 1.45em;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.git-worktree-badge .lucide {
+  width: 0.85em;
+  height: 0.85em;
+}
+/* Interactive "+N" overflow button for commits with many refs (History & GraphPane). */
+button.git-ref-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  font-family: inherit;
+  color: var(--fg-dim);
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  cursor: pointer;
+}
+button.git-ref-more:hover {
+  color: var(--fg);
+  background: var(--bg-3);
+  border-color: var(--accent);
+}
+button.git-ref-more:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+/* Stash indicator button in GraphPane toolbar, keeping stashes reachable when filtered. */
+.git-graph-stashes {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  height: var(--ctl-sm);
+  padding: 0 7px;
+  font: inherit;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+  background: none;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.git-graph-stashes .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.git-graph-stashes:hover {
+  color: var(--fg);
+  background: var(--bg-2);
+}
+.git-graph-stashes.filtered {
+  color: var(--fg);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}

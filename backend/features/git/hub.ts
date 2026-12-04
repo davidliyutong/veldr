@@ -103,8 +103,8 @@ const readTtl = (action: Read | BodyRead, p: Params): number => {
 };
 
 const queryStrings = ['repo', 'path', 'rev', 'rev2', 'source', 'dir'] as const;
-const queryNumbers = ['skip', 'limit', 'parent', 'depth'] as const;
-const queryFlags = ['remotes', 'noFiles', 'hidden'] as const;
+const queryNumbers = ['skip', 'limit', 'parent', 'depth', 'maxBytes'] as const;
+const queryFlags = ['remotes', 'noFiles', 'hidden', 'stagedOnly'] as const;
 
 /** A read's parameters from its query: strings, whole numbers, booleans
  * ("1" or "true") and the repeated branch; empty values are left out. */
