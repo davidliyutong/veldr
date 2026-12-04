@@ -280,9 +280,8 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     expect(deps.effectiveCodeServer().version).toBe('4.150.0');
     expect(deps.effectiveSubscriptionGate().gates.claude?.minVersion).toBe('2.2.0');
 
-    if (process.platform !== 'win32') {
-      expect(statSync(join(root, 'artifacts', 'manifest-cache.json')).mode & 0o777).toBe(0o600);
-    }
+    const cacheFile = join(root, 'artifacts', 'manifest-cache.json');
+    if (process.platform !== 'win32') expect(statSync(cacheFile).mode & 0o777).toBe(0o600);
 
     // 2. Anti-downgrade rejects seq < lastSeq (19 < 20)
     servedManifest = { ...servedManifest, seq: 19 };
@@ -366,9 +365,8 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     expect(deps.effectiveClaudeSdk().integrity).toBe(v1Integrity);
     expect(deps.effectiveClaudeSdk().entrySha256).toBe(v1Entry);
 
-    if (process.platform !== 'win32') {
-      expect(statSync(join(root, 'deps-overrides.json')).mode & 0o777).toBe(0o600);
-    }
+    const overridesFile = join(root, 'deps-overrides.json');
+    if (process.platform !== 'win32') expect(statSync(overridesFile).mode & 0o777).toBe(0o600);
 
     // 2. resolveFromRegistry without confirmUnverifiedPin is refused
     const unconfirmed = await req('/api/p/deps/override', {
