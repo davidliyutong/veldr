@@ -21,10 +21,31 @@ export async function serveHC(conn: Conn, h: Header, hc: TerminalCore, signal: A
       await ensureHC(conn, h, hc, signal, failed);
       return;
     }
-    if ((h.action === 'start' || h.action === 'restart') && h.digest) {
-      const got = await hc.digest(true);
-      if (got === '') return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
-      if (got !== h.digest) return failed(HCCode.BadDigest, new Error(`herdr-core's sha256 ${got} does not match expected ${h.digest}`));
+    if (h.action === 'start' || h.action === 'restart') {
+      if (await hc.shouldUseInternal(signal)) {
+        try {
+          if (h.action === 'restart') await hc.restartInternal();
+          else await hc.startInternal();
+        } catch (e) {
+          return failed(e instanceof Fail ? e.code : HCCode.StartFailed, e);
+        }
+        hc.pendingRestart = '';
+        return writeLine(st, { ok: true, hc: await hc.status(signal) } satisfies Reply);
+      }
+      if (h.digest) {
+        const got = await hc.digest(true);
+        if (got === '') return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
+        if (got !== h.digest) return failed(HCCode.BadDigest, new Error(`herdr-core's sha256 ${got} does not match expected ${h.digest}`));
+      }
+    }
+    if (h.action === 'stop' && (hc.internalActive || hc.mode === 'internal')) {
+      try {
+        await hc.stopInternal(true);
+      } catch (e) {
+        return failed(HCCode.StopFailed, e);
+      }
+      hc.pendingRestart = '';
+      return writeLine(st, { ok: true, hc: await hc.status(signal) } satisfies Reply);
     }
     switch (h.action) {
       case 'install': {
@@ -88,6 +109,28 @@ async function ensureHC(
   signal: AbortSignal,
   failed: (code: string, error: unknown, extra?: Pick<Reply, 'hc_installed'>) => Promise<void>,
 ): Promise<void> {
+  if (await hc.shouldUseInternal(signal)) {
+    const wasRunning = hc.internalActive;
+    const action: 'start' | 'restart' | undefined = !wasRunning ? 'start' : h.restart ? 'restart' : undefined;
+    if (action) {
+      try {
+        signal.throwIfAborted();
+        if (action === 'restart') await hc.restartInternal();
+        else await hc.startInternal();
+      } catch (e) {
+        return failed(e instanceof Fail ? e.code : HCCode.StartFailed, e, { hc_installed: false });
+      }
+    }
+    const now = await hc.status(signal);
+    if (now.running) hc.pendingRestart = '';
+    await writeLine(conn.stream, {
+      ok: true,
+      hc: now,
+      hc_installed: false,
+      ...(action ? { hc_action: action } : {}),
+    } satisfies Reply);
+    return;
+  }
   const before = await hc.status(signal);
   const expected = h.digest ?? '';
   let installed = false;

@@ -14,16 +14,38 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { execa } from 'execa';
-import { SLUG } from '#shared/lib/brand.ts';
+import { SLUG, env as brandEnv } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
+import { discard, type Logger } from '#shared/lib/log.ts';
 import * as hostid from '#shared/host/hostid.ts';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { ChunkReader, HCCode, type HCStatus } from '#shared/proto/agentproto/index.ts';
 import { probe } from '#shared/proto/hc/index.ts';
 import type { Reader } from '#shared/lib/streamio.ts';
 import { cleanEnv } from './env.ts';
+import { InternalTerminalCore } from './termcore/server.ts';
 
 const BIN = 'herdr-core';
+const PTY_HOLDER_BIN = 'pty-holder';
+
+export type TermCoreMode = 'auto' | 'internal' | 'legacy';
+
+export interface TerminalCoreOptions {
+  /** Terminal core backend mode (default: `<ENV_PREFIX>TERMCORE` env or `'auto'`). */
+  mode?: TermCoreMode;
+  /** Explicit path to the native `pty-holder` executable (default: `<hostDir>/pty-holder`). */
+  ptyHolderBin?: string;
+  logger?: Logger;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Resolves the terminal core mode from explicit option or `<ENV_PREFIX>TERMCORE`. */
+export function resolveTermCoreMode(explicit?: TermCoreMode, environ: NodeJS.ProcessEnv = process.env): TermCoreMode {
+  if (explicit === 'auto' || explicit === 'internal' || explicit === 'legacy') return explicit;
+  const raw = (environ[brandEnv('TERMCORE')] ?? '').trim().toLowerCase();
+  if (raw === 'internal' || raw === 'legacy' || raw === 'auto') return raw;
+  return 'auto';
+}
 /** Bounds an uploaded executable (releases are about 8 MB). */
 export const MAX_BINARY = 64 << 20;
 /** Installs that did not finish are removed after this long. */
@@ -43,7 +65,12 @@ export const validDigest = (d: string | undefined): d is string => !!d && /^[0-9
 /** The terminal core of an instance on this host. */
 export class TerminalCore {
   readonly instance: string;
+  readonly mode: TermCoreMode;
   private readonly dirs: Dirs;
+  private readonly logger: Logger;
+  private readonly explicitPtyHolderBin?: string;
+  private readonly environ: NodeJS.ProcessEnv;
+  private internal: InternalTerminalCore | null = null;
   private hashed: { dev: number; ino: number; size: number; ctimeMs: number; mtimeMs: number; digest: string } | null = null;
   /** Installs, starts and stops run one at a time. */
   private op: Promise<unknown> = Promise.resolve();
@@ -53,10 +80,82 @@ export class TerminalCore {
   /** Gives the herdr-core this build carries (tests give another). */
   private readonly carry?: () => { gz: Buffer; digest: string } | null;
 
-  constructor(instance: string, dirs: Dirs, carry?: () => { gz: Buffer; digest: string } | null) {
+  constructor(instance: string, dirs: Dirs, carry?: () => { gz: Buffer; digest: string } | null, opts?: TerminalCoreOptions) {
     this.instance = instance;
     this.dirs = dirs;
     this.carry = carry;
+    this.environ = opts?.env ?? process.env;
+    this.mode = resolveTermCoreMode(opts?.mode, this.environ);
+    this.explicitPtyHolderBin = opts?.ptyHolderBin || this.environ[brandEnv('PTY_HOLDER_BIN')] || undefined;
+    this.logger = opts?.logger ?? discard;
+  }
+
+  /** Whether the in-node `InternalTerminalCore` is currently running. */
+  get internalActive(): boolean {
+    return this.internal?.running === true;
+  }
+
+  /** Default per-host path for the native `pty-holder` executable. */
+  get ptyHolderBin(): string {
+    return this.explicitPtyHolderBin ?? join(this.dirs.host, PTY_HOLDER_BIN);
+  }
+
+  /** Resolves an executable `pty-holder` binary if present, else null. */
+  async resolvePtyHolder(): Promise<string | null> {
+    const candidate = this.ptyHolderBin;
+    const st = await (this.explicitPtyHolderBin ? stat(candidate) : lstat(candidate)).catch(() => null);
+    return st?.isFile() && (st.mode & 0o100) !== 0 ? candidate : null;
+  }
+
+  /** Whether lifecycle operations should run on the in-node `InternalTerminalCore`:
+   * true if already active in-process, if `mode === 'internal'`, or in `'auto'`
+   * mode when no legacy external core answers on `hc.sock` and `pty-holder` exists. */
+  async shouldUseInternal(signal?: AbortSignal): Promise<boolean> {
+    if (this.internal?.running) return true;
+    if (this.mode === 'legacy') return false;
+    if (this.mode === 'internal') return true;
+    const existing = await this.probe(signal);
+    if (existing !== null) return false;
+    return (await this.resolvePtyHolder()) !== null;
+  }
+
+  /** Starts the in-node `InternalTerminalCore` on `hc.sock` (idempotent if running). */
+  async startInternal(): Promise<void> {
+    if (this.internal?.running) return;
+    const holderBin = await this.resolvePtyHolder();
+    if (!holderBin) throw new Fail(HCCode.NotInstalled, 400, 'pty-holder is not installed');
+    const core = new InternalTerminalCore({
+      dirs: this.dirs,
+      session: this.session,
+      ptyHolderBin: holderBin,
+      socketPath: this.socket,
+      logger: this.logger,
+    });
+    await core.start();
+    this.internal = core;
+  }
+
+  /** Restarts the in-node `InternalTerminalCore` without killing live PTYs (hot-adopts them). */
+  async restartInternal(): Promise<void> {
+    if (this.internal) {
+      const prev = this.internal;
+      this.internal = null;
+      await prev.stop({ killTerminals: false });
+    }
+    await this.startInternal();
+  }
+
+  /** Stops the in-node `InternalTerminalCore`. */
+  async stopInternal(killTerminals = true): Promise<void> {
+    const core = this.internal;
+    if (!core) return;
+    this.internal = null;
+    await core.stop({ killTerminals });
+  }
+
+  /** Detaches cleanly on node exit/takeover without killing live user terminals. */
+  async close(): Promise<void> {
+    await this.stopInternal(false);
   }
 
   /** The executable's directory, per host: one replaced on a shared home
@@ -246,6 +345,10 @@ export class TerminalCore {
    * instance's executable, session and socket; `server status` would start
    * one); whether one was stopped. */
   async stopIfRunning(signal?: AbortSignal): Promise<boolean> {
+    if (this.internal?.running) {
+      await this.stopInternal(true);
+      return true;
+    }
     const answers = await new Promise<boolean>((res) => {
       const c = connect(this.socket);
       const t = setTimeout(() => {

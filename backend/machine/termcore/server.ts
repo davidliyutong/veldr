@@ -1,0 +1,638 @@
+// In-node `hc` Generation 1 wire protocol server (`InternalTerminalCore`).
+// Serves `<run>/hc.sock` (0600, same-UID peer-checked) in-process on top of
+// detached per-PTY native `pty-holder` processes (`<run>/pty/<addr>.sock`) and
+// a persistent SQLite WAL database (`<base>/termcore-<hostid>.db`), enabling
+// hitless node restarts/upgrades with hot-adoption and ring-buffer replay.
+import { rmSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import type { Server, Socket } from 'node:net';
+import { join } from 'node:path';
+import type { Dirs } from '#shared/host/hostdirs.ts';
+import { discard, type Logger } from '#shared/lib/log.ts';
+import { VERSION } from '#shared/proto/agentproto/index.ts';
+import type { AttachParams, Exit, Foreground, Terminal } from '#shared/proto/hc/types.ts';
+import { GENERATION, Kind, encodeFrame } from '#shared/proto/hc/wire.ts';
+import { defaultShell } from '../shell.ts';
+import { inode, listenUnix } from '../sockets.ts';
+import { peerCred, socketFd } from '../sys/proc.ts';
+import { discoverAndAttachHolders, execMachineCommand, stopHoldersAndOrphans } from './detached.ts';
+import * as wire from './events.ts';
+import { PTY_ALLOWED_SIGNALS, spawnPtyHolder, type PtyExit, type PtyHolderClient, type PtySignalName } from './holder.ts';
+import * as db from './store.ts';
+import { VtTracker, resolveForeground, sameForeground } from './vt.ts';
+
+const DEFAULT_FG_POLL_MS = 1000;
+const ALLOWED_SIGNALS_SET: ReadonlySet<string> = new Set(PTY_ALLOWED_SIGNALS);
+
+export interface InternalTerminalCoreOptions {
+  dirs: Dirs;
+  session: string;
+  ptyHolderBin: string;
+  socketPath?: string;
+  ptyDir?: string;
+  dbPath?: string;
+  version?: string;
+  logger?: Logger;
+  peerCred?: (s: Socket) => { pid: number; uid: number };
+  heartbeatMs?: number;
+  foregroundPollMs?: number;
+  exitGraceMs?: number;
+  ringBytes?: number;
+}
+
+interface ManagedTerminal {
+  meta: db.PersistedTerminal;
+  autoRm: boolean;
+  foreground: Foreground | null;
+  killRequested: boolean;
+  holder: PtyHolderClient | null;
+  lastSeq: bigint;
+  readonly vt: VtTracker;
+  readonly rawRing: wire.BoundedRing;
+  readonly streams: Set<wire.CreditStream>;
+}
+
+const makeManaged = (meta: db.PersistedTerminal, autoRm = false): ManagedTerminal => ({
+  meta: { ...meta, argv: meta.argv ? [...meta.argv] : null, labels: { ...meta.labels } },
+  autoRm,
+  foreground: null,
+  killRequested: false,
+  holder: null,
+  lastSeq: 0n,
+  vt: new VtTracker(meta.cols, meta.rows, { title: meta.title, cwd: meta.cwd }),
+  rawRing: new wire.BoundedRing(),
+  streams: new Set(),
+});
+
+const toPersisted = (t: ManagedTerminal): db.PersistedTerminal => ({
+  ...t.meta,
+  argv: t.meta.argv ? [...t.meta.argv] : null,
+  cwd: t.vt.cwd || t.meta.cwd,
+  labels: { ...t.meta.labels },
+  title: t.vt.title || t.meta.title,
+});
+
+const toRecord = (t: ManagedTerminal): Terminal => {
+  const { sock_path: _sock, ...rest } = toPersisted(t);
+  return { ...rest, ...t.vt.statusSnapshot(), foreground: t.foreground ? { ...t.foreground } : null, screen: t.vt.screenText() };
+};
+
+/** In-node `hc` Generation 1 terminal core backed by native `pty-holder`s and SQLite. */
+export class InternalTerminalCore {
+  readonly socketPath: string;
+  readonly ptyDir: string;
+  readonly dbPath: string;
+  readonly session: string;
+  readonly version: string;
+
+  private readonly opts: InternalTerminalCoreOptions;
+  private readonly logger: Logger;
+  private readonly readPeerCred: (s: Socket) => { pid: number; uid: number };
+  private readonly fgPollMs: number;
+  private store: db.TermcoreStore | null = null;
+  private coreId = '';
+  private server: Server | null = null;
+  private sockIno = 0n;
+  private readonly terminals = new Map<string, ManagedTerminal>();
+  private readonly clients = new Set<wire.HcClientSession>();
+  private readonly bus: wire.EventBus;
+  private fgTimer: ReturnType<typeof setInterval> | undefined;
+  private started = false;
+  private stopping = false;
+
+  constructor(opts: InternalTerminalCoreOptions) {
+    this.opts = opts;
+    this.session = opts.session;
+    this.socketPath = opts.socketPath ?? join(opts.dirs.run, 'hc.sock');
+    this.ptyDir = opts.ptyDir ?? join(opts.dirs.run, 'pty');
+    this.dbPath = opts.dbPath ?? db.termcoreDbPath(opts.dirs.base);
+    this.version = opts.version ?? `internal-${VERSION}`;
+    this.logger = opts.logger ?? discard;
+    this.readPeerCred = opts.peerCred ?? ((s) => peerCred(socketFd(s)));
+    this.fgPollMs = opts.foregroundPollMs ?? DEFAULT_FG_POLL_MS;
+    this.bus = new wire.EventBus({ heartbeatMs: opts.heartbeatMs, snapshot: () => this.allRecords() });
+  }
+
+  get running(): boolean {
+    return this.started && !this.stopping;
+  }
+  get id(): string {
+    return this.coreId;
+  }
+
+  /** Opens SQLite, hot-adopts all live `pty-holder` sockets, and listens on `hc.sock`. */
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.stopping = false;
+    await mkdir(this.opts.dirs.run, { recursive: true, mode: 0o700 });
+    await mkdir(this.ptyDir, { recursive: true, mode: 0o700 });
+
+    const store = db.TermcoreStore.open(this.dbPath);
+    this.store = store;
+    this.coreId = store.getCoreId();
+    try {
+      await this.adoptHolders(store);
+      const { server, ino } = await listenUnix(this.socketPath, (c) => this.acceptClient(c));
+      this.server = server;
+      this.sockIno = ino;
+      this.started = true;
+      this.syncFgPoller();
+    } catch (e) {
+      for (const term of this.terminals.values()) {
+        term.holder?.disconnect();
+        term.holder = null;
+      }
+      store.close();
+      this.store = null;
+      throw e;
+    }
+  }
+
+  /** Stops the server. With `killTerminals: false` (default), detaches cleanly without
+   * killing live PTYs; with `killTerminals: true` (`Op.HC` stop), stops all holders. */
+  async stop(opts: { killTerminals?: boolean } = {}): Promise<void> {
+    if (this.stopping) return;
+    this.stopping = true;
+    const killTerminals = opts.killTerminals === true;
+    if (this.fgTimer !== undefined) clearInterval(this.fgTimer);
+    this.fgTimer = undefined;
+    const srv = this.server;
+    this.server = null;
+    if (srv) {
+      await new Promise<void>((r) => srv.close(() => r()));
+      if (this.sockIno !== 0n && inode(this.socketPath) === this.sockIno) rmSync(this.socketPath, { force: true });
+      this.sockIno = 0n;
+    }
+
+    const stopExit: Exit = { reason: 'server_stop', exit_code: null, signal: null };
+    for (const cli of [...this.clients]) {
+      for (const st of [...cli.streams.values()]) killTerminals ? st.finishWithExit(stopExit) : st.close();
+      for (const sub of [...cli.subs.values()]) sub.close();
+      cli.socket.destroy();
+    }
+    this.clients.clear();
+    this.bus.closeAll();
+
+    if (killTerminals) {
+      const live: PtyHolderClient[] = [];
+      const now = Date.now();
+      for (const term of this.terminals.values()) {
+        if (term.meta.state !== 'live') continue;
+        if (term.holder) live.push(term.holder);
+        term.holder = null;
+        Object.assign(term.meta, { state: 'finished', finished_ms: now, reason: 'server_stop' });
+        term.foreground = null;
+        if (term.meta.keep && !term.autoRm) this.store?.upsertTerminal(toPersisted(term));
+        else this.store?.deleteTerminal(term.meta.address);
+      }
+      await stopHoldersAndOrphans(live, this.ptyDir);
+    } else
+      for (const term of this.terminals.values()) {
+        term.holder?.disconnect();
+        term.holder = null;
+      }
+
+    this.terminals.clear();
+    this.store?.close();
+    this.store = null;
+    this.started = false;
+  }
+
+  private async adoptHolders(store: db.TermcoreStore): Promise<void> {
+    const persisted = new Map<string, db.PersistedTerminal>();
+    for (const row of store.listTerminals()) {
+      store.ensureNextAddressAbove(row.address);
+      persisted.set(row.address, row);
+    }
+    const adopted = new Set<string>();
+    for (const { discovered: d, client } of await discoverAndAttachHolders(this.ptyDir, this.logger)) {
+      store.ensureNextAddressAbove(d.addr);
+      const prev = persisted.get(d.addr);
+      const base = prev
+        ? { ...prev, sock_path: d.sockPath, state: 'live', cols: d.info.cols, rows: d.info.rows, pid: d.info.pid }
+        : db.newPersistedTerminal(d.addr, {
+            sock_path: d.sockPath,
+            cwd: this.opts.dirs.home,
+            cols: d.info.cols,
+            rows: d.info.rows,
+            pid: d.info.pid,
+          });
+      const term = makeManaged(base, false);
+      this.bindHolder(term, client);
+      this.terminals.set(d.addr, term);
+      adopted.add(d.addr);
+      await client.replay(0n).catch((e) => this.logger(`termcore: replay ${d.addr}: ${(e as Error).message}`));
+
+      if (client.info.exited) this.handleHolderExit(term, { exit_code: client.info.exit_code, signal: client.info.signal });
+      else {
+        term.foreground = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
+        store.upsertTerminal(toPersisted(term));
+      }
+    }
+
+    const now = Date.now();
+    for (const [addr, row] of persisted) {
+      if (adopted.has(addr)) continue;
+      const rec = row.state === 'live' ? { ...row, state: 'finished', finished_ms: now, reason: 'holder_lost' } : row;
+      if (row.state === 'live') store.upsertTerminal(rec);
+      this.terminals.set(addr, makeManaged(rec, false));
+    }
+  }
+
+  private bindHolder(term: ManagedTerminal, client: PtyHolderClient): void {
+    term.holder = client;
+    client.onData((data, seq) => this.handleHolderData(term, data, seq));
+    client.onExit((exit) => this.handleHolderExit(term, exit));
+    client.onClose(() => {
+      if (this.stopping || term.holder !== client || term.meta.state !== 'live') return;
+      this.finishTerminal(term, { reason: term.killRequested ? 'killed' : 'holder_lost', exit_code: null, signal: null });
+    });
+  }
+
+  private handleHolderData(term: ManagedTerminal, raw: Uint8Array, seq: bigint): void {
+    if (raw.byteLength === 0 || seq <= term.lastSeq) return;
+    let chunk = raw;
+    const startSeq = seq - BigInt(raw.byteLength);
+    if (startSeq < term.lastSeq) {
+      const skip = Number(term.lastSeq - startSeq);
+      if (skip >= chunk.byteLength) return;
+      chunk = chunk.subarray(skip);
+    }
+    term.lastSeq = seq;
+    term.rawRing.push(chunk);
+    const delta = term.vt.feed(chunk);
+    for (const st of [...term.streams]) st.sendData(chunk);
+
+    if (delta.titleChanged !== undefined) {
+      term.meta.title = delta.titleChanged;
+      this.store?.upsertTerminal(toPersisted(term));
+      this.bus.emit({ type: 'title', terminal: term.meta.address, data: { title: term.meta.title }, record: toRecord(term) });
+    }
+    if (delta.cwdChanged !== undefined) {
+      term.meta.cwd = delta.cwdChanged;
+      this.store?.upsertTerminal(toPersisted(term));
+    }
+    if (delta.statusChanged !== undefined) {
+      this.bus.emit({ type: 'status', terminal: term.meta.address, data: delta.statusChanged, record: toRecord(term) });
+    }
+  }
+
+  private handleHolderExit(term: ManagedTerminal, exit: PtyExit): void {
+    this.finishTerminal(term, {
+      reason: term.killRequested ? 'killed' : 'exited',
+      exit_code: exit.signal > 0 ? null : exit.exit_code >= 0 ? exit.exit_code : null,
+      signal: exit.signal > 0 ? exit.signal : null,
+    });
+  }
+
+  private finishTerminal(term: ManagedTerminal, exit: Exit): void {
+    if (term.meta.state !== 'live') return;
+    const prevHolder = term.holder;
+    term.holder = null;
+    Object.assign(term.meta, {
+      state: 'finished',
+      finished_ms: Date.now(),
+      reason: exit.reason,
+      exit_code: exit.exit_code,
+      signal: exit.signal,
+    });
+    term.foreground = null;
+    for (const st of [...term.streams]) st.finishWithExit(exit);
+    prevHolder?.disconnect();
+
+    const rec = toRecord(term);
+    if (term.autoRm) {
+      this.terminals.delete(term.meta.address);
+      this.store?.deleteTerminal(term.meta.address);
+      this.bus.emit({ type: 'removed', terminal: term.meta.address, data: {}, record: rec });
+    } else {
+      this.store?.upsertTerminal(toPersisted(term));
+      this.bus.emit({
+        type: 'finished',
+        terminal: term.meta.address,
+        data: {
+          state: 'finished',
+          finished_ms: term.meta.finished_ms,
+          reason: exit.reason,
+          exit_code: exit.exit_code,
+          signal: exit.signal,
+        },
+        record: rec,
+      });
+    }
+    this.syncFgPoller();
+  }
+
+  private allRecords(): Terminal[] {
+    return [...this.terminals.values()].map(toRecord);
+  }
+
+  private resolveTerminal(target: string): ManagedTerminal | null {
+    const key = db.stripLocalPrefix(target, this.coreId, this.session);
+    if (!key) return null;
+    const direct = this.terminals.get(key);
+    if (direct) return direct;
+    for (const t of this.terminals.values()) if (t.meta.state === 'live' && t.meta.name === key) return t;
+    return null;
+  }
+
+  private needTerminal(cli: wire.HcClientSession, id: number, target: string): ManagedTerminal | null {
+    const term = this.resolveTerminal(target);
+    if (!term) cli.fail(id, 'not_found', `no terminal ${JSON.stringify(target)}`);
+    return term;
+  }
+
+  private syncFgPoller(): void {
+    if (this.fgPollMs <= 0 || this.stopping) return;
+    const need = this.bus.subscriberCount > 0 && [...this.terminals.values()].some((t) => t.meta.state === 'live');
+    if (need && this.fgTimer === undefined) {
+      this.fgTimer = setInterval(() => this.pollForegrounds(), this.fgPollMs);
+      this.fgTimer.unref?.();
+    } else if (!need && this.fgTimer !== undefined) {
+      clearInterval(this.fgTimer);
+      this.fgTimer = undefined;
+    }
+  }
+
+  private pollForegrounds(): void {
+    for (const term of this.terminals.values()) {
+      if (term.meta.state !== 'live') continue;
+      const next = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
+      if (!sameForeground(term.foreground, next)) {
+        term.foreground = next;
+        this.bus.emit({ type: 'foreground', terminal: term.meta.address, data: next, record: toRecord(term) });
+      }
+    }
+  }
+
+  private acceptClient(socket: Socket): void {
+    socket.on('error', () => {});
+    try {
+      const cred = this.readPeerCred(socket);
+      if (process.getuid && cred.uid !== process.getuid()) {
+        this.logger(`termcore: refused connection from uid ${cred.uid}`);
+        return void socket.destroy();
+      }
+    } catch (e) {
+      this.logger(`termcore: refused connection (${(e as Error).message})`);
+      return void socket.destroy();
+    }
+
+    void wire
+      .runHcWireSession(socket, {
+        hello: (framed) => ({
+          generation: GENERATION,
+          version: this.version,
+          framed,
+          core: { id: this.coreId, name: this.session },
+          methods: [...wire.SUPPORTED_METHODS],
+          features: [...wire.SUPPORTED_FEATURES],
+        }),
+        onSession: (s) => {
+          this.clients.add(s);
+          return () => {
+            this.clients.delete(s);
+            this.syncFgPoller();
+          };
+        },
+        onRpc: (s, payload) => void this.handleRpc(s, payload),
+        onChannel: (s, ch, kind, payload) =>
+          wire.routeChannelFrame(s, ch, kind, payload, {
+            onInput: (addr, data) =>
+              void this.terminals
+                .get(addr)
+                ?.holder?.write(data)
+                .catch(() => {}),
+            onResize: (st, cols, rows) => {
+              const term = this.terminals.get(st.terminalAddr);
+              if (term) void this.resizeTerminal(term, cols, rows, st);
+            },
+          }),
+      })
+      .catch(() => {});
+  }
+
+  private async resizeTerminal(term: ManagedTerminal, cols: number, rows: number, origin?: wire.CreditStream): Promise<void> {
+    if (term.meta.state !== 'live' || !term.holder || (term.meta.cols === cols && term.meta.rows === rows)) return;
+    term.meta.cols = cols;
+    term.meta.rows = rows;
+    term.vt.resize(cols, rows);
+    await term.holder.resize(cols, rows).catch(() => {});
+    this.store?.upsertTerminal(toPersisted(term));
+    for (const st of term.streams) if (st !== origin && st.resizeNotifications) st.sendResize(cols, rows);
+    this.bus.emit({ type: 'size', terminal: term.meta.address, data: { cols, rows }, record: toRecord(term) });
+  }
+
+  private async handleRpc(cli: wire.HcClientSession, payload: Buffer): Promise<void> {
+    const parsed = wire.parseRpcRequest(payload);
+    if (!parsed) return;
+    const { id, method, params: p } = parsed;
+    const target = typeof p.terminal === 'string' ? p.terminal : '';
+
+    try {
+      if (method === 'terminal.run') return await this.rpcRun(cli, id, p);
+      if (method === 'terminal.list') {
+        const list = db.filterTerminalList(this.allRecords(), p.state, wire.isStringRecord(p.labels) ? p.labels : null);
+        return cli.reply(id, { terminals: list, hidden_finished: 0, machines: [] });
+      }
+      if (method === 'terminal.get') {
+        const term = this.needTerminal(cli, id, target);
+        if (!term) return;
+        if (term.meta.state === 'live') term.foreground = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
+        return cli.reply(id, toRecord(term));
+      }
+      if (method === 'terminal.read') {
+        const term = this.needTerminal(cli, id, target);
+        if (!term) return;
+        const lines = typeof p.lines === 'number' && Number.isFinite(p.lines) ? Math.max(0, Math.trunc(p.lines)) : 0;
+        return cli.reply(id, { text: term.vt.readText(lines), complete: true, how: 'screen' });
+      }
+      if (method === 'terminal.kill') return await this.rpcKill(cli, id, target, p);
+      if (method === 'terminal.rm') return await this.rpcRm(cli, id, target, p);
+      if (method === 'terminal.keep') {
+        const term = this.needTerminal(cli, id, target);
+        if (!term) return;
+        term.meta.keep = p.keep === undefined ? true : Boolean(p.keep);
+        this.store?.upsertTerminal(toPersisted(term));
+        const rec = toRecord(term);
+        this.bus.emit({ type: 'keep', terminal: term.meta.address, data: { keep: term.meta.keep }, record: rec });
+        return cli.reply(id, rec);
+      }
+      if (method === 'terminal.label') {
+        const term = this.needTerminal(cli, id, target);
+        if (!term) return;
+        if (p.labels !== undefined && !wire.isStringRecord(p.labels)) return cli.fail(id, 'usage', 'labels must be a string map');
+        db.applyLabelPatch(term.meta.labels, p.labels, p.remove);
+        this.store?.upsertTerminal(toPersisted(term));
+        const rec = toRecord(term);
+        this.bus.emit({ type: 'labels', terminal: term.meta.address, data: { labels: { ...term.meta.labels }, record: rec }, record: rec });
+        return cli.reply(id, rec);
+      }
+      if (method === 'terminal.interrupt') {
+        const term = this.needTerminal(cli, id, target);
+        if (!term) return;
+        if (term.meta.state !== 'live' || !term.holder) return cli.fail(id, 'unavailable', 'terminal is not live');
+        await term.holder.signal('SIGINT');
+        return cli.reply(id, {});
+      }
+      if (method === 'terminal.attach') return await this.rpcAttach(cli, id, p as unknown as AttachParams);
+      if (method === 'events.subscribe') {
+        const filter = wire.parseSubscribeParams(p, (t) => this.resolveTerminal(t)?.meta.address ?? t);
+        const channel = cli.nextChannel++;
+        const { sub, seq, terminals } = this.bus.subscribe(filter, {
+          writeData: (chunk) => cli.writeRaw(encodeFrame(channel, Kind.Data, chunk)),
+          isOpen: () => !cli.socket.destroyed && cli.socket.writable,
+        });
+        cli.subs.set(channel, sub);
+        this.syncFgPoller();
+        return cli.reply(id, { channel, seq, terminals });
+      }
+      if (method === 'doc.get') {
+        if (!this.store) return cli.fail(id, 'unavailable', 'terminal core is stopped');
+        const name = typeof p.name === 'string' ? p.name : '';
+        return name ? cli.reply(id, this.store.getDoc(name)) : cli.fail(id, 'usage', 'doc name is required');
+      }
+      if (method === 'doc.set') {
+        if (!this.store) return cli.fail(id, 'unavailable', 'terminal core is stopped');
+        const name = typeof p.name === 'string' ? p.name : '';
+        if (!name || !('value' in p)) return cli.fail(id, 'usage', 'doc name and value are required');
+        const res = this.store.setDoc(name, p.value, typeof p.version === 'number' ? p.version : undefined);
+        if (!res.ok) return cli.fail(id, 'conflict', `document ${JSON.stringify(name)} version conflict`);
+        this.bus.emit({ type: 'doc', terminal: '', docName: name, data: { name, version: res.version } });
+        return cli.reply(id, { name, version: res.version });
+      }
+      if (method === 'templates.list') return cli.reply(id, []);
+      if (method === 'machine.exec') {
+        if (!Array.isArray(p.argv) || p.argv.length === 0 || !p.argv.every((x): x is string => typeof x === 'string')) {
+          return cli.fail(id, 'usage', 'argv is required');
+        }
+        return cli.reply(id, await execMachineCommand(p.argv, this.opts.dirs.home, typeof p.timeout === 'number' ? p.timeout : 10));
+      }
+      cli.fail(id, 'unsupported', `unknown method ${JSON.stringify(method)}`, -32601);
+    } catch (e) {
+      cli.fail(id, 'internal', (e as Error).message);
+    }
+  }
+
+  private async rpcRun(cli: wire.HcClientSession, id: number, p: Record<string, unknown>): Promise<void> {
+    if (!this.store) return cli.fail(id, 'unavailable', 'terminal core is stopped');
+    const parsed = wire.parseRunParams(p, this.opts.dirs.home, defaultShell);
+    if (!parsed.ok) return cli.fail(id, 'usage', parsed.error);
+    const r = parsed.value;
+    if (r.name && [...this.terminals.values()].some((t) => t.meta.state === 'live' && t.meta.name === r.name)) {
+      return cli.fail(id, 'name_taken', `name ${JSON.stringify(r.name)} is already taken`);
+    }
+
+    const address = this.store.nextAddress();
+    const sockPath = join(this.ptyDir, `${address}.sock`);
+    let client: PtyHolderClient;
+    try {
+      client = await spawnPtyHolder(this.opts.ptyHolderBin, {
+        sockPath,
+        argv: r.argv,
+        cols: r.cols,
+        rows: r.rows,
+        cwd: r.cwd,
+        env: { TERM: 'xterm-256color', ...(r.env ?? {}) },
+        exitGraceMs: this.opts.exitGraceMs,
+        ringBytes: this.opts.ringBytes,
+      });
+    } catch (e) {
+      return cli.fail(id, 'spawn_failed', (e as Error).message);
+    }
+
+    const term = makeManaged(
+      db.newPersistedTerminal(address, {
+        name: r.name,
+        sock_path: sockPath,
+        argv: r.argv,
+        cwd: r.cwd,
+        cols: client.info.cols,
+        rows: client.info.rows,
+        pid: client.info.pid,
+        parent: r.parent,
+        labels: r.labels,
+        keep: r.keep,
+      }),
+      r.autoRm,
+    );
+    this.bindHolder(term, client);
+    this.terminals.set(address, term);
+    if (client.info.ring_end_seq > client.info.ring_start_seq) await client.replay(0n).catch(() => {});
+    term.foreground = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
+    this.store.upsertTerminal(toPersisted(term));
+
+    const rec = toRecord(term);
+    this.bus.emit({ type: 'created', terminal: address, data: rec, record: rec });
+    this.syncFgPoller();
+    cli.reply(id, rec);
+  }
+
+  private async killLiveHolder(term: ManagedTerminal): Promise<void> {
+    term.killRequested = true;
+    await term.holder?.stop().catch(() => {});
+    if (term.meta.state === 'live') this.finishTerminal(term, { reason: 'killed', exit_code: null, signal: null });
+  }
+
+  private async rpcKill(cli: wire.HcClientSession, id: number, target: string, p: Record<string, unknown>): Promise<void> {
+    const term = this.needTerminal(cli, id, target);
+    if (!term || term.meta.state !== 'live' || !term.holder) return term ? cli.reply(id, {}) : undefined;
+    const sig = typeof p.signal === 'string' ? p.signal : '';
+    if (sig) {
+      if (!ALLOWED_SIGNALS_SET.has(sig)) return cli.fail(id, 'usage', `unsupported signal ${JSON.stringify(sig)}`);
+      term.killRequested = true;
+      await term.holder.signal(sig as PtySignalName).catch(() => {});
+      return cli.reply(id, {});
+    }
+    await this.killLiveHolder(term);
+    cli.reply(id, {});
+  }
+
+  private async rpcRm(cli: wire.HcClientSession, id: number, target: string, p: Record<string, unknown>): Promise<void> {
+    const term = this.needTerminal(cli, id, target);
+    if (!term) return;
+    if (term.meta.state === 'live') {
+      if (p.force !== true) return cli.fail(id, 'conflict', `terminal ${term.meta.address} is still live`);
+      await this.killLiveHolder(term);
+    }
+    const rec = toRecord(term);
+    if (this.terminals.delete(term.meta.address)) this.bus.emit({ type: 'removed', terminal: term.meta.address, data: {}, record: rec });
+    this.store?.deleteTerminal(term.meta.address);
+    cli.reply(id, {});
+  }
+
+  private async rpcAttach(cli: wire.HcClientSession, id: number, ap: AttachParams): Promise<void> {
+    const term = this.needTerminal(cli, id, typeof ap.terminal === 'string' ? ap.terminal : '');
+    if (!term) return;
+    if (term.meta.state !== 'live' || !term.holder) return cli.fail(id, 'unavailable', 'terminal is not live');
+    const observe = ap.observe === true;
+    const resizeNotifications = ap.resize_notifications === true;
+    const reqCols = typeof ap.cols === 'number' ? Math.trunc(ap.cols) : 0;
+    const reqRows = typeof ap.rows === 'number' ? Math.trunc(ap.rows) : 0;
+    if (!observe && reqCols >= 1 && reqCols <= 65535 && reqRows >= 1 && reqRows <= 65535) {
+      await this.resizeTerminal(term, reqCols, reqRows);
+    }
+
+    const channel = cli.nextChannel++;
+    const stream = new wire.CreditStream({
+      channel,
+      terminalAddr: term.meta.address,
+      observe,
+      resizeNotifications,
+      writeFrame: cli.writeRaw,
+      onDetach: () => {
+        cli.streams.delete(channel);
+        term.streams.delete(stream);
+      },
+    });
+    cli.streams.set(channel, stream);
+    term.streams.add(stream);
+
+    cli.reply(id, { channel, terminal: toRecord(term), automatic_input: true, resize_notifications: resizeNotifications });
+    if (resizeNotifications) stream.sendResize(term.meta.cols, term.meta.rows);
+    if (!ap.resumed) {
+      const paint = term.vt.buildInitialPaint(term.rawRing.snapshot(), term.meta.title, ap.history);
+      if (paint.length > 0) stream.sendData(paint);
+    }
+  }
+}
