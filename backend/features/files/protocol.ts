@@ -17,7 +17,7 @@ import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
 /** Bounds an editor's save (the agent's limit). */
-export const MAX_WRITE = 8 << 20;
+export const MAX_WRITE = 32 << 20;
 /** Bounds the paths of one stat (the agent's limit). */
 export const MAX_STAT = 200;
 /** Bounds the matches returned by one find request. */

@@ -274,11 +274,6 @@ export function safeWebUrl(url: string, origin: string): boolean {
   return isExternal(url) && !leadsToHub(url, origin);
 }
 
-/** Alias of `safeWebUrl` retained for guest navigation policy checks. */
-export function guestMayNavigate(url: string, origin: string): boolean {
-  return safeWebUrl(url, origin);
-}
-
 // A page's scripts open windows without the user (Electron has no popup
 // blocker) and each popup becomes a tab with a page of its own, so a guest
 // opens at most POPUP_LIMIT of them within POPUP_WINDOW_MS.

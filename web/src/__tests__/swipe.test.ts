@@ -377,7 +377,7 @@ describe('the swipe', () => {
       expect(keyboardFrames(webview).reached).toBe(false);
 
       let up: ((key: 'Meta' | 'Alt') => void) | undefined;
-      bridge.shell = { haptic, browser: { onOpen: () => () => {}, onKeyUp: (fn) => ((up = fn), () => (up = undefined)) } };
+      bridge.shell = { haptic, browser: { onKeyUp: (fn) => ((up = fn), () => (up = undefined)) } };
       off();
       off = followSwipe();
       expect(keyboardFrames(webview).reached).toBe(true);

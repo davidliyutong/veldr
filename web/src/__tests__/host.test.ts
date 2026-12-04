@@ -61,7 +61,6 @@ function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
       isOverMain: async () => true,
     },
     browser: {
-      onOpen: () => () => {},
       onKeyUp: () => () => {},
       create: async () => ({ ok: true }),
       place: () => {},
@@ -214,7 +213,6 @@ describe('host adapter layer', () => {
       h.browser.destroy('v1');
       h.browser.closePopup('v1');
       h.browser.focus('v1');
-      h.browser.onOpen(() => {})();
       h.browser.onKeyUp(() => {})();
       h.browser.onNavState(() => {})();
       h.browser.onPopupOpen(() => {})();
@@ -390,7 +388,6 @@ describe('host adapter layer', () => {
       answerClose: () => {},
       windows: { openTab: async () => true, focusMain: () => {}, isOverMain: async () => true },
       browser: {
-        onOpen: () => () => {},
         onKeyUp: () => () => {},
         create: async () => ({ ok: true }),
         place: () => {},

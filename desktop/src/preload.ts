@@ -135,7 +135,6 @@ const shared = {
     },
   },
   browser: {
-    onOpen: (fn: (url: string) => void) => listenEndpoint('browser.open', fn),
     onKeyUp: (fn: (key: 'Meta' | 'Alt') => void) => listenEndpoint('browser.keyUp', fn),
     create: (opts: EndpointParams<'browser.create'>) => invokeValidated('browser.create', opts),
     place: (args: EndpointParams<'browser.place'>) => sendValidated('browser.place', args),

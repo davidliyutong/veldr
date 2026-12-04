@@ -30,7 +30,6 @@ import {
   detachedWindowPreferences,
   disabledBrowserFeatures,
   GUEST_PERMISSIONS,
-  guestMayNavigate,
   hostResolver,
   isBrowserPartition,
   isBrowserUserAgentMode,
@@ -265,8 +264,8 @@ test('allowCodePermission scopes VS Code permissions strictly to its isolated or
 });
 
 test('a guest navigates to http(s) addresses without credentials only', () => {
-  assert.ok(guestMayNavigate('https://example.com/x?y#z', origin));
-  assert.ok(guestMayNavigate('http://127.0.0.1:8080/', origin));
+  assert.ok(safeWebUrl('https://example.com/x?y#z', origin));
+  assert.ok(safeWebUrl('http://127.0.0.1:8080/', origin));
   for (const url of [
     'file:///etc/passwd',
     'javascript:alert(1)',
@@ -277,7 +276,7 @@ test('a guest navigates to http(s) addresses without credentials only', () => {
     '',
     'x',
   ]) {
-    assert.equal(guestMayNavigate(url, origin), false, url);
+    assert.equal(safeWebUrl(url, origin), false, url);
   }
 });
 
@@ -298,7 +297,6 @@ test("a guest never navigates to the app's own host or reserved subdomains", () 
     `https://x.${APP_HOST}/`,
   ]) {
     assert.equal(safeWebUrl(url, origin), false, url);
-    assert.equal(guestMayNavigate(url, origin), false, url);
   }
   // Every other address is another program's, the loopback's too.
   for (const url of [
@@ -310,10 +308,9 @@ test("a guest never navigates to the app's own host or reserved subdomains", () 
     'http://192.168.1.5:7781/',
   ]) {
     assert.equal(safeWebUrl(url, origin), true, url);
-    assert.equal(guestMayNavigate(url, origin), true, url);
   }
   // An origin that does not read is nobody's: nothing is allowed by it.
-  for (const bad of ['', 'not an origin']) assert.equal(guestMayNavigate('https://example.com/', bad), false, bad);
+  for (const bad of ['', 'not an origin']) assert.equal(safeWebUrl('https://example.com/', bad), false, bad);
 });
 
 test('a guest gets full screen and clipboard writes, and never reads the clipboard', () => {

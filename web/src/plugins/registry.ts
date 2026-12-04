@@ -85,8 +85,8 @@ export function enableSetting(p: PluginDef, _client?: Client): string | undefine
 
 /** The value of p's switch for every machine without one of its own (the
  * app's value), on when the hub has none; true for plugins always on. */
-export function pluginSwitch(p: PluginDef, values = useSettings.getState().values, client = useSettings.getState().client): boolean {
-  const key = enableSetting(p, client);
+export function pluginSwitch(p: PluginDef, values = useSettings.getState().values, _client?: Client): boolean {
+  const key = enableSetting(p);
   if (!key) return true;
   const v = values[key]?.value ?? builtinDefaults[key];
   return v !== false;
@@ -94,9 +94,9 @@ export function pluginSwitch(p: PluginDef, values = useSettings.getState().value
 
 /** Whether p is on: its switch, or, for a setting machines can have of
  * their own (program windows), that of any machine. */
-export function pluginOn(p: PluginDef, values = useSettings.getState().values, client = useSettings.getState().client): boolean {
-  if (pluginSwitch(p, values, client)) return true;
-  const own = values[enableSetting(p, client)!]?.machines ?? {};
+export function pluginOn(p: PluginDef, values = useSettings.getState().values, _client?: Client): boolean {
+  if (pluginSwitch(p, values)) return true;
+  const own = values[enableSetting(p)!]?.machines ?? {};
   return Object.values(own).some((v) => v !== false);
 }
 
@@ -129,9 +129,8 @@ export const isPluginOn = (id: string): boolean => activePlugins().some((p) => p
 /** The plugins that are on, re-rendered when settings change. */
 export function useActivePlugins(): PluginDef[] {
   const values = useSettings((s) => s.values);
-  const client = useSettings((s) => s.client);
   usePluginList((s) => s.list);
-  return plugins.filter((p) => pluginOn(p, values, client));
+  return plugins.filter((p) => pluginOn(p, values));
 }
 
 /** Whether the plugin of this id is on, for components. */

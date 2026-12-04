@@ -8,8 +8,9 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
 import { CircleAlert, TriangleAlert } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import { allUnsaved, onUnsavedChange, paneHandle } from '../state/panes';
+import { allUnsaved, onUnsavedChange, withPane } from '../state/panes';
 import { conn } from '../lib/conn';
+import { openChannel } from '../lib/transport';
 import { TabView } from './Workspace';
 import { CodeLayer } from './CodeLayer';
 import { ContextMenu } from './ContextMenu';
@@ -51,25 +52,22 @@ const Dialogs = lazy(() => import('./Dialogs').then((m) => ({ default: m.Dialogs
 /** Maximum time to wait for remote terminal.close calls when closing a detached window. */
 const TERMINAL_CLOSE_WAIT_MS = 1500;
 
-function pasteToAgent(m: string, text: string, window?: string, folders?: string[]) {
+function pasteToAgent(m: string, text: string, window?: string, folders?: string[], onDone?: () => void): (() => void) | undefined {
   const s = useStore.getState();
   const target = sendTarget(m, window, folders);
-  if (!target) return;
+  if (!target) return undefined;
   const { terminal, workspace } = target;
   if (!terminal) {
     const ws = workspace ? terms.layout(m)?.workspaces.find((w) => w.id === workspace) : undefined;
     s.toast(ws ? t('app.noAgentInWorkspace', { workspace: workspaceTitle(m, ws) }) : t('app.noAgentPane'));
-    return;
+    return undefined;
   }
   actions.focusPane(m, terminal);
-  const paste = () => {
-    const h = paneHandle(m, terminal);
-    if (!h) return false;
+  return withPane(m, terminal, (h) => {
     h.paste(text);
     h.focus();
-    return true;
-  };
-  if (!paste()) setTimeout(paste, 300);
+    onDone?.();
+  });
 }
 
 /** Finds the workspace and tab in `layout` that holds any pane of `panes`. */
@@ -217,6 +215,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const boot = startBootstrap();
     if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
+    const pendingPastes = new Set<() => void>();
     conn.start({
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => useStore.getState().upsertMachine(st),
@@ -236,20 +235,50 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           hadConnection = true;
         }
       },
-      onBridgeSend: (bm, text, win, folders) => pasteToAgent(bm, text, win, folders),
+      onBridgeSend: (bm, text, win, folders) => {
+        let settled = false;
+        const cancel = pasteToAgent(bm, text, win, folders, () => {
+          settled = true;
+          if (cancel) pendingPastes.delete(cancel);
+        });
+        if (cancel && !settled) pendingPastes.add(cancel);
+      },
       onBridgeDownload: (bm, paths, win) => bridgeDownload(bm, paths, win),
       onBridgeFocus: (bm, win, folders) => void windowFocused(bm, win, folders),
       onBridgeClose: (bm, win, folders) => closeWindowPane(bm, win, folders),
       onBridgeLeave: (bm, win, folders) => leaveWindowPane(bm, win, folders),
       onDownload: (ev) => downloadEvent(ev),
       onGui: (st) => useGui.getState().setState(st),
-      onSettings: (msg) => applySettings(msg),
-      onKeybindings: (msg) => applyKeybindings(msg),
+      onSettings: (msg) => applySettings(msg, 'backend'),
       onPlugin: (plugin, pm, data) => pluginMessage(plugin, pm, data),
-      onWebApps: () => {
-        if (hostCaps().webApps) void loadWebApps();
-      },
     });
+    let uiWs: WebSocket | undefined;
+    let uiReconnect: ReturnType<typeof setTimeout> | undefined;
+    let uiClosed = false;
+    const connectUiWs = () => {
+      if (uiClosed) return;
+      try {
+        const ws = openChannel('/api/ui/ws');
+        uiWs = ws;
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            if (msg.t === 'ui.settings') applySettings(msg, 'ui');
+            else if (msg.t === 'keybindings') applyKeybindings(msg);
+            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps();
+          } catch {
+            // Ignore malformed UI channel frames.
+          }
+        };
+        ws.onclose = () => {
+          if (uiWs === ws) uiWs = undefined;
+          if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
+        };
+      } catch {
+        if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
+      }
+    };
+    connectUiWs();
     terms.start();
     terms.subscribe(m);
 
@@ -382,6 +411,11 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     window.addEventListener('keydown', onKey);
 
     return () => {
+      uiClosed = true;
+      if (uiReconnect) clearTimeout(uiReconnect);
+      uiWs?.close();
+      for (const cancel of pendingPastes) cancel();
+      pendingPastes.clear();
       offKeys();
       if (savedEffective) useKeys.setState({ effective: savedEffective });
       setDetachedCurrentGetter(undefined);

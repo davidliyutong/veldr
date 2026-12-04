@@ -55,8 +55,6 @@ export interface BrowserHostPort {
   findInPage(args: BrowserFindInPageArgs): void;
   /** Stops an active find-in-page session inside a native browser view. */
   stopFindInPage(viewId: string, action?: BrowserStopFindAction): void;
-  /** Subscribes to legacy popup URLs requested by embedded browser guests. */
-  onOpen(fn: (url: string) => void): () => void;
   /** Subscribes to swipe/push-to-talk modifier key releases inside browser views. */
   onKeyUp(fn: (key: SwipeKey) => void): () => void;
   /** Subscribes to navigation state snapshots pushed by native browser views. */

@@ -294,10 +294,43 @@ describe('through the machine', () => {
     res = await post('write', 'x', '?path=/full&new=1');
     expect([res.status, await res.json()]).toEqual([400, { error: 'partial_write', message: 'partial_write: no_space' }]);
 
+    const beforeBig = calls.length;
     res = await post('write', new Uint8Array(MAX_WRITE + 1), '?path=/big&new=1');
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+    // Upfront Content-Length check refuses oversized saves before touching the machine.
+    expect(calls.slice(beforeBig).filter((c) => c.params.path === '/big')).toEqual([]);
     res = await post('write', 'x', '?path=/f.txt');
     expect(res.status).toBe(400);
+
+    // Streaming chunked write exceeding maxWrite aborts the stream (never finishes truncated) and returns 413 too_large.
+    const capped = await filesHub({ plugin, maxWrite: 64 });
+    try {
+      const exact = await fetch(`${capped.url}/api/m/local/p/files/write?path=/exact&new=1`, {
+        method: 'POST',
+        body: 'x'.repeat(64),
+      });
+      expect(exact.status).toBe(200);
+
+      const chunked = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(40).fill(0x7a));
+          c.enqueue(new Uint8Array(40).fill(0x7a));
+          c.close();
+        },
+      });
+      const overRes = await fetch(`${capped.url}/api/m/local/p/files/write?path=/over-write-stream&new=1`, {
+        method: 'POST',
+        body: chunked,
+        ...({ duplex: 'half' } as object),
+      });
+      expect([overRes.status, ((await overRes.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+      await waitFor(
+        'the machine saw overflow write stream cut',
+        () => calls.find((c) => c.params.path === '/over-write-stream')?.cut === true,
+      );
+    } finally {
+      await capped.stop();
+    }
   });
 
   test('upload', async () => {

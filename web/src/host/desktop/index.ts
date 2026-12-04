@@ -257,9 +257,6 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       stopFindInPage(viewId, action) {
         shell.browser?.stopFindInPage?.(action ? { viewId, action } : { viewId });
       },
-      onOpen(fn) {
-        return shell.browser?.onOpen ? shell.browser.onOpen(fn) : noop;
-      },
       onKeyUp(fn) {
         return shell.browser?.onKeyUp ? shell.browser.onKeyUp(fn) : noop;
       },

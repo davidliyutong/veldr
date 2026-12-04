@@ -25,6 +25,8 @@ export interface FilesHubOptions {
   platform?: string;
   /** Switches the explorer on (true). */
   explorer?: boolean;
+  /** Maximum save body size in bytes (default MAX_WRITE). */
+  maxWrite?: number;
   /** Maximum upload body size in bytes (default MAX_UPLOAD). */
   maxUpload?: number;
 }
@@ -46,7 +48,7 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
   const tc = testHub({
     features: [
       fileTransfersFeature({ downloads, maxUpload: o.maxUpload }),
-      filesFeature({ platform: o.platform ?? 'linux', maxUpload: o.maxUpload }),
+      filesFeature({ platform: o.platform ?? 'linux', maxWrite: o.maxWrite, maxUpload: o.maxUpload }),
     ],
     machines,
     level: o.level,

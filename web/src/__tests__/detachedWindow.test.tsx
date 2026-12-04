@@ -12,9 +12,26 @@ import { createRoot, type Root } from 'react-dom/client';
 
 const shellRef = vi.hoisted(() => ({ current: undefined as unknown }));
 const connHandlers = vi.hoisted(() => ({ current: undefined as Record<string, (...args: unknown[]) => unknown> | undefined }));
+const openedChannels = vi.hoisted(
+  () => [] as Array<{ path: string; onmessage?: (ev: MessageEvent) => void; onclose?: () => void; close: ReturnType<typeof vi.fn> }>,
+);
 
 vi.mock('../host/desktop/bridge', () => ({
   readDesktopShell: () => shellRef.current,
+}));
+vi.mock('../lib/transport', () => ({
+  openChannel: vi.fn((path: string) => {
+    const ws = { path, close: vi.fn() } as {
+      path: string;
+      onmessage?: (ev: MessageEvent) => void;
+      onclose?: () => void;
+      close: ReturnType<typeof vi.fn>;
+    };
+    openedChannels.push(ws);
+    return ws as unknown as WebSocket;
+  }),
+  viaDesktop: false,
+  wsURL: (p: string) => `ws://localhost${p}`,
 }));
 vi.mock('../lib/conn', () => ({
   conn: {
@@ -70,7 +87,7 @@ import { useKeys } from '../keybindings';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import { setUnsaved } from '../state/panes';
+import { registerPane, setUnsaved, withPane } from '../state/panes';
 import { keepEdit, keptEdit } from '../unsaved';
 import { resetKeptPanes } from '../keptPanes';
 import { useFrames as useCodeFrames } from '../codeFrames';
@@ -207,6 +224,7 @@ describe('detached tab windows', () => {
   beforeEach(() => {
     shellRef.current = undefined;
     connHandlers.current = undefined;
+    openedChannels.length = 0;
     window.history.replaceState({}, '', '/');
     vi.spyOn(window, 'focus').mockImplementation(() => {});
     FakeBroadcastChannel.channels.clear();
@@ -482,7 +500,7 @@ describe('detached tab windows', () => {
       onCloseRequest: () => () => {},
       answerClose: vi.fn(),
       windows: { openTab, focusMain, isOverMain: vi.fn(async () => false) },
-      browser: { onOpen: () => () => {} },
+      browser: {},
     };
 
     // Main layout selects workspace 2 (ws2), while detached window owns tab 0 of ws1 (pane t1 split with t3).
@@ -628,7 +646,7 @@ describe('detached tab windows', () => {
       },
       answerClose: (a: string) => answers.push(a),
       windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
-      browser: { onOpen: () => () => {} },
+      browser: {},
     };
     const getLayout = setLiveLayout(twoTabLayout());
     // The main window's records of detached windows, which a 'closed' message drops.
@@ -910,5 +928,84 @@ describe('detached tab windows', () => {
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     btn.remove();
+  });
+
+  it('subscribes to /api/ui/ws in local mode and pastes event-driven via withPane once mounted', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    shellRef.current = {
+      detached: true,
+      mode: 'local',
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    setLiveLayout(twoTabLayout());
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+
+    // /api/ui/ws opens in local mode and applies ui.settings without letting /ws clobber UI keys.
+    const uiWs = openedChannels.find((c) => c.path === '/api/ui/ws');
+    expect(uiWs).toBeDefined();
+    act(() => {
+      uiWs!.onmessage?.(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            t: 'ui.settings',
+            values: { 'appearance.theme': { value: 'light', source: 'global' } },
+            problems: [],
+          }),
+        }),
+      );
+    });
+    expect(useSettings.getState().values['appearance.theme']?.value).toBe('light');
+    act(() => {
+      connHandlers.current?.onSettings?.({
+        values: { 'appearance.theme': { value: 'dark', source: 'global' }, 'plugins.git.enabled': { value: false, source: 'global' } },
+        problems: [],
+      });
+    });
+    expect(useSettings.getState().values['appearance.theme']?.value).toBe('light');
+    expect(useSettings.getState().values['plugins.git.enabled']?.value).toBe(false);
+
+    // withPane delivers immediately once registerPane runs (no fixed timeout needed), and cancel prevents late delivery.
+    const pasted: string[] = [];
+    let focusedCount = 0;
+    const cancelPending = withPane('local', 't-late', (h) => {
+      h.paste('never');
+    });
+    cancelPending();
+    withPane('local', 't-mount', (h) => {
+      h.paste('from-vscode');
+      h.focus();
+    });
+    expect(pasted).toEqual([]);
+    const unregLate = registerPane('local', 't-late', {
+      focus: () => void focusedCount++,
+      type: () => {},
+      paste: (txt) => void pasted.push(txt),
+      openFind: () => {},
+      screenText: () => '',
+    });
+    const unregMount = registerPane('local', 't-mount', {
+      focus: () => void focusedCount++,
+      type: () => {},
+      paste: (txt) => void pasted.push(txt),
+      openFind: () => {},
+      screenText: () => '',
+    });
+    expect(pasted).toEqual(['from-vscode']);
+    expect(focusedCount).toBe(1);
+    unregLate();
+    unregMount();
+
+    // Unmounting closes /api/ui/ws cleanly.
+    act(() => root.unmount());
+    expect(uiWs!.close).toHaveBeenCalledTimes(1);
+    root = createRoot(host);
   });
 });

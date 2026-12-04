@@ -11,6 +11,7 @@ import { Collector } from './machine/collector.ts';
 import { MAX_PREVIEW, excerpt } from './machine/excerpt.ts';
 import { DEFAULT_IGNORED_DIRS, Matcher, SKIPPED, VCS_DIRS, rgGlobs, splitGlobs } from './machine/glob.ts';
 import { MAX_FILE_SIZE } from './machine/query.ts';
+import { CHUNK_SIZE, MAX_WALK_LINE } from './machine/walk.ts';
 import { MAX_RG_LINE, RgParser, bundledRg, lookPath, rgArgs, rgEnviron, rgPlatform } from './machine/rg.ts';
 import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, searchProtocol, type SearchParams } from './protocol.ts';
 
@@ -190,8 +191,8 @@ describe('search', () => {
       // many ways through (a+)+ and (a|aa)* before it fails.
       'run.txt': 'a'.repeat(200_000) + '\n',
       'crlf.txt': 'one\r\nend needle\r\n',
-      // One line of near a megabyte with a match every few bytes.
-      'wide.txt': 'ab '.repeat(300_000),
+      // One wide line (within MAX_WALK_LINE) with a match every few bytes.
+      'wide.txt': 'ab '.repeat(80_000),
     });
     const timed = async (p: Partial<SearchParams>) => {
       const began = performance.now();
@@ -214,6 +215,48 @@ describe('search', () => {
     expect(t.res.reason).toBe('max_results');
     for (const query of ['(?=a)', '(?<=a)b', '(a)\\1'])
       expect([query, await codeOf(search({ dir, query, regex: true }))]).toEqual([query, 'bad_regex']);
+  });
+
+  test('the walker streams 1–4 MiB files, handles UTF-8/CRLF chunk boundaries, aborts binary early, and skips overlong lines', async () => {
+    expect(MAX_FILE_SIZE).toBe(4 << 20);
+    const rr = await start({ findRg: () => '' });
+    const dir = join(rr.home, 'stream');
+    // 1. A 2 MiB text file (between the old 1 MiB cap and the new 4 MiB cap) is searched in chunks.
+    const line64 = 'x'.repeat(63) + '\n';
+    const twoMiB = line64.repeat(32_768) + 'found needle near end\n';
+    // 2. A 2 MiB binary file with NUL inside the first 8 KiB is aborted immediately.
+    const binTwoMiB = Buffer.concat([Buffer.from('hdr\x00'), Buffer.alloc(2 << 20, 0x61), Buffer.from('\nneedle\n')]);
+    // 3. A 4-byte emoji and CRLF split directly across the 64 KiB chunk boundary.
+    const beforeBoundary = 'p'.repeat(CHUNK_SIZE - 2);
+    const splitUtf8 = Buffer.from(beforeBoundary + '😀needle\r\n');
+    const crlfPad = 'q'.repeat(CHUNK_SIZE - 7);
+    const splitCrlf = Buffer.from(crlfPad + 'needle\r\nafter\n');
+    // 4. An overlong minified line (> MAX_WALK_LINE = 256 KiB) is dropped in O(1) memory while subsequent lines match.
+    const overlong = 'a'.repeat(MAX_WALK_LINE + 4096) + 'needle\nsecond line needle\n';
+    tree(dir, {
+      'big2m.txt': twoMiB,
+      'bin2m.dat': binTwoMiB,
+      'utf8-boundary.txt': splitUtf8,
+      'crlf-boundary.txt': splitCrlf,
+      'minified.js': overlong,
+      'over4m.txt': 'a'.repeat(MAX_FILE_SIZE) + '\nneedle\n',
+    });
+
+    const res = await search({ dir, query: 'needle' });
+    expect(res.engine).toBe('builtin');
+    expect(summary(res)).toEqual([
+      'big2m.txt:32769:7',
+      `crlf-boundary.txt:1:${CHUNK_SIZE - 6}`,
+      'minified.js:2:13',
+      `utf8-boundary.txt:1:${CHUNK_SIZE + 1}`,
+    ]);
+    expect(res.truncated).toBe(true);
+    expect(res.reason).toBe('long_line');
+    expect(res.skippedLongLines).toBe(1);
+
+    // Regex end-of-line anchor matches across the split CRLF boundary without trailing '\r'.
+    const eol = await search({ dir, query: 'needle$', regex: true, include: 'crlf-boundary.txt' });
+    expect(summary(eol)).toEqual([`crlf-boundary.txt:1:${CHUNK_SIZE - 6}`]);
   });
 
   test('the walker reads a byte that is not UTF-8 as one replacement character', async () => {

@@ -49,8 +49,6 @@ export const channels = {
   /** page → shell, answered: what the app's processes use now
    * (ProcessUsage[] of web/src/host/contract.ts), for the settings' Performance page. */
   metrics: HOST_ENDPOINTS['metrics.sample'].channel,
-  /** shell → page: legacy popup URL string opened by a browser view. */
-  browserOpen: HOST_ENDPOINTS['browser.open'].channel,
   /** shell → page: Cmd or Alt let go in a browser view ('Meta' or 'Alt'),
    * whose keys the page does not get: the release a swipe/push-to-talk waits for. */
   browserKeyUp: HOST_ENDPOINTS['browser.keyUp'].channel,

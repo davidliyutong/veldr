@@ -27,7 +27,7 @@ import { agentFail, open } from '#kernel/agent.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext } from '#kernel/feature.ts';
 import { ERROR_CODE_HEADER, Fail, failOf, forbidden } from '#kernel/fail.ts';
-import { jsonBody, readBody } from '#kernel/http/app.ts';
+import { jsonBody } from '#kernel/http/app.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
 import type { Ctx, Env } from '#kernel/http/env.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
@@ -452,6 +452,8 @@ async function send(
 export interface FilesOptions {
   /** The platform of the hub's host, whose file manager Reveal opens. */
   platform?: string;
+  /** Maximum save body size in bytes (default MAX_WRITE; injectable for tests). */
+  maxWrite?: number;
   /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
   maxUpload?: number;
 }
@@ -463,6 +465,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
     setup(ctx) {
       const api = ctx.machineApi;
       const platform = o.platform ?? process.platform;
+      const maxWrite = o.maxWrite ?? MAX_WRITE;
       const maxUpload = o.maxUpload ?? MAX_UPLOAD;
 
       // The paths pages follow (watch.ts): what the machines' nodes tell of
@@ -655,10 +658,12 @@ export const filesFeature = (o: FilesOptions = {}) =>
         });
       for (const action of CHANGES) change(action);
 
-      // Saves an editor's text (the body, at most MAX_WRITE bytes). A file
-      // that changed since the editor loaded it is a Conflict.
+      // Saves an editor's text (the body, at most MAX_WRITE bytes). Streams
+      // directly to the node without buffering the full body in hub RAM; a
+      // file that changed since the editor loaded it is a Conflict.
       api.post('/write', ctx.mutating('write'), async (c) => {
         const p = writeParams(queryOf(c));
+        const size = contentLength(c.req.raw);
         auditTargets(c.var.audit, p);
         if (p.force) c.var.audit.force = true;
         assertLocalHubPathAllowed({
@@ -668,10 +673,17 @@ export const filesFeature = (o: FilesOptions = {}) =>
           paths: [p.path],
           settingsPath: ctx.settings.path,
         });
-        const text = await readBody(c.req.raw, MAX_WRITE);
+        if (size > maxWrite) throw new Fail('too_large', 413, `more than ${maxWrite} bytes`);
         let r: Result;
         try {
-          r = await send(c.var.machine, 'write', p, text, MAX_WRITE, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]));
+          r = await send(
+            c.var.machine,
+            'write',
+            p,
+            c.req.raw,
+            maxWrite,
+            AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]),
+          );
         } catch (e) {
           if (e instanceof Fail && e.code === 'conflict') throw new Conflict(conflictOf(e.message));
           throw e;

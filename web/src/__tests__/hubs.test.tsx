@@ -65,7 +65,6 @@ function makeDesktopShellWithHubs(opts: {
       isOverMain: async () => false,
     },
     browser: {
-      onOpen: () => () => {},
       onKeyUp: () => () => {},
       create: async () => ({ ok: true }),
       place: () => {},

@@ -286,7 +286,6 @@ export function createFakeDesktopHost(): FakeDesktopHost {
       stopFindInPage(viewId, action) {
         fake.browserStopFindInPages.push({ viewId, ...(action ? { action } : {}) });
       },
-      onOpen: () => () => {},
       onKeyUp: () => () => {},
       onNavState(fn) {
         navListeners.add(fn);

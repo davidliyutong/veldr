@@ -393,28 +393,6 @@ test('the unlock key: only true is true, and only an id and a relay, a MAC and a
   ]);
 });
 
-test('browser.onOpen delivers http(s) addresses only, while it listens', () => {
-  const got: string[] = [];
-  const off = shell.browser!.onOpen((url) => got.push(url));
-  receive(channels.browserOpen, 'https://example.com/a');
-  receive(channels.browserOpen, 'http://localhost:3000');
-  for (const bad of [
-    'file:///etc/passwd',
-    'javascript:alert(1)',
-    'data:text/html,x',
-    'example.com',
-    '',
-    5,
-    null,
-    { url: 'https://example.com' },
-  ]) {
-    receive(channels.browserOpen, bad);
-  }
-  off();
-  receive(channels.browserOpen, 'https://example.com/b');
-  assert.deepEqual(got, ['https://example.com/a', 'http://localhost:3000']);
-});
-
 test('browser.onKeyUp delivers Cmd or Alt let go in a webview, nothing else, while it listens', () => {
   const got: string[] = [];
   const off = shell.browser!.onKeyUp!((key) => got.push(key));
@@ -579,12 +557,25 @@ test('preload enforces contract parameter and event payload limits', async () =>
   offCmd();
   assert.deepEqual(cmds, ['view.panel.files']);
 
-  const urls: string[] = [];
-  const offUrl = shell.browser!.onOpen((u) => urls.push(u));
-  receive(channels.browserOpen, `https://example.com/${'a'.repeat(CONTRACT_LIMITS.maxWebUrlLen)}`);
-  receive(channels.browserOpen, 'https://example.com/ok');
-  offUrl();
-  assert.deepEqual(urls, ['https://example.com/ok']);
+  const popups: unknown[] = [];
+  const offPopup = shell.browser!.onPopupOpen!((p) => popups.push(p));
+  receive(channels.browserPopupOpen, {
+    viewId: 'local|p1',
+    openerViewId: 'local|v1',
+    url: `https://example.com/${'a'.repeat(CONTRACT_LIMITS.maxWebUrlLen)}`,
+  });
+  receive(channels.browserPopupOpen, {
+    viewId: 'local|p1',
+    openerViewId: 'local|v1',
+    url: 'javascript:alert(1)',
+  });
+  receive(channels.browserPopupOpen, {
+    viewId: 'local|p1',
+    openerViewId: 'local|v1',
+    url: 'https://example.com/ok',
+  });
+  offPopup();
+  assert.deepEqual(popups, [{ viewId: 'local|p1', openerViewId: 'local|v1', url: 'https://example.com/ok' }]);
 
   const batches: OpenedFolders[] = [];
   const offFolders = shell.onOpenFolders!((b) => batches.push(b));

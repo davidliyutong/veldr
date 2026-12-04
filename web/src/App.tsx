@@ -3,7 +3,7 @@ import { Check, CircleAlert, TriangleAlert, X } from 'lucide-react';
 import { useStore, type Toast } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { rememberFollowed } from './state/followed';
-import { paneHandle } from './state/panes';
+import { withPane } from './state/panes';
 import { conn } from './lib/conn';
 import { storage } from './brand';
 import { Sidebar } from './components/Sidebar';
@@ -68,26 +68,23 @@ const Dialogs = lazy(() => import('./components/Dialogs').then((m) => ({ default
 /** Text sent from VS Code ("Send to agent") is pasted, not submitted, into
  * the terminal sendTarget picks: an agent of the sending VS Code pane's tab
  * or workspace. The page whose pane that is takes it. */
-function pasteToAgent(m: string, text: string, window?: string, folders?: string[]) {
+function pasteToAgent(m: string, text: string, window?: string, folders?: string[], onDone?: () => void): (() => void) | undefined {
   const s = useStore.getState();
   const target = sendTarget(m, window, folders);
-  if (!target) return;
+  if (!target) return undefined;
   const { terminal, workspace } = target;
   if (!terminal) {
     const ws = workspace ? terms.layout(m)?.workspaces.find((w) => w.id === workspace) : undefined;
     s.toast(ws ? t('app.noAgentInWorkspace', { workspace: workspaceTitle(m, ws) }) : t('app.noAgentPane'));
-    return;
+    return undefined;
   }
-  // Shown first, so the terminal is attached and takes the paste.
+  // Shown first, so the terminal is attached and takes the paste once mounted.
   actions.focusPane(m, terminal);
-  const paste = () => {
-    const h = paneHandle(m, terminal);
-    if (!h) return false;
+  return withPane(m, terminal, (h) => {
     h.paste(text);
     h.focus();
-    return true;
-  };
-  if (!paste()) setTimeout(paste, 300);
+    onDone?.();
+  });
 }
 
 /** Follows the shown machine's terminals (and those followed before,
@@ -150,7 +147,7 @@ export function App() {
     const boot = startBootstrap();
     if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
-    const isRemote = hostCaps().mode === 'remote';
+    const pendingPastes = new Set<() => void>();
     conn.start({
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => {
@@ -174,17 +171,21 @@ export function App() {
           hadConnection = true;
         }
       },
-      onBridgeSend: (m, text, window, folders) => pasteToAgent(m, text, window, folders),
+      onBridgeSend: (m, text, win, folders) => {
+        let settled = false;
+        const cancel = pasteToAgent(m, text, win, folders, () => {
+          settled = true;
+          if (cancel) pendingPastes.delete(cancel);
+        });
+        if (cancel && !settled) pendingPastes.add(cancel);
+      },
       onBridgeDownload: (m, paths, window) => bridgeDownload(m, paths, window),
       onBridgeFocus: (m, window, folders) => void windowFocused(m, window, folders),
       onBridgeClose: (m, window, folders) => closeWindowPane(m, window, folders),
       onBridgeLeave: (m, window, folders) => leaveWindowPane(m, window, folders),
       onDownload: (ev) => downloadEvent(ev),
       onGui: (st) => useGui.getState().setState(st),
-      onSettings: (m) => applySettings(m, isRemote ? 'backend' : undefined),
-      onKeybindings: (m) => {
-        if (!isRemote) applyKeybindings(m);
-      },
+      onSettings: (m) => applySettings(m, 'backend'),
       onAccess: (m) => {
         notifyAccessChanged(m);
         void loadCapabilities().then((caps) => {
@@ -195,18 +196,15 @@ export function App() {
         });
       },
       onPlugin: (plugin, m, data) => pluginMessage(plugin, m, data),
-      onWebApps: () => {
-        if (hostCaps().webApps) void loadWebApps();
-      },
     });
-    // In remote mode, subscribe to the local built-in Hub's /api/ui/ws so UI
-    // settings and keybindings stay synchronized locally even when the remote
-    // Hub pushes its own backend settings.
+    // Subscribe to /api/ui/ws in both local and remote mode so UI-owned events
+    // (ui.settings, keybindings, webApps) always flow over one consistent
+    // channel while backend-owned settings flow over /ws.
     let uiWs: WebSocket | undefined;
     let uiReconnect: ReturnType<typeof setTimeout> | undefined;
     let uiClosed = false;
     const connectUiWs = () => {
-      if (!isRemote || uiClosed) return;
+      if (uiClosed) return;
       try {
         const ws = openChannel('/api/ui/ws');
         uiWs = ws;
@@ -267,6 +265,8 @@ export function App() {
       uiClosed = true;
       if (uiReconnect) clearTimeout(uiReconnect);
       uiWs?.close();
+      for (const cancel of pendingPastes) cancel();
+      pendingPastes.clear();
       offScratch?.();
       offKeys();
     };

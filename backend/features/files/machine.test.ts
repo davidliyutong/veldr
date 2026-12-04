@@ -569,8 +569,25 @@ describe('saving', () => {
     ok(await f.send('write', { path: `${f.home}/link`, force: true }, 'via link'));
     expect(readlinkSync(`${f.home}/link`)).toBe('f.txt');
     expect(read(p)).toBe('via link');
-    expect((await f.send('write', { path: p, force: true }, 'x'.repeat(MAX_WRITE + 1))).code).toBe('too_large');
-    expect(read(p)).toBe('via link');
+    expect(MAX_WRITE).toBe(32 << 20);
+    // Multi-chunk saves beyond the old 8 MiB limit succeed up to 32 MiB and preserve exact contents.
+    const big = join(f.home, 'large.txt');
+    const bigPayload = Buffer.alloc((9 << 20) + 123, 0x61);
+    bigPayload[0] = 0x53; // 'S'
+    bigPayload[bigPayload.length - 1] = 0x45; // 'E'
+    const bigRes = ok(await f.send('write', { path: big }, bigPayload));
+    expect(bigRes.entry?.size).toBe(bigPayload.length);
+    expect(readFileSync(big).equals(bigPayload)).toBe(true);
+    rmSync(big);
+
+    // Overflowing maxWrite fails with too_large and leaves the file untouched; a cut stream leaves it untouched too.
+    const capped = await files({ maxWrite: 64 });
+    const cp = join(capped.home, 'cap.txt');
+    write(cp, 'keep');
+    expect((await capped.send('write', { path: cp, force: true }, 'x'.repeat(65))).code).toBe('too_large');
+    expect(read(cp)).toBe('keep');
+    await capped.send('write', { path: cp, force: true }, 'partial', true);
+    expect(read(cp)).toBe('keep');
     expect(readdirSync(f.home).filter((n) => n.includes('-save-') || n.includes('upload'))).toEqual([]);
   });
 

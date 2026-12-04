@@ -12,7 +12,7 @@ import type { Store as Settings } from './config/settings/index.ts';
 import { enableSetting, type FeatureContext, type FeatureDef } from './feature.ts';
 import { Fail, featureOff } from './fail.ts';
 import { Http } from './http/app.ts';
-import type { Client, Env, Peer } from './http/env.ts';
+import type { Env, Peer } from './http/env.ts';
 import type { Guard } from './http/guard.ts';
 import type { Machine } from './machines/machine.ts';
 import type { Machines } from './machines/manager.ts';
@@ -102,16 +102,14 @@ export function createHub(o: HubOptions): Hub {
       }
     }
   };
-  const enabledFor = (f: FeatureDef, c: Client): boolean => {
-    const key = enableSetting(f, c);
+  const enabled = (f: FeatureDef): boolean => {
+    const key = enableSetting(f);
     return key === undefined || o.settings.bool(key);
   };
-  /** On for any client: the features' streams and services. */
-  const enabled = (f: FeatureDef) => enabledFor(f, 'desktop') || enabledFor(f, 'browser');
 
   for (const f of o.features) {
-    const gate: MiddlewareHandler<Env> = async (c, next) => {
-      if (!enabledFor(f, c.var.client)) throw featureOff();
+    const gate: MiddlewareHandler<Env> = async (_c, next) => {
+      if (!enabled(f)) throw featureOff();
       await next();
     };
     const route = (prefix: string): Hono<Env> => {
@@ -130,7 +128,7 @@ export function createHub(o: HubOptions): Hub {
       settings: o.settings,
       pages,
       audit: o.audit,
-      enabledFor: (c) => enabledFor(f, c),
+      enabledFor: () => enabled(f),
       api: route(`/api/p/${f.id}`),
       machineApi: route(`/api/m/:id/p/${f.id}`),
       route,

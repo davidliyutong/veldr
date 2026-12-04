@@ -21,8 +21,9 @@ export interface UiRoutesDeps {
   version: string;
   /** The UI-side event channel (/api/ui/ws). */
   uiPages: Pages;
-  /** Optional legacy /ws channel to mirror keybindings pushes to browser
-   * pages until remote-mode clients subscribe to /api/ui/ws directly. */
+  /** Optional legacy /ws channel to mirror keybindings pushes for older clients
+   * while current web clients subscribe to /api/ui/ws directly in both local and
+   * remote mode. */
   legacyPages?: Pages;
 }
 

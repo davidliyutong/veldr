@@ -2336,14 +2336,6 @@ export const HOST_ENDPOINTS = {
   },
 
   // Native browser views (WebContentsView) and guest events
-  'browser.open': {
-    name: 'browser.open',
-    channel: 'desktop:browser-open',
-    kind: 'event',
-    windows: ALL_WINDOWS,
-    modes: ALL_MODES,
-    params: webUrlSchema,
-  },
   'browser.keyUp': {
     name: 'browser.keyUp',
     channel: 'desktop:browser-key-up',
@@ -2939,7 +2931,6 @@ export interface DesktopNotifications {
 }
 
 export interface DesktopBrowser {
-  onOpen: EventMethod<'browser.open'>;
   onKeyUp?: EventMethod<'browser.keyUp'>;
   create?: CallMethod<'browser.create'>;
   place?: SendMethod<'browser.place'>;

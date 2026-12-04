@@ -21,17 +21,17 @@ import { Guard, codeOf, errCode, holds, within } from './machine/guard.ts';
 import { Revealer, revealCommand } from './machine/reveal.ts';
 import {
   STAGING_RETENTION_MS,
-  bufferSource,
   checkUploadReplaceTarget,
   copyInto,
   precondition,
   pruneStaged,
-  receiveText,
+  receive,
   saveErr,
   target,
   uploadFile,
   writeFile,
   type Fill,
+  type Source,
 } from './machine/save.ts';
 import { Stater } from './machine/stat.ts';
 import { findFiles, type FindOptions } from './machine/find.ts';
@@ -66,6 +66,8 @@ export interface FilesOptions {
   dataHome?: string;
   /** How long a broken-off upload's staged file is kept. */
   stagingRetentionMs?: number;
+  /** Maximum save body size in bytes (default MAX_WRITE; injectable for tests). */
+  maxWrite?: number;
   /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
   maxUpload?: number;
   /** How many files.find walks run at once, each until the calls it
@@ -138,6 +140,38 @@ class FindGate {
   }
 }
 
+/** Exposes received chunks as a Source without allocating a contiguous copy
+ * via Buffer.concat, keeping peak memory to 1x payload during in-place writes. */
+function chunksSource(parts: readonly Buffer[], size: number): Source {
+  let idx = 0;
+  let base = 0;
+  return {
+    size,
+    async read(buf, pos) {
+      if (pos < 0 || pos >= size || buf.length === 0) return 0;
+      if (pos < base) {
+        idx = 0;
+        base = 0;
+      }
+      while (idx < parts.length && base + parts[idx]!.length <= pos) {
+        base += parts[idx]!.length;
+        idx++;
+      }
+      let written = 0;
+      let i = idx;
+      let b = base;
+      while (written < buf.length && i < parts.length) {
+        const part = parts[i]!;
+        const start = Math.max(0, pos + written - b);
+        written += part.copy(buf, written, start, Math.min(part.length, start + (buf.length - written)));
+        b += part.length;
+        i++;
+      }
+      return written;
+    },
+  };
+}
+
 /** A Result's paths, left out when there are none. */
 const made = (paths: string[], failed?: Record<string, string>): Result => ({
   ...(paths.length ? { paths } : {}),
@@ -156,6 +190,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
     });
     const rename = o.rename ?? renameNoReplace;
     const fill = o.fill ?? copyInto;
+    const maxWrite = o.maxWrite ?? MAX_WRITE;
     const maxUpload = o.maxUpload ?? MAX_UPLOAD;
     const findGate = new FindGate(o.maxFinding ?? 4);
     const findWaitMs = o.findSlotWaitMs ?? 3_000;
@@ -361,22 +396,29 @@ export const filesMachine = (o: FilesOptions = {}) =>
         write: async (p, ctx, s) => {
           // The reply, then the text as chunks, then a line with the result.
           // The file must be as the editor loaded it unless force; through a
-          // link its target is written (the link stays). The text is
-          // received in full, then written into the file in place.
+          // link its target is written (the link stays). Every chunk is
+          // received before the file is opened and written in place without a
+          // contiguous Buffer.concat copy.
           const g = guardOf(ctx);
           const abs = g.resolveSave(await target(g.resolveSave(p.path)));
           const w = { expect: p.expect, force: p.force };
           await precondition(abs, w);
           await s.reply();
-          let text: Buffer;
+          const parts: Buffer[] = [];
+          let size = 0;
           try {
-            text = await receiveText(new ChunkReader(s.reader), MAX_WRITE);
+            await receive(new ChunkReader(s.reader), maxWrite, (b) => {
+              if (b.length > 0) {
+                parts.push(b);
+                size += b.length;
+              }
+            });
           } catch (e) {
             return answer(s, codeOf(e));
           }
           let e: Entry;
           try {
-            e = await writeFile(abs, bufferSource(text), w, fill);
+            e = await writeFile(abs, chunksSource(parts, size), w, fill);
           } catch (err) {
             return answer(s, saveErr(err));
           }

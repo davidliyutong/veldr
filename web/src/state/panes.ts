@@ -25,8 +25,13 @@ export interface PaneHandle extends ViewHandle {
   screenText(): string;
 }
 
+interface PaneWaiter {
+  fn: (h: ViewHandle) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 const panes = new Map<string, ViewHandle>();
-const waiting = new Map<string, Array<(h: ViewHandle) => void>>();
+const waiting = new Map<string, PaneWaiter[]>();
 
 const key = (m: string, pane: string) => `${m}\n${pane}`;
 const isTerminal = (h: ViewHandle | undefined): h is PaneHandle => !!h && 'paste' in h;
@@ -37,7 +42,10 @@ export function registerPane(m: string, pane: string, h: ViewHandle | PaneHandle
   panes.set(k, h);
   const w = waiting.get(k);
   waiting.delete(k);
-  for (const fn of w ?? []) fn(h);
+  for (const entry of w ?? []) {
+    clearTimeout(entry.timer);
+    entry.fn(h);
+  }
   return () => {
     if (panes.get(k) === h) panes.delete(k);
   };
@@ -50,21 +58,41 @@ export function paneHandle(m: string, terminal: string): PaneHandle | undefined 
 }
 
 /** Runs fn with a pane once it is on screen (a new pane mounts on the next
- * render); gives up after ms. */
-export function withView(m: string, pane: string, fn: (h: ViewHandle) => void, ms = 5000) {
+ * render); gives up after ms. Returns a cancel function. */
+export function withView(m: string, pane: string, fn: (h: ViewHandle) => void, ms = 5000): () => void {
   const h = panes.get(key(m, pane));
-  if (h) return fn(h);
+  if (h) {
+    fn(h);
+    return () => {};
+  }
   const k = key(m, pane);
-  const list = waiting.get(k) ?? [];
-  list.push(fn);
-  waiting.set(k, list);
-  setTimeout(() => {
+  const cancel = () => {
+    clearTimeout(entry.timer);
     const l = waiting.get(k);
     if (!l) return;
-    const rest = l.filter((x) => x !== fn);
+    const rest = l.filter((x) => x !== entry);
     if (rest.length) waiting.set(k, rest);
     else waiting.delete(k);
-  }, ms);
+  };
+  const entry: PaneWaiter = { fn, timer: setTimeout(cancel, ms) };
+  const list = waiting.get(k) ?? [];
+  list.push(entry);
+  waiting.set(k, list);
+  return cancel;
+}
+
+/** Runs fn with a terminal pane once it is on screen (a pane focused in another
+ * tab or workspace mounts on the next render); gives up after ms. Returns a
+ * cancel function. */
+export function withPane(m: string, terminal: string, fn: (h: PaneHandle) => void, ms = 5000): () => void {
+  return withView(
+    m,
+    terminal,
+    (h) => {
+      if (isTerminal(h)) fn(h);
+    },
+    ms,
+  );
 }
 
 /** Whether the keyboard was left where the user no longer sees it: with the

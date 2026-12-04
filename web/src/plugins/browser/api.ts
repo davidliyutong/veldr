@@ -459,25 +459,6 @@ export async function openBrowserTab(m: string, input = '', opts: { ask?: boolea
   return actions.openView(m, view, { tab: true });
 }
 
-/** Opens a legacy popup URL as a new browser tab without granting a forward. */
-export async function openPopup(url: string, profile?: string) {
-  const m = current()?.m;
-  if (!m) return;
-  for (const f of useForwards.getState().forwards) {
-    const meant = meantUrl(url, f.port, f.local);
-    if (meant) {
-      return void (await actions.openView(
-        f.m,
-        { plugin: BROWSER_PLUGIN, kind: BROWSER_VIEW, url: meant, m: f.m, port: f.port, ...(profile ? { profile } : {}) },
-        { tab: true },
-      ));
-    }
-  }
-  const p = parseAddress(url);
-  if (p.kind !== 'page') return;
-  await actions.openView(m, { plugin: BROWSER_PLUGIN, kind: BROWSER_VIEW, url: p.url, ...(profile ? { profile } : {}) }, { tab: true });
-}
-
 /** Opens a native `window.open` popup (pre-created by `desktop/src/browserHost.ts`
  * with `outlivesOpener: true`) as a Browser tab in the same window, inheriting
  * the opener's profile and never granting a forward. */

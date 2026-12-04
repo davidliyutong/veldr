@@ -1522,18 +1522,6 @@ export class HubCloudConnector implements HubCloudActions {
         void this.handleIncomingOffer(fromPeerId, sessionId, sdp, fromDeviceId);
         return;
       }
-      case 'sdp': {
-        // Fallback compatibility if a server sends { type: 'sdp', sdpType: 'offer', ... }.
-        const sdpType = typeof msg.sdpType === 'string' ? msg.sdpType : '';
-        const fromPeerId = typeof msg.fromPeerId === 'string' ? msg.fromPeerId : '';
-        const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
-        const sdp = typeof msg.sdp === 'string' ? msg.sdp : '';
-        const fromDeviceId = typeof msg.fromDeviceId === 'string' ? msg.fromDeviceId : null;
-        if (sdpType === 'offer' && fromPeerId && sessionId && sdp) {
-          void this.handleIncomingOffer(fromPeerId, sessionId, sdp, fromDeviceId);
-        }
-        return;
-      }
       case 'ice': {
         const fromPeerId = typeof msg.fromPeerId === 'string' ? msg.fromPeerId : '';
         const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';

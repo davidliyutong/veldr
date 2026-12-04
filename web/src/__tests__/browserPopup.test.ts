@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
 //
-// A window that a page shown in a pane opens (the desktop app's webview
-// reports it; plugins/browser/api.ts openPopup) becomes a browser tab. A
-// page asked for it, not the user: it leads into no machine. A loopback
+// A window that a page shown in a pane opens (the desktop app's native browser
+// view reports it; plugins/browser/api.ts openNativePopup) becomes a browser
+// tab. A page asked for it, not the user: it leads into no machine. A loopback
 // address is this computer's own, an address on a forward's local port is
 // that forward's while it exists, and no forward is made for either.
 
@@ -16,7 +16,16 @@ import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { definePlugins } from '../plugins/registry';
 import { browserPlugin } from '../plugins/browser';
-import { forwardGranted, grantForward, openBrowserTab, openPopup, resetGrants, revokeForward, useForwards } from '../plugins/browser/api';
+import {
+  forwardGranted,
+  grantForward,
+  openBrowserTab,
+  openNativePopup,
+  resetGrants,
+  revokeForward,
+  useForwards,
+} from '../plugins/browser/api';
+import { resetFrames } from '../plugins/browser/frames';
 import { t } from '../i18n';
 import { FakeHub, settle } from './fakeTerms';
 import { click, fakeBrowserApi, flush, json, mountPane, type Call, type Harness } from './browserHarness';
@@ -27,13 +36,16 @@ const tabs = (m: string) => hub.model.layout(m)!.workspaces[0].tabs;
 const views = (m: string) => L.pluginViews(hub.model.layout(m)!.workspaces[0], 'browser', 'page').map((v) => v.view);
 const machine = (id: string, kind: 'local' | 'ssh') =>
   ({ id, label: id, kind, status: 'ready', info: { home: '/home/u' } }) as unknown as MachineState;
-const popup = async (url: string) => {
-  await openPopup(url);
+let popupSeq = 0;
+const popup = async (url: string, profile?: string) => {
+  await openNativePopup({ viewId: `popup-${++popupSeq}`, openerViewId: 'a|opener', url, ...(profile ? { profile } : {}) });
   await settle();
 };
 
 describe('a popup of a page in a pane', () => {
   beforeEach(async () => {
+    popupSeq = 0;
+    resetFrames();
     definePlugins([browserPlugin]);
     resetGrants();
     useForwards.setState({ forwards: [], available: true });

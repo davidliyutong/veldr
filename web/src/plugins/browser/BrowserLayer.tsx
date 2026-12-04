@@ -37,7 +37,7 @@ import {
   type Frame,
   type Page,
 } from './frames';
-import { applyRemoteForwardsEvent, attachForward, errorText, meantUrl, openNativePopup, openPopup } from './api';
+import { applyRemoteForwardsEvent, attachForward, errorText, meantUrl, openNativePopup } from './api';
 import { markProfileDeleted } from './webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand } from './view';
 import './browser.css';
@@ -222,7 +222,6 @@ export function BrowserLayer() {
   useEffect(() => {
     const b = host().browser;
     const offs: Array<() => void> = [];
-    offs.push(b.onOpen((url) => void openPopup(url)));
     offs.push(
       b.onNavState((st) => {
         const k = frameKeyOfNativeViewId(st.viewId);
