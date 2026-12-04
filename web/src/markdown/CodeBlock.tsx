@@ -21,10 +21,14 @@ export interface CodeFrameProps {
   /** Buttons before the copy button. */
   tools?: ReactNode;
   className?: string;
+  /** 1-based starting source line for scroll sync (parser-derived). */
+  srcLine?: number;
+  /** 1-based ending source line for scroll sync (parser-derived). */
+  srcLineEnd?: number;
   children: ReactNode;
 }
 
-export function CodeFrame({ text, info, copyable, tools, className, children }: CodeFrameProps) {
+export function CodeFrame({ text, info, copyable, tools, className, srcLine, srcLineEnd, children }: CodeFrameProps) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -38,7 +42,7 @@ export function CodeFrame({ text, info, copyable, tools, className, children }: 
       .catch(() => {});
   };
   return (
-    <div className={className ? `md-code ${className}` : 'md-code'}>
+    <div className={className ? `md-code ${className}` : 'md-code'} data-src-line={srcLine} data-src-line-end={srcLineEnd}>
       {(info || copyable || tools) && (
         <div className="md-code-head">
           <span className="md-code-lang">{info}</span>
@@ -63,9 +67,21 @@ export function CodeFrame({ text, info, copyable, tools, className, children }: 
   );
 }
 
-export const CodeBlock = memo(function CodeBlock({ text, info, copyable }: { text: string; info: string; copyable: boolean }) {
+export const CodeBlock = memo(function CodeBlock({
+  text,
+  info,
+  copyable,
+  srcLine,
+  srcLineEnd,
+}: {
+  text: string;
+  info: string;
+  copyable: boolean;
+  srcLine?: number;
+  srcLineEnd?: number;
+}) {
   return (
-    <CodeFrame text={text} info={info} copyable={copyable}>
+    <CodeFrame text={text} info={info} copyable={copyable} srcLine={srcLine} srcLineEnd={srcLineEnd}>
       <Code text={text} lang={languageByAlias(info)} />
     </CodeFrame>
   );

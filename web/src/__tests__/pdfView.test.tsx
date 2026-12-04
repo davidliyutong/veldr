@@ -13,6 +13,7 @@ import { act, createElement } from 'react';
 import { isItem, useMenu } from '../contextMenu';
 import { activeFindTarget, resetFindTargets } from '../findTarget';
 import { t } from '../i18n';
+import { docViewState, resetDocViewState } from '../lib/docViewState';
 import { PDF_VIEW_CLASS, PDF_VIEW_SCOPE, ROOT_PROPERTIES, ROOT_SET_BY_PDFJS, scopePdfViewerCss } from '../pdf/scope';
 import { createRoot, type Root } from 'react-dom/client';
 
@@ -63,6 +64,8 @@ const loads: Array<{ data?: Uint8Array; url?: string; isEvalSupported?: boolean 
 const destroyed: string[] = [];
 let failNext = false;
 
+let docNumPages = 3;
+
 vi.mock('../pdf/pdfjs', () => ({
   documentOptions: { isEvalSupported: false },
   pdfL10n: {},
@@ -75,7 +78,7 @@ vi.mock('../pdf/pdfjs', () => ({
         const fail = failNext;
         failNext = false;
         const task = { destroy: async () => void destroyed.push(name) };
-        const doc = { numPages: 3, loadingTask: task, name };
+        const doc = { numPages: docNumPages, loadingTask: task, name };
         return { promise: fail ? Promise.reject(new Error('Invalid PDF structure.')) : Promise.resolve(doc), destroy: task.destroy };
       },
     },
@@ -108,6 +111,8 @@ beforeEach(() => {
   viewers.length = 0;
   loads.length = 0;
   destroyed.length = 0;
+  docNumPages = 3;
+  resetDocViewState();
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -115,6 +120,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  resetDocViewState();
 });
 
 describe('PdfView', () => {
@@ -301,6 +307,159 @@ describe('PdfView', () => {
       document.body.append(host);
       pane.remove();
     }
+  });
+
+  it('persists page, zoom, and scroll ratios and restores them inside pagesinit BEFORE revealing .pdf-next (zero page-1 flash)', async () => {
+    docNumPages = 12;
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, 'scrollHeight', { value: 2100, configurable: true });
+    Object.defineProperty(proto, 'clientHeight', { value: 100, configurable: true });
+    Object.defineProperty(proto, 'scrollWidth', { value: 1100, configurable: true });
+    Object.defineProperty(proto, 'clientWidth', { value: 100, configurable: true });
+
+    try {
+      // 1. Open PDF in pane 1, navigate to page 7, zoom to page-width, and scroll to 55% down / 25% right.
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: new Blob(['paper-v1']),
+            version: '1-1',
+            title: '/docs/paper.pdf',
+            storageKey: { m: 'm1', pane: 'preview:p1', path: '/docs/paper.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      const first = viewers[0];
+      expect(first.container.classList.contains('pdf-next')).toBe(false);
+
+      first.currentPageNumber = 7;
+      first.currentScaleValue = 'page-width';
+      first.currentScale = 1.4;
+      first.container.scrollTop = 1100; // 1100 / 2000 = 0.55
+      first.container.scrollLeft = 250; // 250 / 1000 = 0.25
+      await act(async () => {
+        first.eventBus.dispatch('pagechanging', { pageNumber: 7 });
+        first.eventBus.dispatch('scalechanging', { scale: 1.4, presetValue: 'page-width' });
+        first.container.dispatchEvent(new Event('scroll'));
+      });
+
+      // Unmount (closing pane 1) flushes Tier 2 state cleanly.
+      await act(async () => root.unmount());
+      const stored = docViewState.getTier2('m1', '/docs/paper.pdf', 'pdf');
+      expect(stored).toEqual({
+        kind: 'pdf',
+        page: 7,
+        scaleValue: 'page-width',
+        scrollTopRatio: 0.55,
+        scrollLeftRatio: 0.25,
+      });
+
+      // 2. Reopen the same PDF in a brand-new pane (simulating pane close/reopen or app restart).
+      root = createRoot(host);
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: new Blob(['paper-v1']),
+            version: '1-1',
+            title: '/docs/paper.pdf',
+            storageKey: { m: 'm1', pane: 'preview:p2', path: '/docs/paper.pdf' },
+          }),
+        ),
+      );
+      await flush();
+
+      const restored = viewers[1];
+      // STILL hidden behind .pdf-next while rendering, YET scale/page/scroll were ALREADY
+      // restored synchronously inside pagesinit — zero page-1 flash!
+      expect(restored.container.classList.contains('pdf-next')).toBe(true);
+      expect(restored.currentScaleValue).toBe('page-width');
+      expect(restored.currentPageNumber).toBe(7);
+      expect(restored.container.scrollTop).toBe(1100);
+      expect(restored.container.scrollLeft).toBe(250);
+
+      // Once the restored page renders, .pdf-next is removed and the toolbar shows page 7 / 12 immediately.
+      await act(async () => restored.eventBus.dispatch('pagerendered', { pageNumber: 7 }));
+      await flush();
+      expect(restored.container.classList.contains('pdf-next')).toBe(false);
+      expect(host.querySelector<HTMLInputElement>('.pdf-page')?.value).toBe('7');
+      expect(host.textContent).toContain('/ 12');
+
+      // 3. Reopening after PDF shrinks to 4 pages clamps saved page safely to 4.
+      await act(async () => root.unmount());
+      docNumPages = 4;
+      root = createRoot(host);
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: new Blob(['paper-shorter']),
+            version: '1-2',
+            title: '/docs/paper.pdf',
+            storageKey: { m: 'm1', pane: 'preview:p3', path: '/docs/paper.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      const clamped = viewers[2];
+      expect(clamped.currentPageNumber).toBe(4);
+      expect(clamped.currentScaleValue).toBe('page-width');
+      await act(async () => clamped.eventBus.dispatch('pagerendered', { pageNumber: 4 }));
+      await flush();
+      expect(clamped.container.classList.contains('pdf-next')).toBe(false);
+    } finally {
+      delete (proto as { scrollHeight?: number }).scrollHeight;
+      delete (proto as { clientHeight?: number }).clientHeight;
+      delete (proto as { scrollWidth?: number }).scrollWidth;
+      delete (proto as { clientWidth?: number }).clientWidth;
+    }
+  });
+
+  it('flushes previous PDF progress and restores target PDF progress when switching files in the same pane', async () => {
+    docNumPages = 10;
+    docViewState.set(
+      { m: 'm1', path: '/docs/b.pdf' },
+      { kind: 'pdf', page: 5, scaleValue: '1.5', scrollTopRatio: 0, scrollLeftRatio: 0 },
+      { flush: true },
+    );
+
+    // Open a.pdf and advance to page 3.
+    await act(async () =>
+      root.render(
+        createElement(PdfView, {
+          blob: new Blob(['pdf-a']),
+          version: '1-1',
+          title: '/docs/a.pdf',
+          storageKey: { m: 'm1', pane: 'preview:p1', path: '/docs/a.pdf' },
+        }),
+      ),
+    );
+    await flush();
+    const viewerA = viewers[0];
+    viewerA.currentPageNumber = 3;
+    viewerA.currentScaleValue = 'page-width';
+    await act(async () => viewerA.eventBus.dispatch('pagechanging', { pageNumber: 3 }));
+
+    // Step to sibling b.pdf in the SAME mounted PdfView: must save a.pdf (page 3) and restore b.pdf (page 5, 1.5).
+    await act(async () =>
+      root.render(
+        createElement(PdfView, {
+          blob: new Blob(['pdf-b']),
+          version: '1-1',
+          title: '/docs/b.pdf',
+          storageKey: { m: 'm1', pane: 'preview:p1', path: '/docs/b.pdf' },
+        }),
+      ),
+    );
+    await flush();
+
+    expect(docViewState.getTier2('m1', '/docs/a.pdf', 'pdf')).toMatchObject({ page: 3, scaleValue: 'page-width' });
+    const viewerB = viewers[1];
+    expect(viewerB.currentPageNumber).toBe(5);
+    expect(viewerB.currentScaleValue).toBe('1.5');
+    await act(async () => viewerB.eventBus.dispatch('pagerendered', { pageNumber: 5 }));
+    await flush();
+    expect(viewerB.container.classList.contains('pdf-next')).toBe(false);
+    expect(host.querySelector<HTMLInputElement>('.pdf-page')?.value).toBe('5');
   });
 });
 

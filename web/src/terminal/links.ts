@@ -54,7 +54,16 @@ export const pathRe = new RegExp(
   'g',
 );
 
-export const mediaExt = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico|mp4|webm|mov|m4v|mkv|mp3|wav|ogg|flac|m4a|aac|pdf)$/i;
+/** Static visual media extensions (images and PDFs) that do not play or stream
+ * audio/video in background tabs. */
+export const staticMediaExt = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico|pdf)$/i;
+
+/** Dynamic audio/video extensions whose media elements must not stay mounted
+ * hidden in background tabs. */
+export const avExt = /\.(mp4|webm|mov|m4v|mkv|ogv|mp3|wav|ogg|flac|m4a|aac|opus)$/i;
+
+/** All media extensions shown by MediaView (union of static images/PDFs and audio/video). */
+export const mediaExt = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico|mp4|webm|mov|m4v|mkv|ogv|mp3|wav|ogg|flac|m4a|aac|opus|pdf)$/i;
 
 export interface ResolvedPath {
   path: string;

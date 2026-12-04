@@ -55,6 +55,10 @@ export interface MarkdownProps {
   hardBreaks?: boolean;
   /** Whether fenced code blocks offer the copy button. Defaults to `true`. */
   codeCopy?: boolean;
+  /** Whether parser-derived `data-src-line` / `data-src-line-end` block
+   * attributes are attached for editor ↔ preview scroll sync. Defaults to
+   * `true` for 'document' and `false` for 'compact'. */
+  sourceLines?: boolean;
   /** Whether the text is still arriving (a chat's message as it streams): a
    * Mermaid diagram whose fence is still open shows its source until the
    * fence closes. */
@@ -75,6 +79,7 @@ export const Markdown = memo(
     mathDelimiters,
     hardBreaks,
     codeCopy,
+    sourceLines,
     live,
     className,
   }: MarkdownProps) {
@@ -95,6 +100,7 @@ export const Markdown = memo(
             mathDelimiters={mathDelimiters}
             hardBreaks={hardBreaks}
             codeCopy={codeCopy}
+            sourceLines={sourceLines}
             live={live}
           />
         </Suspense>

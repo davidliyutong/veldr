@@ -74,8 +74,19 @@ import {
   touchCachedFile,
 } from './fileCache';
 import { isMediaPath, MediaView } from '../../components/PreviewPane';
+import { docViewState, resetDocViewState, type CodeDocViewState, type MarkdownDocViewState } from '../../lib/docViewState';
 import { isMarkdownPath, safeLink } from '../../markdown/links';
 import { Markdown } from '../../markdown/Markdown';
+import {
+  collectSyncAnchors,
+  createMarkdownScrollSync,
+  DEFAULT_SYNC_LOCK_MS,
+  getEditorTopLine,
+  lineToPreviewScrollTop,
+  previewScrollTopToLine,
+  setEditorTopLine,
+  type MarkdownScrollSync,
+} from '../../markdown/scrollSync';
 import { isMixed, restoreEols, useMixedLineEndings } from '../../eol';
 import { hasSqliteHeader, sniffSqliteFile } from '../databases/sqliteFile';
 import { SqliteNote } from './SqliteNote';
@@ -109,8 +120,8 @@ function useWordWrap(): boolean {
   return override ?? setting;
 }
 
-/** The largest file the editor opens (the hub's limit for a save). */
-export const MAX_SIZE = 8 << 20;
+/** The largest file the editor opens (matches the hub's streaming 32 MiB write limit). */
+export const MAX_SIZE = 32 << 20;
 /** How often an open file is checked for changes on disk. */
 export const CHECK_MS = 5000;
 
@@ -390,7 +401,7 @@ function MediaFile({ m, pane, view, focused, shown = true }: PaneViewProps) {
         )}
       </EditorBar>
       <div className="preview-body">
-        <MediaView m={m} path={path} shown={shown} />
+        <MediaView m={m} path={path} pane={pane} shown={shown} />
       </div>
     </div>
   );
@@ -486,24 +497,7 @@ interface KeptText extends KeptEdit {
   raw: string;
 }
 
-/** An editor's view state (cursor, selection, scroll position, folded regions)
- * kept while its pane stays in the layout across tab/workspace switches. */
-interface KeptViewState {
-  path: string;
-  state: EditorViewState;
-}
-
-/** Per-pane Markdown view mode and preview scroll position across tab switches. */
-interface KeptMarkdownState {
-  path: string;
-  mode: MarkdownMode;
-  scrollTop: number;
-}
-
 export const MAX_VIEW_STATES = 64;
-const viewStates = new Map<string, KeptViewState>();
-const mdStates = new Map<string, KeptMarkdownState>();
-const viewKey = (m: string, pane: string) => `${m}\n${pane}`;
 let unfollowTerms: (() => void) | undefined;
 let unfollowStore: (() => void) | undefined;
 
@@ -515,7 +509,7 @@ function paneGone(m: string, pane: string, machines = useTerms.getState().machin
 }
 
 function syncViewWatch() {
-  if (viewStates.size > 0 || mdStates.size > 0) {
+  if (docViewState.tier1Size > 0) {
     unfollowTerms ??= useTerms.subscribe((s) => dropGoneViewStates(s.machines));
     unfollowStore ??= useStore.subscribe(() => dropGoneViewStates());
   } else {
@@ -526,78 +520,106 @@ function syncViewWatch() {
   }
 }
 
-export function keepViewState(m: string, pane: string, path: string, state: EditorViewState) {
+function codeStateFromViewState(state: EditorViewState): CodeDocViewState {
+  const vs = (state as { viewState?: { scrollTop?: number; scrollLeft?: number } } | undefined)?.viewState;
+  const pos = (state as { cursorState?: Array<{ position?: { lineNumber?: number; column?: number } }> } | undefined)?.cursorState?.[0]
+    ?.position;
+  const scrollTop = typeof vs?.scrollTop === 'number' && Number.isFinite(vs.scrollTop) && vs.scrollTop >= 0 ? vs.scrollTop : 0;
+  const scrollLeft = typeof vs?.scrollLeft === 'number' && Number.isFinite(vs.scrollLeft) && vs.scrollLeft >= 0 ? vs.scrollLeft : 0;
+  const line = typeof pos?.lineNumber === 'number' && Number.isInteger(pos.lineNumber) && pos.lineNumber >= 1 ? pos.lineNumber : undefined;
+  const col = typeof pos?.column === 'number' && Number.isInteger(pos.column) && pos.column >= 1 ? pos.column : undefined;
+  return {
+    kind: 'code',
+    scrollTop,
+    scrollLeft,
+    ...(line !== undefined ? { line } : {}),
+    ...(col !== undefined ? { col } : {}),
+    viewState: state,
+  };
+}
+
+function readLiveCodeState(editor: CodeEditor): CodeDocViewState {
+  const rawTop = editor.getScrollTop?.();
+  const rawLeft = editor.getScrollLeft?.();
+  const pos = editor.getPosition?.();
+  const scrollTop = typeof rawTop === 'number' && Number.isFinite(rawTop) && rawTop >= 0 ? rawTop : 0;
+  const scrollLeft = typeof rawLeft === 'number' && Number.isFinite(rawLeft) && rawLeft >= 0 ? rawLeft : 0;
+  const line = pos && Number.isInteger(pos.lineNumber) && pos.lineNumber >= 1 ? pos.lineNumber : undefined;
+  const col = pos && Number.isInteger(pos.column) && pos.column >= 1 ? pos.column : undefined;
+  return {
+    kind: 'code',
+    scrollTop,
+    scrollLeft,
+    ...(line !== undefined ? { line } : {}),
+    ...(col !== undefined ? { col } : {}),
+  };
+}
+
+export function keepViewState(m: string, pane: string, path: string, state: EditorViewState, flush = false) {
+  const codeState = codeStateFromViewState(state);
   if (paneGone(m, pane)) {
-    dropViewState(m, pane);
+    docViewState.deletePane(m, pane);
+    // Keep the compact serializable subset in Tier 2 so reopening this path
+    // later or after an app reload restores scroll & cursor position.
+    docViewState.set({ m, path }, codeState, { tier1: false, tier2: true, flush });
+    syncViewWatch();
     return;
   }
-  const k = viewKey(m, pane);
-  viewStates.delete(k);
-  viewStates.set(k, { path, state });
-  while (viewStates.size > MAX_VIEW_STATES) viewStates.delete(viewStates.keys().next().value!);
+  docViewState.deletePane(m, pane);
+  docViewState.set({ m, pane, path }, codeState, { tier1: true, tier2: true, flush });
   syncViewWatch();
 }
 
 export function keptViewState(m: string, pane: string, path: string): EditorViewState | undefined {
-  const entry = viewStates.get(viewKey(m, pane));
-  return entry && entry.path === path ? entry.state : undefined;
+  return docViewState.getTier1(m, pane, path, 'code')?.viewState;
 }
 
 export function takeViewState(m: string, pane: string, path: string): EditorViewState | undefined {
-  const k = viewKey(m, pane);
-  const entry = viewStates.get(k);
-  if (!entry) return undefined;
-  viewStates.delete(k);
+  const entry = docViewState.takeTier1(m, pane, path, 'code');
+  const prefix = `${m}\0${pane}\0`;
+  const exact = `${prefix}${path}`;
+  for (const k of docViewState.tier1Keys()) {
+    if (k.startsWith(prefix) && k !== exact) {
+      docViewState.deletePane(m, pane);
+      break;
+    }
+  }
   syncViewWatch();
-  return entry.path === path ? entry.state : undefined;
+  return entry?.viewState;
 }
 
 export function dropViewState(m: string, pane: string) {
-  const removedA = viewStates.delete(viewKey(m, pane));
-  const removedB = mdStates.delete(viewKey(m, pane));
-  if (removedA || removedB) syncViewWatch();
+  if (docViewState.deletePane(m, pane)) syncViewWatch();
 }
 
-function keepMarkdownState(m: string, pane: string, path: string, mode: MarkdownMode, scrollTop: number) {
+function keepMarkdownState(m: string, pane: string, path: string, state: Omit<MarkdownDocViewState, 'kind'>, flush = false) {
+  const full: MarkdownDocViewState = { kind: 'markdown', ...state };
   if (paneGone(m, pane)) {
-    mdStates.delete(viewKey(m, pane));
+    docViewState.deletePane(m, pane);
+    docViewState.set({ m, path }, full, { tier1: false, tier2: true, flush });
     syncViewWatch();
     return;
   }
-  const k = viewKey(m, pane);
-  mdStates.delete(k);
-  mdStates.set(k, { path, mode, scrollTop });
-  while (mdStates.size > MAX_VIEW_STATES) mdStates.delete(mdStates.keys().next().value!);
+  docViewState.set({ m, pane, path }, full, { tier1: true, tier2: true, flush });
   syncViewWatch();
 }
 
 export function keptMarkdownMode(m: string, pane: string, path: string): MarkdownMode | undefined {
-  const entry = mdStates.get(viewKey(m, pane));
-  return entry && entry.path === path ? entry.mode : undefined;
+  return docViewState.get({ m, pane, path }, 'markdown')?.mode;
 }
 
-function keptMarkdownScroll(m: string, pane: string, path: string): number {
-  const entry = mdStates.get(viewKey(m, pane));
-  return entry && entry.path === path ? entry.scrollTop : 0;
+function keptMarkdownState(m: string, pane: string, path: string): MarkdownDocViewState | undefined {
+  return docViewState.get({ m, pane, path }, 'markdown');
 }
 
 export function dropGoneViewStates(machines = useTerms.getState().machines) {
-  for (const k of [...viewStates.keys()]) {
-    const [m, pane] = k.split('\n');
-    if (paneGone(m, pane, machines)) viewStates.delete(k);
-  }
-  for (const k of [...mdStates.keys()]) {
-    const [m, pane] = k.split('\n');
-    if (paneGone(m, pane, machines)) mdStates.delete(k);
-  }
-  syncViewWatch();
+  if (docViewState.prunePanes((m, pane) => paneGone(m, pane, machines))) syncViewWatch();
 }
 
 export function resetViewStates() {
   for (const entry of activeLoads.values()) entry.ac.abort();
   activeLoads.clear();
-  viewStates.clear();
-  mdStates.clear();
+  resetDocViewState();
   resetFileCache();
   syncViewWatch();
 }
@@ -875,9 +897,52 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   }, [m, path, currentKey, reload]);
 
   const pendingViewState = useRef<EditorViewState | undefined>(undefined);
+  const pendingCodeFallback = useRef<CodeDocViewState | undefined>(undefined);
   const editorCleanup = useRef<(() => void) | undefined>(undefined);
   const eolModeRef = useRef(eolMode);
   eolModeRef.current = eolMode;
+  const contentRef = useRef(content);
+  contentRef.current = content;
+  const hasLineTargetRef = useRef(hasLineTarget);
+  hasLineTargetRef.current = hasLineTarget;
+  const mdTopLineRef = useRef(1);
+  const mdSyncRef = useRef<MarkdownScrollSync | undefined>(undefined);
+  const pendingMdSyncRef = useRef<
+    | {
+        preview?: boolean;
+        source?: boolean;
+        line: number;
+        fallbackPreviewScrollTop?: number;
+        fallbackSourceScrollTop?: number;
+      }
+    | undefined
+  >(undefined);
+  const suppressPreviewUntilRef = useRef(0);
+  const suppressSourceUntilRef = useRef(0);
+
+  const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+  const totalSourceLines = () => Math.max(1, ed.current?.editor.getModel?.()?.getLineCount?.() ?? contentRef.current.split('\n').length);
+
+  const persistMd = useCallback(
+    (mode: MarkdownMode, flush = false) => {
+      if (!isMarkdown) return;
+      const scrollTop = ed.current?.editor.getScrollTop?.();
+      const prevTop = previewRef.current ? previewRef.current.scrollTop : previewScrollTop.current;
+      keepMarkdownState(
+        m,
+        pane,
+        path,
+        {
+          mode,
+          topLine: mdTopLineRef.current,
+          ...(typeof scrollTop === 'number' && Number.isFinite(scrollTop) && scrollTop >= 0 ? { scrollTop } : {}),
+          ...(Number.isFinite(prevTop) && prevTop >= 0 ? { previewScrollTop: prevTop } : {}),
+        },
+        flush,
+      );
+    },
+    [isMarkdown, m, pane, path],
+  );
 
   // Effect 1: File data lifecycle per (m, pane, path).
   // Hydrates instantaneously from kept unsaved edit or fileCache (no repeated
@@ -888,9 +953,23 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     savingRef.current = false;
     setSaving(false);
     pendingViewState.current = undefined;
+    pendingCodeFallback.current = undefined;
+    pendingMdSyncRef.current = undefined;
     pendingKept.current = undefined;
     shown.current = undefined;
-    previewScrollTop.current = keptMarkdownScroll(m, pane, path);
+
+    const savedMd = isMarkdown ? keptMarkdownState(m, pane, path) : undefined;
+    previewScrollTop.current = savedMd?.previewScrollTop ?? 0;
+    mdTopLineRef.current = savedMd?.topLine ?? 1;
+    if (savedMd && !hasLineTarget) {
+      pendingMdSyncRef.current = {
+        preview: true,
+        source: true,
+        line: savedMd.topLine,
+        fallbackPreviewScrollTop: savedMd.previewScrollTop,
+        fallbackSourceScrollTop: savedMd.scrollTop,
+      };
+    }
 
     const kept = takeEdit<KeptText>(m, pane, (k) => k.path === path);
     const nextMdMode = isMarkdown ? defaultMdMode(m, pane, path, hasLineTarget, !!kept) : 'source';
@@ -963,8 +1042,33 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
       loadKeyRef.current = '';
       savingRef.current = false;
       if (isMarkdown) {
-        const scroll = previewRef.current ? previewRef.current.scrollTop : previewScrollTop.current;
-        keepMarkdownState(m, pane, path, mdModeRef.current, scroll);
+        const prevEl = previewRef.current;
+        if (mdModeRef.current === 'preview' && prevEl && prevEl.scrollHeight > prevEl.clientHeight) {
+          const anchors = collectSyncAnchors(prevEl);
+          mdTopLineRef.current = previewScrollTopToLine(
+            prevEl.scrollTop,
+            anchors,
+            totalSourceLines(),
+            prevEl.scrollHeight,
+            prevEl.clientHeight,
+          );
+        } else if (mdModeRef.current !== 'preview' && ed.current) {
+          mdTopLineRef.current = getEditorTopLine(ed.current.editor);
+        }
+        const scrollTop = ed.current?.editor.getScrollTop?.();
+        const prevTop = prevEl ? prevEl.scrollTop : previewScrollTop.current;
+        keepMarkdownState(
+          m,
+          pane,
+          path,
+          {
+            mode: mdModeRef.current,
+            topLine: mdTopLineRef.current,
+            ...(typeof scrollTop === 'number' && Number.isFinite(scrollTop) && scrollTop >= 0 ? { scrollTop } : {}),
+            ...(Number.isFinite(prevTop) && prevTop >= 0 ? { previewScrollTop: prevTop } : {}),
+          },
+          true,
+        );
       }
       // Dispose Monaco if mounted, preserving viewState and any unsaved model.
       editorCleanup.current?.();
@@ -1000,6 +1104,8 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     let sub: { dispose(): void } | undefined;
     let keys: { dispose(): void } | undefined;
     let wrapAction: { dispose(): void } | undefined;
+    let scrollSub: { dispose(): void } | undefined;
+    let cursorSub: { dispose(): void } | undefined;
     const myKey = currentKey;
 
     const cleanup = () => {
@@ -1009,11 +1115,18 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
       sub?.dispose();
       keys?.dispose();
       wrapAction?.dispose();
+      scrollSub?.dispose();
+      cursorSub?.dispose();
       const viewState = pendingViewState.current ?? c?.editor.saveViewState?.() ?? null;
       pendingViewState.current = undefined;
-      if (c) {
-        if (viewState && !paneGone(m, pane)) keepViewState(m, pane, path, viewState);
-        else if (paneGone(m, pane)) dropViewState(m, pane);
+      pendingCodeFallback.current = undefined;
+      if (c && !isMarkdown) {
+        if (viewState) {
+          keepViewState(m, pane, path, viewState, true);
+        } else {
+          if (paneGone(m, pane)) dropViewState(m, pane);
+          docViewState.set({ m, path }, readLiveCodeState(c.editor), { tier1: false, tier2: true, flush: true });
+        }
       }
       const model = c?.editor.getModel();
       c?.editor.dispose();
@@ -1063,8 +1176,15 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         return;
       }
       const { monaco, editor } = created;
-      const savedView = takeViewState(m, pane, path);
-      if (savedView) pendingViewState.current = savedView;
+      if (!isMarkdown) {
+        const savedView = takeViewState(m, pane, path);
+        if (savedView) {
+          pendingViewState.current = savedView;
+          pendingCodeFallback.current = undefined;
+        } else if (!hasLineTargetRef.current) {
+          pendingCodeFallback.current = docViewState.get({ m, pane, path }, 'code');
+        }
+      }
       const fileUri = monaco.Uri.from({ scheme: 'file', path, query: `m=${m}` });
       const uri = monaco.editor.getModel(fileUri) ? monaco.Uri.from({ scheme: 'file', path, query: `m=${m}&pane=${pane}` }) : fileUri;
       const kept = pendingKept.current;
@@ -1109,6 +1229,16 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         setDirty(model.getAlternativeVersionId() !== savedAt.current);
         if (isMarkdown) setContent(model.getValue());
       });
+      if (!isMarkdown) {
+        const persistCode = () => {
+          if (pendingViewState.current || pendingCodeFallback.current) return;
+          docViewState.set({ m, pane, path }, readLiveCodeState(editor), { tier1: false, tier2: true });
+        };
+        scrollSub = editor.onDidScrollChange?.((e) => {
+          if (e.scrollTopChanged || e.scrollLeftChanged) persistCode();
+        });
+        cursorSub = editor.onDidChangeCursorPosition?.(() => persistCode());
+      }
       setEditorTick((n) => n + 1);
       if (focusedRef.current && paneShownRef.current && canFocusEditor()) editor.focus();
     })();
@@ -1117,22 +1247,142 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isTextReady, showEditor, loadedKey, currentKey, m, pane, path]);
 
-  // Restore saved view state once the editor host is visible and laid out.
+  // Restore saved view state (Tier 1 EditorViewState or Tier 2 scroll/cursor)
+  // and Markdown source line anchor once the editor host is visible and laid out.
   useLayoutEffect(() => {
     if (!isTextReady || !showEditor || !paneShown || !ed.current) return;
     if (host.current && host.current.clientHeight > 0) ed.current.editor.layout?.();
     if (pendingViewState.current) {
       const state = pendingViewState.current;
       pendingViewState.current = undefined;
+      pendingCodeFallback.current = undefined;
       ed.current.editor.restoreViewState?.(state);
+    } else if (pendingCodeFallback.current) {
+      const saved = pendingCodeFallback.current;
+      pendingCodeFallback.current = undefined;
+      const editor = ed.current.editor;
+      const model = editor.getModel?.();
+      const maxLine = Math.max(1, model?.getLineCount?.() ?? 1);
+      if (saved.line !== undefined) {
+        const line = Math.min(Math.max(1, saved.line), maxLine);
+        const maxCol = Math.max(1, model?.getLineMaxColumn?.(line) ?? 1);
+        const col = Math.min(Math.max(1, saved.col ?? 1), maxCol);
+        editor.setPosition?.({ lineNumber: line, column: col });
+      }
+      if (saved.scrollTop > 0) editor.setScrollTop?.(saved.scrollTop);
+      if (saved.scrollLeft > 0) editor.setScrollLeft?.(saved.scrollLeft);
+    } else if (isMarkdown && pendingMdSyncRef.current?.source && (!place || revealed.current === place)) {
+      const req = pendingMdSyncRef.current;
+      req.source = false;
+      if (!req.preview) pendingMdSyncRef.current = undefined;
+      suppressSourceUntilRef.current = nowMs() + DEFAULT_SYNC_LOCK_MS;
+      if (mdSyncRef.current) {
+        mdSyncRef.current.syncSourceToLine(req.line);
+      } else if (req.line > 1) {
+        setEditorTopLine(ed.current.editor, req.line);
+      } else if (req.fallbackSourceScrollTop && req.fallbackSourceScrollTop > 0) {
+        ed.current.editor.setScrollTop?.(req.fallbackSourceScrollTop);
+      }
     }
   }, [isTextReady, showEditor, paneShown, editorTick, mdMode, m, pane, path]);
 
-  // Restore Markdown preview scroll position when switching to preview/split or returning.
+  // Restore Markdown preview scroll position / topLine anchor when switching
+  // modes (`source <-> preview <-> split`) or reopening a saved document.
   useLayoutEffect(() => {
     if (!showPreview || !paneShown || !previewRef.current) return;
-    previewRef.current.scrollTop = previewScrollTop.current;
-  }, [showPreview, paneShown, m, pane, path]);
+    const el = previewRef.current;
+    const apply = (): boolean => {
+      const req = pendingMdSyncRef.current;
+      if (!req?.preview) {
+        suppressPreviewUntilRef.current = nowMs() + DEFAULT_SYNC_LOCK_MS;
+        el.scrollTop = previewScrollTop.current;
+        return true;
+      }
+      if (el.querySelector('.markdown-plain')) return false;
+      const anchors = collectSyncAnchors(el);
+      const totalLines = totalSourceLines();
+      let targetTop: number;
+      if (el.scrollHeight > el.clientHeight && (anchors.length > 0 || req.line > 1)) {
+        targetTop = lineToPreviewScrollTop(req.line, anchors, totalLines, el.scrollHeight, el.clientHeight);
+      } else if (req.fallbackPreviewScrollTop !== undefined) {
+        targetTop = req.fallbackPreviewScrollTop;
+      } else {
+        targetTop = previewScrollTop.current;
+      }
+      suppressPreviewUntilRef.current = nowMs() + DEFAULT_SYNC_LOCK_MS;
+      el.scrollTop = targetTop;
+      previewScrollTop.current = el.scrollTop;
+      req.preview = false;
+      if (!req.source) pendingMdSyncRef.current = undefined;
+      return true;
+    };
+    if (apply() || typeof MutationObserver === 'undefined') return;
+    const obs = new MutationObserver(() => {
+      if (apply()) obs.disconnect();
+    });
+    obs.observe(el, { childList: true, subtree: true });
+    return () => obs.disconnect();
+  }, [showPreview, paneShown, mdMode, isTextReady, m, pane, path]);
+
+  // Bidirectional Markdown editor <-> preview scroll sync in split mode,
+  // plus source-mode topLine tracking for mode-switch and Tier 2 persistence.
+  useEffect(() => {
+    if (!isMarkdown || !isTextReady || !paneShown) return;
+    const editor = ed.current?.editor;
+    if (mdMode === 'split' && editor && previewRef.current) {
+      const previewEl = previewRef.current;
+      const sync = createMarkdownScrollSync(
+        {
+          getSourceTopLine: () => getEditorTopLine(editor),
+          setSourceTopLine: (line) => setEditorTopLine(editor, line),
+          getTotalLines: () => totalSourceLines(),
+          getPreviewMetrics: () => ({
+            scrollTop: previewEl.scrollTop,
+            scrollHeight: previewEl.scrollHeight,
+            clientHeight: previewEl.clientHeight,
+          }),
+          setPreviewScrollTop: (top) => {
+            previewEl.scrollTop = top;
+            previewScrollTop.current = previewEl.scrollTop;
+          },
+          getAnchors: () => collectSyncAnchors(previewEl),
+        },
+        {
+          onSync: (_driver, line) => {
+            mdTopLineRef.current = line;
+            persistMd('split', false);
+          },
+        },
+      );
+      mdSyncRef.current = sync;
+      const edSub = editor.onDidScrollChange?.((e) => {
+        if (!e.scrollTopChanged) return;
+        if (nowMs() < suppressSourceUntilRef.current) return;
+        sync.onSourceScroll();
+      });
+      const onPreviewScroll = () => {
+        previewScrollTop.current = previewEl.scrollTop;
+        if (nowMs() < suppressPreviewUntilRef.current) return;
+        sync.onPreviewScroll();
+      };
+      previewEl.addEventListener('scroll', onPreviewScroll, { passive: true });
+      return () => {
+        edSub?.dispose();
+        previewEl.removeEventListener('scroll', onPreviewScroll);
+        sync.dispose();
+        if (mdSyncRef.current === sync) mdSyncRef.current = undefined;
+      };
+    }
+    if (mdMode === 'source' && editor) {
+      const edSub = editor.onDidScrollChange?.((e) => {
+        if (!e.scrollTopChanged) return;
+        if (nowMs() < suppressSourceUntilRef.current) return;
+        mdTopLineRef.current = getEditorTopLine(editor);
+        persistMd('source', false);
+      });
+      return () => edSub?.dispose();
+    }
+  }, [isMarkdown, mdMode, isTextReady, paneShown, editorTick, m, pane, path, persistMd]);
 
   useEffect(() => {
     ed.current?.editor.updateOptions({ readOnly: locked, wordWrap: wordWrap ? 'on' : 'off' });
@@ -1283,10 +1533,31 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
       </button>
     ) : null;
 
-  const switchMdMode = useCallback((next: MarkdownMode) => {
-    if (ed.current) setContent(ed.current.editor.getValue());
-    setMdMode(next);
-  }, []);
+  const switchMdMode = useCallback(
+    (next: MarkdownMode) => {
+      const curMode = mdModeRef.current;
+      if (curMode !== next) {
+        if (curMode === 'preview' && previewRef.current) {
+          const el = previewRef.current;
+          if (el.scrollHeight > el.clientHeight) {
+            const anchors = collectSyncAnchors(el);
+            mdTopLineRef.current = previewScrollTopToLine(el.scrollTop, anchors, totalSourceLines(), el.scrollHeight, el.clientHeight);
+          }
+        } else if (ed.current) {
+          mdTopLineRef.current = getEditorTopLine(ed.current.editor);
+        }
+        pendingMdSyncRef.current = {
+          preview: next !== 'source',
+          source: next !== 'preview',
+          line: mdTopLineRef.current,
+        };
+        persistMd(next, false);
+      }
+      if (ed.current) setContent(ed.current.editor.getValue());
+      setMdMode(next);
+    },
+    [persistMd],
+  );
   /** PREVIEW_KEY: the preview, or back from it to the source as it was shown. */
   const togglePreview = useCallback(() => switchMdMode(mdModeRef.current === 'preview' ? editMode.current : 'preview'), [switchMdMode]);
   const togglePreviewRef = useRef(togglePreview);
@@ -1544,7 +1815,15 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
             className="files-md-preview"
             tabIndex={-1}
             onScroll={(e) => {
-              previewScrollTop.current = e.currentTarget.scrollTop;
+              const el = e.currentTarget;
+              previewScrollTop.current = el.scrollTop;
+              if (mdModeRef.current !== 'preview') return;
+              if (nowMs() < suppressPreviewUntilRef.current) return;
+              if (el.scrollHeight > el.clientHeight) {
+                const anchors = collectSyncAnchors(el);
+                mdTopLineRef.current = previewScrollTopToLine(el.scrollTop, anchors, totalSourceLines(), el.scrollHeight, el.clientHeight);
+              }
+              persistMd('preview', false);
             }}
             onContextMenu={(e) => {
               const sel = window.getSelection()?.toString() ?? '';

@@ -14,6 +14,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, conn
 import { MediaView, PreviewPane } from '../components/PreviewPane';
 import { isItem, useMenu } from '../contextMenu';
 import { activeFindTarget, resetFindTargets } from '../findTarget';
+import { docViewState, resetDocViewState } from '../lib/docViewState';
 import { useStore } from '../state/store';
 import type { MachineState, MachineStatus } from '../lib/machine';
 import { t } from '../i18n';
@@ -43,6 +44,7 @@ describe('PreviewPane binary transition', () => {
   };
 
   beforeEach(() => {
+    resetDocViewState();
     useStore.setState({ machines: { m: machine('m', 'ready') }, order: ['m'], viewOnly: false });
     host = document.createElement('div');
     document.body.append(host);
@@ -53,6 +55,7 @@ describe('PreviewPane binary transition', () => {
     await act(async () => root.unmount());
     host.remove();
     resetFindTargets();
+    resetDocViewState();
     useMenu.setState({ menu: undefined });
     vi.unstubAllGlobals();
   });
@@ -210,6 +213,47 @@ describe('PreviewPane binary transition', () => {
 
     await act(async () => target!.close?.());
     expect(host.querySelectorAll('mark.preview-find-mark')).toHaveLength(0);
+  });
+
+  it('persists and restores text and directory preview scroll across unmount/remount via DocumentViewStateStore', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('line\n'.repeat(200), { status: 200 })),
+    );
+    await act(async () => {
+      root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:s1', path: '/srv/long.txt' }));
+    });
+    await flush();
+
+    const body = host.querySelector<HTMLElement>('.preview-body')!;
+    Object.defineProperty(body, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(body, 'clientHeight', { value: 400, configurable: true });
+    body.scrollTop = 640;
+    await act(async () => void body.dispatchEvent(new Event('scroll')));
+
+    // Unmount flushes scroll state to Tier 2.
+    await act(async () => root.unmount());
+    expect(docViewState.getTier2('m', '/srv/long.txt', 'preview')).toEqual({
+      kind: 'preview',
+      scrollTop: 640,
+      ratio: 0.4,
+    });
+
+    // Reopen in a brand-new preview pane: restores saved scrollTop automatically!
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(proto, 'clientHeight', { value: 400, configurable: true });
+    try {
+      root = createRoot(host);
+      await act(async () => {
+        root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:s2', path: '/srv/long.txt' }));
+      });
+      await flush();
+      expect(host.querySelector<HTMLElement>('.preview-body')?.scrollTop).toBe(640);
+    } finally {
+      delete (proto as { scrollHeight?: number }).scrollHeight;
+      delete (proto as { clientHeight?: number }).clientHeight;
+    }
   });
 });
 

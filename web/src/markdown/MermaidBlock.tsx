@@ -25,9 +25,13 @@ export interface MermaidBlockProps {
   /** No error note: an open fence whose text may still be cut short. */
   quiet: boolean;
   copyable: boolean;
+  /** 1-based starting source line for scroll sync (parser-derived). */
+  srcLine?: number;
+  /** 1-based ending source line for scroll sync (parser-derived). */
+  srcLineEnd?: number;
 }
 
-export const MermaidBlock = memo(function MermaidBlock({ text, info, pending, quiet, copyable }: MermaidBlockProps) {
+export const MermaidBlock = memo(function MermaidBlock({ text, info, pending, quiet, copyable, srcLine, srcLineEnd }: MermaidBlockProps) {
   const theme = useDiagramTheme();
   const tooLarge = text.length > MERMAID_MAX_SOURCE;
   const idle = pending || tooLarge;
@@ -77,7 +81,7 @@ export const MermaidBlock = memo(function MermaidBlock({ text, info, pending, qu
     </button>
   );
   return (
-    <CodeFrame text={text} info={info} copyable={copyable} tools={toggle} className="md-mermaid">
+    <CodeFrame text={text} info={info} copyable={copyable} tools={toggle} className="md-mermaid" srcLine={srcLine} srcLineEnd={srcLineEnd}>
       {diagram ? (
         <div className="md-mermaid-figure">
           <img

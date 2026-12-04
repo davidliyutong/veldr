@@ -30,6 +30,8 @@ import { highlightDomMatches } from './domFind';
 import { FileBack, useFollowFile } from './PluginPane';
 import { PdfView, type PdfViewProps } from './PdfView';
 import { useMedia } from '../lib/mediaCache';
+import { docViewState } from '../lib/docViewState';
+import { applyElementScroll, readElementScroll } from '../lib/viewScroll';
 import { PathBar } from './PathBar';
 import { FileIcon } from '../fileIcons';
 import { join, normalizeDir } from '../lib/paths';
@@ -63,6 +65,7 @@ export const isMediaPath = (path: string) => mediaExt.test(path);
 export function MediaView({
   m,
   path,
+  pane,
   shown = true,
   src,
   reload = 0,
@@ -70,10 +73,11 @@ export function MediaView({
 }: {
   m: string;
   path: string;
+  pane?: string;
   shown?: boolean;
   src?: string;
   reload?: number;
-  pdf?: Pick<PdfViewProps, 'scroll'>;
+  pdf?: Pick<PdfViewProps, 'scroll' | 'storageKey'>;
 }) {
   const [videoError, setVideoError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -86,6 +90,12 @@ export function MediaView({
   const reloaded = useRef(reload);
   const media = useMedia(m, path, { shown, reload: reloadKey + reload - reloaded.current, follow: src ? undefined : follow, src });
   const streamed = videoExt.test(path) || audioExt.test(path);
+  // Persist PDF reading progress unless this is an ephemeral git-diff `src`
+  // override or a ScrollLink-coordinated side-by-side diff (unless explicitly keyed).
+  const pdfStorageKey = useMemo(
+    () => pdf?.storageKey ?? (src || pdf?.scroll ? undefined : { m, pane, path }),
+    [pdf?.storageKey, pdf?.scroll, src, m, pane, path],
+  );
   useEffect(() => setVideoError(false), [path, reloadKey]);
   useEffect(() => {
     const prev = prevMachine.current;
@@ -153,6 +163,7 @@ export function MediaView({
             version={media.version}
             title={path}
             {...pdf}
+            storageKey={pdfStorageKey}
           />
         ))}
     </>
@@ -208,8 +219,11 @@ export function PreviewPane({
   // Whether a Markdown file shows rendered (per pane, not kept).
   const [rendered, setRendered] = useState(true);
   const containerRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const mdRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLPreElement>(null);
+  const scrollRestoredRef = useRef('');
+  const prevRenderedRef = useRef(rendered);
   // In-pane find state for text and Markdown previews.
   const [finding, setFinding] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -237,6 +251,66 @@ export function PreviewPane({
   const isMarkdown = isMarkdownPath(path);
   const base = useMemo(() => ({ m, dir: dirname(path) }), [m, path]);
   const canFindText = text !== undefined;
+  const hasScrollableContent = !isMedia && (text !== undefined || dirEntries !== undefined);
+  const hasScrollableContentRef = useRef(hasScrollableContent);
+  hasScrollableContentRef.current = hasScrollableContent;
+
+  const onBodyScroll = useCallback(() => {
+    const el = bodyRef.current;
+    if (!el || isMedia || !hasScrollableContent) return;
+    const docKey = `${m}\0${pane}\0${path}`;
+    if (scrollRestoredRef.current !== docKey) return;
+    const snap = readElementScroll(el);
+    docViewState.set({ m, pane, path }, { kind: 'preview', scrollTop: snap.scrollTop, scrollLeft: snap.scrollLeft, ratio: snap.ratio });
+  }, [m, pane, path, isMedia, hasScrollableContent]);
+
+  // Flush preview scroll position when switching paths or unmounting.
+  useEffect(() => {
+    const docKey = `${m}\0${pane}\0${path}`;
+    return () => {
+      const el = bodyRef.current;
+      if (!isMedia && el && hasScrollableContentRef.current && scrollRestoredRef.current === docKey) {
+        const snap = readElementScroll(el);
+        docViewState.set(
+          { m, pane, path },
+          { kind: 'preview', scrollTop: snap.scrollTop, scrollLeft: snap.scrollLeft, ratio: snap.ratio },
+          { flush: true },
+        );
+      }
+    };
+  }, [m, pane, path, isMedia]);
+
+  // Restore saved scroll position once non-media preview content mounts (and
+  // keep proportional scroll when toggling rendered Markdown <-> raw source).
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (isMedia || !shown || !hasScrollableContent || !el) return;
+    const docKey = `${m}\0${pane}\0${path}`;
+    const toggledRendered = prevRenderedRef.current !== rendered;
+    prevRenderedRef.current = rendered;
+    if (scrollRestoredRef.current === docKey && !toggledRendered) return;
+    const saved = docViewState.get({ m, pane, path }, 'preview');
+    scrollRestoredRef.current = docKey;
+    if (!saved) {
+      if (!toggledRendered) {
+        el.scrollTop = 0;
+        el.scrollLeft = 0;
+      }
+      return;
+    }
+    const apply = () => applyElementScroll(el, saved, { preferRatio: toggledRendered });
+    apply();
+    if (isMarkdown && rendered && el.querySelector('.markdown-plain') && typeof MutationObserver !== 'undefined') {
+      const obs = new MutationObserver(() => {
+        if (!el.querySelector('.markdown-plain')) {
+          obs.disconnect();
+          apply();
+        }
+      });
+      obs.observe(el, { childList: true, subtree: true });
+      return () => obs.disconnect();
+    }
+  }, [m, pane, path, isMedia, shown, hasScrollableContent, isMarkdown, rendered]);
   const showRenderedMd = isMarkdown && rendered && canFindText;
   const compiledFind = useMemo(
     () => (finding && findQuery ? compileFindQuery(findQuery, { caseSensitive, wholeWord, regex }) : {}),
@@ -539,9 +613,9 @@ export function PreviewPane({
           onClose={closeFind}
         />
       )}
-      <div className="preview-body" {...selectScope} onContextMenu={onBodyContextMenu}>
+      <div className="preview-body" ref={bodyRef} {...selectScope} onScroll={onBodyScroll} onContextMenu={onBodyContextMenu}>
         {error && <div className="error pad">{error}</div>}
-        {isMedia && <MediaView m={m} path={path} shown={shown} />}
+        {isMedia && <MediaView m={m} path={path} pane={pane} shown={shown} />}
         {text !== undefined &&
           (isMarkdown && rendered ? (
             <div className="markdown-preview" ref={mdRef} key={`${path}:md:${text.length}`}>

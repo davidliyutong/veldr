@@ -166,6 +166,18 @@ export function parseFrontmatter(text: string): { entries: Array<[string, string
   return { entries, body: text.slice(m[0].length) };
 }
 
+/** Number of source lines consumed by a stripped YAML frontmatter prefix so
+ * parsed body line numbers map back to exact 1-based lines in the original text. */
+export function frontmatterLineOffset(text: string, body: string): number {
+  const prefixLen = text.length - body.length;
+  if (prefixLen <= 0) return 0;
+  let lines = 0;
+  for (let i = 0; i < prefixLen; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
+}
+
 type AlertKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
 const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*(?:\r?\n|$))?/i;
 const ALERT_META: Record<AlertKind, { icon: typeof Info; label: MessageKey }> = {
@@ -224,7 +236,17 @@ function storeMathHtml(tex: string, display: boolean, html: string) {
   mathHtmlCache.set(key, html);
 }
 
-const MathView = memo(function MathView({ tex, display }: { tex: string; display: boolean }) {
+const MathView = memo(function MathView({
+  tex,
+  display,
+  srcLine,
+  srcLineEnd,
+}: {
+  tex: string;
+  display: boolean;
+  srcLine?: number;
+  srcLineEnd?: number;
+}) {
   const syncHtml = cachedMathHtml(tex, display);
   const [asyncResult, setAsyncResult] = useState<{ tex: string; display: boolean; html: string } | null>(null);
   useEffect(() => {
@@ -245,9 +267,10 @@ const MathView = memo(function MathView({ tex, display }: { tex: string; display
   const Tag = display ? 'div' : 'span';
   const cls = display ? 'md-math md-math-display' : 'md-math';
   // KaTeX's own markup, made with trust off (terminal/mathRender.ts).
-  if (html !== null) return <Tag className={cls} dangerouslySetInnerHTML={{ __html: html }} />;
+  if (html !== null)
+    return <Tag className={cls} data-src-line={srcLine} data-src-line-end={srcLineEnd} dangerouslySetInnerHTML={{ __html: html }} />;
   return (
-    <Tag className={`${cls} md-math-source`}>
+    <Tag className={`${cls} md-math-source`} data-src-line={srcLine} data-src-line-end={srcLineEnd}>
       <code>{tex}</code>
     </Tag>
   );
@@ -473,14 +496,24 @@ function makeProse<T extends ProseTag>(Tag: T) {
   };
 }
 
+function readSrcLines(rest: Record<string, unknown>): { srcLine?: number; srcLineEnd?: number } {
+  const rawStart = rest['data-src-line'];
+  const rawEnd = rest['data-src-line-end'];
+  const srcLine = typeof rawStart === 'number' && Number.isInteger(rawStart) && rawStart >= 1 ? rawStart : undefined;
+  const srcLineEnd =
+    srcLine !== undefined && typeof rawEnd === 'number' && Number.isInteger(rawEnd) && rawEnd >= srcLine ? rawEnd : undefined;
+  return { srcLine, srcLineEnd };
+}
+
 function MdBlockquote({ node: _node, children, ...rest }: ComponentProps<'blockquote'> & { node?: unknown }) {
   const alert = extractAlert(children);
   const linked = useProseChildren(alert ? null : children);
   if (alert) {
     const meta = ALERT_META[alert.kind];
     const Icon = meta.icon;
+    const { srcLine, srcLineEnd } = readSrcLines(rest as Record<string, unknown>);
     return (
-      <div className={`md-alert md-alert-${alert.kind}`} role="note">
+      <div className={`md-alert md-alert-${alert.kind}`} role="note" data-src-line={srcLine} data-src-line-end={srcLineEnd}>
         <div className="md-alert-title">
           <Icon className="md-alert-icon" aria-hidden="true" />
           <span>{t(meta.label)}</span>
@@ -613,13 +646,14 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
   return <span>{alt}</span>;
 }
 
-function MdPre({ node, children }: ComponentProps<'pre'> & { node?: unknown }) {
+function MdPre({ node, children, ...rest }: ComponentProps<'pre'> & { node?: unknown }) {
   const { codeCopy, source, live } = useContext(MarkdownContext);
+  const { srcLine, srcLineEnd } = readSrcLines(rest as Record<string, unknown>);
   const child = (Array.isArray(children) ? children[0] : children) as
     ReactElement<{ className?: string; children?: ReactNode }> | undefined;
   const cls = isValidElement(child) ? (child.props.className ?? '') : '';
   const text = textOf(isValidElement(child) ? child.props.children : children).replace(/\n$/, '');
-  if (/\blanguage-math\b/.test(cls)) return <MathView tex={text} display />;
+  if (/\blanguage-math\b/.test(cls)) return <MathView tex={text} display srcLine={srcLine} srcLineEnd={srcLineEnd} />;
   const info = /\blanguage-(\S+)/.exec(cls)?.[1] ?? '';
   if (MERMAID_INFO.test(info)) {
     // A fence still open may be cut short: drawn only once the text is whole
@@ -627,12 +661,20 @@ function MdPre({ node, children }: ComponentProps<'pre'> & { node?: unknown }) {
     const segment = sourceOf(source, node);
     const open = segment !== undefined && isOpenFence(segment);
     return (
-      <Suspense fallback={<CodeBlock text={text} info={info} copyable={codeCopy} />}>
-        <MermaidBlock text={text} info={info} pending={open && live} quiet={open} copyable={codeCopy} />
+      <Suspense fallback={<CodeBlock text={text} info={info} copyable={codeCopy} srcLine={srcLine} srcLineEnd={srcLineEnd} />}>
+        <MermaidBlock
+          text={text}
+          info={info}
+          pending={open && live}
+          quiet={open}
+          copyable={codeCopy}
+          srcLine={srcLine}
+          srcLineEnd={srcLineEnd}
+        />
       </Suspense>
     );
   }
-  return <CodeBlock text={text} info={info} copyable={codeCopy} />;
+  return <CodeBlock text={text} info={info} copyable={codeCopy} srcLine={srcLine} srcLineEnd={srcLineEnd} />;
 }
 
 /** The longest run of inline code without a place to break it. */
@@ -767,6 +809,10 @@ export interface MarkdownBodyProps {
   mathDelimiters?: boolean;
   hardBreaks?: boolean;
   codeCopy?: boolean;
+  /** Whether parser-derived `data-src-line` / `data-src-line-end` block
+   * attributes are attached for editor ↔ preview scroll sync. Defaults to
+   * `true` for 'document' and `false` for 'compact'. */
+  sourceLines?: boolean;
   live?: boolean;
 }
 
@@ -785,11 +831,51 @@ export function sameMarkdownBodyProps(a: MarkdownBodyProps, b: MarkdownBodyProps
     a.mathDelimiters === b.mathDelimiters &&
     a.hardBreaks === b.hardBreaks &&
     a.codeCopy === b.codeCopy &&
+    a.sourceLines === b.sourceLines &&
     a.live === b.live
   );
 }
 
-type HastNode = { type: string; tagName?: string; properties?: Record<string, unknown>; children?: HastNode[] };
+type HastNode = {
+  type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  children?: HastNode[];
+  position?: { start?: { line?: number }; end?: { line?: number } };
+};
+
+/** Block-level Markdown tags eligible for parser-generated source line anchors.
+ * Raw HTML `<div>` elements are intentionally excluded; alert callouts, display
+ * math, code blocks and Mermaid frames inherit positions from their Markdown
+ * `blockquote` and `pre` HAST ancestors. */
+const SOURCE_LINE_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'pre', 'blockquote', 'ul', 'ol', 'li', 'table', 'tr', 'hr']);
+
+/** Post-sanitization rehype plugin attaching parser-derived `data-src-line` and
+ * `data-src-line-end` integer attributes (adjusted by `lineOffset` for stripped
+ * YAML frontmatter). Runs strictly AFTER `rehype-sanitize`, so raw HTML
+ * attributes from untrusted Markdown are stripped first and never trusted. */
+export function rehypeAttachSourceLines(lineOffset = 0) {
+  const offset = Number.isInteger(lineOffset) && lineOffset > 0 ? lineOffset : 0;
+  return () => (tree: unknown) => {
+    const walk = (node: HastNode): void => {
+      if (node.type === 'element' && node.tagName && SOURCE_LINE_TAGS.has(node.tagName)) {
+        const start = node.position?.start?.line;
+        const end = node.position?.end?.line;
+        if (typeof start === 'number' && Number.isInteger(start) && start >= 1) {
+          node.properties = node.properties ?? {};
+          node.properties['data-src-line'] = start + offset;
+          if (typeof end === 'number' && Number.isInteger(end) && end >= start) {
+            node.properties['data-src-line-end'] = end + offset;
+          }
+        }
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) walk(child);
+      }
+    };
+    if (tree && typeof tree === 'object') walk(tree as HastNode);
+  };
+}
 
 /** Pre-sanitization rehype pass that normalizes safe `file:///…` and bare
  * `<file>.<ext>:<loc>` anchor hrefs into scheme-less paths so `rehype-sanitize`
@@ -826,9 +912,23 @@ export function markdownBody(
       ? [...rehypePlugins.slice(0, -1), rehypeNormalizeFileAnchors, rehypePlugins[rehypePlugins.length - 1]]
       : rehypePlugins;
   const parseCache = new Map<string, ReactNode>();
+  const sourceLinePluginCache = new Map<number, NonNullable<Options['rehypePlugins']>>();
+  const rehypePluginsFor = (useSourceLines: boolean, lineOffset: number): NonNullable<Options['rehypePlugins']> => {
+    if (!useSourceLines) return effectiveRehypePlugins;
+    let cached = sourceLinePluginCache.get(lineOffset);
+    if (!cached) {
+      cached = [...effectiveRehypePlugins, rehypeAttachSourceLines(lineOffset)];
+      if (sourceLinePluginCache.size >= 64) {
+        const oldest = sourceLinePluginCache.keys().next().value;
+        if (oldest !== undefined) sourceLinePluginCache.delete(oldest);
+      }
+      sourceLinePluginCache.set(lineOffset, cached);
+    }
+    return cached;
+  };
 
-  function renderCached(body: string, useHardBreaks: boolean): ReactNode {
-    const key = `${useHardBreaks ? '1' : '0'}\0${body}`;
+  function renderCached(body: string, useHardBreaks: boolean, useSourceLines: boolean, lineOffset: number): ReactNode {
+    const key = `${useHardBreaks ? '1' : '0'}\0${useSourceLines ? lineOffset : -1}\0${body}`;
     const hit = parseCache.get(key);
     if (hit !== undefined) {
       parseCache.delete(key);
@@ -837,7 +937,7 @@ export function markdownBody(
     }
     const element = Renderer({
       remarkPlugins: useHardBreaks ? hardBreakPlugins : remarkPlugins,
-      rehypePlugins: effectiveRehypePlugins,
+      rehypePlugins: rehypePluginsFor(useSourceLines, lineOffset),
       remarkRehypeOptions: REMARK_REHYPE_OPTIONS,
       components: COMPONENTS,
       urlTransform,
@@ -865,12 +965,15 @@ export function markdownBody(
     mathDelimiters,
     hardBreaks,
     codeCopy = true,
+    sourceLines,
     live = false,
   }: MarkdownBodyProps) {
     const showFrontmatter = frontmatter ?? variant !== 'compact';
     const useMathDelimiters = mathDelimiters ?? variant === 'compact';
     const useHardBreaks = hardBreaks ?? variant === 'compact';
+    const useSourceLines = sourceLines ?? variant !== 'compact';
     const fm = useMemo(() => (showFrontmatter ? parseFrontmatter(text) : undefined), [text, showFrontmatter]);
+    const lineOffset = useMemo(() => (fm ? frontmatterLineOffset(text, fm.body) : 0), [fm, text]);
     const body = useMemo(() => {
       const raw = fm ? fm.body : text;
       return useMathDelimiters ? displayMath(raw) : raw;
@@ -881,11 +984,18 @@ export function markdownBody(
       () => ({ base, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, source: body, live }),
       [base?.m, base?.dir, base?.home, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, body, live],
     );
-    const rendered = useMemo(() => renderCached(body, useHardBreaks), [body, useHardBreaks]);
+    const rendered = useMemo(
+      () => renderCached(body, useHardBreaks, useSourceLines, lineOffset),
+      [body, useHardBreaks, useSourceLines, lineOffset],
+    );
     return (
       <MarkdownContext.Provider value={ctx}>
         {fm && (
-          <dl className="md-frontmatter">
+          <dl
+            className="md-frontmatter"
+            data-src-line={useSourceLines ? 1 : undefined}
+            data-src-line-end={useSourceLines ? Math.max(1, lineOffset) : undefined}
+          >
             {fm.entries.map(([k, v], i) => (
               <div key={`${k}:${i}`} className="md-frontmatter-row">
                 <dt>{k}</dt>

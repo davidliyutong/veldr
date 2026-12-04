@@ -152,6 +152,54 @@ const editor = {
   restoreViewState(s: unknown) {
     this.restoredStates.push(s);
   },
+  scrollTop: 0,
+  scrollLeft: 0,
+  lineHeight: 20,
+  cursorPos: { lineNumber: 1, column: 1 },
+  scrollListeners: [] as Array<(e: { scrollTopChanged: boolean; scrollLeftChanged: boolean }) => void>,
+  cursorListeners: [] as Array<() => void>,
+  getScrollTop() {
+    return this.scrollTop;
+  },
+  getScrollLeft() {
+    return this.scrollLeft;
+  },
+  setScrollTop(top: number) {
+    const changed = this.scrollTop !== top;
+    this.scrollTop = top;
+    if (changed) this.scrollListeners.forEach((l) => l({ scrollTopChanged: true, scrollLeftChanged: false }));
+  },
+  setScrollLeft(left: number) {
+    const changed = this.scrollLeft !== left;
+    this.scrollLeft = left;
+    if (changed) this.scrollListeners.forEach((l) => l({ scrollTopChanged: false, scrollLeftChanged: true }));
+  },
+  getTopForLineNumber(lineNumber: number) {
+    return Math.max(0, (lineNumber - 1) * this.lineHeight);
+  },
+  getVisibleRanges() {
+    const startLineNumber = Math.max(1, Math.floor(this.scrollTop / this.lineHeight) + 1);
+    return [{ startLineNumber }];
+  },
+  getPosition() {
+    return this.cursorPos;
+  },
+  onDidScrollChange(l: (e: { scrollTopChanged: boolean; scrollLeftChanged: boolean }) => void) {
+    this.scrollListeners.push(l);
+    return {
+      dispose: () => {
+        this.scrollListeners = this.scrollListeners.filter((x) => x !== l);
+      },
+    };
+  },
+  onDidChangeCursorPosition(l: () => void) {
+    this.cursorListeners.push(l);
+    return {
+      dispose: () => {
+        this.cursorListeners = this.cursorListeners.filter((x) => x !== l);
+      },
+    };
+  },
   onDidChangeModelContent(l: () => void) {
     this.model?.onDidChangeContent(l);
     return { dispose() {} };
@@ -220,6 +268,7 @@ import { keyLabel } from '../keys';
 import {
   CHECK_MS,
   EditorPane,
+  MAX_SIZE,
   PREVIEW_KEY,
   isPreviewChord,
   eolOf,
@@ -229,6 +278,7 @@ import {
   resetViewStates,
   versionOf,
 } from '../plugins/files/EditorPane';
+import { docViewState } from '../lib/docViewState';
 import { dropEdit } from '../unsaved';
 import { useDownloads } from '../download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
@@ -352,6 +402,12 @@ describe('EditorPane', () => {
     editor.selections = [];
     editor.revealed = [];
     editor.revealedRanges = [];
+    editor.scrollTop = 0;
+    editor.scrollLeft = 0;
+    editor.lineHeight = 20;
+    editor.cursorPos = { lineNumber: 1, column: 1 };
+    editor.scrollListeners = [];
+    editor.cursorListeners = [];
     editor._decorationSets.clear();
     useTerms.setState({ machines: {} });
     resetViewStates();
@@ -586,7 +642,8 @@ describe('EditorPane', () => {
     expect((await loadText('m', '/a.bin')).kind).toBe('binary');
     file = { text: new Uint8Array([0xff, 0xfe, 0x41]), size: 3, mtime: 1 };
     expect((await loadText('m', '/a.txt')).kind).toBe('notUtf8');
-    file = { text: 'x', size: 9 << 20, mtime: 1 };
+    file = { text: 'x', size: MAX_SIZE + 1, mtime: 1 };
+    expect(MAX_SIZE).toBe(32 << 20);
     expect((await loadText('m', '/big.log')).kind).toBe('tooLarge');
     file = { text: new Uint8Array([0, 0]), size: 2, mtime: 1 };
     await render('/home/u/a.bin');
@@ -634,13 +691,13 @@ describe('EditorPane', () => {
     });
 
     it('reads only the header of a database too large to edit', async () => {
-      file = { text: database(), size: 9 << 20, mtime: 1 };
+      file = { text: database(), size: MAX_SIZE + 1, mtime: 1 };
       expect(await loadText('m', '/home/u/big.sqlite')).toEqual({ kind: 'tooLarge', sqlite: true });
       expect(fileRequests.map((r) => [r.maxSize, r.range])).toEqual([
-        [String(8 << 20), null],
+        [String(MAX_SIZE), null],
         [null, `bytes=0-${header.length - 1}`],
       ]);
-      file = { text: 'x', size: 9 << 20, mtime: 1 };
+      file = { text: 'x', size: MAX_SIZE + 1, mtime: 1 };
       expect(await loadText('m', '/home/u/big.db')).toEqual({ kind: 'tooLarge', sqlite: false });
     });
 
@@ -1279,6 +1336,168 @@ describe('EditorPane', () => {
         vi.useRealTimers();
       }
     });
+
+    it('synchronizes scroll bidirectionally in Split mode and preserves topLine anchor across mode switches', async () => {
+      const mdLines = [
+        '# Section 1', // 1
+        '', // 2
+        'Intro paragraph.', // 3
+        '', // 4
+        '## Section 2', // 5
+        '', // 6
+        'Middle paragraph.', // 7
+        '', // 8
+        '## Section 3', // 9
+        '', // 10
+        'Closing paragraph.', // 11
+      ];
+      const md = mdLines.join('\n');
+      file = { text: md, size: md.length, mtime: 7000 };
+
+      let nowMs = 5000;
+      const perfNow = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      const rafCallbacks: Array<() => void> = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafCallbacks.push(() => cb(nowMs));
+        return rafCallbacks.length;
+      });
+      const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      const stubPreviewGeometry = (el: HTMLElement) => {
+        Object.defineProperty(el, 'scrollHeight', { value: 1400, configurable: true });
+        Object.defineProperty(el, 'clientHeight', { value: 400, configurable: true });
+        el.getBoundingClientRect = () =>
+          ({ top: 0, bottom: 400, height: 400, width: 600, left: 0, right: 600, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+        for (const block of el.querySelectorAll<HTMLElement>('[data-src-line]')) {
+          const line = Number(block.getAttribute('data-src-line'));
+          const contentTop = (line - 1) * 100; // 100px per source line
+          block.getBoundingClientRect = () =>
+            ({
+              top: contentTop - el.scrollTop,
+              bottom: contentTop + 40 - el.scrollTop,
+              height: 40,
+              width: 600,
+              left: 0,
+              right: 600,
+              x: 0,
+              y: contentTop - el.scrollTop,
+              toJSON: () => ({}),
+            }) as DOMRect;
+        }
+      };
+
+      try {
+        await render('/home/u/sync.md');
+        await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Section 1'), { timeout: 5000 });
+
+        // Switch to Split mode and measure preview geometry.
+        await act(async () => button(t('files.markdown.split'))!.click());
+        await flush();
+        await flush();
+        const previewEl = host.querySelector<HTMLElement>('.files-md-preview')!;
+        stubPreviewGeometry(previewEl);
+
+        // Advance past initial mode-switch suppression lock window (120ms).
+        nowMs += 200;
+
+        // 1. Source -> Preview sync: scroll Monaco to line 5 (scrollTop = 4 * 20 = 80).
+        await act(async () => editor.setScrollTop(80));
+        expect(rafCallbacks.length).toBeGreaterThanOrEqual(1);
+        await act(async () => {
+          const pending = rafCallbacks.splice(0);
+          pending.forEach((fn) => fn());
+        });
+        expect(previewEl.scrollTop).toBeCloseTo(400, 1);
+
+        // 2. Echo suppression: preview scroll event fired immediately after does NOT bounce back to Monaco.
+        await act(async () => void previewEl.dispatchEvent(new Event('scroll')));
+        expect(rafCallbacks).toHaveLength(0);
+        expect(editor.scrollTop).toBe(80);
+
+        // 3. After 120ms lock expires, Preview -> Source sync drives Monaco smoothly to line 9 (top = 800 -> editor scrollTop = 160).
+        nowMs += 200;
+        previewEl.scrollTop = 800;
+        await act(async () => void previewEl.dispatchEvent(new Event('scroll')));
+        expect(rafCallbacks.length).toBeGreaterThanOrEqual(1);
+        await act(async () => {
+          const pending = rafCallbacks.splice(0);
+          pending.forEach((fn) => fn());
+        });
+        expect(editor.scrollTop).toBeCloseTo(160, 1);
+
+        // 4. Mode switch Split -> Preview -> Source preserves topLine anchor (line 9).
+        nowMs += 200;
+        await act(async () => button(t('files.markdown.preview'))!.click());
+        await flush();
+        const previewOnly = host.querySelector<HTMLElement>('.files-md-preview')!;
+        stubPreviewGeometry(previewOnly);
+        // Simulate scrolling in Preview-only mode to line 5 (scrollTop = 400).
+        nowMs += 200;
+        previewOnly.scrollTop = 400;
+        await act(async () => void previewOnly.dispatchEvent(new Event('scroll')));
+
+        // Switch Preview -> Source: Monaco aligns immediately to line 5 (scrollTop = 80).
+        await act(async () => button(t('files.markdown.source'))!.click());
+        await flush();
+        expect(editor.scrollTop).toBeCloseTo(80, 1);
+
+        // Unmount flushes Markdown state to Tier 2 so reopening in a new pane restores mode & topLine.
+        await act(async () => root.unmount());
+        expect(docViewState.getTier2('m', '/home/u/sync.md', 'markdown')).toMatchObject({
+          mode: 'source',
+          topLine: 5,
+        });
+      } finally {
+        perfNow.mockRestore();
+        rafSpy.mockRestore();
+        cancelRafSpy.mockRestore();
+      }
+    });
+
+    it('restores code scroll and cursor from Tier 2 after pane close and reopen in a new pane', async () => {
+      const lines = Array.from({ length: 40 }, (_, i) => `const line_${i + 1} = ${i + 1};`).join('\n');
+      file = { text: lines, size: lines.length, mtime: 7000 };
+      await render('/home/u/tier2.ts');
+
+      // Simulate scrolling and moving cursor in pane v1, then closing pane v1.
+      editor.savedState = {
+        cursorState: [{ inSelectionMode: false, selectionStart: { lineNumber: 22, column: 6 }, position: { lineNumber: 22, column: 6 } }],
+        viewState: { scrollTop: 420, scrollLeft: 18 },
+        contributionsState: {},
+      };
+      await act(async () => root.unmount());
+      expect(docViewState.getTier2('m', '/home/u/tier2.ts', 'code')).toEqual({
+        kind: 'code',
+        scrollTop: 420,
+        scrollLeft: 18,
+        line: 22,
+        col: 6,
+      });
+
+      // Reopen the same file in a DIFFERENT pane id (`view:v2`): Tier 1 misses, Tier 2 restores scroll & cursor!
+      editor.savedState = undefined;
+      editor.restoredStates = [];
+      editor.positions = [];
+      editor.scrollTop = 0;
+      editor.scrollLeft = 0;
+      root = createRoot(host);
+      await act(async () =>
+        root.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:v2',
+            view: { id: 'v2', plugin: 'files', kind: 'editor', path: '/home/u/tier2.ts' },
+            focused: true,
+          }),
+        ),
+      );
+      await flush();
+      await flush();
+
+      expect(editor.scrollTop).toBe(420);
+      expect(editor.scrollLeft).toBe(18);
+      expect(editor.positions).toEqual([{ lineNumber: 22, column: 6 }]);
+    });
   });
 
   describe('remote file performance & tab-switch caching', () => {
@@ -1313,7 +1532,7 @@ describe('EditorPane', () => {
       // Single GET with max_size — zero HEAD round-trips!
       expect(fileRequests).toHaveLength(1);
       expect(fileRequests[0].method).toBe('GET');
-      expect(fileRequests[0].maxSize).toBe(String(8 << 20));
+      expect(fileRequests[0].maxSize).toBe(String(MAX_SIZE));
       expect(editor.model?.getValue()).toBe('cached content');
 
       // Switch away (unmount) and return (remount): NO "Loading…" and NO extra /file fetch!

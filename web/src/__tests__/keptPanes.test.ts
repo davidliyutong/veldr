@@ -20,6 +20,7 @@ import {
   type KeptPane,
 } from '../keptPanes';
 import type * as L from '../term/layout';
+import { avExt, mediaExt, staticMediaExt } from '../terminal/links';
 
 const KEEP_HIDDEN = 6;
 const keepPanes = (shown: KeptPane[], open: (k: KeptPane) => boolean, limit = KEEP_HIDDEN) => keep(shown, limit, open);
@@ -84,16 +85,51 @@ describe('kept file panes', () => {
     expect(kept).toHaveLength(MAX_KEPT_FILE_PANES);
   });
 
-  it('excludes media panes from hidden keeping so audio/video never plays in background tabs', () => {
+  it('keeps static documents, PDFs, images, and git diff panes while excluding audio/video streams', () => {
+    // Text, code, Markdown, static images and PDFs stay mounted hidden across tab switches.
     expect(isKeepableFileLeaf(editorLeaf('a', '/src/app.ts'))).toBe(true);
     expect(isKeepableFileLeaf(editorLeaf('b', '/docs/README.md'))).toBe(true);
+    expect(isKeepableFileLeaf(editorLeaf('i1', '/assets/logo.png'))).toBe(true);
+    expect(isKeepableFileLeaf(editorLeaf('i2', '/docs/paper.pdf'))).toBe(true);
     expect(isKeepableFileLeaf({ preview: { id: 'p1', path: '/notes.txt' } })).toBe(true);
-    expect(isKeepableFileLeaf(editorLeaf('m1', '/sound.mp3'))).toBe(false);
-    expect(isKeepableFileLeaf(editorLeaf('m2', '/clip.mp4'))).toBe(false);
-    expect(isKeepableFileLeaf({ preview: { id: 'p2', path: '/clip.webm' } })).toBe(false);
-    expect(isKeepableFileLeaf({ preview: { id: 'p3', path: '/song.wav' } })).toBe(false);
-    expect(isKeepableFileLeaf({ preview: { id: 'p4', path: '/photo.png' } })).toBe(false);
-    expect(isKeepableFileLeaf({ preview: { id: 'p5', path: '/doc.pdf' } })).toBe(false);
+    expect(isKeepableFileLeaf({ preview: { id: 'p4', path: '/photo.png' } })).toBe(true);
+    expect(isKeepableFileLeaf({ preview: { id: 'p5', path: '/doc.pdf' } })).toBe(true);
+    expect(isKeepableFileLeaf({ preview: { id: 'p6', path: '/diagram.SVG' } })).toBe(true);
+    expect(
+      isKeepableFileLeaf({ view: { id: 'd1', plugin: 'git', kind: 'diff', repo: '/repo', path: 'src/app.ts', mode: 'worktree' } }),
+    ).toBe(true);
+
+    // Dynamic audio/video media panes are excluded so hidden tabs never keep media playing or streams open.
+    for (const avPath of [
+      '/clip.mp4',
+      '/clip.webm',
+      '/clip.mov',
+      '/clip.m4v',
+      '/clip.mkv',
+      '/clip.ogv',
+      '/sound.mp3',
+      '/song.wav',
+      '/voice.ogg',
+      '/track.flac',
+      '/memo.m4a',
+      '/beep.aac',
+      '/call.opus',
+    ]) {
+      expect(avExt.test(avPath), avPath).toBe(true);
+      expect(mediaExt.test(avPath), avPath).toBe(true);
+      expect(staticMediaExt.test(avPath), avPath).toBe(false);
+      expect(isKeepableFileLeaf(editorLeaf('av', avPath)), avPath).toBe(false);
+      expect(isKeepableFileLeaf({ preview: { id: 'pav', path: avPath } }), avPath).toBe(false);
+    }
+
+    expect(staticMediaExt.test('/doc.pdf')).toBe(true);
+    expect(staticMediaExt.test('/photo.webp')).toBe(true);
+    expect(mediaExt.test('/doc.pdf')).toBe(true);
+
+    // Non-file/non-diff plugin leaves remain excluded from the file pool.
+    expect(isKeepableFileLeaf({ view: { id: 'g1', plugin: 'git', kind: 'graph', repo: '/repo' } })).toBe(false);
+    expect(isKeepableFileLeaf({ view: { id: 'c1', plugin: 'chat', kind: 'chat', chat: 'c1' } })).toBe(false);
+    expect(isKeepableFileLeaf({ terminal: 't1' })).toBe(false);
   });
 });
 

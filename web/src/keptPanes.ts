@@ -10,7 +10,7 @@
 // panes also stay mounted hidden.
 import { isDesktopHost } from './host';
 import * as L from './term/layout';
-import { mediaExt } from './terminal/links';
+import { avExt } from './terminal/links';
 
 export interface KeptPane {
   m: string;
@@ -68,14 +68,20 @@ export function keepPanes(shown: readonly KeptPane[], limit: number, open: (k: K
   return hidden;
 }
 
-/** Whether a layout leaf is a text/code/Markdown file pane eligible to stay
- * mounted hidden across tab switches. Media panes (audio, video, images, PDFs)
- * are excluded so hidden tabs never keep media playing or streams open. */
+/** Whether a layout leaf is a static document, editor, preview, or diff pane
+ * eligible to stay mounted hidden across tab switches. Only dynamic audio/video
+ * panes (`avExt`) are excluded so hidden tabs never keep media playing or
+ * streams open. */
 export function isKeepableFileLeaf(leaf: L.Leaf): leaf is L.PluginLeaf | L.PreviewLeaf {
-  if (L.isPreviewLeaf(leaf)) return !mediaExt.test(leaf.preview.path);
-  return (
-    L.isPluginLeaf(leaf) && leaf.view.plugin === 'files' && leaf.view.kind === 'editor' && !mediaExt.test(String(leaf.view.path ?? ''))
-  );
+  if (L.isPreviewLeaf(leaf)) return !avExt.test(leaf.preview.path);
+  if (!L.isPluginLeaf(leaf)) return false;
+  if (leaf.view.plugin === 'files' && leaf.view.kind === 'editor') {
+    return !avExt.test(String(leaf.view.path ?? ''));
+  }
+  if (leaf.view.plugin === 'git' && leaf.view.kind === 'diff') {
+    return true;
+  }
+  return false;
 }
 
 /** Whether a layout leaf is an Agent Chat pane eligible to stay mounted hidden
