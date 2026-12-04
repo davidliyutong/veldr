@@ -78,6 +78,8 @@ interface SettingsStore {
   /** The user's level on the hub (admin changes the AI providers' endpoints and keys). */
   level: Level;
   file: string;
+  /** The local UI settings file path (differs from `file` when connected to a remote Hub). */
+  uiFile: string;
   client: Client;
 }
 
@@ -108,6 +110,7 @@ export const useSettings = create<SettingsStore>(() => ({
   viewOnly: false,
   level: 'operate',
   file: '',
+  uiFile: '',
   client: 'desktop',
 }));
 
@@ -138,7 +141,7 @@ export function applySettings(m: { values?: unknown; problems?: unknown }, owner
     if (defOwner === undefined || defOwner === owner) nextValues[k] = v;
   }
   const keepProblems = prev.problems.filter((p) => {
-    const pOwner = p.key ? lookupOwner(p.key, defsByKey) : undefined;
+    const pOwner = p.key ? (lookupOwner(p.key, defsByKey) ?? 'backend') : undefined;
     return pOwner !== undefined && pOwner !== owner;
   });
   useSettings.setState({
@@ -226,6 +229,7 @@ export async function loadSettings(): Promise<boolean> {
       viewOnly: nextViewOnly,
       level: nextLevel,
       file: be?.file ?? (prevHadBackend ? prev.file : (ui?.file ?? '')),
+      uiFile: ui?.file ?? prev.uiFile,
       client: ui?.client === 'desktop' ? 'desktop' : be?.client === 'desktop' ? 'desktop' : prev.client,
     });
     return Boolean(ui && be);
@@ -241,6 +245,7 @@ export async function loadSettings(): Promise<boolean> {
       viewOnly: !canOperate(j.level),
       level: j.level === 'admin' || j.level === 'operate' ? j.level : 'view',
       file: j.file ?? '',
+      uiFile: j.file ?? '',
       client: j.client === 'desktop' ? 'desktop' : 'browser',
     });
     applySettings(j);
@@ -315,10 +320,15 @@ export function setSetting(key: string, value: SettingValue, machine?: string): 
 }
 
 /** Removes the keys of the settings file no setting has; the error's
- * text, if any. */
-export function removeUnknownSettings(): Promise<string | undefined> {
+ * text, if any. In remote mode, cleans both the local UI settings file and
+ * the remote Hub settings file. */
+export async function removeUnknownSettings(): Promise<string | undefined> {
   if (hostCaps().mode === 'remote') {
-    return change('DELETE', '/api/backend/settings/unknown', undefined, undefined, 'backend');
+    const [uiErr, beErr] = await Promise.all([
+      change('DELETE', '/api/ui/settings/unknown', undefined, undefined, 'ui'),
+      change('DELETE', '/api/backend/settings/unknown', undefined, undefined, 'backend'),
+    ]);
+    return uiErr ?? beErr;
   }
   return change('DELETE', '/api/settings/unknown');
 }

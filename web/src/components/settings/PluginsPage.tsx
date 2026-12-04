@@ -8,14 +8,16 @@
 // so.
 import { useState } from 'react';
 import { Settings as SettingsIcon } from 'lucide-react';
+import { hostCaps } from '../../host';
 import { useSettings } from '../../settings';
-import { enableSetting, pluginSection, pluginSwitch, setPluginSwitch, usePluginList } from '../../plugins/registry';
+import { enableSetting, pluginSwitch, setPluginSwitch, usePluginList } from '../../plugins/registry';
 import type { PluginDef } from '../../plugins/api';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
+import { pluginSettingsPage } from './pages';
 
 /** A plugin's switch (this kind of client's enable setting), or "Always on". */
-function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolean; onError(e: string | undefined): void }) {
+export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolean; onError(e: string | undefined): void }) {
   const values = useSettings((s) => s.values);
   const client = useSettings((s) => s.client);
   if (!enableSetting(p, client)) return <span className="muted small">{t('plugins.page.always')}</span>;
@@ -75,13 +77,13 @@ export function PluginsPage({ viewOnly, onOpen }: { viewOnly: boolean; onOpen?(p
   const sections = useSettings((s) => s.sections);
   const [error, setError] = useState<string>();
   const open = onOpen ?? ((page: string) => useStore.getState().openSettings({ page }));
+  const webApps = hostCaps().webApps;
   return (
     <div className="settings-section plugins-page">
       {error && <p className="error small">{error}</p>}
       {list.map((p) => {
         const Icon = p.icon;
-        const section = pluginSection(p, sections);
-        const page = section && (defs.some((d) => d.section === section) || p.settings?.extra) ? section : undefined;
+        const page = pluginSettingsPage(p, sections, defs, webApps);
         return (
           <div key={p.id} className="setting plugin-row" data-plugin={p.id}>
             <Icon className="plugin-icon" />

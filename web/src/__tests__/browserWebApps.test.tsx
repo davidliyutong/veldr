@@ -34,7 +34,14 @@ import {
 } from '../plugins/browser/webApps';
 import { WebAppsSidebar } from '../plugins/browser/WebAppsSidebar';
 import { WebAppsSettings } from '../plugins/browser/WebAppsSettings';
+import { BrowserSettingsPage } from '../plugins/browser/SettingsPage';
 import { pageTitle } from '../plugins/browser/BrowserPane';
+import { SettingsPage } from '../components/SettingsPage';
+import { useCorePages } from '../components/settings/pages';
+import { useSettings } from '../settings';
+import { useStore } from '../state/store';
+import { allPlugins, definePlugins } from '../plugins/registry';
+import { browserPlugin } from '../plugins/browser';
 import { createFakeDesktopHost, fakeBrowserApi, flush, json, mountPane, click, type FakeDesktopHost, type Harness } from './browserHarness';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -390,5 +397,79 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
 
     expect(extraHost.querySelector<HTMLButtonElement>('[data-testid="webapps-add-profile"]')!.disabled).toBe(true);
     expect(extraHost.querySelector<HTMLButtonElement>('[data-testid="webapps-add-app"]')!.disabled).toBe(true);
+  });
+
+  it('consolidates Web Apps inside BrowserSettingsPage with deep links from webApps and webapps', async () => {
+    fakeBrowserApi();
+    seedCatalog();
+    // Web Apps is no longer registered as a standalone top-level core page.
+    expect(useCorePages.getState().list.some((p) => p.id === 'webApps' || p.id === 'webapps')).toBe(false);
+
+    const savedPlugins = [...allPlugins()];
+    definePlugins([browserPlugin]);
+    useSettings.setState({
+      loaded: true,
+      sections: [{ id: 'browser', order: 65, plugin: 'browser' }],
+      defs: [
+        {
+          key: 'browser.openLinks',
+          type: 'enum',
+          enum: ['loopback', 'all', 'external'],
+          default: 'loopback',
+          owner: 'ui',
+          scope: 'app',
+          section: 'browser',
+          order: 10,
+        },
+      ],
+      values: { 'browser.openLinks': { value: 'loopback', source: 'default' } },
+      problems: [],
+      file: '',
+      uiFile: '',
+    });
+
+    try {
+      extraHost = document.createElement('div');
+      document.body.append(extraHost);
+      extraRoot = createRoot(extraHost);
+
+      // Deep link openSettings({ page: 'webapps' }) opens Browser -> Web Apps & Profiles tab directly.
+      await act(async () => {
+        useStore.getState().openSettings({ page: 'webapps' });
+        extraRoot!.render(createElement(SettingsPage));
+      });
+      await flush();
+      expect(extraHost.querySelector('.settings-nav button.on')?.getAttribute('data-page')).toBe('browser');
+      expect(extraHost.querySelector('[data-tab="webApps"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(extraHost.querySelector('[data-testid="webapps-settings"]')).not.toBeNull();
+
+      // Switching to General tab shows Browser settings rows.
+      await click(extraHost.querySelector('[data-tab="general"]'));
+      expect(extraHost.querySelector('[data-key="browser.openLinks"]')).not.toBeNull();
+      expect(extraHost.querySelector('[data-testid="webapps-settings"]')).toBeNull();
+
+      // Deep link openSettings({ page: 'webApps' }) switches back to Web Apps & Profiles tab.
+      await act(async () => useStore.getState().openSettings({ page: 'webApps' }));
+      await flush();
+      expect(extraHost.querySelector('[data-testid="webapps-settings"]')).not.toBeNull();
+
+      // Non-desktop client hides Web Apps tabs and renders general Browser settings directly.
+      desktop!.uninstall();
+      await act(async () =>
+        extraRoot!.render(
+          createElement(BrowserSettingsPage, {
+            viewOnly: false,
+            defs: [],
+            rows: () => createElement('div', { 'data-testid': 'general-rows' }),
+            visit: 0,
+          }),
+        ),
+      );
+      expect(extraHost.querySelector('[data-tab="webApps"]')).toBeNull();
+      expect(extraHost.querySelector('[data-testid="general-rows"]')).not.toBeNull();
+    } finally {
+      definePlugins(savedPlugins);
+      useStore.getState().openSettings(false);
+    }
   });
 });

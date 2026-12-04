@@ -58,6 +58,34 @@
   min-width: var(--ctl-sm);
   height: var(--ctl-sm);
 }
+.settings-files {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.settings-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  padding: 0 8px;
+  min-height: var(--ctl-sm);
+}
+.settings-file-btn:hover {
+  background: var(--bg-2);
+  color: var(--fg);
+}
+.settings-file-btn svg {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
 /* The pages as a searchable list, at a phone's width only. */
 .settings-nav-pick {
   display: none;
@@ -135,9 +163,18 @@
   font-weight: 500;
   box-shadow: inset 3px 0 0 var(--accent);
 }
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.settings-nav-group:first-child .settings-nav-heading {
+  margin-top: 4px;
+}
 .settings-nav-heading {
   margin: 12px 10px 4px;
-  font-size: var(--fs-sm);
+  font-size: var(--fs-xs);
+  font-weight: 600;
   color: var(--fg-mute);
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -223,6 +260,77 @@
   border: 1px solid var(--line-2);
   border-radius: 999px;
   padding: 0 6px;
+}
+.setting-scope-badge {
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--fg-mute);
+  background: var(--bg-1);
+  white-space: nowrap;
+}
+.setting-scope-badge.setting-scope-ui {
+  border-color: var(--line-2);
+  color: var(--fg-dim);
+  background: var(--bg-2);
+}
+.setting-scope-badge.setting-scope-backend {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+/* Expanded unified settings search groups (pages, plugins, shortcuts). */
+.settings-search-group {
+  margin-bottom: 12px;
+}
+.settings-search-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.settings-search-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+  color: var(--fg);
+  font-size: var(--fs-md);
+}
+.settings-search-pill:hover {
+  background: var(--bg-2);
+  border-color: var(--accent);
+}
+.settings-search-pill-domain {
+  font-size: var(--fs-xs);
+  color: var(--fg-mute);
+}
+.settings-search-plugins {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+.settings-search-plugin {
+  padding: 8px 12px;
+  margin: 0 -12px;
+  border-radius: var(--radius);
+}
+.settings-search-plugin:hover {
+  background: color-mix(in srgb, var(--bg-3) 45%, transparent);
+}
+.settings-search-shortcuts {
+  margin-top: 12px;
+}
+.settings-search-shortcuts-head {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 4px;
 }
 .setting-more {
   margin-left: auto;

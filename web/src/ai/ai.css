@@ -4,6 +4,12 @@
 .ai-page-tabs {
   margin-bottom: 12px;
 }
+.ai-settings-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .ai-page-intro {
   margin: 0 0 10px;
 }

@@ -40,7 +40,8 @@ import {
 import { resetSeen, SEEN_RETRY_MAX_MS, SEEN_RETRY_MS, SEEN_TRIES } from '../plugins/chat/status';
 import { definePlugins } from '../plugins/registry';
 import { useSettings } from '../settings';
-import { useStore } from '../state/store';
+import { storage } from '../brand';
+import { loadPref, useStore } from '../state/store';
 import { useDialog, type DialogRequest } from '../dialog';
 import { isItem, useMenu, closeMenu, type MenuItem } from '../contextMenu';
 import { setLocale, t } from '../i18n';
@@ -654,13 +655,21 @@ describe('new chats', () => {
     expect(modelUnavailable(values(some), 'claude', 'haiku', offered)).toBeUndefined();
   });
 
-  it('remember the model chosen in a chat only while new chats start with the one chosen last', async () => {
-    const put = () => calls.filter((c) => c.method === 'PUT' && c.url === '/api/settings').map((c) => c.body);
-    await rememberModel('claude', 'opus');
-    expect(put()).toEqual([]);
-    useSettings.setState({ values: { 'purpose.chat.claude': { value: `claude/${LAST_MODEL}`, source: 'global' } } });
-    await rememberModel('claude', 'opus');
-    expect(put()).toEqual([{ key: 'chat.lastModel.claude', value: 'opus' }]);
+  it('remember the model chosen in a chat in client prefs without writing settings.json', async () => {
+    storage.remove('chat.lastModel.claude');
+    const put = () => calls.filter((c) => c.method === 'PUT' && c.url.includes('/settings')).map((c) => c.body);
+    try {
+      await rememberModel('claude', 'opus');
+      expect(put()).toEqual([]);
+      expect(loadPref('chat.lastModel.claude', '')).toBe('');
+      useSettings.setState({ values: { 'purpose.chat.claude': { value: `claude/${LAST_MODEL}`, source: 'global' } } });
+      await rememberModel('claude', 'opus');
+      // Never writes MRU state to settings.json; stores in local prefs instead.
+      expect(put()).toEqual([]);
+      expect(loadPref('chat.lastModel.claude', '')).toBe('opus');
+    } finally {
+      storage.remove('chat.lastModel.claude');
+    }
   });
 
   it('say why one did not start', async () => {

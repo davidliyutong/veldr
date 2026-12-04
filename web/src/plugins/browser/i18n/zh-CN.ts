@@ -6,6 +6,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'browser.description':
     '浏览器窗格：在标签页里显示网页，主要是机器 localhost 上的开发服务器，经端口转发访问。终端和文档里指向 localhost 的链接也在其中打开。',
   'settings.section.browser': '浏览器',
+  'browser.settings.tabs': '浏览器设置分组',
+  'browser.settings.tab.general': '常规',
+  'browser.settings.tab.webApps': 'Web Apps 与身份',
   'browser.webApps.settingsTitle': 'Web Apps 与身份',
   'settings.browser.openLinks': '网页链接的打开方式',
   'settings.browser.openLinks.desc':

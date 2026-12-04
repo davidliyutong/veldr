@@ -336,8 +336,9 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     await flush();
     await flush();
 
-    // Every task has the one picker of Settings › AI; none says why it is off.
-    expect(host.querySelectorAll('.ai-task-row .picker-button').length).toBe(7);
+    // Every task shows a read-only model summary linking to AI Providers › Purposes (no duplicate ModelPicker).
+    expect(host.querySelectorAll('[data-ai-models-summary] .ai-task-row').length).toBe(7);
+    expect(host.querySelectorAll('.ai-task-row .picker-button').length).toBe(0);
     expect(host.textContent).not.toContain('Settings › Plugins');
     // Completion statistics with the hint they suggest (slow, often superseded).
     expect(host.textContent).toContain('Median latency');
@@ -372,38 +373,43 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
   });
 
   it('UsagePanel AiUsageSummary renders summary and links to AI Settings when AI plugin is enabled', async () => {
+    const prevOpenSettings = useStore.getState().openSettings;
     const openSettingsSpy = vi.fn();
     useStore.setState({ openSettings: openSettingsSpy as never });
-    useUsage.setState({ tab: 'overview', snapshot: { accounts: [], status: {}, machines: {}, updatedAt: 0 } as never, cost: undefined });
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.startsWith('/api/p/ai/usage')) {
-        return new Response(
-          JSON.stringify({
-            range: '30d',
-            totals: { requests: 12, inputTokens: 2000, outputTokens: 500, costUsdMicros: 15000, cacheHits: 4 },
-          }),
-          { status: 200 },
-        );
-      }
-      if (url.includes('/cost')) {
-        return new Response(JSON.stringify({ rows: [], machines: {}, weekHours: 40, monthHours: 160 }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ accounts: [], status: {}, machines: {} }), { status: 200 });
-    });
+    try {
+      useUsage.setState({ tab: 'overview', snapshot: { accounts: [], status: {}, machines: {}, updatedAt: 0 } as never, cost: undefined });
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.startsWith('/api/p/ai/usage')) {
+          return new Response(
+            JSON.stringify({
+              range: '30d',
+              totals: { requests: 12, inputTokens: 2000, outputTokens: 500, costUsdMicros: 15000, cacheHits: 4 },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/cost')) {
+          return new Response(JSON.stringify({ rows: [], machines: {}, weekHours: 40, monthHours: 160 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ accounts: [], status: {}, machines: {} }), { status: 200 });
+      });
 
-    await act(async () => {
-      root.render(createElement(UsagePanel));
-    });
-    await flush();
-    const card = host.querySelector('[data-ai-usage-summary]');
-    expect(card).toBeTruthy();
-    expect(card?.textContent).toContain('12');
-    const link = card!.querySelector('button.link') as HTMLButtonElement;
-    await act(async () => {
-      link.click();
-    });
-    expect(openSettingsSpy).toHaveBeenCalledWith({ page: 'ai' });
+      await act(async () => {
+        root.render(createElement(UsagePanel));
+      });
+      await flush();
+      const card = host.querySelector('[data-ai-usage-summary]');
+      expect(card).toBeTruthy();
+      expect(card?.textContent).toContain('12');
+      const link = card!.querySelector('button.link') as HTMLButtonElement;
+      await act(async () => {
+        link.click();
+      });
+      expect(openSettingsSpy).toHaveBeenCalledWith({ page: 'ai' });
+    } finally {
+      useStore.setState({ openSettings: prevOpenSettings });
+    }
   });
 });
 
@@ -1596,7 +1602,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     expect(runtimeCard().textContent).toContain('Bundled');
     expect(runtimeCard().querySelectorAll('button')).toHaveLength(0);
 
-    // 5. AiSettingsPage also renders AI Runtime card and respects viewOnly on Install.
+    // 5. LocalModelsPanel respects viewOnly on Install, and AiSettingsPage does NOT duplicate AiRuntimeCard.
     currentRuntime = {
       platform: 'darwin-arm64',
       supported: true,
@@ -1608,11 +1614,24 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     };
     await act(async () => {
       useAi.setState({ status: { ...fullStatus, runtime: currentRuntime as never } });
-      root.render(createElement(AiSettingsPage, { defs: [], rows: () => null, viewOnly: true, visit: 0 }));
+      root.render(createElement(LocalModelsPanel, { provider: { id: 'local' } as never, viewOnly: true }));
     });
     await flush();
-    const settingsInstallBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Install'))!;
-    expect(settingsInstallBtn.disabled).toBe(true);
+    const localInstallBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Install'))!;
+    expect(localInstallBtn.disabled).toBe(true);
+
+    // AiSettingsPage links to AI Providers › Local models instead of rendering a duplicate runtime card.
+    await act(async () => {
+      root.render(createElement(AiSettingsPage, { defs: [], rows: () => null, viewOnly: false, visit: 0 }));
+    });
+    await flush();
+    expect(host.querySelector('[data-ai-runtime]')).toBeNull();
+    const manageRuntimeBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent === t('aiProviders.models.manageRuntime'),
+    )!;
+    expect(manageRuntimeBtn).toBeTruthy();
+    await act(async () => manageRuntimeBtn.click());
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'provider:local' });
   });
 
   it('renders aiSubscriptions setting group, isolation tier badges, and opt_in_required error text in AiSettingsPage', async () => {

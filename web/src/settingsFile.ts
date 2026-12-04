@@ -4,6 +4,7 @@
 
 import { t } from './i18n';
 import { actions } from './actions';
+import { hostCaps } from './host';
 import { useSettings, type SettingProblem } from './settings';
 import { useStore } from './state/store';
 
@@ -26,6 +27,20 @@ export function openHubFile(file: string): boolean {
   return true;
 }
 
+/** Whether a settings file of the given owner can be opened directly in an
+ * editor on the hub's machine (in remote mode, local UI files live on this
+ * client host rather than the remote Hub, so they fall back to copying path). */
+export function canOpenSettingsFile(owner: 'ui' | 'backend' | 'all' = 'all'): boolean {
+  if (owner === 'ui' && hostCaps().mode === 'remote') return false;
+  return !!hubMachine();
+}
+
+/** Opens a settings file when reachable on the hub's machine; false otherwise. */
+export function openSettingsFile(file: string, owner: 'ui' | 'backend' | 'all' = 'all'): boolean {
+  if (!canOpenSettingsFile(owner)) return false;
+  return openHubFile(file);
+}
+
 const unreadable = (problems: readonly SettingProblem[]) => problems.find((p) => p.code === 'parse' && !p.key);
 
 /** Shows a warning each time the settings file stops being usable, with a
@@ -34,7 +49,7 @@ export function followSettingsFile(): () => void {
   return useSettings.subscribe((s, prev) => {
     const now = unreadable(s.problems);
     if (!now || unreadable(prev.problems)) return;
-    const file = s.file;
+    const file = s.file || s.uiFile;
     const open =
       file && hubMachine() ? { label: t('settings.fileBroken.open'), run: () => void openHubFile(file), sticky: true } : undefined;
     useStore.getState().toast(t('settings.fileBroken', { detail: now.detail ?? '' }), open, 30_000, 'warning');

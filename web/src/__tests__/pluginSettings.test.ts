@@ -102,25 +102,32 @@ describe("plugins' settings pages", () => {
     expect(sectionPlugin('terminal')).toBeUndefined();
   });
 
-  it('lists the sections of plugins under the Plugins page, in the plugins’ order', () => {
+  it('groups plugin pages into AI & Agents and Plugins & Tools domains', () => {
     const labels = nav().map((b) => b.textContent);
     // The vault's, chat's and terminal history's pages have their extra alone
     // here (their sections have no settings in this stand-in).
-    // Settings › AI is a core page (web/src/ai), placed by its order among the hub's sections.
+    // Settings › AI Providers, Chats and AI Usage live under AI & Agents;
+    // Plugins and tool plugins live under Plugins & Tools.
     expect(labels).toEqual([
+      'Keyboard Shortcuts',
       'Terminal',
       t('settings.section.aiproviders'),
-      'Plugins',
-      t('files.title'),
-      t('usage.title'),
-      t('plugins.vault.title'),
       t('chat.title'),
+      t('usage.title'),
+      'Plugins',
+      t('plugins.vault.title'),
       t('history.title'),
+      t('files.title'),
       t('plugins.transfers.title'),
-      'Keyboard Shortcuts',
     ]);
-    expect(navButton(t('usage.title')).classList.contains('sub')).toBe(true);
-    expect(navButton('Plugins').classList.contains('sub')).toBe(false);
+    expect([...host.querySelectorAll('.settings-nav-heading')].map((h) => h.textContent)).toEqual([
+      t('settings.domain.general'),
+      t('settings.domain.terminal'),
+      t('settings.domain.ai'),
+      t('settings.domain.plugins'),
+    ]);
+    expect(host.querySelector('[data-domain="ai"] [data-page="usage"]')).not.toBeNull();
+    expect(host.querySelector('[data-domain="plugins"] [data-page="plugins"]')).not.toBeNull();
   });
 
   it("opens a plugin's page from its row, with its switch, and says when it is off", async () => {
@@ -164,10 +171,29 @@ describe("plugins' settings pages", () => {
     expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
   });
 
+  it('shows a working Settings gear button for gui even when its backend section omits plugin metadata', async () => {
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        { key: 'gui.enabled', type: 'bool', default: true, owner: 'backend', scope: 'remote-machine', section: 'gui', order: 10 },
+      ],
+      sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
+    }));
+    await act(async () => navButton('Plugins').click());
+    const guiRow = host.querySelector('.plugins-page [data-plugin="gui"]')!;
+    const gear = guiRow.querySelector<HTMLButtonElement>('.plugin-settings');
+    expect(gear).not.toBeNull();
+    await act(async () => gear!.click());
+    expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('settings.section.gui'));
+    expect(host.querySelector('[data-key="gui.enabled"]')).not.toBeNull();
+    // PluginHeader omits duplicate switch since gui.enabled is already rendered in the section rows.
+    expect(host.querySelector('.plugin-header[data-plugin="gui"] input[type="checkbox"]')).toBeNull();
+  });
+
   it("lists a plugin's sections under a heading in a machine's scope", async () => {
     await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
     expect(nav().map((b) => b.textContent)).toEqual([t('settings.machine.overview'), t('files.title')]);
-    expect(host.querySelector('.settings-nav-heading')?.textContent).toBe(t('settings.section.plugins'));
+    expect(host.querySelector('.settings-nav-heading')?.textContent).toBe(t('settings.domain.plugins'));
     await act(async () => navButton(t('files.title')).click());
     // No switch in a machine's scope: the switch is the User setting.
     expect(host.querySelector('.plugin-header[data-plugin="files"] input')).toBeNull();

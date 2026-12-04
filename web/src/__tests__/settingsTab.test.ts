@@ -22,6 +22,9 @@ import { activeFindTarget, SETTINGS_FIND_KEY } from '../findTarget';
 import { registerCorePage } from '../components/settings/pages';
 import { Workspace } from '../components/Workspace';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
+import { useKeys } from '../keybindings';
+import { allPlugins, definePlugins } from '../plugins/registry';
+import { Globe } from 'lucide-react';
 import { colors } from '../prefs';
 import { schemeColors, schemes } from '../terminal/schemes';
 import { useStore } from '../state/store';
@@ -168,11 +171,13 @@ describe('settings page', () => {
     expect(button.textContent).toBe('Terminal');
     await act(async () => button.click());
     expect([...document.body.querySelectorAll<HTMLElement>('.picker-row, .picker-group')].map((r) => r.textContent)).toEqual([
-      'Terminal',
-      'Notifications',
-      'Plugins',
+      'General & Appearance',
       'Keyboard Shortcuts',
-      'Advanced',
+      'Notifications',
+      'Terminal',
+      'Terminal',
+      'Plugins & Tools',
+      'Plugins',
       'VS Code',
       'Program Windows',
     ]);
@@ -240,10 +245,10 @@ describe('settings page', () => {
     try {
       await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
       expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual([
-        'Terminal',
-        'Assistant',
-        'Plugins',
         'Keyboard Shortcuts',
+        'Assistant',
+        'Terminal',
+        'Plugins',
         'VS Code',
         'Program Windows',
       ]);
@@ -261,17 +266,17 @@ describe('settings page', () => {
     }
   });
 
-  it('lists sections, the advanced ones last, and one scope per machine', async () => {
+  it('lists sections grouped into logical domains, and one scope per machine', async () => {
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
     expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual([
-      'Terminal',
-      'Notifications',
-      'Plugins',
       'Keyboard Shortcuts',
+      'Notifications',
+      'Terminal',
+      'Plugins',
       'VS Code',
       'Program Windows',
     ]);
-    expect(q('.settings-nav-heading')?.textContent).toBe('Advanced');
+    expect(qa('.settings-nav-heading').map((h) => h.textContent)).toEqual(['General & Appearance', 'Terminal', 'Plugins & Tools']);
     // User, and the machines in a searchable list, whatever their number.
     expect(qa('.settings-scopes button').map((b) => b.textContent)).toEqual(['User', 'Machine']);
     await act(async () => q<HTMLButtonElement>('.settings-scope-machine')!.click());
@@ -501,6 +506,113 @@ describe('settings page', () => {
     expect(useStore.getState().order).toEqual(['local', 'gpu-new-id']);
     expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');
     expect(targetSetting().querySelector('code')?.textContent).toBe('u@gpu-new');
+  });
+  it('shows Local vs Hub owner badges on setting rows and dual file buttons when uiFile and file differ', async () => {
+    useSettings.setState({
+      file: '/remote/settings.json',
+      uiFile: '/local/settings.json',
+      defs: [
+        ...defs,
+        { key: 'chat.lastModel.claude', type: 'string', default: '', owner: 'backend', scope: 'app', section: 'notifications', order: 99 },
+      ],
+    });
+    await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+    // Local owner badge for UI-owned terminal.fontSize.
+    const uiBadge = q('.setting[data-key="terminal.fontSize"] .setting-scope-badge');
+    expect(uiBadge?.getAttribute('data-owner')).toBe('ui');
+    expect(uiBadge?.textContent).toBe('Local');
+
+    // Hub owner badge for backend-owned codeServer.install.
+    await act(async () => byText('.settings-nav button', 'VS Code').click());
+    const hubBadge = q('.setting[data-key="codeServer.install"] .setting-scope-badge');
+    expect(hubBadge?.getAttribute('data-owner')).toBe('backend');
+    expect(hubBadge?.textContent).toBe('Hub');
+
+    // Dual remote settings file buttons in the header.
+    expect(q('[data-file="ui"]')?.textContent).toBe('UI settings.json');
+    expect(q('[data-file="hub"]')?.textContent).toBe('Hub settings.json');
+    expect(q('[data-file="settings"]')).toBeNull();
+
+    // Matching files collapse back to a single file icon button.
+    await act(async () => useSettings.setState({ uiFile: '/remote/settings.json' }));
+    expect(q('[data-file="ui"]')).toBeNull();
+    expect(q('[data-file="settings"]')).not.toBeNull();
+
+    // Internal chat.lastModel.* MRU keys stay hidden from generic rows and search.
+    const search = q<HTMLInputElement>('.settings-search input')!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      set.call(search, 'lastModel');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(q('[data-key="chat.lastModel.claude"]')).toBeNull();
+  });
+
+  it('expands unified search across pages/domains, plugins, and keyboard shortcuts', async () => {
+    const prevPlugins = [...allPlugins()];
+    const prevKeys = useKeys.getState();
+    definePlugins([
+      {
+        id: 'browser',
+        title: 'browser.title',
+        description: 'browser.description',
+        icon: Globe,
+        settings: { section: 'browser' },
+      },
+    ]);
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        {
+          key: 'browser.openLinks',
+          type: 'enum',
+          enum: ['loopback', 'all', 'external'],
+          default: 'loopback',
+          owner: 'ui',
+          scope: 'app',
+          section: 'browser',
+          order: 10,
+        },
+      ],
+      sections: [...s.sections, { id: 'browser', order: 65, plugin: 'browser' }],
+    }));
+    useKeys.setState({
+      sections: [{ id: 'pane', order: 10 }],
+      commands: [{ id: 'pane.splitRight', section: 'pane', when: 'terminal' }],
+      effective: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
+      user: [],
+      defaults: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
+      conflicts: [],
+      problems: [],
+    });
+    try {
+      await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+      const search = q<HTMLInputElement>('.settings-search input')!;
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      const typeSearch = (v: string) =>
+        act(async () => {
+          set.call(search, v);
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+
+      // 1. Matching Pages/Domains + Plugins appear with quick-jump & gear/toggle.
+      await typeSearch('browser');
+      expect(q('[data-search-group="pages"] [data-jump-page="browser"]')).not.toBeNull();
+      expect(q('[data-search-group="plugins"] [data-plugin="browser"]')).not.toBeNull();
+      expect(q('[data-search-group="plugins"] [data-plugin="browser"] .plugin-settings')).not.toBeNull();
+      await act(async () => q<HTMLButtonElement>('[data-search-group="pages"] [data-jump-page="browser"]')!.click());
+      expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'browser', query: '' });
+
+      // 2. Matching Keyboard Shortcuts surfaces with jump to Keys page filtered by query and NO false "No settings found."
+      await typeSearch('split right');
+      expect(q('[data-search-group="shortcuts"] [data-command="pane.splitRight"]')).not.toBeNull();
+      expect(host.textContent).not.toContain('No settings found.');
+      await act(async () => q<HTMLButtonElement>('[data-open-shortcuts]')!.click());
+      expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'keys', query: 'split right' });
+    } finally {
+      definePlugins(prevPlugins);
+      useKeys.setState(prevKeys);
+    }
   });
 });
 

@@ -2,7 +2,7 @@
 import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
-  'settings.section.aiproviders': 'AI',
+  'settings.section.aiproviders': 'AI 提供方',
   'aiProviders.tab.providers': '提供方',
   'aiProviders.tab.purposes': '用途',
   'aiProviders.loading': '正在加载…',
@@ -72,6 +72,10 @@ export const zhCN: Record<keyof typeof en, string> = {
   'aiProviders.models.addPlaceholder': '模型 ID，例如 gpt-5-mini',
   'aiProviders.models.removeManual': '移除此模型',
   'aiProviders.models.machine': '机器',
+  'aiProviders.models.configureInPurposes': '在「AI 提供方 › 用途」中为 AI 助手的各项任务分配模型。',
+  'aiProviders.models.openPurposes': '配置模型',
+  'aiProviders.models.manageRuntime': '管理本地运行时',
+  'aiProviders.models.notConfigured': '未配置',
   'aiProviders.purposes.intro': '为每项功能选择使用的模型。这里只列出已开启的功能。',
   'aiProviders.purposes.none': '没有开启需要模型的功能。',
   'aiProviders.purposes.openProvider': '打开提供方',

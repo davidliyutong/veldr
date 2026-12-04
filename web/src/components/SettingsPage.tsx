@@ -16,7 +16,19 @@
 // setting without them shows its key.
 
 import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, Copy as CopyIcon, Ellipsis, FileJson, Lock, Minus, Plus, Search, Server, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Copy as CopyIcon,
+  Ellipsis,
+  FileJson,
+  Lock,
+  Minus,
+  Plus,
+  Search,
+  Server,
+  Settings as SettingsIcon,
+  X,
+} from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { canOperateResource, useAccess } from '../access';
 import { useStore, type SettingsView } from '../state/store';
@@ -25,7 +37,8 @@ import { hasMessage, t } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { actions } from '../actions';
-import { isMac, useKeys } from '../keybindings';
+import { isMac, keysOf, useKeys } from '../keybindings';
+import { commandLabel, commandShown } from '../keymap';
 import {
   machineCodeText,
   failureText,
@@ -38,6 +51,7 @@ import {
 import { hostDetail, loadHosts, matchHosts, type SSHHost } from './AddMachineDialog';
 import { conn } from '../lib/conn';
 import {
+  builtinSettingOwners,
   removeUnknownSettings,
   resetSetting,
   setSetting,
@@ -47,23 +61,38 @@ import {
   type SettingState,
   type SettingValue,
 } from '../settings';
-import { KeyboardShortcuts } from './KeyboardShortcuts';
+import { commandMatches, KeyboardShortcuts } from './KeyboardShortcuts';
 import { DeployProgress } from './DeployProgress';
 import { FontPicker, type FontPickerKind } from './settings/FontPicker';
 import { hostCaps } from '../host';
 import { notificationPermission, onPermissionChange, requestNotifyPermission } from '../notify';
-import { hubMachine, openHubFile } from '../settingsFile';
+import { canOpenSettingsFile, openSettingsFile } from '../settingsFile';
 import { ZOOM_KEY } from '../zoom';
 import { colorKeys, ThemeColors, schemeLabel } from './settings/Colors';
 import { ThemePicker } from './settings/ThemePicker';
 import { materialsAvailable } from '../materials';
 import { FullDiskAccess, fullDiskAccessMatches } from './settings/FullDiskAccess';
 import { fullDiskAccessAvailable, localMachine } from '../fullDiskAccess';
-import { PluginHeader, PluginsPage } from './settings/PluginsPage';
+import { PluginHeader, PluginsPage, PluginSwitch } from './settings/PluginsPage';
 import { Performance } from './settings/Performance';
 import { Picker, type PickerItem } from './Picker';
-import { KEYS_PAGE, MACHINE_PAGE, PLUGINS_PAGE, pageOf, settingsPages, useCoreControls, useCorePages, type Page } from './settings/pages';
-import { ensurePluginLoaded, pluginSwitch, sectionPlugin, usePluginList } from '../plugins/registry';
+import {
+  DOMAIN_LABEL_KEYS,
+  domainOfPage,
+  groupSettingsPages,
+  KEYS_PAGE,
+  MACHINE_PAGE,
+  PLUGINS_PAGE,
+  pageOf,
+  pluginSettingsPage,
+  sectionOwnerPlugin,
+  settingsPages,
+  useCoreControls,
+  useCorePages,
+  type Page,
+  type SettingsDomainId,
+} from './settings/pages';
+import { enableSetting, ensurePluginLoaded, pluginSwitch, usePluginList } from '../plugins/registry';
 import type { PluginSettingsDef } from '../plugins/api';
 
 export function settingLabel(key: string): string {
@@ -95,15 +124,18 @@ function groupLabel(id: string): string {
   return hasMessage(k) ? t(k) : id;
 }
 
-/** Whether a setting matches a search: its label, description, key or options. */
-export function matchesSearch(d: Pick<SettingDef, 'key' | 'enum'> & { section?: string }, q: string): boolean {
+/** Whether all whitespace-separated query words appear across the given text fields. */
+export function matchesText(fields: readonly (string | undefined)[], q: string): boolean {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return true;
-  const options = (d.enum ?? []).map((o) => (d.key.startsWith('terminal.colorScheme.') ? schemeLabel(o) : optionLabel(d.key, o)));
-  const text = [settingLabel(d.key), desc(d.key) ?? '', d.key, d.section ? sectionLabel(d.section) : '', ...options]
-    .join(' ')
-    .toLowerCase();
+  const text = fields.filter(Boolean).join(' ').toLowerCase();
   return words.every((w) => text.includes(w));
+}
+
+/** Whether a setting matches a search: its label, description, key or options. */
+export function matchesSearch(d: Pick<SettingDef, 'key' | 'enum'> & { section?: string }, q: string): boolean {
+  const options = (d.enum ?? []).map((o) => (d.key.startsWith('terminal.colorScheme.') ? schemeLabel(o) : optionLabel(d.key, o)));
+  return matchesText([settingLabel(d.key), desc(d.key), d.key, d.section ? sectionLabel(d.section) : undefined, ...options], q);
 }
 
 /** A problem of the settings file as shown. */
@@ -117,9 +149,11 @@ export function problemText(p: SettingProblem): string {
 /** Settings the generic rows leave out: the theme colors are the colors
  * page's swatches; Option as Meta exists on macOS only, the zoom in the
  * desktop app only (browsers zoom pages themselves), the window's material
- * and opacity where the desktop app can draw a material (materials.ts). */
+ * and opacity where the desktop app can draw a material (materials.ts), and
+ * legacy `chat.lastModel.*` MRU keys kept hidden from user-editable settings. */
 function shownInRows(d: SettingDef): boolean {
   if (d.key.startsWith('terminal.colors.')) return false;
+  if (d.key.startsWith('chat.lastModel.')) return false;
   if (d.key === 'terminal.optionIsMeta' && !isMac) return false;
   if (d.key === ZOOM_KEY && !hostCaps().zoom) return false;
   if ((d.key === 'window.material' || d.key === 'window.opacity') && !materialsAvailable()) return false;
@@ -163,9 +197,12 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const query = view.query ?? '';
   const setQuery = (q: string) => setView({ query: q });
   const [visit, setVisit] = useState(0);
-  const keysFile = useKeys((k) => k.file);
+  const [searchPluginError, setSearchPluginError] = useState<string>();
+  const keysState = useKeys();
+  const keysFile = keysState.file;
   const plugins = usePluginList((s) => s.list);
   const core = useCorePages((s) => s.list);
+  const webAppsAvailable = hostCaps().webApps;
   const rootRef = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
 
@@ -193,7 +230,8 @@ function SettingsBody({ view }: { view: SettingsView }) {
     [st.defs, machine],
   );
   const sections = st.sections.filter((s) => defs.some((d) => d.section === s.id && shownInRows(d)));
-  const pages = settingsPages({ shown: sections, all: st.sections, plugins, core, machine: !!machine });
+  const pages = settingsPages({ shown: sections, all: st.sections, plugins, core, machine: !!machine, webApps: webAppsAvailable });
+  const navGroups = useMemo(() => groupSettingsPages(machine ? pages.filter((p) => p.id !== MACHINE_PAGE) : pages), [pages, machine]);
   const current = pages.some((p) => p.id === page) ? page : pages[0]?.id;
   const currentPage = pages.find((x) => x.id === current);
   const currentPlugin = plugins.find((p) => p.id === currentPage?.plugin);
@@ -209,7 +247,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
     const own = core.find((p) => p.id === id);
     if (own) return own.label();
     if (hasMessage(`settings.section.${id}`)) return sectionLabel(id);
-    const p = plugins.find((x) => x.id === sectionPlugin(id, st.sections));
+    const p = plugins.find((x) => x.id === sectionOwnerPlugin(id, st.sections, plugins));
     return p ? t(p.title) : id;
   };
   /** A page's name in the navigation. */
@@ -219,6 +257,46 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const ownRows = (p: Page) => p.id !== KEYS_PAGE && p.id !== MACHINE_PAGE && !p.core;
   const searching = query.trim() !== '';
   const matching = defs.filter((d) => shownInRows(d) && matchesSearch(d, query));
+  // Expanded search: matching pages/domains, plugins, and keyboard shortcuts.
+  const matchingPages = useMemo(() => {
+    if (!searching) return [];
+    const entries: { key: string; page: string; row?: string; label: string; domain: SettingsDomainId; keywords: string[] }[] = pages.map(
+      (p) => ({
+        key: p.id,
+        page: p.id,
+        label: navLabel(p.id),
+        domain: domainOfPage(p),
+        keywords: p.id === KEYS_PAGE ? ['shortcuts', 'keybindings'] : p.id === 'codeServer' ? ['vscode'] : [],
+      }),
+    );
+    if (!machine && webAppsAvailable && pages.some((p) => p.id === 'browser')) {
+      entries.push({
+        key: 'browser:webApps',
+        page: 'browser',
+        row: 'webApps',
+        label: `${pageLabel('browser')} › ${t('browser.webApps.settingsTitle')}`,
+        domain: 'plugins',
+        keywords: ['webapps', 'web apps', 'profiles', 'browser'],
+      });
+    }
+    return entries.filter((e) => matchesText([e.label, e.page, t(DOMAIN_LABEL_KEYS[e.domain]), ...e.keywords], query));
+  }, [searching, pages, machine, webAppsAvailable, query, core, plugins, st.sections]);
+  const matchingPlugins = useMemo(
+    () =>
+      searching && !machine
+        ? plugins.filter((p) => matchesText([t(p.title), p.description ? t(p.description) : undefined, p.id], query))
+        : [],
+    [searching, machine, plugins, query],
+  );
+  const matchingShortcutsCount = useMemo(
+    () =>
+      searching && !machine
+        ? keysState.commands.filter(
+            (c) => commandShown(c.id) && commandMatches(commandLabel(c.id), c.id, keysOf(keysState.effective, c.id), query),
+          ).length
+        : 0,
+    [searching, machine, keysState.commands, keysState.effective, query],
+  );
   // The Terminal page's Full Disk Access row (desktop app on macOS), found
   // by a search of the user's settings too.
   const fdaFound = searching && !machine && fullDiskAccessAvailable() && !!localMachine() && fullDiskAccessMatches(query);
@@ -228,10 +306,45 @@ function SettingsBody({ view }: { view: SettingsView }) {
       (d) =>
         d.section === section && (machine ? st.values[d.key]?.machines?.[machine.id] !== undefined : st.values[d.key]?.source === 'global'),
     );
-  const go = (id: string) => {
-    setView({ query: '', page: id });
+  const go = (id: string, row?: string) => {
+    setView({ query: '', page: id, ...(row !== undefined ? { row } : {}) });
     // A page with pages of its own (a plugin's layout, a core page) starts over.
     setVisit((v) => v + 1);
+  };
+  const dualFiles = current !== KEYS_PAGE && Boolean(st.uiFile && st.file && st.uiFile !== st.file);
+  const navPickerItems: PickerItem[] = [
+    ...(machine
+      ? [
+          {
+            value: MACHINE_PAGE,
+            label: navLabel(MACHINE_PAGE),
+          },
+        ]
+      : []),
+    ...navGroups.flatMap((g) =>
+      g.pages.map((s) => ({
+        value: s.id,
+        label: navLabel(s.id),
+        group: t(g.labelKey),
+        description: ownRows(s) && modifiedIn(s.id) ? t('settings.modifiedHere') : undefined,
+      })),
+    ),
+  ];
+  const renderNavButton = (s: Page) => {
+    const def = s.plugin === undefined ? undefined : plugins.find((x) => x.id === s.plugin);
+    const off = !!def && !pluginSwitch(def, st.values, st.client);
+    return (
+      <button
+        key={s.id}
+        data-page={s.id}
+        className={[!searching && current === s.id && 'on', off && 'off'].filter(Boolean).join(' ')}
+        title={off ? t('plugins.page.off', { plugin: pageLabel(s.id) }) : undefined}
+        onClick={() => go(s.id)}
+      >
+        <span className="ellipsis">{navLabel(s.id)}</span>
+        {ownRows(s) && modifiedIn(s.id) && <span className="nav-dot" title={t('settings.modifiedHere')} />}
+      </button>
+    );
   };
   // The machines that can have their own values, chosen in a searchable
   // list beside User (as VS Code's folder settings): any number fits.
@@ -280,7 +393,16 @@ function SettingsBody({ view }: { view: SettingsView }) {
             </button>
           )}
         </label>
-        <OpenFileButton file={current === KEYS_PAGE ? keysFile : st.file} which={current === KEYS_PAGE ? 'keys' : 'settings'} />
+        {current === KEYS_PAGE ? (
+          <OpenFileButton file={keysFile} which="keys" owner="ui" />
+        ) : dualFiles ? (
+          <div className="settings-files">
+            <OpenFileButton file={st.uiFile} which="ui" owner="ui" label={t('settings.file.ui')} />
+            <OpenFileButton file={st.file} which="hub" owner="backend" label={t('settings.file.hub')} />
+          </div>
+        ) : (
+          <OpenFileButton file={st.file || st.uiFile} which="settings" owner="all" />
+        )}
       </div>
       <div className="settings-scopes" role="group" aria-label={t('settings.scope')}>
         <button aria-pressed={!scope} className={!scope ? 'on' : ''} title={t('settings.scope.userHint')} onClick={() => chooseScope('')}>
@@ -304,42 +426,22 @@ function SettingsBody({ view }: { view: SettingsView }) {
         {/* A phone's width has no room for the list of pages: a searchable list instead. */}
         <div className="settings-nav-pick">
           <Picker
-            items={pages.map((s) => ({
-              value: s.id,
-              label: navLabel(s.id),
-              group: s.advanced ? t('settings.section.advanced') : s.plugin !== undefined ? t('settings.section.plugins') : undefined,
-              description: ownRows(s) && modifiedIn(s.id) ? t('settings.modifiedHere') : undefined,
-            }))}
+            items={navPickerItems}
             value={current}
             keepOrder
             label={t('settings.sections')}
             aria-label={t('settings.sections')}
-            onChange={go}
+            onChange={(id) => go(id)}
           />
         </div>
         <nav className="settings-nav" aria-label={t('settings.sections')}>
-          {pages.map((s, i) => {
-            const def = s.plugin === undefined ? undefined : plugins.find((x) => x.id === s.plugin);
-            const off = !!def && !pluginSwitch(def, st.values, st.client);
-            return (
-              <div key={s.id}>
-                {s.advanced && !pages[i - 1]?.advanced && <div className="settings-nav-heading">{t('settings.section.advanced')}</div>}
-                {s.plugin !== undefined && machine && pages[i - 1]?.plugin === undefined && (
-                  <div className="settings-nav-heading">{t('settings.section.plugins')}</div>
-                )}
-                <button
-                  className={[!searching && current === s.id && 'on', s.plugin !== undefined && !machine && 'sub', off && 'off']
-                    .filter(Boolean)
-                    .join(' ')}
-                  title={off ? t('plugins.page.off', { plugin: pageLabel(s.id) }) : undefined}
-                  onClick={() => go(s.id)}
-                >
-                  <span className="ellipsis">{navLabel(s.id)}</span>
-                  {ownRows(s) && modifiedIn(s.id) && <span className="nav-dot" title={t('settings.modifiedHere')} />}
-                </button>
-              </div>
-            );
-          })}
+          {machine && renderNavButton({ id: MACHINE_PAGE })}
+          {navGroups.map((g) => (
+            <div key={g.id} className="settings-nav-group" data-domain={g.id}>
+              <div className="settings-nav-heading">{t(g.labelKey)}</div>
+              {g.pages.map(renderNavButton)}
+            </div>
+          ))}
         </nav>
         <div className="settings-body">
           <div className="settings-content">
@@ -363,6 +465,59 @@ function SettingsBody({ view }: { view: SettingsView }) {
               <KeyboardShortcuts query={query} viewOnly={viewOnly} />
             ) : searching ? (
               <>
+                {matchingPages.length > 0 && (
+                  <section className="settings-search-group" data-search-group="pages">
+                    <h4 className="settings-group">{t('settings.search.pages')}</h4>
+                    <div className="settings-search-pills">
+                      {matchingPages.map((entry) => (
+                        <button
+                          key={entry.key}
+                          type="button"
+                          className="settings-search-pill"
+                          data-jump-page={entry.page}
+                          data-jump-row={entry.row}
+                          onClick={() => go(entry.page, entry.row)}
+                        >
+                          <span className="settings-search-pill-label">{entry.label}</span>
+                          <span className="settings-search-pill-domain">{t(DOMAIN_LABEL_KEYS[entry.domain])}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {matchingPlugins.length > 0 && (
+                  <section className="settings-search-group" data-search-group="plugins">
+                    <h4 className="settings-group">{t('settings.search.plugins')}</h4>
+                    {searchPluginError && <p className="error small">{searchPluginError}</p>}
+                    <div className="settings-search-plugins">
+                      {matchingPlugins.map((p) => {
+                        const Icon = p.icon;
+                        const target = pluginSettingsPage(p, st.sections, st.defs, webAppsAvailable);
+                        return (
+                          <div key={p.id} className="settings-search-plugin plugin-row" data-plugin={p.id}>
+                            <Icon className="plugin-icon" />
+                            <div className="plugin-text">
+                              <div className="setting-title">{t(p.title)}</div>
+                              {p.description && <div className="muted small">{t(p.description)}</div>}
+                            </div>
+                            {target && (
+                              <button
+                                type="button"
+                                className="icon plugin-settings"
+                                title={t('plugins.page.settings', { plugin: t(p.title) })}
+                                aria-label={t('plugins.page.settings', { plugin: t(p.title) })}
+                                onClick={() => go(target)}
+                              >
+                                <SettingsIcon />
+                              </button>
+                            )}
+                            <PluginSwitch p={p} viewOnly={viewOnly} onError={setSearchPluginError} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
                 {sections
                   .filter((s) => matching.some((d) => d.section === s.id) || (s.id === 'terminal' && fdaFound))
                   .map((s) => (
@@ -376,8 +531,26 @@ function SettingsBody({ view }: { view: SettingsView }) {
                       fullDiskAccess={s.id === 'terminal' && fdaFound}
                     />
                   ))}
-                {!machine && <KeyboardShortcuts query={query} viewOnly={viewOnly} embedded />}
-                {matching.length === 0 && !fdaFound && <p className="muted pad">{t('settings.noMatch')}</p>}
+                {!machine && matchingShortcutsCount > 0 && (
+                  <div className="settings-search-shortcuts" data-search-group="shortcuts">
+                    <div className="settings-search-shortcuts-head">
+                      <button
+                        type="button"
+                        className="link small"
+                        data-open-shortcuts=""
+                        onClick={() => setView({ page: KEYS_PAGE, query })}
+                      >
+                        {t('settings.search.openShortcuts')}
+                      </button>
+                    </div>
+                    <KeyboardShortcuts query={query} viewOnly={viewOnly} embedded />
+                  </div>
+                )}
+                {matchingPages.length === 0 &&
+                  matchingPlugins.length === 0 &&
+                  matching.length === 0 &&
+                  !fdaFound &&
+                  matchingShortcutsCount === 0 && <p className="muted pad">{t('settings.noMatch')}</p>}
               </>
             ) : current === MACHINE_PAGE && machine ? (
               <MachinePage m={machine} viewOnly={effectiveViewOnly} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
@@ -397,7 +570,15 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 fullDiskAccess={current === 'terminal' && !machine}
                 layout={currentLayout}
                 visit={visit}
-                header={currentPlugin && <PluginHeader p={currentPlugin} viewOnly={viewOnly} withSwitch={!machine} />}
+                header={
+                  currentPlugin && (
+                    <PluginHeader
+                      p={currentPlugin}
+                      viewOnly={viewOnly}
+                      withSwitch={!machine && !defs.some((d) => d.section === current && d.key === enableSetting(currentPlugin, st.client))}
+                    />
+                  )
+                }
                 footer={
                   (CurrentExtra && !machine && <CurrentExtra viewOnly={viewOnly} />) ||
                   (current === 'performance' && !machine && <Performance />)
@@ -438,25 +619,39 @@ function RemoveUnknown() {
 
 /** Opens settings.json (or keybindings.json) in an editor on the hub's own
  * machine, where the file is (openPath); without one (a hub on Windows,
- * view only) it copies the file's path. */
-function OpenFileButton({ file, which }: { file: string; which: 'settings' | 'keys' }) {
-  const canOpen = useStore(() => !!hubMachine());
+ * view only, or a local UI file while connected to a remote Hub) it copies
+ * the file's path. */
+function OpenFileButton({
+  file,
+  which,
+  owner = 'all',
+  label,
+}: {
+  file: string;
+  which: 'settings' | 'keys' | 'ui' | 'hub';
+  owner?: 'ui' | 'backend' | 'all';
+  label?: string;
+}) {
+  const canOpen = useStore(() => canOpenSettingsFile(owner));
   if (!file) return null;
   const name = file.split(/[\\/]/).pop() ?? file;
+  const tooltip = t(canOpen ? 'settings.openFile' : 'settings.copyFilePath', { file: name, path: file });
   return (
     <button
-      className="icon"
-      title={t(canOpen ? 'settings.openFile' : 'settings.copyFilePath', { file: name, path: file })}
-      aria-label={t(canOpen ? 'settings.openFile' : 'settings.copyFilePath', { file: name, path: file })}
+      type="button"
+      className={label ? 'settings-file-btn sm' : 'icon'}
+      title={tooltip}
+      aria-label={label ? `${label} — ${tooltip}` : tooltip}
       data-file={which}
       onClick={() => {
-        if (!openHubFile(file)) {
+        if (!openSettingsFile(file, owner)) {
           void navigator.clipboard?.writeText(file).catch(() => {});
           useStore.getState().toast(t('transfers.copied', { path: file }));
         }
       }}
     >
       <FileJson />
+      {label && <span>{label}</span>}
     </button>
   );
 }
@@ -622,6 +817,7 @@ function SettingRow({
     },
   ];
   const description = desc(d.key);
+  const owner = d.owner ?? builtinSettingOwners[d.key];
   return (
     <div
       className={`setting ${modified ? 'modified' : ''} ${asked ? 'asked' : ''}`}
@@ -631,6 +827,15 @@ function SettingRow({
     >
       <div className="setting-head">
         <span className="setting-title">{settingLabel(d.key)}</span>
+        {owner && (
+          <span
+            className={`setting-scope-badge setting-scope-${owner}`}
+            data-owner={owner}
+            title={t(owner === 'ui' ? 'settings.owner.uiHint' : 'settings.owner.backendHint')}
+          >
+            {t(owner === 'ui' ? 'settings.owner.ui' : 'settings.owner.backend')}
+          </span>
+        )}
         {modified && <span className="setting-badge">{t(machine ? 'settings.ownValue' : 'settings.modified')}</span>}
         <button
           className="icon setting-more"

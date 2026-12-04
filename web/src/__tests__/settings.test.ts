@@ -6,9 +6,28 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.r
 import registry from '../../../spec/generated/registry.json';
 import { resolveTheme } from '../appearance';
 import { dropZone } from '../paneDrag';
-import { matchesSearch, problemText, valueLabel } from '../components/SettingsPage';
+import { matchesSearch, matchesText, problemText, valueLabel } from '../components/SettingsPage';
+import {
+  domainOfPage,
+  groupSettingsPages,
+  KEYS_PAGE,
+  PLUGINS_PAGE,
+  pluginSettingsPage,
+  resolveSettingsPage,
+  SETTINGS_DOMAINS,
+  type Page,
+} from '../components/settings/pages';
+import { createDesktopHost, setHostForTest } from '../host';
 import { hasMessage } from '../i18n';
-import { applySettings, builtinDefaults, setSetting, useSettings, type SettingState } from '../settings';
+import {
+  applySettings,
+  builtinDefaults,
+  loadSettings,
+  removeUnknownSettings,
+  setSetting,
+  useSettings,
+  type SettingState,
+} from '../settings';
 import { getPrefs, usePrefs } from '../prefs';
 import { useStore } from '../state/store';
 
@@ -157,6 +176,12 @@ describe('the settings file', () => {
 });
 
 describe('unknown entries of the settings file', () => {
+  afterEach(() => {
+    setHostForTest(undefined);
+    useSettings.setState({ problems: [], file: '', uiFile: '' });
+    vi.unstubAllGlobals();
+  });
+
   it('are removed from the file by the banner’s button', async () => {
     const calls: string[] = [];
     vi.stubGlobal(
@@ -166,14 +191,169 @@ describe('unknown entries of the settings file', () => {
         return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }));
       }),
     );
-    try {
-      const { removeUnknownSettings } = await import('../settings');
-      useSettings.setState({ problems: [{ code: 'unknown', key: 'ai.commit.provider' }] });
-      expect(await removeUnknownSettings()).toBeUndefined();
-      expect(calls).toEqual(['DELETE /api/settings/unknown']);
-      expect(useSettings.getState().problems).toEqual([]);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    useSettings.setState({ problems: [{ code: 'unknown', key: 'ai.commit.provider' }] });
+    expect(await removeUnknownSettings()).toBeUndefined();
+    expect(calls).toEqual(['DELETE /api/settings/unknown']);
+    expect(useSettings.getState().problems).toEqual([]);
+  });
+
+  it('in remote mode, tracks dual uiFile/file and removes unknown keys from both UI and Hub endpoints', async () => {
+    setHostForTest({ ...createDesktopHost(), mode: 'remote' });
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        calls.push(`${method} ${url}`);
+        if (url === '/api/ui/settings' && method === 'GET') {
+          return Response.json({
+            sections: [{ id: 'appearance', order: 10 }],
+            definitions: [
+              { key: 'appearance.theme', type: 'string', default: 'system', owner: 'ui', scope: 'app', section: 'appearance', order: 1 },
+            ],
+            values: { 'appearance.theme': { value: 'dark', source: 'global' } },
+            problems: [],
+            level: 'admin',
+            file: '/local/settings.json',
+            client: 'desktop',
+          });
+        }
+        if (url === '/api/backend/settings' && method === 'GET') {
+          return Response.json({
+            sections: [{ id: 'machines', order: 95, advanced: true }],
+            definitions: [
+              { key: 'machines.download', type: 'bool', default: true, owner: 'backend', scope: 'app', section: 'machines', order: 1 },
+            ],
+            values: { 'machines.download': { value: true, source: 'default' } },
+            problems: [{ code: 'unknown', key: 'legacy.key' }],
+            level: 'operate',
+            file: '/remote/settings.json',
+            client: 'desktop',
+          });
+        }
+        if (url === '/api/ui/settings/unknown' && method === 'DELETE') {
+          return Response.json({ values: { 'appearance.theme': { value: 'dark', source: 'global' } }, problems: [] });
+        }
+        if (url === '/api/backend/settings/unknown' && method === 'DELETE') {
+          return Response.json({ values: { 'machines.download': { value: true, source: 'default' } }, problems: [] });
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    expect(await loadSettings()).toBe(true);
+    expect(useSettings.getState().uiFile).toBe('/local/settings.json');
+    expect(useSettings.getState().file).toBe('/remote/settings.json');
+    expect(useSettings.getState().problems).toEqual([{ code: 'unknown', key: 'legacy.key' }]);
+
+    expect(await removeUnknownSettings()).toBeUndefined();
+    expect(calls).toContain('DELETE /api/ui/settings/unknown');
+    expect(calls).toContain('DELETE /api/backend/settings/unknown');
+    expect(useSettings.getState().problems).toEqual([]);
+  });
+});
+
+describe('6-domain settings IA helpers', () => {
+  it('groups all pages into the 6 canonical domains in order and omits empty domains', () => {
+    const pages: Page[] = [
+      { id: 'machines', advanced: true },
+      { id: 'monitor', plugin: 'monitor' },
+      { id: 'remote' },
+      { id: 'usage', plugin: 'usage' },
+      { id: 'layout' },
+      { id: 'notifications' },
+      { id: 'deps' },
+      { id: 'gui', plugin: 'gui' },
+      { id: 'browser', plugin: 'browser' },
+      { id: 'chat', plugin: 'chat' },
+      { id: 'terminal' },
+      { id: 'colors' },
+      { id: 'performance', advanced: true },
+      { id: 'aiproviders' },
+      { id: 'ai', plugin: 'ai' },
+      { id: 'agents', plugin: 'agents' },
+      { id: 'codeServer', plugin: 'vscode' },
+      { id: 'files', plugin: 'files' },
+      { id: 'git', plugin: 'git' },
+      { id: 'search', plugin: 'search' },
+      { id: 'databases', plugin: 'databases' },
+      { id: 'whiteboard', plugin: 'whiteboard' },
+      { id: 'collab', plugin: 'collab' },
+      { id: 'vault', plugin: 'vault' },
+      { id: 'history', plugin: 'history' },
+      { id: 'transfers', plugin: 'transfers' },
+      { id: PLUGINS_PAGE },
+      { id: KEYS_PAGE },
+      { id: 'appearance' },
+    ];
+
+    const groups = groupSettingsPages(pages);
+    expect(groups.map((g) => g.id)).toEqual([...SETTINGS_DOMAINS]);
+    expect(groups.map((g) => [g.id, g.pages.map((p) => p.id)])).toEqual([
+      ['general', ['appearance', 'colors', 'keys', 'notifications']],
+      ['terminal', ['terminal', 'layout']],
+      ['ai', ['aiproviders', 'ai', 'agents', 'chat', 'usage']],
+      [
+        'plugins',
+        [
+          'plugins',
+          'files',
+          'git',
+          'search',
+          'browser',
+          'codeServer',
+          'gui',
+          'databases',
+          'whiteboard',
+          'collab',
+          'vault',
+          'history',
+          'monitor',
+          'transfers',
+        ],
+      ],
+      ['remote', ['remote']],
+      ['system', ['performance', 'deps', 'machines']],
+    ]);
+    // Every input page is preserved exactly once.
+    expect(groups.flatMap((g) => g.pages)).toHaveLength(pages.length);
+
+    // Sparse subset omits empty domains cleanly.
+    const sparse = groupSettingsPages([{ id: 'terminal' }, { id: 'performance', advanced: true }]);
+    expect(sparse.map((g) => g.id)).toEqual(['terminal', 'system']);
+
+    // Unknown pages fall back cleanly by plugin/advanced/general classification.
+    expect(domainOfPage({ id: 'custom-ai', plugin: 'chat' })).toBe('ai');
+    expect(domainOfPage({ id: 'custom-plugin', plugin: 'demo' })).toBe('plugins');
+    expect(domainOfPage({ id: 'custom-adv', advanced: true })).toBe('system');
+    expect(domainOfPage({ id: 'custom-core' })).toBe('general');
+    expect(domainOfPage({ id: 'audit' })).toBe('remote');
+  });
+
+  it('resolves legacy and shorthand page aliases without breaking canonical IDs', () => {
+    expect(resolveSettingsPage('webapps')).toBe('browser');
+    expect(resolveSettingsPage('webApps')).toBe('browser');
+    expect(resolveSettingsPage('providers')).toBe('aiproviders');
+    expect(resolveSettingsPage('vscode')).toBe('codeServer');
+    expect(resolveSettingsPage('terminal')).toBe('terminal');
+    expect(resolveSettingsPage(undefined)).toBeUndefined();
+  });
+
+  it('resolves plugin settings pages including gui (without explicit section.plugin) and desktop browser webApps', () => {
+    const sections = [
+      { id: 'gui', order: 70, advanced: true },
+      { id: 'codeServer', order: 60, advanced: true, plugin: 'vscode' },
+    ];
+    const defs = [
+      { key: 'gui.enabled', type: 'bool' as const, default: true, scope: 'remote-machine' as const, section: 'gui', order: 10 },
+      { key: 'codeServer.install', type: 'string' as const, default: 'push', scope: 'machine' as const, section: 'codeServer', order: 10 },
+    ];
+    expect(pluginSettingsPage({ id: 'gui' }, sections, defs)).toBe('gui');
+    expect(pluginSettingsPage({ id: 'vscode' }, sections, defs)).toBe('codeServer');
+    expect(pluginSettingsPage({ id: 'browser', settings: { section: 'browser' } }, sections, defs, false)).toBeUndefined();
+    expect(pluginSettingsPage({ id: 'browser', settings: { section: 'browser' } }, sections, defs, true)).toBe('browser');
+    expect(pluginSettingsPage({ id: 'transfers' }, sections, defs)).toBeUndefined();
+    expect(matchesText(['Browser', 'Web Apps & Profiles'], 'web apps')).toBe(true);
+    expect(matchesText(['Browser', 'Web Apps & Profiles'], 'terminal')).toBe(false);
   });
 });

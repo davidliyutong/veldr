@@ -76,6 +76,7 @@ export function AiPage({ viewOnly, visit }: CorePageProps) {
 
   return (
     <div className="ai-page">
+      <h2 className="settings-page-title">{t('settings.section.aiproviders')}</h2>
       <div className="segmented ai-page-tabs" role="tablist" aria-label={t('settings.section.aiproviders')}>
         {(['providers', 'purposes'] as const).map((id) => (
           <button

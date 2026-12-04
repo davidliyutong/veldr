@@ -1,6 +1,6 @@
 // Settings › AI: the providers and the purposes (web/src/ai).
 export const en = {
-  'settings.section.aiproviders': 'AI',
+  'settings.section.aiproviders': 'AI Providers',
   'aiProviders.tab.providers': 'Providers',
   'aiProviders.tab.purposes': 'Purposes',
   'aiProviders.loading': 'Loading…',
@@ -71,6 +71,10 @@ export const en = {
   'aiProviders.models.addPlaceholder': 'Model ID, e.g. gpt-5-mini',
   'aiProviders.models.removeManual': 'Remove this model',
   'aiProviders.models.machine': 'Machine',
+  'aiProviders.models.configureInPurposes': 'Assign models for AI Assistant tasks in AI Providers › Purposes.',
+  'aiProviders.models.openPurposes': 'Configure Models',
+  'aiProviders.models.manageRuntime': 'Manage Local Runtime',
+  'aiProviders.models.notConfigured': 'Not configured',
   'aiProviders.purposes.intro': 'Choose the model each feature uses. Only features that are on are listed.',
   'aiProviders.purposes.none': 'No feature that uses a model is on.',
   'aiProviders.purposes.openProvider': 'Open provider',

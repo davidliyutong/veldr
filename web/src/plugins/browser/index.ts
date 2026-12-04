@@ -12,6 +12,7 @@ import { BrowserPane, pageTitle } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
 import { focusBrowserAddress, frameKey, reloadPage } from './frames';
 import { appIconComponent } from './appIcons';
+import { BrowserSettingsPage } from './SettingsPage';
 import { onWebAppsChange, openWebApp, resolveApp, useBrowserTabIndicator, useWebApps } from './webApps';
 import { WebAppsSidebar } from './WebAppsSidebar';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './view';
@@ -28,7 +29,7 @@ export const browserPlugin: PluginDef = {
   title: 'browser.title',
   description: 'browser.description',
   icon: Globe,
-  settings: { section: 'browser' },
+  settings: { section: 'browser', layout: BrowserSettingsPage },
   panels: [
     {
       id: FORWARDS_PANEL,

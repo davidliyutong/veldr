@@ -12,8 +12,8 @@ import { useProviders } from '../../ai/providers';
 import { parsePurpose } from '../../ai/types';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { answer, ApiError, ClientCode, failureOf, jsonInit, makeErrorText } from '../../lib/api';
-import { builtinDefaults, setSetting, useSettings } from '../../settings';
-import { useStore } from '../../state/store';
+import { builtinDefaults, useSettings } from '../../settings';
+import { loadPref, savePref, useStore } from '../../state/store';
 import {
   MODES,
   STATES_PATH,
@@ -543,8 +543,17 @@ const stringOf = (values: Values, key: string): string => {
  * last, else a model. */
 export const startModelSetting = (values: Values, kind: string): string => parsePurpose(chatPurpose(values, kind))?.model ?? '';
 
-/** The model chosen last in a chat of agent kind (chat.lastModel.<kind>). */
-export const lastModelFor = (values: Values, kind: string): string => stringOf(values, `chat.lastModel.${kind}`);
+/** Client-local pref key for a chat agent's most recently chosen model. */
+const lastModelPrefKey = (kind: string) => `chat.lastModel.${kind}`;
+
+/** The model chosen last in a chat of agent kind: reads client-local MRU pref
+ * (`loadPref('chat.lastModel.<kind>')`) first, falling back one-way to any
+ * legacy value stored in `settings.json` (`values['chat.lastModel.<kind>']`). */
+export const lastModelFor = (values: Values, kind: string): string => {
+  const saved = loadPref<string>(lastModelPrefKey(kind), '');
+  if (typeof saved === 'string' && saved) return saved;
+  return stringOf(values, lastModelPrefKey(kind));
+};
 
 /** Why a model of agent kind cannot start a chat: (offered known) no longer
  * listed by the agent, else hidden by the kind's visible models. */
@@ -586,14 +595,15 @@ export function startModelOptions(values: Values, kind: string, offered?: readon
 }
 
 /** Remembers the model chosen in a chat of agent kind, for its new chats
- * while purpose.chat.<kind> starts with LAST_MODEL (only then: a choice is no setting
- * otherwise). Says nothing of a failure: the choice itself was made. */
+ * while purpose.chat.<kind> starts with LAST_MODEL (only then: a choice is no
+ * setting otherwise). Persists to client-local prefs (`savePref`) rather than
+ * `settings.json` so ephemeral MRU selections never modify the user's config file. */
 export async function rememberModel(kind: string, model: string): Promise<void> {
   const values = useSettings.getState().values;
-  const key = `chat.lastModel.${kind}`;
+  const key = lastModelPrefKey(kind);
   if (startModelSetting(values, kind) !== LAST_MODEL || lastModelFor(values, kind) === model || values[key]?.locked) return;
   if (useStore.getState().viewOnly) return;
-  await setSetting(key, model);
+  savePref(key, model);
 }
 
 /** Whether compacting from the context ring popover expands the focus-instructions

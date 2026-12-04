@@ -30,7 +30,6 @@ import { hostCaps } from '../host';
 import { t } from '../i18n';
 import { useStore } from '../state/store';
 import * as L from '../term/layout';
-import { registerCorePage } from '../components/settings/pages';
 import { definePlugins, ensurePluginLoaded, setPanelCommand } from './registry';
 import { lazyPlugin } from './lazy';
 import { NewTabGroup } from './api';
@@ -42,7 +41,7 @@ import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
 import { browserMessage } from './browser/api';
 import { appIconComponent } from './browser/appIcons';
-import { onWebAppsChange, resolveApp, useBrowserTabIndicator, WEBAPPS_PAGE } from './browser/webApps';
+import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './browser/webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
 import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
 import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
@@ -100,22 +99,13 @@ function gitDiffTitle(v: L.PluginView): string {
   }
 }
 
-// Desktop-only Settings core page: Web Apps & Profiles (GET/PUT /api/web-apps).
-registerCorePage({
-  id: WEBAPPS_PAGE,
-  order: 75,
-  label: () => t('browser.webApps.settingsTitle'),
-  visible: () => hostCaps().webApps,
-  component: lazy(() => import('./browser/WebAppsSettings').then((m) => ({ default: m.WebAppsSettings }))),
-});
-
 const browserPlugin = lazyPlugin(
   {
     id: BROWSER_PLUGIN,
     title: 'browser.title',
     description: 'browser.description',
     icon: Globe,
-    settings: { section: 'browser' },
+    settings: { section: 'browser', hasLayout: true },
     panels: [{ id: FORWARDS_PANEL, title: 'browser.forwardsPanel.title', icon: Network, command: BrowserCommand.Forwards }],
     sidebar: [{ id: WEBAPPS_SIDEBAR, visible: () => hostCaps().webApps }],
     paneViews: {

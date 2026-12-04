@@ -83,6 +83,11 @@ export function uiRoutes(http: Http, { settings, keybindings, version, uiPages, 
     return c.json(settings.state('ui'));
   });
 
+  app.delete('/api/ui/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
+    c.var.audit.removed = settings.removeUnknown();
+    return c.json(settings.state('ui'));
+  });
+
   // The commands, the default bindings, the user's rules and, per
   // platform, the bindings in effect and their conflicts.
   app.get('/api/keybindings', (c) =>

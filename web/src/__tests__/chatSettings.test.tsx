@@ -12,14 +12,22 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
 
+import { storage } from '../brand';
 import { setLocale, t } from '../i18n';
 import { ChatSettingsPage } from '../plugins/chat/SettingsPage';
-import { isChatProviderEnabled, modelUnavailable, startModelOptions, visibleModelsFor } from '../plugins/chat/api';
+import {
+  isChatProviderEnabled,
+  lastModelFor,
+  modelUnavailable,
+  rememberModel,
+  startModelOptions,
+  visibleModelsFor,
+} from '../plugins/chat/api';
 import { offeredKinds, resetChats } from '../plugins/chat/state';
 import { useProviders } from '../ai/providers';
 import type { ProviderView } from '../ai/types';
-import { useSettings, type SettingDef } from '../settings';
-import { useStore } from '../state/store';
+import { useSettings, type SettingDef, type SettingState, type SettingValue } from '../settings';
+import { loadPref, useStore } from '../state/store';
 import { settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -56,11 +64,12 @@ const agent = (kind: string, o: Partial<ProviderView> = {}): ProviderView => ({
   ...o,
 });
 
-const values = (v: Record<string, unknown>) =>
+const values = (v: Record<string, SettingValue>): Record<string, SettingState> =>
   Object.fromEntries(Object.entries(v).map(([k, x]) => [k, { value: x, source: 'global' as const }]));
 
 beforeEach(() => {
   setLocale('en');
+  storage.remove('chat.lastModel.claude');
   resetChats();
   useSettings.setState({ values: {}, defs: DEFS, loaded: true });
   useProviders.setState({
@@ -79,6 +88,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  storage.remove('chat.lastModel.claude');
   useStore.getState().openSettings(false);
   resetChats();
   vi.unstubAllGlobals();
@@ -135,5 +145,23 @@ describe('chat helpers on the registry', () => {
     // All shown: the agent's default when none is chosen.
     useProviders.setState({ providers: [agent('claude')] });
     expect(startModelOptions(values({ 'purpose.chat.claude': 'claude/' }), 'claude')).toEqual({});
+  });
+
+  it('stores chat.lastModel MRU in client prefs with one-way fallback from legacy settings.json', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    // Falls back one-way to legacy settings.json value when no client pref exists yet.
+    const legacy = values({ 'purpose.chat.claude': 'claude/@last', 'chat.lastModel.claude': 'opus' });
+    expect(lastModelFor(legacy, 'claude')).toBe('opus');
+
+    // Remembering a new model writes to client prefs only (zero PUT requests to settings.json).
+    useSettings.setState({ values: legacy });
+    await rememberModel('claude', 'sonnet');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(loadPref('chat.lastModel.claude', '')).toBe('sonnet');
+    // Client pref takes precedence over stale legacy settings.json value.
+    expect(lastModelFor(legacy, 'claude')).toBe('sonnet');
+    expect(startModelOptions(legacy, 'claude')).toEqual({ model: 'sonnet' });
   });
 });

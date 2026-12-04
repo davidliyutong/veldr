@@ -1,21 +1,18 @@
-// The AI assistant's page in Settings (PluginSettingsDef.layout): the model
-// each task uses (the same picker as Settings › AI › Purposes, writing the
-// same purpose), how commit messages are written (format, the user's
-// instructions, language, recent commits, the diff sent), translation's
-// default language, dictation (its push-to-talk keys among them) and its
-// statistics, inline completion's tuning and statistics, the cached review
-// explanations by machine, repository and file, and the requests' usage.
-// The providers themselves and the local models' downloads are on
-// Settings › AI.
+// The AI assistant's page in Settings (PluginSettingsDef.layout): a read-only
+// summary linking to Settings › AI Providers › Purposes (where task models are
+// chosen) and Local models (where the AI runtime and local models are managed),
+// followed by opt-in agent subscriptions, commit messages, translation's default
+// language, dictation (push-to-talk + statistics + habits), inline completion's
+// tuning and statistics, the cached review explanations, and request usage.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
-import { setSetting, useSettings, type SettingDef } from '../../settings';
+import { useSettings, type SettingDef } from '../../settings';
 import { useStore } from '../../state/store';
-import { ModelPicker } from '../../ai/ModelPicker';
 import { useProviders } from '../../ai/providers';
 import { nameOf } from '../../ai/labels';
+import { parsePurpose } from '../../ai/types';
 import type { PluginSettingsLayoutProps } from '../api';
 import { usePluginOn } from '../registry';
 import {
@@ -36,21 +33,11 @@ import {
   type DictationHabitsResponse,
   type UsageRange,
 } from './api';
-import { AiRuntimeCard } from './LocalModels';
 import { PushToTalkSetting } from './PushToTalkSetting';
 import { useAi } from './state';
 
 const TASKS: readonly AiTaskKind[] = ['commit', 'review', 'explain', 'translate', 'polish', 'complete', 'speech'];
 const RANGES: readonly UsageRange[] = ['7d', '30d', '90d', '365d', 'all'];
-const NEEDS: Record<AiTaskKind, 'text' | 'fim' | 'speech'> = {
-  commit: 'text',
-  review: 'text',
-  explain: 'text',
-  translate: 'text',
-  polish: 'text',
-  complete: 'fim',
-  speech: 'speech',
-};
 
 const pct = (n: number, d: number) => (d > 0 ? `${Math.round((n / d) * 100)}%` : '—');
 const ms = (v?: number) => (v === undefined ? '—' : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
@@ -81,17 +68,11 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
   return (
     <div className="ai-settings">
       {lead}
-      <TaskModels viewOnly={viewOnly} />
+      <TaskModelsSummary hasRuntime={aiOn && Boolean(status?.runtime)} />
       {subRows.length > 0 && (
         <section className="ai-settings-block">
           <h4 className="settings-group">{t('settings.group.aiSubscriptions')}</h4>
           {rows(subRows)}
-        </section>
-      )}
-      {aiOn && status?.runtime && (
-        <section className="ai-settings-block">
-          <h4 className="settings-group">{t('ai.runtime.section')}</h4>
-          <AiRuntimeCard runtime={status.runtime} viewOnly={viewOnly} />
         </section>
       )}
       <section className="ai-settings-block">
@@ -122,60 +103,82 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
   );
 }
 
-/** Each task's model, with why it cannot run when it is chosen but cannot. */
-function TaskModels({ viewOnly }: { viewOnly: boolean }) {
+/** Read-only summary of each task's assigned model, isolation tier, and status,
+ * linking directly to AI Providers › Purposes (and Local models for runtime)
+ * so model pickers and runtime controls exist in one canonical place. */
+function TaskModelsSummary({ hasRuntime }: { hasRuntime: boolean }) {
   const values = useSettings((s) => s.values);
   const status = useAi((s) => s.status);
-  const purposes = useProviders((s) => s.purposes);
+  const providers = useProviders((s) => s.providers);
+  const providerName = (id: string) => {
+    const p = providers.find((x) => x.id === id);
+    return p ? nameOf(p) : id;
+  };
   return (
-    <section className="ai-settings-block">
+    <section className="ai-settings-block" data-ai-models-summary="">
       <div className="ai-settings-head">
         <h4 className="settings-group">{t('settings.group.aiModels')}</h4>
-        <button
-          type="button"
-          className="sm"
-          onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit' })}
-        >
-          {t('ai.models.manageProviders')}
-        </button>
+        <div className="ai-settings-actions">
+          <button
+            type="button"
+            className="sm"
+            onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit' })}
+          >
+            {t('aiProviders.models.openPurposes')}
+          </button>
+          {hasRuntime && (
+            <button
+              type="button"
+              className="sm ghost"
+              onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:local' })}
+            >
+              {t('aiProviders.models.manageRuntime')}
+            </button>
+          )}
+        </div>
       </div>
-      {TASKS.map((task) => {
-        const key = `purpose.ai.${task}`;
-        const decl = purposes.find((p) => p.key === key);
-        const value = String(values[key]?.value ?? '');
-        const info = status?.tasks[task];
-        // Off is the picker's own state: a reason only for a choice that cannot run.
-        const why = value && info && !info.ready && info.reason ? reasonText(info.reason) : undefined;
-        const isolation = value && info?.isolation ? info.isolation : undefined;
-        return (
-          <div key={task} className="setting ai-task-row" data-key={key}>
-            <div className="setting-head">
-              <span className="setting-title">
-                {taskLabel(task)}
-                {isolation && (
-                  <span
-                    className="ai-isolation-badge small muted"
-                    data-isolation={isolation}
-                    title={t(`ai.isolation.${isolation}.desc` as MessageKey)}
-                  >
-                    {isolationLabel(isolation)}
-                  </span>
-                )}
-              </span>
-              <ModelPicker
-                purpose={decl ?? { id: `ai.${task}`, needs: NEEDS[task], allowDefault: NEEDS[task] === 'text', allowLast: false }}
-                value={value}
-                disabled={viewOnly}
-                canAdd={!viewOnly}
-                aria-label={taskLabel(task)}
-                onChange={(v) => void setSetting(key, v)}
-              />
+      <p className="setting-desc">{t('aiProviders.models.configureInPurposes')}</p>
+      <div className="ai-task-table">
+        {TASKS.map((task) => {
+          const key = `purpose.ai.${task}`;
+          const value = String(values[key]?.value ?? '');
+          const parsed = parsePurpose(value);
+          const info = status?.tasks[task];
+          const why = value && info && !info.ready && info.reason ? reasonText(info.reason) : undefined;
+          const isolation = value && info?.isolation ? info.isolation : undefined;
+          const assigned = parsed
+            ? parsed.model
+              ? `${providerName(parsed.provider)} · ${parsed.model}`
+              : providerName(parsed.provider)
+            : t('aiProviders.models.notConfigured');
+          return (
+            <div key={task} className="ai-task-row" data-key={key}>
+              <div className="ai-task-meta">
+                <span className="setting-title">
+                  {taskLabel(task)}
+                  {isolation && (
+                    <span
+                      className="ai-isolation-badge small muted"
+                      data-isolation={isolation}
+                      title={t(`ai.isolation.${isolation}.desc` as MessageKey)}
+                    >
+                      {isolationLabel(isolation)}
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="link small"
+                  onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: key })}
+                >
+                  {assigned}
+                </button>
+              </div>
+              {why && <div className="small ai-task-why">{why}</div>}
             </div>
-            <div className="setting-desc">{t(`ai.task.${task}.desc` as MessageKey)}</div>
-            {why && <div className="small ai-task-why">{why}</div>}
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
     </section>
   );
 }

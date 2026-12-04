@@ -7,6 +7,9 @@ export const en = {
   'browser.description':
     'A browser pane: a web page in a tab, mainly a development server on a machine’s localhost, reached through a port forward. Links to localhost in terminals and documents open in it.',
   'settings.section.browser': 'Browser',
+  'browser.settings.tabs': 'Browser settings sections',
+  'browser.settings.tab.general': 'General',
+  'browser.settings.tab.webApps': 'Web Apps & Profiles',
   'browser.webApps.settingsTitle': 'Web Apps & Profiles',
   'settings.browser.openLinks': 'Open web links',
   'settings.browser.openLinks.desc':

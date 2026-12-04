@@ -635,7 +635,10 @@ img.web-app-icon {
   color: var(--fg);
 }
 
-/* ---------- Web Apps & Profiles settings page ---------- */
+/* ---------- Browser & Web Apps settings page ---------- */
+.browser-settings-tabs {
+  margin-bottom: 12px;
+}
 .webapps-settings {
   display: flex;
   flex-direction: column;
