@@ -1109,4 +1109,76 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     pane.dispose();
     vi.useRealTimers();
   });
+
+  it('sizes the shared WebGL2 canvas backing store from devicePixelContentBoxSize (and falls back to fractional rect * dpr)', () => {
+    const observed: Array<{ el: Element; box?: string; cb: ResizeObserverCallback }> = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private readonly cb: ResizeObserverCallback) {}
+        observe(el: Element, opts?: ResizeObserverOptions) {
+          observed.push({ el, box: opts?.box, cb: this.cb });
+        }
+        disconnect() {}
+      },
+    );
+
+    // 110% Electron zoom on a 1438x800 DIP Retina window -> 2876x1600 physical px,
+    // while integer `window.innerWidth = 1307` * `2.2` = `2875.4` -> `2875` (off by 1px!).
+    Object.defineProperty(window, 'devicePixelRatio', { value: 2.2, configurable: true });
+    Object.defineProperty(window, 'innerWidth', { value: 1307, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 727, configurable: true });
+
+    const host = getSharedWebGLHost(document)!;
+    const canvasObs = observed.find((o) => o.el === host.canvas);
+    expect(canvasObs).toBeDefined();
+    expect(canvasObs!.box).toBe('device-pixel-content-box');
+
+    const compositesBefore = host.stats.composites;
+    canvasObs!.cb(
+      [{ devicePixelContentBoxSize: [{ inlineSize: 2876, blockSize: 1600 }] } as unknown as ResizeObserverEntry],
+      {} as ResizeObserver,
+    );
+    expect(host.canvas.width).toBe(2876);
+    expect(host.canvas.height).toBe(1600);
+    expect(host.stats.composites).toBeGreaterThan(compositesBefore);
+    // Subsequent ensureCanvasSize() keeps the exact physical backing store without truncating back to 2875.
+    expect(host.ensureCanvasSize()).toBe(false);
+    expect(host.canvas.width).toBe(2876);
+
+    resetSharedWebGLHost(document);
+    resetSlotTracker(document);
+
+    // Fallback when engine rejects `device-pixel-content-box` (e.g. Safari): uses fractional canvas rect * dpr.
+    const fallbackObserved: Element[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private readonly cb: ResizeObserverCallback) {
+          void this.cb;
+        }
+        observe(el: Element, opts?: ResizeObserverOptions) {
+          if (opts?.box === 'device-pixel-content-box') throw new TypeError('unsupported box');
+          fallbackObserved.push(el);
+        }
+        disconnect() {}
+      },
+    );
+    const host2 = getSharedWebGLHost(document)!;
+    expect(fallbackObserved).toContain(host2.canvas);
+    vi.spyOn(host2.canvas, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 1438 / 1.1,
+      bottom: 800 / 1.1,
+      width: 1438 / 1.1,
+      height: 800 / 1.1,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    expect(host2.ensureCanvasSize()).toBe(true);
+    expect(host2.canvas.width).toBe(2876);
+    expect(host2.canvas.height).toBe(1600);
+  });
 });

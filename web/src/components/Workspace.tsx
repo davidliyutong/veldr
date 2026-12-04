@@ -1,8 +1,17 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { BellOff, ChevronDown, Columns2, PanelLeft, Pin, Plus, Settings, X } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
+import {
+  computePixelLayout,
+  DEFAULT_DIVIDER_PX,
+  dividerPositionPx,
+  panePixelStyle,
+  pixelEdgeSpan,
+  ratioFromPointerPx,
+  type PixelDivider,
+} from '../term/pixelLayout';
 import { actions, current, focusPaneInLayout, paneRects, paneTitle, tabLabel, tabName, tabStatus } from '../actions';
 import { withView } from '../state/panes';
 import { TerminalView } from './TerminalView';
@@ -795,6 +804,8 @@ const PaneSlot = memo(function PaneSlot({
   );
 });
 
+type HandleTarget = { kind: 'px'; divider: PixelDivider } | { kind: 'pct'; bar: SplitBar };
+
 /** A tab's panes, each placed by its share of the split tree; the panes
  * keep their terminals (and VS Code its window) while the tree around them
  * changes. */
@@ -807,7 +818,6 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
   const panes = L.tabPanes(tab);
   const zoom = zoomed && panes.includes(zoomed) ? zoomed : undefined;
   const rects = zoom ? new Map([[zoom, { x: 0, y: 0, w: 1, h: 1 }]]) : paneRects(tab.root);
-  const bars = zoom || viewOnly ? [] : splitBars(tab.root);
   const keptLimit = usePrefs((s) => s.prefs.keptTerminals);
   // The terminals and file editor/preview panes shown last stay mounted,
   // hidden (keptPanes.ts). They are children of the same list under the same
@@ -858,27 +868,90 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
   // forgotten, not mounted again hidden, where they would not attach.
   useEffect(() => resetKeptPanes, []);
   const body = useRef<HTMLDivElement>(null);
+  const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const alone = panes.length === 1;
+
+  // Track exact integer CSS pixel dimensions of `.tab-panes` so splits land on
+  // integer CSS pixels with explicit 1px interior dividers (term/pixelLayout.ts).
+  useLayoutEffect(() => {
+    const el = body.current;
+    if (!el) return;
+    const update = (w: number, h: number) => {
+      if (el.hidden) return;
+      const width = Math.max(0, Math.round(w));
+      const height = Math.max(0, Math.round(h));
+      setContainerSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    const readNow = () => {
+      const r = el.getBoundingClientRect();
+      update(r.width, r.height);
+    };
+    readNow();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries?.[entries.length - 1];
+      if (!entry) {
+        readNow();
+        return;
+      }
+      const box = entry.contentBoxSize?.[0];
+      if (box) update(box.inlineSize, box.blockSize);
+      else update(entry.contentRect.width, entry.contentRect.height);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Re-measure synchronously when returning from hidden (e.g. closing Settings tab).
+  useLayoutEffect(() => {
+    if (hidden) return;
+    const el = body.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const width = Math.max(0, Math.round(r.width));
+    const height = Math.max(0, Math.round(r.height));
+    setContainerSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+  }, [hidden]);
+
+  const measured = containerSize.width > 0 && containerSize.height > 0;
+  const pixelLayout = useMemo(
+    () => (measured && !zoom ? computePixelLayout(tab.root, containerSize.width, containerSize.height, DEFAULT_DIVIDER_PX) : null),
+    [measured, zoom, tab.root, containerSize.width, containerSize.height],
+  );
+  const fallbackBars = useMemo(() => (zoom || pixelLayout ? [] : splitBars(tab.root)), [zoom, pixelLayout, tab.root]);
 
   // A zoomed pane that left the tab is no longer zoomed.
   useEffect(() => {
     if (zoomed && !panes.includes(zoomed)) useStore.getState().setZoomed(undefined);
   }, [zoomed, panes.join()]);
 
-  const dragBar = (e: React.PointerEvent<HTMLDivElement>, bar: SplitBar) => {
+  const dragBar = (e: React.PointerEvent<HTMLDivElement>, target: HandleTarget) => {
     e.preventDefault();
     const handleEl = e.currentTarget;
     const box = body.current!.getBoundingClientRect();
+    const axis = target.kind === 'px' ? target.divider.axis : target.bar.axis;
+    const path = target.kind === 'px' ? target.divider.path : target.bar.path;
+    const initialRatio = target.kind === 'px' ? target.divider.ratio : target.bar.ratio;
     const ratioAt = (ev: { clientX: number; clientY: number }) => {
+      if (target.kind === 'px') {
+        const pointer = axis === 'horizontal' ? ev.clientX - box.left : ev.clientY - box.top;
+        return ratioFromPointerPx(target.divider, pointer, DEFAULT_DIVIDER_PX);
+      }
+      const bar = target.bar;
+      if (box.width <= 0 || box.height <= 0) return bar.ratio;
       const r =
         bar.axis === 'horizontal'
           ? ((ev.clientX - box.left) / box.width - bar.area.x) / bar.area.w
           : ((ev.clientY - box.top) / box.height - bar.area.y) / bar.area.h;
       return Math.min(0.9, Math.max(0.1, r));
     };
-    const posOf = (ratio: number) => pct(bar.axis === 'horizontal' ? bar.area.x + bar.area.w * ratio : bar.area.y + bar.area.h * ratio);
+    const posOf = (ratio: number) => {
+      if (target.kind === 'px') return `${dividerPositionPx(target.divider, ratio, DEFAULT_DIVIDER_PX)}px`;
+      const bar = target.bar;
+      return pct(bar.axis === 'horizontal' ? bar.area.x + bar.area.w * ratio : bar.area.y + bar.area.h * ratio);
+    };
     let moved = false;
-    const cls = bar.axis === 'horizontal' ? DragClass.Resizing : DragClass.ResizingRow;
+    const cls = axis === 'horizontal' ? DragClass.Resizing : DragClass.ResizingRow;
     const move = (ev: PointerEvent) => {
       if (!moved) {
         document.body.classList.add(cls);
@@ -896,12 +969,12 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       // A press without a move (the first click of a double click) leaves the ratio.
       if (!moved) return;
       if (!commit) {
-        handleEl.style.setProperty('--split-pos', posOf(bar.ratio));
+        handleEl.style.setProperty('--split-pos', posOf(initialRatio));
         return;
       }
       const ratio = ratioAt(ev);
       handleEl.style.setProperty('--split-pos', posOf(ratio));
-      if (panes[0]) terms.mutate(m, (l) => setSplitRatio(l, panes[0], bar.path, ratio));
+      if (panes[0]) terms.mutate(m, (l) => setSplitRatio(l, panes[0], path, ratio));
     };
     const up = (ev: PointerEvent) => finish(ev, true);
     const cancel = (ev: PointerEvent) => finish(ev, false);
@@ -918,6 +991,12 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
         ...[...rects].map(([key, r]) => {
           const leaf = L.leafOf(tab.root, key);
           if (!leaf) return null;
+          const pr = pixelLayout?.panes.get(key);
+          const pos = pr
+            ? panePixelStyle(pr, pixelLayout!.width, pixelLayout!.height)
+            : zoom && measured
+              ? { left: '0px', top: '0px', width: '100%', height: '100%' }
+              : { left: pct(r.x), top: pct(r.y), width: pct(r.w), height: pct(r.h) };
           return (
             <PaneSlot
               // Machines name their terminals alike ("t1" on each): the
@@ -929,10 +1008,10 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
               pane={key}
               leaf={leaf}
               ws={ws}
-              left={pct(r.x)}
-              top={pct(r.y)}
-              width={pct(r.w)}
-              height={pct(r.h)}
+              left={pos.left}
+              top={pos.top}
+              width={pos.width}
+              height={pos.height}
               focused={key === tab.focused}
               alone={alone}
               zoomed={!!zoom}
@@ -994,25 +1073,88 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
           />
         )),
       ]}
-      {bars.map((b) => {
-        const style: React.CSSProperties =
-          b.axis === 'horizontal'
-            ? ({ '--split-pos': pct(b.area.x + b.area.w * b.ratio), top: pct(b.area.y), height: pct(b.area.h) } as React.CSSProperties)
-            : ({ '--split-pos': pct(b.area.y + b.area.h * b.ratio), left: pct(b.area.x), width: pct(b.area.w) } as React.CSSProperties);
-        return (
-          <div
-            key={b.path.map(Number).join('') || 'root'}
-            className={`split-handle ${b.axis === 'horizontal' ? 'h' : 'v'}`}
-            style={style}
-            role="separator"
-            aria-orientation={b.axis === 'horizontal' ? 'vertical' : 'horizontal'}
-            title={t('pane.dividerHint')}
-            onPointerDown={(e) => e.button === 0 && dragBar(e, b)}
-            // A double click shares the split equally again.
-            onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
-          />
-        );
-      })}
+      {pixelLayout
+        ? pixelLayout.dividers.map((d) => {
+            if (d.w <= 0 || d.h <= 0) return null;
+            const style: React.CSSProperties =
+              d.axis === 'horizontal'
+                ? {
+                    left: `${d.x}px`,
+                    top: `${d.y}px`,
+                    width: `${d.w}px`,
+                    height: pixelEdgeSpan(d.y, d.h, pixelLayout.height),
+                  }
+                : {
+                    left: `${d.x}px`,
+                    top: `${d.y}px`,
+                    width: pixelEdgeSpan(d.x, d.w, pixelLayout.width),
+                    height: `${d.h}px`,
+                  };
+            return <div key={`div:${d.path.map(Number).join('') || 'root'}`} className="split-divider" style={style} aria-hidden="true" />;
+          })
+        : fallbackBars.map((b) => {
+            const style: React.CSSProperties =
+              b.axis === 'horizontal'
+                ? { left: pct(b.area.x + b.area.w * b.ratio), top: pct(b.area.y), width: `${DEFAULT_DIVIDER_PX}px`, height: pct(b.area.h) }
+                : { left: pct(b.area.x), top: pct(b.area.y + b.area.h * b.ratio), width: pct(b.area.w), height: `${DEFAULT_DIVIDER_PX}px` };
+            return <div key={`div:${b.path.map(Number).join('') || 'root'}`} className="split-divider" style={style} aria-hidden="true" />;
+          })}
+      {!viewOnly &&
+        (pixelLayout
+          ? pixelLayout.dividers.map((d) => {
+              const style: React.CSSProperties =
+                d.axis === 'horizontal'
+                  ? ({
+                      '--split-pos': `${d.x}px`,
+                      top: `${d.y}px`,
+                      height: pixelEdgeSpan(d.y, d.h, pixelLayout.height),
+                    } as React.CSSProperties)
+                  : ({
+                      '--split-pos': `${d.y}px`,
+                      left: `${d.x}px`,
+                      width: pixelEdgeSpan(d.x, d.w, pixelLayout.width),
+                    } as React.CSSProperties);
+              return (
+                <div
+                  key={d.path.map(Number).join('') || 'root'}
+                  className={`split-handle ${d.axis === 'horizontal' ? 'h' : 'v'}`}
+                  style={style}
+                  role="separator"
+                  aria-orientation={d.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+                  title={t('pane.dividerHint')}
+                  onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'px', divider: d })}
+                  // A double click shares the split equally again.
+                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], d.path, 0.5))}
+                />
+              );
+            })
+          : fallbackBars.map((b) => {
+              const style: React.CSSProperties =
+                b.axis === 'horizontal'
+                  ? ({
+                      '--split-pos': pct(b.area.x + b.area.w * b.ratio),
+                      top: pct(b.area.y),
+                      height: pct(b.area.h),
+                    } as React.CSSProperties)
+                  : ({
+                      '--split-pos': pct(b.area.y + b.area.h * b.ratio),
+                      left: pct(b.area.x),
+                      width: pct(b.area.w),
+                    } as React.CSSProperties);
+              return (
+                <div
+                  key={b.path.map(Number).join('') || 'root'}
+                  className={`split-handle ${b.axis === 'horizontal' ? 'h' : 'v'}`}
+                  style={style}
+                  role="separator"
+                  aria-orientation={b.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+                  title={t('pane.dividerHint')}
+                  onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'pct', bar: b })}
+                  // A double click shares the split equally again.
+                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
+                />
+              );
+            }))}
     </div>
   );
 });

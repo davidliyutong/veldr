@@ -320,6 +320,15 @@ export class TermPane {
   private lastPxW = 0;
   private lastPxH = 0;
   private lastMeasureDpr = 0;
+  private deviceBox?: {
+    w: number;
+    h: number;
+    dpr: number;
+    rectW: number;
+    rectH: number;
+    clientW: number;
+    clientH: number;
+  };
   private grid = { cols: 0, rows: 0 };
   /** The grid last sent to the core on the current attach/stream. */
   private sentGrid = { cols: 0, rows: 0 };
@@ -394,8 +403,30 @@ export class TermPane {
     const mc = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(8, 8) : document.createElement('canvas');
     this.measureCtx = mc.getContext('2d') as CanvasRenderingContext2D;
     this.preferCanvas = !!o.standalone || /(?:^|[?&])renderer=canvas(?:&|$)/.test(location.search);
-    this.ro = new ResizeObserver(() => this.measureSize());
-    this.ro.observe(host);
+    this.ro = new ResizeObserver((entries) => {
+      const entry = entries?.[entries.length - 1];
+      const dpBox = entry?.devicePixelContentBoxSize?.[0];
+      if (dpBox) {
+        const rect = this.host.getBoundingClientRect();
+        this.deviceBox = {
+          w: Math.max(0, Math.round(dpBox.inlineSize)),
+          h: Math.max(0, Math.round(dpBox.blockSize)),
+          dpr: window.devicePixelRatio || 1,
+          rectW: rect.width,
+          rectH: rect.height,
+          clientW: this.host.clientWidth,
+          clientH: this.host.clientHeight,
+        };
+      } else {
+        this.deviceBox = undefined;
+      }
+      this.measureSize();
+    });
+    try {
+      this.ro.observe(host, { box: 'device-pixel-content-box' });
+    } catch {
+      this.ro.observe(host);
+    }
     this.offWinResize = slotTrackerFor(host.ownerDocument ?? document).onWindowResize(() => this.measureSize());
     this.offConnection = o.onConnection((up) => {
       if (!up) return;
@@ -569,6 +600,37 @@ export class TermPane {
     if ((window.devicePixelRatio || 1) !== this.dpr) this.setAppearance(this.appearance, { forceMetrics: true });
   };
 
+  /** Exact physical backing-store size of `.term-host` in device pixels:
+   * prefers `ResizeObserver`'s `devicePixelContentBoxSize` when fresh, then
+   * `Math.round(rect * dpr)`, falling back to `clientWidth/Height * dpr` for
+   * headless/jsdom hosts without layout geometry. */
+  private hostDeviceSize(): { w: number; h: number } {
+    const rect = this.host.getBoundingClientRect();
+    const clientW = this.host.clientWidth;
+    const clientH = this.host.clientHeight;
+    const db = this.deviceBox;
+    if (
+      db &&
+      db.dpr === this.dpr &&
+      Math.abs(rect.width - db.rectW) < 0.01 &&
+      Math.abs(rect.height - db.rectH) < 0.01 &&
+      clientW === db.clientW &&
+      clientH === db.clientH
+    ) {
+      return { w: db.w, h: db.h };
+    }
+    if (rect.width > 0 && rect.height > 0) {
+      return {
+        w: Math.max(0, Math.round(rect.width * this.dpr)),
+        h: Math.max(0, Math.round(rect.height * this.dpr)),
+      };
+    }
+    return {
+      w: Math.max(0, Math.round(clientW * this.dpr)),
+      h: Math.max(0, Math.round(clientH * this.dpr)),
+    };
+  }
+
   /** The grid that fits the pane; a new one resizes the terminal and the program's. */
   private measureSize(force = false) {
     const m = this.metrics;
@@ -577,8 +639,7 @@ export class TermPane {
     // may be seen first. The cells are measured again for the new ratio
     // (setAppearance measures the size after them), so text stays sharp.
     if ((window.devicePixelRatio || 1) !== this.dpr) return this.setAppearance(this.appearance, { forceMetrics: true });
-    const w = Math.round(this.host.clientWidth * this.dpr);
-    const h = Math.round(this.host.clientHeight * this.dpr);
+    const { w, h } = this.hostDeviceSize();
     if (w <= 0 || h <= 0) {
       this.collapsed = true;
       this.lastPxW = 0;
@@ -596,8 +657,9 @@ export class TermPane {
     this.lastMeasureDpr = this.dpr;
     this.renderer.resize(w, h);
     if (!this.renderer.shared && this.canvas) {
-      this.canvas.style.width = `${w / this.dpr}px`;
-      this.canvas.style.height = `${h / this.dpr}px`;
+      // Backing store matches exact physical pixels; CSS fills 100% of `.term-host`.
+      if (this.canvas.style.width !== '100%') this.canvas.style.width = '100%';
+      if (this.canvas.style.height !== '100%') this.canvas.style.height = '100%';
     }
     const cols = Math.max(2, Math.floor(w / m.cw));
     const rows = Math.max(1, Math.floor(h / m.ch));
@@ -785,7 +847,12 @@ export class TermPane {
             this.schedule();
           }
           if (!observe) this.scheduleResizeVerify();
-          if (this.focused) this.o.connection.focus(s, true);
+          const focusedNow = this.isFocused();
+          if (focusedNow !== this.focused) {
+            this.onFocusChange();
+          } else if (this.focused) {
+            this.o.connection.focus(s, true);
+          }
           // The theme or font may have changed while attaching.
           if (!observe && JSON.stringify(this.display()) !== this.sentDisplay) this.configure(term);
           // What was typed while it attached again for a prelude.
@@ -1002,10 +1069,12 @@ export class TermPane {
     if (shown) {
       this.lastPxW = 0;
       this.lastPxH = 0;
+      this.deviceBox = undefined;
       this.setAppearance(this.appearance);
       if (this.findQuery && this.term && !this.term.findComplete()) this.scheduleFindTick();
       return;
     }
+    this.deviceBox = undefined;
     this.cancelScheduledDraw();
     this.cancelFindRaf();
     this.cancelHoldTimer();
@@ -1233,7 +1302,15 @@ export class TermPane {
   // ---- input ----
 
   focus() {
+    const wasFocused = this.focused;
     this.textarea.focus({ preventScroll: true });
+    this.onFocusChange();
+    // Explicitly focusing an already-focused terminal (e.g. clicking an Inbox
+    // item or clicking inside it after a turn completes) flushes focus so the
+    // hub marks any newly finished turn seen without resending VT focus-in.
+    if (wasFocused && this.focused && this.stream !== undefined) {
+      this.o.connection.focus(this.stream, true);
+    }
   }
 
   /** Whether send now delivers bytes, or holds them for the stream the pane
@@ -1301,10 +1378,14 @@ export class TermPane {
     this.host.addEventListener('drop', this.onDrop, { signal });
     this.host.addEventListener('mouseleave', this.onMouseLeave, { signal });
     this.host.addEventListener('mousemove', this.onHostMove, { signal });
+    const win = ta.ownerDocument?.defaultView ?? window;
+    win.addEventListener('focus', this.onFocusChange, { signal });
+    win.addEventListener('blur', this.onFocusChange, { signal });
     window.addEventListener('mousemove', this.onMouseMove, { signal });
     window.addEventListener('mouseup', this.onMouseUp, { signal });
     window.addEventListener('keydown', this.onModifier, { signal });
     window.addEventListener('keyup', this.onModifier, { signal });
+    this.focused = this.isFocused();
   }
 
   private onKeyDown = (ev: KeyboardEvent) => {
@@ -1435,8 +1516,13 @@ export class TermPane {
       .catch(() => {});
   }
 
+  private isFocused(): boolean {
+    const doc = this.textarea.ownerDocument ?? document;
+    return doc.activeElement === this.textarea && doc.hasFocus();
+  }
+
   private onFocusChange = () => {
-    const f = document.activeElement === this.textarea;
+    const f = this.isFocused();
     if (f === this.focused) return;
     this.focused = f;
     if (!f) this.showPreedit('');

@@ -270,7 +270,11 @@
   position: absolute;
   inset: 0;
   overflow: hidden;
-  background: var(--line);
+}
+/* Opaque backdrop behind panes when neither a see-through window material nor
+   the shared WebGL2 canvas layer is active. */
+:root:not([data-material]):not([data-term-layer='shared']) .tab-panes {
+  background: var(--bg);
 }
 /* Under the settings tab: mounted, not shown (its slots take VS Code's and
    the browser's windows off screen). */
@@ -282,16 +286,12 @@
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  padding: 0 1px 1px 0;
   /* Style containment only. Layout or paint containment would make each
      pane a stacking context and the containing block of fixed elements:
      Monaco's hover and suggest widgets, fixed by window coordinates, would
      land off by the pane's offset and be cut at the pane's edges (paint).
      Panes not shown skip rendering (.pane.kept). */
   contain: style;
-}
-.tab-panes.alone .pane {
-  padding: 0;
 }
 /* A terminal or pane kept while another tab is shown (keptPanes.ts): mounted
    and attached, skipped by layout/paint via content-visibility and out of the
@@ -319,6 +319,13 @@
 .pane-header .pane-plugin-actions + .pane-actions {
   margin-left: 0;
 }
+/* Explicit 1px interior separator between split siblings (term/pixelLayout.ts). */
+.split-divider {
+  position: absolute;
+  z-index: 1;
+  background: var(--line);
+  pointer-events: none;
+}
 /* A split's handle: dragged, it sets the split's ratio. */
 .split-handle {
   position: absolute;
@@ -327,13 +334,13 @@
 .split-handle.h {
   left: var(--split-pos);
   width: 7px;
-  margin-left: -4px;
+  margin-left: -3px;
   cursor: col-resize;
 }
 .split-handle.v {
   top: var(--split-pos);
   height: 7px;
-  margin-top: -4px;
+  margin-top: -3px;
   cursor: row-resize;
 }
 .split-handle:hover,
@@ -488,18 +495,14 @@
 :root[data-term-layer='shared'] .tab-panes {
   background: transparent;
 }
-:root[data-term-layer='shared'] .tab-panes:not(.alone) > .pane {
-  padding: 0;
-  border-right: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-}
 :root[data-term-layer='shared'] .term-host[data-renderer='webgl'] {
   background: transparent;
 }
 .term-canvas {
   position: absolute;
-  left: 0;
-  top: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   display: block;
 }
 .term-input {

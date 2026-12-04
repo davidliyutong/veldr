@@ -239,6 +239,14 @@ export class SharedWebGLHost {
   private readonly slots = new Set<SharedGLSlotRenderer>();
   private readonly pendingDraws = new Set<() => void>();
   private readonly offFrame: () => void;
+  private readonly canvasRo?: ResizeObserver;
+  private observedDeviceW = 0;
+  private observedDeviceH = 0;
+  private observedForDpr = 0;
+  private observedForRectW = 0;
+  private observedForRectH = 0;
+  private observedForWinW = 0;
+  private observedForWinH = 0;
 
   bgProg!: WebGLProgram;
   glyphProg!: WebGLProgram;
@@ -291,6 +299,42 @@ export class SharedWebGLHost {
     doc.documentElement.dataset.termLayer = 'shared';
     canvas.addEventListener('webglcontextlost', this.onContextLost);
     canvas.addEventListener('webglcontextrestored', this.onContextRestored);
+
+    // Track exact physical device-pixel backing-store size via ResizeObserver
+    // so fractional zoomed viewports (e.g. Electron 110%/125%/150%) match
+    // Blink's composited canvas pixel-for-pixel instead of truncating to integer
+    // `window.innerWidth * dpr`.
+    const RO = this.win?.ResizeObserver ?? (typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined);
+    if (RO) {
+      this.canvasRo = new RO((entries) => {
+        if (this.disposed) return;
+        const entry = entries?.[entries.length - 1];
+        const dpBox = entry?.devicePixelContentBoxSize?.[0];
+        if (dpBox && dpBox.inlineSize > 0 && dpBox.blockSize > 0) {
+          const rect = this.canvas.getBoundingClientRect();
+          this.observedDeviceW = Math.round(dpBox.inlineSize);
+          this.observedDeviceH = Math.round(dpBox.blockSize);
+          this.observedForDpr = this.win?.devicePixelRatio || 1;
+          this.observedForRectW = rect.width;
+          this.observedForRectH = rect.height;
+          this.observedForWinW = this.win?.innerWidth || this.doc.documentElement?.clientWidth || 0;
+          this.observedForWinH = this.win?.innerHeight || this.doc.documentElement?.clientHeight || 0;
+        } else if (entry) {
+          this.observedDeviceW = 0;
+          this.observedDeviceH = 0;
+        }
+        if (this.ensureCanvasSize()) {
+          this.needsComposite = true;
+          if (!this.inBatch) this.composite();
+        }
+      });
+      try {
+        this.canvasRo.observe(canvas, { box: 'device-pixel-content-box' });
+      } catch {
+        this.canvasRo.observe(canvas);
+      }
+    }
+
     this.ensureCanvasSize();
 
     this.offFrame = this.tracker.onFrame((changed) => {
@@ -380,13 +424,24 @@ export class SharedWebGLHost {
     if (!this.inBatch && !this.disposed) this.composite();
   }
 
-  /** Ensures shared canvas pixel dimensions match window viewport * DPR. */
+  /** Ensures shared canvas pixel dimensions match exact physical backing-store
+   * pixels (preferring `devicePixelContentBoxSize`, then `canvas.getBoundingClientRect() * dpr`,
+   * and finally `window.innerWidth/Height * dpr` in headless/jsdom environments). */
   ensureCanvasSize(): boolean {
     const dpr = this.win?.devicePixelRatio || 1;
+    const rect = this.canvas.getBoundingClientRect();
     const vw = this.win?.innerWidth || this.doc.documentElement?.clientWidth || 0;
     const vh = this.win?.innerHeight || this.doc.documentElement?.clientHeight || 0;
-    const targetW = Math.max(0, Math.round(vw * dpr));
-    const targetH = Math.max(0, Math.round(vh * dpr));
+    const hasRect = rect.width > 0 && rect.height > 0;
+    const observedFresh =
+      this.observedDeviceW > 0 &&
+      this.observedDeviceH > 0 &&
+      dpr === this.observedForDpr &&
+      (hasRect
+        ? Math.abs(rect.width - this.observedForRectW) < 0.01 && Math.abs(rect.height - this.observedForRectH) < 0.01
+        : vw === this.observedForWinW && vh === this.observedForWinH);
+    const targetW = observedFresh ? this.observedDeviceW : Math.max(0, Math.round((hasRect ? rect.width : vw) * dpr));
+    const targetH = observedFresh ? this.observedDeviceH : Math.max(0, Math.round((hasRect ? rect.height : vh) * dpr));
     if (targetW === this.canvas.width && targetH === this.canvas.height) return false;
     this.canvas.width = targetW;
     this.canvas.height = targetH;
@@ -603,6 +658,7 @@ export class SharedWebGLHost {
       this.raf = undefined;
     }
     this.offFrame();
+    this.canvasRo?.disconnect();
     this.pendingDraws.clear();
     for (const slot of [...this.slots]) slot.dispose();
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);

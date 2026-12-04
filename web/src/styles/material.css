@@ -32,15 +32,10 @@
 :root[data-material] .workspace-body:not(:has(> .tab-panes, > .settings-panel)) {
   background: color-mix(in srgb, var(--bg) var(--content-alpha), transparent);
 }
-/* The panes' lines: each pane's right and bottom edge rather than the
-   background they were gaps in, which would lie under every terminal. */
+/* Interior split lines are explicit 1px .split-divider elements rather than
+   .tab-panes background, which stays transparent so the material shines through. */
 :root[data-material] .tab-panes {
   background: transparent;
-}
-:root[data-material] .tab-panes:not(.alone) > .pane {
-  padding: 0;
-  border-right: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
 }
 :root[data-material] .term-host {
   background: transparent;

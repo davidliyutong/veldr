@@ -93,6 +93,7 @@ class Link implements TermLink {
   handler?: StreamHandler;
   written: string[] = [];
   resized: Array<[number, number]> = [];
+  focused: Array<[number, boolean]> = [];
   detached: number[] = [];
   acked = 0;
   held = false;
@@ -116,17 +117,19 @@ class Link implements TermLink {
   resize(_s: number, cols: number, rows: number) {
     this.resized.push([cols, rows]);
   }
-  focus() {}
+  focus(s: number, focused: boolean) {
+    this.focused.push([s, focused]);
+  }
   detach(s: number) {
     this.detached.push(s);
   }
 }
 
 /** The pane's ResizeObservers, to tell them the pane's size changed. */
-const observers: Array<() => void> = [];
+const observers: Array<(entries?: ResizeObserverEntry[]) => void> = [];
 class FakeResizeObserver {
-  constructor(private readonly cb: () => void) {
-    observers.push(() => this.cb());
+  constructor(private readonly cb: ResizeObserverCallback) {
+    observers.push((entries) => this.cb(entries ?? [], this as unknown as ResizeObserver));
   }
   observe() {}
   disconnect() {}
@@ -1108,6 +1111,112 @@ describe('a terminal’s pane', () => {
         { y: 0, from: 0, to: 9 },
         { y: 1, from: 0, to: 4 },
       ]);
+    });
+  });
+
+  describe('focus-to-seen and Canvas 2D physical backing store', () => {
+    it('tracks document.hasFocus() and window focus/blur so done turns are never stranded in Inbox', async () => {
+      let winFocused = false;
+      vi.spyOn(document, 'hasFocus').mockImplementation(() => winFocused);
+
+      const { p } = pane();
+      await loadEmulator();
+      expect(link.focused).toEqual([]);
+
+      // Focusing textarea while window is unfocused does NOT claim focus on the stream.
+      p.focus();
+      expect(link.focused).toEqual([]);
+
+      // Window regains focus while textarea is activeElement -> reports focus(stream, true).
+      winFocused = true;
+      window.dispatchEvent(new Event('focus'));
+      expect(link.focused).toEqual([[1, true]]);
+
+      // Window blurs while textarea remains document.activeElement -> reports focus(stream, false).
+      winFocused = false;
+      window.dispatchEvent(new Event('blur'));
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, false],
+      ]);
+
+      // Window regains focus -> reports focus(stream, true) again so finished turns clear.
+      winFocused = true;
+      window.dispatchEvent(new Event('focus'));
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, false],
+        [1, true],
+      ]);
+
+      // Explicitly calling focus() while already focused flushes focus(stream, true) to the hub.
+      p.focus();
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, false],
+        [1, true],
+        [1, true],
+      ]);
+    });
+
+    it('flushes focus(stream, true) when a stream attaches or reconnects while already focused', async () => {
+      let connection: (up: boolean) => void = () => {};
+      const onConnection = (fn: (up: boolean) => void) => ((connection = fn), () => {});
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+
+      link.held = true;
+      const { p } = pane(800, 400, { onConnection });
+      // Focus before stream attaches.
+      p.focus();
+      await loadEmulator();
+      expect(link.focused).toEqual([]);
+
+      // Stream attaches -> flushes focus(1, true).
+      link.held = false;
+      link.release!();
+      await settle();
+      expect(link.focused).toEqual([[1, true]]);
+
+      // Stream drops and reconnects while still focused -> flushes focus(1, true) again.
+      link.handler!.closed('disconnected');
+      connection(true);
+      await settle();
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, true],
+      ]);
+    });
+
+    it('sizes Canvas 2D fallback backing store from devicePixelContentBoxSize and fills host at 100% CSS', async () => {
+      Object.defineProperty(window, 'devicePixelRatio', { value: 1.25, configurable: true });
+      const { size } = pane(500, 300, { standalone: true });
+      const host = document.body.lastElementChild as HTMLElement;
+      const canvas = host.querySelector('canvas')!;
+      vi.spyOn(host, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 500.4,
+        bottom: 300.4,
+        width: 500.4,
+        height: 300.4,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      await loadEmulator();
+
+      // Without devicePixelContentBoxSize: uses Math.round(rect * dpr) = 626x376 (not truncated clientWidth * dpr = 625x375),
+      // and styles canvas at 100% rather than fractional px.
+      expect(renderers.at(-1)?.size).toEqual([626, 376]);
+      expect(canvas.style.width).toBe('100%');
+      expect(canvas.style.height).toBe('100%');
+
+      // With devicePixelContentBoxSize delivered by ResizeObserver: uses exact physical device pixels.
+      observers.forEach((f) => f([{ devicePixelContentBoxSize: [{ inlineSize: 627, blockSize: 377 }] } as unknown as ResizeObserverEntry]));
+      expect(renderers.at(-1)?.size).toEqual([627, 377]);
+      expect(canvas.style.width).toBe('100%');
+      expect(canvas.style.height).toBe('100%');
+      void size;
     });
   });
 });
