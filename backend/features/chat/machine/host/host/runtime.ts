@@ -1,0 +1,253 @@
+// Host configuration types, timing defaults, request option/env validation,
+// unix socket locking/binding, and response formatting helpers.
+import { constants as fsc, lstatSync, openSync, statSync } from 'node:fs';
+import { connect, type Server, type Socket } from 'node:net';
+import type { ChatSpec } from '#shared/agents/kinds.ts';
+import type { Logger } from '#shared/lib/log.ts';
+import * as chat from '#shared/proto/chatproto/index.ts';
+import { listenUnix } from '#machine/sockets.ts';
+import { closeQuietly, tryLock } from '#machine/sys/fs.ts';
+import type { Adapters, ClientInfo } from '../../adapter.ts';
+import { validOption } from '../chat.ts';
+import type { Env } from '../env.ts';
+import type { SubscriberLimits } from '../subscriber.ts';
+
+/** The host's times, in ms, which tests shorten. */
+export interface HostTiming {
+  /** How long the host stays without an agent process and a connection. */
+  idleExit: number;
+  /** How long an agent has to make its session or list its sessions. */
+  startTimeout: number;
+  /** How long an agent has to answer a command. */
+  callTimeout: number;
+  /** How long an adapter has to end its agent gracefully. */
+  closeGrace: number;
+  /** How long the agents have after SIGTERM on a signal. */
+  killAfter: number;
+  /** The unit of idleStopMinutes. */
+  minute: number;
+  /** The unit of retentionDays. */
+  day: number;
+  /** How often the journal's bounds are checked. */
+  enforceEvery: number;
+  /** How long changes of a chat its adapter states wait to be told together. */
+  infoDelay: number;
+  /** How long after it began to stop a host is ended by exit. */
+  stopDeadline: number;
+  /** How long a connection has to send its request, and to take an answer. */
+  requestTimeout: number;
+  /** How long the attached connections have to take the end of their chats
+   * when the host stops. */
+  stopFlush: number;
+}
+
+export const HOST_TIMING: HostTiming = {
+  idleExit: 60_000,
+  startTimeout: 60_000,
+  callTimeout: 30_000,
+  closeGrace: 10_000,
+  killAfter: 300,
+  minute: 60_000,
+  day: 24 * 3600_000,
+  enforceEvery: 3600_000,
+  infoDelay: 250,
+  stopDeadline: chat.STOP_GRACE_MS,
+  requestTimeout: 10_000,
+  stopFlush: 2000,
+};
+
+/** The connections served at a time. */
+export const MAX_CONNS = 256;
+export const MAX_REFUSING = 8;
+/** The session listings and model probes that may run at a time, how many
+ * more wait in FIFO order before refusing, and the commands one attached
+ * connection may have waiting for an agent. */
+export const MAX_PROBES = 4;
+export const MAX_PROBE_QUEUE = 16;
+export const MAX_CALLS = 8;
+/** The most kinds Op.Agents asks about. */
+export const MAX_KINDS = 64;
+const MAX_CHAT_ENV = 1000;
+const MAX_CHAT_ENV_NAME = 128;
+const MAX_CHAT_ENV_VALUE = 64 << 10;
+const CHAT_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** How much of a line that is too long is read before the answer that
+ * says so, for the answer to reach a client still writing. */
+export const MAX_DISCARD = 4 * chat.MAX_LINE;
+/** How many bytes of events are written between two checks of the
+ * journal's bounds; they are checked every enforceEvery besides. */
+export const ENFORCE_BYTES = 1 << 20;
+/** How long a host that starts waits for one that may serve the socket
+ * already. */
+const DIAL_MS = 1000;
+
+/** The most events a window of an attach (Op.Attach tail or around) spans
+ * when it is made to start at the oldest queued message still waiting; a
+ * message waiting from before that is sent with the attach's answer
+ * instead (Response.queued), its turn not replayed. */
+export const QUEUED_WINDOW_MAX = 2000;
+
+/** The most bytes of the queued events an attach's answer carries
+ * (Response.queued): those beyond are left out. */
+export const QUEUED_HEAD_BYTES = chat.MAX_EVENTS_PAGE_BYTES;
+
+/** Serve's error when another host serves the run directory's socket. */
+export class RunningError extends Error {
+  constructor(detail = '') {
+    super(`chathost: another chat host serves the socket${detail ? `: ${detail}` : ''}`);
+    this.name = 'RunningError';
+  }
+}
+
+export interface HostOptionsBase<THost = unknown> {
+  /** The instance's data directory: the journal is this host's DB_NAME in it. */
+  base: string;
+  /** The instance's run directory, which exists and is the user's alone
+   * (0700): the host serves SOCKET_NAME in it. */
+  run: string;
+  logger: Logger;
+  /** The adapters, by name (hosts/machine/features.ts chatAdapters). */
+  adapters: Adapters;
+  /** The chat spec of a kind (#shared/agents/kinds.ts chatSpec). */
+  spec: (kind: string) => ChatSpec | undefined;
+  /** Who the agents are told their client is. */
+  client: ClientInfo;
+  /** Ends the host gracefully. */
+  signal?: AbortSignal;
+  /** Subscribes to the signals the terminal core sends to end the host
+   * (SIGHUP, SIGTERM, SIGINT): on the first, every agent's process group
+   * gets SIGTERM and the adapters end their agents; what is left gets
+   * SIGKILL at the next signal, or killAfter later at the latest. Returns
+   * the unsubscription. */
+  signals?: (on: (sig: string) => void) => () => void;
+  /** Ends the process of a host that has not ended stopDeadline after it
+   * began to stop (something of it hangs): its children's groups are
+   * killed, and exit(1) is called. */
+  exit?: (code: number) => void;
+  timing?: Partial<HostTiming>;
+  /** Replaces the settings, not clamped, until a configure (tests). */
+  settings?: chat.HostSettings;
+  /** Replaces the login shell that tells the user's environment (tests). */
+  environ?: (signal: AbortSignal) => Promise<Env>;
+  /** The host's own environment (process.env by default). */
+  hostEnv?: Env;
+  /** Is told the host once it serves (tests). */
+  onHost?: (h: THost) => void;
+  subscriberLimits?: SubscriberLimits;
+  /** Replaces QUEUED_WINDOW_MAX (tests). */
+  queuedWindowMax?: number;
+}
+
+/** A refusal of a request. */
+export const refusal = (code: string, message: string): chat.Response => ({ error: { code, message } });
+
+/** Validates optional extra env variables for a new chat; undefined for none,
+ * null when invalid. Kept in memory only (never logged or written to disk). */
+export function validateEnv(raw: Record<string, string> | undefined): Record<string, string> | undefined | null {
+  if (!raw) return undefined;
+  const entries = Object.entries(raw);
+  if (!entries.length) return undefined;
+  if (entries.length > MAX_CHAT_ENV) return null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    if (typeof k !== 'string' || k.length > MAX_CHAT_ENV_NAME || !CHAT_ENV_NAME.test(k)) return null;
+    if (typeof v !== 'string' || Buffer.byteLength(v) > MAX_CHAT_ENV_VALUE || v.includes('\0')) return null;
+    out[k] = v;
+  }
+  return out;
+}
+
+/** What a new chat starts with, as a request asked for it; undefined when
+ * a value is out of its bounds (Options.models: at most MAX_START_MODELS
+ * non-empty values). */
+export function startOptions(o: chat.Options | undefined): chat.Options | undefined {
+  const opts: chat.Options = {};
+  if (o?.model) opts.model = o.model;
+  if (o?.effort) opts.effort = o.effort;
+  if (o?.mode) opts.mode = o.mode;
+  if (o?.models?.length) opts.models = o.models;
+  if (
+    !validOption(opts.model ?? '') ||
+    !validOption(opts.effort ?? '') ||
+    (opts.mode !== undefined && !(chat.MODES as readonly string[]).includes(opts.mode))
+  )
+    return undefined;
+  if (opts.models && (!Array.isArray(opts.models) || opts.models.length > chat.MAX_START_MODELS)) return undefined;
+  if (opts.models?.some((m) => typeof m !== 'string' || m === '' || !validOption(m))) return undefined;
+  return opts;
+}
+
+/** The events, the oldest first, as many as fit in max bytes of JSON. */
+export function fitBytes(evs: chat.Event[], max: number): chat.Event[] {
+  const out: chat.Event[] = [];
+  let n = 0;
+  for (const ev of evs) {
+    n += Buffer.byteLength(JSON.stringify(ev));
+    if (n > max) break;
+    out.push(ev);
+  }
+  return out;
+}
+
+/** Makes the host's socket (0600) in the run directory, served by accept.
+ * Hosts that start at the same time take turns, by a lock on the
+ * directory: the second one finds the first one's socket answering. The
+ * directory must be the user's alone (0700). */
+export async function listenHostSocket(run: string, path: string, accept: (c: Socket) => void): Promise<{ server: Server; ino: bigint }> {
+  let fd: number;
+  try {
+    fd = openSync(run, fsc.O_RDONLY | fsc.O_DIRECTORY | fsc.O_NOFOLLOW);
+  } catch (e) {
+    throw new Error(`chathost: ${run}: ${(e as Error).message}`);
+  }
+  try {
+    const st = statSync(run);
+    if (!st.isDirectory() || (st.mode & 0o077) !== 0) throw new Error(`chathost: ${run} is not a directory of the user alone (0700)`);
+    if (st.uid !== process.getuid!()) throw new Error(`chathost: ${run} is another user's`);
+    const deadline = Date.now() + 10_000;
+    while (!tryLock(fd)) {
+      if (Date.now() > deadline) throw new Error(`chathost: lock ${run}: another host holds it`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    let there = false;
+    try {
+      const l = lstatSync(path);
+      there = true;
+      if (!l.isSocket()) throw new Error(`chathost: ${path} is not a socket`);
+    } catch (e) {
+      if (there) throw e;
+    }
+    if (there) {
+      const answer = await dial(path);
+      if (answer === 'connected') throw new RunningError();
+      if (answer !== 'refused') throw new RunningError(answer);
+      // Nobody listens: the socket of a host that was killed. Renamed over
+      // by the new one.
+    }
+    return await listenUnix(path, accept);
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+/** Whether something answers on the socket at path: connected, refused
+ * (nobody listens, or nothing is there), or why it did not answer. */
+function dial(path: string): Promise<string> {
+  return new Promise((resolve) => {
+    const c = connect(path);
+    const t = setTimeout(() => {
+      c.destroy();
+      resolve('no answer in time');
+    }, DIAL_MS);
+    c.once('connect', () => {
+      clearTimeout(t);
+      c.destroy();
+      resolve('connected');
+    });
+    c.once('error', (e: NodeJS.ErrnoException) => {
+      clearTimeout(t);
+      resolve(e.code === 'ECONNREFUSED' || e.code === 'ENOENT' ? 'refused' : e.message);
+    });
+  });
+}

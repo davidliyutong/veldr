@@ -181,6 +181,38 @@ export class Config {
     return [EFFORT_DEFAULT, ...m.levels];
   }
 
+  /** Merges a refreshed model catalog from another session or probe, preserving
+   * resolved ids, effort metadata and the currently selected model. */
+  mergeModels(models: readonly chat.ModelOption[]): void {
+    const prevByValue = new Map(this.models.map((m) => [m.value, m]));
+    const next = models.map((m) => {
+      const prev = prevByValue.get(m.value);
+      const levels = (m.efforts ?? []).filter((e) => e !== EFFORT_DEFAULT);
+      return {
+        value: m.value,
+        resolved: prev?.resolved ?? '',
+        displayName: m.name,
+        description: m.description ?? '',
+        supportsEffort: levels.length > 0 || (prev?.supportsEffort ?? false),
+        levels: levels.length > 0 ? levels : (prev?.levels ?? []),
+      };
+    });
+    if (this.model && !next.some((m) => m.value === this.model)) {
+      const cur = prevByValue.get(this.model);
+      next.unshift(
+        cur ?? {
+          value: this.model,
+          resolved: '',
+          displayName: this.model,
+          description: '',
+          supportsEffort: false,
+          levels: [],
+        },
+      );
+    }
+    this.models = next;
+  }
+
   /** The configuration options and capabilities the chat states. */
   state(): { config: chat.ConfigOption[]; capabilities: chat.Capabilities } {
     const config: chat.ConfigOption[] = [
