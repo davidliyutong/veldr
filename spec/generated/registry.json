@@ -717,6 +717,7 @@
     "command.workspace.previous",
     "command.workspace.switch",
     "command.workspace.unmute",
+    "settings.ai.allowOptInSubscriptions",
     "settings.ai.commit.format",
     "settings.ai.commit.format.conventional",
     "settings.ai.commit.format.custom",
@@ -852,6 +853,7 @@
     "settings.group.aiComplete",
     "settings.group.aiPurposes",
     "settings.group.aiSpeech",
+    "settings.group.aiSubscriptions",
     "settings.group.aiTranslate",
     "settings.group.behavior",
     "settings.group.chatModels",
@@ -1888,6 +1890,7 @@
     ]
   },
   "settingOwners": {
+    "ai.allowOptInSubscriptions": "backend",
     "ai.commit.format": "backend",
     "ai.commit.historyCommits": "backend",
     "ai.commit.instructions": "backend",
@@ -2075,6 +2078,7 @@
     "window.zoom": "ui"
   },
   "settings": {
+    "ai.allowOptInSubscriptions": false,
     "ai.commit.format": "standard",
     "ai.commit.historyCommits": 0,
     "ai.commit.instructions": "",

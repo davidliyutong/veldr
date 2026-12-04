@@ -13,7 +13,7 @@ import { ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { setSetting, useSettings, type SettingDef } from '../../settings';
 import { useStore } from '../../state/store';
-import { ModelPicker, reasonLabel } from '../../ai/ModelPicker';
+import { ModelPicker } from '../../ai/ModelPicker';
 import { useProviders } from '../../ai/providers';
 import { nameOf } from '../../ai/labels';
 import type { PluginSettingsLayoutProps } from '../api';
@@ -24,6 +24,8 @@ import {
   formatBytes,
   formatTokensCount,
   formatUsdMicros,
+  isolationLabel,
+  reasonText,
   taskLabel,
   type AiCacheFile,
   type AiCacheSummary,
@@ -58,13 +60,14 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
   const aiOn = usePluginOn('ai');
   const status = useAi((s) => s.status);
   const refreshStatus = useAi((s) => s.refreshStatus);
+  const allowOptIn = useSettings((s) => Boolean(s.values['ai.allowOptInSubscriptions']?.value));
   const [range, setRange] = useState<UsageRange>('30d');
   useEffect(() => {
     if (!machine && aiOn) {
       void refreshStatus();
       void useProviders.getState().load();
     }
-  }, [machine, aiOn, refreshStatus]);
+  }, [machine, aiOn, allowOptIn, refreshStatus]);
   if (machine) {
     return (
       <>
@@ -74,10 +77,17 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
     );
   }
   const group = (g: string) => defs.filter((d) => d.group === g).map((d): SettingDef => ({ ...d, group: undefined }));
+  const subRows = group('aiSubscriptions');
   return (
     <div className="ai-settings">
       {lead}
       <TaskModels viewOnly={viewOnly} />
+      {subRows.length > 0 && (
+        <section className="ai-settings-block">
+          <h4 className="settings-group">{t('settings.group.aiSubscriptions')}</h4>
+          {rows(subRows)}
+        </section>
+      )}
       {aiOn && status?.runtime && (
         <section className="ai-settings-block">
           <h4 className="settings-group">{t('ai.runtime.section')}</h4>
@@ -135,11 +145,23 @@ function TaskModels({ viewOnly }: { viewOnly: boolean }) {
         const value = String(values[key]?.value ?? '');
         const info = status?.tasks[task];
         // Off is the picker's own state: a reason only for a choice that cannot run.
-        const why = value && info && !info.ready && info.reason ? reasonLabel(info.reason) : undefined;
+        const why = value && info && !info.ready && info.reason ? reasonText(info.reason) : undefined;
+        const isolation = value && info?.isolation ? info.isolation : undefined;
         return (
           <div key={task} className="setting ai-task-row" data-key={key}>
             <div className="setting-head">
-              <span className="setting-title">{taskLabel(task)}</span>
+              <span className="setting-title">
+                {taskLabel(task)}
+                {isolation && (
+                  <span
+                    className="ai-isolation-badge small muted"
+                    data-isolation={isolation}
+                    title={t(`ai.isolation.${isolation}.desc` as MessageKey)}
+                  >
+                    {isolationLabel(isolation)}
+                  </span>
+                )}
+              </span>
               <ModelPicker
                 purpose={decl ?? { id: `ai.${task}`, needs: NEEDS[task], allowDefault: NEEDS[task] === 'text', allowLast: false }}
                 value={value}

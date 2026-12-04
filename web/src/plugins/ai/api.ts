@@ -19,12 +19,14 @@ const fail = (r: Response, j: AnswerBody) =>
 export type AiTextTask = 'commit' | 'review' | 'explain' | 'translate' | 'polish';
 export type AiTaskKind = AiTextTask | 'complete' | 'speech';
 export type UsageRange = '7d' | '30d' | '90d' | '365d' | 'all';
+export type SubscriptionIsolation = 'strict' | 'ephemeral_home' | 'opt_in';
 
 export interface TaskAvailability {
   ready: boolean;
   /** The registry entry's id ('' when none is chosen). */
   provider: string;
   providerType?: string;
+  isolation?: SubscriptionIsolation;
   model: string;
   reason?: string;
   cloud: boolean;
@@ -270,6 +272,7 @@ const FIXED_IN_SETTINGS = new Set([
   'provider_disabled',
   'model_unavailable',
   'auth_required',
+  'opt_in_required',
   'model_not_installed',
 ]);
 export const fixedInSettings = (code: string | undefined): boolean => !!code && FIXED_IN_SETTINGS.has(code);
@@ -492,6 +495,10 @@ export function formatTokensCount(n: number): string {
 export function taskLabel(task: string): string {
   const key = `ai.task.${task}` as MessageKey;
   return t(key);
+}
+
+export function isolationLabel(tier: SubscriptionIsolation): string {
+  return t(`ai.isolation.${tier}` as MessageKey);
 }
 
 /** Inline completion's counters over a range (GET /stats). */

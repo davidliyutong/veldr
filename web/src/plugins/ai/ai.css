@@ -863,3 +863,14 @@
   overflow: auto;
   overflow-wrap: anywhere;
 }
+
+.ai-isolation-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  font-weight: 400;
+  vertical-align: middle;
+}

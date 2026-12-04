@@ -129,6 +129,7 @@ export const en = {
   'ai.error.provider_unavailable': 'The chosen provider can’t be used right now.',
   'ai.error.isolation_unverified': 'This agent isn’t available for the AI Assistant yet.',
   'ai.error.isolation_failed': 'Couldn’t prepare a separate sign-in workspace for this agent.',
+  'ai.error.opt_in_required': 'Turn on “Allow opt-in agent subscriptions” in Settings › AI Assistant to use this agent.',
   'ai.error.unsupported_os': 'Not available on this system.',
   'ai.error.engine_unavailable': 'Local models aren’t available in this installation.',
   'ai.error.model_not_installed': 'Download the model in Settings › AI › Local models first.',
@@ -300,4 +301,14 @@ export const en = {
   'ai.error.unsupported': 'Not supported on this platform.',
   'ai.error.conflict': 'The bundled runtime cannot be modified here.',
   'ai.error.changed': 'The text was changed since, so it was left as it is.',
+  'settings.group.aiSubscriptions': 'Agent subscriptions',
+  'settings.ai.allowOptInSubscriptions': 'Allow opt-in agent subscriptions',
+  'settings.ai.allowOptInSubscriptions.desc':
+    'Allows shared-auth subscriptions such as Antigravity (which use the system keychain or shared home) for AI Assistant tasks. They are launched lazily only when you run a task or refresh their models.',
+  'ai.isolation.strict': 'Built-in sandbox',
+  'ai.isolation.strict.desc': 'Uses the agent’s own flags to turn off tools, MCP servers, hooks, and saved history.',
+  'ai.isolation.ephemeral_home': 'Temporary home',
+  'ai.isolation.ephemeral_home.desc': 'Runs in a private temporary folder with a copy of your sign-in file and empty MCP and hook configs.',
+  'ai.isolation.opt_in': 'Opt-in shared sign-in',
+  'ai.isolation.opt_in.desc': 'Uses your shared sign-in or system keychain, and starts only when you run a task or refresh models.',
 } as const;

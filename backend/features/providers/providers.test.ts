@@ -564,9 +564,26 @@ describe('routes', () => {
     try {
       const res = await h.request('GET', '/');
       expect(res.status).toBe(200);
-      const j = (await res.json()) as { providers: { id: string }[]; purposes: { id: string; value: string }[] };
+      const j = (await res.json()) as {
+        rev: number;
+        providers: { id: string; isolation?: string }[];
+        purposes: { id: string; value: string }[];
+      };
       expect(j.providers.map((p) => p.id)).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok', 'local']);
       expect(j.purposes.find((p) => p.id === 'chat.claude')?.value).toBe('claude/');
+
+      // Extensions surface agent isolation tier and notifyChanged() bumps rev.
+      h.registry.extend('agent', {
+        isolation: (e) => (e.type === 'agent' && e.kind === 'kimi' ? 'ephemeral_home' : undefined),
+      });
+      let changed = 0;
+      h.registry.onChange(() => changed++);
+      const prevRev = j.rev;
+      h.registry.notifyChanged();
+      expect(changed).toBe(1);
+      const j2 = (await (await h.request('GET', '/')).json()) as { rev: number; providers: { id: string; isolation?: string }[] };
+      expect(j2.rev).toBe(prevRev + 1);
+      expect(j2.providers.find((p) => p.id === 'kimi')?.isolation).toBe('ephemeral_home');
     } finally {
       await h.stop();
     }

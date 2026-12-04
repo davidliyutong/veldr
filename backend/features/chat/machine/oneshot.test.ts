@@ -461,12 +461,15 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
         });
         `,
       );
+      const kimiHome = join(dir, 'kimi-home');
+      mkdirSync(join(kimiHome, 'credentials'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(kimiHome, 'credentials', 'kimi-code.json'), '{"access_token":"dummy"}\n', { mode: 0o600 });
       const procs = new AgentProcesses();
       const res = await runAcpOneshot({
         kind: 'kimi',
         argv: [process.execPath, 'run', fake],
         spec: chatSpec('kimi')!,
-        userEnv: { PATH: process.env.PATH ?? '/usr/bin' },
+        userEnv: { PATH: process.env.PATH ?? '/usr/bin', HOME: dir, KIMI_CODE_HOME: kimiHome },
         procs,
         client: { name: 'test', version: '0.0.0' },
         system: 'Sys',
@@ -484,7 +487,7 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
           kind: 'kimi',
           argv: ['/nonexistent/acp-bin-missing'],
           spec: chatSpec('kimi')!,
-          userEnv: { PATH: '/usr/bin' },
+          userEnv: { PATH: '/usr/bin', HOME: dir, KIMI_CODE_HOME: kimiHome },
           procs,
           client: { name: 'test', version: '0.0.0' },
           system: 'Sys',
@@ -598,12 +601,12 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
     }
   });
 
-  test('BunSubscriptionRunner enforces default gate, minVersion, offline sdk_missing, and version parsing', async () => {
-    expect(DEFAULT_SUBSCRIPTION_GATE.claude).toEqual({ verified: true, minVersion: '2.1.0' });
-    expect(DEFAULT_SUBSCRIPTION_GATE.codex).toEqual({ verified: true, minVersion: '0.172.0' });
-    expect(DEFAULT_SUBSCRIPTION_GATE.agy.verified).toBe(false);
-    expect(DEFAULT_SUBSCRIPTION_GATE.kimi.verified).toBe(false);
-    expect(DEFAULT_SUBSCRIPTION_GATE.grok.verified).toBe(false);
+  test('BunSubscriptionRunner enforces 3-tier default gate, minVersion, offline sdk_missing, and version parsing', async () => {
+    expect(DEFAULT_SUBSCRIPTION_GATE.claude).toEqual({ verified: true, isolation: 'strict', minVersion: '2.1.0' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.codex).toEqual({ verified: true, isolation: 'strict', minVersion: '0.172.0' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.kimi).toEqual({ verified: true, isolation: 'ephemeral_home' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.grok).toEqual({ verified: true, isolation: 'ephemeral_home' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.agy).toEqual({ verified: false, isolation: 'opt_in' });
     expect(parseCliVersion('codex-cli 0.172.1 (abc)')).toBe('0.172.1');
     expect(compareVersions('1.2.3', '1.2.10')).toBe(-1);
     expect(compareVersions('2.0.0', '1.9.9')).toBe(1);
@@ -612,7 +615,7 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
     const scratchRoot = mkdtempSync(join(tmpdir(), 'ai-runner-root-'));
     const baseDir = mkdtempSync(join(tmpdir(), 'ai-runner-base-'));
     try {
-      // 1. Default gate allows verified claude/codex at minVersion and blocks unverified ACP kinds.
+      // 1. Default 3-tier gate enables strict (claude/codex) & ephemeral_home (kimi/grok) and gates opt_in (agy) behind opt_in_required.
       const defaultRunner = createBunSubscriptionRunner({
         nodeInstance: 'test',
         baseDir,
@@ -625,26 +628,26 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
       try {
         const list = await defaultRunner.probe(new AbortController().signal);
         const byKind = Object.fromEntries(list.map((s) => [s.kind, s]));
-        expect(byKind.claude).toMatchObject({ verified: true, available: true, version: '2.1.0' });
-        expect(byKind.codex).toMatchObject({ verified: true, available: true, version: '0.172.0' });
-        for (const k of ['agy', 'kimi', 'grok'] as const) {
-          expect(byKind[k]).toMatchObject({ verified: false, available: false, reason: 'isolation_unverified' });
-          await expect(
-            defaultRunner.run({
-              kind: k,
-              task: 'explain',
-              model: '',
-              system: 's',
-              user: 'u',
-              maxOutputTokens: 64,
-              signal: new AbortController().signal,
-            }),
-          ).rejects.toMatchObject({ code: 'isolation_unverified', status: 503 });
-          await expect(defaultRunner.listModels!(k, new AbortController().signal)).rejects.toMatchObject({
-            code: 'isolation_unverified',
-            status: 503,
-          });
-        }
+        expect(byKind.claude).toMatchObject({ isolation: 'strict', verified: true, available: true, version: '2.1.0' });
+        expect(byKind.codex).toMatchObject({ isolation: 'strict', verified: true, available: true, version: '0.172.0' });
+        expect(byKind.kimi).toMatchObject({ isolation: 'ephemeral_home', verified: true, available: true });
+        expect(byKind.grok).toMatchObject({ isolation: 'ephemeral_home', verified: true, available: true });
+        expect(byKind.agy).toMatchObject({ isolation: 'opt_in', verified: false, available: false, reason: 'opt_in_required' });
+        await expect(
+          defaultRunner.run({
+            kind: 'agy',
+            task: 'explain',
+            model: '',
+            system: 's',
+            user: 'u',
+            maxOutputTokens: 64,
+            signal: new AbortController().signal,
+          }),
+        ).rejects.toMatchObject({ code: 'opt_in_required', status: 503 });
+        await expect(defaultRunner.listModels!('agy', new AbortController().signal)).rejects.toMatchObject({
+          code: 'opt_in_required',
+          status: 503,
+        });
       } finally {
         await defaultRunner.close();
       }

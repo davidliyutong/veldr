@@ -130,6 +130,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'ai.error.provider_unavailable': '所选提供方暂时无法使用。',
   'ai.error.isolation_unverified': '该智能体暂不支持用于 AI 助手。',
   'ai.error.isolation_failed': '无法为该智能体准备独立的登录工作区。',
+  'ai.error.opt_in_required': '请在「设置 › AI 助手」中开启“允许启用需手动授权的智能体订阅”后再使用该智能体。',
   'ai.error.unsupported_os': '当前系统不支持。',
   'ai.error.engine_unavailable': '当前安装不包含本地模型功能。',
   'ai.error.model_not_installed': '请先在「设置 › AI › 本地模型」中下载该模型。',
@@ -297,4 +298,14 @@ export const zhCN: Record<keyof typeof en, string> = {
   'ai.error.unsupported': '当前平台不支持。',
   'ai.error.conflict': '无法在此修改随应用内置的运行时。',
   'ai.error.changed': '这段文字之后被改过，已保持原样。',
+  'settings.group.aiSubscriptions': '智能体订阅',
+  'settings.ai.allowOptInSubscriptions': '允许启用需手动授权的智能体订阅',
+  'settings.ai.allowOptInSubscriptions.desc':
+    '允许将使用系统钥匙串或共享主目录的智能体订阅（如 Antigravity）用于 AI 助手任务。仅在你主动执行任务或刷新模型列表时按需启动。',
+  'ai.isolation.strict': '内置沙箱',
+  'ai.isolation.strict.desc': '通过智能体自带参数关闭工具、MCP 服务、钩子和本地历史记录。',
+  'ai.isolation.ephemeral_home': '临时工作区',
+  'ai.isolation.ephemeral_home.desc': '在私有的临时目录中运行，仅复制登录凭据并清空 MCP 与钩子配置。',
+  'ai.isolation.opt_in': '手动授权（共享登录）',
+  'ai.isolation.opt_in.desc': '使用共享登录或系统钥匙串，仅在你运行任务或刷新模型时启动。',
 };

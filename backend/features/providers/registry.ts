@@ -24,6 +24,7 @@ import {
   MAX_MODELS,
   MAX_NAME,
   MODEL_ID_RE,
+  type AgentIsolation,
   type AgentKind,
   type ApiEntry,
   type ApiType,
@@ -51,6 +52,8 @@ export interface Extension {
   caps?(entry: Entry): Capability[];
   /** Why the entry cannot be used now through this feature (undefined: it can). */
   status?(entry: Entry): EntryStatus | undefined;
+  /** Isolation tier of an agent entry when one-shot subscriptions know it. */
+  isolation?(entry: Entry): AgentIsolation | undefined;
   /** Why the entry lacks a capability through this feature (an error
    * code), when it has a reason to say. */
   missing?(entry: Entry, cap: Capability): string | undefined;
@@ -141,6 +144,7 @@ export class Registry {
   readonly #now: () => number;
   readonly #ext: { agent: Extension[]; local: Extension[] } = { agent: [], local: [] };
   readonly #listeners = new Set<() => void>();
+  #dynamicRev = 0;
   #settings?: Settings;
 
   constructor(o: RegistryOptions) {
@@ -180,6 +184,18 @@ export class Registry {
     }
   }
 
+  /** Current revision across file edits and dynamic extension state changes. */
+  get rev(): number {
+    return this.file.rev + this.#dynamicRev;
+  }
+
+  /** Notifies listeners (e.g. routes broadcast) after dynamic extension state
+   * changes such as toggling `ai.allowOptInSubscriptions`. */
+  notifyChanged(): void {
+    this.#dynamicRev++;
+    this.#changed();
+  }
+
   /** Reads the file again when someone edited it. */
   reload(): boolean {
     if (!this.file.changedOnDisk()) return false;
@@ -212,6 +228,15 @@ export class Registry {
       for (const x of this.#ext[e.type]) for (const c of x.caps?.(e) ?? []) out.add(c);
     }
     return [...out];
+  }
+
+  isolation(e: Entry): AgentIsolation | undefined {
+    if (e.type !== 'agent') return undefined;
+    for (const x of this.#ext.agent) {
+      const tier = x.isolation?.(e);
+      if (tier) return tier;
+    }
+    return undefined;
   }
 
   status(e: Entry): EntryStatus {
@@ -247,7 +272,11 @@ export class Registry {
       const set = this.credentials.has(e.id, e.baseUrl, legacy);
       v.key = { set, ...(admin && set ? { hint: this.credentials.hint(e.id, e.baseUrl, legacy) } : {}) };
     }
-    if (e.type === 'agent') v.kind = e.kind;
+    if (e.type === 'agent') {
+      v.kind = e.kind;
+      const tier = this.isolation(e);
+      if (tier) v.isolation = tier;
+    }
     return v;
   }
 

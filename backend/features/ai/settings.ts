@@ -53,6 +53,8 @@ function validLanguage(v: string): string | undefined {
 const section = 'ai';
 
 const own: Record<string, Setting> = {
+  // Subscriptions: opt-in access for shared-auth / Keychain-bound CLIs (e.g. agy).
+  'ai.allowOptInSubscriptions': bool({ owner: 'backend', default: false, section, group: 'aiSubscriptions', order: 15 }),
   // Commit messages (prompts.ts buildCommitPrompt): the defaults give the standard prompt.
   'ai.commit.format': enumOf(COMMIT_FORMATS, { owner: 'backend', default: 'standard', section, group: 'aiCommit', order: 20 }),
   'ai.commit.instructions': text({ owner: 'backend', default: '', multiline: true, section, group: 'aiCommit', order: 21 }),

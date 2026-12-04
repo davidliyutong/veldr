@@ -600,11 +600,25 @@ describe('AI feature routes & security guardrails', () => {
     const fakeSubs: SubscriptionRunner = {
       verified: (kind) => kind === 'claude',
       probe: async () => [
-        { kind: 'claude', supportedPlatform: true, verified: true, available: true },
-        { kind: 'codex', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
-        { kind: 'agy', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
-        { kind: 'kimi', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
-        { kind: 'grok', supportedPlatform: true, verified: false, available: false, reason: 'isolation_unverified' },
+        { kind: 'claude', supportedPlatform: true, isolation: 'strict', verified: true, available: true },
+        { kind: 'codex', supportedPlatform: true, isolation: 'strict', verified: false, available: false, reason: 'isolation_unverified' },
+        { kind: 'agy', supportedPlatform: true, isolation: 'opt_in', verified: false, available: false, reason: 'opt_in_required' },
+        {
+          kind: 'kimi',
+          supportedPlatform: true,
+          isolation: 'ephemeral_home',
+          verified: false,
+          available: false,
+          reason: 'isolation_unverified',
+        },
+        {
+          kind: 'grok',
+          supportedPlatform: true,
+          isolation: 'ephemeral_home',
+          verified: false,
+          available: false,
+          reason: 'isolation_unverified',
+        },
       ],
       run: async () => {
         subCalls++;
@@ -770,7 +784,7 @@ describe('AI feature routes & security guardrails', () => {
     const said = "You've hit your limit · resets 3pm (Asia/Shanghai)";
     const subs: SubscriptionRunner = {
       verified: (kind) => kind === 'claude',
-      probe: async () => [{ kind: 'claude', supportedPlatform: true, verified: true, available: true }],
+      probe: async () => [{ kind: 'claude', supportedPlatform: true, isolation: 'strict', verified: true, available: true }],
       run: async () => {
         // As the one-shot runner fails (chat/machine/oneshotfail.ts).
         throw new Fail('rate_limited', 429, `claude: ${said}`, { detail: said });
@@ -802,6 +816,7 @@ describe('AI feature routes & security guardrails', () => {
           {
             kind: 'claude',
             supportedPlatform: true,
+            isolation: 'strict',
             verified: false,
             available: false,
             reason: 'version_unsupported',
@@ -809,7 +824,7 @@ describe('AI feature routes & security guardrails', () => {
             minVersion: '2.1.0',
             detail: 'detected=2.0.50 required>=2.1.0',
           },
-          { kind: 'codex', supportedPlatform: true, verified: true, available: true, version: '0.172.0' },
+          { kind: 'codex', supportedPlatform: true, isolation: 'strict', verified: true, available: true, version: '0.172.0' },
         ];
       },
       run: async () => ({ text: 'ok', model: 'haiku' }),
@@ -1567,8 +1582,8 @@ describe('AI feature routes & security guardrails', () => {
     const subs: SubscriptionRunner = {
       verified: (k) => k === 'claude' || k === 'codex',
       probe: async () => [
-        { kind: 'claude', supportedPlatform: true, verified: true, available: true, version: '2.1.332' },
-        { kind: 'codex', supportedPlatform: true, verified: true, available: true, version: '0.172.0' },
+        { kind: 'claude', supportedPlatform: true, isolation: 'strict', verified: true, available: true, version: '2.1.332' },
+        { kind: 'codex', supportedPlatform: true, isolation: 'strict', verified: true, available: true, version: '0.172.0' },
       ],
       run: async (req) => {
         const pid = /hunkId=(p\d+_\w+)/.exec(req.user)?.[1];
@@ -1700,6 +1715,185 @@ describe('AI feature routes & security guardrails', () => {
     } finally {
       await h.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('enables kimi/grok/opted-in agy across all 5 AI tasks, enforces ai.allowOptInSubscriptions opt_in_required, and exposes isolation metadata', async () => {
+    const dial = agentDialer({
+      serve: async (header, conn) => {
+        const p = (header.params ?? {}) as Record<string, string>;
+        let result: unknown = {};
+        if (header.action === 'status') {
+          result = { branch: 'feat/acp', ahead: 0, behind: 0, files: [{ path: 'a.ts', x: 'M', y: '.', kind: 'changed' }] };
+        } else if (header.action === 'diffStat') {
+          result = { worktree: null, staged: { 'a.ts': [1, 1] } };
+        } else if (header.action === 'blob') {
+          result = { exists: true, text: p.source === 'head' ? 'old()\n' : 'new()\n', size: 6 };
+        }
+        await writeLine(conn.stream, { ok: true, plugin: result } satisfies Reply);
+        conn.reader.release();
+        closeStream(conn.stream);
+      },
+    });
+
+    let allowOptInFn = () => false;
+    let evicted: string[] = [];
+    let listModelsCalls: string[] = [];
+    const subs: SubscriptionRunner = {
+      setAllowOptIn: (fn) => {
+        allowOptInFn = fn;
+      },
+      evictWarm: async (kind) => {
+        evicted.push(kind ?? '*');
+      },
+      verified: (k) => k === 'claude' || k === 'codex' || k === 'kimi' || k === 'grok' || (k === 'agy' && allowOptInFn()),
+      isolation: (k) =>
+        k === 'claude' || k === 'codex' ? 'strict' : k === 'kimi' || k === 'grok' ? 'ephemeral_home' : k === 'agy' ? 'opt_in' : undefined,
+      gateReason: (k) => (k === 'agy' && !allowOptInFn() ? 'opt_in_required' : undefined),
+      probe: async () => [
+        { kind: 'claude', supportedPlatform: true, isolation: 'strict', verified: true, available: true },
+        { kind: 'codex', supportedPlatform: true, isolation: 'strict', verified: true, available: true },
+        { kind: 'kimi', supportedPlatform: true, isolation: 'ephemeral_home', verified: true, available: true },
+        { kind: 'grok', supportedPlatform: true, isolation: 'ephemeral_home', verified: true, available: true },
+        allowOptInFn()
+          ? { kind: 'agy', supportedPlatform: true, isolation: 'opt_in', verified: true, available: true }
+          : { kind: 'agy', supportedPlatform: true, isolation: 'opt_in', verified: false, available: false, reason: 'opt_in_required' },
+      ],
+      listModels: async (kind) => {
+        listModelsCalls.push(kind);
+        return [{ id: `${kind}-m1`, name: `${kind} Model 1` }];
+      },
+      run: async (req) => {
+        const pid = /hunkId=(p\d+_\w+)/.exec(req.user)?.[1];
+        // Simulate markdown-fenced JSON from an ACP provider on review tasks.
+        const text = pid
+          ? `\`\`\`json\n${JSON.stringify({ items: [{ hunkId: pid, summary: `acp review by ${req.kind}` }] })}\n\`\`\``
+          : `${req.task} by ${req.kind}`;
+        return { text, model: `${req.kind}-m1` };
+      },
+      close: async () => {},
+    };
+
+    const h = makeAiHub({ dial, ai: { subscriptions: subs } });
+    try {
+      await waitFor('local machine ready', () => h.hub.machines.get('local')?.state().status === 'ready');
+
+      // 1. Providers view exposes 3-tier isolation metadata and gates agy off by default.
+      const p0 = (await (await h.request('GET', '/api/p/providers')).json()) as {
+        rev: number;
+        providers: Array<{ id: string; isolation?: string; caps: string[] }>;
+      };
+      const byId0 = Object.fromEntries(p0.providers.map((p) => [p.id, p]));
+      expect(byId0.claude).toMatchObject({ isolation: 'strict', caps: ['text'] });
+      expect(byId0.kimi).toMatchObject({ isolation: 'ephemeral_home', caps: ['text'] });
+      expect(byId0.grok).toMatchObject({ isolation: 'ephemeral_home', caps: ['text'] });
+      expect(byId0.agy).toMatchObject({ isolation: 'opt_in', caps: [] });
+
+      // 2. While ai.allowOptInSubscriptions is false, agy fails with 503 opt_in_required and does not list models.
+      h.settingsStore.set('purpose.ai.explain', '', 'agy/');
+      const stBlocked = (await (await h.request('GET', '/api/p/ai/status')).json()) as {
+        tasks: Record<string, { ready: boolean; reason?: string; isolation?: string }>;
+      };
+      expect(stBlocked.tasks.explain).toMatchObject({ ready: false, reason: 'opt_in_required', isolation: 'opt_in' });
+      const runBlocked = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'const x = 1;' }) });
+      expect(runBlocked.status).toBe(503);
+      expect(await runBlocked.json()).toMatchObject({ error: 'opt_in_required', provider: { id: 'agy' } });
+      await h.request('POST', '/api/p/providers/agy/models', { body: '{}' });
+      expect(listModelsCalls).toEqual([]);
+
+      // 3. Enable ai.allowOptInSubscriptions -> rev bumps, agy gains text cap, listModels works!
+      h.settingsStore.set('ai.allowOptInSubscriptions', '', true);
+      const p1 = (await (await h.request('GET', '/api/p/providers')).json()) as {
+        rev: number;
+        providers: Array<{ id: string; isolation?: string; caps: string[] }>;
+      };
+      expect(p1.rev).toBeGreaterThan(p0.rev);
+      expect(p1.providers.find((p) => p.id === 'agy')?.caps).toContain('text');
+
+      for (const kind of ['kimi', 'grok', 'agy'] as const) {
+        const mRes = await h.request('POST', `/api/p/providers/${kind}/models`, { body: '{}' });
+        expect(mRes.status).toBe(200);
+        const mBody = (await mRes.json()) as { models: Array<{ id: string }> };
+        expect(mBody.models.map((m) => m.id)).toEqual([`${kind}-m1`]);
+
+        // Run all 5 AI Assistant text tasks on each ACP provider.
+        h.settingsStore.set('purpose.ai.commit', '', `${kind}/`);
+        h.settingsStore.set('purpose.ai.review', '', `${kind}/`);
+        h.settingsStore.set('purpose.ai.explain', '', `${kind}/`);
+        h.settingsStore.set('purpose.ai.translate', '', `${kind}/`);
+        h.settingsStore.set('purpose.ai.polish', '', `${kind}/`);
+
+        const st = (await (await h.request('GET', '/api/p/ai/status')).json()) as {
+          tasks: Record<string, { ready: boolean; isolation?: string }>;
+        };
+        const expectedTier = kind === 'agy' ? 'opt_in' : 'ephemeral_home';
+        for (const task of ['commit', 'review', 'explain', 'translate', 'polish'] as const) {
+          expect(st.tasks[task]).toMatchObject({ ready: true, isolation: expectedTier });
+        }
+
+        const commitRes = await h.request('POST', '/api/p/ai/run', {
+          body: JSON.stringify({ task: 'commit', machine: 'local', repo: '/repo' }),
+        });
+        expect(commitRes.status).toBe(200);
+        expect(await commitRes.json()).toMatchObject({ task: 'commit', provider: kind, model: `${kind}-m1`, text: `commit by ${kind}` });
+
+        const hash = createHash('sha256').update(`acp-rev-${kind}`).digest('hex');
+        const reviewRes = await h.request('POST', '/api/p/ai/run', {
+          body: JSON.stringify({
+            task: 'review',
+            machine: 'local',
+            repo: '/repo',
+            scope: 'hunk',
+            files: [
+              {
+                path: `src/${kind}.ts`,
+                mode: 'worktree',
+                hunks: [
+                  {
+                    hunkId: 'h1',
+                    contentHash: hash,
+                    contextHash: hash,
+                    oldStart: 1,
+                    oldLines: 1,
+                    newStart: 1,
+                    newLines: 1,
+                    diffText: '-a\n+b',
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+        expect(reviewRes.status).toBe(200);
+        const revBody = (await reviewRes.json()) as { model: string; items: Array<{ status: string; summary?: string; model?: string }> };
+        expect(revBody.model).toBe(`${kind}-m1`);
+        expect(revBody.items[0]).toMatchObject({ status: 'ok', summary: `acp review by ${kind}`, model: `${kind}-m1` });
+
+        const explainRes = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'const x = 1;' }) });
+        expect(explainRes.status).toBe(200);
+        expect(await explainRes.json()).toMatchObject({ task: 'explain', text: `explain by ${kind}` });
+
+        const translateRes = await h.request('POST', '/api/p/ai/run', {
+          body: JSON.stringify({ task: 'translate', text: 'hello', targetLanguage: 'ja' }),
+        });
+        expect(translateRes.status).toBe(200);
+        expect(await translateRes.json()).toMatchObject({ task: 'translate', text: `translate by ${kind}` });
+
+        const polishRes = await h.request('POST', '/api/p/ai/run', {
+          body: JSON.stringify({ task: 'polish', text: 'um hi', surface: 'chat' }),
+        });
+        expect(polishRes.status).toBe(200);
+        expect(await polishRes.json()).toMatchObject({ task: 'polish', text: `polish by ${kind}` });
+      }
+
+      // 4. Disabling ai.allowOptInSubscriptions evicts warm agy worker and re-enforces opt_in_required.
+      h.settingsStore.set('ai.allowOptInSubscriptions', '', false);
+      expect(evicted).toContain('agy');
+      const blockedAgain = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'const y = 2;' }) });
+      expect(blockedAgain.status).toBe(503);
+      expect(await blockedAgain.json()).toMatchObject({ error: 'opt_in_required' });
+    } finally {
+      await h.close();
     }
   });
 });

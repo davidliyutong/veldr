@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
@@ -17,14 +17,15 @@ function writeExec(path: string, body: string): void {
 }
 
 describe('ai-subscriptions', () => {
-  test('DEFAULT_SUBSCRIPTION_GATE relaxes claude to its genuine 2.1.0 isolation floor and formats structured detail', () => {
-    // Claude Code 2.1.0 supports all isolation flags used by runClaudeOneshot;
-    // verbatimPrompts is gracefully ignored on pre-2.1.248 CLIs.
-    expect(DEFAULT_SUBSCRIPTION_GATE.claude).toEqual({ verified: true, minVersion: '2.1.0' });
-    expect(DEFAULT_SUBSCRIPTION_GATE.codex).toEqual({ verified: true, minVersion: '0.172.0' });
-    expect(DEFAULT_SUBSCRIPTION_GATE.agy.verified).toBe(false);
-    expect(DEFAULT_SUBSCRIPTION_GATE.kimi.verified).toBe(false);
-    expect(DEFAULT_SUBSCRIPTION_GATE.grok.verified).toBe(false);
+  test('DEFAULT_SUBSCRIPTION_GATE exposes 3-tier isolation metadata and formats structured detail', () => {
+    // Tier 1 (strict): Claude Code >= 2.1.0, Codex >= 0.172.0.
+    // Tier 2 (ephemeral_home): Kimi Code, Grok.
+    // Tier 3 (opt_in): Antigravity (agy).
+    expect(DEFAULT_SUBSCRIPTION_GATE.claude).toEqual({ verified: true, isolation: 'strict', minVersion: '2.1.0' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.codex).toEqual({ verified: true, isolation: 'strict', minVersion: '0.172.0' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.kimi).toEqual({ verified: true, isolation: 'ephemeral_home' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.grok).toEqual({ verified: true, isolation: 'ephemeral_home' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.agy).toEqual({ verified: false, isolation: 'opt_in' });
 
     expect(parseCliVersion('2.1.42 (Claude Code)')).toBe('2.1.42');
     expect(compareVersions('2.1.0', '2.1.0')).toBe(0);
@@ -243,6 +244,194 @@ esac
       } finally {
         await runner.close();
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('macOS Lazy Keychain: probe() NEVER spawns agy whether opt-in is false or true, and opt-in enables agy run + listModels + warm pool cleanup', async () => {
+    if (process.platform === 'win32') return;
+    const dir = mkdtempSync(join(tmpdir(), 'ai-subs-lazy-'));
+    const scratchRoot = join(dir, 'scratch');
+    const baseDir = join(dir, 'base');
+    const agySpawnLog = join(dir, 'agy-spawns.log');
+    const kimiHome = join(dir, 'kimi-home');
+    const grokHome = join(dir, 'grok-home');
+    mkdirSync(join(kimiHome, 'credentials'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(kimiHome, 'credentials', 'kimi-code.json'), '{"access_token":"k-tok"}\n', { mode: 0o600 });
+    mkdirSync(grokHome, { recursive: true, mode: 0o700 });
+    writeFileSync(join(grokHome, 'auth.json'), '{"https://auth.x.ai::cli":{"key":"g-tok"}}\n', { mode: 0o600 });
+
+    const acpStub = join(dir, 'fake-acp-cli.ts');
+    writeFileSync(
+      acpStub,
+      `
+      import { appendFileSync } from 'node:fs';
+      import { createInterface } from 'node:readline';
+      const label = process.env.FAKE_ACP_LABEL || 'unknown';
+      const logFile = process.env.FAKE_ACP_LOG;
+      if (logFile) appendFileSync(logFile, label + ':' + process.argv.slice(2).join(' ') + '\\n');
+      const rl = createInterface({ input: process.stdin });
+      const send = (m: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+      let seq = 0;
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } } });
+        } else if (msg.method === 'session/new') {
+          const sid = label + '-s' + (++seq);
+          send({
+            id: msg.id,
+            result: {
+              sessionId: sid,
+              configOptions: [
+                {
+                  type: 'select',
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  currentValue: label + '-default',
+                  options: [{ value: label + '-default', name: label + ' Default' }],
+                },
+              ],
+            },
+          });
+        } else if (msg.method === 'session/prompt') {
+          const sid = String(msg.params?.sessionId ?? '');
+          send({
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: label + ':pid=' + process.pid } } },
+          });
+          send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        } else if (msg.method === 'session/close') {
+          send({ id: msg.id, result: {} });
+        }
+      });
+      `,
+    );
+
+    const makeBin = (name: string, logPath?: string) => {
+      const p = join(dir, `bin-${name}`);
+      writeExec(
+        p,
+        `#!/bin/sh
+FAKE_ACP_LABEL="${name}" ${logPath ? `FAKE_ACP_LOG="${logPath}"` : ''} exec "${process.execPath}" run "${acpStub}" "$@"
+`,
+      );
+      return p;
+    };
+    const agyBin = makeBin('agy', agySpawnLog);
+    const kimiBin = makeBin('kimi');
+    const grokBin = makeBin('grok');
+
+    try {
+      let optIn = false;
+      const runner = createBunSubscriptionRunner({
+        nodeInstance: 'test',
+        baseDir,
+        scratchRoot,
+        logger: discard,
+        allowOptIn: () => optIn,
+        environ: async () => ({
+          PATH: '/usr/bin:/bin',
+          HOME: dir,
+          KIMI_CODE_HOME: kimiHome,
+          GROK_HOME: grokHome,
+        }),
+        resolveBin: async (cmd) => (cmd === 'agy' ? agyBin : cmd === 'kimi' ? kimiBin : cmd === 'grok' ? grokBin : undefined),
+      })!;
+
+      try {
+        // 1. With opt-in OFF: agy reports opt_in_required and is NEVER spawned.
+        expect(runner.verified('agy')).toBe(false);
+        expect(runner.gateReason?.('agy')).toBe('opt_in_required');
+        expect(runner.isolation?.('agy')).toBe('opt_in');
+        expect(runner.isolation?.('kimi')).toBe('ephemeral_home');
+        expect(runner.isolation?.('grok')).toBe('ephemeral_home');
+
+        const sOff = await runner.probe(new AbortController().signal);
+        const byOff = Object.fromEntries(sOff.map((s) => [s.kind, s]));
+        expect(byOff.agy).toMatchObject({ isolation: 'opt_in', verified: false, available: false, reason: 'opt_in_required' });
+        expect(byOff.kimi).toMatchObject({ isolation: 'ephemeral_home', verified: true, available: true });
+        expect(byOff.grok).toMatchObject({ isolation: 'ephemeral_home', verified: true, available: true });
+        expect(existsSync(agySpawnLog)).toBe(false);
+
+        await expect(
+          runner.run({
+            kind: 'agy',
+            task: 'explain',
+            model: '',
+            system: 's',
+            user: 'u',
+            maxOutputTokens: 64,
+            signal: new AbortController().signal,
+          }),
+        ).rejects.toMatchObject({ code: 'opt_in_required', status: 503 });
+        await expect(runner.listModels!('agy', new AbortController().signal)).rejects.toMatchObject({
+          code: 'opt_in_required',
+          status: 503,
+        });
+        expect(existsSync(agySpawnLog)).toBe(false);
+
+        // 2. Kimi & Grok listModels and consecutive warm-pooled runs work out of the box.
+        expect(await runner.listModels!('kimi', new AbortController().signal)).toEqual([{ id: 'kimi-default', name: 'kimi Default' }]);
+        expect(await runner.listModels!('grok', new AbortController().signal)).toEqual([{ id: 'grok-default', name: 'grok Default' }]);
+        const k1 = await runner.run({
+          kind: 'kimi',
+          task: 'translate',
+          model: '',
+          system: 's',
+          user: 'u1',
+          maxOutputTokens: 64,
+          signal: new AbortController().signal,
+        });
+        const k2 = await runner.run({
+          kind: 'kimi',
+          task: 'polish',
+          model: '',
+          system: 's',
+          user: 'u2',
+          maxOutputTokens: 64,
+          signal: new AbortController().signal,
+        });
+        expect(k1.model).toBe('kimi-default');
+        expect(k1.text).toBe(k2.text); // Warm pool reused same PID across consecutive calls!
+
+        // 3. With opt-in ON: probe() STILL NEVER spawns agy (macOS Lazy Keychain invariant!).
+        optIn = true;
+        expect(runner.verified('agy')).toBe(true);
+        expect(runner.gateReason?.('agy')).toBeUndefined();
+        const sOn = await runner.probe(new AbortController().signal);
+        expect(sOn.find((s) => s.kind === 'agy')).toMatchObject({ isolation: 'opt_in', verified: true, available: true });
+        expect(existsSync(agySpawnLog)).toBe(false);
+
+        // 4. Explicit listModels() & run() invoke agy lazily and reuse warm pool until evictWarm/close.
+        expect(await runner.listModels!('agy', new AbortController().signal)).toEqual([{ id: 'agy-default', name: 'agy Default' }]);
+        expect(existsSync(agySpawnLog)).toBe(true);
+        const a1 = await runner.run({
+          kind: 'agy',
+          task: 'explain',
+          model: '',
+          system: 's',
+          user: 'hi',
+          maxOutputTokens: 64,
+          signal: new AbortController().signal,
+        });
+        expect(a1.model).toBe('agy-default');
+        expect(a1.text).toMatch(/^agy:pid=\d+$/);
+
+        // Evicting warm worker + disabling opt-in immediately blocks agy again.
+        await runner.evictWarm?.('agy');
+        optIn = false;
+        expect(runner.verified('agy')).toBe(false);
+        await expect(runner.listModels!('agy', new AbortController().signal)).rejects.toMatchObject({
+          code: 'opt_in_required',
+          status: 503,
+        });
+      } finally {
+        await runner.close();
+      }
+      expect(readdirSync(scratchRoot)).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

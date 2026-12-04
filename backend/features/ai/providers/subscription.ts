@@ -1,6 +1,6 @@
 // Node-clean contract for Hub-host one-shot subscription runners (implemented
-// in backend/hosts/bun/ for macOS/Linux in Batch 2; undefined on Windows).
-import type { ModelInfo } from '#features/providers/types.ts';
+// in backend/hosts/bun/ for macOS/Linux; undefined on Windows).
+import type { AgentIsolation, ModelInfo } from '#features/providers/types.ts';
 import type { GenerateRequest, GenerateResult } from './types.ts';
 
 export const SUBSCRIPTION_KINDS = ['claude', 'codex', 'agy', 'kimi', 'grok'] as const;
@@ -8,12 +8,31 @@ export type SubscriptionKind = (typeof SUBSCRIPTION_KINDS)[number];
 
 export type SubscriptionProviderId = `sub_${SubscriptionKind}`;
 
+/** Three-tier isolation model for Hub-host subscription CLIs:
+ *  - `strict`: native CLI/SDK flags disable tools, MCP, hooks, and persistence (`claude`, `codex`).
+ *  - `ephemeral_home`: 0700 Ephemeral-Home Credential Sandbox + empty MCP/hooks configs + ACP refusal (`kimi`, `grok`).
+ *  - `opt_in`: shared-home / macOS Keychain auth (`agy`), disabled until `ai.allowOptInSubscriptions` is enabled and never spawned during `probe()`. */
+export const SUBSCRIPTION_ISOLATION_TIERS = ['strict', 'ephemeral_home', 'opt_in'] as const;
+export type SubscriptionIsolation = AgentIsolation;
+
+export const DEFAULT_SUBSCRIPTION_ISOLATION: Readonly<Record<SubscriptionKind, SubscriptionIsolation>> = {
+  claude: 'strict',
+  codex: 'strict',
+  kimi: 'ephemeral_home',
+  grok: 'ephemeral_home',
+  agy: 'opt_in',
+};
+
+export type SubscriptionReason =
+  'unsupported_os' | 'isolation_unverified' | 'opt_in_required' | 'version_unsupported' | 'cli_missing' | 'sdk_missing' | 'auth_required';
+
 export interface SubscriptionStatus {
   kind: SubscriptionKind;
   supportedPlatform: boolean;
+  isolation: SubscriptionIsolation;
   verified: boolean;
   available: boolean;
-  reason?: 'unsupported_os' | 'isolation_unverified' | 'version_unsupported' | 'cli_missing' | 'sdk_missing' | 'auth_required';
+  reason?: SubscriptionReason;
   version?: string;
   /** Minimum CLI version required by the isolation gate when version_unsupported. */
   minVersion?: string;
@@ -23,10 +42,19 @@ export interface SubscriptionStatus {
 
 export interface SubscriptionRunner {
   probe(signal: AbortSignal): Promise<SubscriptionStatus[]>;
-  /** Whether kind passed the isolation acceptance (its one-shot runs are offered). */
+  /** Whether kind is currently allowed for AI Assistant one-shot text runs
+   * (verified strict/ephemeral_home, or opted-in opt_in). */
   verified(kind: string): boolean;
+  /** The isolation tier of kind, if known. */
+  isolation?(kind: string): SubscriptionIsolation | undefined;
+  /** Why kind is currently blocked by the isolation/opt-in gate, or undefined if allowed. */
+  gateReason?(kind: string): 'opt_in_required' | 'isolation_unverified' | undefined;
+  /** Binds the live `ai.allowOptInSubscriptions` reader from `aiFeature.setup()`. */
+  setAllowOptIn?(fn: () => boolean): void;
+  /** Tears down any warm pooled ACP worker for kind (or all kinds when omitted). */
+  evictWarm?(kind?: SubscriptionKind): Promise<void>;
   /** The models kind offers, asked of its CLI with the one-shot's
-   * isolation (only kinds that passed it); throws a Fail when it cannot. */
+   * isolation; throws a Fail when it cannot. */
   listModels?(kind: string, signal: AbortSignal): Promise<ModelInfo[]>;
   run(req: GenerateRequest & { kind: SubscriptionKind }): Promise<GenerateResult>;
   close(): Promise<void>;

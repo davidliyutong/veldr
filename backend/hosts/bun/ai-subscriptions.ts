@@ -14,7 +14,9 @@ import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import {
+  DEFAULT_SUBSCRIPTION_ISOLATION,
   SUBSCRIPTION_KINDS,
+  type SubscriptionIsolation,
   type SubscriptionKind,
   type SubscriptionRunner,
   type SubscriptionStatus,
@@ -26,36 +28,46 @@ import { Environment, lookPath, type Env } from '#features/chat/machine/host/env
 import { installedSdk, type SdkSource } from '#features/chat/machine/claude/load.ts';
 import { listClaudeModels, runClaudeOneshot } from '#features/chat/machine/claude/oneshot.ts';
 import { listCodexModels, runCodexOneshot } from '#features/chat/machine/codex/oneshot.ts';
-import { runAcpOneshot } from '#features/chat/machine/acp/oneshot.ts';
+import { AcpWarmPool, listAcpModels, runAcpOneshot } from '#features/chat/machine/acp/oneshot.ts';
 import { SdkStore } from '#features/chat/machine/sdkstore.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, NPM_REGISTRY, integrityRefusal, tarballURL } from '#features/chat/claudesdk.ts';
 import { readRegular } from '#features/chat/sdkprovision.ts';
 
-/** Hard isolation acceptance gate per subscription kind.
- * A kind may ONLY be marked verified: true once automated verification against
- * its supported CLI version proves ALL 6 invariants under existing login:
- *   1. Tools disabled / refused
- *   2. MCP servers disabled (ignores user & project MCP configs)
- *   3. Hooks disabled (ignores user & project hooks)
- *   4. Project config / instructions ignored
- *   5. Zero local conversation content persisted on normal, cancelled, or crashed exit
- *   6. No Vault or project environment injection */
-export const DEFAULT_SUBSCRIPTION_GATE: Readonly<Record<SubscriptionKind, { verified: boolean; minVersion?: string }>> = {
+export interface SubscriptionGateEntry {
+  verified: boolean;
+  isolation: SubscriptionIsolation;
+  minVersion?: string;
+}
+
+export type SubscriptionGateOverride = Readonly<
+  Record<SubscriptionKind, { verified: boolean; isolation?: SubscriptionIsolation; minVersion?: string }>
+>;
+
+/** Three-tier isolation acceptance gate per subscription kind:
+ *  - `strict` (`claude`, `codex`): native CLI/SDK flags prove all 6 invariants
+ *    (tools, MCP, hooks, project config, zero disk persistence, no Vault/project env).
+ *  - `ephemeral_home` (`kimi`, `grok`): Ephemeral-Home Credential Sandbox (0700
+ *    temp home, verified regular-file 0600 credential copy, empty MCP/hooks
+ *    configs) plus ACP capability/permission/RPC refusal.
+ *  - `opt_in` (`agy`): uses macOS Keychain / shared home; NEVER spawned during
+ *    probe() or startup, enabled only when `ai.allowOptInSubscriptions` is true. */
+export const DEFAULT_SUBSCRIPTION_GATE: Readonly<Record<SubscriptionKind, SubscriptionGateEntry>> = {
   // All isolation flags used by runClaudeOneshot (persistSession: false,
   // tools: [], settingSources: [], strictMcpConfig: true, disableAllHooks,
   // permissionMode: 'dontAsk') are supported since Claude Code 2.1.0;
   // verbatimPrompts is gracefully ignored on pre-2.1.248 CLIs.
-  claude: { verified: true, minVersion: '2.1.0' },
-  codex: { verified: true, minVersion: '0.172.0' },
-  agy: { verified: false },
-  kimi: { verified: false },
-  grok: { verified: false },
+  claude: { verified: true, isolation: 'strict', minVersion: '2.1.0' },
+  codex: { verified: true, isolation: 'strict', minVersion: '0.172.0' },
+  kimi: { verified: true, isolation: 'ephemeral_home' },
+  grok: { verified: true, isolation: 'ephemeral_home' },
+  agy: { verified: false, isolation: 'opt_in' },
 };
 
 const VERSION_CACHE_MS = 5 * 60_000;
 const VERSION_PROBE_TIMEOUT_MS = 8_000;
 const STALE_SCRATCH_MS = 60 * 60_000;
 const MAX_VERSION_OUTPUT = 4096;
+const DEFAULT_ACP_WARM_IDLE_MS = 60_000;
 
 export interface BunSubscriptionOptions {
   nodeInstance: string;
@@ -75,7 +87,11 @@ export interface BunSubscriptionOptions {
   /** Custom npm registry URL (--npm-registry). */
   registry?: string;
   /** Override acceptance gate (tests / verification harness). */
-  gate?: Readonly<Record<SubscriptionKind, { verified: boolean; minVersion?: string }>>;
+  gate?: SubscriptionGateOverride;
+  /** Allow opt-in shared-auth subscriptions such as `agy` (also bound dynamically via setAllowOptIn). */
+  allowOptIn?: boolean | (() => boolean);
+  /** Idle timeout in ms for the bounded per-kind warm ACP pool (default 60_000; <=0 disables pooling). */
+  acpPoolIdleMs?: number;
   /** Override CLI binary resolution (tests). */
   resolveBin?: (cmd: string, env: Env) => Promise<string | undefined>;
   /** Override CLI version discovery (tests). */
@@ -148,6 +164,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
   const sdk = o.claudeSdk ?? installedSdk(baseDir);
   const sdkStore = new SdkStore({ base: baseDir, pin: CLAUDE_SDK, logger: o.logger });
   const gate = o.gate ?? DEFAULT_SUBSCRIPTION_GATE;
+  const acpPool = new AcpWarmPool({ idleTimeoutMs: o.acpPoolIdleMs ?? DEFAULT_ACP_WARM_IDLE_MS });
   const resolveBin = o.resolveBin ?? (async (cmd: string, env: Env) => (await lookPath(cmd, env)) ?? undefined);
   const seedDirs = (o.seedDirs ?? []).filter((d) => Boolean(d && d.trim()));
   const offline = Boolean(o.offline);
@@ -156,10 +173,31 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
   const versionProbeTimeoutMs = o.versionProbeTimeoutMs ?? VERSION_PROBE_TIMEOUT_MS;
   const client = { name: SLUG, version: VERSION };
 
+  let allowOptInFn: () => boolean = typeof o.allowOptIn === 'function' ? o.allowOptIn : () => Boolean(o.allowOptIn);
+
   // Positive-only cache: never store undefined so transient probe timeouts,
   // aborts, or non-zero exits cannot poison subsequent checks.
   const versionCache = new Map<string, { version: string; at: number }>();
   const activeRuns = new Set<Promise<unknown>>();
+
+  function gateState(
+    kind: SubscriptionKind,
+  ):
+    | { allowed: true; isolation: SubscriptionIsolation; minVersion?: string }
+    | { allowed: false; isolation: SubscriptionIsolation; reason: 'opt_in_required' | 'isolation_unverified' } {
+    const raw = gate[kind];
+    const isolation: SubscriptionIsolation = raw.isolation ?? DEFAULT_SUBSCRIPTION_ISOLATION[kind];
+    if (raw.verified) {
+      return { allowed: true, isolation, ...(raw.minVersion ? { minVersion: raw.minVersion } : {}) };
+    }
+    if (isolation === 'opt_in') {
+      if (allowOptInFn()) {
+        return { allowed: true, isolation, ...(raw.minVersion ? { minVersion: raw.minVersion } : {}) };
+      }
+      return { allowed: false, isolation, reason: 'opt_in_required' };
+    }
+    return { allowed: false, isolation, reason: 'isolation_unverified' };
+  }
 
   async function detectVersion(kind: SubscriptionKind, bin: string, env: Env, signal: AbortSignal): Promise<string | undefined> {
     if (o.probeVersion) return o.probeVersion(kind, bin, env, signal);
@@ -295,26 +333,28 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
     return { argv: [bin, ...spec.argv.slice(1)], spec };
   }
 
-  function meetsVersionGate(g: { verified: boolean; minVersion?: string }, version: string | undefined): boolean {
-    if (!g.verified) return false;
-    if (!g.minVersion) return true;
-    return Boolean(version && compareVersions(version, g.minVersion) >= 0);
+  function meetsMinVersion(minVersion: string | undefined, version: string | undefined): boolean {
+    if (!minVersion) return true;
+    return Boolean(version && compareVersions(version, minVersion) >= 0);
   }
 
-  /** The user's environment and kind's command line, once kind passed the
-   * isolation acceptance and its CLI is recent enough. */
+  /** The user's environment and kind's command line, once kind is allowed by
+   * the isolation/opt-in gate and its CLI is recent enough. */
   async function prepare(kind: SubscriptionKind, signal: AbortSignal) {
-    const g = gate[kind];
-    if (!g.verified) {
+    const st = gateState(kind);
+    if (!st.allowed) {
+      if (st.reason === 'opt_in_required') {
+        throw new Fail('opt_in_required', 503, `${kind} subscription requires enabling ai.allowOptInSubscriptions`);
+      }
       throw new Fail('isolation_unverified', 503, `${kind} subscription has not passed isolation verification`);
     }
     const userEnv = await envCache.get(signal);
     const { argv, spec } = await resolveArgv(kind, userEnv);
-    if (g.minVersion) {
+    if (st.minVersion) {
       const version = await detectVersion(kind, argv[0]!, userEnv, signal);
-      if (!meetsVersionGate(g, version)) {
-        throw new Fail('version_unsupported', 503, `${kind} CLI version ${version ?? 'unknown'} is older than ${g.minVersion}`, {
-          detail: versionDetail(version, g.minVersion),
+      if (!meetsMinVersion(st.minVersion, version)) {
+        throw new Fail('version_unsupported', 503, `${kind} CLI version ${version ?? 'unknown'} is older than ${st.minVersion}`, {
+          detail: versionDetail(version, st.minVersion),
         });
       }
     }
@@ -332,7 +372,20 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
   }
 
   return {
-    verified: (kind: string) => (SUBSCRIPTION_KINDS as readonly string[]).includes(kind) && gate[kind as SubscriptionKind].verified,
+    verified: (kind: string) => (SUBSCRIPTION_KINDS as readonly string[]).includes(kind) && gateState(kind as SubscriptionKind).allowed,
+    isolation: (kind: string) =>
+      (SUBSCRIPTION_KINDS as readonly string[]).includes(kind) ? gateState(kind as SubscriptionKind).isolation : undefined,
+    gateReason: (kind: string) => {
+      if (!(SUBSCRIPTION_KINDS as readonly string[]).includes(kind)) return 'isolation_unverified';
+      const st = gateState(kind as SubscriptionKind);
+      return st.allowed ? undefined : st.reason;
+    },
+    setAllowOptIn(fn: () => boolean) {
+      allowOptInFn = fn;
+    },
+    async evictWarm(kind?: SubscriptionKind): Promise<void> {
+      await acpPool.evict(kind);
+    },
     async probe(signal: AbortSignal): Promise<SubscriptionStatus[]> {
       let userEnv: Env = {};
       try {
@@ -345,14 +398,15 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
 
       return Promise.all(
         SUBSCRIPTION_KINDS.map(async (kind): Promise<SubscriptionStatus> => {
-          const g = gate[kind];
-          if (!g.verified) {
+          const st = gateState(kind);
+          if (!st.allowed) {
             return {
               kind,
               supportedPlatform: true,
+              isolation: st.isolation,
               verified: false,
               available: false,
-              reason: 'isolation_unverified',
+              reason: st.reason,
             };
           }
           const spec = chatSpec(kind);
@@ -361,27 +415,36 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
             return {
               kind,
               supportedPlatform: true,
+              isolation: st.isolation,
               verified: true,
               available: false,
               reason: 'cli_missing',
             };
           }
-          const version = await detectVersion(kind, bin, userEnv, signal).catch(() => undefined);
-          if (!meetsVersionGate(g, version)) {
-            return {
-              kind,
-              supportedPlatform: true,
-              verified: false,
-              available: false,
-              reason: 'version_unsupported',
-              ...(version ? { version } : {}),
-              ...(g.minVersion ? { minVersion: g.minVersion, detail: versionDetail(version, g.minVersion) } : {}),
-            };
+          // macOS Lazy Keychain invariant: opt_in / Keychain-bound CLIs (like agy)
+          // MUST NEVER be spawned during probe() or startup — not even for --version.
+          let version: string | undefined;
+          if (st.isolation !== 'opt_in' && st.minVersion) {
+            version = await detectVersion(kind, bin, userEnv, signal).catch(() => undefined);
+            if (!meetsMinVersion(st.minVersion, version)) {
+              return {
+                kind,
+                supportedPlatform: true,
+                isolation: st.isolation,
+                verified: false,
+                available: false,
+                reason: 'version_unsupported',
+                ...(version ? { version } : {}),
+                minVersion: st.minVersion,
+                detail: versionDetail(version, st.minVersion),
+              };
+            }
           }
           if (kind === 'claude' && !sdkCanProvision) {
             return {
               kind,
               supportedPlatform: true,
+              isolation: st.isolation,
               verified: true,
               available: false,
               reason: 'sdk_missing',
@@ -391,6 +454,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
           return {
             kind,
             supportedPlatform: true,
+            isolation: st.isolation,
             verified: true,
             available: true,
             ...(version ? { version } : {}),
@@ -411,8 +475,21 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
             await ensureClaudeSdk(userEnv, signal);
             return listClaudeModels({ argv, spec, userEnv, procs, sdk, scratchRoot, signal });
           }
-          if (k === 'codex') return listCodexModels({ argv, spec, userEnv, procs, client, scratchRoot, logger: o.logger, signal });
-          throw new Fail('isolation_unverified', 503, `${k} cannot list its models in isolation`);
+          if (k === 'codex') {
+            return listCodexModels({ argv, spec, userEnv, procs, client, scratchRoot, logger: o.logger, signal });
+          }
+          return listAcpModels({
+            kind: k,
+            argv,
+            spec,
+            userEnv,
+            procs,
+            client,
+            scratchRoot,
+            pool: acpPool,
+            logger: o.logger,
+            signal,
+          });
         })(),
       );
     },
@@ -466,7 +543,10 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
             system: req.system,
             user: req.user,
             model: req.model || undefined,
+            maxOutputTokens: req.maxOutputTokens,
+            jsonSchema: req.jsonSchema?.schema,
             scratchRoot,
+            pool: acpPool,
             logger: o.logger,
             signal: req.signal,
           });
@@ -475,6 +555,8 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
     },
 
     async close(): Promise<void> {
+      // Tear down idle warm ACP processes immediately and prevent new parking.
+      await acpPool.close();
       // Allow in-flight oneshot finally blocks to finish their graceful
       // stdin-EOF -> grace -> SIGTERM -> SIGKILL teardown before escalating.
       if (activeRuns.size > 0) {
@@ -486,6 +568,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
           }),
         ]);
       }
+      await acpPool.close();
       if (procs.size > 0) {
         procs.signal('SIGTERM');
         const deadline = Date.now() + 2000;

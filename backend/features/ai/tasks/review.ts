@@ -112,22 +112,78 @@ function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/** Scans text for balanced top-level JSON object/array slices while respecting
+ * JSON string escapes (so embedded code fences or trailing prose braces do not
+ * break extraction from ACP / local / compatible providers). */
+function balancedJsonCandidates(text: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== '{' && ch !== '[') continue;
+    const stack: string[] = [ch === '{' ? '}' : ']'];
+    let inString = false;
+    let escaped = false;
+    for (let j = i + 1; j < text.length; j++) {
+      const c = text[j]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+      } else if (c === '{') {
+        stack.push('}');
+      } else if (c === '[') {
+        stack.push(']');
+      } else if (c === '}' || c === ']') {
+        if (stack.at(-1) !== c) break;
+        stack.pop();
+        if (stack.length === 0) {
+          out.push(text.slice(i, j + 1));
+          i = j;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /** Parses structured {"items":[{"hunkId","summary"}]} from model output,
- * tolerating reasoning blocks (<think>...</think>), multiple markdown code
- * fences, and bare array or single-item JSON fallbacks from compatible/local
- * models that do not enforce JSON Schema natively. */
+ * tolerating BOMs, reasoning blocks (<think>...</think>), outer and multiple
+ * markdown code fences (backtick or tilde, even with nested backticks inside
+ * summary strings), surrounding prose with braces, and bare array or
+ * single-item JSON fallbacks from ACP/compatible/local models. */
 export function parseReviewOutput(raw: string): Map<string, string> {
-  const cleaned = stripThinkingBlocks(raw);
-  const candidates: string[] = [cleaned];
-  for (const m of cleaned.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
-    if (m[1]) candidates.push(m[1].trim());
+  const cleaned = stripThinkingBlocks(raw.replace(/^\uFEFF/, ''));
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (s: string) => {
+    const trimmed = s.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      candidates.push(trimmed);
+    }
+  };
+
+  add(cleaned);
+  // Unwrap a single outer fence first so inner code blocks in summaries stay intact.
+  const outerFence = /^\s*(```|~~~)(?:json[c5]?|js|javascript)?[ \t]*\r?\n([\s\S]*?)\r?\n\1\s*$/i.exec(cleaned);
+  if (outerFence?.[2]) add(outerFence[2]);
+  for (const m of cleaned.matchAll(/(```|~~~)(?:json[c5]?|js|javascript)?[ \t]*\r?\n?([\s\S]*?)\1/gi)) {
+    if (m[2]) add(m[2]);
+  }
+  for (const slice of balancedJsonCandidates(cleaned)) {
+    add(slice);
   }
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
+  if (firstBrace >= 0 && lastBrace > firstBrace) add(cleaned.slice(firstBrace, lastBrace + 1));
   const firstBracket = cleaned.indexOf('[');
   const lastBracket = cleaned.lastIndexOf(']');
-  if (firstBracket >= 0 && lastBracket > firstBracket) candidates.push(cleaned.slice(firstBracket, lastBracket + 1));
+  if (firstBracket >= 0 && lastBracket > firstBracket) add(cleaned.slice(firstBracket, lastBracket + 1));
 
   for (const text of candidates) {
     try {

@@ -20,6 +20,9 @@ export const AGENT_KINDS = ['claude', 'codex', 'agy', 'kimi', 'grok'] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 export const isAgentKind = (k: string): k is AgentKind => (AGENT_KINDS as readonly string[]).includes(k);
 
+/** One-shot isolation tier of a coding-agent subscription. */
+export type AgentIsolation = 'strict' | 'ephemeral_home' | 'opt_in';
+
 /** How an OpenAI-compatible endpoint completes code between a prefix and a
  * suffix: OpenAI's legacy /completions with suffix (Ollama, llama.cpp's
  * server, vLLM, DeepSeek's beta), or Mistral's /fim/completions (Codestral). */
@@ -116,6 +119,7 @@ export interface ProviderView {
   baseUrl?: string;
   fim?: FimStyle;
   kind?: AgentKind;
+  isolation?: AgentIsolation;
   visibleModels: string[];
   manualModels: string[];
   caps: Capability[];

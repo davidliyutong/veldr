@@ -71,7 +71,13 @@ import type { ModelManager } from './models/manager.ts';
 import type { LlamaWorkerManager } from './native/llama.ts';
 import type { RuntimeInstallStatus } from './native/runtime-manager.ts';
 import type { SpeechModels, SpeechWorkerManager } from './native/speech.ts';
-import { SUBSCRIPTION_KINDS, type SubscriptionRunner, type SubscriptionStatus } from './providers/subscription.ts';
+import {
+  DEFAULT_SUBSCRIPTION_ISOLATION,
+  SUBSCRIPTION_KINDS,
+  type SubscriptionIsolation,
+  type SubscriptionRunner,
+  type SubscriptionStatus,
+} from './providers/subscription.ts';
 import type { GenerateRequest, GenerateResult } from './providers/types.ts';
 import { AI_TEXT_TASKS, commitSettings, taskPurpose, type AiTextTask } from './settings.ts';
 import { completeStats, CompletionLog, latencyBucket, speechStats } from './stats.ts';
@@ -129,6 +135,7 @@ export interface ReviewExecContext {
 interface Exec {
   provider: string;
   providerType: Entry['type'];
+  isolation?: SubscriptionIsolation;
   model: string;
   /** What it sends leaves this computer. */
   cloud: boolean;
@@ -138,7 +145,9 @@ interface Exec {
   lane: ConcurrencyLane;
 }
 
-type Resolved = { ok: true; exec: Exec } | { ok: false; fail: Fail; provider: string; providerType?: Entry['type']; model: string };
+type Resolved =
+  | { ok: true; exec: Exec }
+  | { ok: false; fail: Fail; provider: string; providerType?: Entry['type']; isolation?: SubscriptionIsolation; model: string };
 
 /** The stop strings of a completion: the end of the model's own text,
  * three newlines, and the line's end unless it may go on. */
@@ -175,6 +184,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
         map.set(kind, {
           kind,
           supportedPlatform: !win,
+          isolation: DEFAULT_SUBSCRIPTION_ISOLATION[kind],
           verified: false,
           available: false,
           reason: win ? 'unsupported_os' : 'isolation_unverified',
@@ -209,11 +219,13 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     e: { id?: string; type?: Entry['type'] } | undefined,
     model: string,
     detail?: string,
+    isolation?: SubscriptionIsolation,
   ): Resolved => ({
     ok: false,
     fail: new ProviderFail(code, status, { ...(e?.id ? { id: e.id } : {}), ...(model ? { model } : {}) }, detail ? { detail } : {}),
     provider: e?.id ?? '',
     providerType: e?.type,
+    ...(isolation ? { isolation } : {}),
     model,
   });
 
@@ -235,11 +247,14 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     const r = await deps.registry.resolve(taskPurpose(task));
     if (!r.ok) {
       const e = r.detail.provider ? deps.registry.get(r.detail.provider) : undefined;
+      const isolation =
+        e?.type === 'agent' ? (deps.subscriptions?.isolation?.(e.kind) ?? DEFAULT_SUBSCRIPTION_ISOLATION[e.kind]) : undefined;
       return {
         ok: false,
         fail: new ProviderFail(r.code, r.status, infoOf(r.detail)),
         provider: r.detail.provider ?? '',
         providerType: e?.type,
+        ...(isolation ? { isolation } : {}),
         model: r.detail.model ?? '',
       };
     }
@@ -251,18 +266,25 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     if (e.type === 'agent') {
       const runner = deps.subscriptions;
       const st = (await getSubs(signal)).get(e.kind);
+      const isolation = st?.isolation ?? runner?.isolation?.(e.kind) ?? DEFAULT_SUBSCRIPTION_ISOLATION[e.kind];
       if (!runner || !st?.available) {
         const detail =
           st?.detail ??
           (st?.reason === 'version_unsupported' && st.minVersion
             ? `detected=${st.version ?? 'unknown'} required>=${st.minVersion}`
             : undefined);
-        return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model, detail);
+        return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model, detail, isolation);
       }
       const info: ProviderInfo = { id: e.id, ...(r.model ? { model: r.model } : {}) };
       return {
         ok: true,
-        exec: { ...base, cloud: true, lane: subLane, invoke: (req) => runner.run({ ...req, kind: e.kind }).catch(ofEntry(info)) },
+        exec: {
+          ...base,
+          isolation,
+          cloud: true,
+          lane: subLane,
+          invoke: (req) => runner.run({ ...req, kind: e.kind }).catch(ofEntry(info)),
+        },
       };
     }
     const m = localModel(r.model, 'text');
@@ -281,11 +303,19 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
   ): Promise<TaskAvailability> {
     const r = await resolveText(task, signal, getSubs);
     if (r.ok)
-      return { ready: true, provider: r.exec.provider, providerType: r.exec.providerType, model: r.exec.model, cloud: r.exec.cloud };
+      return {
+        ready: true,
+        provider: r.exec.provider,
+        providerType: r.exec.providerType,
+        ...(r.exec.isolation ? { isolation: r.exec.isolation } : {}),
+        model: r.exec.model,
+        cloud: r.exec.cloud,
+      };
     return {
       ready: false,
       provider: r.provider,
       ...(r.providerType ? { providerType: r.providerType } : {}),
+      ...(r.isolation ? { isolation: r.isolation } : {}),
       model: r.model,
       reason: r.fail.code,
       cloud: r.providerType !== undefined && r.providerType !== 'local',

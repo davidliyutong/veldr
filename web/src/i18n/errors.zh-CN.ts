@@ -153,6 +153,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.notification_too_large': '通知过大。',
   'error.off': '已关闭。',
   'error.offline': '机器未连接。',
+  'error.opt_in_required': '请在 AI 助手设置中开启需手动授权的智能体订阅后再使用该智能体。',
   'error.origin_not_allowed': '请求来源不被允许。',
   'error.outdated': '机器上的节点比应用旧，暂时无法执行此操作；请重新连接该机器。',
   'error.pending_approval': '配对正在等待 Hub 管理员批准。',

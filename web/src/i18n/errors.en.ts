@@ -160,6 +160,7 @@ export const errorsEn = {
   'error.notification_too_large': 'The notification is too large.',
   'error.off': 'It is turned off.',
   'error.offline': 'The machine is not connected.',
+  'error.opt_in_required': 'Enable opt-in agent subscriptions in AI Assistant settings to use this agent.',
   'error.origin_not_allowed': 'The request’s origin is not allowed.',
   'error.outdated': 'The machine’s node is older than the app and cannot do this yet; reconnect the machine.',
   'error.pending_approval': 'The pairing waits for an administrator of the Hub to approve it.',

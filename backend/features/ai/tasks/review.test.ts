@@ -86,6 +86,16 @@ describe('computeReviewCacheKey & parseReviewOutput', () => {
       'Array fallback.',
     );
     expect(parseReviewOutput('{"hunkId":"h6","summary":"Single object fallback."}').get('h6')).toBe('Single object fallback.');
+    // ACP edge cases: outer ```json fence containing nested triple backticks inside summary, tilde fences, jsonc, BOM, and trailing prose with braces.
+    expect(
+      parseReviewOutput('\uFEFF```json\n{"items":[{"hunkId":"h7","summary":"Replace ```var``` with ```const```."}]}\n```').get('h7'),
+    ).toBe('Replace ```var``` with ```const```.');
+    expect(
+      parseReviewOutput('~~~jsonc\n{"items":[{"hunkId":"h8","summary":"Handles tilde fence."}]}\n~~~\nNote: applies to {a, b}.').get('h8'),
+    ).toBe('Handles tilde fence.');
+    expect(
+      parseReviewOutput('Here is the review:\n{"items":[{"hunkId":"h9","summary":"Balanced JSON."}]}\nExtra note: {not json}').get('h9'),
+    ).toBe('Balanced JSON.');
     expect(parseReviewOutput('not json at all').size).toBe(0);
   });
 });

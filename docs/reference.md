@@ -264,6 +264,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `purpose.ai.polish` | string | `""` | – | – | `backend` |
 | `purpose.ai.complete` | string | `""` | – | – | `backend` |
 | `purpose.ai.speech` | string | `""` | – | – | `backend` |
+| `ai.allowOptInSubscriptions` | `true`, `false` | `false` | – | – | `backend` |
 | `ai.commit.format` | `standard`, `conventional`, `oneLine`, `custom` | `"standard"` | – | – | `backend` |
 | `ai.commit.instructions` | string, several lines | `""` | – | – | `backend` |
 | `ai.commit.language` | string | `""` | – | – | `backend` |

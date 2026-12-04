@@ -1778,6 +1778,7 @@
     "notification_too_large",
     "off",
     "offline",
+    "opt_in_required",
     "origin_not_allowed",
     "outdated",
     "pair_requests_disabled",

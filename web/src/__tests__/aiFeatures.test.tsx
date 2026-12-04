@@ -1614,4 +1614,69 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     const settingsInstallBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Install'))!;
     expect(settingsInstallBtn.disabled).toBe(true);
   });
+
+  it('renders aiSubscriptions setting group, isolation tier badges, and opt_in_required error text in AiSettingsPage', async () => {
+    useSettings.setState({
+      loaded: true,
+      values: {
+        'plugins.ai.enabled': { value: true, source: 'global' },
+        'purpose.ai.commit': { value: 'claude/', source: 'global' },
+        'purpose.ai.review': { value: 'kimi/', source: 'global' },
+        'purpose.ai.explain': { value: 'agy/', source: 'global' },
+        'ai.allowOptInSubscriptions': { value: false, source: 'default' },
+      },
+    });
+    useAi.setState({
+      status: {
+        ...fullStatus,
+        tasks: {
+          ...fullStatus.tasks,
+          commit: { ready: true, provider: 'claude', providerType: 'agent', isolation: 'strict', model: '', cloud: true },
+          review: { ready: true, provider: 'kimi', providerType: 'agent', isolation: 'ephemeral_home', model: '', cloud: true },
+          explain: {
+            ready: false,
+            provider: 'agy',
+            providerType: 'agent',
+            isolation: 'opt_in',
+            model: '',
+            reason: 'opt_in_required',
+            cloud: true,
+          },
+        },
+      },
+    });
+    const defs = [
+      {
+        key: 'ai.allowOptInSubscriptions',
+        type: 'bool' as const,
+        default: false,
+        scope: 'app' as const,
+        section: 'ai',
+        group: 'aiSubscriptions',
+        order: 15,
+      },
+    ];
+    await act(async () => {
+      root.render(
+        createElement(AiSettingsPage, {
+          defs: defs as never,
+          rows: (ds) =>
+            createElement(
+              'div',
+              { 'data-test-rows': ds.map((d) => d.key).join(',') },
+              ds.map((d) => createElement('span', { key: d.key }, d.key)),
+            ),
+          viewOnly: false,
+          visit: 0,
+        }),
+      );
+    });
+    await flush();
+    expect(host.querySelector('[data-test-rows="ai.allowOptInSubscriptions"]')).toBeTruthy();
+    expect(host.querySelector('.ai-isolation-badge[data-isolation="strict"]')?.textContent).toBe(t('ai.isolation.strict'));
+    expect(host.querySelector('.ai-isolation-badge[data-isolation="ephemeral_home"]')?.textContent).toBe(t('ai.isolation.ephemeral_home'));
+    expect(host.querySelector('.ai-isolation-badge[data-isolation="opt_in"]')?.textContent).toBe(t('ai.isolation.opt_in'));
+    const explainWhy = host.querySelector('[data-key="purpose.ai.explain"] .ai-task-why')?.textContent ?? '';
+    expect(explainWhy).toContain(t('ai.error.opt_in_required'));
+  });
 });

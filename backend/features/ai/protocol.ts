@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { Fail } from '#kernel/fail.ts';
 import type { ModelStatusView } from './models/manager.ts';
 import type { RuntimeInstallStatus } from './native/runtime-manager.ts';
+import type { SubscriptionIsolation } from './providers/subscription.ts';
 import type { AiTextTask } from './settings.ts';
 
 /** Per-task input size caps in UTF-8 bytes. */
@@ -228,6 +229,8 @@ export interface TaskAvailability {
   provider: string;
   /** The entry's type (API, agent, local). */
   providerType?: string;
+  /** Isolation tier when the task uses a coding-agent subscription. */
+  isolation?: SubscriptionIsolation;
   model: string;
   reason?: string;
   /** Whether what it sends leaves this computer (an API or a subscription). */
