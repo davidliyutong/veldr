@@ -104,10 +104,10 @@ fi
 echo "==> desktopShell confined to web/src/host/desktop"
 # The web UI talks to the desktop shell exclusively through web/src/host/ ports.
 # Direct desktopShell references are permitted only in web/src/host/desktop/,
-# web/src/host/contract.ts (its derived interface), and test mocks under
-# web/src/__tests__/.
+# web/src/host/contract.ts and web/src/host/contract/ (its derived interface),
+# and test mocks under web/src/__tests__/.
 hits=$(grep -rnE --include='*.ts' --include='*.tsx' '\bdesktopShell\b' web/src --exclude-dir=node_modules 2>/dev/null \
-  | grep -vE '^web/src/(host/desktop/|host/contract\.ts:|__tests__/)' \
+  | grep -vE '^web/src/(host/desktop/|host/contract(\.ts:|/)|__tests__/)' \
   | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
 if [[ -n "$hits" ]]; then
   echo "desktopShell referenced outside web/src/host/desktop/ (use web/src/host/ ports instead):"
@@ -115,12 +115,42 @@ if [[ -n "$hits" ]]; then
   fail=1
 fi
 
-echo "==> host contract has zero imports"
-hits=$(grep -rnE '^\s*(import|export\s+.*\s+from)\b|require\(' web/src/host/contract.ts 2>/dev/null \
-  | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
-if [[ -n "$hits" ]]; then
-  echo "web/src/host/contract.ts must have zero imports:"
-  echo "$hits"
+echo "==> host contract has zero external imports"
+# web/src/host/contract.ts and web/src/host/contract/*.ts must stay strictly
+# self-contained: zero require(), zero dynamic import(), zero bare side-effect
+# imports, and every static import/export-from must point only to ./contract/<m>
+# (from contract.ts) or a sibling ./<m> (from contract/*.ts).
+contract_bad=0
+while IFS= read -r f; do
+  [[ -f "$f" ]] || continue
+  dyn=$(grep -nE '(^|[^A-Za-z0-9_$])(require|import)[[:space:]]*\(|^[[:space:]]*import[[:space:]]+["'\'']' "$f" 2>/dev/null \
+    | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' || true)
+  if [[ -n "$dyn" ]]; then
+    echo "$f: forbidden require()/dynamic/side-effect import in host contract:"
+    echo "$dyn"
+    contract_bad=1
+  fi
+  specs=$(grep -nE '(^|[[:space:]}])from[[:space:]]+["'\''][^"'\'']+["'\'']' "$f" 2>/dev/null \
+    | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' \
+    | sed -E "s/^([0-9]+):.*from[[:space:]]+['\"]([^'\"]+)['\"].*/\1:\2/" || true)
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] && continue
+    line=${entry%%:*}
+    spec=${entry#*:}
+    if [[ "$f" == "web/src/host/contract.ts" ]]; then
+      if [[ ! "$spec" =~ ^\./contract/[A-Za-z0-9_-]+$ ]]; then
+        echo "$f:$line: host contract barrel must only re-export ./contract/<module> (found '$spec')"
+        contract_bad=1
+      fi
+    else
+      if [[ ! "$spec" =~ ^\./[A-Za-z0-9_-]+$ ]]; then
+        echo "$f:$line: host contract module must only import sibling ./<module> (found '$spec')"
+        contract_bad=1
+      fi
+    fi
+  done <<< "$specs"
+done < <(find web/src/host/contract.ts web/src/host/contract -type f -name '*.ts' 2>/dev/null | sort)
+if [[ "$contract_bad" -ne 0 ]]; then
   fail=1
 fi
 

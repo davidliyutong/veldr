@@ -1,0 +1,163 @@
+// Derived window.desktopShell TypeScript interfaces built strictly from
+// HOST_ENDPOINTS type definitions.
+
+import type { CallEndpointName, EndpointParams, EndpointResult, EventEndpointName, SendEndpointName } from './endpoints';
+import type { HostMode } from './schema';
+import type { DesktopTitlebarMeta } from './window';
+
+type CallMethod<K extends CallEndpointName> =
+  EndpointParams<K> extends void ? () => Promise<EndpointResult<K>> : (arg: EndpointParams<K>) => Promise<EndpointResult<K>>;
+
+type SendMethod<K extends SendEndpointName> = EndpointParams<K> extends void ? () => void : (arg: EndpointParams<K>) => void;
+
+type EventMethod<K extends EventEndpointName> =
+  undefined extends EndpointParams<K>
+    ? (fn: (payload?: EndpointParams<K>) => void) => () => void
+    : (fn: (payload: EndpointParams<K>) => void) => () => void;
+
+/** Secondary standalone tab windows managed by the desktop shell. */
+export interface DesktopWindows {
+  openTab: CallMethod<'windows.openTab'>;
+  focusMain: SendMethod<'windows.focusMain'>;
+  isOverMain(screenX: number, screenY: number): Promise<EndpointResult<'windows.isOverMain'>>;
+}
+
+export interface DesktopNotifications {
+  supported: CallMethod<'notifications.supported'>;
+  show: CallMethod<'notifications.show'>;
+  close: SendMethod<'notifications.close'>;
+  setBadgeCount?: SendMethod<'notifications.setBadgeCount'>;
+  onClick: EventMethod<'notifications.click'>;
+}
+
+export interface DesktopBrowser {
+  onKeyUp?: EventMethod<'browser.keyUp'>;
+  create?: CallMethod<'browser.create'>;
+  place?: SendMethod<'browser.place'>;
+  navigate?: CallMethod<'browser.navigate'>;
+  goBack?: SendMethod<'browser.goBack'>;
+  goForward?: SendMethod<'browser.goForward'>;
+  reload?: SendMethod<'browser.reload'>;
+  stop?: SendMethod<'browser.stop'>;
+  devtools?: CallMethod<'browser.devtools'>;
+  setShortcuts?: SendMethod<'browser.setShortcuts'>;
+  reparent?: CallMethod<'browser.reparent'>;
+  destroy?: SendMethod<'browser.destroy'>;
+  closePopup?: SendMethod<'browser.closePopup'>;
+  focus?: SendMethod<'browser.focus'>;
+  onNavState?: EventMethod<'browser.navState'>;
+  onPopupOpen?: EventMethod<'browser.popupOpen'>;
+  onPopupClosed?: EventMethod<'browser.popupClosed'>;
+  onViewFocus?: EventMethod<'browser.viewFocus'>;
+  onShortcut?: EventMethod<'browser.shortcut'>;
+  findInPage?: SendMethod<'browser.findInPage'>;
+  stopFindInPage?: SendMethod<'browser.stopFindInPage'>;
+  onFoundInPage?: EventMethod<'browser.foundInPage'>;
+}
+
+export interface DesktopProfiles {
+  deletePartition?: CallMethod<'profiles.deletePartition'>;
+  sync: CallMethod<'profiles.sync'>;
+  appIcons?: CallMethod<'profiles.appIcons'>;
+  onAppIcon?: EventMethod<'profiles.appIcon'>;
+}
+
+export interface DesktopVscode {
+  open: CallMethod<'vscode.open'>;
+  place: SendMethod<'vscode.place'>;
+  destroy: SendMethod<'vscode.destroy'>;
+  focus: SendMethod<'vscode.focus'>;
+  reparent: CallMethod<'vscode.reparent'>;
+  onFocus: EventMethod<'vscode.viewFocus'>;
+}
+
+export interface DesktopVerifyUser {
+  available: CallMethod<'vault.available'>;
+  canUnlock: CallMethod<'vault.canUnlock'>;
+  prove: CallMethod<'vault.prove'>;
+  unlock: CallMethod<'vault.unlock'>;
+  enroll: CallMethod<'vault.enroll'>;
+}
+
+export interface DesktopPrivacy {
+  openFullDiskAccess: SendMethod<'fullDiskAccess.open'>;
+  revealTerminalCore: SendMethod<'fullDiskAccess.revealTerminalCore'>;
+  relaunch: SendMethod<'fullDiskAccess.relaunch'>;
+}
+
+export interface DesktopTitlebar extends DesktopTitlebarMeta {
+  onFullScreen: EventMethod<'titlebar.fullScreen'>;
+}
+
+export interface DesktopHubs {
+  list: CallMethod<'hubs.list'>;
+  pairSsh: CallMethod<'hubs.pairSsh'>;
+  pairOffer?: CallMethod<'hubs.pairOffer'>;
+  cancelPair?: CallMethod<'hubs.cancelPair'>;
+  onPairProgress?: EventMethod<'hubs.pairProgress'>;
+  remove: CallMethod<'hubs.remove'>;
+  switchWindowHub: CallMethod<'hubs.switchWindowHub'>;
+  reconnect: CallMethod<'hubs.reconnect'>;
+  setNotifications: CallMethod<'hubs.setNotifications'>;
+  onStatus: EventMethod<'hubs.status'>;
+}
+
+export interface DesktopForwards {
+  open: CallMethod<'forwards.open'>;
+  set: CallMethod<'forwards.set'>;
+  stop: CallMethod<'forwards.stop'>;
+  list: CallMethod<'forwards.list'>;
+  onChanged: EventMethod<'forwards.changed'>;
+}
+
+/** Preload bridge exposed on window.desktopShell in the main window (derived
+ * from HOST_ENDPOINTS). Only web/src/host/desktop/ may access this directly. */
+export interface DesktopShell {
+  /** True when this page is a detached secondary tab window rather than the main window. */
+  detached?: boolean;
+  /** Hub mode for this window ('local' integrated hub, or 'remote' hub). Defaults to 'local'. */
+  mode?: HostMode;
+  onCommand: EventMethod<'menu.command'>;
+  /** Where a file the user dropped on the page (or picked) is on disk; empty
+   * for anything else. Implemented purely in preload via webUtils.getPathForFile. */
+  pathForFile(file: File): string;
+  onOpenFolders?: EventMethod<'folderQueue.open'>;
+  setDisabledCommands?: SendMethod<'menu.setDisabled'>;
+  privacy?: DesktopPrivacy;
+  titlebar?: DesktopTitlebar;
+  setUnsaved: SendMethod<'closeConfirm.setUnsaved'>;
+  onCloseRequest: EventMethod<'closeConfirm.request'>;
+  answerClose: SendMethod<'closeConfirm.answer'>;
+  verifyUser?: DesktopVerifyUser;
+  browser?: DesktopBrowser;
+  profiles?: DesktopProfiles;
+  vscode?: DesktopVscode;
+  hubs?: DesktopHubs;
+  forwards?: DesktopForwards;
+  metrics?: CallMethod<'metrics.sample'>;
+  notifications?: DesktopNotifications;
+  windows?: DesktopWindows;
+  materials?: readonly string[];
+  haptic?: SendMethod<'haptics.tick'>;
+}
+
+/** Narrow per-window bridge exposed to detached tab windows (least privilege:
+ * omits main-window-only privacy, titlebar, vault biometric, notifications,
+ * metrics, opened-folder queue, profile partition deletion, hubs management,
+ * and menu-state controls). */
+export type DetachedDesktopShell = Pick<
+  DesktopShell,
+  | 'detached'
+  | 'mode'
+  | 'onCommand'
+  | 'pathForFile'
+  | 'setUnsaved'
+  | 'onCloseRequest'
+  | 'answerClose'
+  | 'windows'
+  | 'browser'
+  | 'profiles'
+  | 'vscode'
+  | 'forwards'
+  | 'materials'
+>;

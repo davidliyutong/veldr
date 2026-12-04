@@ -1,0 +1,282 @@
+// Shared layout, focus, history, title, and undo helpers for user-level actions.
+
+import * as L from '../term/layout';
+import { describeView, ensurePluginLoaded, isPluginOn } from '../plugins/registry';
+import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../detachedWindow';
+import type { TerminalRecord } from '../term/protocol';
+import { terms, useTerms } from '../state/terms';
+import { useStore, type SettingsView } from '../state/store';
+import { withView } from '../state/panes';
+import { terminalTitle } from '../lib/machine';
+import { closingGroup, rememberClosed, undoMs, type ClosedRecord } from '../closedPanes';
+import { nameList } from '../state/multiSelect';
+import { isSettingsSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../paneHistory';
+import { pageOf } from '../components/settings/pages';
+import { t } from '../i18n';
+import { errorText } from '../lib/api';
+
+/** Each pane's share of its tab, from the split tree. */
+export const paneRects = L.paneRects;
+
+/** Whether a place of the history is still there: a pane still open, a
+ * page of the settings tab while the tab is open. */
+export const placeOpen = (p: Place) =>
+  isSettingsSpot(p) ? !!useStore.getState().settingsTab : paneOpen(useTerms.getState().machines[p.m]?.layout, p.pane);
+
+/** The settings tab's view as a place of the history: the page it shows. */
+const settingsSpot = (view: SettingsView): SettingsSpot => ({
+  settings: pageOf(view),
+  ...(view.machine ? { machine: view.machine } : {}),
+});
+
+/** The place shown, as the history keeps it: the settings tab's page while
+ * the settings tab is shown, else the focused pane of the tab shown. */
+function shownPlace(): Place | undefined {
+  const tab = useStore.getState().settingsTab;
+  if (tab?.active) return settingsSpot(tab.view);
+  const c = current();
+  return c?.focused ? { m: c.m, pane: c.focused } : undefined;
+}
+
+let moving = 0;
+
+/** Records the place shown for Go Back and Go Forward (paneHistory.ts), as
+ * what the main window shows changes (App.tsx): a move made in steps is
+ * recorded where it ends (moveTo). */
+function noteShown() {
+  if (moving || isDetachedWindow()) return;
+  const p = shownPlace();
+  if (p) noteFocus(p);
+}
+
+/** Records the places the main window shows as they change: the machine
+ * shown, its layout (another tab, another pane focused) and the settings
+ * tab (shown, hidden, another page or scope). */
+export function followShown(): () => void {
+  const offStore = useStore.subscribe((s, prev) => {
+    if (s.machineId !== prev.machineId || s.settingsTab !== prev.settingsTab) noteShown();
+  });
+  const offTerms = useTerms.subscribe((st, prev) => {
+    const m = useStore.getState().machineId;
+    if (m && st.machines[m]?.layout !== prev.machines[m]?.layout) noteShown();
+  });
+  return () => {
+    offStore();
+    offTerms();
+  };
+}
+
+/** Makes a move in steps (another machine, its tab, the settings tab
+ * hidden) and records only where it ends: the places shown on the way
+ * were never seen, and one recorded would be a step back to nowhere. */
+export function moveTo(steps: () => void) {
+  moving++;
+  try {
+    steps();
+  } finally {
+    moving--;
+  }
+  noteShown();
+}
+
+/** Updates focus to `key` in `layout`: in a detached window, updates only
+ * that tab's focused pane without mutating `layout.selected` or `ws.selected`
+ * so the main window never jumps workspaces or tabs. */
+export function focusPaneInLayout(layout: L.Layout, key: string): L.Layout {
+  if (!isDetachedWindow()) return L.focusPane(layout, key);
+  const at = L.locate(layout, key);
+  if (!at) return layout;
+  const ws = layout.workspaces[at.workspace];
+  const tab = ws.tabs[at.tab];
+  if (tab.focused === key) return layout;
+  const tabs = ws.tabs.map((t, i) => (i === at.tab ? { ...t, focused: key } : t));
+  const workspaces = layout.workspaces.map((w, i) => (i === at.workspace ? { ...w, tabs } : w));
+  return { ...layout, workspaces };
+}
+
+/** Triggers lazy loading of the vault plugin before workspace dialogs so
+ * workspace preset links and their saver are registered (including inside
+ * detached windows where the right rail never mounted). */
+export async function ensureVaultReady() {
+  if (isPluginOn('vault')) await ensurePluginLoaded('vault').catch(() => {});
+}
+
+/** The shown machine's selected workspace and tab, and the focused pane. */
+export function current() {
+  if (isDetachedWindow()) {
+    const det = getDetachedCurrent();
+    if (!det) return undefined;
+    const layout = useTerms.getState().machines[det.m]?.layout;
+    const ws = layout?.workspaces.find((w) => w.id === det.wsId);
+    const tab = ws?.tabs[det.tabIndex];
+    if (!layout || !ws || !tab) return undefined;
+    return { m: det.m, layout, ws, tabIndex: det.tabIndex, tab, focused: tab.focused || undefined };
+  }
+  const m = useStore.getState().machineId;
+  const layout = m ? useTerms.getState().machines[m]?.layout : undefined;
+  if (!m || !layout) return undefined;
+  const ws = L.selectedWorkspace(layout);
+  if (!ws) return { m, layout, ws: undefined, tabIndex: 0, tab: undefined, focused: undefined };
+  const visible = shownTabs(m, ws);
+  const entry = visible.find((x) => x.i === ws.selected) ?? visible[0];
+  return { m, layout, ws, tabIndex: entry?.i ?? 0, tab: entry?.tb, focused: entry?.tb.focused || undefined };
+}
+
+/** The layout's selected tab is shown again in place of the settings tab
+ * (the settings tab stays in the bar): a tab, a workspace or a pane chosen
+ * shows it. */
+export function showLayoutTab() {
+  if (isDetachedWindow()) return;
+  const s = useStore.getState();
+  if (s.settingsTab?.active) s.showSettingsTab(false);
+}
+
+/** Puts the keyboard in a pane once it is on screen. */
+export function focusDom(m: string, pane: string) {
+  showLayoutTab();
+  withView(m, pane, (h) => h.focus());
+}
+
+export function dirname(p: string) {
+  const i = p.lastIndexOf('/');
+  return i > 0 ? p.slice(0, i) : '/';
+}
+
+/** The directory a pane works in: a terminal's (its foreground program's),
+ * a VS Code pane's folder, a preview's file's directory. */
+export function paneDirectory(m: string, leaf: L.Leaf | null | undefined): string | undefined {
+  if (!leaf) return undefined;
+  if (L.isTerminalLeaf(leaf)) return terms.directory(m, leaf.terminal);
+  if (L.isCodeLeaf(leaf)) return leaf.code.folder || undefined;
+  if (L.isPluginLeaf(leaf)) return describeView(m, leaf.view).directory;
+  return L.isPreviewLeaf(leaf) ? dirname(leaf.preview.path) : undefined;
+}
+
+/** Where a pane opened from another one goes: the workspace and tab of from
+ * (the shown machine's focused pane when there is none), with from when it
+ * is in the layout. */
+export function originOf(m: string, layout: L.Layout, from?: string) {
+  if (from === undefined && useStore.getState().machineId === m) from = L.focusedPane(layout);
+  const at = from ? L.locate(layout, from) : null;
+  const ws = at ? layout.workspaces[at.workspace] : L.selectedWorkspace(layout);
+  return { ws, tab: at ? at.tab : (ws?.selected ?? 0), from: at ? from : undefined };
+}
+
+/** Opens a new pane beside from (to its right), else in a new tab of ws. */
+export function openBeside(m: string, leaf: L.Leaf, ws: L.Workspace | undefined, from?: string) {
+  terms.mutate(m, (l) => {
+    const next = from ? L.splitPane(l, from, 'horizontal', leaf) : l;
+    return next !== l ? next : L.openPane(l, leaf, ws?.id);
+  });
+}
+
+export function report(e: unknown) {
+  console.warn(e);
+  useStore.getState().toast?.(errorText(e));
+}
+
+/** Records panes about to close for Undo Close (each list a tab's, all
+ * brought back by one undo), has their terminals end when it can no
+ * longer bring them back, and says how to bring them back. */
+export function closeWithUndo(m: string, layout: L.Layout, tabs: string[][], message: string, onUndo: () => void) {
+  const group = closingGroup();
+  const now = Date.now();
+  const closed = tabs.flatMap((panes) => rememberClosed(m, layout, panes, now, group) ?? []);
+  undoable(m, closed, message, onUndo);
+}
+
+/** Has the terminals of records end when Undo Close can no longer bring
+ * them back, and says how to bring them back (nothing without records). */
+export function undoable(m: string, closed: ClosedRecord[], message: string, onUndo: () => void, always = false) {
+  for (const c of closed) for (const a of c.terminals) terms.closeLater(m, a, c.deadline);
+  if (closed.length || always) useStore.getState().toast(message, { label: t('closed.undo'), run: onUndo, ttl: undoMs() });
+}
+
+/** Names as a confirmation lists them: quoted, the first few, then how many more. */
+export const quotedNames = (names: readonly string[]) =>
+  nameList(
+    names.map((name) => t('list.quoted', { name })),
+    t('list.sep'),
+    (n) => t('list.more', { n }),
+  );
+
+/** The tabs of a layout holding these panes (one each), as the workspace
+ * of the first and their indexes in it. */
+export function tabsAt(layout: L.Layout, keys: readonly string[]): { ws: L.Workspace; indexes: number[] } | undefined {
+  const at = keys.map((k) => L.locate(layout, k)).filter((x) => x !== null);
+  if (!at.length) return undefined;
+  const ws = layout.workspaces[at[0].workspace];
+  const indexes = [...new Set(at.filter((a) => a.workspace === at[0].workspace).map((a) => a.tab))].sort((a, b) => a - b);
+  return { ws, indexes };
+}
+
+/** The slot of an insertion (0 before the first item, n after the last) as
+ * the index the moved item ends at. */
+export const slotIndex = (from: number, slot: number) => (slot > from ? slot - 1 : slot);
+
+export const axisOf = (dir: 'right' | 'down'): L.Axis => (dir === 'right' ? 'horizontal' : 'vertical');
+
+/** A workspace's name as shown: the user's explicit name, else the basename of
+ * its configured fixed directory (ws.cwd) even when its panes navigate
+ * elsewhere, else the folder of its only or focused pane when it has no fixed
+ * directory; the home directory of its machine as "~". */
+export function workspaceTitle(m: string, ws: L.Workspace): string {
+  const home = useStore.getState().machines[m]?.info?.home;
+  if (ws.cwd.trim()) return L.workspaceTitle(ws, home);
+  const leaf = L.soleLeaf(ws) ?? L.focusedLeaf(ws);
+  const dir = !leaf
+    ? undefined
+    : L.isCodeLeaf(leaf)
+      ? leaf.code.folder
+      : L.isTerminalLeaf(leaf)
+        ? terms.directory(m, leaf.terminal)
+        : L.isPluginLeaf(leaf)
+          ? describeView(m, leaf.view).directory
+          : undefined;
+  return L.workspaceTitle(ws, home, dir);
+}
+
+/** A pane's title: a terminal's (terminalTitle), a VS Code pane's folder
+ * name, a preview's file name. */
+export function paneTitle(m: string, leaf: L.Leaf | null, key: string, records?: Record<string, TerminalRecord>): string {
+  if (leaf && L.isCodeLeaf(leaf)) return L.folderName(leaf.code.folder, useStore.getState().machines[m]?.info?.home);
+  if (leaf && L.isPreviewLeaf(leaf)) return leaf.preview.path.split('/').pop() || leaf.preview.path;
+  if (leaf && L.isPluginLeaf(leaf)) return describeView(m, leaf.view).title;
+  return terminalTitle(records ? records[key] : terms.terminal(m, key), key);
+}
+
+/** A tab's name: its own, else its focused pane's title. */
+export function tabName(m: string, tab: L.Tab, records?: Record<string, TerminalRecord>): string {
+  return tab.name || paneTitle(m, L.leafOf(tab.root, tab.focused), tab.focused, records);
+}
+
+/** What a tab is called in its tab bar: its own name, else its position
+ * (1 for the first); its terminals' titles are in its tooltip and their
+ * pane headers. */
+export function tabLabel(tab: L.Tab, index: number): string {
+  return tab.name || String(index + 1);
+}
+
+/** Where a terminal is, as places outside the tab bar name it: its
+ * workspace and its tab ("website · 2", or the tab's own name); '' when it
+ * is in no tab. */
+export function terminalPlace(m: string, terminal: string): string {
+  const layout = terms.layout(m);
+  const at = layout && L.locate(layout, terminal);
+  if (!layout || !at) return '';
+  const ws = layout.workspaces[at.workspace];
+  return `${workspaceTitle(m, ws)} · ${tabLabel(ws.tabs[at.tab], at.tab)}`;
+}
+
+/** Resolves once a machine's layout was read. */
+export function whenLoaded(m: string): Promise<void> {
+  if (terms.layout(m)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const off = useTerms.subscribe((s) => {
+      if (s.machines[m]?.layout) {
+        off();
+        resolve();
+      }
+    });
+  });
+}
