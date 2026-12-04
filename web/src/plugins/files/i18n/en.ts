@@ -153,7 +153,7 @@ export const en = {
   'files.error.bad_regex': 'Invalid regular expression.',
   'files.error.trash_unavailable': 'There is no trash for this location.',
   'files.error.too_large': 'The file is too large (more than 8 MB).',
-  'files.error.upload_too_large': 'The file is too large to upload (more than 4 GB).',
+  'files.error.upload_too_large': 'The file is too large to upload (more than 64 GB).',
   'files.error.no_space': 'There is no space left on the machine’s disk; the file is as it was.',
   'files.error.forbidden': 'Your access does not allow this.',
   'files.error.read_only_fs': 'The file system is read-only.',

@@ -150,7 +150,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'files.error.bad_regex': '正则表达式无效。',
   'files.error.trash_unavailable': '这个位置没有废纸篓。',
   'files.error.too_large': '文件太大（超过 8 MB）。',
-  'files.error.upload_too_large': '文件太大，无法上传（超过 4 GB）。',
+  'files.error.upload_too_large': '文件太大，无法上传（超过 64 GB）。',
   'files.error.no_space': '机器的磁盘空间不足，文件保持原样。',
   'files.error.forbidden': '你的权限不允许这样做。',
   'files.error.read_only_fs': '文件系统是只读的。',

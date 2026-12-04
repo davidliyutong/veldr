@@ -171,6 +171,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `plugins.databases.enabled` | `true`, `false` | `false` | – | – | `backend` |
 | `plugins.collab.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `files.showHidden` | `true`, `false` | `false` | – | – | `ui` |
+| `search.respectIgnoreFiles` | `true`, `false` | `true` | – | – | `ui` |
 | `files.exclude` | list of strings | `[".git",".svn",".hg","CVS",".DS_Store","Thumbs.db"]` | – | – | `ui` |
 | `files.sortOrder` | `default`, `mixed`, `filesFirst`, `type`, `modified` | `"default"` | – | – | `ui` |
 | `files.followFocus` | `true`, `false` | `true` | – | – | `ui` |
@@ -182,6 +183,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – | `ui` |
 | `git.diffCollapseUnchanged` | `true`, `false` | `true` | – | – | `ui` |
 | `git.diffInline` | `true`, `false` | `false` | – | – | `ui` |
+| `git.diffWordWrap` | `true`, `false` | `false` | – | – | `ui` |
 | `git.autoFetch` | integer, 0–240 | `0` | – | – | `ui` |
 | `git.confirmSync` | `true`, `false` | `false` | – | – | `ui` |
 | `git.graphPageSize` | integer, 50–1000 | `300` | – | – | `ui` |
@@ -539,7 +541,7 @@ Plugin routes answer `404 plugin_disabled` while their plugin is off; changes ar
 | `GET /api/m/{id}/p/files/find` | – | Bounded recursive file and directory search below `?dir=` (`&query=`, `&limit=` 1–500, default 50, `&match=fuzzy\|name`, `&regex=1`, `&hidden=1`, `&exclude=`); `match=fuzzy` (default, for `@` path completion) respects `.gitignore` and caps at 2000 entries / 2 s, `match=name` (for the explorer's whole-project filename filter) honors `hidden` and `exclude` and caps at 50000 entries / 5 s; never follows symlinks; invalid regex answers `400 bad_regex`. |
 | `POST /api/m/{id}/p/files/{action}` | writes | `mkdir` (`"unique"`), `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `remove`; never replaces existing names. |
 | `POST /api/m/{id}/p/files/write` | writes | Saves the body (≤ 8 MiB) to `?path=` if it still has `&mtime=&size=` (milliseconds since 1970, below 0 before it; bytes) (`&new=1`, `&force=1`); else `409 conflict`. |
-| `POST /api/m/{id}/p/files/upload` | writes | Writes the body (≤ 4 GiB) to `?path=` under a free name, or over it with `&replace=1`. |
+| `POST /api/m/{id}/p/files/upload` | writes | Writes the body (≤ 64 GiB) to `?path=` under a free name, or over it with `&replace=1`. |
 | `GET /api/m/{id}/p/files/reveal` | – | `{"available"}`: whether Reveal in Finder is offered (the hub's own machine, a client on the hub host). |
 | `POST /api/m/{id}/p/files/reveal` | writes | Shows `{"path"}` in the hub host's file manager. |
 | `GET /api/m/{id}/p/git/{read}` | – | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos` (the repositories below `?dir=`, found by their `.git` without running git: `&depth=` 1–4, default 3, `&limit=` ≤ 512, default 256, `&hidden=1` searches dot directories; at most 4000 directories looked at, `truncated` when a bound stopped it). |
@@ -801,7 +803,7 @@ On every machine (the agent's `$HOME`); `<data>` is `~/.veldr[-<instance>]`, `<h
 | `<data>/hosts/<host>/code-server.log` | Output of the last code-server | Replaced at each start. |
 | `<data>/hosts/<host>/cs-data/`, `cs-ext/` | VS Code settings and extensions | Kept; logs pruned after 7 days. |
 | `<data>/uploads/` | Pasted files, and dropped files without a terminal directory | 7 days. |
-| `<data>/staging/` (0700) | File explorer uploads in progress (0600) | Removed when the upload ends; leftovers after 7 days. |
+| `<data>/staging/` (0700) | Fallback staging for file explorer uploads (0600) | Removed when the upload ends; leftovers after 7 days. |
 | `<data>/bin/veldr`, `veldr-<uname -s>-<uname -m>` (0700 directory) | Shell script of the command in terminals, first in their `PATH`, through the link of the host's platform, which points at that platform's machine build ([49](features/49-terminal-command.md)) | Each agent of a compiled build rewrites the script if it differs and repoints its platform's link at start. |
 | `<data>/bin/veldr-mcp`, `veldr-mcp-<uname -s>-<uname -m>` (0700 directory) | Shell script serving the vault's MCP server through the link of the host's platform, which points at that platform's machine build | Each agent rewrites the script if it differs and repoints its platform's link at start. |
 | `<data>/usage/deepseek.key` (0600) | DeepSeek API key | Until removed. |

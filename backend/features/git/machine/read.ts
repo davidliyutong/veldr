@@ -15,7 +15,7 @@ import { Fail } from '#shared/lib/fail.ts';
 import { DirNames, folders } from '#machine/sys/dirnames.ts';
 import { MAX_IGNORED, MAX_STATUS, badParams, cleanPath, remoteURLs } from './check.ts';
 import { MAX_OUTPUT } from './run.ts';
-import { MAX_RAW, type RawResult } from '../protocol.ts';
+import type { RawResult } from '../protocol.ts';
 import { Repo, gitDirs, progress, readSmall, text, type GitContext } from './repo.ts';
 import { MAX_SCAN_DIRS, SKIPPED_DIRS, folderEntries } from './repos.ts';
 
@@ -803,8 +803,8 @@ function blobOf(b: Buffer, size: number, mtime: number): Obj {
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
 /** The blob raw sends of a file of the index, HEAD or a revision: its
- * object id and size, tooLarge over MAX_RAW; not there for a directory, a
- * submodule's commit or a path the version does not have. */
+ * object id and size; not there for a directory, a submodule's commit or a
+ * path the version does not have. */
 export async function rawObject(r: Repo, p: BlobParams): Promise<RawResult> {
   const rel = cleanPath(p.path ?? '');
   if (p.source === 'worktree') throw badParams('raw reads the index, HEAD or a revision: the working tree is the file route');
@@ -819,7 +819,7 @@ export async function rawObject(r: Repo, p: BlobParams): Promise<RawResult> {
   const [id, type, n] = text(res.out).trim().split(' ');
   if (id !== oid || type !== 'blob') return none;
   const size = int(n);
-  return size > MAX_RAW ? { exists: true, oid, size, tooLarge: true } : { exists: true, oid, size };
+  return { exists: true, oid, size };
 }
 
 /** Sends the bytes of blob oid (size bytes) to sink as git prints them,

@@ -685,17 +685,20 @@ describe("a file's bytes (raw)", () => {
   });
 
   extendedGit(
-    'a file over the limit is too large, its size told, nothing sent',
+    'a file over the legacy MAX_RAW threshold still streams without artificial cap',
     async () => {
       g = await gitRig();
       const dir = g.newRepo();
-      writeFileSync(join(dir, 'big.pdf'), Buffer.alloc(MAX_RAW + 1, 'a'));
+      const payload = Buffer.alloc(MAX_RAW + 1, 'a');
+      writeFileSync(join(dir, 'big.pdf'), payload);
       g.sh(dir, 'add', 'big.pdf');
       const r = await raw(g, { repo: dir, path: 'big.pdf', source: 'index' });
-      expect([r.result, r.bytes]).toEqual([
-        { exists: true, oid: g.sh(dir, 'rev-parse', ':0:big.pdf'), size: MAX_RAW + 1, tooLarge: true },
-        null,
-      ]);
+      expect(r.result).toEqual({
+        exists: true,
+        oid: g.sh(dir, 'rev-parse', ':0:big.pdf'),
+        size: MAX_RAW + 1,
+      });
+      expect(r.bytes?.length).toBe(MAX_RAW + 1);
     },
     SLOW,
   );
