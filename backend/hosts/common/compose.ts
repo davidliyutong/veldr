@@ -59,6 +59,7 @@ import { aiFeature, type AiOptions } from '#features/ai/hub.ts';
 import { AI_PURPOSES } from '#features/ai/settings.ts';
 import { CHAT_PURPOSES } from '#features/chat/settings.ts';
 import { databasesFeature } from '#features/databases/hub.ts';
+import { depsFeature } from '#features/deps/hub.ts';
 import { providersFeature } from '#features/providers/hub.ts';
 import { vscodeFeatures } from '#features/vscode/hub.ts';
 import { whiteboardFeature } from '#features/whiteboard/hub.ts';
@@ -106,9 +107,20 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   // Every way to reach a model, and what each feature uses (first: the
   // features that serve or use its entries set up after it).
   const providers = providersFeature({ purposes: [...CHAT_PURPOSES, ...AI_PURPOSES] });
+  let chat!: ReturnType<typeof chatFeature>;
+  // Managed external dependency channels, manual pin overrides, offline ACP fallback & doctor.
+  const deps = depsFeature({
+    offline: o.chatSdk?.offline ?? o.ai?.offline ?? (o.codeServer as { offline?: boolean } | undefined)?.offline,
+    npmRegistry: o.chatSdk?.registry,
+    registry: providers.registry,
+    machineSdkStatus: (m) => chat.sdkStatus(m),
+  });
   let collab!: ReturnType<typeof collabFeature>;
-  const chat = chatFeature({
-    sdk: o.chatSdk,
+  chat = chatFeature({
+    sdk: {
+      ...o.chatSdk,
+      resolvePin: () => deps.effectiveClaudeSdk(),
+    },
     registry: providers.registry,
     workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
     collabEnv: (m, ws) => collab.workspaceConfigEnv(m, ws),
@@ -123,6 +135,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   });
   return [
     providers,
+    deps,
     machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, pty: o.pty }),
     terminals,
     gui,
@@ -138,7 +151,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     agentsFeature(),
     chat,
     historyFeature(),
-    aiFeature({ ...o.ai, registry: providers.registry }),
+    aiFeature({ ...o.ai, registry: providers.registry, fallbackPolicy: () => deps.fallbackPolicy() }),
     whiteboardFeature(),
     databasesFeature(),
     collab,

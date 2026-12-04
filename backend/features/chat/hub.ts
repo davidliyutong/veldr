@@ -25,7 +25,7 @@ import type { Registry } from '#features/providers/registry.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { Opener } from './hostconn.ts';
 import { ChatSwitchboard } from './switchboard.ts';
-import { SdkProvision, type SdkProvisionOptions } from './sdkprovision.ts';
+import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './sdkprovision.ts';
 import { chatProtocol } from './protocol.ts';
 import { invalidateOverviews } from './overview.ts';
 import { routes } from './routes.ts';
@@ -72,6 +72,8 @@ export interface ChatOptions {
 export interface ChatFeature extends FeatureDef {
   /** The switchboard, once the hub set the feature up (tests). */
   switchboard(): ChatSwitchboard | undefined;
+  /** Read-only cached Agent SDK provisioning status for a machine (for Dependency Doctor). */
+  sdkStatus(machineId: string): CachedSdkStatus;
 }
 
 export function chatFeature(o: ChatOptions = {}): ChatFeature {
@@ -148,5 +150,8 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       });
     },
   });
-  return Object.assign(def, { switchboard: () => board });
+  return Object.assign(def, {
+    switchboard: () => board,
+    sdkStatus: (machineId: string): CachedSdkStatus => board?.o.sdk.cachedStatus(machineId) ?? { state: 'unknown' },
+  });
 }

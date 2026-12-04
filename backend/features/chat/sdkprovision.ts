@@ -48,6 +48,9 @@ export interface SdkProvisionOptions {
   logger: Logger;
   /** The pinned tarball (tests pin their own). */
   pin?: NpmTarball;
+  /** Dynamic pin resolver (wired from depsFeature: override -> manifest -> compiled pin).
+   * When provided, pin updates and rollbacks take effect immediately on the next session. */
+  resolvePin?: () => NpmTarball;
   /** Bounds the hub's download, the machine's (its action's answer), and
    * the upload with its install. */
   downloadMs?: number;
@@ -151,31 +154,54 @@ class NoTarball extends Error {
 interface MachineState {
   /** The agent session the SDK was found installed on; null until then. */
   session: object | null;
+  /** Pin identity verified on session (`name@version#integrity#entrySha256`). */
+  pinKey: string;
+  /** Pin version verified on session (for Dependency Doctor). */
+  version: string;
   /** When it was. */
   at: number;
   /** The last failure to get it there, on which agent session and when. */
-  failure: { session: object | null; at: number; error: unknown } | null;
+  failure: { session: object | null; pinKey: string; version: string; at: number; error: unknown } | null;
   lock: Promise<void>;
 }
 
+/** Read-only snapshot of a machine's cached SDK provisioning state (zero network/IPC). */
+export interface CachedSdkStatus {
+  readonly state: 'ready' | 'failed' | 'unknown';
+  readonly version?: string;
+  readonly checkedAt?: string;
+  readonly errorCode?: string;
+}
+
+const pinIdentity = (t: NpmTarball): string => `${t.name}@${t.version}#${t.integrity}#${t.entrySha256}`;
+
 /** The SDK on the machines, as this hub got it there. */
 export class SdkProvision {
-  readonly pin: NpmTarball;
-  readonly url: string;
+  private readonly staticPin: NpmTarball;
+  private readonly registry: string;
   private readonly o: SdkProvisionOptions;
   private readonly states = new Map<string, MachineState>();
   /** The hub's tarball, loaded once for every machine that waits for it;
-   * a failure is tried again, and a load that does not settle within
-   * loadMs is dropped. */
-  private load: Promise<HubTarball> | null = null;
+   * keyed by active pin identity so pin updates/rollbacks load the new pin immediately. */
+  private load: { key: string; promise: Promise<HubTarball> } | null = null;
 
   constructor(o: SdkProvisionOptions) {
     this.o = o;
-    this.pin = o.pin ?? CLAUDE_SDK;
+    this.staticPin = o.pin ?? CLAUDE_SDK;
     const registry = o.registry || NPM_REGISTRY;
     const why = downloadURLRefusal(registry);
     if (why) throw new Error(`the npm registry ${shownURL(registry)}: ${why}`);
-    this.url = tarballURL(this.pin, registry);
+    this.registry = registry;
+  }
+
+  /** Effective pinned tarball (resolved dynamically when resolvePin is configured). */
+  get pin(): NpmTarball {
+    return this.o.resolvePin ? this.o.resolvePin() : this.staticPin;
+  }
+
+  /** Effective registry tarball URL for the current pin. */
+  get url(): string {
+    return tarballURL(this.pin, this.registry);
   }
 
   private get now(): number {
@@ -184,8 +210,31 @@ export class SdkProvision {
 
   private state(id: string): MachineState {
     let s = this.states.get(id);
-    if (!s) this.states.set(id, (s = { session: null, at: 0, failure: null, lock: Promise.resolve() }));
+    if (!s) this.states.set(id, (s = { session: null, pinKey: '', version: '', at: 0, failure: null, lock: Promise.resolve() }));
     return s;
+  }
+
+  /** Read-only cached provisioning status for a machine (for Dependency Doctor). */
+  cachedStatus(id: string): CachedSdkStatus {
+    const s = this.states.get(id);
+    if (!s) return { state: 'unknown' };
+    if (s.failure) {
+      const code = (s.failure.error as { code?: unknown } | null)?.code;
+      return {
+        state: 'failed',
+        ...(s.failure.version ? { version: s.failure.version } : {}),
+        checkedAt: new Date(s.failure.at).toISOString(),
+        errorCode: typeof code === 'string' && code ? code : chat.Code.SdkUnavailable,
+      };
+    }
+    if (s.session) {
+      return {
+        state: 'ready',
+        ...(s.version ? { version: s.version } : {}),
+        checkedAt: new Date(s.at).toISOString(),
+      };
+    }
+    return { state: 'unknown' };
   }
 
   /** Drops what is kept of a removed machine. */
@@ -194,10 +243,10 @@ export class SdkProvision {
   }
 
   /** Makes sure machine m's chat host can load the SDK, unless it did on
-   * the machine's current agent session within SDK_RECHECK_MS; callers
-   * wait for each other. Fails with sdk_unavailable and what each source
-   * said; without retry, a failure on the same agent session within
-   * SDK_FAILURE_MS fails again without asking. */
+   * the machine's current agent session within SDK_RECHECK_MS for the current
+   * effective pin; callers wait for each other. Fails with sdk_unavailable
+   * and what each source said; without retry, a failure on the same agent
+   * session for the same pin within SDK_FAILURE_MS fails again without asking. */
   async ensure(m: Machine, signal: AbortSignal, o: EnsureOptions = {}): Promise<void> {
     signal.throwIfAborted();
     const s = this.state(m.id);
@@ -207,18 +256,25 @@ export class SdkProvision {
     try {
       await waitForResult(before, signal);
       signal.throwIfAborted();
+      const pin = this.pin;
+      const key = pinIdentity(pin);
+      const url = tarballURL(pin, this.registry);
       const sess = m.connected ? m.live() : null;
-      if (sess && s.session === sess && this.now - s.at < SDK_RECHECK_MS) return;
+      if (sess && s.session === sess && s.pinKey === key && this.now - s.at < SDK_RECHECK_MS) return;
       const f = s.failure;
-      if (!o.retry && f && sess && f.session === sess && this.now - f.at < SDK_FAILURE_MS) throw f.error;
+      if (!o.retry && f && sess && f.session === sess && f.pinKey === key && this.now - f.at < SDK_FAILURE_MS) throw f.error;
       try {
-        await this.install(m, signal, o.audit);
+        await this.install(m, pin, url, signal, o.audit);
       } catch (e) {
         // A caller that left is no failure of the machine's; its bound is.
-        if (!signal.aborted || isTimeout(signal.reason)) s.failure = { session: sess, at: this.now, error: e };
+        if (!signal.aborted || isTimeout(signal.reason)) {
+          s.failure = { session: sess, pinKey: key, version: pin.version, at: this.now, error: e };
+        }
         throw e;
       }
       s.session = sess;
+      s.pinKey = key;
+      s.version = pin.version;
       s.at = this.now;
       s.failure = null;
     } finally {
@@ -227,7 +283,13 @@ export class SdkProvision {
     }
   }
 
-  private async install(m: Machine, signal: AbortSignal, record?: (event: string, fields: AuditFields) => void): Promise<void> {
+  private async install(
+    m: Machine,
+    pin: NpmTarball,
+    url: string,
+    signal: AbortSignal,
+    record?: (event: string, fields: AuditFields) => void,
+  ): Promise<void> {
     const reasons: string[] = [];
     let source: SdkSource = this.o.offline ? 'none' : 'machine';
     const audit = (ok: boolean, error?: string) =>
@@ -240,7 +302,7 @@ export class SdkProvision {
       });
     let res: { installed: boolean; fetched?: boolean; error?: string };
     try {
-      res = await call(m, chatProtocol, 'sdk', this.o.offline ? {} : { url: this.url }, { signal, timeoutMs: this.o.machineMs });
+      res = await call(m, chatProtocol, 'sdk', this.o.offline ? {} : { url }, { signal, timeoutMs: this.o.machineMs });
     } catch (e) {
       // The machine's own download, when it was asked for one, ended so.
       if (!this.o.offline) audit(false, messageOf(e));
@@ -258,7 +320,7 @@ export class SdkProvision {
     );
     let tarball: HubTarball;
     try {
-      tarball = await this.tarball(reasons, signal);
+      tarball = await this.tarball(reasons, signal, pin);
     } catch (e) {
       if (e instanceof NoTarball && e.source !== 'none') source = e.source;
       if (signal.aborted) {
@@ -266,7 +328,7 @@ export class SdkProvision {
         signal.throwIfAborted();
       }
       reasons.push(redactURLs(messageOf(e)));
-      const refusal = this.refusal(m, reasons);
+      const refusal = this.refusal(m, pin, url, reasons);
       audit(false, refusal.message);
       throw refusal;
     }
@@ -279,28 +341,28 @@ export class SdkProvision {
         signal.throwIfAborted();
       }
       reasons.push(`the hub's upload failed: ${redactURLs(messageOf(e))}`);
-      const refusal = this.refusal(m, reasons);
+      const refusal = this.refusal(m, pin, url, reasons);
       audit(false, refusal.message);
       throw refusal;
     }
     audit(true);
   }
 
-  private refusal(m: Machine, reasons: string[]): Fail {
-    const why = `${this.pin.name} ${this.pin.version} could not be installed on ${m.label}: ${reasons.join('; ')}`;
+  private refusal(m: Machine, pin: NpmTarball, url: string, reasons: string[]): Fail {
+    const why = `${pin.name} ${pin.version} could not be installed on ${m.label}: ${reasons.join('; ')}`;
     this.o.logger(`chat: ${why}`);
-    return sdkUnavailable(
-      `${why}; let the machine or this hub reach ${shownURL(this.url)}, or put ${this.pin.file} into a --seed-dir of this hub`,
-    );
+    return sdkUnavailable(`${why}; let the machine or this hub reach ${shownURL(url)}, or put ${pin.file} into a --seed-dir of this hub`);
   }
 
   /** The tarball as the hub has it: from a seed directory, its cache or
    * its own download, checked against the pinned integrity. */
-  tarball(reasons: string[] = [], signal?: AbortSignal): Promise<HubTarball> {
+  tarball(reasons: string[] = [], signal?: AbortSignal, pin: NpmTarball = this.pin): Promise<HubTarball> {
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (!this.load) {
-      // Shared: no one machine's signal ends it, its own bound does.
-      const p = this.resolve(reasons);
+    const key = pinIdentity(pin);
+    const url = tarballURL(pin, this.registry);
+    if (!this.load || this.load.key !== key) {
+      // Shared per active pin: no one machine's signal ends it, its own bound does.
+      const p = this.resolve(reasons, pin, url);
       const ms = this.o.loadMs ?? (this.o.downloadMs ?? DOWNLOAD_MS) + 60_000;
       const bounded = new Promise<HubTarball>((resolve, reject) => {
         const timer = setTimeout(
@@ -309,16 +371,15 @@ export class SdkProvision {
         );
         p.then(resolve, reject).finally(() => clearTimeout(timer));
       });
-      this.load = bounded;
+      this.load = { key, promise: bounded };
       bounded.catch(() => {
-        if (this.load === bounded) this.load = null;
+        if (this.load?.promise === bounded) this.load = null;
       });
     }
-    return waitForResult(this.load, signal);
+    return waitForResult(this.load.promise, signal);
   }
 
-  private async resolve(reasons: string[]): Promise<HubTarball> {
-    const t = this.pin;
+  private async resolve(reasons: string[], t: NpmTarball, url: string): Promise<HubTarball> {
     const check = (b: Buffer) => {
       const why = integrityRefusal(t, sha512(b));
       if (why) throw new Error(why);
@@ -357,9 +418,9 @@ export class SdkProvision {
     if (this.o.offline) throw new NoTarball(`the hub is offline and has no ${t.file} in a --seed-dir or its cache`, tried);
     let b: Buffer;
     try {
-      b = check((await download(this.url, MAX_SDK_TARBALL, this.o.downloadMs ?? DOWNLOAD_MS)).bytes);
+      b = check((await download(url, MAX_SDK_TARBALL, this.o.downloadMs ?? DOWNLOAD_MS)).bytes);
     } catch (e) {
-      throw new NoTarball(`the hub could not download ${shownURL(this.url)}: ${redactURLs(messageOf(e))}`, 'download');
+      throw new NoTarball(`the hub could not download ${shownURL(url)}: ${redactURLs(messageOf(e))}`, 'download');
     }
     await mkdir(this.o.cacheDir, { recursive: true, mode: 0o700 });
     await writeFile(`${cached}.${process.pid}`, b, { mode: 0o600 });
