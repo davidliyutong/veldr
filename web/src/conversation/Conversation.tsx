@@ -12,9 +12,13 @@
 
 import { startTransition, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { ArrowDown, MessagesSquare } from 'lucide-react';
+import { PaneFindBar } from '../components/FindBar';
+import { highlightDomMatches } from '../components/domFind';
+import { useFindTarget } from '../findTarget';
 import { t } from '../i18n';
 import { selectScope, selectionEndpointElementsIn } from '../selectionScope';
 import type { MarkdownBase } from '../markdown/links';
+import { compileFindQuery } from '../vt/find';
 import { transcriptContextMenu } from './transcriptMenu';
 import { AgentQueue } from './AgentQueue';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
@@ -28,6 +32,7 @@ import {
   blocksText,
   emptyConversation,
   hasClientMessage,
+  isDiffV2,
   itemById,
   itemSeq,
   NO_CAPABILITIES,
@@ -56,6 +61,8 @@ import './conversation.css';
 export { clearSavedScrolls, type SavedScrollState };
 
 const EMPTY_QUEUED: readonly QueuedMessage[] = [];
+const EMPTY_COMPILED_FIND: { re?: RegExp; error?: string } = {};
+const EMPTY_FIND_IDS: readonly string[] = [];
 
 /** What a parent may do with the view. */
 export interface ConversationHandle {
@@ -92,12 +99,54 @@ export interface ConversationProps extends ConversationExtras {
   allowFull?: boolean;
   /** A path the agent named was activated. */
   onOpenFile?(path: string, line?: number, col?: number): void;
+  /** Optional FindTarget registry key (e.g. `paneFindKey(m, pane)`) for Cmd+F. */
+  findKey?: string;
   /** Told the user's prompts in the conversation as loaded, oldest first,
    * whenever they change: the input history of a field outside it (the
    * terminal preview's Send to Terminal bar; the composer gets them
    * itself). */
   onUserPrompts?(prompts: readonly string[]): void;
   ref?: Ref<ConversationHandle>;
+}
+
+/** Extracts searchable plain text from any conversation item (even unmounted
+ * virtualized items) so Cmd+F finds turns across the entire loaded history. */
+function itemSearchText(it: Item): string {
+  switch (it.kind) {
+    case 'message':
+    case 'thought':
+      return blocksText(it.content);
+    case 'plan':
+      return it.entries.map((e) => e.content).join('\n');
+    case 'tool': {
+      const parts: string[] = [it.title];
+      for (const loc of it.locations) parts.push(loc.path);
+      for (const c of it.content) {
+        if (c.type === 'content' && c.content.type === 'text') parts.push(c.content.text);
+        else if (c.type === 'diff') {
+          if (isDiffV2(c)) {
+            for (const ch of c.changes) parts.push(ch.path);
+            if (c.patch?.text) parts.push(c.patch.text);
+          } else {
+            parts.push(c.path);
+            if (c.oldText) parts.push(c.oldText);
+            if (c.newText) parts.push(c.newText);
+          }
+        }
+      }
+      if (typeof it.rawOutput === 'string') parts.push(it.rawOutput);
+      if (typeof it.rawInput === 'string') parts.push(it.rawInput);
+      return parts.join('\n');
+    }
+    case 'permission':
+      return [it.call.title, ...it.options.map((o) => o.name)].join('\n');
+    case 'question':
+      return it.questions
+        .map((q) => [q.header, q.question, ...(q.options?.map((o) => o.label) ?? [])].filter(Boolean).join(' '))
+        .join('\n');
+    case 'notice':
+      return it.method;
+  }
 }
 
 /** The text of the user's prompts among items, oldest first (what a
@@ -380,11 +429,13 @@ export function Conversation({
   modelPicker,
   compactOptions,
   onFork,
+  findKey,
   onUserPrompts,
   ref,
 }: ConversationProps) {
   const agent = agentKind(kind)?.title ?? t('conversation.agent');
   const viewOnly = !!viewOnlyProp || !!source.viewOnly;
+  const convRootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -1275,9 +1326,120 @@ export function Conversation({
         ? t('conversation.starting', { agent })
         : t('conversation.working');
 
+  // ---- In-conversation Cmd+F find (searches all loaded items, including virtualized ones) ----
+  const [finding, setFinding] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findCase, setFindCase] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findFocusSeq, setFindFocusSeq] = useState(0);
+  const [findIndex, setFindIndex] = useState<number | undefined>(undefined);
+
+  const compiledFind = useMemo(
+    () => (finding && findQuery ? compileFindQuery(findQuery, { caseSensitive: findCase, regex: findRegex }) : EMPTY_COMPILED_FIND),
+    [finding, findQuery, findCase, findRegex],
+  );
+
+  const matchedItemIds = useMemo(() => {
+    const re = compiledFind.re;
+    if (!re) return EMPTY_FIND_IDS;
+    const ids: string[] = [];
+    for (const it of conv.items) {
+      re.lastIndex = 0;
+      if (re.test(itemSearchText(it))) ids.push(it.id);
+    }
+    return ids;
+  }, [compiledFind.re, conv.items]);
+
+  const effectiveFindIndex =
+    !finding || !findQuery || matchedItemIds.length === 0
+      ? undefined
+      : findIndex !== undefined && findIndex < matchedItemIds.length
+        ? findIndex
+        : 0;
+
+  const activeHitItemId = effectiveFindIndex !== undefined ? matchedItemIds[effectiveFindIndex] : undefined;
+
+  useEffect(() => {
+    if (!finding || !activeHitItemId) return;
+    jumpToItem(activeHitItemId);
+  }, [finding, activeHitItemId, jumpToItem]);
+
+  useLayoutEffect(() => {
+    if (!finding || !findQuery || !compiledFind.re || !listRef.current) return;
+    const { marks, clear } = highlightDomMatches(listRef.current, compiledFind.re);
+    if (activeHitItemId) {
+      let scrolled = false;
+      for (const mark of marks) {
+        const hit = mark.closest<HTMLElement>('[data-item]')?.getAttribute('data-item') === activeHitItemId;
+        mark.classList.toggle('current', hit);
+        if (hit && !scrolled) {
+          scrolled = true;
+          mark.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        }
+      }
+    }
+    return clear;
+  }, [finding, findQuery, compiledFind.re, activeHitItemId, range.start, range.end, conv.items]);
+
+  const openConvFind = useCallback((seed?: string) => {
+    setFinding(true);
+    setFindFocusSeq((n) => n + 1);
+    if (seed !== undefined && seed !== '') setFindQuery(seed);
+  }, []);
+
+  const stepConvFind = useCallback(
+    (dir: 1 | -1) => {
+      if (!finding || !findQuery) {
+        openConvFind();
+        return;
+      }
+      if (matchedItemIds.length === 0) return;
+      setFindIndex((prev) => {
+        const start = prev ?? (dir > 0 ? -1 : 0);
+        return (((start + dir) % matchedItemIds.length) + matchedItemIds.length) % matchedItemIds.length;
+      });
+    },
+    [finding, findQuery, matchedItemIds.length, openConvFind],
+  );
+
+  const closeConvFind = useCallback(() => {
+    setFinding(false);
+    setFindIndex(undefined);
+    scrollRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useFindTarget(
+    findKey ?? `conv:${source.id}`,
+    convRootRef,
+    {
+      open: openConvFind,
+      next: () => stepConvFind(1),
+      previous: () => stepConvFind(-1),
+      close: closeConvFind,
+    },
+    isShown,
+  );
+
   return (
-    <div className="conv">
+    <div ref={convRootRef} className="conv">
       <div className="conv-main">
+        {finding && (
+          <PaneFindBar
+            query={findQuery}
+            onQueryChange={setFindQuery}
+            total={matchedItemIds.length}
+            selected={effectiveFindIndex}
+            focusSeq={findFocusSeq}
+            onPrevious={() => stepConvFind(-1)}
+            onNext={() => stepConvFind(1)}
+            onClose={closeConvFind}
+            caseSensitive={findCase}
+            onToggleCaseSensitive={() => setFindCase((v) => !v)}
+            regex={findRegex}
+            onToggleRegex={() => setFindRegex((v) => !v)}
+            invalid={!!compiledFind.error}
+          />
+        )}
         <div
           ref={scrollRef}
           className="conv-scroll"

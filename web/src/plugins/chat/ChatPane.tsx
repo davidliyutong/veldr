@@ -8,6 +8,7 @@ import { useProviders } from '../../ai/providers';
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TriangleAlert, WifiOff } from 'lucide-react';
 import { actions } from '../../actions';
+import { paneFindKey } from '../../findTarget';
 import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import type { ModelPickerConfig } from '../../conversation/source';
 import { t } from '../../i18n';
@@ -188,6 +189,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             source={source}
             kind={kind ?? ''}
             shown={shown}
+            findKey={paneFindKey(m, pane)}
             rewindRequest={rewindRequest}
             base={mdBase}
             branch={branch}

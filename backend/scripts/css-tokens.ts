@@ -32,10 +32,8 @@ export const RUNTIME_VARS: ReadonlySet<string> = new Set([
  * (Monaco Editor's StandaloneThemeService). */
 export const EXTERNAL_PREFIXES: readonly string[] = ['--vscode-'];
 
-/** Per-file scoped fallback names retained for stylesheets edited in parallel. */
-export const FILE_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> = {
-  'web/src/conversation/conversation.css': new Set(['--bg-soft', '--surface-2']),
-};
+/** Per-file scoped allowlist (empty — all stylesheets use canonical design tokens). */
+export const FILE_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> = {};
 
 export interface CssTokenRef {
   name: string;

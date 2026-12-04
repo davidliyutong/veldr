@@ -45,6 +45,10 @@ import * as L from '../../term/layout';
 import { t } from '../../i18n';
 import { isMac, keyLabel } from '../../keys';
 import { openMenu, type MenuEntry } from '../../contextMenu';
+import { PaneFindBar } from '../../components/FindBar';
+import { highlightDomMatches } from '../../components/domFind';
+import { paneFindKey, useFindTarget } from '../../findTarget';
+import { compileFindQuery } from '../../vt/find';
 import { rangeAnchor, selectionMenuItems, selectionWithin } from '../../selectionActions';
 import { useSettings } from '../../settings';
 import { openWebLink } from '../../terminal/openLink';
@@ -1283,6 +1287,92 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     [m],
   );
 
+  // ---- Markdown preview Cmd+F find (active when preview is shown; Monaco handles source mode) ----
+  const [mdFinding, setMdFinding] = useState(false);
+  const [mdFindQuery, setMdFindQuery] = useState('');
+  const [mdFindCase, setMdFindCase] = useState(false);
+  const [mdFindWord, setMdFindWord] = useState(false);
+  const [mdFindRegex, setMdFindRegex] = useState(false);
+  const [mdFindFocusSeq, setMdFindFocusSeq] = useState(0);
+  const [mdFindTotal, setMdFindTotal] = useState(0);
+  const [mdFindSelected, setMdFindSelected] = useState<number | undefined>(undefined);
+  const mdMarksRef = useRef<HTMLElement[]>([]);
+
+  const compiledMdFind = useMemo(
+    () =>
+      mdFinding && mdFindQuery
+        ? compileFindQuery(mdFindQuery, { caseSensitive: mdFindCase, wholeWord: mdFindWord, regex: mdFindRegex })
+        : {},
+    [mdFinding, mdFindQuery, mdFindCase, mdFindWord, mdFindRegex],
+  );
+
+  useEffect(() => {
+    if ((!showPreview || !isTextReady) && mdFinding) setMdFinding(false);
+  }, [showPreview, isTextReady, mdFinding]);
+
+  useLayoutEffect(() => {
+    mdMarksRef.current = [];
+    if (!showPreview || !isTextReady || !mdFinding || !mdFindQuery || !compiledMdFind.re || !previewRef.current) {
+      setMdFindTotal(0);
+      setMdFindSelected(undefined);
+      return;
+    }
+    const { marks, clear } = highlightDomMatches(previewRef.current, compiledMdFind.re);
+    mdMarksRef.current = marks;
+    setMdFindTotal(marks.length);
+    setMdFindSelected(marks.length > 0 ? 0 : undefined);
+    return () => {
+      mdMarksRef.current = [];
+      clear();
+    };
+  }, [showPreview, isTextReady, mdFinding, mdFindQuery, compiledMdFind.re, deferredContent, path]);
+
+  useEffect(() => {
+    if (!mdFinding || mdFindSelected === undefined) return;
+    const marks = mdMarksRef.current;
+    marks.forEach((el, i) => el.classList.toggle('current', i === mdFindSelected));
+    marks[mdFindSelected]?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+  }, [mdFinding, mdFindSelected, mdFindTotal]);
+
+  const openMdFind = useCallback((seed?: string) => {
+    setMdFinding(true);
+    setMdFindFocusSeq((n) => n + 1);
+    if (seed !== undefined && seed !== '') setMdFindQuery(seed);
+  }, []);
+
+  const stepMdFind = useCallback(
+    (dir: 1 | -1) => {
+      if (!mdFinding || !mdFindQuery) {
+        openMdFind();
+        return;
+      }
+      if (mdFindTotal <= 0) return;
+      setMdFindSelected((prev) => {
+        const start = prev ?? (dir > 0 ? -1 : 0);
+        return (((start + dir) % mdFindTotal) + mdFindTotal) % mdFindTotal;
+      });
+    },
+    [mdFinding, mdFindQuery, mdFindTotal, openMdFind],
+  );
+
+  const closeMdFind = useCallback(() => {
+    setMdFinding(false);
+    setMdFindSelected(undefined);
+    previewRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useFindTarget(
+    paneFindKey(m, pane),
+    mdMode === 'preview' ? rootRef : previewRef,
+    {
+      open: openMdFind,
+      next: () => stepMdFind(1),
+      previous: () => stepMdFind(-1),
+      close: closeMdFind,
+    },
+    isTextReady && showPreview && paneShown,
+  );
+
   const name = path.split('/').pop() || path;
   const download = canDownload(m) && (
     <button className="btn" onClick={() => startDownload(m, [path])}>
@@ -1439,6 +1529,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
           <div
             ref={previewRef}
             className="files-md-preview"
+            tabIndex={-1}
             onScroll={(e) => {
               previewScrollTop.current = e.currentTarget.scrollTop;
             }}
@@ -1499,6 +1590,25 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
           >
             <Markdown text={deferredContent} variant="document" base={mdBase} onOpenPath={openRelative} />
           </div>
+        )}
+        {isTextReady && showPreview && mdFinding && (
+          <PaneFindBar
+            query={mdFindQuery}
+            onQueryChange={setMdFindQuery}
+            total={mdFindTotal}
+            selected={mdFindSelected}
+            focusSeq={mdFindFocusSeq}
+            onPrevious={() => stepMdFind(-1)}
+            onNext={() => stepMdFind(1)}
+            onClose={closeMdFind}
+            caseSensitive={mdFindCase}
+            onToggleCaseSensitive={() => setMdFindCase((v) => !v)}
+            wholeWord={mdFindWord}
+            onToggleWholeWord={() => setMdFindWord((v) => !v)}
+            regex={mdFindRegex}
+            onToggleRegex={() => setMdFindRegex((v) => !v)}
+            invalid={!!compiledMdFind.error}
+          />
         )}
       </div>
       <CursorStatus ed={ed} active={isTextReady && showEditor} tick={editorTick} />

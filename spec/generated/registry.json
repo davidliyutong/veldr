@@ -1306,6 +1306,11 @@
         "when": "terminal"
       },
       {
+        "key": "ctrl+alt+f",
+        "command": "view.panel.search",
+        "when": "terminal"
+      },
+      {
         "key": "ctrl+shift+f",
         "command": "find.open",
         "when": "terminal"
@@ -1331,6 +1336,11 @@
         "key": "ctrl+b",
         "command": "pane.leave",
         "when": "editor"
+      },
+      {
+        "key": "ctrl+alt+f",
+        "command": "view.panel.search",
+        "when": "terminal"
       },
       {
         "key": "ctrl+shift+f",
@@ -1834,6 +1844,11 @@
         "when": "terminal"
       },
       {
+        "key": "ctrl+alt+f",
+        "command": "view.panel.search",
+        "when": "terminal"
+      },
+      {
         "key": "ctrl+shift+f",
         "command": "find.open",
         "when": "terminal"
@@ -1859,6 +1874,11 @@
         "key": "ctrl+b",
         "command": "pane.leave",
         "when": "editor"
+      },
+      {
+        "key": "ctrl+alt+f",
+        "command": "view.panel.search",
+        "when": "terminal"
       },
       {
         "key": "ctrl+shift+f",
