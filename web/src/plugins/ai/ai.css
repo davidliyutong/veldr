@@ -388,21 +388,6 @@
   border-bottom: 1px solid var(--line);
 }
 
-/* Conversation agent message hover action */
-.conv-agent-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 4px;
-  margin-top: 4px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-.conv-agent:hover .conv-agent-actions,
-.conv-agent:focus-within .conv-agent-actions {
-  opacity: 1;
-}
-
 /* Git DiffPane hunk-by-hunk & batch review */
 .ai-diff-review-btn {
   display: inline-flex;

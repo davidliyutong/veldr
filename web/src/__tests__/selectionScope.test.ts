@@ -4,7 +4,7 @@
 // terminals keep their own select-all; a drag that starts in a scope makes
 // it the only text that can be selected until the button is released.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { containSelections, scopeFor, SELECT_SCOPE } from '../selectionScope';
+import { containSelections, scopeFor, SELECT_SCOPE, selectionAnchorIn, selectionEndpointElementsIn } from '../selectionScope';
 import { isMac } from '../keys';
 
 let off: () => void;
@@ -130,5 +130,26 @@ describe('selection scopes', () => {
     expect(scoped()).toBe(true);
     window.dispatchEvent(new Event('blur'));
     expect(scoped()).toBe(false);
+    // Moving back in with button already released outside the window ends scoping cleanly.
+    pointer('pointerdown', $('card'), 1);
+    pointer('pointermove', $('page'), 1);
+    expect(scoped()).toBe(true);
+    pointer('pointermove', $('page'), 0);
+    expect(scoped()).toBe(false);
+  });
+
+  it('reports selection anchor and non-collapsed endpoints inside a scope', () => {
+    expect(selectionAnchorIn($('list'))).toBeNull();
+    expect(selectionEndpointElementsIn($('list'))).toEqual([]);
+    const sel = document.getSelection()!;
+    sel.collapse($('msg').firstChild!, 1);
+    expect(selectionAnchorIn($('list'))).toBe($('msg'));
+    expect(selectionEndpointElementsIn($('list'))).toEqual([]);
+    const range = document.createRange();
+    range.selectNodeContents($('msg'));
+    sel.removeAllRanges();
+    sel.addRange(range);
+    expect(selectionEndpointElementsIn($('list'))).toEqual([$('msg')]);
+    expect(selectionEndpointElementsIn($('card'))).toEqual([]);
   });
 });

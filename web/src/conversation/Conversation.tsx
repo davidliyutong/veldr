@@ -13,7 +13,7 @@
 import { startTransition, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { ArrowDown, MessagesSquare } from 'lucide-react';
 import { t } from '../i18n';
-import { selectScope } from '../selectionScope';
+import { selectScope, selectionEndpointElementsIn } from '../selectionScope';
 import type { MarkdownBase } from '../markdown/links';
 import { transcriptContextMenu } from './transcriptMenu';
 import { AgentQueue } from './AgentQueue';
@@ -91,7 +91,7 @@ export interface ConversationProps extends ConversationExtras {
    * it the configuration values that give it are shown unavailable. */
   allowFull?: boolean;
   /** A path the agent named was activated. */
-  onOpenFile?(path: string, line?: number): void;
+  onOpenFile?(path: string, line?: number, col?: number): void;
   /** Told the user's prompts in the conversation as loaded, oldest first,
    * whenever they change: the input history of a field outside it (the
    * terminal preview's Send to Terminal bar; the composer gets them
@@ -117,6 +117,32 @@ export function userPrompts(items: readonly Item[]): string[] {
 const RESTORE_SETTLE_MS = 600;
 /** Proximity to top/bottom edge (px) that auto-triggers on-demand history paging. */
 const AUTO_LOAD_MARGIN = 300;
+/** Upper bound on items kept mounted to preserve an active text selection anchor. */
+const MAX_SELECTION_PIN_SPAN = 500;
+
+function itemIdAtPointer(target: EventTarget | null, list: HTMLElement | null, clientY: number): string | undefined {
+  const el = target instanceof Element ? target : null;
+  const direct = el?.closest<HTMLElement>('[data-item]')?.getAttribute('data-item');
+  if (direct) return direct;
+  if (!list) return undefined;
+  let bestId: string | undefined;
+  let bestDist = Infinity;
+  const kids = list.children;
+  for (let i = 0; i < kids.length; i++) {
+    const node = kids[i] as HTMLElement;
+    const id = node.getAttribute('data-item');
+    if (!id) continue;
+    const r = node.getBoundingClientRect();
+    if (r.height <= 0) continue;
+    if (clientY >= r.top && clientY <= r.bottom) return id;
+    const dist = clientY < r.top ? r.top - clientY : clientY - r.bottom;
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestId = id;
+    }
+  }
+  return bestId;
+}
 
 function findItemEl(list: HTMLElement, id: string): HTMLElement | undefined {
   const nodes = list.querySelectorAll<HTMLElement>('[data-item]');
@@ -408,6 +434,11 @@ export function Conversation({
   const viewportHRef = useRef(DEFAULT_VIEWPORT_H);
   const renderedRangeRef = useRef<VirtualRange>({ start: 0, end: 0 });
   const prependGrownRef = useRef(0);
+  /** Active drag-selection / selection-anchor pinning so virtualization never
+   * unmounts an item holding `selection.anchorNode` while scrolling. */
+  const draggingSelectRef = useRef(false);
+  const dragPinItemIdRef = useRef<string | undefined>(undefined);
+  const selectionPinnedRef = useRef(false);
   const [earlier, setEarlier] = useState<'idle' | 'loading' | 'none'>('idle');
   const [later, setLater] = useState<'idle' | 'loading'>('idle');
   const [win, setWin] = useState<WindowState>(() => ({
@@ -490,6 +521,9 @@ export function Conversation({
       measuredRef.current.clear();
       measureGenRef.current++;
       prependGrownRef.current = 0;
+      draggingSelectRef.current = false;
+      dragPinItemIdRef.current = undefined;
+      selectionPinnedRef.current = false;
       setBrowseRange(undefined);
       setEarlier('idle');
       setLater('idle');
@@ -534,6 +568,9 @@ export function Conversation({
       measureGenRef.current++;
       layoutCacheRef.current = undefined;
       prependGrownRef.current = 0;
+      draggingSelectRef.current = false;
+      dragPinItemIdRef.current = undefined;
+      selectionPinnedRef.current = false;
       atEnd.current = nextSaved ? nextSaved.atEnd : true;
       leftByUser.current = false;
       restoreRef.current = nextSaved && !nextSaved.atEnd ? nextSaved : undefined;
@@ -575,12 +612,21 @@ export function Conversation({
   const canUntrust = !viewOnly && !!source.untrust;
   const baseM = base?.m;
   const baseDir = base?.dir;
-  const stableBase = useMemo<MarkdownBase | undefined>(() => (baseM && baseDir ? { m: baseM, dir: baseDir } : undefined), [baseM, baseDir]);
+  const baseHome = base?.home;
+  const stableBase = useMemo<MarkdownBase | undefined>(
+    () => (baseM && baseDir ? { m: baseM, dir: baseDir, ...(baseHome ? { home: baseHome } : {}) } : undefined),
+    [baseM, baseDir, baseHome],
+  );
   const ctx = useMemo<ItemContext>(
     () => ({
       agent,
       base: stableBase,
-      openFile: canOpen ? (path, line) => latest.current.onOpenFile?.(path, line) : undefined,
+      openFile: canOpen
+        ? (((path: string, line?: number, col?: number) =>
+            col !== undefined
+              ? latest.current.onOpenFile?.(path, line, col)
+              : latest.current.onOpenFile?.(path, line)) as ItemContext['openFile'])
+        : undefined,
       openChat: canOpenChat ? (chatId, chatKind) => latest.current.onOpenChat?.(chatId, chatKind) : undefined,
       trust: canTrust ? () => latest.current.source.trust?.() ?? Promise.resolve() : undefined,
       untrust: canUntrust ? () => latest.current.source.untrust?.() ?? Promise.resolve() : undefined,
@@ -768,6 +814,77 @@ export function Conversation({
     );
   }, [later]);
 
+  /** Expands a virtual range to keep any item pinned by an active pointer-drag
+   * or live non-collapsed text selection inside `.conv-scroll` mounted. */
+  const expandRangeForSelection = useCallback((baseRange: VirtualRange, items: readonly Item[]): VirtualRange => {
+    const el = scrollRef.current;
+    if (!el || items.length === 0) return baseRange;
+    const ids: string[] = [];
+    if (draggingSelectRef.current && dragPinItemIdRef.current) ids.push(dragPinItemIdRef.current);
+    for (const node of selectionEndpointElementsIn(el)) {
+      const id = node.closest<HTMLElement>('[data-item]')?.getAttribute('data-item');
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+    if (ids.length === 0) return baseRange;
+    let { start, end } = baseRange;
+    for (const id of ids) {
+      const idx = items.findIndex((it) => it.id === id);
+      if (idx < 0) continue;
+      if (idx < start && end - idx <= MAX_SELECTION_PIN_SPAN) start = idx;
+      if (idx >= end && idx + 1 - start <= MAX_SELECTION_PIN_SPAN) end = idx + 1;
+    }
+    if (start !== baseRange.start || end !== baseRange.end) {
+      selectionPinnedRef.current = true;
+      return { start, end };
+    }
+    return baseRange;
+  }, []);
+
+  /** Releases any selection-expanded range once dragging ends and the selection clears. */
+  const relaxSelectionPin = useCallback(() => {
+    if (!selectionPinnedRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    if (draggingSelectRef.current || selectionEndpointElementsIn(el).length > 0) return;
+    selectionPinnedRef.current = false;
+    const items = convRef.current.items;
+    if (items.length === 0) return;
+    const end = atEnd.current && !winRef.current.hasLater;
+    if (end) {
+      if (browseRangeRef.current !== undefined) startTransition(() => setBrowseRange(undefined));
+      return;
+    }
+    const curLayout = getLayout();
+    const next = computeVirtualRange(curLayout.offsets, items.length, el.scrollTop, el.clientHeight, false);
+    if (!browseRangeRef.current || !sameRange(next, browseRangeRef.current)) {
+      startTransition(() => setBrowseRange(next));
+    }
+  }, [getLayout]);
+
+  useEffect(() => {
+    const endDrag = () => {
+      if (!draggingSelectRef.current) return;
+      draggingSelectRef.current = false;
+      dragPinItemIdRef.current = undefined;
+      relaxSelectionPin();
+    };
+    const onSelectionChange = () => {
+      const el = scrollRef.current;
+      if (!el) return;
+      if (selectionEndpointElementsIn(el).length === 0) relaxSelectionPin();
+    };
+    window.addEventListener('pointerup', endDrag, true);
+    window.addEventListener('pointercancel', endDrag, true);
+    window.addEventListener('blur', endDrag);
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      window.removeEventListener('pointerup', endDrag, true);
+      window.removeEventListener('pointercancel', endDrag, true);
+      window.removeEventListener('blur', endDrag);
+      document.removeEventListener('selectionchange', onSelectionChange);
+    };
+  }, [relaxSelectionPin]);
+
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el || !shownRef.current || el.clientHeight === 0 || el.scrollHeight === 0) return;
@@ -798,8 +915,9 @@ export function Conversation({
 
     const n = convRef.current.items.length;
     const curLayout = getLayout();
-    const nextRange = computeVirtualRange(curLayout.offsets, n, el.scrollTop, el.clientHeight, end);
-    if (end) {
+    const rawRange = computeVirtualRange(curLayout.offsets, n, el.scrollTop, el.clientHeight, end);
+    const nextRange = expandRangeForSelection(rawRange, convRef.current.items);
+    if (end && sameRange(nextRange, rawRange)) {
       if (browseRangeRef.current !== undefined) setBrowseRange(undefined);
     } else if (!browseRangeRef.current || !sameRange(nextRange, browseRangeRef.current)) {
       startTransition(() => setBrowseRange(nextRange));
@@ -874,6 +992,7 @@ export function Conversation({
   } else {
     range = computeVirtualRange(layout.offsets, itemCount, scrollRef.current?.scrollTop ?? 0, viewportHRef.current, false);
   }
+  range = expandRangeForSelection(range, conv.items);
   renderedRangeRef.current = range;
   const visibleItems = range.start === 0 && range.end === itemCount ? conv.items : conv.items.slice(range.start, range.end);
   const topSpacer = layout.offsets[range.start] ?? 0;
@@ -1083,7 +1202,10 @@ export function Conversation({
       anchor.current = undefined;
       if (grown > 0 && !atEnd.current && el.scrollHeight > 0 && el.scrollTop > 0) {
         const curLayout = getLayout();
-        const next = computeVirtualRange(curLayout.offsets, conv.items.length, el.scrollTop, el.clientHeight, false);
+        const next = expandRangeForSelection(
+          computeVirtualRange(curLayout.offsets, conv.items.length, el.scrollTop, el.clientHeight, false),
+          conv.items,
+        );
         if (!browseRangeRef.current || !sameRange(next, browseRangeRef.current)) setBrowseRange(next);
       }
     } else if (restoreRef.current && conv.items.length > 0) {
@@ -1113,7 +1235,10 @@ export function Conversation({
         viewportHRef.current = el.clientHeight;
         if (!atEnd.current) {
           const curLayout = getLayout();
-          const next = computeVirtualRange(curLayout.offsets, convRef.current.items.length, el.scrollTop, el.clientHeight, false);
+          const next = expandRangeForSelection(
+            computeVirtualRange(curLayout.offsets, convRef.current.items.length, el.scrollTop, el.clientHeight, false),
+            convRef.current.items,
+          );
           if (!browseRangeRef.current || !sameRange(next, browseRangeRef.current)) {
             startTransition(() => setBrowseRange(next));
           }
@@ -1156,19 +1281,32 @@ export function Conversation({
         <div
           ref={scrollRef}
           className="conv-scroll"
+          {...selectScope}
           role="log"
           aria-live="off"
           aria-label={t('conversation.list', { agent })}
-          onContextMenu={transcriptContextMenu}
+          onContextMenu={(e) =>
+            transcriptContextMenu(e, {
+              getItem: (id) => itemById(convRef.current, id),
+              openFile: ctx.openFile as ((path: string, line?: number, col?: number) => void) | undefined,
+              machine: stableBase?.m,
+            })
+          }
           tabIndex={0}
           onScroll={onScroll}
           onWheel={onWheel}
-          onPointerDown={clearRestore}
+          onPointerDown={(e) => {
+            clearRestore();
+            if (e.button === 0 && e.pointerType !== 'touch') {
+              draggingSelectRef.current = true;
+              dragPinItemIdRef.current = itemIdAtPointer(e.target, listRef.current, e.clientY);
+            }
+          }}
           onTouchStart={onTouchStart}
           onTouchMove={onTouchMove}
           onKeyDown={clearRestore}
         >
-          <div ref={listRef} className="conv-list" {...selectScope}>
+          <div ref={listRef} className="conv-list">
             {conv.items.length > 0 && range.start === 0 && source.loadEarlier && win.hasEarlier && earlier !== 'none' && (
               <div className="conv-earlier">
                 <button type="button" className="ghost sm" disabled={earlier === 'loading'} onClick={loadEarlier}>

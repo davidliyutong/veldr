@@ -5,12 +5,14 @@
 // text diff's comparison, the input as JSON) is made when it is opened, so
 // that a long conversation of closed calls costs little to draw.
 
-import { useContext, useMemo, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   ArrowRightLeft,
   Ban,
+  Check,
   ChevronRight,
   CircleX,
+  Copy,
   FilePenLine,
   FileSymlink,
   FileText,
@@ -22,7 +24,9 @@ import {
   Workflow,
   Wrench,
 } from 'lucide-react';
+import { resolveMarkdownFileHref, type MarkdownFileTarget } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
+import { findFilePaths, formatPathLocation } from '../terminal/links';
 import { t } from '../i18n';
 import { diffStat, hunks, lineDiff, patchLines, type DiffRow, type LineDiff, type Patch } from './diff';
 import { commandOf, exitCodeOf, formatTokens, inputText, interrupted, jsonText, plainOutput, splitPath, subjectOf } from './format';
@@ -127,6 +131,148 @@ export function StatusIcon({ kind, status }: { kind: ToolKind; status: string })
   return <Icon className="conv-kind-icon" aria-hidden />;
 }
 
+/** How long a copy button shows its copied check feedback. */
+const COPIED_MS = 1500;
+
+/** Bounds for linkifying file paths inside tool `<pre>` blocks. */
+const MAX_PRE_LINK_CHARS = 64_000;
+const MAX_PRE_LINK_LINES = 400;
+const MAX_PRE_LINKS_PER_LINE = 8;
+const MAX_PRE_LINKS_TOTAL = 200;
+
+type OpenFileWithCol = (path: string, line?: number, col?: number) => void;
+
+function openFileTarget(openFile: ItemContext['openFile'], target: MarkdownFileTarget): void {
+  if (!openFile) return;
+  const fn = openFile as OpenFileWithCol;
+  if (target.col !== undefined) fn(target.path, target.line, target.col);
+  else fn(target.path, target.line);
+}
+
+/** Compact icon copy button shared by messages, plans and tool calls, with
+ * brief check feedback. Computes text lazily via `getText` so closed tool calls
+ * do no formatting work during render. */
+export function CopyActionButton({
+  getText,
+  label,
+  className = 'conv-user-action',
+}: {
+  getText: () => string;
+  label: string;
+  className?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const id = setTimeout(() => setCopied(false), COPIED_MS);
+    return () => clearTimeout(id);
+  }, [copied]);
+  const copy = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const text = getText();
+    if (!text) return;
+    const clip = navigator.clipboard?.writeText;
+    if (!clip) return;
+    void Promise.resolve(clip.call(navigator.clipboard, text)).then(
+      () => setCopied(true),
+      () => {},
+    );
+  };
+  return (
+    <button
+      type="button"
+      className={className}
+      aria-label={label}
+      title={copied ? t('conversation.copied') : label}
+      data-copied={copied ? 'true' : undefined}
+      onClick={copy}
+    >
+      {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+    </button>
+  );
+}
+
+/** Linkifies file paths and compiler/stack-trace locations (`path:line:col`) in
+ * a `<pre className="conv-pre">` block, bounded for performance. */
+function LinkedPre({ text, className, ctx }: { text: string; className: string; ctx: ItemContext }) {
+  const content = useMemo<ReactNode>(() => {
+    if (!ctx.openFile || !text || (!text.includes('/') && !text.includes('.'))) return text;
+    const open = ctx.openFile;
+    const opts = { dir: ctx.base?.dir, home: ctx.base?.home, allowAbsolute: true };
+    const head = text.length > MAX_PRE_LINK_CHARS ? text.slice(0, MAX_PRE_LINK_CHARS) : text;
+    const tail = text.length > MAX_PRE_LINK_CHARS ? text.slice(MAX_PRE_LINK_CHARS) : '';
+    const lines = head.split('\n');
+    const out: ReactNode[] = [];
+    let totalLinks = 0;
+    let linkedAny = false;
+    let plainBuf = '';
+
+    const flushPlain = () => {
+      if (plainBuf) {
+        out.push(plainBuf);
+        plainBuf = '';
+      }
+    };
+
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      const suffix = li < lines.length - 1 ? '\n' : '';
+      if (li >= MAX_PRE_LINK_LINES || totalLinks >= MAX_PRE_LINKS_TOTAL || (!line.includes('/') && !line.includes('.'))) {
+        plainBuf += line + suffix;
+        continue;
+      }
+      const matches = findFilePaths(line, {
+        mode: 'output',
+        maxLinks: Math.min(MAX_PRE_LINKS_PER_LINE, MAX_PRE_LINKS_TOTAL - totalLinks),
+      });
+      if (!matches.length) {
+        plainBuf += line + suffix;
+        continue;
+      }
+      let cursor = 0;
+      for (let mi = 0; mi < matches.length; mi++) {
+        const m = matches[mi];
+        const resolved = resolveMarkdownFileHref(m.text, opts);
+        if (!resolved) continue;
+        const target: MarkdownFileTarget = {
+          ...resolved,
+          ...(resolved.line === undefined && m.line !== undefined ? { line: m.line } : {}),
+          ...(resolved.col === undefined && m.col !== undefined ? { col: m.col } : {}),
+        };
+        linkedAny = true;
+        totalLinks++;
+        if (m.start > cursor) plainBuf += line.slice(cursor, m.start);
+        flushPlain();
+        out.push(
+          <a
+            key={`${li}:${mi}`}
+            href="#"
+            className="conv-file-link"
+            title={formatPathLocation(target)}
+            data-file-path={target.path}
+            data-file-line={target.line}
+            data-file-col={target.col}
+            onClick={(e) => {
+              e.preventDefault();
+              openFileTarget(open, target);
+            }}
+          >
+            {m.text}
+          </a>,
+        );
+        cursor = m.end;
+      }
+      plainBuf += line.slice(cursor) + suffix;
+    }
+    if (!linkedAny) return text;
+    if (tail) plainBuf += tail;
+    flushPlain();
+    return out;
+  }, [text, ctx.openFile, ctx.base?.dir, ctx.base?.home]);
+
+  return <pre className={className}>{content}</pre>;
+}
+
 /** A path the call acts on: its name, and the directories above it apart,
  * a button that opens it when the view can. */
 export function PathButton({ path, line, ctx }: { path: string; line?: number | null; ctx: ItemContext }) {
@@ -142,14 +288,21 @@ export function PathButton({ path, line, ctx }: { path: string; line?: number | 
   );
   if (!ctx.openFile) {
     return (
-      <span className="conv-path" title={path}>
+      <span className="conv-path" title={path} data-file-path={path} data-file-line={line ?? undefined}>
         {body}
       </span>
     );
   }
   const open = ctx.openFile;
   return (
-    <button type="button" className="conv-path" title={t('conversation.tool.open', { path })} onClick={() => open(path, line ?? undefined)}>
+    <button
+      type="button"
+      className="conv-path"
+      title={t('conversation.tool.open', { path })}
+      data-file-path={path}
+      data-file-line={line ?? undefined}
+      onClick={() => open(path, line ?? undefined)}
+    >
       {body}
     </button>
   );
@@ -251,9 +404,12 @@ export function Results({ content, kind, ctx }: { content: readonly ToolCallCont
       );
     else
       out.push(
-        <pre key="pre" className={kind === 'execute' ? 'conv-pre conv-term' : 'conv-pre'}>
-          {kind === 'execute' ? plainOutput(text) : text}
-        </pre>,
+        <LinkedPre
+          key="pre"
+          text={kind === 'execute' ? plainOutput(text) : text}
+          className={kind === 'execute' ? 'conv-pre conv-term' : 'conv-pre'}
+          ctx={ctx}
+        />,
       );
   }
   out.push(<Blocks key="blocks" blocks={blocks} ctx={ctx} />);
@@ -319,6 +475,42 @@ function ToolTaskControls({
       {stoppable && <TaskStopButton taskId={liveTask.id} name={label} agent={agent} stopTask={actions.stopTask!} />}
     </>
   );
+}
+
+/** Builds the copyable text for a tool call lazily on click: output first,
+ * else diff/patch, summary/error, plan/prompt/command, or JSON input. */
+function buildToolCopyText(
+  item: ToolItem,
+  kind: ToolKind,
+  changes: readonly Change[],
+  results: readonly ToolCallContent[],
+  command: string | undefined,
+  prompt: string | undefined,
+  plan: string | undefined,
+  summary: string | undefined,
+  error: string | undefined,
+): string {
+  const blocks = results.flatMap((c) => (c.type === 'content' ? [c.content] : []));
+  const rawText = blocks.flatMap((b) => (b.type === 'text' ? (asText(b.text) ?? []) : [])).join('\n');
+  const outText = kind === 'execute' ? plainOutput(rawText) : rawText;
+  if (outText.trim()) return outText;
+  if (changes.length > 0) {
+    const parts = changes
+      .map((c) => {
+        if (c.type === 'patch') return c.patch.lines.map((l) => l.text).join('\n');
+        if (c.type === 'list') return c.changes.map((x) => `${x.operation} ${x.path}`).join('\n');
+        return c.newText;
+      })
+      .filter((s) => s.trim().length > 0);
+    if (parts.length) return parts.join('\n\n');
+  }
+  if (summary?.trim()) return summary;
+  if (error?.trim()) return error;
+  if (plan?.trim()) return plan;
+  if (prompt?.trim()) return prompt;
+  if (command?.trim()) return command;
+  if (item.rawInput !== undefined) return jsonText(item.rawInput);
+  return '';
 }
 
 export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
@@ -403,6 +595,10 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
     </>
   );
 
+  const canCopy =
+    results.length > 0 || changes.length > 0 || !!command || !!prompt || !!plan || item.rawInput !== undefined || hasSummary || hasError;
+  const getCopyText = () => buildToolCopyText(item, kind, changes, results, command, prompt, plan, tm?.summary, tm?.error);
+
   return (
     <div className="conv-item conv-quiet conv-tool" data-item={item.id} data-kind={kind} data-status={status} tabIndex={-1}>
       <div className="conv-row">
@@ -419,12 +615,15 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
           <PathButton key={i} path={l.path} line={l.line} ctx={ctx} />
         ))}
         {paths.length > shownPaths.length && <span className="conv-more">+{paths.length - shownPaths.length}</span>}
-        {(meta.length > 0 || watchTask) && (
+        {(meta.length > 0 || watchTask || canCopy) && (
           <span className="conv-meta">
             {watchTask && (
               <ToolTaskControls toolCallId={rawToolCallId} tm={tm} status={status} label={subject ?? label} agent={ctx.agent} />
             )}
             {meta}
+            {canCopy && (
+              <CopyActionButton getText={getCopyText} label={t('conversation.copyTool')} className="conv-user-action conv-tool-copy" />
+            )}
           </span>
         )}
       </div>

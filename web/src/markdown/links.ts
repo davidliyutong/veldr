@@ -4,15 +4,18 @@
 
 import { fileUrl } from '../lib/files';
 import { safeWebUrl } from '../lib/webUrl';
+import { LOC_SRC, parseLocation, type ResolvedPath } from '../terminal/links';
 
 /** Whether a file path is a Markdown document (.md, .mdx, .markdown, …). */
 export const isMarkdownPath = (path: string): boolean => /\.(?:md|mdx|markdown|mdown|mkd|mkdn|mdwn)$/i.test(path);
 
-/** Where relative references of a document resolve: the machine and the
- * directory of the document. */
+/** Where relative references of a document resolve: the machine, the
+ * directory of the document, and optionally the machine's home directory
+ * (for `~/...` expansion in clickable file links). */
 export interface MarkdownBase {
   m: string;
   dir: string;
+  home?: string;
 }
 
 // Browsers drop tabs, newlines and other controls and leading spaces from a
@@ -51,6 +54,163 @@ export function relativePath(href: string, dir: string): string | undefined {
     else out.push(seg);
   }
   return '/' + out.join('/');
+}
+
+/** A resolved file link target from rendered Markdown (never used for `<img src>`). */
+export type MarkdownFileTarget = ResolvedPath;
+
+export interface ResolveMarkdownFileOptions {
+  /** Base working directory for relative paths. */
+  dir?: string;
+  /** Home directory for `~/...` paths. */
+  home?: string;
+  /** Whether absolute (`/…`), `file:///…`, and `~/…` paths are allowed. Defaults to `true`. */
+  allowAbsolute?: boolean;
+}
+
+const CONTROL_CHARS = /[\p{Cc}\p{Cf}]/u;
+const FILE_URI_PREFIX = /^file:\/\/(?:localhost)?(\/.*)$/i;
+const HASH_LOC_RE = /^#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/;
+const BARE_COLON_LOC_RE = new RegExp(`^[^/\\\\?#:]+\\.[A-Za-z][A-Za-z0-9_-]{0,9}${LOC_SRC}$`);
+
+function normalizeAbsSegments(segments: readonly string[]): string {
+  const out: string[] = [];
+  for (const seg of segments) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') out.pop();
+    else out.push(seg);
+  }
+  return '/' + out.join('/');
+}
+
+function decodeSafePath(raw: string): string | undefined {
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    /* not percent-encoded text: used as written */
+  }
+  if (!decoded || CONTROL_CHARS.test(decoded)) return undefined;
+  return decoded;
+}
+
+/** Rewrites safe `file:///…` and bare `<file>.<ext>:<loc>` anchor hrefs into
+ * scheme-less paths before `rehype-sanitize` so its strict URL protocol filter
+ * does not strip them, while keeping every non-file scheme (`javascript:`,
+ * `vbscript:`, `data:`, foreign `file://host/`) untouched for sanitization.
+ * Only used for `<a>` elements (never `<img>`). */
+export function rewriteFileAnchorHref(href: string): string | undefined {
+  if (!href || CONTROL_CHARS.test(href)) return undefined;
+  const trimmed = href.trim();
+  if (!trimmed) return undefined;
+  const fileMatch = FILE_URI_PREFIX.exec(trimmed);
+  if (fileMatch) {
+    const rest = fileMatch[1];
+    if (rest.startsWith('//')) return undefined;
+    return rest;
+  }
+  if (BARE_COLON_LOC_RE.test(trimmed)) return `./${trimmed}`;
+  return undefined;
+}
+
+/** Resolves a Markdown file link href (`file:///abs/path#L42`, `/abs/path:12:5`,
+ * `~/rel/path`, `./rel/path#L10-L20`, or bare relative paths) into a normalized
+ * `{ path, line?, col?, endLine?, endCol? }` target. Rejects control characters
+ * and all non-file URI schemes (`javascript:`, `vbscript:`, `data:`, `http:`, …).
+ * Strictly separate from `relativePath` / `imageSource` so `<img>` invariants
+ * stay unchanged. */
+export function resolveMarkdownFileHref(href: string, opts: ResolveMarkdownFileOptions = {}): MarkdownFileTarget | undefined {
+  if (!href || CONTROL_CHARS.test(href)) return undefined;
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('?') || trimmed.startsWith('//')) return undefined;
+
+  const allowAbsolute = opts.allowAbsolute !== false;
+  let body = trimmed;
+
+  const fileMatch = FILE_URI_PREFIX.exec(trimmed);
+  if (fileMatch) {
+    if (!allowAbsolute) return undefined;
+    body = fileMatch[1];
+    if (body.startsWith('//')) return undefined;
+  } else {
+    const scheme = schemeOf(trimmed);
+    if (scheme !== undefined && !BARE_COLON_LOC_RE.test(trimmed)) return undefined;
+  }
+
+  // Extract optional `#fragment` and check whether it is a `#L…` location.
+  let line: number | undefined;
+  let col: number | undefined;
+  let endLine: number | undefined;
+  let endCol: number | undefined;
+  const hashIdx = body.indexOf('#');
+  if (hashIdx >= 0) {
+    const frag = body.slice(hashIdx);
+    body = body.slice(0, hashIdx);
+    if (HASH_LOC_RE.test(frag)) {
+      const parsedFrag = parseLocation(`x${frag}`);
+      line = parsedFrag.line;
+      col = parsedFrag.col;
+      endLine = parsedFrag.endLine;
+      endCol = parsedFrag.endCol;
+    }
+  }
+
+  // Strip optional `?query`.
+  const queryIdx = body.indexOf('?');
+  if (queryIdx >= 0) body = body.slice(0, queryIdx);
+  if (!body) return undefined;
+
+  // If the fragment did not carry a line location, parse trailing `:line[:col]` / `(line,col)`.
+  let rawPath = body;
+  if (line === undefined) {
+    const parsed = parseLocation(body);
+    rawPath = parsed.path;
+    line = parsed.line;
+    col = parsed.col;
+    endLine = parsed.endLine;
+    endCol = parsed.endCol;
+  }
+
+  const decoded = decodeSafePath(rawPath);
+  if (!decoded) return undefined;
+
+  let resolvedPath: string;
+  if (decoded.startsWith('/')) {
+    if (!allowAbsolute || decoded.startsWith('//')) return undefined;
+    resolvedPath = normalizeAbsSegments(decoded.split('/'));
+    if (resolvedPath === '/') return undefined;
+  } else if (decoded.startsWith('~/')) {
+    if (!allowAbsolute) return undefined;
+    const rel = decoded.slice(2);
+    if (!rel) return undefined;
+    if (opts.home) {
+      resolvedPath = normalizeAbsSegments([...opts.home.split('/'), ...rel.split('/')]);
+    } else {
+      const out: string[] = [];
+      for (const seg of rel.split('/')) {
+        if (seg === '' || seg === '.') continue;
+        if (seg === '..') {
+          if (out.length === 0) return undefined;
+          out.pop();
+        } else {
+          out.push(seg);
+        }
+      }
+      if (!out.length) return undefined;
+      resolvedPath = `~/${out.join('/')}`;
+    }
+  } else {
+    if (!opts.dir) return undefined;
+    resolvedPath = normalizeAbsSegments([...opts.dir.split('/'), ...decoded.split('/')]);
+  }
+
+  return {
+    path: resolvedPath,
+    ...(line !== undefined ? { line } : {}),
+    ...(col !== undefined ? { col } : {}),
+    ...(endLine !== undefined ? { endLine } : {}),
+    ...(endCol !== undefined ? { endCol } : {}),
+  };
 }
 
 const dataImage = /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/]*={0,2}$/i;

@@ -18,6 +18,9 @@ import { pointAnchor, rangeAnchor, registerSelectionAction, selectionMenuItems, 
 import { Conversation } from '../conversation/Conversation';
 import type { ChatEvent, SourceEvent } from '../conversation/model';
 import type { ChatSource } from '../conversation/source';
+import { definePlugins } from '../plugins/registry';
+import { vscodePlugin } from '../plugins/vscode';
+import { vscodeOn } from './fakeSettings';
 import { t } from '../i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -164,7 +167,14 @@ describe('a chat transcript’s menu', () => {
     {
       seq: (seq += 256),
       t: 'update',
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'The build failed on step two.' }, messageId: 'm1' },
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: 'The **build** failed on step two in `src/app.ts:42`.\n\n```ts\nconst ok = false;\n```',
+        },
+        messageId: 'm1',
+      },
     } as ChatEvent,
   ];
   const source: ChatSource = {
@@ -187,40 +197,86 @@ describe('a chat transcript’s menu', () => {
     return ev;
   };
 
-  it('offers Copy and the actions for text selected in it, and leaves the browser’s menu without a selection', async () => {
+  it('offers message copy actions even with an empty selection, plus selection, code block and file link actions', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const onOpenFile = vi.fn();
+    definePlugins([vscodePlugin]);
+    vscodeOn();
     const { runs, off } = registerBoth();
     try {
-      await act(async () => root.render(createElement(Conversation, { source, kind: 'claude' })));
-      await vi.waitFor(() => expect(host.querySelector('.conv-scroll')?.textContent).toContain('step two'), { timeout: 5000 });
+      await act(async () =>
+        root.render(createElement(Conversation, { source, kind: 'claude', base: { m: 'box', dir: '/proj' }, onOpenFile })),
+      );
+      await vi.waitFor(() => expect(host.querySelector('.conv-scroll .md-code')).not.toBeNull(), { timeout: 5000 });
       const scroll = host.querySelector('.conv-scroll')!;
-      // The element holding the reply's text.
-      const walker = document.createTreeWalker(scroll, NodeFilter.SHOW_TEXT);
-      let reply!: Element;
-      for (let n = walker.nextNode(); n; n = walker.nextNode()) if (n.textContent?.includes('step two')) reply = n.parentElement!;
+      const p = scroll.querySelector('.conv-agent p')!;
 
-      // Nothing selected: the browser's menu.
-      expect(rightClick(reply).defaultPrevented).toBe(false);
+      // Empty background outside any message with no selection leaves the browser menu.
+      expect(rightClick(scroll).defaultPrevented).toBe(false);
       expect(useMenu.getState().menu).toBeUndefined();
 
-      select(reply);
-      expect(rightClick(reply).defaultPrevented).toBe(true);
+      // Empty selection right-click on a message opens message-level Markdown & plain text copy.
+      expect(rightClick(p).defaultPrevented).toBe(true);
+      const emptyItems = useMenu.getState().menu!.entries;
+      expect(labels(emptyItems)).toEqual([t('conversation.menu.copyMarkdown'), t('conversation.menu.copyPlainText')]);
+      emptyItems.filter(isItem)[0]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith('The **build** failed on step two in `src/app.ts:42`.\n\n```ts\nconst ok = false;\n```');
+      emptyItems.filter(isItem)[1]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith('The build failed on step two in src/app.ts:42.\n\nconst ok = false;');
+
+      // Right-clicking a fenced code block adds Copy Code alongside message copy actions.
+      const codeBlock = scroll.querySelector('.md-code pre')!;
+      expect(rightClick(codeBlock).defaultPrevented).toBe(true);
+      const codeItems = useMenu.getState().menu!.entries;
+      expect(labels(codeItems)).toContain(t('conversation.menu.copyCode'));
+      codeItems.filter(isItem).find((i) => i.label === t('conversation.menu.copyCode'))!.run!();
+      expect(writeText).toHaveBeenLastCalledWith('const ok = false;');
+
+      // Right-clicking an inline code file link offers Open File, Open in VS Code, and Copy Path.
+      const fileLink = scroll.querySelector('.md-file-link-code')!;
+      expect(rightClick(fileLink).defaultPrevented).toBe(true);
+      const fileItems = useMenu.getState().menu!.entries;
+      expect(labels(fileItems)).toEqual([
+        t('conversation.menu.openFile'),
+        t('conversation.menu.openInCode'),
+        t('conversation.menu.copyPath'),
+        t('conversation.menu.copyMarkdown'),
+        t('conversation.menu.copyPlainText'),
+      ]);
+      fileItems.filter(isItem).find((i) => i.label === t('conversation.menu.openFile'))!.run!();
+      expect(onOpenFile).toHaveBeenCalledWith('/proj/src/app.ts', 42);
+      fileItems.filter(isItem).find((i) => i.label === t('conversation.menu.copyPath'))!.run!();
+      expect(writeText).toHaveBeenLastCalledWith('/proj/src/app.ts');
+
+      // With text selected inside the transcript: Copy + Explain + Translate + message actions.
+      select(p);
+      expect(rightClick(p).defaultPrevented).toBe(true);
       const items = useMenu.getState().menu!.entries;
-      expect(labels(items)).toEqual([t('surface.copy'), t('ai.menu.explain'), t('ai.menu.translate')]);
+      expect(labels(items)).toEqual([
+        t('surface.copy'),
+        t('ai.menu.explain'),
+        t('ai.menu.translate'),
+        t('conversation.menu.copyMarkdown'),
+        t('conversation.menu.copyPlainText'),
+      ]);
       items.filter(isItem)[2]!.run!();
-      expect(runs).toEqual([expect.objectContaining({ id: 'translate', text: 'The build failed on step two.' })]);
+      expect(runs).toEqual([expect.objectContaining({ id: 'translate', text: p.textContent })]);
       expect(runs[0]!.at.surface).toBe('chat');
 
-      // Text selected elsewhere on the page is not the transcript's.
+      // Text selected elsewhere on the page does not add selection actions, while still keeping message copy.
       useMenu.setState({ menu: undefined });
       const other = document.createElement('p');
       other.textContent = 'elsewhere';
       document.body.append(other);
       select(other);
-      expect(rightClick(reply).defaultPrevented).toBe(false);
-      expect(useMenu.getState().menu).toBeUndefined();
+      expect(rightClick(p).defaultPrevented).toBe(true);
+      expect(labels(useMenu.getState().menu!.entries)).toEqual([t('conversation.menu.copyMarkdown'), t('conversation.menu.copyPlainText')]);
       other.remove();
     } finally {
       off();
+      definePlugins([]);
+      vi.unstubAllGlobals();
     }
   });
 });

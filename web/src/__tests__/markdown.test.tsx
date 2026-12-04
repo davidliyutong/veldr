@@ -25,7 +25,11 @@ vi.mock('mermaid', () => ({
   },
 }));
 
-import { imageSource, isMarkdownPath, parseImageDimension, relativePath, safeLink } from '../markdown/links';
+import { imageSource, isMarkdownPath, parseImageDimension, relativePath, resolveMarkdownFileHref, safeLink } from '../markdown/links';
+import { isItem, useMenu } from '../contextMenu';
+import { definePlugins } from '../plugins/registry';
+import { vscodePlugin } from '../plugins/vscode';
+import { vscodeOn } from './fakeSettings';
 import { Markdown, type MarkdownProps } from '../markdown/Markdown';
 import { parseFrontmatter } from '../markdown/MarkdownBody';
 import { displayMath } from '../markdown/math';
@@ -100,6 +104,57 @@ describe('relativePath', () => {
     ['?q=1', '/d', undefined],
   ];
   it.each(cases)('%j in %j', (href, dir, want) => expect(relativePath(href, dir)).toBe(want));
+});
+
+describe('resolveMarkdownFileHref', () => {
+  it('parses file://, absolute, home-relative, dot-relative and bare relative file hrefs with locations', () => {
+    expect(resolveMarkdownFileHref('file:///abs/foo.ts#L42')).toEqual({ path: '/abs/foo.ts', line: 42 });
+    expect(resolveMarkdownFileHref('file:///abs/my%20file.ts#L10-L20')).toEqual({
+      path: '/abs/my file.ts',
+      line: 10,
+      endLine: 20,
+    });
+    expect(resolveMarkdownFileHref('file://localhost/abs/foo.ts:12:5')).toEqual({ path: '/abs/foo.ts', line: 12, col: 5 });
+    expect(resolveMarkdownFileHref('/abs/path:12:5')).toEqual({ path: '/abs/path', line: 12, col: 5 });
+    expect(resolveMarkdownFileHref('~/rel/path', { home: '/Users/alice' })).toEqual({ path: '/Users/alice/rel/path' });
+    expect(resolveMarkdownFileHref('~/rel/path#L9', { home: '/Users/alice' })).toEqual({ path: '/Users/alice/rel/path', line: 9 });
+    expect(resolveMarkdownFileHref('~/rel/path', { dir: '/proj' })).toEqual({ path: '~/rel/path' });
+    expect(resolveMarkdownFileHref('./rel/path#L10-L20', { dir: '/proj' })).toEqual({
+      path: '/proj/rel/path',
+      line: 10,
+      endLine: 20,
+    });
+    expect(resolveMarkdownFileHref('src/foo.ts:42:3', { dir: '/proj' })).toEqual({ path: '/proj/src/foo.ts', line: 42, col: 3 });
+    expect(resolveMarkdownFileHref('foo.ts:42', { dir: '/proj' })).toEqual({ path: '/proj/foo.ts', line: 42 });
+    expect(resolveMarkdownFileHref('../other/b.md#heading', { dir: '/home/u' })).toEqual({ path: '/home/other/b.md' });
+  });
+
+  it('rejects control chars, non-file schemes, foreign file hosts and disallowed absolute paths', () => {
+    for (const bad of [
+      'javascript:alert(1)',
+      'JaVa\nScRiPt:alert(1)',
+      'vbscript:msgbox(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'https://example.com/a.ts',
+      'mailto:a@b.example',
+      '//evil.example/x',
+      'file://evil.example/etc/passwd',
+      'tel:12345',
+      '#L42',
+      '?q=1',
+      '/abs/path\x00.ts',
+      '/abs/path%00.ts',
+      '/abs/path\nfoo',
+      '/',
+      '',
+    ]) {
+      expect(resolveMarkdownFileHref(bad, { dir: '/proj', home: '/home/u' }), bad).toBeUndefined();
+    }
+    expect(resolveMarkdownFileHref('/abs/path.ts', { dir: '/proj', allowAbsolute: false })).toBeUndefined();
+    expect(resolveMarkdownFileHref('file:///abs/path.ts', { dir: '/proj', allowAbsolute: false })).toBeUndefined();
+    expect(resolveMarkdownFileHref('~/rel/path.ts', { dir: '/proj', home: '/home/u', allowAbsolute: false })).toBeUndefined();
+    expect(resolveMarkdownFileHref('rel/path.ts', {})).toBeUndefined();
+  });
 });
 
 describe('imageSource', () => {
@@ -746,6 +801,99 @@ describe('Markdown', () => {
     ]);
     // Real HTML comment containing a backticked `-->` still closes on that line.
     expect(streamBlocks('<!-- a `-->` rest\n\nNext paragraph')).toEqual(['<!-- a `-->` rest', 'Next paragraph']);
+  });
+
+  it('opens file://, absolute, inline code and prose file paths with line/col and path context menu while keeping XSS blocked', async () => {
+    const onOpenPath = vi.fn();
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    definePlugins([vscodePlugin]);
+    vscodeOn();
+    try {
+      await show({
+        text: [
+          '[file link](file:///abs/foo.ts#L42) and [abs link](/abs/bar.ts:12:5) and [home](~/notes.md#L7)',
+          '',
+          'Inline `src/baz.ts:9:2`, `/abs/qux.rs#L3`, `README.md`, `console.log`, and [`src/nested.ts`](https://example.com/nested).',
+          '',
+          'Prose查看src/prose.ts:18，编辑/abs/prose.rs、./local.md和~/dir/file.py。忽略and/or、/compact、Node.js、2026/12/05和[bad](javascript:alert(1))。',
+          '',
+          '```ts',
+          'const keep = "src/in-code-block.ts:99";',
+          '```',
+        ].join('\n'),
+        base: { m: 'box', dir: '/home/u/proj', home: '/home/u' },
+        onOpenPath: onOpenPath as (path: string) => void,
+      });
+
+      const clickText = (txt: string) => {
+        const a = [...host.querySelectorAll('a')].find((el) => el.textContent === txt);
+        expect(a, `missing link ${txt}`).toBeTruthy();
+        act(() => void a!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+        return a!;
+      };
+
+      clickText('file link');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/abs/foo.ts', 42);
+
+      clickText('abs link');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/abs/bar.ts', 12, 5);
+
+      clickText('home');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/home/u/notes.md', 7);
+
+      const inlineLink = clickText('src/baz.ts:9:2');
+      expect(inlineLink.classList.contains('md-file-link-code')).toBe(true);
+      expect(inlineLink.getAttribute('title')).toBe('/home/u/proj/src/baz.ts:9:2');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/home/u/proj/src/baz.ts', 9, 2);
+
+      // Right-click on standalone Markdown inline code file link opens Open / Open in VS Code / Copy Path menu.
+      act(() => {
+        inlineLink.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 20 }));
+      });
+      const menuLabels = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
+      expect(menuLabels).toEqual([t('conversation.menu.openFile'), t('conversation.menu.openInCode'), t('conversation.menu.copyPath')]);
+      useMenu.getState().menu!.entries.filter(isItem)[2]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith('/home/u/proj/src/baz.ts');
+      useMenu.setState({ menu: undefined });
+
+      clickText('/abs/qux.rs#L3');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/abs/qux.rs', 3);
+
+      clickText('README.md');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/home/u/proj/README.md');
+
+      // Non-path inline code stays plain <code>, and code inside external <a> does not nest interactive links.
+      expect([...host.querySelectorAll('a')].find((a) => a.textContent === 'console.log')).toBeUndefined();
+      const extCodeAnchor = [...host.querySelectorAll('a')].find((a) => a.getAttribute('href') === 'https://example.com/nested')!;
+      expect(extCodeAnchor.querySelector('a')).toBeNull();
+
+      // Prose auto-linked paths open with resolved path & line.
+      clickText('src/prose.ts:18');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/home/u/proj/src/prose.ts', 18);
+      clickText('/abs/prose.rs');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/abs/prose.rs');
+      clickText('./local.md');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/home/u/proj/local.md');
+      clickText('~/dir/file.py');
+      expect(onOpenPath).toHaveBeenLastCalledWith('/home/u/dir/file.py');
+
+      // False positives, fenced code blocks, and javascript: links are never turned into links.
+      for (const skipped of ['and/or', '/compact', 'Node.js', '2026/12/05', 'bad', 'src/in-code-block.ts:99']) {
+        expect(
+          [...host.querySelectorAll('a')].find((a) => a.textContent?.includes(skipped)),
+          skipped,
+        ).toBeUndefined();
+      }
+      expect(host.querySelectorAll('.md-code a')).toHaveLength(0);
+
+      // Without onOpenPath, file:// and /abs/ links degrade to plain <span>.
+      await show({ text: '[a](file:///abs/foo.ts#L42) [b](/abs/bar.ts:12) `src/baz.ts:9` src/prose.ts:18' });
+      expect(host.querySelectorAll('a')).toHaveLength(0);
+    } finally {
+      useMenu.setState({ menu: undefined });
+      definePlugins([]);
+    }
   });
 });
 

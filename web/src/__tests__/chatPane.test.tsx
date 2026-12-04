@@ -13,6 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
 vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
+import { actions } from '../actions';
 import { CHAT_NOTICES } from '../conversation/model';
 import { chatPlugin } from '../plugins/chat';
 import { ChatsPanel, panelOrder } from '../plugins/chat/ChatsPanel';
@@ -620,6 +621,89 @@ describe('the chat pane', () => {
     expect(q('.chat-pane')).toBeNull();
     expect(q('.empty-state')!.textContent).toBe(t('chat.noChat'));
     expect(chats.sockets).toHaveLength(0);
+  });
+
+  it('passes machine home and (path, line, col) from ChatPane file links to actions.openPath', async () => {
+    const openSpy = vi.spyOn(actions, 'openPath').mockResolvedValue(undefined);
+    try {
+      chats.chat(A, { kind: 'claude', title: 'Paths', cwd: '/home/u/proj', state: 'idle' }, [
+        {
+          seq: 1,
+          t: 'update',
+          item: 'm1',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Check `~/notes.md:12:4` and src/app.ts:42:8' },
+          },
+        },
+      ]);
+      const v = view(A);
+      await pane(v);
+      await vi.waitFor(async () => {
+        await tick();
+        expect(qa('.conv-agent a.md-file-link')).toHaveLength(2);
+      });
+      const [homeLink, relLink] = qa('.conv-agent a.md-file-link');
+      await act(async () => void homeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/notes.md', { line: 12, col: 4, from: L.viewKey(v.id) });
+
+      await act(async () => void relLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/proj/src/app.ts', { line: 42, col: 8, from: L.viewKey(v.id) });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('does not steal focus to the composer when user has a text selection or clicked inside .conv-scroll', async () => {
+    chats.chat(A, { kind: 'claude', title: 'Focus', cwd: '/home/u/proj', state: 'idle' }, [
+      {
+        seq: 1,
+        t: 'update',
+        item: 'm1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Selectable agent reply text.' } },
+      },
+    ]);
+    await pane(view(A));
+    await vi.waitFor(async () => {
+      await tick();
+      expect(q('.conv-agent p')).not.toBeNull();
+    });
+    const body = q<HTMLElement>('.chat-body')!;
+    const input = q<HTMLTextAreaElement>('textarea.conv-input')!;
+    const reply = q<HTMLElement>('.conv-agent p')!;
+
+    // Normal focus on .chat-body redirects to composer textarea.
+    await act(async () => body.focus());
+    expect(document.activeElement).toBe(input);
+
+    // Non-empty text selection blocks focus redirection to composer.
+    // (Use FocusEvent('focusin') because jsdom's HTMLElement.focus() clears selection before firing focus.)
+    const range = document.createRange();
+    range.selectNodeContents(reply);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    input.blur();
+    await act(async () => void body.dispatchEvent(new FocusEvent('focusin', { bubbles: true })));
+    expect(document.activeElement).not.toBe(input);
+    expect(sel.toString()).toBe('Selectable agent reply text.');
+    sel.removeAllRanges();
+
+    // Pointer-down inside .conv-scroll blocks focus stealing during click/drag.
+    input.blur();
+    await act(async () => {
+      reply.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
+      body.focus();
+    });
+    expect(document.activeElement).not.toBe(input);
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0, buttons: 0 }));
+    });
+    await tick();
+    // After pointer release and empty selection, normal focus redirects to composer again.
+    body.blur();
+    await act(async () => body.focus());
+    expect(document.activeElement).toBe(input);
   });
 });
 

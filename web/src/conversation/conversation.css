@@ -128,7 +128,8 @@
   transition: opacity 0.12s;
 }
 .conv-user:hover .conv-user-actions,
-.conv-user:focus-within .conv-user-actions {
+.conv-user:focus-within .conv-user-actions,
+.conv-user-actions:has([data-copied='true']) {
   opacity: 1;
 }
 .conv-user-action {
@@ -149,6 +150,9 @@
   border-color: var(--line-2);
   background: var(--bg-2);
   color: var(--fg);
+}
+.conv-user-action[data-copied='true'] {
+  color: var(--done);
 }
 .conv-user-action.is-unsupported {
   opacity: 0.45;
@@ -299,6 +303,64 @@
 /* ---- the agent's messages (compact Markdown styling lives in markdown.css) ---- */
 .conv-agent {
   line-height: 1.6;
+}
+.conv-agent-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.conv-agent:hover .conv-agent-actions,
+.conv-agent:focus-within .conv-agent-actions,
+.conv-agent-actions:has([data-copied='true']) {
+  opacity: 1;
+}
+
+/* Clickable auto-detected file links inside conversation Markdown and tool output. */
+.conv .md-file-link-code {
+  text-decoration: none;
+}
+.conv .md-file-link-code > code {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    background-color 0.12s ease;
+}
+.conv .md-file-link-code:hover > code {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-2));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.conv-pre .conv-file-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.conv-pre .conv-file-link:hover {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
+
+/* Tool row & plan inline copy buttons: quiet until hovered or focused. */
+.conv-tool-copy,
+.conv-plan-copy {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.conv-tool:hover .conv-tool-copy,
+.conv-tool:focus-within .conv-tool-copy,
+.conv-tool-copy[data-copied='true'],
+.conv-plan:hover .conv-plan-copy,
+.conv-plan:focus-within .conv-plan-copy,
+.conv-plan-copy[data-copied='true'] {
+  opacity: 1;
 }
 
 /* ---- quiet rows: thoughts and tool calls ---- */
@@ -714,13 +776,13 @@ button.conv-path:hover .conv-path-name {
   padding: 8px 12px;
   border: 1px dashed var(--line);
   border-radius: var(--radius);
-  background: var(--bg-soft, var(--surface-2, rgba(128, 128, 128, 0.08)));
+  background: var(--bg-1);
   color: var(--fg-dim);
   font-size: var(--fs-sm);
 }
 .conv-image-placeholder .lucide {
-  width: var(--ic-md, 16px);
-  height: var(--ic-md, 16px);
+  width: var(--ic);
+  height: var(--ic);
   flex: none;
 }
 
@@ -1811,7 +1873,10 @@ button.conv-stop > .lucide {
   .conv-bubble {
     max-width: 92%;
   }
-  .conv-user-actions {
+  .conv-user-actions,
+  .conv-agent-actions,
+  .conv-tool-copy,
+  .conv-plan-copy {
     opacity: 1;
   }
 }

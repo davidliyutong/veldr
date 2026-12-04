@@ -64,6 +64,29 @@ export function scopeFor(target: EventTarget | null, doc: Document = document): 
   return inner.length === 1 ? inner[0] : undefined;
 }
 
+/** The element inside `scope` where the current selection is anchored, or null
+ * when there is no selection anchored inside `scope`. */
+export function selectionAnchorIn(scope: Element): Element | null {
+  const sel = scope.ownerDocument.defaultView?.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const at = elementOf(sel.anchorNode);
+  return at && scope.contains(at) ? at : null;
+}
+
+/** The elements inside `scope` holding the current non-collapsed selection's
+ * anchor and focus endpoints (empty when nothing non-collapsed is selected
+ * within `scope`). */
+export function selectionEndpointElementsIn(scope: Element): Element[] {
+  const sel = scope.ownerDocument.defaultView?.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return [];
+  const out: Element[] = [];
+  for (const node of [sel.anchorNode, sel.focusNode]) {
+    const el = elementOf(node);
+    if (el && scope.contains(el) && !out.includes(el)) out.push(el);
+  }
+  return out;
+}
+
 /** Selects every text of scope. */
 export function selectScopeText(scope: Element): void {
   const sel = scope.ownerDocument.getSelection();
@@ -95,12 +118,17 @@ export function containSelections(win: Window = window): () => void {
     end();
     // A finger's drag scrolls; touch selects with handles, not drags.
     if (e.button !== 0 || e.pointerType === 'touch') return;
-    const el = e.target instanceof Element ? e.target : null;
+    const el = e.target instanceof Node ? elementOf(e.target) : null;
     pressed = (el && scopeOf(el)) ?? undefined;
   };
   // Only a drag changes the page's styles (the whole page is styled again).
   const onMove = (e: PointerEvent) => {
-    if (!pressed || active || !(e.buttons & 1)) return;
+    if (!pressed) return;
+    if (!(e.buttons & 1)) {
+      end();
+      return;
+    }
+    if (active) return;
     active = pressed;
     active.setAttribute(ACTIVE, '');
     doc.documentElement.classList.add(SCOPED);

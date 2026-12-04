@@ -59,7 +59,26 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
 
   const title = useChats((s) => chatTitle(m, chat, s));
   const cwd = live?.info?.cwd || st?.cwd || '';
-  const mdBase = useMemo(() => (cwd ? { m, dir: cwd } : undefined), [m, cwd]);
+  const home = useStore((s) => s.machines[m]?.info?.home);
+  const mdBase = useMemo(() => (cwd ? { m, dir: cwd, ...(home ? { home } : {}) } : undefined), [m, cwd, home]);
+  const transcriptPointer = useRef(false);
+
+  useEffect(() => {
+    const clear = () => {
+      if (!transcriptPointer.current) return;
+      queueMicrotask(() => {
+        transcriptPointer.current = false;
+      });
+    };
+    window.addEventListener('pointerup', clear, true);
+    window.addEventListener('pointercancel', clear, true);
+    window.addEventListener('mouseup', clear, true);
+    return () => {
+      window.removeEventListener('pointerup', clear, true);
+      window.removeEventListener('pointercancel', clear, true);
+      window.removeEventListener('mouseup', clear, true);
+    };
+  }, []);
   const gitPluginDef = usePluginList((s) => s.list.find((p) => p.id === 'git'));
   const gitEnabled = useSettings((s) => !!gitPluginDef && pluginOn(gitPluginDef, s.values, s.client));
   const { roots: gitRoots } = useReposOf(gitEnabled && cwd ? m : undefined, gitEnabled && cwd ? cwd : undefined);
@@ -107,10 +126,11 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   );
 
   const onOpenFile = useCallback(
-    (path: string, line?: number) => {
-      void actions.openPath(m, path, { line, from: pane });
+    (path: string, line?: number, col?: number) => {
+      const resolved = path.startsWith('~/') && home ? home + path.slice(1) : path;
+      void actions.openPath(m, resolved, { line, col, from: pane });
     },
-    [m, pane],
+    [m, pane, home],
   );
 
   return (
@@ -143,8 +163,24 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
           className="chat-body"
           data-autofocus
           tabIndex={-1}
+          onPointerDownCapture={(e) => {
+            transcriptPointer.current = e.target instanceof Element && !!e.target.closest('.conv-scroll');
+          }}
+          onMouseDownCapture={(e) => {
+            if (e.target instanceof Element && e.target.closest('.conv-scroll')) transcriptPointer.current = true;
+          }}
           onFocus={(e) => {
-            if (e.target === e.currentTarget) conv.current?.focus();
+            if (e.target !== e.currentTarget) return;
+            if (transcriptPointer.current) return;
+            if (
+              e.relatedTarget instanceof Element &&
+              e.currentTarget.contains(e.relatedTarget) &&
+              e.relatedTarget.closest('.conv-scroll')
+            ) {
+              return;
+            }
+            if (window.getSelection()?.toString()) return;
+            conv.current?.focus();
           }}
         >
           <Conversation

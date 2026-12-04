@@ -1578,14 +1578,19 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     });
     expect(q('.conv-user-edit')).toBeNull();
 
-    // Hidden while working.
+    // Edit/rewind/fork buttons are hidden while working, while built-in Copy stays available.
     await emit(s, { seq: next(), t: 'state', state: 'working' });
-    expect(q('.conv-user-actions')).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.editRewind')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.rewind')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.forkHere')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.copyMessage')}"]`)).not.toBeNull();
 
-    // Hidden when viewOnly.
+    // Edit/rewind/fork buttons are hidden when viewOnly, while built-in Copy stays available.
     await emit(s, { seq: next(), t: 'state', state: 'idle' });
     await show(s, { onFork, viewOnly: true });
-    expect(q('.conv-user-actions')).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.editRewind')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.forkHere')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.copyMessage')}"]`)).not.toBeNull();
   });
 
   it('supports truncate-only native rewind prefilling the composer, reports unsupported rewind on ACP, and warns before lossy in-message fork', async () => {
@@ -1670,5 +1675,161 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     await click(forkBtns[0]);
     expect(onKimiFork).toHaveBeenCalledTimes(1);
     expect(q('.conv-user-fork-lossy')).not.toBeNull();
+  });
+});
+
+describe('Batch 2 chat UX: copy buttons, tool path links, and virtualizer selection preservation', () => {
+  it('provides built-in Copy buttons on AgentMessage, UserMessage, Plan, and ToolCallView even without AI plugin', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const s = new FakeSource();
+    s.emit(
+      prompt('Check **src/a.ts**'),
+      say('Reply with `code` and **bold**.', 'm1'),
+      update({
+        sessionUpdate: 'plan',
+        entries: [
+          { content: 'Step one', status: 'completed', priority: 'high' },
+          { content: 'Step two', status: 'pending', priority: 'medium' },
+        ],
+      }),
+      call({
+        toolCallId: 't1',
+        title: 'Run tests',
+        kind: 'execute',
+        status: 'completed',
+        rawInput: { command: 'pnpm test' },
+      }),
+      callUpdate({
+        toolCallId: 't1',
+        content: [{ type: 'content', content: text('\x1b[32mPASS\x1b[0m src/a.ts:12:4\n') }],
+      }),
+    );
+    await show(s);
+    await until(() => q('.conv-agent .conv-agent-actions button'));
+
+    // Agent message copy button copies raw Markdown and shows copied state.
+    const agentCopy = q<HTMLButtonElement>(`.conv-agent button[aria-label="${t('conversation.copyMessage')}"]`)!;
+    expect(agentCopy).not.toBeNull();
+    await click(agentCopy);
+    expect(writeText).toHaveBeenLastCalledWith('Reply with `code` and **bold**.');
+    expect(agentCopy.dataset.copied).toBe('true');
+
+    // User message copy button copies raw Markdown.
+    const userCopy = q<HTMLButtonElement>(`.conv-user button[aria-label="${t('conversation.copyMessage')}"]`)!;
+    await click(userCopy);
+    expect(writeText).toHaveBeenLastCalledWith('Check **src/a.ts**');
+
+    // Plan copy button copies Markdown task list.
+    const planCopy = q<HTMLButtonElement>(`.conv-plan button[aria-label="${t('conversation.copyPlan')}"]`)!;
+    await click(planCopy);
+    expect(writeText).toHaveBeenLastCalledWith('- [x] Step one\n- [ ] Step two');
+
+    // Tool call copy button copies cleaned command output lazily even before expanding.
+    const toolCopy = q<HTMLButtonElement>(`.conv-tool button[aria-label="${t('conversation.copyTool')}"]`)!;
+    await click(toolCopy);
+    expect(writeText).toHaveBeenLastCalledWith('PASS src/a.ts:12:4\n');
+  });
+
+  it('linkifies compiler and stack-trace file locations inside tool output <pre> blocks', async () => {
+    const onOpenFile = vi.fn();
+    const s = new FakeSource();
+    s.emit(
+      call({
+        toolCallId: 'exec1',
+        title: 'Build',
+        kind: 'execute',
+        status: 'failed',
+        rawInput: { command: 'tsc' },
+      }),
+      callUpdate({
+        toolCallId: 'exec1',
+        content: [
+          {
+            type: 'content',
+            content: text('src/foo.ts:42:10 - error TS2345\n  File "/abs/app.py", line 7\n'),
+          },
+        ],
+      }),
+    );
+    await show(s, { base: { m: 'box', dir: '/home/u/proj', home: '/home/u' }, onOpenFile });
+    await click(toggle('execute'));
+    const pre = q('.conv-tool .conv-pre')!;
+    expect(pre.textContent).toBe('src/foo.ts:42:10 - error TS2345\n  File "/abs/app.py", line 7\n');
+    const links = qa<HTMLAnchorElement>('.conv-tool .conv-pre .conv-file-link');
+    expect(links.map((a) => a.textContent)).toEqual(['src/foo.ts:42:10', '/abs/app.py']);
+
+    await click(links[0]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/home/u/proj/src/foo.ts', 42, 10);
+
+    await click(links[1]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/abs/app.py', 7);
+  });
+
+  it('places data-select-scope on .conv-scroll and preserves selection-anchored items across virtualizer scroll', async () => {
+    const s = new FakeSource();
+    const count = 120;
+    for (let i = 0; i < count; i++) s.emit(prompt(`msg-${i}`));
+    await show(s);
+
+    const log = q('.conv-scroll')!;
+    const list = q('.conv-list')!;
+    expect(log.hasAttribute('data-select-scope')).toBe(true);
+    expect(list.hasAttribute('data-select-scope')).toBe(false);
+
+    const totalH = 12_000;
+    let top = 0;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => totalH });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+
+    // Scroll to the top so item 0 is mounted.
+    top = 0;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+    const firstItem = q('[data-item]')!;
+    expect(firstItem.textContent).toContain('msg-0');
+
+    // Select text inside item 0, then scroll far down (where virtualizer would otherwise unmount item 0).
+    const range = document.createRange();
+    range.selectNodeContents(firstItem);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    onTestFinished(() => window.getSelection()?.removeAllRanges());
+
+    top = 7000;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+
+    // Item 0 stays mounted and selection anchor remains connected!
+    expect(firstItem.isConnected).toBe(true);
+    expect(sel.anchorNode?.isConnected).toBe(true);
+
+    // Clearing the selection relaxes the virtualizer back to bounded O(viewport) items.
+    sel.removeAllRanges();
+    await act(async () => void document.dispatchEvent(new Event('selectionchange')));
+    await settle();
+    expect(firstItem.isConnected).toBe(false);
+    expect(qa('.conv-item').length).toBeLessThan(60);
+
+    // Active pointer-down drag also pins the item even before a selection range forms.
+    const currentTopItem = q('[data-item]')!;
+    await act(async () => {
+      currentTopItem.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
+    });
+    top = 0;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+    expect(currentTopItem.isConnected).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0, buttons: 0 }));
+    });
+    await settle();
+    expect(currentTopItem.isConnected).toBe(false);
   });
 });

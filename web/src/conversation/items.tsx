@@ -59,7 +59,7 @@ import {
   TimelineActionsContext,
   type ItemContext,
 } from './parts';
-import { Results, Section, StatusIcon, ToolCallView } from './ToolCall';
+import { CopyActionButton, Results, Section, StatusIcon, ToolCallView } from './ToolCall';
 
 /** A user's prompt longer than this (characters or lines) shows its start
  * until it is opened. */
@@ -371,8 +371,9 @@ function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
         </div>
       ) : (
         <div className="conv-user-wrap">
-          {(canRewind || showUnsupportedRewind || canFork || (text.trim() && messageActions.length > 0)) && (
+          {(canRewind || showUnsupportedRewind || canFork || !!text.trim()) && (
             <div className="conv-user-actions" role="toolbar" aria-label={t('conversation.you')}>
+              {text.trim() && <CopyActionButton getText={() => text} label={t('conversation.copyMessage')} />}
               {text.trim() &&
                 messageActions.map((act) => (
                   <button
@@ -471,7 +472,7 @@ export function StreamMarkdown({
   text: string;
   live?: boolean;
   base?: MarkdownBase;
-  onOpenPath?: (path: string) => void;
+  onOpenPath?: (path: string, line?: number, col?: number) => void;
   className: string;
 }) {
   return (
@@ -532,8 +533,9 @@ function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
         <FollowUpQuestions itemId={item.id} questions={item.followUpQuestions} ctx={ctx} />
       )}
       {item.content.some(isShortened) && <Shortened />}
-      {!item.live && text.trim() && messageActions.length > 0 && (
+      {!item.live && text.trim() && (
         <div className="conv-agent-actions" role="toolbar" aria-label={ctx.agent}>
+          <CopyActionButton getText={() => text} label={t('conversation.copyMessage')} />
           {messageActions.map((act) => (
             <button
               key={act.id}
@@ -590,6 +592,11 @@ function Thought({ item, ctx }: { item: ThoughtItem; ctx: ItemContext }) {
 
 const PLAN_ICONS = { pending: Circle, in_progress: CircleDot, completed: CircleCheck } as const;
 
+/** Formats a plan item as a clean Markdown task list for copying. */
+export function planMarkdown(item: PlanItem): string {
+  return item.entries.map((e) => `- [${e.status === 'completed' ? 'x' : ' '}] ${e.content}`).join('\n');
+}
+
 function Plan({ item }: { item: PlanItem }) {
   const done = item.entries.filter((e) => e.status === 'completed').length;
   return (
@@ -598,6 +605,13 @@ function Plan({ item }: { item: PlanItem }) {
         <ListTodo aria-hidden />
         <span>{t('conversation.plan')}</span>
         <span className="conv-plan-count">{t('conversation.planProgress', { done, total: item.entries.length })}</span>
+        {item.entries.length > 0 && (
+          <CopyActionButton
+            getText={() => planMarkdown(item)}
+            label={t('conversation.copyPlan')}
+            className="conv-user-action conv-plan-copy"
+          />
+        )}
       </div>
       <ol>
         {item.entries.map((e, i) => {

@@ -26,7 +26,7 @@ const urlRe =
 //  - :L17, :L17-L20, :L17-20, :L17C5-L20C10
 //  - #L17, #L17-L20, #L17-20, #L17C5-L20C10
 //  - (17), (17,5), (17, 5), (17-20), (17,5-20,10)
-const LOC_SRC =
+export const LOC_SRC =
   '(?:' +
   ':(?:L(\\d+)(?:C(\\d+))?(?:-L?(\\d+)(?:C(\\d+))?)?|(\\d+)(?::(\\d+))?(?:-(\\d+)(?::(\\d+))?)?)' +
   '|' +
@@ -43,11 +43,13 @@ const BARE_EXTS =
   'py|ts|tsx|js|jsx|mjs|cjs|go|rs|c|cc|cpp|h|hpp|java|kts?|scala|swift|rb|php|lua|zig|vue|svelte|sh|bash|zsh|ipynb|diff|patch|' +
   'MD|MDX|PNG|JPE?G|GIF|PDF|TXT|YA?ML|JSON';
 
+const bareExtRe = new RegExp(`\\.(?:${BARE_EXTS})$`);
+
 // Paths use ASCII path characters so adjacent CJK characters and Chinese
 // punctuation (。, ，, ；, ：, ”, ’, ）, 】, 》, 、, …) are never swallowed.
-const pathRe = new RegExp(
+export const pathRe = new RegExp(
   `(?:~|\\.{1,2})?(?:\\/[\\w.@+\\-~%]+)+\\/?(?:${LOC_SRC})?` +
-    `|(?:[\\w.@+\\-~%]+\\/)+[\\w.@+\\-~%]+(?:${LOC_SRC})?` +
+    `|(?:[\\w.@+\\-~%]+\\/)+[\\w.@+\\-~%]+\\/?(?:${LOC_SRC})?` +
     `|[\\w@+\\-~%][\\w.@+\\-~%]*\\.(?:${BARE_EXTS})(?:${LOC_SRC})?`,
   'g',
 );
@@ -64,7 +66,7 @@ export interface ResolvedPath {
 
 /** Parses an optional location suffix (:line, :line:col, :line-endLine,
  * :line:col-endLine:endCol, :L17-L20, #L17-L20, (17,5)) from the end of a path. */
-function parseLocation(raw: string): { path: string; line?: number; col?: number; endLine?: number; endCol?: number } {
+export function parseLocation(raw: string): { path: string; line?: number; col?: number; endLine?: number; endCol?: number } {
   const m = locSuffixRe.exec(raw);
   if (!m) return { path: raw };
   const path = raw.slice(0, m.index);
@@ -192,7 +194,7 @@ function trimUrlEnd(url: string): string {
 
 /** Strips trailing sentence periods from a matched path unless it ends with
  * an explicit `.` / `..` path segment (e.g. `foo/..`). */
-function trimPathEnd(raw: string): string {
+export function trimPathEnd(raw: string): string {
   if (locSuffixRe.test(raw)) return raw;
   let end = raw.length;
   while (end > 0 && raw[end - 1] === '.') {
@@ -201,6 +203,190 @@ function trimPathEnd(raw: string): string {
     end--;
   }
   return raw.slice(0, end);
+}
+
+/** Context in which path heuristics filter ambiguous tokens. */
+export type PathMatchMode = 'prose' | 'code' | 'output';
+
+export interface FilePathMatch extends ResolvedPath {
+  /** UTF-16 offsets in the searched text. */
+  start: number;
+  end: number;
+  /** Exact matched text slice. */
+  text: string;
+}
+
+const WELL_KNOWN_NAMES = new Set([
+  'Makefile',
+  'GNUmakefile',
+  'Dockerfile',
+  'Containerfile',
+  'Jenkinsfile',
+  'Vagrantfile',
+  'Procfile',
+  'Justfile',
+  'Rakefile',
+  'Gemfile',
+  'Brewfile',
+  'Podfile',
+  'Cakefile',
+  'CMakeLists.txt',
+  'LICENSE',
+  'README',
+  'CHANGELOG',
+  'CODEOWNERS',
+]);
+
+const MIME_PREFIX_RE = /^(?:application|audio|font|image|message|model|multipart|text|video)\//i;
+const FILE_EXT_RE = /\.[A-Za-z][A-Za-z0-9_-]{0,9}$/;
+const DOTFILE_RE = /^\.[A-Za-z][A-Za-z0-9._-]*$/;
+const ALL_NUMERIC_SLASH_RE = /^\d+(?:\/\d+)+$/;
+const NON_FILE_BARE_RE = /^(?:console|Math|logger)\.log$/i;
+const FRAMEWORK_JS_RE =
+  /^(?:Node|Next|Nuxt|Vue|React|Three|Chart|D3|PDF|Express|Electron|Alpine|Solid|Svelte|Astro|Remix|Preact|Ember|Backbone|Reveal|Highlight|Mermaid|KaTeX|Socket)\.js$/;
+const CONTROL_CHAR_RE = /[\p{Cc}\p{Cf}]/u;
+const PRE_SLASH_BLOCK_RE = /[A-Za-z0-9_@:/\\]/;
+const PRE_WORD_BLOCK_RE = /[A-Za-z0-9_@/\\]/;
+const POST_WORD_BLOCK_RE = /[A-Za-z0-9_]/;
+const PY_LINE_TAIL_RE = /^["'],\s*line\s+(\d+)(?:,\s*col(?:umn)?\s*(\d+))?/i;
+
+/** Whether a candidate string is an unambiguous file path for the given surface
+ * (`prose`: agent prose; `code`: inline backtick span; `output`: tool/compiler output). */
+export function isLikelyFilePath(raw: string, mode: PathMatchMode = 'prose'): boolean {
+  if (!raw || raw.length < 2 || CONTROL_CHAR_RE.test(raw)) return false;
+  const loc = parseLocation(raw);
+  const p = loc.path;
+  const hasLoc = loc.line !== undefined;
+  if (!p || /^\/+$/.test(p) || p.startsWith('//') || p === '.' || p === '..') return false;
+
+  if (p.startsWith('~/') || p.startsWith('./') || p.startsWith('../')) {
+    const rest = p.replace(/^(?:~|\.\.?)\//, '');
+    return rest.length > 0 && rest !== '.' && rest !== '..';
+  }
+
+  if (p.startsWith('/')) {
+    const segs = p.split('/').filter(Boolean);
+    if (segs.length === 0) return false;
+    if (segs.length === 1) {
+      return hasLoc || FILE_EXT_RE.test(segs[0]) || WELL_KNOWN_NAMES.has(segs[0]);
+    }
+    return !segs.every((s) => /^\d+$/.test(s));
+  }
+
+  if (p.includes('/')) {
+    if (ALL_NUMERIC_SLASH_RE.test(p)) return false;
+    const segs = p.split('/').filter(Boolean);
+    if (segs.length < 2) return false;
+    const last = segs[segs.length - 1];
+    if (hasLoc) return true;
+    if (segs.length === 2 && MIME_PREFIX_RE.test(p)) return false;
+    if (FILE_EXT_RE.test(last) || DOTFILE_RE.test(last) || WELL_KNOWN_NAMES.has(last)) return true;
+    if (segs.length >= 3) return true;
+    if (mode === 'code' && p.endsWith('/')) return true;
+    return mode === 'output';
+  }
+
+  if (NON_FILE_BARE_RE.test(p)) return false;
+  if (hasLoc) return bareExtRe.test(p) || WELL_KNOWN_NAMES.has(p);
+  if (mode === 'prose') return false;
+  if (mode === 'code' && FRAMEWORK_JS_RE.test(p)) return false;
+  return bareExtRe.test(p) || WELL_KNOWN_NAMES.has(p);
+}
+
+/** Finds unambiguous file paths and locations in a block of text (respecting
+ * URLs, ASCII word boundaries and CJK adjacency). Bounded by `maxLinks`. */
+export function findFilePaths(text: string, opts: { mode?: PathMatchMode; maxLinks?: number } = {}): FilePathMatch[] {
+  const mode = opts.mode ?? 'prose';
+  const maxLinks = opts.maxLinks ?? 64;
+  if (!text || text.length < 2 || maxLinks <= 0) return [];
+  if (!text.includes('/') && !text.includes('.')) return [];
+
+  const urls: Array<{ start: number; end: number }> = [];
+  if (text.includes('://')) {
+    for (const m of text.matchAll(urlRe)) {
+      const cleaned = trimUrlEnd(m[0]);
+      if (cleaned.length > 'http://'.length) urls.push({ start: m.index!, end: m.index! + cleaned.length });
+    }
+  }
+
+  const out: FilePathMatch[] = [];
+  for (const m of text.matchAll(pathRe)) {
+    if (out.length >= maxLinks) break;
+    const start = m.index!;
+    const cleaned = trimPathEnd(m[0]);
+    const end = start + cleaned.length;
+    if (end <= start) continue;
+    if (urls.some((u) => start < u.end && end > u.start)) continue;
+    if (out.some((l) => start < l.end && end > l.start)) continue;
+
+    if (start > 0) {
+      const prev = text[start - 1];
+      if (cleaned.startsWith('/') ? PRE_SLASH_BLOCK_RE.test(prev) : PRE_WORD_BLOCK_RE.test(prev)) continue;
+    }
+    if (end < text.length && POST_WORD_BLOCK_RE.test(text[end])) continue;
+
+    if (!isLikelyFilePath(cleaned, mode)) continue;
+
+    const parsed = parseLocation(cleaned);
+    // Recognize Python traceback tail (`File "/path/app.py", line 42`).
+    if (parsed.line === undefined && mode === 'output' && end < text.length) {
+      const tail = PY_LINE_TAIL_RE.exec(text.slice(end, end + 40));
+      if (tail) {
+        parsed.line = Number(tail[1]);
+        if (tail[2] !== undefined) parsed.col = Number(tail[2]);
+      }
+    }
+    out.push({ start, end, text: cleaned, ...parsed });
+  }
+  return out;
+}
+
+const FILE_SCHEME_RE = /^file:\/\/(?:localhost)?(\/[^\s]+)$/i;
+
+/** Parses an inline `<code>` string if the entire trimmed text is a single
+ * recognized file path (including `file:///` URIs and optional location suffix). */
+export function parseInlineFilePath(raw: string): ResolvedPath | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length < 2 || CONTROL_CHAR_RE.test(trimmed)) return undefined;
+
+  const fileUri = FILE_SCHEME_RE.exec(trimmed);
+  if (fileUri) {
+    const parsed = parseLocation(fileUri[1]);
+    let decoded = parsed.path;
+    try {
+      decoded = decodeURIComponent(parsed.path);
+    } catch {
+      /* keep raw */
+    }
+    if (!decoded || CONTROL_CHAR_RE.test(decoded) || /^\/+$/.test(decoded)) return undefined;
+    return { ...parsed, path: decoded };
+  }
+
+  // Disallow whitespace outside `(line, col)` location suffixes.
+  const withoutParenSpace = trimmed.replace(/\(\d+,\s+\d+(?:-\d+,\s+\d+)?\)$/, '');
+  if (/\s/.test(withoutParenSpace)) return undefined;
+  if (urlRe.test(trimmed)) {
+    urlRe.lastIndex = 0;
+    return undefined;
+  }
+  urlRe.lastIndex = 0;
+
+  // Well-known extensionless filenames with optional location (e.g. `Makefile`, `Dockerfile:12`).
+  const loc = parseLocation(trimmed);
+  if (WELL_KNOWN_NAMES.has(loc.path)) return loc;
+
+  pathRe.lastIndex = 0;
+  const m = pathRe.exec(trimmed);
+  pathRe.lastIndex = 0;
+  if (!m || m.index !== 0 || m[0].length !== trimmed.length) return undefined;
+  if (!isLikelyFilePath(trimmed, 'code')) return undefined;
+  return loc;
+}
+
+/** Formats a resolved file path with optional `:line[:col]` for tooltips. */
+export function formatPathLocation(target: Pick<ResolvedPath, 'path' | 'line' | 'col'>): string {
+  if (target.line === undefined) return target.path;
+  return target.col !== undefined ? `${target.path}:${target.line}:${target.col}` : `${target.path}:${target.line}`;
 }
 
 export interface FoundLink {

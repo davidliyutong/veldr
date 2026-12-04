@@ -22,6 +22,7 @@
 import {
   cloneElement,
   createContext,
+  createElement,
   isValidElement,
   lazy,
   memo,
@@ -32,16 +33,32 @@ import {
   useState,
   type ComponentProps,
   type CSSProperties,
+  type MouseEvent,
   type ReactElement,
   type ReactNode,
 } from 'react';
 import type ReactMarkdown from 'react-markdown';
 import type { Components, Options } from 'react-markdown';
-import { AlertTriangle, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
+import { AlertTriangle, Copy, FileText, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
+import { actions } from '../actions';
+import { CodeIcon } from '../components/icons';
+import { openMenu, type MenuEntry } from '../contextMenu';
+import { isPluginOn } from '../plugins/registry';
+import { findFilePaths, formatPathLocation, mediaExt, parseInlineFilePath } from '../terminal/links';
 import { renderMath } from '../terminal/mathRender';
 import { openWebLink } from '../terminal/openLink';
 import { t, type MessageKey } from '../i18n';
-import { imageSource, isSafeResolvedImage, parseImageDimension, relativePath, safeLink, type MarkdownBase } from './links';
+import {
+  imageSource,
+  isSafeResolvedImage,
+  parseImageDimension,
+  relativePath,
+  resolveMarkdownFileHref,
+  rewriteFileAnchorHref,
+  safeLink,
+  type MarkdownBase,
+  type MarkdownFileTarget,
+} from './links';
 import { MachineImage } from '../components/MachineImage';
 import { CodeBlock } from './CodeBlock';
 import { displayMath } from './math';
@@ -267,7 +284,7 @@ interface SlugTracker {
 
 interface MarkdownContextValue {
   base?: MarkdownBase;
-  onOpenPath?: (path: string) => void;
+  onOpenPath?: (path: string, line?: number, col?: number) => void;
   resolveImage?: (src: string, base?: MarkdownBase) => string | undefined;
   resolveLink?: (href: string, base?: MarkdownBase) => string | undefined;
   headingAnchors: boolean;
@@ -288,6 +305,101 @@ const DEFAULT_CONTEXT: MarkdownContextValue = {
 };
 
 const MarkdownContext = createContext<MarkdownContextValue>(DEFAULT_CONTEXT);
+const InsideAnchorContext = createContext(false);
+
+function invokeOpenPath(onOpenPath: (path: string, line?: number, col?: number) => void, target: MarkdownFileTarget): void {
+  if (target.col !== undefined) onOpenPath(target.path, target.line, target.col);
+  else if (target.line !== undefined) onOpenPath(target.path, target.line);
+  else onOpenPath(target.path);
+}
+
+function openPathContextMenu(
+  e: MouseEvent<HTMLElement>,
+  target: MarkdownFileTarget,
+  onOpenPath: (path: string, line?: number, col?: number) => void,
+  base?: MarkdownBase,
+): void {
+  // Inside a conversation transcript, let transcriptContextMenu build the
+  // unified menu (selection + file link + message copy actions).
+  if (e.currentTarget.closest('.conv-scroll')) return;
+  const entries: MenuEntry[] = [
+    { label: t('conversation.menu.openFile'), icon: <FileText />, run: () => invokeOpenPath(onOpenPath, target) },
+  ];
+  if (base?.m && !mediaExt.test(target.path) && isPluginOn('vscode')) {
+    entries.push({
+      label: t('conversation.menu.openInCode'),
+      icon: <CodeIcon />,
+      run: () => void actions.openInCode(base.m, target.path, target.line, target.col),
+    });
+  }
+  entries.push({
+    label: t('conversation.menu.copyPath'),
+    icon: <Copy />,
+    run: () => void navigator.clipboard?.writeText(target.path).catch(() => {}),
+  });
+  openMenu(e, entries);
+}
+
+function linkifyProseString(
+  text: string,
+  base: MarkdownBase | undefined,
+  onOpenPath: (path: string, line?: number, col?: number) => void,
+  keyPrefix: string,
+): ReactNode {
+  const matches = findFilePaths(text, { mode: 'prose', maxLinks: 64 });
+  if (!matches.length) return text;
+  const out: ReactNode[] = [];
+  let cursor = 0;
+  let linked = false;
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    const target = resolveMarkdownFileHref(m.text, { dir: base?.dir, home: base?.home, allowAbsolute: true });
+    if (!target) continue;
+    linked = true;
+    if (m.start > cursor) out.push(text.slice(cursor, m.start));
+    const loc = formatPathLocation(target);
+    out.push(
+      <a
+        key={`${keyPrefix}:${i}`}
+        href="#"
+        className="md-file-link md-file-link-prose"
+        title={loc}
+        data-file-path={target.path}
+        data-file-line={target.line}
+        data-file-col={target.col}
+        onClick={(e) => {
+          e.preventDefault();
+          invokeOpenPath(onOpenPath, target);
+        }}
+        onContextMenu={(e) => openPathContextMenu(e, target, onOpenPath, base)}
+      >
+        {m.text}
+      </a>,
+    );
+    cursor = m.end;
+  }
+  if (!linked) return text;
+  if (cursor < text.length) out.push(text.slice(cursor));
+  return out;
+}
+
+function useProseChildren(children: ReactNode): ReactNode {
+  const { base, onOpenPath } = useContext(MarkdownContext);
+  const inAnchor = useContext(InsideAnchorContext);
+  if (!onOpenPath || inAnchor) return children;
+  if (typeof children === 'string') return linkifyProseString(children, base, onOpenPath, 'p');
+  if (Array.isArray(children)) {
+    let changed = false;
+    const mapped = children.map((child, idx) => {
+      if (typeof child !== 'string') return child;
+      const next = linkifyProseString(child, base, onOpenPath, `p${idx}`);
+      if (next !== child) changed = true;
+      return next;
+    });
+    return changed ? mapped : children;
+  }
+  return children;
+}
 
 function headingIdFor(slugs: SlugTracker, node: unknown, children: ReactNode): string | undefined {
   const baseSlug = slug(textOf(children));
@@ -320,16 +432,50 @@ function openWebHandler(base: MarkdownBase | undefined, url: string) {
 function makeHeading(Tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') {
   return function MdHeading({ node, children, id, ...rest }: ComponentProps<'h1'> & { node?: unknown }) {
     const { headingAnchors, slugs } = useContext(MarkdownContext);
+    const computedId = id ?? (headingAnchors ? headingIdFor(slugs, node, children) : undefined);
+    const linked = useProseChildren(children);
     return (
-      <Tag {...rest} id={id ?? (headingAnchors ? headingIdFor(slugs, node, children) : undefined)}>
-        {children}
+      <Tag {...rest} id={computedId}>
+        {linked}
       </Tag>
     );
   };
 }
 
+type ProseTag =
+  | 'p'
+  | 'li'
+  | 'td'
+  | 'th'
+  | 'dd'
+  | 'dt'
+  | 'em'
+  | 'strong'
+  | 'del'
+  | 's'
+  | 'ins'
+  | 'mark'
+  | 'span'
+  | 'summary'
+  | 'div'
+  | 'figcaption'
+  | 'b'
+  | 'i'
+  | 'u'
+  | 'small'
+  | 'q'
+  | 'cite';
+
+function makeProse<T extends ProseTag>(Tag: T) {
+  return function MdProse({ node: _node, children, ...rest }: ComponentProps<T> & { node?: unknown }) {
+    const linked = useProseChildren(children);
+    return createElement(Tag, rest, linked);
+  };
+}
+
 function MdBlockquote({ node: _node, children, ...rest }: ComponentProps<'blockquote'> & { node?: unknown }) {
   const alert = extractAlert(children);
+  const linked = useProseChildren(alert ? null : children);
   if (alert) {
     const meta = ALERT_META[alert.kind];
     const Icon = meta.icon;
@@ -343,7 +489,7 @@ function MdBlockquote({ node: _node, children, ...rest }: ComponentProps<'blockq
       </div>
     );
   }
-  return <blockquote {...rest}>{children}</blockquote>;
+  return <blockquote {...rest}>{linked}</blockquote>;
 }
 
 function MdAnchor({ node: _node, href, title, id, className, children, ...rest }: ComponentProps<'a'> & { node?: unknown }) {
@@ -370,7 +516,7 @@ function MdAnchor({ node: _node, href, title, id, className, children, ...rest }
           jumpTo(e.currentTarget, href.slice(1));
         }}
       >
-        {children}
+        <InsideAnchorContext.Provider value={true}>{children}</InsideAnchorContext.Provider>
       </a>
     );
   }
@@ -379,24 +525,38 @@ function MdAnchor({ node: _node, href, title, id, className, children, ...rest }
     const tip = title && title !== safe ? `${title} — ${safe}` : safe;
     return (
       <a {...safeMeta} href={safe} title={tip} target="_blank" rel="noopener noreferrer" onClick={openWebHandler(base, safe)}>
-        {children}
+        <InsideAnchorContext.Provider value={true}>{children}</InsideAnchorContext.Provider>
       </a>
     );
   }
-  const path = onOpenPath ? (resolveLink ? resolveLink(href, base) : base ? relativePath(href, base.dir) : undefined) : undefined;
-  if (path !== undefined && onOpenPath) {
-    const tip = title && title !== path ? `${title} — ${path}` : path;
+  const target: MarkdownFileTarget | undefined = onOpenPath
+    ? resolveLink
+      ? (() => {
+          const p = resolveLink(href, base);
+          return p !== undefined ? { path: p } : undefined;
+        })()
+      : resolveMarkdownFileHref(href, { dir: base?.dir, home: base?.home, allowAbsolute: true })
+    : undefined;
+  if (target !== undefined && onOpenPath) {
+    const loc = formatPathLocation(target);
+    const tip = title && title !== loc ? `${title} — ${loc}` : loc;
+    const cls = safeMeta.className ? `${safeMeta.className} md-file-link` : 'md-file-link';
     return (
       <a
         {...safeMeta}
+        className={cls}
         href="#"
         title={tip}
+        data-file-path={target.path}
+        data-file-line={target.line}
+        data-file-col={target.col}
         onClick={(e) => {
           e.preventDefault();
-          onOpenPath(path);
+          invokeOpenPath(onOpenPath, target);
         }}
+        onContextMenu={(e) => openPathContextMenu(e, target, onOpenPath, base)}
       >
-        {children}
+        <InsideAnchorContext.Provider value={true}>{children}</InsideAnchorContext.Provider>
       </a>
     );
   }
@@ -510,8 +670,35 @@ function codeBreaks(text: string): ReactNode {
 }
 
 function MdCode({ node: _node, className, children }: ComponentProps<'code'> & { node?: unknown }) {
+  const { base, onOpenPath } = useContext(MarkdownContext);
+  const inAnchor = useContext(InsideAnchorContext);
   if (/\blanguage-math\b/.test(className ?? '')) {
     return <MathView tex={textOf(children)} display={/\bmath-display\b/.test(className ?? '')} />;
+  }
+  if (!className && typeof children === 'string' && onOpenPath && !inAnchor) {
+    const parsed = parseInlineFilePath(children);
+    if (parsed) {
+      const target = resolveMarkdownFileHref(children.trim(), { dir: base?.dir, home: base?.home, allowAbsolute: true });
+      if (target) {
+        return (
+          <a
+            href="#"
+            className="md-file-link md-file-link-code"
+            title={formatPathLocation(target)}
+            data-file-path={target.path}
+            data-file-line={target.line}
+            data-file-col={target.col}
+            onClick={(e) => {
+              e.preventDefault();
+              invokeOpenPath(onOpenPath, target);
+            }}
+            onContextMenu={(e) => openPathContextMenu(e, target, onOpenPath, base)}
+          >
+            <code>{codeBreaks(children)}</code>
+          </a>
+        );
+      }
+    }
   }
   return <code className={className}>{typeof children === 'string' && !className ? codeBreaks(children) : children}</code>;
 }
@@ -537,6 +724,28 @@ const COMPONENTS: Components = {
   h4: makeHeading('h4'),
   h5: makeHeading('h5'),
   h6: makeHeading('h6'),
+  p: makeProse('p'),
+  li: makeProse('li'),
+  td: makeProse('td'),
+  th: makeProse('th'),
+  dd: makeProse('dd'),
+  dt: makeProse('dt'),
+  em: makeProse('em'),
+  strong: makeProse('strong'),
+  del: makeProse('del'),
+  s: makeProse('s'),
+  ins: makeProse('ins'),
+  mark: makeProse('mark'),
+  span: makeProse('span'),
+  summary: makeProse('summary'),
+  div: makeProse('div'),
+  figcaption: makeProse('figcaption'),
+  b: makeProse('b'),
+  i: makeProse('i'),
+  u: makeProse('u'),
+  small: makeProse('small'),
+  q: makeProse('q'),
+  cite: makeProse('cite'),
   blockquote: MdBlockquote,
   a: MdAnchor,
   img: MdImage,
@@ -550,7 +759,7 @@ export interface MarkdownBodyProps {
   text: string;
   variant?: MarkdownVariant;
   base?: MarkdownBase;
-  onOpenPath?: (path: string) => void;
+  onOpenPath?: (path: string, line?: number, col?: number) => void;
   resolveImage?: (src: string, base?: MarkdownBase) => string | undefined;
   resolveLink?: (href: string, base?: MarkdownBase) => string | undefined;
   frontmatter?: boolean;
@@ -567,6 +776,7 @@ export function sameMarkdownBodyProps(a: MarkdownBodyProps, b: MarkdownBodyProps
     a.variant === b.variant &&
     a.base?.m === b.base?.m &&
     a.base?.dir === b.base?.dir &&
+    a.base?.home === b.base?.home &&
     a.onOpenPath === b.onOpenPath &&
     a.resolveImage === b.resolveImage &&
     a.resolveLink === b.resolveLink &&
@@ -577,6 +787,27 @@ export function sameMarkdownBodyProps(a: MarkdownBodyProps, b: MarkdownBodyProps
     a.codeCopy === b.codeCopy &&
     a.live === b.live
   );
+}
+
+type HastNode = { type: string; tagName?: string; properties?: Record<string, unknown>; children?: HastNode[] };
+
+/** Pre-sanitization rehype pass that normalizes safe `file:///…` and bare
+ * `<file>.<ext>:<loc>` anchor hrefs into scheme-less paths so `rehype-sanitize`
+ * preserves them for `MdAnchor` (which still gates clicking on `onOpenPath` and
+ * never allows unsafe schemes). Never touches `<img>`. */
+function rehypeNormalizeFileAnchors() {
+  const walk = (node: HastNode): void => {
+    if (node.type === 'element' && node.tagName === 'a' && node.properties && typeof node.properties.href === 'string') {
+      const rewritten = rewriteFileAnchorHref(node.properties.href);
+      if (rewritten !== undefined) node.properties.href = rewritten;
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walk(child);
+    }
+  };
+  return (tree: unknown) => {
+    if (tree && typeof tree === 'object') walk(tree as HastNode);
+  };
 }
 
 const MAX_PARSE_CACHE = 256;
@@ -590,6 +821,10 @@ export function markdownBody(
   rehypePlugins: NonNullable<Options['rehypePlugins']>,
 ) {
   const hardBreakPlugins = [...remarkPlugins, remarkHardBreaks];
+  const effectiveRehypePlugins: NonNullable<Options['rehypePlugins']> =
+    rehypePlugins.length > 0
+      ? [...rehypePlugins.slice(0, -1), rehypeNormalizeFileAnchors, rehypePlugins[rehypePlugins.length - 1]]
+      : rehypePlugins;
   const parseCache = new Map<string, ReactNode>();
 
   function renderCached(body: string, useHardBreaks: boolean): ReactNode {
@@ -602,7 +837,7 @@ export function markdownBody(
     }
     const element = Renderer({
       remarkPlugins: useHardBreaks ? hardBreakPlugins : remarkPlugins,
-      rehypePlugins,
+      rehypePlugins: effectiveRehypePlugins,
       remarkRehypeOptions: REMARK_REHYPE_OPTIONS,
       components: COMPONENTS,
       urlTransform,
@@ -644,7 +879,7 @@ export function markdownBody(
     const slugs = useMemo<SlugTracker>(() => ({ seenOffsets: new Map(), slugCounts: new Map() }), [body]);
     const ctx = useMemo<MarkdownContextValue>(
       () => ({ base, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, source: body, live }),
-      [base?.m, base?.dir, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, body, live],
+      [base?.m, base?.dir, base?.home, onOpenPath, resolveImage, resolveLink, headingAnchors, codeCopy, slugs, body, live],
     );
     const rendered = useMemo(() => renderCached(body, useHardBreaks), [body, useHardBreaks]);
     return (

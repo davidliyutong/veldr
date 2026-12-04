@@ -7,4 +7,15 @@ import { timelineEn } from './timeline.en';
 export const en = {
   ...timelineEn,
   ...composerEn,
+  'conversation.copy': 'Copy',
+  'conversation.copied': 'Copied',
+  'conversation.copyMessage': 'Copy message',
+  'conversation.copyPlan': 'Copy plan',
+  'conversation.copyTool': 'Copy tool content',
+  'conversation.menu.copyMarkdown': 'Copy Message (Markdown)',
+  'conversation.menu.copyPlainText': 'Copy Message (Plain Text)',
+  'conversation.menu.copyCode': 'Copy Code',
+  'conversation.menu.openFile': 'Open File',
+  'conversation.menu.openInCode': 'Open in VS Code',
+  'conversation.menu.copyPath': 'Copy Path',
 } as const;
