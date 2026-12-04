@@ -79,13 +79,32 @@ const GEMINI_WINDOW = /\bgemini\b/i;
 const ANTIGRAVITY_THIRD_PARTY_WINDOW = /\b(claude|gpt|openai|anthropic|sonnet|opus|haiku)\b/i;
 
 /** Antigravity accounts often report 100% used on unentitled third-party
- * (Claude/GPT) buckets alongside healthy primary Gemini windows; suppress
- * alerts on third-party buckets pinned at 100% without prior <100% usage. */
-function skipUnentitledAntigravityThirdParty(provider: string, ws: readonly Window[], w: Window, was: Window | undefined): boolean {
+ * (Claude/GPT) buckets alongside healthy primary Gemini windows. Suppress
+ * alerts only when at least one Gemini window is healthy (<100% and not past
+ * its reset) AND neither the previous poll nor recorded history shows prior
+ * <100% usage in the same period. */
+function skipUnentitledAntigravityThirdParty(
+  provider: string,
+  key: string,
+  windowId: string,
+  ws: readonly Window[],
+  w: Window,
+  was: Window | undefined,
+  history: History,
+  now: number,
+): boolean {
   if (provider !== 'antigravity') return false;
   if (!ANTIGRAVITY_THIRD_PARTY_WINDOW.test(w.label ?? '')) return false;
-  if (!ws.some((x) => GEMINI_WINDOW.test(x.label ?? ''))) return false;
-  return w.usedPct >= 100 && (!was || was.usedPct >= 100);
+  if (w.usedPct < 100) return false;
+  const hasHealthyGemini = ws.some((x) => GEMINI_WINDOW.test(x.label ?? '') && x.usedPct < 100 && !(x.resetsAt && x.resetsAt <= now));
+  if (!hasHealthyGemini) return false;
+  const newPeriod = !!(was?.resetsAt && w.resetsAt && w.resetsAt > was.resetsAt + SAME_PERIOD);
+  if (was && was.usedPct < 100 && !newPeriod) return false;
+  const periodStart = (w.resetsAt ?? 0) > 0 && (w.windowSec ?? 0) > 0 ? w.resetsAt! - w.windowSec! : now - UNKNOWN_PERIOD;
+  const minStart = newPeriod && was?.resetsAt ? Math.max(periodStart, was.resetsAt) : periodStart;
+  const pts = history.windows.get(key)?.get(windowId);
+  if (pts?.some(([ts, pct]) => ts >= minStart && pct < 100)) return false;
+  return true;
 }
 
 /** The alerts of the accounts read in this poll (read), whose windows
@@ -129,7 +148,7 @@ export function fireAlerts(
       };
       // A window that started over: a new period for its alerts.
       const was = before.get(aks[i]!);
-      if (skipUnentitledAntigravityThirdParty(a.account.provider, ws, w, was)) return;
+      if (skipUnentitledAntigravityThirdParty(a.account.provider, k, ids[i]!, ws, w, was, history, now)) return;
       if (was && startedOver(was, w, now)) {
         for (const th of ths) recs.delete(`${wk}|threshold|${th}`);
         recs.delete(`${wk}|pace`);

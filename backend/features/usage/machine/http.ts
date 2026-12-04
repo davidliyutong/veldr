@@ -4,8 +4,9 @@
 // request), keeps its connections for the next poll, follows no redirect
 // (a 3xx is an error, http_<n>, so credentials reach the fixed hosts
 // only), times out after UsageTiming.requestMs and reads at most MAX_BODY
-// of an answer; and to Antigravity's language server on 127.0.0.1 only,
-// through no proxy, its own certificate accepted there alone.
+// of an answer; and to Antigravity's language server on loopback only
+// (127.0.0.1 or ::1), through no proxy, its own certificate accepted there
+// alone.
 //
 // No error carries a request's headers or an answer's body: they hold
 // tokens.
@@ -144,11 +145,14 @@ export function failed(a: Account, err: unknown): Account {
   return { ...a, status: 'error', code: err.code, retryAfter: err.retryAfter || undefined };
 }
 
-/** Posts body to the local language server on 127.0.0.1:port, whatever a
- * URL would name, through no proxy (node:http dials the address itself),
- * its self-signed certificate accepted (over https: on loopback only), no
- * connection kept; the JSON object it answers, or HttpError (network when
- * it could not be asked). */
+/** The only hosts localPost will ever contact: IPv4 or IPv6 loopback. */
+export type LoopbackHost = '127.0.0.1' | '::1';
+
+/** Posts body to the local language server on loopback (127.0.0.1 or ::1)
+ * port, whatever a URL would name, through no proxy (node:http dials the
+ * address itself), its self-signed certificate accepted (over https: on
+ * loopback only), no connection kept; the JSON object it answers, or
+ * HttpError (network when it could not be asked). */
 export function localPost(
   port: number,
   scheme: 'https' | 'http',
@@ -157,10 +161,13 @@ export function localPost(
   body: string,
   ms: number,
   signal?: AbortSignal,
+  host: LoopbackHost = '127.0.0.1',
 ): Promise<Record<string, unknown>> {
+  if (host !== '127.0.0.1' && host !== '::1') return Promise.reject(new HttpError('network'));
   return new Promise((resolve, reject) => {
     const o: https.RequestOptions = {
-      host: '127.0.0.1',
+      host,
+      family: host === '::1' ? 6 : 4,
       port,
       path,
       method: 'POST',

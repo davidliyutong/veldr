@@ -26,7 +26,16 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { extended } from '../../../shared/testdata/extended.ts';
 import { removeHomes, tempHome, testEnv, testNowSec, write } from '../testdata/machine.ts';
-import { DB_LIMITS, parseGen, parseStepTime, parseTrajectory, protoFields, readAntigravity, readOpenCode } from './databases.ts';
+import {
+  DB_LIMITS,
+  parseGen,
+  parseStepTime,
+  parseTrajectory,
+  protoFields,
+  readAntigravity,
+  readAntigravitySession,
+  readOpenCode,
+} from './databases.ts';
 import { NO_ANSWER, SQLiteWorker } from './sqlworker.ts';
 import { modelPricing, tierCost, tierOf } from './pricing.ts';
 import { CostScanner, type CostOptions, type CostReport } from './scan.ts';
@@ -653,5 +662,66 @@ describe('Antigravity', () => {
     const rep = await s.scan(e, { since, providers: ['antigravity'] });
     expect(rep.failed).toBeUndefined();
     expect(rep.rows).toEqual([]);
+  });
+
+  test('queries steps by 0-based idx when present (not 1-based rowid) and falls back to rowid without idx', async () => {
+    const home = tempHome();
+    // Table where SQLite 1-based rowid diverges from 0-based idx (rowid=1 -> idx=0, rowid=2 -> idx=1).
+    const pIdx = join(home, 'idx-zero.db');
+    const db = new DatabaseSync(pIdx);
+    db.exec(`
+      CREATE TABLE gen_metadata (idx INTEGER, data BLOB);
+      CREATE TABLE steps (id INTEGER PRIMARY KEY AUTOINCREMENT, idx INTEGER, metadata BLOB);
+    `);
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, field(1, 2, tsMsg(DAY1 + 10)));
+    db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, field(1, 2, tsMsg(DAY2 + 20)));
+    const g0 = genBlob({ steps: [0], prompt: 500, output: 100, model: 'gemini-4-neon', req: 'r0' });
+    const g1 = genBlob({ steps: [1], prompt: 600, output: 200, model: 'gemini-4-neon', req: 'r1' });
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, g0);
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, g1);
+    db.close();
+
+    const signal = new AbortController().signal;
+    const recs = await readAntigravity(pIdx, since, 0, { signal });
+    expect(recs.map((r) => [r.k, r.t])).toEqual([
+      ['ag:r0', DAY1 + 10],
+      ['ag:r1', DAY2 + 20],
+    ]);
+
+    // Fallback: steps table without idx column still resolves via 1-based rowid.
+    const pRowid = join(home, 'no-idx.db');
+    const db2 = new DatabaseSync(pRowid);
+    db2.exec(`
+      CREATE TABLE gen_metadata (data BLOB);
+      CREATE TABLE steps (metadata BLOB);
+    `);
+    db2.prepare('INSERT INTO steps (metadata) VALUES (?)').run(field(1, 2, tsMsg(DAY2 + 99)));
+    db2
+      .prepare('INSERT INTO gen_metadata (data) VALUES (?)')
+      .run(genBlob({ steps: [1], prompt: 300, output: 50, model: 'gemini-4-neon', req: 'r-rowid' }));
+    db2.close();
+    const recs2 = await readAntigravity(pRowid, since, 0, { signal });
+    expect(recs2.map((r) => [r.k, r.t])).toEqual([['ag:r-rowid', DAY2 + 99]]);
+  });
+
+  test('emits non-fatal schema drift diagnostic when gen_metadata rows exist but parseGen yields 0 valid records', async () => {
+    const home = tempHome();
+    const p = join(home, 'drift.db');
+    const db = new DatabaseSync(p);
+    db.exec('CREATE TABLE gen_metadata (idx INTEGER, data BLOB)');
+    // Unrecognized protobuf field numbers (no field 1.4 usage block).
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(field(99, 2, 'new-schema-payload'));
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(field(98, 0, 12345));
+    db.close();
+
+    const warnings: string[] = [];
+    const res = await readAntigravitySession(p, since, 0, {
+      signal: new AbortController().signal,
+      warn: (msg) => warnings.push(msg),
+    });
+    expect(res).toEqual({ records: [], model: '', contextUsed: 0, schemaDrift: true });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('schema drift');
+    expect(warnings[0]).not.toContain(home);
   });
 });

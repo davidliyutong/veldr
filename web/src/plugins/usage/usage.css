@@ -149,6 +149,9 @@
 .usage-card.collapsed {
   padding: 8px 10px;
 }
+.usage-card.is-stale {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--line));
+}
 .usage-provider {
   display: flex;
   flex-direction: column;
@@ -426,6 +429,60 @@
   width: 12px;
   height: 12px;
   margin-top: 2px;
+}
+/* Per-machine probe diagnostics in the provider view. */
+.usage-diagnostics {
+  gap: 8px;
+}
+.usage-diagnostics-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.usage-diag-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--fs-sm);
+}
+.usage-diag-row > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-top: 2px;
+}
+.usage-diag-row.warning > .lucide {
+  color: var(--warning);
+}
+.usage-diag-row.error > .lucide {
+  color: var(--error);
+}
+.usage-diag-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.usage-diag-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.usage-diag-code {
+  flex: none;
+  font-size: var(--fs-xs);
+}
+.usage-diag-code.warning {
+  color: var(--warning);
+}
+.usage-diag-code.error {
+  color: var(--error);
+}
+.usage-diag-reason {
+  font-size: var(--fs-xs);
+  line-height: 1.35;
 }
 
 /* ---- the overview's accounts ---- */

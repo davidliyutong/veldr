@@ -438,7 +438,20 @@ export class CostScanner {
     let lastSave = performance.now();
     const logs = await costLogs(e, o);
     // The databases' reads, in a worker of this scan's.
-    const db: DBRead = { signal: e.signal, limits: this.limits, uid: e.uid, worker: new SQLiteWorker(this.limits.requestMs) };
+    let driftWarned = false;
+    const db: DBRead = {
+      signal: e.signal,
+      limits: this.limits,
+      uid: e.uid,
+      worker: new SQLiteWorker(this.limits.requestMs),
+      warn: e.log
+        ? (msg) => {
+            if (driftWarned) return;
+            driftWarned = true;
+            e.log!(msg);
+          }
+        : undefined,
+    };
     try {
       for (const lf of logs) {
         e.signal.throwIfAborted();

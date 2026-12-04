@@ -136,6 +136,8 @@ export interface UsageEnv {
   memo: Memo;
   /** Ends the request. */
   signal: AbortSignal;
+  /** Optional non-fatal diagnostic logger (never receives credentials or paths). */
+  log?: (line: string) => void;
 }
 
 /** What the agent keeps between requests, which is costly to get again:
@@ -148,7 +150,11 @@ export class Memo {
   readonly agy = new Map<string, { a: Account; at: number; stamp: string }>();
   readonly codexLog = new Map<string, { path: string; size: number; mtime: number; a: Account | null }>();
   readonly kimiRefused = new Map<string, string>();
-  antigravityLS: { endpoints: { port: number; csrf: string; scheme: 'https' | 'http' }[]; stamp: string; at: number } | null = null;
+  antigravityLS: {
+    endpoints: { host: '127.0.0.1' | '::1'; port: number; csrf: string; scheme: 'https' | 'http' }[];
+    stamp: string;
+    at: number;
+  } | null = null;
   private renewal: Promise<unknown> = Promise.resolve();
 
   /** Runs f after the renewal before it ended. */
@@ -288,8 +294,11 @@ export interface LimitsOptions {
   skipLocal?: string[];
   kimiRefresh?: boolean;
   /** Antigravity's quotas from `agy -p /usage` when no language server
-   * runs, on a manual refresh only (antigravity.ts says why). */
+   * runs, only while actively watching or on a manual refresh (antigravity.ts). */
   antigravityCli?: boolean;
+  /** True when a user is actively watching the Usage panel (enables throttled
+   * agy CLI polling when antigravityCli is on; never set on unattended polls). */
+  watching?: boolean;
   /** Manual refresh: bypasses short-lived machine caches (shared limits,
    * Antigravity LS/CLI memos, Codex log memo) so account switches show at
    * once. */

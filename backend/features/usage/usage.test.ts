@@ -9,7 +9,7 @@ import type { Account, CostParams } from './protocol.ts';
 import { parsePrices, PROVIDERS } from './settings.ts';
 import { hubDBFile } from './store.ts';
 import { acc, DAY, find, HOUR, MIN, removeTempDirs, report, T0, tempDir, testUsage, win } from './testing.ts';
-import { DEFAULT_CADENCE, interval, MIN_REFRESH_GAP, Usage } from './usage.ts';
+import { DEFAULT_CADENCE, interval, MIN_REFRESH_GAP, POLL_CONCURRENCY, STALE_AFTER, Usage } from './usage.ts';
 
 afterAll(removeTempDirs);
 
@@ -830,7 +830,8 @@ test('an account whose program is not running there says so, and agy is asked fo
   expect(find(t.snap(), 'antigravity:a1')?.issues).toHaveLength(2);
 
   // Opened again on box: read there, and the notes go; local, which
-  // answered without it, is no longer listed.
+  // answered without it, is no longer listed. During an unattended poll,
+  // antigravityCli is still omitted even when enabled; watching or refresh sends it.
   box = [named()];
   t.st.set('usage.antigravityCli', '', true);
   cli.length = 0;
@@ -838,6 +839,21 @@ test('an account whose program is not running there says so, and agy is asked fo
   await t.poll();
   expect(find(t.snap(), 'antigravity:a1')?.issues).toBeUndefined();
   expect(find(t.snap(), 'antigravity:a1')?.machines).toEqual(['box']);
+  expect(cli).toEqual([undefined, undefined]);
+  // Machine-level probe diagnostic for local is still visible in snapshot.machines.
+  expect(t.snap().machines.local?.providers?.antigravity).toEqual({ status: 'missing', code: 'not_running' });
+  expect(t.snap().machines.box?.providers?.antigravity).toEqual({ status: 'ok' });
+
+  // Watching or manual refresh forwards antigravityCli: true.
+  cli.length = 0;
+  t.clock.now += HOUR;
+  t.u.watch();
+  await t.poll();
+  expect(cli).toEqual([true, true]);
+  cli.length = 0;
+  t.clock.now += HOUR;
+  t.u.refresh();
+  await t.poll();
   expect(cli).toEqual([true, true]);
 });
 
@@ -1102,4 +1118,177 @@ test('nextWakeMs computes exact deadlines and run() wakes immediately on events'
     ac.abort();
     await loop;
   }
+});
+
+test('polls primary/local machine first to populate skip, then remote machines with bounded concurrency', async () => {
+  const ready = ['local', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6'];
+  const t = testUsage({ ready });
+  const order: string[] = [];
+  const skipsByMachine = new Map<string, string[] | undefined>();
+  let inflight = 0;
+  let maxInflight = 0;
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((r) => (releaseSlow = r));
+  let remotesDone = 0;
+
+  t.f.limits = async (m, p) => {
+    order.push(m);
+    skipsByMachine.set(m, p.skip);
+    if (m === 'local') {
+      expect(inflight).toBe(0);
+      return [acc({ provider: 'claude', id: 'shared-1', status: 'ok', asOf: t.sec(), windows: [win('weekly', 35)] })];
+    }
+    inflight++;
+    maxInflight = Math.max(maxInflight, inflight);
+    try {
+      if (m === 'r1') {
+        // Slow/hanging SSH machine: other remote machines must still finish while r1 is blocked.
+        await slowGate;
+      } else {
+        await Bun.sleep(15);
+        remotesDone++;
+        if (remotesDone === 5) releaseSlow();
+      }
+      return [
+        acc({ provider: 'claude', id: 'shared-1', status: 'skipped' }),
+        acc({ provider: 'codex', id: `c-${m}`, status: 'ok', asOf: t.sec(), windows: [win('weekly', 10)] }),
+      ];
+    } finally {
+      inflight--;
+    }
+  };
+
+  await t.poll();
+  expect(order[0]).toBe('local');
+  expect(maxInflight).toBeGreaterThan(1);
+  expect(maxInflight).toBeLessThanOrEqual(POLL_CONCURRENCY);
+  for (const r of ready.slice(1)) expect(skipsByMachine.get(r)).toContain('claude:shared-1');
+  // Deterministic machine ordering matching ready order.
+  expect(find(t.snap(), 'claude:shared-1')?.machines).toEqual(ready);
+});
+
+test('multi-machine diagnostics surface failures on machine B when machine A succeeds', async () => {
+  const t = testUsage({ ready: ['local', 'box', 'gpu'] });
+  let phase = 0;
+  t.f.limits = (m) => {
+    if (phase === 0) {
+      return [
+        acc({
+          provider: 'antigravity',
+          id: 'a1',
+          email: 'a1@example.com',
+          status: 'ok',
+          source: 'ls',
+          asOf: t.sec(),
+          windows: [win('weekly', 20)],
+        }),
+      ];
+    }
+    if (m === 'local') {
+      return [
+        acc({
+          provider: 'antigravity',
+          id: 'a1',
+          email: 'a1@example.com',
+          status: 'ok',
+          source: 'ls',
+          asOf: t.sec(),
+          windows: [win('weekly', 25)],
+        }),
+      ];
+    }
+    if (m === 'box') {
+      return [acc({ provider: 'antigravity', status: 'error', code: 'no_answer' })];
+    }
+    throw offline();
+  };
+
+  await t.poll();
+  phase = 1;
+  t.clock.now += 10 * MIN;
+  await t.poll();
+
+  const snap = t.snap();
+  // Machine-level diagnostics preserve every machine's outcome without masking box or gpu.
+  expect(snap.machines.local?.providers?.antigravity).toEqual({ status: 'ok', source: 'ls' });
+  expect(snap.machines.box?.providers?.antigravity).toEqual({ status: 'error', code: 'no_answer' });
+  expect(snap.machines.gpu).toMatchObject({ status: 'error', code: 'offline' });
+  // No phantom unnamed antigravity:@box card created beside antigravity:a1.
+  expect(find(snap, 'antigravity:@box')).toBeUndefined();
+  const a1 = find(snap, 'antigravity:a1')!;
+  expect(a1.status).toBe('ok');
+  // gpu RPC failure is attached as an issue on a1 while gpu remains in a1.machines.
+  expect(a1.issues).toEqual(expect.arrayContaining([{ machine: 'gpu', status: 'error', code: 'offline' }]));
+});
+
+test('stale account visibility marks past-reset, unreachable, and outdated accounts as stale', async () => {
+  const t = testUsage({ ready: ['local'] });
+  let resp: () => Account[] = () => [
+    acc({
+      provider: 'antigravity',
+      id: 'a1',
+      email: 'a1@example.com',
+      status: 'ok',
+      asOf: t.sec(),
+      windows: [win('session', 45, t.sec() + 3600, 18000)],
+    }),
+  ];
+  t.f.limits = () => resp();
+
+  await t.poll();
+  const fresh1 = find(t.snap(), 'antigravity:a1')!;
+  expect([fresh1.status, fresh1.stale, fresh1.staleReason]).toEqual(['ok', undefined, undefined]);
+
+  // 1. Reset time passed without a fresh read -> stale (past_reset).
+  t.clock.now += 3601 * 1000;
+  expect(find(t.snap(), 'antigravity:a1')).toMatchObject({ status: 'stale', stale: true, staleReason: 'past_reset' });
+
+  // Fresh poll clears staleness.
+  await t.poll();
+  const fresh2 = find(t.snap(), 'antigravity:a1')!;
+  expect([fresh2.status, fresh2.stale, fresh2.staleReason]).toEqual(['ok', undefined, undefined]);
+
+  // 2. All hosting machines unreachable / not_running -> stale (unreachable).
+  resp = () => [acc({ provider: 'antigravity', status: 'missing', code: 'not_running' })];
+  t.clock.now += 10 * MIN;
+  await t.poll();
+  expect(find(t.snap(), 'antigravity:a1')).toMatchObject({ status: 'stale', stale: true, staleReason: 'unreachable' });
+
+  // 3. Account whose fetchedAt exceeds STALE_AFTER without a fresh read -> stale (outdated).
+  const t2 = testUsage({ ready: ['local'] });
+  t2.f.limits = () => [acc({ provider: 'claude', id: 'c1', status: 'ok', asOf: t2.sec(), windows: [win('weekly', 20)] })];
+  await t2.poll();
+  expect(find(t2.snap(), 'claude:c1')?.status).toBe('ok');
+  t2.clock.now += (STALE_AFTER + 60) * 1000;
+  expect(find(t2.snap(), 'claude:c1')).toMatchObject({ status: 'stale', stale: true, staleReason: 'outdated' });
+});
+
+test('antigravityCli is never sent on unattended startup and is sent with watching/force when enabled', async () => {
+  const t = testUsage({ ready: ['local'] });
+  t.st.set('usage.antigravityCli', '', true);
+  const seen: Array<{ cli?: boolean; watching?: boolean; force?: boolean }> = [];
+  t.f.limits = (_m, p) => {
+    seen.push({ cli: p.antigravityCli, watching: p.watching, force: p.force });
+    return [acc({ provider: 'antigravity', status: 'missing', code: 'not_running' })];
+  };
+  // Startup unattended poll: antigravityCli omitted.
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ cli: undefined, watching: undefined, force: undefined });
+  // Watching poll: antigravityCli + watching sent.
+  t.clock.now += 5 * MIN;
+  t.u.watch();
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ cli: true, watching: true, force: undefined });
+  // Manual refresh after watch expires: antigravityCli + force sent.
+  t.clock.now += 10 * MIN;
+  t.u.refresh();
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ cli: true, watching: undefined, force: true });
+  // When setting is off, never sent even during watch + refresh.
+  t.st.set('usage.antigravityCli', '', false);
+  t.clock.now += MIN;
+  t.u.watch();
+  t.u.refresh();
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ cli: undefined, watching: true, force: true });
 });

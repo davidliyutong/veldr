@@ -31,6 +31,7 @@ import {
   type UsageTab,
 } from './state';
 import {
+  accountStaleReason,
   accountUsedPct,
   costOf,
   cycleWindowLabel,
@@ -46,6 +47,7 @@ import {
   parseThresholds,
   pastReset,
   previewAccounts,
+  providerMachineDiagnostics,
   PROVIDERS,
   providerName,
   rank,
@@ -58,10 +60,13 @@ import {
   modelBreakdown,
   type CostReport,
   type CostRow,
+  type MachineProbeDiagnostic,
   type MergedUsageAccount,
   type RankBy,
+  type StaleReason,
   type TokenKinds,
   type UsageAccount,
+  type UsageSnapshot,
   type UsageWindow,
   type WindowSpend,
   type ModelUsage,
@@ -77,9 +82,16 @@ function useNow(): number {
   return useMinuteClock(true, 30_000) / 1000;
 }
 
-/** The services with an account or spend, in the order of PROVIDERS. */
-function shownProviders(accounts: UsageAccount[], cost?: CostReport): string[] {
+/** The services with an account, spend, or active non-missing probe error, in
+ * the order of PROVIDERS. */
+function shownProviders(accounts: UsageAccount[], cost?: CostReport, snapshot?: UsageSnapshot): string[] {
   const has = new Set([...accounts.map((a) => a.provider), ...(cost?.rows ?? []).map((r) => r.provider)]);
+  for (const mv of Object.values(snapshot?.machines ?? {})) {
+    if (mv.status !== 'ok' || !mv.providers) continue;
+    for (const [p, probe] of Object.entries(mv.providers)) {
+      if (probe.status === 'error' || probe.status === 'unauth' || probe.status === 'stale') has.add(p);
+    }
+  }
   const known = PROVIDERS.filter((p) => has.has(p));
   return [...known, ...[...has].filter((p) => !(PROVIDERS as readonly string[]).includes(p)).sort()];
 }
@@ -117,7 +129,7 @@ export function UsagePanel() {
   }, [pricing]);
   const now = useNow();
   const accounts = useMemo(() => sortAccounts(snapshot?.accounts ?? [], now, cost), [snapshot, now, cost]);
-  const providers = useMemo(() => shownProviders(accounts, cost), [accounts, cost]);
+  const providers = useMemo(() => shownProviders(accounts, cost, snapshot), [accounts, cost, snapshot]);
   // DeepSeek's page has the form for its key, so it opens without one.
   const shown: UsageTab = tab === 'overview' || providers.includes(tab) || (tab === 'deepseek' && deepseekOn) ? tab : 'overview';
   return (
@@ -364,6 +376,8 @@ function AccountRow({
     : w
       ? `${windowLabel(w)}${w.resetsAt ? ` · ${t('usage.resetsIn', { in: duration(w.resetsAt - now) })}` : ''}`
       : undefined;
+  const staleReason = accountStaleReason(a, now);
+  const effectiveStatus: UsageAccount['status'] = a.status === 'ok' && staleReason ? 'stale' : a.status;
   const barWindow: UsageWindow | undefined =
     usedPct !== undefined ? (merged ? { kind: 'session', usedPct } : w ? { ...w, usedPct } : { kind: 'monthly', usedPct }) : undefined;
   return (
@@ -381,8 +395,8 @@ function AccountRow({
           {merged && <span className="muted">{t('usage.accountCount', { n: a.accountCount })}</span>}
           {!merged && a.email && showEmail && <span className="muted ellipsis">{a.email}</span>}
           {!merged && a.plan && <span className="muted">{a.plan}</span>}
-          {a.status !== 'ok' && (
-            <span className={`tag usage-status ${a.status}`}>{t(`usage.status.${a.status}` as 'usage.status.stale')}</span>
+          {effectiveStatus !== 'ok' && (
+            <span className={`tag usage-status ${effectiveStatus}`}>{t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}</span>
           )}
         </span>
         {subtitle && <span className="usage-row-window muted ellipsis">{subtitle}</span>}
@@ -401,6 +415,8 @@ function AccountRow({
 
 function Provider({ provider, accounts, cost, now }: { provider: string; accounts: UsageAccount[]; cost?: CostReport; now: number }) {
   const viewOnly = useSettings((s) => s.viewOnly);
+  const snapshot = useUsage((s) => s.snapshot);
+  const machines = useStore((s) => s.machines);
   const merged = mergeProviderAccounts(accounts, provider, now, cost);
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>(() => loadCollapsedAccounts());
   const toggleAccount = (accountKey: string) => {
@@ -411,6 +427,16 @@ function Provider({ provider, accounts, cost, now }: { provider: string; account
       return next;
     });
   };
+  const labelOf = (m: string) => machines[m]?.label ?? m;
+  const isDisabled = (m: string) => {
+    const st = machines[m];
+    if (st) return st.status === 'disabled' || st.enabled === false;
+    return snapshot?.machines?.[m]?.status === 'disabled';
+  };
+  const diagnostics = useMemo(
+    () => providerMachineDiagnostics(snapshot, provider, accounts, isDisabled),
+    [snapshot, provider, accounts, machines],
+  );
   const collapsible = accounts.length > 1;
   return (
     <div className="usage-provider" style={{ '--brand': providerColor(provider) } as React.CSSProperties}>
@@ -429,9 +455,38 @@ function Provider({ provider, accounts, cost, now }: { provider: string; account
           />
         );
       })}
+      {diagnostics.length > 0 && <ProviderDiagnostics items={diagnostics} labelOf={labelOf} />}
       <ProviderSpend provider={provider} />
       {provider === 'deepseek' && !viewOnly && <DeepseekKey />}
     </div>
+  );
+}
+
+/** Concise per-machine probe diagnostics shown in a provider tab so users can
+ * tell immediately why a machine did not report (e.g. not_running, no_ports,
+ * no_answer, auth_failed, http_error, offline). */
+function ProviderDiagnostics({ items, labelOf }: { items: MachineProbeDiagnostic[]; labelOf: (m: string) => string }) {
+  return (
+    <section className="usage-card usage-diagnostics" data-diagnostics>
+      <div className="usage-heading">{t('usage.diagnostics.title')}</div>
+      <div className="usage-diagnostics-list">
+        {items.map((d) => {
+          const severity = d.status === 'error' || d.status === 'unauth' ? 'error' : 'warning';
+          return (
+            <div key={`${d.machine}|${d.status}|${d.code ?? ''}`} className={`usage-diag-row ${severity}`} data-machine={d.machine}>
+              <AlertTriangle />
+              <div className="usage-diag-body">
+                <div className="usage-diag-head">
+                  <b className="ellipsis">{labelOf(d.machine)}</b>
+                  <span className={`tag usage-diag-code ${severity}`}>{d.code ?? d.status}</span>
+                </div>
+                <div className="usage-diag-reason muted">{issueReason(d)}</div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 
@@ -499,15 +554,20 @@ function AccountCard({
   const headlineLevel = headlineUsed !== undefined ? levelPct(headlineUsed) : 'none';
   const balanceAvail = headlineUsed === undefined ? estimateAccountValue(a, now, { cost }).availableUsd : undefined;
   const accountLabel = a.email || (a.home ? `${providerName(a.provider)} (${a.home})` : providerName(a.provider));
+  const staleReason = accountStaleReason(a, now);
+  const effectiveStatus: UsageAccount['status'] = a.status === 'ok' && staleReason ? 'stale' : a.status;
   const updatedText = a.fetchedAt
-    ? a.status !== 'ok'
+    ? effectiveStatus !== 'ok'
       ? a.asOf && a.asOf !== a.fetchedAt
         ? `${t('usage.updated', { ago: duration(now - a.fetchedAt) })} · ${t('usage.asOf', { ago: duration(now - a.asOf) })}`
         : t('usage.asOf', { ago: duration(now - a.fetchedAt) })
       : t('usage.updated', { ago: duration(now - a.fetchedAt) })
     : '';
   return (
-    <section className={`usage-card${collapsible ? ' collapsible' : ''}${collapsed ? ' collapsed' : ''}`} data-account={a.key}>
+    <section
+      className={`usage-card${collapsible ? ' collapsible' : ''}${collapsed ? ' collapsed' : ''}${effectiveStatus === 'stale' ? ' is-stale' : ''}`}
+      data-account={a.key}
+    >
       {collapsible ? (
         <header className="usage-card-head collapsible">
           <button
@@ -523,8 +583,10 @@ function AccountCard({
               <div className="usage-card-line">
                 <b className="usage-account-name ellipsis">{accountLabel}</b>
                 {a.plan && <span className="usage-plan muted">{a.plan}</span>}
-                {a.status !== 'ok' && (
-                  <span className={`tag usage-status ${a.status}`}>{t(`usage.status.${a.status}` as 'usage.status.stale')}</span>
+                {effectiveStatus !== 'ok' && (
+                  <span className={`tag usage-status ${effectiveStatus}`}>
+                    {t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}
+                  </span>
                 )}
                 <span className="spacer" />
                 {headlineShown !== undefined ? (
@@ -549,6 +611,11 @@ function AccountCard({
           <div className="usage-card-title">
             <div className="usage-card-line">
               <b className="usage-provider-name">{providerName(a.provider)}</b>
+              {effectiveStatus !== 'ok' && (
+                <span className={`tag usage-status ${effectiveStatus}`}>
+                  {t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}
+                </span>
+              )}
               <span className="spacer" />
               {a.email && <span className="usage-email ellipsis">{a.email}</span>}
             </div>
@@ -562,7 +629,7 @@ function AccountCard({
       )}
       {!collapsed && (
         <>
-          {(bad || a.status !== 'ok') && (
+          {(bad || effectiveStatus !== 'ok') && (
             <div className="usage-notes">
               {bad && (
                 <a
@@ -576,15 +643,15 @@ function AccountCard({
                   {incident.description || t('usage.incident')}
                 </a>
               )}
-              {a.status !== 'ok' && allDisabled && (
+              {effectiveStatus !== 'ok' && allDisabled && (
                 <p className="usage-footnote muted usage-disabled-note">
                   {t('usage.account.disabledHosts', { machines: a.machines.map(labelOf).join(', ') })}
                 </p>
               )}
-              {a.status !== 'ok' && !allDisabled && (
-                <div className={`callout ${a.status === 'stale' ? 'warning' : 'error'} usage-hint`}>
+              {effectiveStatus !== 'ok' && !allDisabled && (
+                <div className={`callout ${effectiveStatus === 'stale' ? 'warning' : 'error'} usage-hint`}>
                   <span>
-                    <b>{t(`usage.status.${a.status}` as 'usage.status.stale')}</b> · {hint(a)}
+                    <b>{t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}</b> · {hint(a, staleReason)}
                   </span>
                 </div>
               )}
@@ -639,31 +706,46 @@ export function groupWindows(windows: UsageWindow[]): { label?: string; windows:
 
 const windowLabel = cycleWindowLabel;
 
+/** Human-readable reason for a machine/provider issue or probe diagnostic. */
+function issueReason(i: { status: string; code?: string }): string {
+  if (i.code === 'not_running') return t('usage.issue.antigravityClosed');
+  if (i.code === 'no_ports') return t('usage.issue.noPorts');
+  if (i.code === 'no_answer') return t('usage.issue.noAnswer');
+  if (i.code === 'auth_failed') return t('usage.issue.authFailed');
+  if (i.code === 'http_error') return t('usage.issue.httpError');
+  if (i.code === 'agy_failed') return t('usage.issue.agyFailed');
+  if (i.code === 'offline' || i.status === 'offline') return t('usage.issue.offline');
+  if (i.status === 'stale') return t('usage.issue.expired');
+  if (i.status === 'unauth') return t('usage.issue.unauth');
+  return i.code ? t('usage.issue.errorCode', { code: i.code }) : t('usage.issue.error');
+}
+
 /** The machines that could not read an account, by why. */
 function issueGroups(issues: NonNullable<UsageAccount['issues']>): [string, string[]][] {
   const by = new Map<string, string[]>();
   for (const i of issues) {
-    const reason =
-      i.status === 'stale'
-        ? t('usage.issue.expired')
-        : i.status === 'unauth'
-          ? t('usage.issue.unauth')
-          : i.code === 'not_running'
-            ? t('usage.issue.antigravityClosed')
-            : t('usage.issue.error');
+    const reason = issueReason(i);
     by.set(reason, [...(by.get(reason) ?? []), i.machine]);
   }
   return [...by.entries()];
 }
 
 /** What to do about an account that is not ok. */
-function hint(a: UsageAccount): string {
+function hint(a: UsageAccount, staleReason?: StaleReason): string {
   if (a.code === 'token_expired' && a.provider === 'kimi') return t('usage.hint.kimiExpired');
   if (a.code === 'lock_busy') return t('usage.hint.kimiBusy');
   if (a.code === 'token_expired') return t('usage.hint.expired', { cli: providerName(a.provider) });
   if (a.code === 'from_log') return t('usage.hint.fromLog');
+  if (a.code === 'no_ports') return t('usage.hint.noPorts');
+  if (a.code === 'no_answer') return t('usage.hint.noAnswer');
+  if (a.code === 'auth_failed') return t('usage.hint.authFailed');
+  if (a.code === 'http_error') return t('usage.hint.httpError');
+  if (a.code === 'agy_failed') return t('usage.hint.agyFailed');
   if (a.status === 'unauth') return t('usage.hint.unauth', { cli: providerName(a.provider) });
   if (a.code === 'rate_limited') return t('usage.hint.rateLimited');
+  if (staleReason === 'past_reset') return t('usage.hint.stalePastReset');
+  if (staleReason === 'unreachable') return t('usage.hint.staleUnreachable');
+  if (staleReason === 'outdated') return t('usage.hint.staleOutdated');
   return t('usage.hint.error', { code: a.code ?? a.status });
 }
 

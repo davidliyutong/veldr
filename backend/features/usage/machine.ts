@@ -139,6 +139,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
       procRoot: o.procRoot ?? '/proc',
       memo,
       signal,
+      log: env.logger,
     });
 
     return {

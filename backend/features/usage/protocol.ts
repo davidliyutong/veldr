@@ -106,6 +106,7 @@ export const limitsParams = z.object({
   skipLocal: list,
   kimiRefresh: z.boolean().optional(),
   antigravityCli: z.boolean().optional(),
+  watching: z.boolean().optional(),
   force: z.boolean().optional(),
 });
 export type LimitsParams = z.input<typeof limitsParams>;

@@ -28,6 +28,7 @@ import {
   useUsage,
 } from '../plugins/usage/state';
 import {
+  accountStaleReason,
   accountUsedPct,
   costOf,
   daily,
@@ -37,11 +38,13 @@ import {
   estimateAccountValue,
   estimatePlanUsd,
   estimatePlanWeight,
+  isAccountStale,
   isMergedAccount,
   mergeProviderAccounts,
   pickAccountWindows,
   previewAccounts,
   primaryWindowsOf,
+  providerMachineDiagnostics,
   rank,
   rankTokens,
   sortAccounts,
@@ -2103,5 +2106,89 @@ describe('usage panel and status item', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
     const head = host.querySelector<HTMLElement>('.usage-card[data-account="claude:hyb"] .usage-card-head')!;
     expect(head.textContent!.match(/2m ago/g) ?? []).toHaveLength(1);
+  });
+
+  it('surfaces stale indicators and per-machine probe diagnostics in the overview and provider view', async () => {
+    // Pure model checks: past_reset vs fresh fetchedAt, server staleReason, providerMachineDiagnostics.
+    const pastUnrefreshed = account('antigravity:p1', [40], {
+      fetchedAt: now - 7200,
+      windows: [{ kind: 'session', usedPct: 40, resetsAt: now - 60, windowSec: 18000 }],
+    });
+    expect(accountStaleReason(pastUnrefreshed, now)).toBe('past_reset');
+    expect(isAccountStale(pastUnrefreshed, now)).toBe(true);
+
+    // If a fresh poll happened after resetsAt, do not falsely mark past_reset.
+    const freshAfterReset = account('antigravity:p2', [40], {
+      fetchedAt: now,
+      windows: [{ kind: 'session', usedPct: 40, resetsAt: now - 60, windowSec: 18000 }],
+    });
+    expect(accountStaleReason(freshAfterReset, now)).toBeUndefined();
+    expect(isAccountStale(freshAfterReset, now)).toBe(false);
+
+    // UI test: stale badge + callout on overview row and provider card + per-machine diagnostics card.
+    const agOk = account('antigravity:a1', [30], {
+      email: 'ag@example.com',
+      machines: ['local'],
+      status: 'stale',
+      stale: true,
+      staleReason: 'past_reset',
+      fetchedAt: now - 7200,
+      windows: [{ kind: 'session', usedPct: 30, resetsAt: now - 120, windowSec: 18000 }],
+    });
+    const snap: UsageSnapshot = {
+      ...snapshot([agOk]),
+      machines: {
+        local: { status: 'ok', at: now, providers: { antigravity: { status: 'ok', source: 'ls' } } },
+        box: { status: 'ok', at: now, providers: { antigravity: { status: 'missing', code: 'not_running' } } },
+        gpu: { status: 'ok', at: now, providers: { antigravity: { status: 'error', code: 'no_answer' } } },
+        off: { status: 'disabled', at: now },
+      },
+    };
+    const diags = providerMachineDiagnostics(snap, 'antigravity', [agOk]);
+    expect(diags).toEqual([
+      { machine: 'box', status: 'missing', code: 'not_running' },
+      { machine: 'gpu', status: 'error', code: 'no_answer' },
+    ]);
+
+    useUsage.setState({ snapshot: snap, cost: undefined });
+    await act(async () => setView({ tab: 'overview', remaining: false }));
+    await act(async () => root.render(createElement(UsagePanel)));
+
+    // Overview row displays Stale badge.
+    const row = host.querySelector<HTMLElement>('.usage-row[data-account="antigravity:a1"]')!;
+    expect(row.querySelector('.usage-status.stale')?.textContent).toBe(t('usage.status.stale'));
+
+    // Provider detail shows stale badge, is-stale class, stale past-reset hint, and Machine diagnostics.
+    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]')!.click());
+    const card = host.querySelector<HTMLElement>('.usage-card[data-account="antigravity:a1"]')!;
+    expect(card.classList.contains('is-stale')).toBe(true);
+    expect(card.querySelector('.usage-status.stale')?.textContent).toBe(t('usage.status.stale'));
+    expect(card.querySelector('.usage-hint')?.textContent).toContain(t('usage.hint.stalePastReset'));
+
+    const diagBox = host.querySelector<HTMLElement>('.usage-diagnostics')!;
+    expect(diagBox).not.toBeNull();
+    expect(diagBox.textContent).toContain('box');
+    expect(diagBox.textContent).toContain('not_running');
+    expect(diagBox.textContent).toContain('gpu');
+    expect(diagBox.textContent).toContain('no_answer');
+    expect(diagBox.textContent).toContain(t('usage.issue.noAnswer'));
+    expect(diagBox.textContent).not.toContain('off');
+
+    // A provider with 0 accounts but an active error probe (e.g. no_ports) still gets a tile so the diagnostic is reachable.
+    const errOnlySnap: UsageSnapshot = {
+      ...snapshot([]),
+      machines: {
+        local: { status: 'ok', at: now, providers: { antigravity: { status: 'error', code: 'no_ports' } } },
+      },
+    };
+    await act(async () => {
+      useUsage.setState({ snapshot: errOnlySnap, cost: undefined });
+      setView({ tab: 'overview' });
+    });
+    const agTile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]');
+    expect(agTile).not.toBeNull();
+    await act(async () => agTile!.click());
+    expect(host.querySelector('.usage-diagnostics')?.textContent).toContain('no_ports');
+    expect(host.querySelector('.usage-diagnostics')?.textContent).toContain(t('usage.issue.noPorts'));
   });
 });

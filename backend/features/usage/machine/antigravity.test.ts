@@ -6,11 +6,14 @@
 // its log, its process group killed.
 import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { extended } from '#shared/testdata/extended.ts';
-import { mkdirSync, readFileSync, renameSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { pace } from '../history.ts';
 import { FakeAPI, TEST_NOW, removeHomes, script, tempHome, testEnv, testNowSec, write } from '../testdata/machine.ts';
 import { hashId, type Account, type UsageEnv } from './env.ts';
-import { LS_MEMO_MS, parseAgy, parsePS, procPorts } from './antigravity.ts';
+import { LS_MEMO_MS, inferAntigravityWindowSec, parseAgy, parseLsof, parsePS, procPorts } from './antigravity.ts';
+import { localPost } from './http.ts';
 import { limits } from './limits.ts';
 import { run } from './run.ts';
 
@@ -64,7 +67,7 @@ describe('the language server', () => {
     const e = testEnv(home, { platform: 'darwin', uid: 501 });
     e.programs.ps = script(
       join(home, 'bin/ps'),
-      `[ "$*" = "-ax -o uid=,pid=,command=" ] || exit 9
+      `[ "$*" = "-axww -o uid=,pid=,command=" ] || exit 9
 cat <<'EOF'
   501    12 /usr/bin/zsh
   502   300 /Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm --csrf_token other-user
@@ -86,9 +89,18 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
       asOf: testNowSec,
     });
     expect(a.windows).toEqual([
-      { kind: 'model', label: 'Gemini 3 Pro', usedPct: 75, resetsAt: Date.UTC(2026, 10, 16, 17) / 1000 },
-      { kind: 'model', label: 'Claude Sonnet', usedPct: 100, resetsAt: Date.UTC(2026, 10, 16, 18) / 1000 },
+      { kind: 'model', label: 'Gemini 3 Pro', usedPct: 75, resetsAt: Date.UTC(2026, 10, 16, 17) / 1000, windowSec: 5 * 3600 },
+      { kind: 'model', label: 'Claude Sonnet', usedPct: 100, resetsAt: Date.UTC(2026, 10, 16, 18) / 1000, windowSec: 7 * 86400 },
     ]);
+    // Inferred windowSec enables pace() on LS windows.
+    const w0 = a.windows![0]!;
+    expect(
+      pace(
+        { kind: w0.kind, label: w0.label, usedPct: w0.usedPct, resetsAt: w0.resetsAt, windowSec: w0.windowSec },
+        undefined,
+        testNowSec + 3600,
+      )?.expectedPct,
+    ).toBeCloseTo(20, 5);
   });
 
   extended('remembered while it answers; found again after it restarted elsewhere', async () => {
@@ -127,13 +139,16 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
     expect(parsePS(out, 1000)).toEqual([{ pid: 30, csrf: 'mine' }]);
   });
 
-  test('/proc: the loopback ports the process listens on', async () => {
+  test('/proc: the loopback ports (IPv4 and IPv6) the process listens on, rejecting non-loopback', async () => {
     const root = join(tempHome(), 'proc');
     const fd = join(root, '77/fd');
     mkdirSync(fd, { recursive: true });
     symlinkSync('socket:[1111]', join(fd, '3'));
     symlinkSync('socket:[2222]', join(fd, '4'));
     symlinkSync('/dev/null', join(fd, '5'));
+    symlinkSync('socket:[4444]', join(fd, '6'));
+    symlinkSync('socket:[5555]', join(fd, '7'));
+    symlinkSync('socket:[6666]', join(fd, '8'));
     write(
       join(root, 'net/tcp'),
       `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
@@ -142,7 +157,124 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
    2: 0200000A:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 2222 1 0000000000000000 100 0 0 10 0
 `,
     );
-    expect(await procPorts(root, 77)).toEqual([0xa1b2]);
+    write(
+      join(root, 'net/tcp6'),
+      `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:B2C3 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4444 1 0000000000000000 100 0 0 10 0
+   1: 20010DB8000000000000000001000000:C3D4 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 5555 1 0000000000000000 100 0 0 10 0
+   2: 0000000000000000FFFF00000100007F:D4E5 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 6666 1 0000000000000000 100 0 0 10 0
+`,
+    );
+    expect(await procPorts(root, 77)).toEqual([
+      { host: '127.0.0.1', port: 0xa1b2 },
+      { host: '::1', port: 0xb2c3 },
+      { host: '127.0.0.1', port: 0xd4e5 },
+    ]);
+    expect(parseLsof('n127.0.0.1:4100\nn[::1]:4200\nn10.0.0.2:4300\nn[2001:db8::1]:4400\nn*:4500\n')).toEqual([
+      { host: '127.0.0.1', port: 4100 },
+      { host: '::1', port: 4200 },
+      { host: '127.0.0.1', port: 4500 },
+      { host: '::1', port: 4500 },
+    ]);
+    // Security invariant: localPost refuses non-loopback hosts.
+    await expect(localPost(80, 'http', '/x', {}, '{}', 1000, undefined, '10.0.0.1' as never)).rejects.toMatchObject({ code: 'network' });
+  });
+
+  test('reaches an IPv6-only [::1] loopback language server', async () => {
+    const server = Bun.serve({
+      hostname: '::1',
+      port: 0,
+      fetch: (req) =>
+        req.headers.get('X-Codeium-Csrf-Token') === 'tok-v6'
+          ? new Response(
+              JSON.stringify({
+                userStatus: {
+                  email: '  V6@Example.com ',
+                  cascadeModelConfigData: {
+                    clientModelConfigs: [{ label: 'Gemini 3 Pro', quotaInfo: { remainingFraction: 0.7 } }],
+                  },
+                },
+              }),
+              { headers: { 'Content-Type': 'application/json' } },
+            )
+          : new Response(null, { status: 403 }),
+    });
+    try {
+      const home = tempHome();
+      const e = testEnv(home, { platform: 'darwin', uid: 501 });
+      e.programs.ps = script(join(home, 'bin/ps'), `printf '  501   345 /x/language_server_macos_arm --csrf_token tok-v6 antigravity\\n'`);
+      e.programs.lsof = script(join(home, 'bin/lsof'), `printf 'p345\\nf20\\nn[::1]:${server.port}\\n'`);
+      const a = await one(e);
+      expect(a).toMatchObject({
+        status: 'ok',
+        source: 'ls',
+        email: 'V6@Example.com',
+        id: hashId('v6@example.com'),
+      });
+      expect(a.windows?.[0]?.usedPct).toBe(30);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('probes multiple LS ports concurrently without blocking on hanging non-RPC ports, and distinguishes failure diagnostics', async () => {
+    // A silent TCP listener that accepts connections and never responds (simulates an LSP/non-RPC port).
+    const silent = createServer(() => {});
+    await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r));
+    const silentPort = (silent.address() as AddressInfo).port;
+    try {
+      const ls = languageServer(
+        'tok-fast',
+        `{"userStatus":{"email":"fast@example.com","cascadeModelConfigData":{"clientModelConfigs":[{"label":"Gemini","quotaInfo":{"remainingFraction":0.5}}]}}}`,
+      );
+      const home = tempHome();
+      const e = testEnv(home, { platform: 'darwin', uid: 501 });
+      e.programs.ps = script(
+        join(home, 'bin/ps'),
+        `printf '  501   345 /x/language_server_macos_arm --csrf_token tok-fast antigravity\\n'`,
+      );
+      // Put the silent hanging port BEFORE the real LS port.
+      e.programs.lsof = script(join(home, 'bin/lsof'), `printf 'n127.0.0.1:${silentPort}\\nn127.0.0.1:${ls.port}\\n'`);
+      const t0 = Date.now();
+      const a = await one(e);
+      expect(a).toMatchObject({ status: 'ok', email: 'fast@example.com' });
+      // Concurrent probing completes right away instead of waiting 2 * 5s for the hanging port.
+      expect(Date.now() - t0).toBeLessThan(3000);
+
+      // auth_failed (403 on wrong CSRF token) vs http_error (500) vs no_ports (0 ports).
+      const ls403 = languageServer('other-csrf', '{}');
+      const e403 = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
+      e403.programs.ps = script(join(e403.home, 'bin/ps'), `printf '  501   345 /x/language_server --csrf_token wrong antigravity\\n'`);
+      e403.programs.lsof = script(join(e403.home, 'bin/lsof'), `printf 'n127.0.0.1:${ls403.port}\\n'`);
+      expect(await one(e403)).toMatchObject({ status: 'error', code: 'auth_failed' });
+
+      const ls500 = new FakeAPI();
+      apis.push(ls500);
+      ls500.status('/exa.language_server_pb.LanguageServerService/GetUserStatus', 500);
+      const e500 = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
+      e500.programs.ps = script(join(e500.home, 'bin/ps'), `printf '  501   345 /x/language_server --csrf_token tok antigravity\\n'`);
+      e500.programs.lsof = script(join(e500.home, 'bin/lsof'), `printf 'n127.0.0.1:${ls500.port}\\n'`);
+      expect(await one(e500)).toMatchObject({ status: 'error', code: 'http_error' });
+
+      const eNoPorts = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
+      eNoPorts.programs.ps = script(
+        join(eNoPorts.home, 'bin/ps'),
+        `printf '  501   345 /x/language_server --csrf_token tok antigravity\\n'`,
+      );
+      eNoPorts.programs.lsof = script(join(eNoPorts.home, 'bin/lsof'), `exit 1`);
+      expect(await one(eNoPorts)).toMatchObject({ status: 'error', code: 'no_ports' });
+
+      // Port closed / refused -> no_answer.
+      const dead = new FakeAPI();
+      const deadPort = dead.port;
+      dead.stop();
+      const eDead = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
+      eDead.programs.ps = script(join(eDead.home, 'bin/ps'), `printf '  501   345 /x/language_server --csrf_token tok antigravity\\n'`);
+      eDead.programs.lsof = script(join(eDead.home, 'bin/lsof'), `printf 'n127.0.0.1:${deadPort}\\n'`);
+      expect(await one(eDead)).toMatchObject({ status: 'error', code: 'no_answer' });
+    } finally {
+      silent.close();
+    }
   });
 
   test('discovers all user-owned language servers and deduplicates by account id', async () => {
@@ -201,7 +333,11 @@ esac`,
     write(state, `tok-1 ${ls1.port}`);
     expect((await one(e)).email).toBe('first@example.com');
     expect(count(`${runs}.ps`)).toBe(1);
-    // Unchanged auth state reuses memoized LS endpoint.
+    // Unchanged auth state reuses memoized LS endpoint, even when cli.log grows.
+    write(join(home, '.gemini/antigravity-cli/cli.log'), 'noisy message 1\n');
+    expect((await one(e)).email).toBe('first@example.com');
+    expect(count(`${runs}.ps`)).toBe(1);
+    write(join(home, '.gemini/antigravity-cli/cli.log'), 'noisy message 1\nnoisy message 2\n');
     expect((await one(e)).email).toBe('first@example.com');
     expect(count(`${runs}.ps`)).toBe(1);
     // Auth state file changes while ls1 is still alive: immediately re-discovers ls2.
@@ -284,12 +420,20 @@ describe('agy', () => {
     expect(h.runs()).toBe(0);
   });
 
-  test('never beside a language server that runs but does not answer', async () => {
+  test('never beside a language server that runs but has no ports or does not answer', async () => {
     const h = agyHome(agyOut);
     h.e.programs.ps = script(
       join(h.home, 'bin/ps'),
       `printf '  %s   345 /x/language_server_macos_arm --csrf_token tok antigravity\\n' ${h.e.uid}`,
     );
+    expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_ports' });
+    expect(h.runs()).toBe(0);
+    // Also when a port is discovered but refuses connections -> no_answer, still never runs agy.
+    const dead = new FakeAPI();
+    const deadPort = dead.port;
+    dead.stop();
+    h.e.platform = 'darwin';
+    h.e.programs.lsof = script(join(h.home, 'bin/lsof'), `printf 'n127.0.0.1:${deadPort}\\n'`);
     expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_answer' });
     expect(h.runs()).toBe(0);
   });
@@ -310,12 +454,47 @@ describe('agy', () => {
     );
     const a = await one(h.e, cli);
     expect(a).toMatchObject({ status: 'ok', source: 'cli', email: 'ag@example.com', id: hashId('ag@example.com') });
-    expect(a.windows).toEqual([{ kind: 'model', label: 'Gemini 3 Flash', usedPct: 10, resetsAt: Date.UTC(2026, 10, 16, 17) / 1000 }]);
+    expect(a.windows).toEqual([
+      { kind: 'model', label: 'Gemini 3 Flash', usedPct: 10, resetsAt: Date.UTC(2026, 10, 16, 17) / 1000, windowSec: 5 * 3600 },
+    ]);
     const env = readFileSync(join(h.home, 'env'), 'utf8');
     expect(env).toContain('AGY_CLI_DISABLE_AUTO_UPDATE=true');
     expect(env).toContain('NO_COLOR=1');
     // Nothing runs and there is no agy: missing.
     expect(await one(testEnv(tempHome()), cli)).toMatchObject({ status: 'missing', code: 'not_running' });
+  });
+
+  test('watched polls run agy throttled by agyEveryMs while unattended polls never spawn agy', async () => {
+    const h = agyHome(agyOut);
+    const watched = { antigravityCli: true, watching: true };
+    // Unattended poll (no watching, no force): never spawns agy.
+    expect(await one(h.e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(h.runs()).toBe(0);
+    // Watched poll with antigravityCli off: never spawns agy.
+    expect(await one(h.e, { watching: true })).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(h.runs()).toBe(0);
+    // First watched poll with antigravityCli on: runs agy and caches answer.
+    const first = await one(h.e, watched);
+    expect(first).toMatchObject({ status: 'ok', source: 'cli', asOf: testNowSec });
+    expect(h.runs()).toBe(1);
+    // Subsequent watched poll within agyEveryMs reuses cached answer without spawning agy.
+    h.at(TEST_NOW + h.e.t.agyEveryMs - 1000);
+    expect((await one(h.e, watched)).asOf).toBe(testNowSec);
+    expect(h.runs()).toBe(1);
+    // After agyEveryMs elapses, next watched poll refreshes via agy.
+    h.at(TEST_NOW + h.e.t.agyEveryMs);
+    expect((await one(h.e, watched)).asOf).toBe((TEST_NOW + h.e.t.agyEveryMs) / 1000);
+    expect(h.runs()).toBe(2);
+    // Failure backs off for agyBackoffMs even on watched polls, then retries once backoff ends.
+    const f = agyHome(null);
+    expect(await one(f.e, watched)).toMatchObject({ status: 'error', code: 'agy_failed' });
+    expect(f.runs()).toBe(1);
+    f.at(TEST_NOW + f.e.t.agyEveryMs);
+    expect(await one(f.e, watched)).toMatchObject({ status: 'error', code: 'agy_failed' });
+    expect(f.runs()).toBe(1);
+    f.at(TEST_NOW + f.e.t.agyBackoffMs);
+    expect(await one(f.e, watched)).toMatchObject({ status: 'error', code: 'agy_failed' });
+    expect(f.runs()).toBe(2);
   });
 
   test('a manual refresh runs it; the polls within agyEveryMs get its answer, later ones none', async () => {
@@ -368,23 +547,33 @@ describe('agy', () => {
     expect(c.runs()).toBe(0);
   });
 
-  test('agy 1.5’s groups of buckets', () => {
+  test('agy 1.5’s groups of buckets and window normalization', () => {
     const out =
-      '{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\\tWeekly Limit Remaining\\t85%\\n","command":{"name":"usage","data":{"plan":"Google AI Pro","groups":[' +
+      '{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\\tWeekly Limit Remaining\\t85%\\n","command":{"name":"usage","data":{"email":" AG@Example.com ","plan":"Google AI Pro","groups":[' +
       '{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.85,"reset_time":"2026-11-21T06:22:44Z"},' +
       '{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.65,"reset_time":"2026-11-15T19:55:53Z"}]},' +
       '{"name":"Gemini 4 Argon","buckets":[{"id":"argon-weekly","name":"Gemini 4 Argon Weekly Limit","window":"monthly-ish","remaining_fraction":1,"reset_time":"2026-11-22T19:48:33Z"}]}]}}}';
     const a: Account = { provider: 'antigravity', status: '' };
     expect(parseAgy(a, out + '\ntrailing text')).toBe(true);
     expect(a.plan).toBe('Google AI Pro');
+    expect([a.email, a.id]).toEqual(['AG@Example.com', hashId('ag@example.com')]);
     expect(a.windows).toEqual([
       { kind: 'weekly', label: 'Gemini Models', usedPct: 15, resetsAt: 1795242164, windowSec: 7 * 86400 },
       { kind: 'session', label: 'Gemini Models', usedPct: 35, resetsAt: Date.UTC(2026, 10, 15, 19, 55, 53) / 1000, windowSec: 5 * 3600 },
-      { kind: 'model', label: 'Gemini 4 Argon Weekly Limit', usedPct: 0, resetsAt: Date.UTC(2026, 10, 22, 19, 48, 33) / 1000 },
+      {
+        kind: 'model',
+        label: 'Gemini 4 Argon Weekly Limit',
+        usedPct: 0,
+        resetsAt: Date.UTC(2026, 10, 22, 19, 48, 33) / 1000,
+        windowSec: 7 * 86400,
+      },
     ]);
+    expect(inferAntigravityWindowSec('Five Hour Limit', 0, 0)).toBe(5 * 3600);
+    expect(inferAntigravityWindowSec('Gemini 3 Pro', testNowSec + 4 * 3600, testNowSec)).toBe(5 * 3600);
+    expect(inferAntigravityWindowSec('Gemini 3 Pro', testNowSec + 3 * 86400, testNowSec)).toBe(7 * 86400);
   });
 
-  test('a changed sign-in drops its answer until the next manual refresh', async () => {
+  test('cli.log growth does not churn cache; real auth state change invalidates it', async () => {
     const h = agyHome(agyOut);
     const log = join(h.home, '.gemini/antigravity-cli/cli.log');
     write(log, 'OAuth: authenticated successfully as first@example.com\n');
@@ -392,9 +581,14 @@ describe('agy', () => {
     h.at(TEST_NOW + 10_000);
     expect((await one(h.e, poll)).email).toBe('first@example.com');
     expect(h.runs()).toBe(1);
-    // Within agyEveryMs, a changed cli.log drops the remembered answer at once.
+    // Appending to cli.log does NOT invalidate the agy cache.
     h.at(TEST_NOW + 20_000);
-    write(log, 'OAuth: authenticated successfully as second@example.com\nsecond-switch\n');
+    write(log, 'OAuth: authenticated successfully as first@example.com\nextra CLI log line\n');
+    expect((await one(h.e, poll)).email).toBe('first@example.com');
+    expect(h.runs()).toBe(1);
+    // Changing an actual auth/state file invalidates the cache at once.
+    write(log, 'OAuth: authenticated successfully as second@example.com\n');
+    write(join(h.home, '.gemini/antigravity-cli/jetski_state.pbtxt'), 'installation_uuid: "switched"\n');
     expect(await one(h.e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
     expect(h.runs()).toBe(1);
     expect((await one(h.e, cli)).email).toBe('second@example.com');
@@ -451,13 +645,8 @@ echo '${agyOut}'`,
     now += 60_000;
     expect((await one(e, poll)).email).toBe('rotate@example.com');
     expect(count(runs)).toBe(1);
-    // An external account switch after the run drops the answer at once.
-    write(
-      join(agyDir, 'log/cli-switched.log'),
-      'I1128 22:06:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as switched@example.com\n',
-    );
-    symlinkSync('log/cli-switched.log', join(agyDir, 'cli.log.tmp'));
-    renameSync(join(agyDir, 'cli.log.tmp'), join(agyDir, 'cli.log'));
+    // An external account switch updating jetski_state.pbtxt drops the answer at once.
+    write(join(agyDir, 'jetski_state.pbtxt'), 'installation_uuid: "switched-account"\n');
     now += 10_000;
     expect(await one(e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
     expect(count(runs)).toBe(1);

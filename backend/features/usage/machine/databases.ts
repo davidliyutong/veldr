@@ -59,6 +59,9 @@ export interface DBRead {
   /** The worker the read runs in; without one, a worker of the read's
    * own, ended after it. */
   worker?: SQLiteWorker;
+  /** Optional non-fatal diagnostic sink (e.g. schema drift); never carries
+   * file paths or credentials. */
+  warn?: (msg: string) => void;
 }
 
 /** A message's record bound: a prompt with what it attached can be
@@ -788,7 +791,7 @@ export function readAntigravitySession(
   since: number,
   fallbackTs: number,
   o: DBRead,
-): Promise<{ records: Rec[]; model: string; contextUsed: number }> {
+): Promise<{ records: Rec[]; model: string; contextUsed: number; schemaDrift?: boolean }> {
   const limits = o.limits ?? DB_LIMITS;
   const conv = p.replace(/^.*\//, '').replace(/\.db$/, '');
   return readDB(p, o, async (r) => {
@@ -800,21 +803,32 @@ export function readAntigravitySession(
     const want = (s: number) => {
       if (need.size < AG_MAX_STEPS) need.add(s);
     };
+    let genRows = 0;
+    let parsedRows = 0;
     await r.rows(
       `SELECT rowid AS rid, ${genCols.includes('idx') ? 'idx' : 'NULL'} AS idx, CASE WHEN ${r.len}(data) <= ? THEN data END AS data FROM gen_metadata`,
       [AG_MAX_GEN],
       (row) => {
         const b = bytesOf(row.data);
         if (!b.length) return;
+        genRows++;
         const g = parseGen(b);
-        if (!g || g.input + g.cached + g.output === 0) return;
+        if (!g) return;
+        parsedRows++;
+        if (g.input + g.cached + g.output === 0) return;
         if (gens.length >= limits.antigravityRecords) throw new DBError('too_large');
         for (const s of g.steps) want(s);
         if (g.lastStep !== undefined) want(g.lastStep);
         gens.push({ idx: row.idx === null ? int(row.rid) : int(row.idx), g });
       },
     );
-    if (!gens.length) return { records: [], model: '', contextUsed: 0 };
+    if (!gens.length) {
+      if (genRows > 0 && parsedRows === 0) {
+        o.warn?.(`usage: antigravity gen_metadata has ${genRows} row(s) but parseGen yielded 0 valid records (possible schema drift)`);
+        return { records: [], model: '', contextUsed: 0, schemaDrift: true };
+      }
+      return { records: [], model: '', contextUsed: 0 };
+    }
     let project = '';
     let convTs = 0;
     const metaCols = await r.columns('trajectory_metadata_blob');
@@ -831,19 +845,20 @@ export function readAntigravitySession(
     const stepTs = new Map<number, number>();
     const stepCols = await r.columns('steps');
     if (need.size && stepCols.includes('metadata')) {
-      const idx = stepCols.includes('idx') ? 'idx' : 'NULL';
+      const keyCol = stepCols.includes('idx') ? 'idx' : 'rowid';
       const ids = [...need];
-      // The rows the generations name, by their rowid, in batches: each is
-      // a request to the worker, between which the node goes on.
+      // gen_metadata references 0-based step indices (g.steps), whereas SQLite
+      // rowid is 1-based; query by idx whenever the steps table has an idx
+      // column and only fall back to rowid when idx does not exist.
       for (let i = 0; i < ids.length; i += AG_STEP_BATCH) {
         const batch = ids.slice(i, i + AG_STEP_BATCH);
         await r.rows(
-          `SELECT rowid AS rid, ${idx} AS idx, CASE WHEN ${r.len}(metadata) <= ? THEN metadata END AS metadata FROM steps WHERE rowid IN (${batch.map(() => '?').join(',')})`,
+          `SELECT ${keyCol} AS k, CASE WHEN ${r.len}(metadata) <= ? THEN metadata END AS metadata FROM steps WHERE ${keyCol} IN (${batch.map(() => '?').join(',')})`,
           [AG_MAX_STEP, ...batch],
           (row) => {
             const b = bytesOf(row.metadata);
             const t = b.length ? parseStepTime(b) : 0;
-            if (t > 0) stepTs.set(row.idx === null ? int(row.rid) : int(row.idx), t);
+            if (t > 0 && row.k !== null) stepTs.set(int(row.k), t);
           },
         );
       }

@@ -1088,6 +1088,7 @@ export async function readAntigravitySessionUsage(
       limits,
       uid: e.uid,
       worker: (worker ??= reader.borrowWorker(limits.requestMs)),
+      warn: e.log,
     });
     try {
       let target: { path: string; mtimeSec: number; stamp: string } | null = null;
@@ -1250,6 +1251,7 @@ export async function readOpenCodeSessionUsage(
       limits,
       uid: e.uid,
       worker: (worker ??= reader.borrowWorker(limits.requestMs)),
+      warn: e.log,
     });
     const cwds = opts.cwd ? await cwdVariants(opts.cwd) : [];
     const matcher = makeCwdMatcher(new Set(cwds));

@@ -22,6 +22,12 @@ import { keptJSON, type UsageStore } from './store.ts';
 const WATCH_FOR = 3 * 60_000;
 /** Accounts no machine reported for this long are forgotten (seconds). */
 const FORGET_AFTER = 7 * 86_400;
+/** Minimum age (seconds) after which an account without a fresh poll is
+ * considered outdated / stale in the snapshot. */
+export const STALE_AFTER = 2 * 3600;
+/** Max remote machines polled concurrently after the primary/local machine
+ * seeds skip IDs. */
+export const POLL_CONCURRENCY = 4;
 /** How often the status pages are read. */
 const STATUS_EVERY = 10 * 60_000;
 /** Maximum delay for Node/Bun `setTimeout` (signed 32-bit ms). */
@@ -47,11 +53,22 @@ export function interval(mode: string, watching: boolean, working: boolean, c: C
   return n > 0 ? n * 60_000 : 30 * 60_000;
 }
 
-/** How the last poll of a machine went: ok, error or offline. */
+/** Per-provider outcome of a machine's last limits poll. */
+export interface ProviderProbe {
+  status: string;
+  code?: string;
+  source?: string;
+}
+
+/** Why an account's cached numbers are marked stale in the snapshot. */
+export type StaleReason = 'past_reset' | 'unreachable' | 'outdated';
+
+/** How the last poll of a machine went: ok, error, offline or disabled. */
 export interface MachineView {
   status: string;
   code?: string;
   at: number;
+  providers?: Record<string, ProviderProbe>;
 }
 
 /** A provider's status page: indicator none, minor, major, critical or
@@ -138,6 +155,42 @@ function rank(a: Account): number {
   if (a.status === 'ok') return 0;
   if (hasNumbers(a)) return 1;
   return a.status === 'stale' ? 2 : a.status === 'error' ? 3 : 4;
+}
+
+/** Summarizes a machine's limits response per provider so failures on one
+ * machine remain visible even when another machine succeeded. Plain missing
+ * responses (no code: provider not installed/signed in) are omitted. */
+function summarizeProviders(accounts: readonly Account[]): Record<string, ProviderProbe> | undefined {
+  const byProvider = new Map<string, Account[]>();
+  for (const a of accounts) {
+    const list = byProvider.get(a.provider);
+    if (list) list.push(a);
+    else byProvider.set(a.provider, [a]);
+  }
+  const severity = (s: string) => (s === 'error' ? 3 : s === 'unauth' ? 2 : s === 'stale' ? 1 : 0);
+  const out: Record<string, ProviderProbe> = {};
+  for (const [provider, list] of byProvider) {
+    const ok = list.find((a) => a.status === 'ok');
+    if (ok) {
+      out[provider] = ok.source ? { status: 'ok', source: ok.source } : { status: 'ok' };
+      continue;
+    }
+    if (list.some((a) => a.status === 'skipped')) {
+      out[provider] = { status: 'ok' };
+      continue;
+    }
+    let best: Account | undefined;
+    for (const a of list) {
+      if (!best || severity(a.status) > severity(best.status)) best = a;
+    }
+    if (!best || (best.status === 'missing' && !best.code)) continue;
+    out[provider] = {
+      status: best.status,
+      ...(best.code ? { code: best.code } : {}),
+      ...(best.source ? { source: best.source } : {}),
+    };
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 const sorted = <T>(m: Map<string, T>): Record<string, T> => Object.fromEntries([...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
@@ -495,11 +548,69 @@ export class Usage {
       if (showStart) this.broadcast();
 
       const o = this.options();
-      // Only query macOS Keychain for Claude Code credentials when the user is
-      // actively watching Usage or requested a manual refresh, so unattended
-      // startup/background polls never trigger a Keychain authorization dialog.
+      // Only query macOS Keychain for Claude Code credentials or invoke agy
+      // when the user is actively watching Usage or requested a manual
+      // refresh, so unattended startup/background polls never trigger a
+      // Keychain authorization dialog or spawn agy.
       const allowClaudeKeychain = o.claudeKeychain && (watching || force);
       const claudeKeychainDeferred = o.claudeKeychain && !allowClaudeKeychain;
+      const allowAntigravityCli = o.antigravityCli && (watching || force);
+      const skipSet = new Set(skip);
+      const addSkip = (k: string) => {
+        if (skipSet.has(k)) return;
+        skipSet.add(k);
+        skip.push(k);
+      };
+
+      type MachineOutcome =
+        { kind: 'disabled'; at: number } | { kind: 'error'; code: string; at: number } | { kind: 'ok'; at: number; accounts: Account[] };
+
+      const pollOne = async (m: string): Promise<MachineOutcome> => {
+        if (this.d.disabled?.(m)) return { kind: 'disabled', at: this.sec() };
+        const params: LimitsParams = {
+          providers: o.providers,
+          codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
+          claudeKeychain: allowClaudeKeychain || undefined,
+          skip: skip.length ? [...skip] : undefined,
+          skipLocal: local.get(m),
+          kimiRefresh: o.kimiRefresh || undefined,
+          antigravityCli: allowAntigravityCli || undefined,
+          watching: watching || undefined,
+          ...(force ? { force: true } : {}),
+        };
+        let accounts: Account[];
+        try {
+          accounts = await this.d.limits(m, params, signal);
+        } catch (e) {
+          return this.d.disabled?.(m) ? { kind: 'disabled', at: this.sec() } : { kind: 'error', code: codeOf(e), at: this.sec() };
+        }
+        if (this.d.disabled?.(m)) return { kind: 'disabled', at: this.sec() };
+        for (const a of accounts) {
+          if (a.id && (a.status === 'ok' || (a.retryAfter ?? 0) > 0)) addSkip(keyOf(a, m));
+        }
+        return { kind: 'ok', at: this.sec(), accounts };
+      };
+
+      // Poll the first enabled machine (local when present) first so its
+      // account IDs populate skip, then poll remaining machines with bounded
+      // concurrency so a slow or unreachable SSH host never stalls the rest.
+      const outcomes = new Array<MachineOutcome>(ready.length);
+      const firstEnabled = ready.findIndex((m) => !this.d.disabled?.(m));
+      if (firstEnabled >= 0) outcomes[firstEnabled] = await pollOne(ready[firstEnabled]!);
+      const rest = ready.map((_, i) => i).filter((i) => i !== firstEnabled);
+      if (rest.length > 0) {
+        let next = 0;
+        const workers = Math.min(POLL_CONCURRENCY, rest.length);
+        await Promise.all(
+          Array.from({ length: workers }, async () => {
+            while (next < rest.length) {
+              const i = rest[next++]!;
+              outcomes[i] = await pollOne(ready[i]!);
+            }
+          }),
+        );
+      }
+
       const seen = new Map<string, string[]>();
       const results = new Map<string, MachineView>();
       // Providers definitively reported by each machine that answered ok:
@@ -513,39 +624,26 @@ export class Usage {
       // Machines where a provider's program is not running (not_running):
       // its accounts there keep their last numbers and say why.
       const notRunning: [string, string][] = [];
-      for (const m of ready) {
-        if (this.d.disabled?.(m)) {
-          results.set(m, { status: 'disabled', at: this.sec() });
+      // Unnamed non-ok provider failures on machines that already host a named
+      // account of that provider: attached as issues rather than spawning a
+      // duplicate empty provider:@machine card.
+      const unnamedIssues: [string, Account][] = [];
+      for (let idx = 0; idx < ready.length; idx++) {
+        const m = ready[idx]!;
+        const outcome = outcomes[idx]!;
+        if (outcome.kind === 'disabled') {
+          results.set(m, { status: 'disabled', at: outcome.at });
           continue;
         }
-        const params: LimitsParams = {
-          providers: o.providers,
-          codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
-          claudeKeychain: allowClaudeKeychain || undefined,
-          skip: skip.length ? [...skip] : undefined,
-          skipLocal: local.get(m),
-          kimiRefresh: o.kimiRefresh || undefined,
-          antigravityCli: o.antigravityCli || undefined,
-          ...(force ? { force: true } : {}),
-        };
-        let accounts: Account[];
-        try {
-          accounts = await this.d.limits(m, params, signal);
-        } catch (e) {
-          results.set(
-            m,
-            this.d.disabled?.(m) ? { status: 'disabled', at: this.sec() } : { status: 'error', code: codeOf(e), at: this.sec() },
-          );
+        if (outcome.kind === 'error') {
+          results.set(m, { status: 'error', code: outcome.code, at: outcome.at });
           continue;
         }
-        if (this.d.disabled?.(m)) {
-          results.set(m, { status: 'disabled', at: this.sec() });
-          continue;
-        }
-        results.set(m, { status: 'ok', at: this.sec() });
+        const providers = summarizeProviders(outcome.accounts);
+        results.set(m, { status: 'ok', at: outcome.at, ...(providers ? { providers } : {}) });
         const provs = new Set<string>();
         const ambiguous = new Set<string>();
-        for (const a of accounts) {
+        for (const a of outcome.accounts) {
           if (a.status === 'missing') {
             if (a.code === 'not_running') notRunning.push([m, a.provider]);
             else if (a.code !== 'keychain' && !(a.provider === 'claude' && claudeKeychainDeferred && !a.code)) provs.add(a.provider);
@@ -556,12 +654,22 @@ export class Usage {
           } else {
             provs.add(a.provider);
           }
+          if (
+            !a.id &&
+            !a.home &&
+            !hasNumbers(a) &&
+            !(a.retryAfter ?? 0) &&
+            (a.status === 'error' || a.status === 'stale' || a.status === 'unauth') &&
+            [...this.accounts.values()].some((ex) => !!ex.account.id && ex.account.provider === a.provider && ex.machines.includes(m))
+          ) {
+            unnamedIssues.push([m, a]);
+            continue;
+          }
           const k = keyOf(a, m);
           seen.set(k, [...(seen.get(k) ?? []), m]);
           if (a.id) named.push([m, a]);
           if (a.status === 'skipped') continue;
           fresh.push([m, a]);
-          if (a.id && (a.status === 'ok' || (a.retryAfter ?? 0) > 0)) skip.push(k);
         }
         for (const p of ambiguous) provs.delete(p);
         reportedProviders.set(m, provs);
@@ -590,10 +698,19 @@ export class Usage {
         this.accounts.get(k)!.issues = issues.get(k);
         read.add(k);
       }
+      const upsertIssue = (a: Kept, issue: Issue) => {
+        a.issues = [...(a.issues ?? []).filter((i) => i.machine !== issue.machine), issue];
+      };
       for (const [m, provider] of notRunning)
         for (const [k, a] of this.accounts) {
           if (read.has(k) || a.account.provider !== provider || !a.machines.includes(m)) continue;
-          a.issues = [...(a.issues ?? []).filter((i) => i.machine !== m), { machine: m, status: 'missing', code: 'not_running' }];
+          upsertIssue(a, { machine: m, status: 'missing', code: 'not_running' });
+        }
+      for (const [m, ua] of unnamedIssues)
+        for (const [k, a] of this.accounts) {
+          if (a.account.provider !== ua.provider || !a.machines.includes(m)) continue;
+          if (a.account.id && seen.get(k)?.includes(m)) continue;
+          if (!this.d.disabled?.(m)) upsertIssue(a, { machine: m, status: ua.status, code: ua.code });
         }
       // An account seen lists the machines that saw it, and keeps those it
       // was seen on that did not answer this poll (or were not asked).
@@ -603,6 +720,10 @@ export class Usage {
         for (const m of a.machines) if (results.get(m)?.status !== 'ok' && !ms.includes(m)) ms.push(m);
         a.machines = ms;
         a.seenAt = nowSec;
+        if (!read.has(k) && a.issues) {
+          const left = a.issues.filter((i) => !ms.includes(i.machine) || results.get(i.machine)?.status !== 'ok');
+          a.issues = left.length ? left : undefined;
+        }
       }
       // A machine that names an account it reported without an id before
       // replaces that account at once, also when it was told to skip it.
@@ -628,6 +749,15 @@ export class Usage {
             const left = a.issues.filter((i) => next.includes(i.machine));
             a.issues = left.length ? left : undefined;
           }
+        }
+      }
+      // Surface machine-level RPC errors on accounts hosted on those machines
+      // so a failing machine B is not masked when machine A succeeded.
+      for (const a of this.accounts.values()) {
+        for (const m of a.machines) {
+          if (this.d.disabled?.(m)) continue;
+          const res = results.get(m);
+          if (res?.status === 'error') upsertIssue(a, { machine: m, status: 'error', code: res.code });
         }
       }
       for (const [k, a] of this.accounts) if (nowSec - a.seenAt > FORGET_AFTER) this.accounts.delete(k);
@@ -681,11 +811,33 @@ export class Usage {
     };
   }
 
+  /** Computes why a kept account's numbers are stale at now (Unix seconds),
+   * or undefined when fresh. */
+  private staleReasonOf(a: Kept, now: number, staleAfter: number): StaleReason | undefined {
+    const ws = a.account.windows ?? [];
+    if (ws.some((w) => (w.resetsAt ?? 0) > 0 && w.resetsAt! <= now && (a.fetchedAt === 0 || a.fetchedAt < w.resetsAt!))) {
+      return 'past_reset';
+    }
+    if (a.account.status !== 'ok') return undefined;
+    const enabledMachines = a.machines.filter((m) => !this.d.disabled?.(m) && this.machines.get(m)?.status !== 'disabled');
+    if (this.updatedAt > 0 && enabledMachines.length > 0) {
+      const issueMachines = new Set((a.issues ?? []).map((i) => i.machine));
+      const allUnreachable = enabledMachines.every((m) => {
+        const mv = this.machines.get(m);
+        return mv?.status === 'offline' || mv?.status === 'error' || issueMachines.has(m);
+      });
+      if (allUnreachable) return 'unreachable';
+    }
+    if (a.fetchedAt > 0 && now - a.fetchedAt >= staleAfter) return 'outdated';
+    return undefined;
+  }
+
   /** The current state for the pages: the accounts of the providers on. */
   snapshot(): Snapshot {
     const on = this.options().providers;
     const now = this.sec();
     const iv = this.interval();
+    const staleAfter = Math.max(STALE_AFTER, iv > 0 ? Math.ceil((iv / 1000) * 2) : STALE_AFTER);
     let nextAt = iv > 0 && this.lastPoll > 0 ? Math.floor((this.lastPoll + iv) / 1000) : 0;
     if (this.refreshPending && this.lastPoll > 0) {
       const at = Math.floor((this.lastPoll + MIN_REFRESH_GAP) / 1000);
@@ -703,8 +855,26 @@ export class Usage {
           id: ids[i]!,
           pace: pace(w, this.history.first(a.key, ids[i]!, w, now), now),
         }));
-        return { ...keptJSON(a), windows };
+        const staleReason = this.staleReasonOf(a, now, staleAfter);
+        const base = keptJSON(a);
+        const isStale = a.account.status === 'stale' || staleReason !== undefined;
+        return {
+          ...base,
+          status: a.account.status === 'ok' && staleReason ? 'stale' : base.status,
+          ...(isStale ? { stale: true } : {}),
+          ...(staleReason ? { staleReason } : {}),
+          windows,
+        };
       });
+    const machines = new Map<string, MachineView>();
+    for (const [m, v] of this.machines) {
+      if (!v.providers) {
+        machines.set(m, v);
+        continue;
+      }
+      const filtered = Object.fromEntries(Object.entries(v.providers).filter(([p]) => on.includes(p)));
+      machines.set(m, Object.keys(filtered).length ? { ...v, providers: filtered } : { status: v.status, code: v.code, at: v.at });
+    }
     const alerts = this.alertsOn()
       ? this.recent.filter((a) => now - a.at <= ALERT_KEEP && on.includes(a.provider) && this.accounts.has(a.key))
       : [];
@@ -715,7 +885,7 @@ export class Usage {
       nextAt: nextAt || undefined,
       polling: this.polling,
       accounts,
-      machines: sorted(this.machines),
+      machines: sorted(machines),
       status: sorted(this.status),
       alerts: alerts.length ? alerts : undefined,
     };

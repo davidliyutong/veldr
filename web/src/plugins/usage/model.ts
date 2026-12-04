@@ -40,6 +40,27 @@ export interface UsageBalance {
   toppedUp?: number;
 }
 
+export type StaleReason = 'past_reset' | 'unreachable' | 'outdated';
+
+export interface ProviderProbe {
+  status: string;
+  code?: string;
+  source?: string;
+}
+
+export interface UsageMachineStatus {
+  status: string;
+  code?: string;
+  at: number;
+  providers?: Record<string, ProviderProbe>;
+}
+
+export interface MachineProbeDiagnostic {
+  machine: string;
+  status: string;
+  code?: string;
+}
+
 export interface UsageAccount {
   key: string;
   provider: string;
@@ -58,6 +79,9 @@ export interface UsageAccount {
   machines: string[];
   fetchedAt?: number;
   seenAt: number;
+  /** True when the account's cached numbers are stale / outdated. */
+  stale?: boolean;
+  staleReason?: StaleReason;
   /** Machines whose answer was not ok in the poll that last read it,
    * while its numbers come from the best answer. */
   issues?: { machine: string; status: string; code?: string }[];
@@ -92,7 +116,7 @@ export interface UsageSnapshot {
   nextAt?: number;
   polling: boolean;
   accounts: UsageAccount[];
-  machines: Record<string, { status: string; code?: string; at: number }>;
+  machines: Record<string, UsageMachineStatus>;
   status: Record<string, StatusPage>;
   /** The alerts fired in the last hour (none while usage.alerts is off). */
   alerts?: UsageAlert[];
@@ -227,6 +251,65 @@ export const PROVIDERS = ['claude', 'codex', 'grok', 'antigravity', 'kimi', 'dee
  * period before, until the next poll reads the new one. */
 export function pastReset(w: UsageWindow, now = Date.now() / 1000): boolean {
   return !!w.resetsAt && w.resetsAt <= now;
+}
+
+/** Why an account's cached data is stale at now (Unix seconds), or undefined
+ * when fresh. Checks server-provided staleReason first, then client-side
+ * past-reset detection (for windows whose reset passed after fetchedAt). */
+export function accountStaleReason(
+  a: Pick<UsageAccount, 'status' | 'stale' | 'staleReason' | 'windows' | 'fetchedAt'>,
+  now = Date.now() / 1000,
+): StaleReason | undefined {
+  if (a.staleReason) return a.staleReason;
+  if ((a.windows ?? []).some((w) => pastReset(w, now) && (!a.fetchedAt || a.fetchedAt < w.resetsAt!))) return 'past_reset';
+  if (a.stale) return 'outdated';
+  return undefined;
+}
+
+/** Whether an account's numbers are stale (explicitly stale status, server
+ * stale flag, or past reset without a fresh read). */
+export function isAccountStale(
+  a: Pick<UsageAccount, 'status' | 'stale' | 'staleReason' | 'windows' | 'fetchedAt'>,
+  now = Date.now() / 1000,
+): boolean {
+  return a.status === 'stale' || accountStaleReason(a, now) !== undefined;
+}
+
+/** Concise per-machine probe diagnostics for `provider` from snapshot.machines,
+ * skipping disabled machines and deduplicating entries already shown inside an
+ * account card's issues list. */
+export function providerMachineDiagnostics(
+  snapshot: UsageSnapshot | undefined,
+  provider: string,
+  accounts: readonly UsageAccount[] = [],
+  isDisabled: (m: string) => boolean = () => false,
+): MachineProbeDiagnostic[] {
+  if (!snapshot?.machines) return [];
+  const cardIssues = new Set<string>();
+  for (const a of accounts) {
+    if (a.provider !== provider) continue;
+    for (const i of a.issues ?? []) {
+      cardIssues.add(`${i.machine}\0${i.status}\0${i.code ?? ''}`);
+    }
+  }
+  const out: MachineProbeDiagnostic[] = [];
+  for (const [m, mv] of Object.entries(snapshot.machines).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (mv.status === 'disabled' || isDisabled(m)) continue;
+    let diag: MachineProbeDiagnostic | undefined;
+    if (mv.status === 'ok') {
+      const probe = mv.providers?.[provider];
+      if (probe && probe.status !== 'ok' && probe.status !== 'skipped') {
+        diag = { machine: m, status: probe.status, code: probe.code };
+      }
+    } else if (mv.status === 'error' || mv.status === 'offline') {
+      const code = mv.code ?? (mv.status === 'offline' ? 'offline' : undefined);
+      diag = { machine: m, status: mv.status, code };
+    }
+    if (!diag) continue;
+    if (cardIssues.has(`${diag.machine}\0${diag.status}\0${diag.code ?? ''}`)) continue;
+    out.push(diag);
+  }
+  return out;
 }
 
 const GEMINI_LABEL = /\bgemini\b/i;
@@ -1321,10 +1404,13 @@ export function mergeProviderAccounts(
     }
   }
 
-  const status = members.reduce<UsageAccount['status']>(
+  const rawStatus = members.reduce<UsageAccount['status']>(
     (best, a) => (statusPriority[a.status] < statusPriority[best] ? a.status : best),
     members[0].status,
   );
+  const allStale = members.every((a) => isAccountStale(a, now));
+  const status: UsageAccount['status'] = rawStatus === 'ok' && allStale ? 'stale' : rawStatus;
+  const staleReasons = allStale ? [...new Set(members.map((a) => accountStaleReason(a, now)).filter((r): r is StaleReason => !!r))] : [];
   const machines = [...new Set(members.flatMap((a) => a.machines ?? []))].sort();
   const fetchedAt = members.reduce((m, a) => Math.max(m, a.fetchedAt ?? 0), 0) || undefined;
   const seenAt = members.reduce((m, a) => Math.max(m, a.seenAt), 0);
@@ -1333,6 +1419,8 @@ export function mergeProviderAccounts(
     key: `${provider}:merged`,
     provider,
     status,
+    ...(allStale ? { stale: true } : {}),
+    ...(staleReasons.length === 1 ? { staleReason: staleReasons[0] } : {}),
     windows,
     machines,
     fetchedAt,
