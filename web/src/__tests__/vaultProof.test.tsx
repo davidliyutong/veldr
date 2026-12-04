@@ -19,7 +19,7 @@ import { useDialog } from '../dialog';
 import { t } from '../i18n';
 import { VaultPanel } from '../plugins/vault/VaultPanel';
 import { VaultSettingsExtra } from '../plugins/vault/SettingsExtra';
-import { RequestCard } from '../plugins/vault/Approvals';
+import { RequestCard, VaultApprovals } from '../plugins/vault/Approvals';
 import {
   endSession,
   openSession,
@@ -1199,6 +1199,31 @@ describe('vault authenticators', () => {
       expect(puts()).toHaveLength(1);
       expect(puts()[0].body.proof).toBeUndefined();
       expect(puts()[0].body.passphrase).toBeUndefined();
+    });
+  });
+
+  describe('lazy canUnlock mount discipline', () => {
+    it('does not invoke verifyUser.canUnlock when only VaultApprovals is mounted (startup status bar)', async () => {
+      const canUnlock = vi.fn(async () => true);
+      const available = vi.fn(async () => 'touchid' as const);
+      (globalThis as { desktopShell?: unknown }).desktopShell = {
+        verifyUser: {
+          available,
+          canUnlock,
+          prove: vi.fn(async () => null),
+          unlock: vi.fn(async () => null),
+          enroll: vi.fn(async () => null),
+        },
+      };
+      await act(async () => root.render(createElement(VaultApprovals)));
+      await flush();
+      expect(canUnlock).not.toHaveBeenCalled();
+      expect(available).not.toHaveBeenCalled();
+
+      // Mounting VaultPanel when locked calls canUnlock cleanly without optional-call fallback.
+      locked = true;
+      await renderPanel();
+      expect(canUnlock).toHaveBeenCalledTimes(1);
     });
   });
 });

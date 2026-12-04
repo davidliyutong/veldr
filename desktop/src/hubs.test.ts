@@ -361,6 +361,123 @@ test('DeviceKeyStore generates & persists X25519 keypair via safeStorage (0600) 
   }
 });
 
+test('DeviceKeyStore & RemoteHubManager never touch prepareKeychain or safeStorage on startup or listSnapshot', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-lazy-kc-'));
+  try {
+    const makeSpySafe = () => {
+      const base = fakeSafeStorage(true);
+      const calls = { available: 0, encrypt: 0, decrypt: 0 };
+      const safe: SafeStorage = {
+        isEncryptionAvailable: () => (calls.available++, base.isEncryptionAvailable()),
+        encryptString: (plain) => (calls.encrypt++, base.encryptString(plain)),
+        decryptString: (buf) => (calls.decrypt++, base.decryptString(buf)),
+      };
+      return { safe, calls };
+    };
+
+    // 1. No device-key.json and 0 remote hubs: start(), listSnapshot(), load(), readPublicKeyHex() touch nothing.
+    let prepareCalls = 0;
+    const spy1 = makeSpySafe();
+    const mgrEmpty = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: spy1.safe,
+      appVersion: '1.0.0-test',
+      prepareKeychain: async () => {
+        prepareCalls++;
+        return { use: true };
+      },
+    });
+    await mgrEmpty.start();
+    const emptySnap = await mgrEmpty.listSnapshot('local');
+    assert.equal(emptySnap.devicePubkey, '');
+    assert.deepEqual(emptySnap.hubs, []);
+    assert.equal(await mgrEmpty.deviceKeys.load(), null);
+    assert.equal(await mgrEmpty.deviceKeys.readPublicKeyHex(), '');
+    assert.equal(prepareCalls, 0);
+    assert.deepEqual(spy1.calls, { available: 0, encrypt: 0, decrypt: 0 });
+    mgrEmpty.dispose();
+
+    // 2. Corrupt device-key.json: load() and loadOrCreate() return null without touching keychain.
+    await writeFile(join(dir, DEVICE_KEY_FILE), '{not-json', { mode: 0o600 });
+    let corruptPrepare = 0;
+    const spyCorrupt = makeSpySafe();
+    const corruptStore = new DeviceKeyStore(dir, spyCorrupt.safe, {
+      prepare: async () => {
+        corruptPrepare++;
+        return { use: true };
+      },
+    });
+    assert.equal(await corruptStore.readPublicKeyHex(), '');
+    assert.equal(await corruptStore.load(), null);
+    assert.equal(await corruptStore.loadOrCreate(), null);
+    assert.equal(corruptPrepare, 0);
+    assert.deepEqual(spyCorrupt.calls, { available: 0, encrypt: 0, decrypt: 0 });
+    await rm(join(dir, DEVICE_KEY_FILE));
+
+    // 3. Persist a valid device-key.json, then verify fresh start() & listSnapshot() read plaintext pubkey only.
+    const seeded = await new DeviceKeyStore(dir, fakeSafeStorage(true)).loadOrCreate();
+    assert.ok(seeded);
+
+    let seededPrepare = 0;
+    const spy2 = makeSpySafe();
+    const mgrWithKey = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: spy2.safe,
+      appVersion: '1.0.0-test',
+      prepareKeychain: async () => {
+        seededPrepare++;
+        return { use: true };
+      },
+    });
+    await mgrWithKey.start();
+    const snapWithKey = await mgrWithKey.listSnapshot('local');
+    assert.equal(snapWithKey.devicePubkey, seeded.publicKeyHex);
+    assert.equal(mgrWithKey.deviceKeys.cachedPublicKeyHex(), seeded.publicKeyHex);
+    assert.equal(seededPrepare, 0);
+    assert.deepEqual(spy2.calls, { available: 0, encrypt: 0, decrypt: 0 });
+
+    // 4. With a paired hub that has notifications disabled, start() & listSnapshot() still never touch keychain.
+    const hubsStore = new HubsStore(dir);
+    await hubsStore.upsert({
+      id: 'quiet-hub',
+      name: 'Quiet Hub',
+      address: { kind: 'ssh', target: 'dev@quiet' },
+      pubkey: '33'.repeat(32),
+      notifications: false,
+    });
+    let quietPrepare = 0;
+    const spy3 = makeSpySafe();
+    const mgrQuiet = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: spy3.safe,
+      appVersion: '1.0.0-test',
+      prepareKeychain: async () => {
+        quietPrepare++;
+        return { use: true };
+      },
+    });
+    await mgrQuiet.start();
+    const quietSnap = await mgrQuiet.listSnapshot('local');
+    assert.equal(quietSnap.devicePubkey, seeded.publicKeyHex);
+    assert.equal(quietSnap.hubs.length, 1);
+    assert.equal(quietPrepare, 0);
+    assert.deepEqual(spy3.calls, { available: 0, encrypt: 0, decrypt: 0 });
+
+    // Explicit load() decrypts the private key using prepare + safeStorage on demand.
+    const loaded = await mgrQuiet.deviceKeys.load();
+    assert.ok(loaded);
+    assert.deepEqual(loaded.keyPair.privateKey, seeded.keyPair.privateKey);
+    assert.equal(quietPrepare, 1);
+    assert.equal(spy3.calls.decrypt, 1);
+    assert.equal(spy3.calls.encrypt, 0);
+
+    mgrWithKey.dispose();
+    mgrQuiet.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 2. hubs.json 0600, unknown address.kind preservation, and pubkey pinning
 // ---------------------------------------------------------------------------

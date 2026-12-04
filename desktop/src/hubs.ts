@@ -128,6 +128,7 @@ interface PersistedDeviceKey {
 export class DeviceKeyStore {
   private readonly file: string;
   private cached?: DeviceIdentity;
+  private cachedPubHex?: string;
   private prepared?: Promise<Prepared>;
 
   constructor(
@@ -151,16 +152,13 @@ export class DeviceKeyStore {
     }
   }
 
-  /** Returns the cached public key hex if already loaded, else empty string. */
+  /** Returns the cached public key hex if already loaded or read, else empty string. */
   cachedPublicKeyHex(): string {
-    return this.cached?.publicKeyHex ?? '';
+    return this.cached?.publicKeyHex ?? this.cachedPubHex ?? '';
   }
 
-  /** Loads the persisted device X25519 keypair without creating one. */
-  async load(): Promise<DeviceIdentity | null> {
-    if (this.cached) return this.cached;
-    const p = await this.ready();
-    if (!p.use || !this.safeAvailable()) return null;
+  /** Reads and validates `device-key.json` without touching `prepare()` or `safeStorage`. */
+  private async readPersisted(): Promise<{ pubHex: string; privateKey: string } | null> {
     const raw = await readSmall(this.file);
     if (raw === undefined) return null;
     let parsed: Partial<PersistedDeviceKey>;
@@ -172,9 +170,31 @@ export class DeviceKeyStore {
     if (parsed.version !== 1 || typeof parsed.publicKey !== 'string' || typeof parsed.privateKey !== 'string') return null;
     const pubHex = normalizePubkeyHex(parsed.publicKey);
     if (!pubHex) return null;
+    this.cachedPubHex = pubHex;
+    return { pubHex, privateKey: parsed.privateKey };
+  }
+
+  /** Reads only the plaintext `publicKey` hex from `device-key.json` without
+   * touching `prepare()` (keychain migration) or `safeStorage`. */
+  async readPublicKeyHex(): Promise<string> {
+    const cached = this.cachedPublicKeyHex();
+    if (cached) return cached;
+    const persisted = await this.readPersisted();
+    return persisted?.pubHex ?? '';
+  }
+
+  /** Loads the persisted device X25519 keypair without creating one.
+   * Checks `device-key.json` first so an absent or invalid file never touches
+   * the system keychain or `safeStorage`. */
+  async load(): Promise<DeviceIdentity | null> {
+    if (this.cached) return this.cached;
+    const persisted = await this.readPersisted();
+    if (!persisted) return null;
+    const p = await this.ready();
+    if (!p.use || !this.safeAvailable()) return null;
     let privHex: string | undefined;
     try {
-      privHex = normalizePubkeyHex(this.safe.decryptString(Buffer.from(parsed.privateKey, 'base64')));
+      privHex = normalizePubkeyHex(this.safe.decryptString(Buffer.from(persisted.privateKey, 'base64')));
     } catch {
       return null;
     }
@@ -182,10 +202,10 @@ export class DeviceKeyStore {
     const privateKey = new Uint8Array(Buffer.from(privHex, 'hex'));
     const derivedPub = x25519PublicFromPrivate(privateKey);
     const derivedHex = Buffer.from(derivedPub).toString('hex');
-    if (derivedHex !== pubHex) return null;
+    if (derivedHex !== persisted.pubHex) return null;
     this.cached = {
       keyPair: { privateKey, publicKey: derivedPub },
-      publicKeyHex: pubHex,
+      publicKeyHex: persisted.pubHex,
     };
     return this.cached;
   }
@@ -196,11 +216,11 @@ export class DeviceKeyStore {
   async loadOrCreate(): Promise<DeviceIdentity | null> {
     const existing = await this.load();
     if (existing) return existing;
-    const p = await this.ready();
-    if (!p.use || !this.safeAvailable()) return null;
     // Refuse to overwrite an existing unreadable key file silently.
     const alreadyOnDisk = await readSmall(this.file);
     if (alreadyOnDisk !== undefined) return null;
+    const p = await this.ready();
+    if (!p.use || !this.safeAvailable()) return null;
     const kp = (this.opts.generateKeyPair ?? generateX25519KeyPair)();
     const privHex = Buffer.from(kp.privateKey).toString('hex');
     const pubHex = Buffer.from(kp.publicKey).toString('hex');
@@ -208,6 +228,7 @@ export class DeviceKeyStore {
     const body =
       JSON.stringify({ version: 1, publicKey: pubHex, privateKey: sealed.toString('base64') } satisfies PersistedDeviceKey) + '\n';
     await writeAtomic(this.file, body);
+    this.cachedPubHex = pubHex;
     this.cached = { keyPair: kp, publicKeyHex: pubHex };
     return this.cached;
   }
@@ -871,11 +892,15 @@ export class RemoteHubManager implements RemoteSessionProvider {
     this.reconnectMaxMs = opts.reconnectMaxMs ?? RECONNECT_MAX_MS;
   }
 
-  /** Loads `hubs.json`, sweeps orphaned `hub-*` partition dirs, loads cached
-   * device pubkey, and starts background sessions for hubs with notifications enabled. */
+  /** Loads `hubs.json`, sweeps orphaned `hub-*` partition dirs, reads the
+   * plaintext device pubkey when remote hubs are configured, and starts
+   * background sessions for hubs with notifications enabled. Never touches
+   * the system keychain or `safeStorage` when no remote hub connects. */
   async start(): Promise<{ removedPartitions: string[] }> {
     const records = await this.store.load();
-    await this.deviceKeys.load().catch(() => null);
+    if (records.length > 0) {
+      await this.deviceKeys.readPublicKeyHex().catch(() => '');
+    }
     const allowed = new Set(records.map((r) => r.id));
     const removedPartitions = cleanupOrphanedHubDirs(this.opts.userDataDir, allowed, this.opts.platform);
     for (const rec of records) {
@@ -954,14 +979,13 @@ export class RemoteHubManager implements RemoteSessionProvider {
     };
   }
 
-  /** Returns the current paired hubs snapshot for the UI. */
+  /** Returns the current paired hubs snapshot for the UI without touching the
+   * system keychain or `safeStorage`. */
   async listSnapshot(activeHubId: string): Promise<HubListSnapshot> {
-    if (!this.deviceKeys.cachedPublicKeyHex()) {
-      await this.deviceKeys.load().catch(() => null);
-    }
+    const devicePubkey = await this.deviceKeys.readPublicKeyHex().catch(() => '');
     return {
       activeHubId,
-      devicePubkey: this.deviceKeys.cachedPublicKeyHex(),
+      devicePubkey,
       hubs: this.store.list().map((r) => this.summaryOf(r)),
     };
   }

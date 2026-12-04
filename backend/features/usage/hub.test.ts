@@ -52,7 +52,7 @@ type Answer = (action: string, params: Record<string, unknown>) => Reply | Promi
 
 /** A hub with the feature whose machines box and gpu answer with answer
  * (far is off); every call is recorded. */
-async function withHub(answer: Answer, level: Level = 'admin') {
+async function withHub(answer: Answer, level: Level = 'admin', opts: { now?: () => number; useEventDriven?: boolean } = {}) {
   const calls: Array<[string, Record<string, unknown>]> = [];
   const serve = async (h: Header, conn: AgentStream) => {
     try {
@@ -75,7 +75,13 @@ async function withHub(answer: Answer, level: Level = 'admin') {
     logger: discard,
     machines,
     settings: st,
-    features: [usageFeature({ tickMs: 20, status: () => Promise.reject(new Error('no status pages in tests')) })],
+    features: [
+      usageFeature({
+        ...(opts.useEventDriven ? {} : { tickMs: 20 }),
+        ...(opts.now ? { now: opts.now } : {}),
+        status: () => Promise.reject(new Error('no status pages in tests')),
+      }),
+    ],
   });
   stops.push(running(hub));
   await waitFor('machines ready', () => machines.get('box')!.ready && machines.get('gpu')!.ready);
@@ -119,8 +125,11 @@ const answers: Answer = (action) => {
 test('snapshot and spend', async () => {
   const { request, of } = await withHub(answers);
   await waitFor('a poll', () => of('limits').length >= 2);
+  // Startup background poll omits claudeKeychain (no Keychain prompt at Hub boot).
+  expect(of('limits')[0]?.claudeKeychain).toBeUndefined();
   // The second machine is told to skip the account the first read.
   expect(of('limits')[1]).toMatchObject({ skip: ['claude:acc-1'] });
+  expect(of('limits')[1]?.claudeKeychain).toBeUndefined();
   let res = await request('GET', '/api/p/usage?watch=1');
   const etag = res.headers.get('ETag')!;
   const s = (await res.json()) as { accounts: { key: string; machines: string[] }[] };
@@ -316,4 +325,26 @@ test('session cache key is injective across codexHomes and prices', async () => 
   st.set('usage.codexHomes', '', ['/a']);
   const r2 = (await (await request('GET', '/api/m/box/p/usage/session?kind=codex&cwd=/work')).json()) as { model: string };
   expect([r1.model, r2.model]).toEqual(['model-1', 'model-2']);
+});
+
+test('event-driven hub scheduler omits claudeKeychain at startup and enables it on manual refresh', async () => {
+  let now = 1_800_000_000_000;
+  const { request, of } = await withHub(answers, 'admin', { now: () => now, useEventDriven: true });
+  await waitFor('startup poll without tickMs', () => of('limits').length >= 2);
+  expect(
+    of('limits')
+      .slice(0, 2)
+      .every((p) => p.claudeKeychain === undefined && p.force === undefined),
+  ).toBe(true);
+
+  // Advance past MIN_REFRESH_GAP and trigger POST /api/p/usage/refresh: wakes immediately with claudeKeychain + force.
+  now += 60_000;
+  const res = await request('POST', '/api/p/usage/refresh');
+  expect(res.status).toBe(202);
+  await waitFor('refresh poll', () => of('limits').length >= 4);
+  expect(
+    of('limits')
+      .slice(2, 4)
+      .every((p) => p.claudeKeychain === true && p.force === true),
+  ).toBe(true);
 });

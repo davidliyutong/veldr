@@ -36,8 +36,7 @@ export function useCanUnlock(): boolean {
   useEffect(() => {
     let live = true;
     void verifyUser()
-      // An app of an older build has no unlock keys.
-      ?.canUnlock?.()
+      ?.canUnlock()
       .then(
         (c) => live && setCan(c === true),
         () => {},

@@ -956,3 +956,150 @@ test('Spend.report does not cache stale pre-disable state when invalidated mid-f
   const fresh = (await t.report(30, 0)).rep;
   expect(fresh.machines.local).toEqual({ files: 1, disabled: true });
 });
+
+// Lazy macOS Keychain gating: claudeKeychain is omitted during unattended
+// startup/background polls and only enabled while actively watching Usage or
+// on an explicit manual refresh, without evicting previously loaded accounts.
+test('claudeKeychain is only sent while watching or on manual refresh, and deferred background polls do not evict Claude accounts', async () => {
+  const t = testUsage({ ready: ['local'] });
+  const seen: Array<{ kc: boolean | undefined; force: boolean | undefined }> = [];
+  let claudeAccounts: Account[] = [];
+  t.f.limits = (_m, p) => {
+    seen.push({ kc: p.claudeKeychain, force: p.force });
+    if (p.claudeKeychain) {
+      return [acc({ provider: 'claude', id: 'kc-1', status: 'ok', asOf: t.sec(), windows: [win('weekly', 33)] })];
+    }
+    return claudeAccounts;
+  };
+
+  // 1. Unattended startup poll: claudeKeychain omitted even though setting defaults to true.
+  claudeAccounts = [acc({ provider: 'claude', status: 'missing' })];
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ kc: undefined, force: undefined });
+
+  // 2. Opening the Usage panel (watch) enables claudeKeychain for the active watch window.
+  t.clock.now += 5 * MIN;
+  t.u.watch();
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ kc: true, force: undefined });
+  expect(find(t.snap(), 'claude:kc-1')?.windows[0]?.usedPct).toBe(33);
+
+  // 3. After the watch window expires, background poll omits claudeKeychain and keeps kc-1 intact
+  // even when the machine reports plain missing (absent .credentials.json while Keychain was skipped).
+  t.clock.now += 30 * MIN;
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ kc: undefined, force: undefined });
+  expect(find(t.snap(), 'claude:kc-1')?.windows[0]?.usedPct).toBe(33);
+
+  // 4. Manual refresh enables claudeKeychain + force for that poll only.
+  t.clock.now += MIN;
+  t.u.refresh();
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ kc: true, force: true });
+  t.clock.now += 30 * MIN;
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ kc: undefined, force: undefined });
+
+  // 5. Turning usage.claudeKeychain off suppresses it even during watch() and refresh().
+  t.st.set('usage.claudeKeychain', '', false);
+  t.u.watch();
+  t.u.refresh();
+  t.clock.now += MIN;
+  await t.poll();
+  expect(seen.at(-1)).toEqual({ kc: undefined, force: true });
+  // Now that claudeKeychain is explicitly disabled, plain missing IS definitive and evicts kc-1.
+  expect(find(t.snap(), 'claude:kc-1')).toBeUndefined();
+});
+
+// Event-driven exact-deadline scheduler: computes exact sleep duration (or null
+// when idle/manual/disabled) and wakes immediately on machine ready, settings
+// changes, watch, refresh, and agent activity without a 10s polling loop.
+test('nextWakeMs computes exact deadlines and run() wakes immediately on events', async () => {
+  let enabled = false;
+  const t = testUsage({ ready: ['local'] });
+  const env = { ready: [] as string[] };
+  let polls = 0;
+  const paramsSeen: Array<{ m: string; kc?: boolean; force?: boolean }> = [];
+  const u = new Usage({
+    settings: t.st,
+    limits: async (m, p) => {
+      polls++;
+      paramsSeen.push({ m, kc: p.claudeKeychain, force: p.force });
+      return [acc({ provider: 'claude', id: 'ev-1', status: 'ok', asOf: t.sec(), windows: [win('weekly', 20)] })];
+    },
+    cost: () => Promise.resolve(report({})),
+    ready: () => env.ready,
+    known: (m) => env.ready.includes(m),
+    enabled: () => enabled,
+    broadcast: () => {},
+    log: () => {},
+    store: { file: '' } as never,
+    now: () => t.clock.now,
+    status: () => Promise.reject(new Error('offline')),
+  });
+
+  // Disabled: infinite wait.
+  expect(u.nextWakeMs()).toBeNull();
+
+  // Start in manual mode with no machines connected; no tickMs override (pure event-driven).
+  enabled = true;
+  t.st.set('usage.refresh', '', 'manual');
+  expect(u.nextWakeMs()).toBe(0); // initial status check due
+
+  const ac = new AbortController();
+  const loop = u.run(ac.signal);
+  try {
+    // Allow initial status pass to settle; manual mode then parks indefinitely (nextWakeMs === null).
+    await Bun.sleep(15);
+    expect(polls).toBe(0);
+    expect(u.nextWakeMs()).toBeNull();
+
+    // First machine connects in manual mode: still 0 polls, still parked indefinitely.
+    env.ready = ['local'];
+    u.onMachine({ id: 'local', status: 'ready' });
+    await Bun.sleep(15);
+    expect(polls).toBe(0);
+    expect(u.nextWakeMs()).toBeNull();
+
+    // Switching usage.refresh -> adaptive fires settings.onChange and wakes immediately!
+    t.st.set('usage.refresh', '', 'adaptive');
+    for (let i = 0; i < 40 && polls < 1; i++) await Bun.sleep(5);
+    expect(polls).toBe(1);
+    expect(paramsSeen[0]).toEqual({ m: 'local', kc: undefined, force: undefined });
+
+    // After poll + status poll: adaptive idle (30m) vs status (10m) -> exact min is 10m.
+    expect(u.nextWakeMs()).toBe(10 * MIN);
+    // Turning off status-feed providers leaves exact 30m idle cadence.
+    for (const p of ['claude', 'codex', 'antigravity']) t.st.set(`usage.providers.${p}`, '', false);
+    expect(u.nextWakeMs()).toBe(30 * MIN);
+    // Agent working shortens deadline to 10m; panel watching shortens to 5m.
+    u.onAgent({ m: 'local', data: { terminal: 't1', agent_status: 'working' } });
+    expect(u.nextWakeMs()).toBe(10 * MIN);
+    u.watch();
+    expect(u.nextWakeMs()).toBe(5 * MIN);
+    u.onAgent({ m: 'local', data: { terminal: 't1', agent_status: 'idle' } });
+    for (const p of ['claude', 'codex', 'antigravity']) t.st.set(`usage.providers.${p}`, '', true);
+
+    // Manual refresh within MIN_REFRESH_GAP schedules exact remaining gap; once clock advances it runs immediately.
+    t.st.set('usage.refresh', '', 'manual');
+    t.clock.now += 10_000;
+    u.refresh();
+    expect(u.nextWakeMs()).toBe(MIN_REFRESH_GAP - 10_000);
+    t.clock.now += 20_000;
+    u.refresh();
+    for (let i = 0; i < 40 && polls < 2; i++) await Bun.sleep(5);
+    expect(polls).toBe(2);
+    expect(paramsSeen[1]).toEqual({ m: 'local', kc: true, force: true });
+
+    // Joining a second machine in adaptive mode wakes immediately and polls only the newcomer.
+    t.st.set('usage.refresh', '', 'adaptive');
+    env.ready = ['local', 'box'];
+    u.onMachine({ id: 'box', status: 'ready' });
+    for (let i = 0; i < 40 && polls < 3; i++) await Bun.sleep(5);
+    expect(polls).toBe(3);
+    expect(paramsSeen[2]?.m).toBe('box');
+  } finally {
+    ac.abort();
+    await loop;
+  }
+});

@@ -1,13 +1,14 @@
-// The scheduler of the AI usage feature: every TICK it looks whether a poll
-// is due by usage.refresh (manual, a fixed interval, or adaptive: faster
-// while a panel is open or a coding agent works), and polls the connected
-// machines one after another, the local one first, passing the accounts
-// already read in skip: an account signed in on several machines is asked
-// once per poll and lists every machine it was seen on. Per account the
-// best answer wins; an answer without numbers keeps the last good ones.
-// After a poll it records the history, fires the alerts and sends the
-// snapshot to the pages. A machine that connects later is asked alone at
-// the next tick. Every STATUS_EVERY it reads the providers' status pages.
+// The scheduler of the AI usage feature: sleeps until the exact next poll or
+// status-page deadline by usage.refresh (manual, a fixed interval, or adaptive:
+// faster while a panel is open or a coding agent works), waking immediately on
+// refresh, watch, machine readiness, agent activity, or settings changes. It
+// polls the connected machines one after another, the local one first, passing
+// the accounts already read in skip: an account signed in on several machines
+// is asked once per poll and lists every machine it was seen on. Per account
+// the best answer wins; an answer without numbers keeps the last good ones.
+// After a poll it records the history, fires the alerts and sends the snapshot
+// to the pages. A machine that connects later is asked alone immediately. Every
+// STATUS_EVERY it reads the providers' status pages.
 import type { Logger } from '#shared/lib/log.ts';
 import type { Store as Settings } from '#kernel/config/settings/index.ts';
 import { ALERT_KEEP, fireAlerts, thresholds, type Alert } from './alerts.ts';
@@ -17,14 +18,14 @@ import type { Account, LimitsParams, Window } from './protocol.ts';
 import { parsePrices, PROVIDERS, REFRESH_MODES } from './settings.ts';
 import { keptJSON, type UsageStore } from './store.ts';
 
-/** How often the scheduler looks whether a poll is due, in ms. */
-export const TICK = 10_000;
 /** How long a panel's GET ?watch=1 counts as open. */
 const WATCH_FOR = 3 * 60_000;
 /** Accounts no machine reported for this long are forgotten (seconds). */
 const FORGET_AFTER = 7 * 86_400;
 /** How often the status pages are read. */
 const STATUS_EVERY = 10 * 60_000;
+/** Maximum delay for Node/Bun `setTimeout` (signed 32-bit ms). */
+const MAX_TIMEOUT_MS = 0x7fff_ffff;
 /** The least time between polls a manual refresh makes: requests sooner
  * wait for it and share that poll. */
 export const MIN_REFRESH_GAP = 30_000;
@@ -142,7 +143,7 @@ function rank(a: Account): number {
 const sorted = <T>(m: Map<string, T>): Record<string, T> => Object.fromEntries([...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 export interface UsageDeps {
-  settings: Pick<Settings, 'bool' | 'string' | 'number' | 'get'>;
+  settings: Pick<Settings, 'bool' | 'string' | 'number' | 'get'> & Partial<Pick<Settings, 'onChange'>>;
   limits(m: string, p: LimitsParams, signal: AbortSignal): Promise<Account[]>;
   cost: SpendDeps['cost'];
   /** The machines connected now, the local one first. */
@@ -158,7 +159,7 @@ export interface UsageDeps {
   store: UsageStore;
   now?: () => number;
   status?: (url: string, signal: AbortSignal) => Promise<unknown>;
-  /** How often the scheduler looks whether a poll is due (TICK). */
+  /** Optional upper bound on scheduler sleep duration (tests). */
   tickMs?: number;
 }
 
@@ -175,15 +176,15 @@ export class Usage {
   /** ms; 0: never. */
   private updatedAt = 0;
   lastPoll = 0;
+  private lastStatus = -Infinity;
   private lastWatch = 0;
   polling = false;
   /** machine|terminal of the coding agents working. */
   readonly working = new Set<string>();
   private refreshPending = false;
   private forceRefresh = false;
-  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   /** The machines connected, and those that connected since the last
-   * poll, asked on their own at the next tick. */
+   * poll, asked on their own immediately. */
   private readonly readyNow = new Set<string>();
   private readonly joined = new Set<string>();
   private wakeUp: (() => void) | undefined;
@@ -259,14 +260,24 @@ export class Usage {
     return this.d.settings.bool('usage.alerts');
   }
 
+  private isWatching(now = this.now()): boolean {
+    return this.lastWatch > 0 && now - this.lastWatch < WATCH_FOR;
+  }
+
   interval(): number {
-    const watching = this.lastWatch > 0 && this.now() - this.lastWatch < WATCH_FOR;
-    return interval(this.mode(), watching, this.working.size > 0, this.cadence());
+    return interval(this.mode(), this.isWatching(), this.working.size > 0, this.cadence());
   }
 
   /** The open panel's GET ?watch=1. */
   watch(): void {
     this.lastWatch = this.now();
+    this.wake();
+  }
+
+  /** Notifies the scheduler that usage or plugin settings changed so it
+   * recomputes its sleep deadline immediately. */
+  settingsChanged(): void {
+    this.wake();
   }
 
   /** Whether a poll is due: a machine is connected, and a manual refresh
@@ -280,6 +291,35 @@ export class Usage {
     return iv > 0 && (this.lastPoll === 0 || since >= iv);
   }
 
+  /** Computes the exact delay in ms until the next scheduled poll or status
+   * page refresh, or `null` when nothing is scheduled and the scheduler should
+   * wait indefinitely for an event (`watch`, `refresh`, `onMachine`, `onAgent`,
+   * or settings change). */
+  nextWakeMs(now = this.now()): number | null {
+    if (!this.d.enabled()) return null;
+    let ms = Infinity;
+    const mode = this.mode();
+    const hasStatusFeed = this.options().providers.some((p) => p in STATUS_URLS);
+    if (this.lastStatus === -Infinity) {
+      ms = 0;
+    } else if (mode !== 'manual' && hasStatusFeed) {
+      ms = Math.min(ms, Math.max(0, this.lastStatus + STATUS_EVERY - now));
+    }
+    if (!this.polling && this.d.ready().length > 0) {
+      if (this.refreshPending) {
+        ms = Math.min(ms, this.lastPoll === 0 ? 0 : Math.max(0, this.lastPoll + MIN_REFRESH_GAP - now));
+      }
+      if (this.joined.size > 0 && mode !== 'manual') {
+        ms = 0;
+      }
+      const iv = interval(mode, this.isWatching(now), this.working.size > 0, this.cadence());
+      if (iv > 0) {
+        ms = Math.min(ms, this.lastPoll === 0 ? 0 : Math.max(0, this.lastPoll + iv - now));
+      }
+    }
+    return Number.isFinite(ms) ? ms : null;
+  }
+
   /** Asks for a poll as soon as MIN_REFRESH_GAP since the last one allows,
    * and returns when that is (ms); requests before then share it. */
   refresh(): number {
@@ -289,11 +329,7 @@ export class Usage {
     else if (this.lastPoll > 0 && this.lastPoll + MIN_REFRESH_GAP > now) at = this.lastPoll + MIN_REFRESH_GAP;
     this.refreshPending = true;
     this.forceRefresh = true;
-    if (at > now) {
-      clearTimeout(this.refreshTimer);
-      this.refreshTimer = setTimeout(() => this.wake(), at - now);
-      this.refreshTimer.unref?.();
-    } else this.wake();
+    this.wake();
     return at;
   }
 
@@ -303,14 +339,15 @@ export class Usage {
     else this.woken = true;
   }
 
-  /** A machine's state: one that connected after the first poll is asked
-   * at the next tick; one that went away takes its agents along. */
+  /** A machine's state: one that connected wakes the scheduler immediately
+   * (asked alone if after the first poll); one that went away takes its
+   * agents along. */
   onMachine(st: { id: string; status: string }): void {
     if (st.status === 'ready') {
-      const joined = !this.readyNow.has(st.id) && this.lastPoll > 0;
+      const wasReady = this.readyNow.has(st.id);
       this.readyNow.add(st.id);
-      if (joined) {
-        this.joined.add(st.id);
+      if (!wasReady) {
+        if (this.lastPoll > 0) this.joined.add(st.id);
         this.wake();
       }
       return;
@@ -335,8 +372,10 @@ export class Usage {
     const d = ev.data as { terminal?: unknown; agent_status?: unknown } | null;
     if (typeof d?.terminal !== 'string' || !d.terminal) return;
     const k = `${ev.m}|${d.terminal}`;
+    const wasWorking = this.working.size > 0;
     if (d.agent_status === 'working') this.working.add(k);
     else this.working.delete(k);
+    if (wasWorking !== this.working.size > 0) this.wake();
   }
 
   private dropAgents(m: string): void {
@@ -356,34 +395,49 @@ export class Usage {
   async run(signal: AbortSignal): Promise<void> {
     if (this.d.store.file) await this.loadHistory();
     for (const m of this.d.ready()) this.readyNow.add(m);
-    let lastStatus = -Infinity;
+    const offSettings = this.d.settings.onChange?.((changes) => {
+      if (changes.some((c) => c.key.startsWith('usage.') || c.key.startsWith('plugins.usage.'))) {
+        this.settingsChanged();
+      }
+    });
     try {
       while (!signal.aborted) {
         if (this.d.enabled()) {
-          if (this.now() - lastStatus >= STATUS_EVERY) {
-            lastStatus = this.now();
+          const now = this.now();
+          const statusDue =
+            this.lastStatus === -Infinity ||
+            (now - this.lastStatus >= STATUS_EVERY && (this.mode() !== 'manual' || this.refreshPending || this.isWatching(now)));
+          if (statusDue) {
+            this.lastStatus = now;
             this.track(this.pollStatus(signal));
           }
           await this.pollDue(signal);
         }
+        if (signal.aborted) break;
         if (this.woken) {
           this.woken = false;
           continue;
         }
+        const wait = this.nextWakeMs(this.now());
+        const delay = this.d.tickMs !== undefined ? (wait === null ? this.d.tickMs : Math.min(wait, this.d.tickMs)) : wait;
         await new Promise<void>((resolve) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
           const done = () => {
-            clearTimeout(timer);
+            if (timer !== undefined) clearTimeout(timer);
             signal.removeEventListener('abort', done);
             this.wakeUp = undefined;
             resolve();
           };
-          const timer = setTimeout(done, this.d.tickMs ?? TICK);
+          if (delay !== null) {
+            timer = setTimeout(done, Math.min(Math.max(0, delay), MAX_TIMEOUT_MS));
+            timer.unref?.();
+          }
           signal.addEventListener('abort', done, { once: true });
           this.wakeUp = done;
         });
       }
     } finally {
-      clearTimeout(this.refreshTimer);
+      offSettings?.();
       this.life.abort();
       while (this.tasks.size > 0) await Promise.all(this.tasks);
     }
@@ -411,7 +465,8 @@ export class Usage {
     if (this.polling) return;
     const joined = only !== undefined;
     let now = this.now();
-    const showStart = this.updatedAt === 0 || this.refreshPending || (this.lastWatch > 0 && now - this.lastWatch < WATCH_FOR);
+    const watching = this.isWatching(now);
+    const showStart = this.updatedAt === 0 || this.refreshPending || watching;
     const force = !joined && this.forceRefresh;
     const ready = only ?? this.d.ready();
     if (!joined) {
@@ -440,6 +495,11 @@ export class Usage {
       if (showStart) this.broadcast();
 
       const o = this.options();
+      // Only query macOS Keychain for Claude Code credentials when the user is
+      // actively watching Usage or requested a manual refresh, so unattended
+      // startup/background polls never trigger a Keychain authorization dialog.
+      const allowClaudeKeychain = o.claudeKeychain && (watching || force);
+      const claudeKeychainDeferred = o.claudeKeychain && !allowClaudeKeychain;
       const seen = new Map<string, string[]>();
       const results = new Map<string, MachineView>();
       // Providers definitively reported by each machine that answered ok:
@@ -461,7 +521,7 @@ export class Usage {
         const params: LimitsParams = {
           providers: o.providers,
           codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
-          claudeKeychain: o.claudeKeychain || undefined,
+          claudeKeychain: allowClaudeKeychain || undefined,
           skip: skip.length ? [...skip] : undefined,
           skipLocal: local.get(m),
           kimiRefresh: o.kimiRefresh || undefined,
@@ -488,7 +548,7 @@ export class Usage {
         for (const a of accounts) {
           if (a.status === 'missing') {
             if (a.code === 'not_running') notRunning.push([m, a.provider]);
-            else if (a.code !== 'keychain') provs.add(a.provider);
+            else if (a.code !== 'keychain' && !(a.provider === 'claude' && claudeKeychainDeferred && !a.code)) provs.add(a.provider);
             continue;
           }
           if (a.status === 'error' || (!a.id && (a.status === 'stale' || a.status === 'unauth' || a.status === 'skipped'))) {
