@@ -4,7 +4,7 @@
 // with subtree CPU/memory rollups) and Flat List, live fuzzy search with
 // ancestor preservation, windowed rendering for thousands of processes,
 // keyboard navigation, context menu, and audited process signaling.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -30,6 +30,7 @@ import { Highlight } from '../../components/Highlight';
 import { useScrollView, visibleRange, revealTop } from '../../lib/windowed';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
+import { useFindTarget } from '../../findTarget';
 import { errorText, type ProcessInfo, type SignalName } from './api';
 import {
   buildFlatProcessList,
@@ -78,9 +79,27 @@ export function TaskManagerPanel() {
   const [collapsed, setCollapsed] = useState<Set<number>>(() => new Set());
   const [selectedPid, setSelectedPid] = useState<number | undefined>();
 
+  const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const targetKey = `monitor:${useId()}`;
   const scrollElRef = useRef<HTMLDivElement | null>(null);
   const scrollView = useScrollView(420, ROW_HEIGHT);
+
+  useFindTarget(
+    targetKey,
+    rootRef,
+    {
+      open(seed?: string) {
+        if (seed) setQuery(seed);
+        searchRef.current?.focus({ preventScroll: true });
+        searchRef.current?.select();
+      },
+      close() {
+        if (query) setQuery('');
+      },
+    },
+    !!m && !!machine,
+  );
 
   const bindScroll = useCallback(
     (el: HTMLDivElement | null) => {
@@ -333,7 +352,7 @@ export function TaskManagerPanel() {
   }
 
   return (
-    <div className="monitor-tm" data-machine={m}>
+    <div className="monitor-tm" ref={rootRef} data-machine={m}>
       {/* Compact resource & machine header */}
       <div className="monitor-tm-summary">
         {machineItems.length > 1 ? (

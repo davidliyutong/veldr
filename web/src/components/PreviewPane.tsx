@@ -3,8 +3,8 @@
 // beside it in its directory one step away (← →). Stepping or entering a
 // directory shows that path in the same pane.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Code as CodeIcon, Eye } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, Search } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { registerPane } from '../state/panes';
@@ -13,14 +13,19 @@ import { errorText, plainFailure, request } from '../lib/api';
 import { FileCode, fileUrl, formatSize, listDir, type RemoteStat } from '../lib/files';
 import { mediaExt } from '../terminal/links';
 import { actions } from '../actions';
+import { openMenu, type MenuEntry } from '../contextMenu';
 import { canDownload, startDownload } from '../download';
+import { paneFindKey, useFindTarget } from '../findTarget';
 import { t } from '../i18n';
+import { keyHint } from '../keymap';
 import { selectScope } from '../selectionScope';
 import { usePluginOn } from '../plugins/registry';
 import { Code } from '../highlight/Code';
 import { languageOf } from '../highlight/languages';
 import { isMarkdownPath } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
+import { compileFindQuery, findTextMatches } from '../vt/find';
+import { PaneFindBar } from './FindBar';
 import { FileBack, useFollowFile } from './PluginPane';
 import { PdfView, type PdfViewProps } from './PdfView';
 import { useMedia } from '../lib/mediaCache';
@@ -175,6 +180,71 @@ function keepShown(key: string, shown: Shown) {
   }
 }
 
+const copyText = (value: string) => void navigator.clipboard?.writeText(value).catch(() => {});
+
+interface DomHighlightRecord {
+  anchor: Text;
+  original: string;
+  added: Node[];
+}
+
+/** Highlights regex matches inside `root` while keeping each original React
+ * `Text` node attached in place so concurrent React updates never throw on
+ * `removeChild`. Returns all inserted `<mark>` nodes and a cleanup function. */
+function highlightDomMatches(root: HTMLElement, re: RegExp, maxMatches = 2000): { marks: HTMLElement[]; clear(): void } {
+  const nodes: Text[] = [];
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let cur: Node | null;
+  while ((cur = walker.nextNode())) {
+    const parent = cur.parentElement;
+    if (!parent || parent.closest('script, style, .katex-mathml, .find-bar, mark.preview-find-mark')) continue;
+    if (cur.nodeValue) nodes.push(cur as Text);
+  }
+  const records: DomHighlightRecord[] = [];
+  const marks: HTMLElement[] = [];
+  for (const node of nodes) {
+    if (marks.length >= maxMatches) break;
+    const original = node.nodeValue ?? '';
+    re.lastIndex = 0;
+    const ranges: Array<[number, number]> = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(original)) !== null) {
+      if (m[0].length === 0) {
+        re.lastIndex += 1;
+        if (re.lastIndex > original.length) break;
+        continue;
+      }
+      ranges.push([m.index, m.index + m[0].length]);
+      if (marks.length + ranges.length >= maxMatches) break;
+    }
+    if (!ranges.length) continue;
+    const added: Node[] = [];
+    node.nodeValue = original.slice(0, ranges[0][0]);
+    let cursor = ranges[0][0];
+    for (const [start, end] of ranges) {
+      if (start > cursor) added.push(root.ownerDocument.createTextNode(original.slice(cursor, start)));
+      const mark = root.ownerDocument.createElement('mark');
+      mark.className = 'preview-find-mark';
+      mark.textContent = original.slice(start, end);
+      added.push(mark);
+      marks.push(mark);
+      cursor = end;
+    }
+    if (cursor < original.length) added.push(root.ownerDocument.createTextNode(original.slice(cursor)));
+    node.after(...added);
+    records.push({ anchor: node, original, added });
+  }
+  return {
+    marks,
+    clear() {
+      for (const rec of records) {
+        for (const n of rec.added) n.parentNode?.removeChild(n);
+        if (rec.anchor.parentNode) rec.anchor.nodeValue = rec.original;
+      }
+    },
+  };
+}
+
 export function PreviewPane({
   m,
   pane,
@@ -200,6 +270,18 @@ export function PreviewPane({
   // Whether a Markdown file shows rendered (per pane, not kept).
   const [rendered, setRendered] = useState(true);
   const containerRef = useRef<HTMLDivElement>(null);
+  const mdRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLPreElement>(null);
+  // In-pane find state for text and Markdown previews.
+  const [finding, setFinding] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [regex, setRegex] = useState(false);
+  const [focusSeq, setFocusSeq] = useState(0);
+  const [selectedMatch, setSelectedMatch] = useState<number | undefined>(undefined);
+  const [mdTotal, setMdTotal] = useState(0);
+  const mdMarksRef = useRef<HTMLElement[]>([]);
   // Bumped when the file, gone, is there again or the machine reconnects: it is loaded again.
   const [loads, setLoads] = useState(0);
   const machineStatus = useStore((s) => s.machines[m]?.status);
@@ -216,8 +298,108 @@ export function PreviewPane({
   const home = useStore((s) => s.machines[m]?.info?.home);
   const isMarkdown = isMarkdownPath(path);
   const base = useMemo(() => ({ m, dir: dirname(path) }), [m, path]);
+  const canFindText = text !== undefined;
+  const showRenderedMd = isMarkdown && rendered && canFindText;
+  const compiledFind = useMemo(
+    () => (finding && findQuery ? compileFindQuery(findQuery, { caseSensitive, wholeWord, regex }) : {}),
+    [finding, findQuery, caseSensitive, wholeWord, regex],
+  );
+  const plainMatches = useMemo(() => {
+    if (!finding || !findQuery || !canFindText || showRenderedMd || compiledFind.error) return [];
+    return findTextMatches(text, findQuery, { caseSensitive, wholeWord, regex }, 2000);
+  }, [finding, findQuery, canFindText, showRenderedMd, compiledFind.error, text, caseSensitive, wholeWord, regex]);
+  const findTotal = showRenderedMd ? mdTotal : plainMatches.length;
 
   useEffect(() => registerPane(m, pane, { focus: () => containerRef.current?.focus() }), [m, pane]);
+
+  // Close text find when switching to a non-text path (image, PDF, directory).
+  useEffect(() => {
+    if (!canFindText && finding) setFinding(false);
+  }, [canFindText, finding]);
+
+  // Highlight matches in rendered Markdown using React-safe text-node anchors.
+  useLayoutEffect(() => {
+    mdMarksRef.current = [];
+    if (!showRenderedMd || !finding || !findQuery || !compiledFind.re || !mdRef.current) {
+      setMdTotal(0);
+      return;
+    }
+    const { marks, clear } = highlightDomMatches(mdRef.current, compiledFind.re);
+    mdMarksRef.current = marks;
+    setMdTotal(marks.length);
+    setSelectedMatch(marks.length > 0 ? 0 : undefined);
+    return () => {
+      mdMarksRef.current = [];
+      clear();
+    };
+  }, [showRenderedMd, finding, findQuery, compiledFind.re, text, path]);
+
+  // Keep selected match index aligned for plain text / source mode.
+  useEffect(() => {
+    if (showRenderedMd) return;
+    if (!finding || !findQuery || plainMatches.length === 0) {
+      setSelectedMatch(undefined);
+    } else {
+      setSelectedMatch(0);
+    }
+  }, [showRenderedMd, finding, findQuery, plainMatches]);
+
+  // Apply `.current` marker and scroll active match into view.
+  useEffect(() => {
+    if (!finding || selectedMatch === undefined) return;
+    if (showRenderedMd) {
+      const marks = mdMarksRef.current;
+      marks.forEach((el, i) => el.classList.toggle('current', i === selectedMatch));
+      marks[selectedMatch]?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    } else {
+      const active = textRef.current?.querySelector<HTMLElement>('.preview-find-mark.current');
+      active?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    }
+  }, [finding, showRenderedMd, selectedMatch, findTotal]);
+
+  const openFind = useCallback(
+    (seed?: string) => {
+      if (!canFindText) return;
+      setFinding(true);
+      setFocusSeq((n) => n + 1);
+      if (seed !== undefined && seed !== '') setFindQuery(seed);
+    },
+    [canFindText],
+  );
+
+  const stepFind = useCallback(
+    (dir: 1 | -1) => {
+      if (!canFindText) return;
+      if (!finding || !findQuery) {
+        openFind();
+        return;
+      }
+      if (findTotal <= 0) return;
+      setSelectedMatch((prev) => {
+        const start = prev ?? (dir > 0 ? -1 : 0);
+        return (((start + dir) % findTotal) + findTotal) % findTotal;
+      });
+    },
+    [canFindText, finding, findQuery, findTotal, openFind],
+  );
+
+  const closeFind = useCallback(() => {
+    setFinding(false);
+    setSelectedMatch(undefined);
+    containerRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useFindTarget(
+    paneFindKey(m, pane),
+    containerRef,
+    {
+      open: openFind,
+      next: () => stepFind(1),
+      previous: () => stepFind(-1),
+      close: closeFind,
+    },
+    canFindText && shown,
+  );
 
   // A text file or directory shown is followed (PluginDef.followFile; media
   // follow their own, MediaView): changed and settled, it is read again
@@ -314,6 +496,47 @@ export function PreviewPane({
     else terms.mutate(m, (l) => L.focusPane(l, pane));
   };
 
+  const onBodyContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.pdf-view, .find-bar')) return;
+    const rawSel = window.getSelection?.()?.toString() ?? '';
+    const trimmedSel = rawSel.trim();
+    const seed =
+      trimmedSel && !trimmedSel.includes('\n') && !trimmedSel.includes('\r') && trimmedSel.length <= 200 ? trimmedSel : undefined;
+    const entries: MenuEntry[] = [];
+    if (rawSel) entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => copyText(rawSel) });
+    if (canFindText) entries.push({ label: t('preview.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });
+    entries.push('sep');
+    entries.push({ label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(path) });
+    if (canDownload(m)) entries.push({ label: t('preview.download'), icon: <Download />, run: () => startDownload(m, [path]) });
+    openMenu(e, entries);
+  };
+
+  const renderPlainHighlighted = () => {
+    if (text === undefined) return null;
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    plainMatches.forEach((hit, i) => {
+      if (hit.start > cursor) parts.push(text.slice(cursor, hit.start));
+      parts.push(
+        <mark key={i} className={`preview-find-mark${i === selectedMatch ? ' current' : ''}`}>
+          {text.slice(hit.start, hit.end)}
+        </mark>,
+      );
+      cursor = hit.end;
+    });
+    if (cursor < text.length) parts.push(text.slice(cursor));
+    return (
+      <pre className="text-preview" ref={textRef}>
+        <code>
+          {parts.map((part, i) => (
+            <Fragment key={i}>{part}</Fragment>
+          ))}
+        </code>
+      </pre>
+    );
+  };
+
   return (
     <div
       className="preview"
@@ -357,14 +580,37 @@ export function PreviewPane({
           <button onClick={() => void actions.openInCode(m, path, 1, undefined, pane)}>{t('preview.openInCode')}</button>
         )}
       </div>
-      <div className="preview-body" {...selectScope}>
+      {finding && canFindText && (
+        <PaneFindBar
+          className="preview-find-bar"
+          query={findQuery}
+          onQueryChange={setFindQuery}
+          total={findTotal}
+          selected={selectedMatch}
+          focusSeq={focusSeq}
+          caseSensitive={caseSensitive}
+          onToggleCaseSensitive={() => setCaseSensitive((v) => !v)}
+          wholeWord={wholeWord}
+          onToggleWholeWord={() => setWholeWord((v) => !v)}
+          regex={regex}
+          onToggleRegex={() => setRegex((v) => !v)}
+          invalid={!!compiledFind.error}
+          label={t('preview.find')}
+          onPrevious={() => stepFind(-1)}
+          onNext={() => stepFind(1)}
+          onClose={closeFind}
+        />
+      )}
+      <div className="preview-body" {...selectScope} onContextMenu={onBodyContextMenu}>
         {error && <div className="error pad">{error}</div>}
         {isMedia && <MediaView m={m} path={path} shown={shown} />}
         {text !== undefined &&
           (isMarkdown && rendered ? (
-            <div className="markdown-preview">
+            <div className="markdown-preview" ref={mdRef} key={`${path}:md:${text.length}`}>
               <Markdown text={text} variant="document" base={base} onOpenPath={show} />
             </div>
+          ) : finding && plainMatches.length > 0 ? (
+            renderPlainHighlighted()
           ) : (
             <Code className="text-preview" text={text} lang={languageOf(path, text.split('\n', 1)[0])} />
           ))}

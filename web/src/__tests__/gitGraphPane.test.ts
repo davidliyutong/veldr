@@ -15,6 +15,7 @@ import { loadPref, savePref, useStore } from '../state/store';
 import { useSettings } from '../settings';
 import type { MachineState } from '../lib/machine';
 import { useMenu, isItem } from '../contextMenu';
+import { activeFindTarget, paneFindKey } from '../findTarget';
 import { t } from '../i18n';
 import { filterKey, GraphPane } from '../plugins/git/GraphPane';
 import { useGit } from '../plugins/git/state';
@@ -259,5 +260,27 @@ describe('GraphPane', () => {
     } finally {
       useSettings.setState((st) => ({ values: { ...st.values, 'git.graphPageSize': { value: 300, source: 'global' } } }));
     }
+  });
+
+  it('registers FindTarget that focuses the search input and steps matching commits', async () => {
+    const input = host.querySelector<HTMLInputElement>('.git-search input')!;
+    const btn = host.querySelector<HTMLButtonElement>('.git-graph-filter')!;
+    btn.focus();
+    const target = activeFindTarget();
+    expect(target?.id).toBe(paneFindKey('m', 'view:g'));
+
+    await act(async () => target!.open('feature'));
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('feature');
+    expect(host.querySelector('.git-search .muted')?.textContent).toBe('1/2');
+
+    await act(async () => target!.next?.());
+    expect(host.querySelector('.git-search .muted')?.textContent).toBe('2/2');
+
+    await act(async () => target!.previous?.());
+    expect(host.querySelector('.git-search .muted')?.textContent).toBe('1/2');
+
+    await act(async () => target!.close?.());
+    expect(input.value).toBe('');
   });
 });

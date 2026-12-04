@@ -476,6 +476,10 @@ function adaptBrowserContents(wc: WebContents): BrowserWebContentsLike {
       openDevTools: (opts) => {
         if (!wc.isDestroyed()) wc.openDevTools(opts);
       },
+      findInPage: (text, opts) => (wc.isDestroyed() ? 0 : wc.findInPage(text, opts)),
+      stopFindInPage: (action) => {
+        if (!wc.isDestroyed()) wc.stopFindInPage(action);
+      },
       executeJavaScriptInIsolatedWorld: (worldId, scripts, userGesture) =>
         wc.isDestroyed()
           ? Promise.reject(new Error('webContents destroyed'))
@@ -1051,6 +1055,8 @@ ipc.handle('browser.reparent', (ctx, { viewId, target }) => {
 ipc.on('browser.destroy', (ctx, viewId) => browserHost?.destroy(windowIdOf(ctx), viewId));
 ipc.on('browser.closePopup', (ctx, viewId) => browserHost?.closePopup(windowIdOf(ctx), viewId));
 ipc.on('browser.focus', (ctx, viewId) => browserHost?.focus(windowIdOf(ctx), viewId));
+ipc.on('browser.findInPage', (ctx, args) => browserHost?.findInPage(windowIdOf(ctx), args));
+ipc.on('browser.stopFindInPage', (ctx, args) => browserHost?.stopFindInPage(windowIdOf(ctx), args));
 
 // Browser identity profile partition endpoints (webApps.ts)
 ipc.handle('profiles.deletePartition', async (_ctx, profileId) =>

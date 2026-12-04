@@ -23,7 +23,10 @@ import {
 } from '../keymap';
 import { commands } from '../commands';
 import { actions } from '../actions';
+import { registerFindTarget, resetFindTargets } from '../findTarget';
 import { useStore } from '../state/store';
+import { useTerms } from '../state/terms';
+import type { Layout } from '../term/layout';
 import { keysOf, platform, resetRules, rulesFor, useKeys, type Binding, type Platform } from '../keybindings';
 import { conflictsOf } from '../components/KeyboardShortcuts';
 
@@ -141,7 +144,33 @@ describe('key sequences', () => {
 });
 
 describe('keybindings', () => {
-  afterEach(() => useKeys.setState({ effective: registry.keybindings['linux-browser'] as Binding[], user: [] }));
+  const withTwoTabs = () => {
+    const layout: Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        {
+          id: 'ws1',
+          name: 'main',
+          cwd: '',
+          selected: 0,
+          tabs: [
+            { focused: 't1', root: { terminal: 't1' } },
+            { focused: 't2', root: { terminal: 't2' } },
+          ],
+        },
+      ],
+    };
+    useStore.setState({ machineId: 'local', settingsTab: undefined });
+    useTerms.setState({ machines: { local: { status: 'ready', terminals: {}, layout } as never } });
+  };
+
+  afterEach(() => {
+    resetFindTargets();
+    useStore.setState({ machineId: undefined, settingsTab: undefined });
+    useTerms.setState({ machines: {} });
+    useKeys.setState({ effective: registry.keybindings['linux-browser'] as Binding[], user: [] });
+  });
 
   it('takes its platform’s defaults', () => {
     expect(platform('mac', true)).toBe('mac');
@@ -166,31 +195,38 @@ describe('keybindings', () => {
   });
 
   it('runs pane.leave on ctrl+b outside terminals and leaves every key without a binding to the terminal on every platform', () => {
+    withTwoTabs();
+    const leaveSpy = vi.spyOn(commands['pane.leave'], 'run').mockImplementation(() => {});
     const key = (init: KeyboardEventInit) => new KeyboardEvent('keydown', { cancelable: true, ...init });
-    for (const p of ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'] as Platform[]) {
-      useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
-      const leaveEv = key({ key: 'b', code: 'KeyB', ctrlKey: true });
-      expect(handleKey(leaveEv, 'terminal'), `${p} ctrl+b`).toBe(true);
-      expect(leaveEv.defaultPrevented, `${p} ctrl+b`).toBe(true);
-      // In a terminal ctrl+b is its program's (tmux).
-      const inTerminal = key({ key: 'b', code: 'KeyB', ctrlKey: true });
-      expect(handleKey(inTerminal, 'shell'), `${p} ctrl+b in a terminal`).toBe(false);
-      expect(inTerminal.defaultPrevented).toBe(false);
-      for (const init of [
-        { key: 'c', code: 'KeyC' },
-        { key: 'a', code: 'KeyA', ctrlKey: true },
-        { key: 'k', code: 'KeyK', ctrlKey: true },
-        { key: 'b', code: 'KeyB', altKey: true },
-        { key: 'F1', code: 'F1' },
-      ]) {
-        const ev = key(init);
-        expect(handleKey(ev, 'terminal'), `${p} ${init.code}`).toBe(false);
-        expect(ev.defaultPrevented, `${p} ${init.code}`).toBe(false);
+    try {
+      for (const p of ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'] as Platform[]) {
+        useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
+        const leaveEv = key({ key: 'b', code: 'KeyB', ctrlKey: true });
+        expect(handleKey(leaveEv, 'terminal'), `${p} ctrl+b`).toBe(true);
+        expect(leaveEv.defaultPrevented, `${p} ctrl+b`).toBe(true);
+        // In a terminal ctrl+b is its program's (tmux).
+        const inTerminal = key({ key: 'b', code: 'KeyB', ctrlKey: true });
+        expect(handleKey(inTerminal, 'shell'), `${p} ctrl+b in a terminal`).toBe(false);
+        expect(inTerminal.defaultPrevented).toBe(false);
+        for (const init of [
+          { key: 'c', code: 'KeyC' },
+          { key: 'a', code: 'KeyA', ctrlKey: true },
+          { key: 'k', code: 'KeyK', ctrlKey: true },
+          { key: 'b', code: 'KeyB', altKey: true },
+          { key: 'F1', code: 'F1' },
+        ]) {
+          const ev = key(init);
+          expect(handleKey(ev, 'terminal'), `${p} ${init.code}`).toBe(false);
+          expect(ev.defaultPrevented, `${p} ${init.code}`).toBe(false);
+        }
       }
+    } finally {
+      leaveSpy.mockRestore();
     }
   });
 
   it('runs pane.leave in a terminal when the user binds it there (when: terminal)', () => {
+    withTwoTabs();
     useKeys.setState({ effective: [{ key: 'ctrl+b', command: 'pane.leave', when: 'terminal' }] });
     const leaveSpy = vi.spyOn(commands['pane.leave'], 'run').mockImplementation(() => {});
     try {
@@ -422,6 +458,7 @@ describe('keybindings', () => {
   });
 
   it('repeats tabs and panes while a key is held, toggles and dialogs once', () => {
+    withTwoTabs();
     const tab = vi.spyOn(actions, 'switchTab').mockImplementation(() => {});
     const palette = vi.fn();
     useStore.setState({ setPalette: palette } as never);
@@ -457,5 +494,98 @@ describe('keybindings', () => {
     // The chord is over: the next key is the terminal's too.
     const next = key({ key: 'z', code: 'KeyZ' });
     expect(handleKey(next, 'terminal')).toBe(false);
+  });
+
+  it('does not swallow single-stroke disabled commands, but swallows disabled chord completions', () => {
+    const runSpy = vi.spyOn(commands['find.open'], 'run');
+    try {
+      // No active FindTarget and no terminal -> find.open is disabled.
+      expect(commandEnabled('find.open')).toBe(false);
+      useKeys.setState({
+        effective: [
+          { key: 'cmd+f', command: 'find.open', when: 'terminal' },
+          { key: 'ctrl+k f', command: 'find.open', when: 'terminal' },
+        ],
+      });
+      const single = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, cancelable: true });
+      expect(handleKey(single, 'terminal')).toBe(false);
+      expect(single.defaultPrevented).toBe(false);
+      expect(runSpy).not.toHaveBeenCalled();
+
+      // A pending chord whose completion is disabled still preventsDefault so the second key doesn't leak.
+      const first = new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, cancelable: true });
+      expect(handleKey(first, 'terminal')).toBe(true);
+      expect(first.defaultPrevented).toBe(true);
+      const second = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', cancelable: true });
+      expect(handleKey(second, 'terminal')).toBe(true);
+      expect(second.defaultPrevented).toBe(true);
+      expect(runSpy).not.toHaveBeenCalled();
+    } finally {
+      runSpy.mockRestore();
+    }
+  });
+
+  it('routes find.open/next/previous to activeFindTarget and handles Cmd+F from non-Monaco inputs without stealing from Monaco', () => {
+    useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
+    const open = vi.fn();
+    const next = vi.fn();
+    const previous = vi.fn();
+    const off = installPageKeys();
+
+    const pane = document.createElement('div');
+    pane.className = 'pane';
+    const paneInput = document.createElement('input');
+    pane.append(paneInput);
+
+    const monacoPane = document.createElement('div');
+    monacoPane.className = 'pane';
+    const monaco = document.createElement('div');
+    monaco.className = 'monaco-editor';
+    const monacoTa = document.createElement('textarea');
+    monaco.append(monacoTa);
+    monacoPane.append(monaco);
+
+    document.body.append(pane, monacoPane);
+    const dispose = registerFindTarget({ id: 'pane:test', open, next, previous, isActive: () => true }, pane);
+    try {
+      paneInput.focus();
+      expect(commandEnabled('find.open')).toBe(true);
+      expect(commandEnabled('find.next')).toBe(true);
+      expect(commandEnabled('find.previous')).toBe(true);
+
+      const evOpen = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      paneInput.dispatchEvent(evOpen);
+      expect(evOpen.defaultPrevented).toBe(true);
+      expect(open).toHaveBeenCalledTimes(1);
+
+      const evNext = new KeyboardEvent('keydown', { key: 'g', code: 'KeyG', metaKey: true, bubbles: true, cancelable: true });
+      paneInput.dispatchEvent(evNext);
+      expect(evNext.defaultPrevented).toBe(true);
+      expect(next).toHaveBeenCalledTimes(1);
+
+      const evPrev = new KeyboardEvent('keydown', {
+        key: 'g',
+        code: 'KeyG',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      paneInput.dispatchEvent(evPrev);
+      expect(evPrev.defaultPrevented).toBe(true);
+      expect(previous).toHaveBeenCalledTimes(1);
+
+      // Inside .monaco-editor, Cmd+F is NOT stolen by installPageKeys.
+      monacoTa.focus();
+      const evMonaco = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      monacoTa.dispatchEvent(evMonaco);
+      expect(evMonaco.defaultPrevented).toBe(false);
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      off();
+      pane.remove();
+      monacoPane.remove();
+    }
   });
 });

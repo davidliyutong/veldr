@@ -16,13 +16,15 @@
 // it can go down and across, the others go; one shown later (the other
 // version, inline) starts where the last one was.
 
-import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Search, X, ZoomIn, ZoomOut, MoveHorizontal } from 'lucide-react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Copy, MoveHorizontal, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../contextMenu';
+import { useFindTarget } from '../findTarget';
 import { t } from '../i18n';
-import { isCommandKey } from '../keymap';
+import { isCommandKey, keyHint } from '../keymap';
 import { documentOptions, loadPdfJs, pdfL10n, type PdfJs } from '../pdf/pdfjs';
 import { PDF_VIEW_CLASS } from '../pdf/scope';
-import { findCount } from './FindBar';
+import { PaneFindBar } from './FindBar';
 
 /** How long a new version waits for its page in view to be drawn before it
  * is shown anyway. */
@@ -127,7 +129,9 @@ export interface PdfViewProps {
 }
 
 export function PdfView({ blob, url, version, title, scroll }: PdfViewProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
+  const targetKey = `pdf:${useId()}`;
   const link = useRef(scroll);
   link.current = scroll;
   const [pdf, setPdf] = useState<PdfJs>();
@@ -140,8 +144,10 @@ export function PdfView({ blob, url, version, title, scroll }: PdfViewProps) {
   const [scale, setScale] = useState(1);
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState('');
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [focusSeq, setFocusSeq] = useState(0);
   const [matches, setMatches] = useState<{ current: number; total: number }>({ current: 0, total: 0 });
-  const findInput = useRef<HTMLInputElement>(null);
   const queryRef = useRef('');
   queryRef.current = finding ? query : '';
 
@@ -286,30 +292,39 @@ export function PdfView({ blob, url, version, title, scroll }: PdfViewProps) {
     if (!viewer || !pages) return;
     viewer.currentPageNumber = Math.min(Math.max(1, n), pages);
   };
-  const zoom = (how: 'in' | 'out' | 'width') => {
+  const zoom = (how: 'in' | 'out' | 'width' | 'reset') => {
     const viewer = v();
     if (!viewer) return;
     if (how === 'in') viewer.increaseScale();
     else if (how === 'out') viewer.decreaseScale();
+    else if (how === 'reset') viewer.currentScaleValue = 'auto';
     else viewer.currentScaleValue = 'page-width';
   };
-  const findParams = (q: string, type: '' | 'again', previous = false) => ({
+  const findParams = (q: string, type: '' | 'again', previous = false, cs = caseSensitive, ww = wholeWord) => ({
     source: null,
     type,
     query: q,
-    caseSensitive: false,
-    entireWord: false,
+    caseSensitive: cs,
+    entireWord: ww,
     highlightAll: true,
     findPrevious: previous,
     matchDiacritics: false,
   });
-  const search = (q: string, type: '' | 'again', previous = false) => gen.current?.bus.dispatch('find', findParams(q, type, previous));
-  const openFind = () => {
+  const search = (q: string, type: '' | 'again', previous = false, cs = caseSensitive, ww = wholeWord) =>
+    gen.current?.bus.dispatch('find', findParams(q, type, previous, cs, ww));
+  const openFind = (seed?: string) => {
     setFinding(true);
-    requestAnimationFrame(() => {
-      findInput.current?.focus({ preventScroll: true });
-      findInput.current?.select();
-    });
+    setFocusSeq((n) => n + 1);
+    const nextQuery = seed !== undefined && seed !== '' ? seed : query;
+    if (seed !== undefined && seed !== '') setQuery(seed);
+    if (nextQuery) search(nextQuery, '');
+  };
+  const stepFind = (previous: boolean) => {
+    if (!finding || !query) {
+      openFind();
+      return;
+    }
+    search(query, 'again', previous);
   };
   const closeFind = () => {
     setFinding(false);
@@ -319,14 +334,52 @@ export function PdfView({ blob, url, version, title, scroll }: PdfViewProps) {
     gen.current?.box.focus({ preventScroll: true });
   };
 
+  useFindTarget(
+    targetKey,
+    rootRef,
+    {
+      open: openFind,
+      next: () => stepFind(false),
+      previous: () => stepFind(true),
+      close: closeFind,
+      priority: 2,
+    },
+    !failed,
+  );
+
+  const onBodyContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.find-bar')) return;
+    const rawSel = window.getSelection?.()?.toString() ?? '';
+    const trimmedSel = rawSel.trim();
+    const seed =
+      trimmedSel && !trimmedSel.includes('\n') && !trimmedSel.includes('\r') && trimmedSel.length <= 200 ? trimmedSel : undefined;
+    const entries: MenuEntry[] = [];
+    if (rawSel)
+      entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => void navigator.clipboard?.writeText(rawSel).catch(() => {}) });
+    entries.push({ label: t('preview.pdf.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });
+    entries.push('sep');
+    entries.push({ label: t('preview.pdf.resetZoom'), icon: <RotateCcw />, run: () => zoom('reset') });
+    openMenu(e, entries);
+  };
+
   return (
     <div
       className={PDF_VIEW_CLASS}
+      ref={rootRef}
       onKeyDown={(e) => {
         if (isCommandKey(e.nativeEvent, 'find.open') || ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f')) {
           e.preventDefault();
           e.stopPropagation();
           openFind();
+        } else if (isCommandKey(e.nativeEvent, 'find.next')) {
+          e.preventDefault();
+          e.stopPropagation();
+          stepFind(false);
+        } else if (isCommandKey(e.nativeEvent, 'find.previous')) {
+          e.preventDefault();
+          e.stopPropagation();
+          stepFind(true);
         }
       }}
     >
@@ -372,63 +425,40 @@ export function PdfView({ blob, url, version, title, scroll }: PdfViewProps) {
         <button className="icon" title={t('preview.pdf.fitWidth')} aria-label={t('preview.pdf.fitWidth')} onClick={() => zoom('width')}>
           <MoveHorizontal />
         </button>
-        <button className="icon" title={t('preview.pdf.find')} aria-label={t('preview.pdf.find')} onClick={openFind}>
+        <button className="icon" title={t('preview.pdf.find')} aria-label={t('preview.pdf.find')} onClick={() => openFind()}>
           <Search />
         </button>
       </div>
-      <div className="pdf-body" ref={host} aria-label={title}>
+      <div className="pdf-body" ref={host} aria-label={title} onContextMenu={onBodyContextMenu}>
         {finding && (
-          <div className="find-bar" data-float="" role="search" aria-label={t('preview.pdf.find')} onMouseDown={(e) => e.stopPropagation()}>
-            <div className={`find-field ${query && matches.total === 0 ? 'none' : ''}`}>
-              <input
-                ref={findInput}
-                className="find-input"
-                value={query}
-                placeholder={t('find.placeholder')}
-                aria-label={t('find.placeholder')}
-                spellCheck={false}
-                autoComplete="off"
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  search(e.target.value, '');
-                }}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    search(query, 'again', e.shiftKey);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    closeFind();
-                  }
-                }}
-              />
-            </div>
-            <span className="find-count small muted" aria-live="polite">
-              {findCount({ query, total: matches.total, selected: matches.current > 0 ? matches.current - 1 : undefined })}
-            </span>
-            <button
-              className="icon"
-              title={t('preview.pdf.findPrevious')}
-              aria-label={t('preview.pdf.findPrevious')}
-              disabled={!matches.total}
-              onClick={() => search(query, 'again', true)}
-            >
-              <ChevronUp />
-            </button>
-            <button
-              className="icon"
-              title={t('preview.pdf.findNext')}
-              aria-label={t('preview.pdf.findNext')}
-              disabled={!matches.total}
-              onClick={() => search(query, 'again')}
-            >
-              <ChevronDown />
-            </button>
-            <button className="icon" title={t('find.close')} aria-label={t('find.close')} onClick={closeFind}>
-              <X />
-            </button>
-          </div>
+          <PaneFindBar
+            query={query}
+            onQueryChange={(next) => {
+              setQuery(next);
+              search(next, '');
+            }}
+            total={matches.total}
+            selected={matches.current > 0 ? matches.current - 1 : undefined}
+            focusSeq={focusSeq}
+            caseSensitive={caseSensitive}
+            onToggleCaseSensitive={() => {
+              const next = !caseSensitive;
+              setCaseSensitive(next);
+              if (query) search(query, '', false, next, wholeWord);
+            }}
+            wholeWord={wholeWord}
+            onToggleWholeWord={() => {
+              const next = !wholeWord;
+              setWholeWord(next);
+              if (query) search(query, '', false, caseSensitive, next);
+            }}
+            label={t('preview.pdf.find')}
+            previousLabel={t('preview.pdf.findPrevious')}
+            nextLabel={t('preview.pdf.findNext')}
+            onPrevious={() => stepFind(true)}
+            onNext={() => stepFind(false)}
+            onClose={closeFind}
+          />
         )}
         {loading && !failed && <div className="pad muted pdf-note">{t('preview.loading')}</div>}
         {failed && <div className="pad error pdf-note">{t('preview.pdf.failed')}</div>}

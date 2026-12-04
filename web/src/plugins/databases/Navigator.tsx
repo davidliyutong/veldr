@@ -3,9 +3,10 @@
 // one chosen, each with its columns. Both lists are the app's trees
 // (components/tree): rows chosen with a press or the keyboard (↑ ↓ Home
 // End, ← → to fold and unfold, Enter), their tools shown while pointed at.
-import { useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useId, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { Pencil, PlugZap, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { Section, TreeRow, navigationKey, type NavRow } from '../../components/tree';
+import { useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
 import { Engine, ObjectKind, type DbColumn, type DbConnectionSummary, type DbObject, type DbSchemaResult } from './api';
 import { groupObjects, matchRanges, objectKey, qualifiedName, sameObject, type ObjectRef } from './model';
@@ -94,10 +95,11 @@ export interface NavigatorProps {
 
 export function Navigator(p: NavigatorProps) {
   const source = p.sqlitePath !== '' || p.selectedConnId !== '';
+  const sideRef = useRef<HTMLElement>(null);
   return (
-    <aside className="db-side" hidden={p.hidden}>
+    <aside className="db-side" ref={sideRef} hidden={p.hidden}>
       {p.sqlitePath ? <SqliteSource path={p.sqlitePath} allowWrite={p.sqliteAllowWrite} /> : <Connections {...p} />}
-      {source && <Objects {...p} />}
+      {source && <Objects {...p} sideRef={sideRef} />}
     </aside>
   );
 }
@@ -237,9 +239,27 @@ function columnTitle(c: DbColumn): string {
     .join(' · ');
 }
 
-function Objects(p: NavigatorProps) {
+function Objects(p: NavigatorProps & { sideRef: RefObject<HTMLElement | null> }) {
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const searchRef = useRef<HTMLInputElement>(null);
+  const targetKey = `db-nav:${useId()}`;
+
+  useFindTarget(
+    targetKey,
+    p.sideRef,
+    {
+      open(seed?: string) {
+        if (seed) setQuery(seed);
+        searchRef.current?.focus({ preventScroll: true });
+        searchRef.current?.select();
+      },
+      close() {
+        if (query) setQuery('');
+      },
+    },
+    !p.hidden,
+  );
   const objects = p.schema?.objects ?? [];
   const groups = useMemo(() => groupObjects(objects, query), [objects, query]);
   const byKey = useMemo(() => new Map(objects.map((o) => [objectKey(o), o])), [objects]);
@@ -280,6 +300,7 @@ function Objects(p: NavigatorProps) {
       <label className="db-search">
         <Search />
         <input
+          ref={searchRef}
           type="search"
           spellCheck={false}
           placeholder={t('databases.filterObjects')}

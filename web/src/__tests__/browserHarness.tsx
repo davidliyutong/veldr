@@ -22,10 +22,13 @@ import {
   createDesktopHost,
   setHostForTest,
   type BrowserCreateOptions,
+  type BrowserFindInPageArgs,
+  type BrowserFoundInPageEvent,
   type BrowserNavState,
   type BrowserPopupClosed,
   type BrowserPopupOpen,
   type BrowserShortcutEvent,
+  type BrowserStopFindAction,
   type BrowserViewFocus,
   type BrowserViewResult,
   type HostPorts,
@@ -117,6 +120,8 @@ export interface FakeDesktopHost {
   browserDestroys: string[];
   browserClosePopups: string[];
   browserFocuses: string[];
+  browserFindInPages: BrowserFindInPageArgs[];
+  browserStopFindInPages: Array<{ viewId: string; action?: BrowserStopFindAction }>;
   browserReparents: Array<{ viewId: string; target: unknown }>;
   profileDeletes: string[];
   profileSyncs: number;
@@ -135,6 +140,7 @@ export interface FakeDesktopHost {
   emitPopupClosed(ev: BrowserPopupClosed): void;
   emitViewFocus(ev: BrowserViewFocus): void;
   emitShortcut(ev: BrowserShortcutEvent): void;
+  emitFoundInPage(ev: BrowserFoundInPageEvent): void;
   emitVscodeFocus(ev: VscodeViewFocus): void;
   emitAppIcon(ev: WebAppIconUpdate): void;
   install(): void;
@@ -149,6 +155,7 @@ export function createFakeDesktopHost(): FakeDesktopHost {
   const popupClosedListeners = new Set<(ev: BrowserPopupClosed) => void>();
   const viewFocusListeners = new Set<(ev: BrowserViewFocus) => void>();
   const shortcutListeners = new Set<(ev: BrowserShortcutEvent) => void>();
+  const foundInPageListeners = new Set<(ev: BrowserFoundInPageEvent) => void>();
   const vscodeFocusListeners = new Set<(ev: VscodeViewFocus) => void>();
   const appIconListeners = new Set<(ev: WebAppIconUpdate) => void>();
 
@@ -165,6 +172,8 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     browserDestroys: [],
     browserClosePopups: [],
     browserFocuses: [],
+    browserFindInPages: [],
+    browserStopFindInPages: [],
     browserReparents: [],
     profileDeletes: [],
     profileSyncs: 0,
@@ -192,6 +201,9 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     },
     emitShortcut(ev) {
       for (const fn of shortcutListeners) fn(ev);
+    },
+    emitFoundInPage(ev) {
+      for (const fn of foundInPageListeners) fn(ev);
     },
     emitVscodeFocus(ev) {
       for (const fn of vscodeFocusListeners) fn(ev);
@@ -268,6 +280,12 @@ export function createFakeDesktopHost(): FakeDesktopHost {
       focus(viewId) {
         fake.browserFocuses.push(viewId);
       },
+      findInPage(args) {
+        fake.browserFindInPages.push(args);
+      },
+      stopFindInPage(viewId, action) {
+        fake.browserStopFindInPages.push({ viewId, ...(action ? { action } : {}) });
+      },
       onOpen: () => () => {},
       onKeyUp: () => () => {},
       onNavState(fn) {
@@ -289,6 +307,10 @@ export function createFakeDesktopHost(): FakeDesktopHost {
       onShortcut(fn) {
         shortcutListeners.add(fn);
         return () => shortcutListeners.delete(fn);
+      },
+      onFoundInPage(fn) {
+        foundInPageListeners.add(fn);
+        return () => foundInPageListeners.delete(fn);
       },
     },
     profiles: {

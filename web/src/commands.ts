@@ -7,6 +7,7 @@
 import { actions, attentionList, current, placeOpen } from './actions';
 import { hasClosed } from './closedPanes';
 import { closeDetachedWindow, DETACHED_ALLOWED_COMMANDS, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from './detachedWindow';
+import { activeFindTarget, type FindTarget } from './findTarget';
 import { fullDiskAccessAvailable, openFullDiskAccess } from './fullDiskAccess';
 import { defineCommands } from './keymap';
 import { openPaneMenu } from './menus';
@@ -119,13 +120,44 @@ const withTab = (fn: (m: string, ws: string, index: number) => void) => () => {
   if (c) fn(c.m, c.ws, c.index);
 };
 
-/** The next or previous match of the open search, or the search opened in
- * the focused terminal. */
-const find = (forward: boolean) => () => {
-  const c = focused();
-  if (useFind.getState().terminal) findStep(forward);
-  else if (c?.terminal) openFind(c.m, c.terminal);
-};
+/** Synthesizes a FindTarget for the focused terminal when no registered
+ * surface owns Find right now. */
+function terminalFindTarget(): FindTarget | undefined {
+  if (!hasTerminal()) return undefined;
+  return {
+    id: 'terminal',
+    isActive: hasTerminal,
+    open(seed?: string) {
+      const c = focused();
+      if (!c?.terminal) return;
+      const h = paneHandle(c.m, c.terminal);
+      if (h) h.openFind();
+      else openFind(c.m, c.terminal, seed);
+    },
+    next() {
+      const c = focused();
+      if (useFind.getState().terminal) findStep(true);
+      else if (c?.terminal) openFind(c.m, c.terminal);
+    },
+    previous() {
+      const c = focused();
+      if (useFind.getState().terminal) findStep(false);
+      else if (c?.terminal) openFind(c.m, c.terminal);
+    },
+  };
+}
+
+/** Single-line non-input page selection suitable for seeding Find, if any. */
+function selectionSeed(): string | undefined {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+  const active = document.activeElement;
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return undefined;
+  const raw = window.getSelection?.()?.toString().trim();
+  if (!raw || raw.includes('\n') || raw.includes('\r') || raw.length > 200) return undefined;
+  return raw;
+}
+
+const resolveFind = (): FindTarget | undefined => activeFindTarget() ?? terminalFindTarget();
 
 /** tab.select1 to tab.select9; the ninth is the last tab, as in browsers
  * (the settings tab, when open). */
@@ -301,7 +333,7 @@ export const commands: Record<string, CommandDef> = {
     },
   },
   'pane.leave': {
-    enabled: hasPane,
+    enabled: () => hasPane() || (typeof document !== 'undefined' && !!document.activeElement?.closest?.('.pane, .pane-header')),
     run() {
       const active = document.activeElement as HTMLElement | null;
       const header = active?.closest<HTMLElement>('.pane-header');
@@ -384,17 +416,23 @@ export const commands: Record<string, CommandDef> = {
   'pane.undoClose': { enabled: () => changes() && hasClosed(), run: () => actions.undoClose() },
 
   'find.open': {
-    enabled: hasTerminal,
+    enabled: () => !!resolveFind(),
     run() {
-      const c = focused();
-      if (!c?.terminal) return;
-      const h = paneHandle(c.m, c.terminal);
-      if (h) h.openFind();
-      else openFind(c.m, c.terminal);
+      resolveFind()?.open(selectionSeed());
     },
   },
-  'find.next': { enabled: hasTerminal, run: find(true) },
-  'find.previous': { enabled: hasTerminal, run: find(false) },
+  'find.next': {
+    enabled: () => !!resolveFind()?.next,
+    run() {
+      resolveFind()?.next?.();
+    },
+  },
+  'find.previous': {
+    enabled: () => !!resolveFind()?.previous,
+    run() {
+      resolveFind()?.previous?.();
+    },
+  },
 };
 
 // Gate main-window-only commands so shortcuts, menu commands or palette calls

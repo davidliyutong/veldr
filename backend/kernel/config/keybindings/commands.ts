@@ -236,8 +236,9 @@ export const COMMANDS: readonly Command[] = [
   // The System Monitor & Task Manager plugin's panel (web/src/plugins/monitor).
   cmd('view.panel.monitor', 'view'),
   // The Project Search plugin's panel (web/src/plugins/search); as VS
-  // Code's search view. Other systems keep Ctrl+Shift+F for Find.
-  cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f')),
+  // Code's search view on macOS. Other systems keep Ctrl+Shift+F for Find
+  // and bind Search to Ctrl+Alt+F.
+  cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f'), on(winLinuxAll, 'ctrl+alt+f')),
   // The Agent Collaboration plugin's panel (web/src/plugins/collab).
   cmd('view.panel.collab', 'view'),
   // The whiteboard plugin's panel of every board (web/src/plugins/whiteboard).

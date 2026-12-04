@@ -90,6 +90,12 @@ export const channels = {
   browserViewFocus: HOST_ENDPOINTS['browser.viewFocus'].channel,
   /** shell → page: app shortcut intercepted inside a native browser view. */
   browserShortcut: HOST_ENDPOINTS['browser.shortcut'].channel,
+  /** page → shell: run native findInPage inside a tracked browser view. */
+  browserFindInPage: HOST_ENDPOINTS['browser.findInPage'].channel,
+  /** page → shell: stop native findInPage inside a tracked browser view. */
+  browserStopFindInPage: HOST_ENDPOINTS['browser.stopFindInPage'].channel,
+  /** shell → page: match count update pushed from Electron's found-in-page event. */
+  browserFoundInPage: HOST_ENDPOINTS['browser.foundInPage'].channel,
   /** page → shell (main only), answered: clear and remove a deleted profile's partition. */
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
   /** page → shell, answered: refresh profile whitelist from built-in Hub /api/web-apps. */

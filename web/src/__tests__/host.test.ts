@@ -81,6 +81,9 @@ function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
       onPopupClosed: () => () => {},
       onViewFocus: () => () => {},
       onShortcut: () => () => {},
+      findInPage: () => {},
+      stopFindInPage: () => {},
+      onFoundInPage: () => () => {},
     },
     profiles: {
       deletePartition: async () => true,
@@ -218,6 +221,9 @@ describe('host adapter layer', () => {
       h.browser.onPopupClosed(() => {})();
       h.browser.onViewFocus(() => {})();
       h.browser.onShortcut(() => {})();
+      h.browser.findInPage({ viewId: 'v1', text: 'abc' });
+      h.browser.stopFindInPage('v1');
+      h.browser.onFoundInPage(() => {})();
       h.vscode.place('c1', null);
       h.vscode.destroy('c1');
       h.vscode.focus('c1');
@@ -482,5 +488,58 @@ describe('host adapter layer', () => {
     const tooMany = Array.from({ length: CONTRACT_LIMITS.maxWebApps + 1 }, (_, i) => ({ app: `a${i}`, icon: png }));
     expect(decodeEndpointResult('profiles.appIcons', { icons: tooMany }).ok).toBe(false);
     expect(HOST_ENDPOINTS['profiles.appIcons'].fallback).toEqual({ icons: [] });
+  });
+
+  it('validates browser.findInPage, browser.stopFindInPage, and browser.foundInPage contract schemas and delegates to preload', () => {
+    expect(
+      decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'hello', forward: true, findNext: false, matchCase: true }),
+    ).toEqual({
+      ok: true,
+      value: { viewId: 'a|p1', text: 'hello', forward: true, findNext: false, matchCase: true },
+    });
+    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: '' }).ok).toBe(false);
+    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'a'.repeat(CONTRACT_LIMITS.maxFindTextLen + 1) }).ok).toBe(
+      false,
+    );
+    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'bad\ntext' }).ok).toBe(false);
+    expect(decodeEndpointParams('browser.findInPage', { viewId: 'a|p1', text: 'ok', extra: 1 }).ok).toBe(false);
+
+    expect(decodeEndpointParams('browser.stopFindInPage', { viewId: 'a|p1' })).toEqual({ ok: true, value: { viewId: 'a|p1' } });
+    expect(decodeEndpointParams('browser.stopFindInPage', { viewId: 'a|p1', action: 'keepSelection' })).toEqual({
+      ok: true,
+      value: { viewId: 'a|p1', action: 'keepSelection' },
+    });
+    expect(decodeEndpointParams('browser.stopFindInPage', { viewId: 'a|p1', action: 'bogus' }).ok).toBe(false);
+
+    expect(decodeEndpointParams('browser.foundInPage', { viewId: 'a|p1', activeMatchOrdinal: 1, matches: 3, finalUpdate: true })).toEqual({
+      ok: true,
+      value: { viewId: 'a|p1', activeMatchOrdinal: 1, matches: 3, finalUpdate: true },
+    });
+    expect(decodeEndpointParams('browser.foundInPage', { viewId: 'a|p1', activeMatchOrdinal: -1, matches: 3, finalUpdate: true }).ok).toBe(
+      false,
+    );
+
+    const findSpy = vi.fn();
+    const stopSpy = vi.fn();
+    let foundCb: ((ev: { viewId: string; activeMatchOrdinal: number; matches: number; finalUpdate: boolean }) => void) | undefined;
+    const h = createDesktopHost(
+      fullShell({
+        browser: {
+          ...fullShell().browser!,
+          findInPage: findSpy,
+          stopFindInPage: stopSpy,
+          onFoundInPage: (fn) => ((foundCb = fn), () => (foundCb = undefined)),
+        },
+      }),
+    );
+    const seen: unknown[] = [];
+    const off = h.browser.onFoundInPage((ev) => seen.push(ev));
+    h.browser.findInPage({ viewId: 'a|p1', text: 'abc', matchCase: true });
+    h.browser.stopFindInPage('a|p1', 'clearSelection');
+    foundCb?.({ viewId: 'a|p1', activeMatchOrdinal: 2, matches: 4, finalUpdate: true });
+    off();
+    expect(findSpy).toHaveBeenCalledWith({ viewId: 'a|p1', text: 'abc', matchCase: true });
+    expect(stopSpy).toHaveBeenCalledWith({ viewId: 'a|p1', action: 'clearSelection' });
+    expect(seen).toEqual([{ viewId: 'a|p1', activeMatchOrdinal: 2, matches: 4, finalUpdate: true }]);
   });
 });

@@ -18,11 +18,15 @@ import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
 import {
   CONTRACT_LIMITS,
   type BrowserCreateOptions,
+  type BrowserFindInPageArgs,
+  type BrowserFoundInPageEvent,
   type BrowserNavError,
   type BrowserNavState,
   type BrowserPopupClosed,
   type BrowserPopupOpen,
   type BrowserShortcutEvent,
+  type BrowserStopFindAction,
+  type BrowserStopFindInPageArgs,
   type BrowserViewResult,
   type ViewRect,
 } from '../../web/src/host/contract';
@@ -133,6 +137,8 @@ export interface BrowserWebContentsLike extends LifecycleWebContentsLike {
   close(): void;
   setUserAgent(ua: string): void;
   openDevTools(options: { mode: 'detach' }): void;
+  findInPage?(text: string, options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean }): number;
+  stopFindInPage?(action: BrowserStopFindAction): void;
   executeJavaScriptInIsolatedWorld?(worldId: number, scripts: ReadonlyArray<BrowserScriptSource>, userGesture?: boolean): Promise<unknown>;
   setWindowOpenHandler(handler: (details: { url: string; frameName: string; disposition: string }) => WindowOpenHandlerResponse): void;
   on(event: 'will-navigate', listener: (event: { preventDefault(): void }, url: string) => void): void;
@@ -150,6 +156,10 @@ export interface BrowserWebContentsLike extends LifecycleWebContentsLike {
   on(event: 'before-input-event', listener: (event: { preventDefault(): void }, input: BrowserInputEventLike) => void): void;
   on(event: 'input-event', listener: (event: unknown, inputEvent: BrowserRawInputEventLike) => void): void;
   on(event: 'focus', listener: () => void): void;
+  on(
+    event: 'found-in-page',
+    listener: (event: unknown, result: { activeMatchOrdinal: number; matches: number; finalUpdate: boolean }) => void,
+  ): void;
   on(event: 'media-started-playing', listener: () => void): void;
   on(event: 'media-paused', listener: () => void): void;
   on(event: 'devtools-opened', listener: () => void): void;
@@ -571,6 +581,32 @@ export class BrowserHost {
     return true;
   }
 
+  /** Runs Chromium's native find-in-page on a tracked view owned by `windowId`. */
+  findInPage(windowId: string, args: BrowserFindInPageArgs): boolean {
+    const entry = this.registry.get(regKey(windowId, args.viewId));
+    if (!entry) return false;
+    const wc = this.liveContents(windowId, args.viewId);
+    if (!wc || typeof wc.findInPage !== 'function') return false;
+    if (!args.text || args.text.length > CONTRACT_LIMITS.maxFindTextLen) return false;
+    if (entry.state === 'frozen') void this.unfreezeEntry(entry);
+    wc.findInPage(args.text, {
+      ...(args.forward !== undefined ? { forward: args.forward } : {}),
+      ...(args.findNext !== undefined ? { findNext: args.findNext } : {}),
+      ...(args.matchCase !== undefined ? { matchCase: args.matchCase } : {}),
+    });
+    return true;
+  }
+
+  /** Stops an active find-in-page session on a tracked view owned by `windowId`. */
+  stopFindInPage(windowId: string, args: BrowserStopFindInPageArgs): boolean {
+    const entry = this.registry.get(regKey(windowId, args.viewId));
+    if (!entry) return false;
+    const wc = this.liveContents(windowId, args.viewId);
+    if (!wc || typeof wc.stopFindInPage !== 'function') return false;
+    wc.stopFindInPage(args.action ?? 'clearSelection');
+    return true;
+  }
+
   /** Opens detached DevTools ONLY after verifying `viewId` belongs to `callerWindowId`. */
   openDevTools(callerWindowId: string, viewId: string): boolean {
     const entry = this.registry.get(regKey(callerWindowId, viewId));
@@ -937,6 +973,19 @@ export class BrowserHost {
       if (win && !win.isDestroyed()) {
         win.send(channels.browserViewFocus, { viewId: entry.viewId });
       }
+    });
+
+    wc.on('found-in-page', (_event, result) => {
+      const win = this.deps.getWindow(entry.windowId);
+      if (!win || win.isDestroyed() || !result) return;
+      const clamp = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.min(CONTRACT_LIMITS.maxFindMatches, Math.trunc(n))) : 0);
+      const payload: BrowserFoundInPageEvent = {
+        viewId: entry.viewId,
+        activeMatchOrdinal: clamp(result.activeMatchOrdinal),
+        matches: clamp(result.matches),
+        finalUpdate: Boolean(result.finalUpdate),
+      };
+      win.send(channels.browserFoundInPage, payload);
     });
 
     wc.on('media-started-playing', () => {

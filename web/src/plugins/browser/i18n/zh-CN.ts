@@ -25,6 +25,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'browser.reload': '重新加载',
   'browser.stopLoading': '停止加载',
   'browser.more': '更多操作',
+  'browser.find': '在页面中查找',
   'browser.devtools': '开发者工具',
   'browser.address': '地址',
   'browser.addressPlaceholder': '地址或端口（3000）',

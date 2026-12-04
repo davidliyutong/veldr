@@ -226,6 +226,32 @@ export interface BrowserShortcutEvent {
   shift: boolean;
 }
 
+/** Request to find text in a native browser WebContentsView (`webContents.findInPage`). */
+export interface BrowserFindInPageArgs {
+  viewId: string;
+  text: string;
+  forward?: boolean;
+  findNext?: boolean;
+  matchCase?: boolean;
+}
+
+/** Action passed to Electron's `webContents.stopFindInPage`. */
+export type BrowserStopFindAction = 'clearSelection' | 'keepSelection' | 'activateSelection';
+
+/** Request to stop an active find-in-page session in a native browser view. */
+export interface BrowserStopFindInPageArgs {
+  viewId: string;
+  action?: BrowserStopFindAction;
+}
+
+/** Match count and active ordinal pushed from Electron's `found-in-page` event. */
+export interface BrowserFoundInPageEvent {
+  viewId: string;
+  activeMatchOrdinal: number;
+  matches: number;
+  finalUpdate: boolean;
+}
+
 /** Result of refreshing the main process's profile partition whitelist from /api/web-apps. */
 export interface ProfileSyncResult {
   ok: boolean;
@@ -513,6 +539,8 @@ export const CONTRACT_LIMITS = {
   maxBrowserShortcuts: 64,
   maxShortcutLen: 64,
   maxShortcutKeyLen: 32,
+  maxFindTextLen: 1024,
+  maxFindMatches: 1_000_000,
   maxNavTitleLen: 512,
   maxFaviconLen: 49_152,
   /** A Web App icon's `data:` URL: base64 of at most 32 KiB and its prefix. */
@@ -601,6 +629,10 @@ const BROWSER_NAV_STATE_KEYS: ReadonlySet<string> = new Set([
 const BROWSER_NAV_ERROR_KEYS: ReadonlySet<string> = new Set(['code', 'text', 'url']);
 const BROWSER_POPUP_OPEN_KEYS: ReadonlySet<string> = new Set(['viewId', 'openerViewId', 'url', 'profile']);
 const BROWSER_POPUP_CLOSED_KEYS: ReadonlySet<string> = new Set(['viewId', 'openerViewId']);
+const BROWSER_FIND_IN_PAGE_KEYS: ReadonlySet<string> = new Set(['viewId', 'text', 'forward', 'findNext', 'matchCase']);
+const BROWSER_STOP_FIND_KEYS: ReadonlySet<string> = new Set(['viewId', 'action']);
+const BROWSER_STOP_FIND_ACTIONS: ReadonlySet<string> = new Set(['clearSelection', 'keepSelection', 'activateSelection']);
+const BROWSER_FOUND_IN_PAGE_KEYS: ReadonlySet<string> = new Set(['viewId', 'activeMatchOrdinal', 'matches', 'finalUpdate']);
 const VSCODE_OPEN_KEYS: ReadonlySet<string> = new Set(['viewId', 'machineId', 'folder', 'hubId']);
 const NOTIFY_OPTION_KEYS: ReadonlySet<string> = new Set(['title', 'body', 'tag', 'silent', 'urgency', 'target']);
 const NOTIFY_URGENCIES: ReadonlySet<string> = new Set(['normal', 'critical', 'low']);
@@ -1343,6 +1375,93 @@ const browserShortcutEventSchema: Schema<BrowserShortcutEvent> = {
       ctrl: raw.ctrl,
       alt: raw.alt,
       shift: raw.shift,
+    });
+  },
+};
+
+const browserFindInPageSchema: Schema<BrowserFindInPageArgs> = {
+  description: 'native browser find-in-page request',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen, maxFindTextLen: CONTRACT_LIMITS.maxFindTextLen },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!BROWSER_FIND_IN_PAGE_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (
+      typeof raw.text !== 'string' ||
+      raw.text.length === 0 ||
+      raw.text.length > CONTRACT_LIMITS.maxFindTextLen ||
+      CONTROL_CHARS.test(raw.text)
+    ) {
+      return fail('invalid find text');
+    }
+    const out: BrowserFindInPageArgs = { viewId: raw.viewId, text: raw.text };
+    if (raw.forward !== undefined) {
+      if (typeof raw.forward !== 'boolean') return fail('invalid forward');
+      out.forward = raw.forward;
+    }
+    if (raw.findNext !== undefined) {
+      if (typeof raw.findNext !== 'boolean') return fail('invalid findNext');
+      out.findNext = raw.findNext;
+    }
+    if (raw.matchCase !== undefined) {
+      if (typeof raw.matchCase !== 'boolean') return fail('invalid matchCase');
+      out.matchCase = raw.matchCase;
+    }
+    return ok(out);
+  },
+};
+
+const browserStopFindInPageSchema: Schema<BrowserStopFindInPageArgs> = {
+  description: 'native browser stop find-in-page request',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!BROWSER_STOP_FIND_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    const out: BrowserStopFindInPageArgs = { viewId: raw.viewId };
+    if (raw.action !== undefined) {
+      if (typeof raw.action !== 'string' || !BROWSER_STOP_FIND_ACTIONS.has(raw.action)) return fail('invalid stop action');
+      out.action = raw.action as BrowserStopFindAction;
+    }
+    return ok(out);
+  },
+};
+
+const browserFoundInPageSchema: Schema<BrowserFoundInPageEvent> = {
+  description: 'native browser found-in-page event',
+  limits: { maxViewIdLen: CONTRACT_LIMITS.maxViewIdLen, maxFindMatches: CONTRACT_LIMITS.maxFindMatches },
+  decode(raw) {
+    if (!isPlainObject(raw)) return fail('expected object');
+    for (const k of Object.keys(raw)) {
+      if (!BROWSER_FOUND_IN_PAGE_KEYS.has(k)) return fail('unexpected key');
+    }
+    if (typeof raw.viewId !== 'string' || !VIEW_ID_RE.test(raw.viewId)) return fail('invalid viewId');
+    if (
+      typeof raw.activeMatchOrdinal !== 'number' ||
+      !Number.isInteger(raw.activeMatchOrdinal) ||
+      raw.activeMatchOrdinal < 0 ||
+      raw.activeMatchOrdinal > CONTRACT_LIMITS.maxFindMatches
+    ) {
+      return fail('invalid activeMatchOrdinal');
+    }
+    if (
+      typeof raw.matches !== 'number' ||
+      !Number.isInteger(raw.matches) ||
+      raw.matches < 0 ||
+      raw.matches > CONTRACT_LIMITS.maxFindMatches
+    ) {
+      return fail('invalid matches');
+    }
+    if (typeof raw.finalUpdate !== 'boolean') return fail('invalid finalUpdate');
+    return ok({
+      viewId: raw.viewId,
+      activeMatchOrdinal: raw.activeMatchOrdinal,
+      matches: raw.matches,
+      finalUpdate: raw.finalUpdate,
     });
   },
 };
@@ -2385,6 +2504,30 @@ export const HOST_ENDPOINTS = {
     modes: ALL_MODES,
     params: browserShortcutEventSchema,
   },
+  'browser.findInPage': {
+    name: 'browser.findInPage',
+    channel: 'desktop:browser-find-in-page',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserFindInPageSchema,
+  },
+  'browser.stopFindInPage': {
+    name: 'browser.stopFindInPage',
+    channel: 'desktop:browser-stop-find-in-page',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserStopFindInPageSchema,
+  },
+  'browser.foundInPage': {
+    name: 'browser.foundInPage',
+    channel: 'desktop:browser-found-in-page',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: browserFoundInPageSchema,
+  },
 
   // Browser identity partitions & Web Apps whitelist
   'profiles.deletePartition': {
@@ -2816,6 +2959,9 @@ export interface DesktopBrowser {
   onPopupClosed?: EventMethod<'browser.popupClosed'>;
   onViewFocus?: EventMethod<'browser.viewFocus'>;
   onShortcut?: EventMethod<'browser.shortcut'>;
+  findInPage?: SendMethod<'browser.findInPage'>;
+  stopFindInPage?: SendMethod<'browser.stopFindInPage'>;
+  onFoundInPage?: EventMethod<'browser.foundInPage'>;
 }
 
 export interface DesktopProfiles {

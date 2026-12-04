@@ -251,6 +251,12 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       focus(viewId) {
         shell.browser?.focus?.(viewId);
       },
+      findInPage(args) {
+        shell.browser?.findInPage?.(args);
+      },
+      stopFindInPage(viewId, action) {
+        shell.browser?.stopFindInPage?.(action ? { viewId, action } : { viewId });
+      },
       onOpen(fn) {
         return shell.browser?.onOpen ? shell.browser.onOpen(fn) : noop;
       },
@@ -271,6 +277,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
       onShortcut(fn) {
         return shell.browser?.onShortcut ? shell.browser.onShortcut(fn) : noop;
+      },
+      onFoundInPage(fn) {
+        return shell.browser?.onFoundInPage ? shell.browser.onFoundInPage(fn) : noop;
       },
     },
 

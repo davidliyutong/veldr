@@ -1,10 +1,13 @@
 import type {
   BrowserCreateOptions,
+  BrowserFindInPageArgs,
+  BrowserFoundInPageEvent,
   BrowserNavState,
   BrowserPopupClosed,
   BrowserPopupOpen,
   BrowserReparentArgs,
   BrowserShortcutEvent,
+  BrowserStopFindAction,
   BrowserViewFocus,
   BrowserViewResult,
   SwipeKey,
@@ -48,6 +51,10 @@ export interface BrowserHostPort {
   closePopup(viewId: string): void;
   /** Moves keyboard focus into a visible native browser view. */
   focus(viewId: string): void;
+  /** Runs Chromium native find-in-page inside a native browser view. */
+  findInPage(args: BrowserFindInPageArgs): void;
+  /** Stops an active find-in-page session inside a native browser view. */
+  stopFindInPage(viewId: string, action?: BrowserStopFindAction): void;
   /** Subscribes to legacy popup URLs requested by embedded browser guests. */
   onOpen(fn: (url: string) => void): () => void;
   /** Subscribes to swipe/push-to-talk modifier key releases inside browser views. */
@@ -62,4 +69,6 @@ export interface BrowserHostPort {
   onViewFocus(fn: (focus: BrowserViewFocus) => void): () => void;
   /** Subscribes to app shortcuts intercepted inside native browser views. */
   onShortcut(fn: (shortcut: BrowserShortcutEvent) => void): () => void;
+  /** Subscribes to find-in-page match counts pushed by native browser views. */
+  onFoundInPage(fn: (result: BrowserFoundInPageEvent) => void): () => void;
 }

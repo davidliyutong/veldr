@@ -27,6 +27,7 @@ export const en = {
   'browser.reload': 'Reload',
   'browser.stopLoading': 'Stop loading',
   'browser.more': 'More actions',
+  'browser.find': 'Find in page',
   'browser.devtools': 'Developer Tools',
   'browser.address': 'Address',
   'browser.addressPlaceholder': 'Address or port (3000)',

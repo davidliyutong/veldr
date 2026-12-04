@@ -180,6 +180,14 @@ export function handleKey(ev: KeyboardEvent, ctx: KeyContext = keyContext()): bo
       ev.preventDefault();
       return true;
     case 'run':
+      if (!commandEnabled(step.result.command)) {
+        // Pending chords always swallow their closing stroke, and Close
+        // commands (Cmd+W / Cmd+Shift+W) stay swallowed on pinned tabs or
+        // view-only pages so they never leak to close the window.
+        if (!prev && !CLOSE_COMMANDS.has(step.result.command)) return false;
+        ev.preventDefault();
+        return true;
+      }
       ev.preventDefault();
       // A held key repeats only some commands; a chord's last stroke runs.
       if (ev.repeat && !prev && !REPEATING_COMMANDS.has(step.result.command)) return true;
@@ -267,10 +275,13 @@ export function installPageKeys(target: Window = window): () => void {
     if (!el?.closest || el.closest('.term-host')) return;
     if (el.closest(OWN_KEYS) && handleFieldChord(ev)) return;
     if (el.closest('.pane-header') || el.closest('.inline-edit')) return;
+    const allowFind = !el.closest('.monaco-editor, iframe, .find-bar');
     if (el.closest('.pane, .monaco-editor') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
-      handleEditorKey(ev);
+      if (handleEditorKey(ev)) return;
+      if (allowFind && el.closest(OWN_KEYS)) handleEditorKey(ev, FIND_COMMANDS);
     } else if (el.closest('.settings-panel') && el.closest(OWN_KEYS)) {
-      handleEditorKey(ev, SETTINGS_FIELD_COMMANDS);
+      if (handleEditorKey(ev, SETTINGS_FIELD_COMMANDS)) return;
+      if (allowFind) handleEditorKey(ev, FIND_COMMANDS);
     }
   };
   const onKey = (ev: KeyboardEvent) => {
@@ -294,7 +305,8 @@ export function handleForwardedShortcut(stroke: string, ctx: KeyContext = keyCon
   const step = feedStroke(bindings(), pending, stroke, ctx);
   setPending(step.pending);
   if (step.result.kind === 'run') {
-    if (commandEnabled(step.result.command)) runCommand(step.result.command);
+    if (!commandEnabled(step.result.command)) return false;
+    runCommand(step.result.command);
     return true;
   }
   return step.result.kind === 'pending' || step.result.kind === 'swallow';
@@ -331,6 +343,10 @@ const SETTINGS_FIELD_COMMANDS: ReadonlySet<string> = new Set(
   [...EDITOR_COMMANDS].filter((c) => c !== 'pane.leave' && c !== BrowserCommand.FocusAddress),
 );
 
+/** Find commands routed from non-Monaco pane/panel/settings inputs when a
+ * FindTarget is active (Monaco and iframes keep their own native Find). */
+const FIND_COMMANDS: ReadonlySet<string> = new Set(['find.open', 'find.next', 'find.previous']);
+
 /** Runs one of EDITOR_COMMANDS when `ev` matches a single-stroke binding for
  * it in the terminal context (used in capture phase inside Monaco editors
  * and pane inputs, so the key reaches the app before the editor consumes
@@ -342,7 +358,7 @@ export function handleEditorKey(ev: KeyboardEvent, only: ReadonlySet<string> = E
   if (!stroke) return false;
   const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && only.has(b.command));
   if (!match) return false;
-  if (match.command === BrowserCommand.FocusAddress && !commandEnabled(match.command)) return false;
+  if ((match.command === BrowserCommand.FocusAddress || FIND_COMMANDS.has(match.command)) && !commandEnabled(match.command)) return false;
   ev.preventDefault();
   ev.stopPropagation();
   if (!ev.repeat || REPEATING_COMMANDS.has(match.command)) runCommand(match.command);

@@ -7,6 +7,7 @@ import keyTable from './testdata/vt-keys.json';
 import { describe, expect, it } from 'vitest';
 import { trampolines, vtFromBytes } from '../vt/module';
 import { keyInput, type KeyOptions } from '../vt/input';
+import { compileFindQuery, findTextMatches, setFindOptions, useFind } from '../vt/find';
 import { CLEAR, createRenderer, drawRow, type Overlay } from '../vt/renderer';
 import {
   F_BOLD,
@@ -550,5 +551,27 @@ describe('Canvas 2D renderer', () => {
       ['fill', '#0a0a0a', 0, 0, 35, 37],
       ['fill', `#${ansi[4].toString(16).padStart(6, '0')}`, 0, 0, 8, 16],
     ]);
+  });
+});
+
+describe('vt/find matching helpers', () => {
+  it('supports case sensitivity, whole word, regex, invalid regex handling, and zero-width safety', () => {
+    const sample = 'Foo foo foobar FOO foo.';
+    expect(findTextMatches(sample, 'foo')).toHaveLength(5);
+    expect(findTextMatches(sample, 'foo', { caseSensitive: true })).toHaveLength(3);
+    expect(findTextMatches(sample, 'foo', { wholeWord: true })).toHaveLength(4);
+    expect(findTextMatches(sample, 'foo', { caseSensitive: true, wholeWord: true })).toHaveLength(2);
+    expect(findTextMatches(sample, 'foo(?:bar)?', { regex: true })).toHaveLength(5);
+    expect(findTextMatches(sample, '^', { regex: true })).toEqual([]);
+    expect(findTextMatches('ab', 'a*', { regex: true })).toEqual([{ start: 0, end: 1 }]);
+
+    const bad = compileFindQuery('[unterminated', { regex: true });
+    expect(bad.re).toBeUndefined();
+    expect(bad.error).toBeTruthy();
+
+    setFindOptions({ caseSensitive: true, regex: true });
+    expect(useFind.getState().caseSensitive).toBe(true);
+    expect(useFind.getState().regex).toBe(true);
+    setFindOptions({ caseSensitive: false, regex: false });
   });
 });

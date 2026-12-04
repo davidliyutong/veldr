@@ -12,6 +12,8 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
 import { MediaView, PreviewPane } from '../components/PreviewPane';
+import { isItem, useMenu } from '../contextMenu';
+import { activeFindTarget, resetFindTargets } from '../findTarget';
 import { useStore } from '../state/store';
 import type { MachineState, MachineStatus } from '../lib/machine';
 import { t } from '../i18n';
@@ -50,6 +52,8 @@ describe('PreviewPane binary transition', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+    resetFindTargets();
+    useMenu.setState({ menu: undefined });
     vi.unstubAllGlobals();
   });
 
@@ -136,6 +140,76 @@ describe('PreviewPane binary transition', () => {
     } finally {
       definePlugins([]);
     }
+  });
+
+  it('supports in-pane find with highlighting/stepping and body right-click context menu', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('Alpha beta ALPHA alpha.', { status: 200 })),
+    );
+    await act(async () => {
+      root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:p3', path: '/srv/doc.txt' }));
+    });
+    await flush();
+
+    // Right-click preview body opens context menu with Find, Copy Path, Download.
+    const body = host.querySelector<HTMLElement>('.preview-body')!;
+    await act(async () => body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })));
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toContain(t('preview.find'));
+    expect(items.map((i) => i.label)).toContain(t('preview.copyPath'));
+    expect(items.map((i) => i.label)).toContain(t('preview.download'));
+
+    // Trigger Find via FindTarget (focus inside preview pane).
+    host.querySelector<HTMLElement>('.preview')!.focus();
+    const target = activeFindTarget();
+    expect(target?.id).toBe('pane:m:preview:p3');
+    await act(async () => target!.open('alpha'));
+
+    const marks = () => [...host.querySelectorAll('mark.preview-find-mark')];
+    expect(marks()).toHaveLength(3);
+    expect(marks()[0].classList.contains('current')).toBe(true);
+    expect(host.querySelector('.find-count')?.textContent).toBe('1 of 3');
+
+    await act(async () => target!.next?.());
+    expect(marks()[1].classList.contains('current')).toBe(true);
+    expect(host.querySelector('.find-count')?.textContent).toBe('2 of 3');
+
+    // Toggle Match Case -> only exact lowercase "alpha" matches.
+    const caseBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('find.matchCase')}"]`)!;
+    await act(async () => caseBtn.click());
+    expect(marks()).toHaveLength(1);
+    expect(host.querySelector('.find-count')?.textContent).toBe('1 of 1');
+
+    // Close find removes highlights cleanly.
+    await act(async () => target!.close?.());
+    expect(host.querySelector('.find-bar')).toBeNull();
+    expect(marks()).toHaveLength(0);
+  });
+
+  it('highlights rendered Markdown preview matches and cleans up cleanly on close and toggle', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('# Heading\n\nFind **needle** and another needle here.\n', { status: 200 })),
+    );
+    await act(async () => {
+      root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:md1', path: '/srv/README.md' }));
+    });
+    await flush();
+
+    host.querySelector<HTMLElement>('.preview')!.focus();
+    const target = activeFindTarget();
+    await act(async () => target!.open('needle'));
+    expect(host.querySelectorAll('mark.preview-find-mark')).toHaveLength(2);
+    expect(host.querySelector('.find-count')?.textContent).toBe('1 of 2');
+
+    // Switching to raw source while find is open stays healthy and still highlights both matches.
+    const toggle = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('preview.source')}"]`)!;
+    await act(async () => toggle.click());
+    expect(host.querySelectorAll('mark.preview-find-mark')).toHaveLength(2);
+
+    await act(async () => target!.close?.());
+    expect(host.querySelectorAll('mark.preview-find-mark')).toHaveLength(0);
   });
 });
 

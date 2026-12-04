@@ -170,6 +170,11 @@ describe('keybindings', () => {
       ['windows-browser', 'find.open', ['ctrl+shift+f']],
       ['linux-browser', 'find.open', ['ctrl+shift+f']],
       ['mac-browser', 'find.open', ['cmd+f']],
+      ['mac', 'view.panel.search', ['cmd+shift+f']],
+      ['windows', 'view.panel.search', ['ctrl+alt+f']],
+      ['linux', 'view.panel.search', ['ctrl+alt+f']],
+      ['windows-browser', 'view.panel.search', ['ctrl+alt+f']],
+      ['linux-browser', 'view.panel.search', ['ctrl+alt+f']],
       ['mac', 'pane.close', ['cmd+w']],
       ['windows', 'tab.close', ['ctrl+shift+w']],
       ['linux', 'tab.close', ['ctrl+shift+w']],
@@ -254,7 +259,7 @@ describe('keybindings', () => {
         // Tab's ctrl+t, the browsers' key (the user's choice over the
         // shells' transpose and fzf's file search).
         const k = seq[0];
-        const terminalKey = ((k.ctrl || k.alt) && !k.cmd && !k.shift && /^[a-z]$/.test(k.key)) || functionKey.test(k.key);
+        const terminalKey = (k.ctrl !== k.alt && !k.cmd && !k.shift && /^[a-z]$/.test(k.key)) || functionKey.test(k.key);
         const taken =
           r.command === 'pane.leave' ||
           (r.command === 'browser.focusAddress' && r.when === 'editor') ||

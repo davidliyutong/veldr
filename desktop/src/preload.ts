@@ -155,6 +155,9 @@ const shared = {
     onPopupClosed: (fn: (closed: EndpointParams<'browser.popupClosed'>) => void) => listenEndpoint('browser.popupClosed', fn),
     onViewFocus: (fn: (focus: EndpointParams<'browser.viewFocus'>) => void) => listenEndpoint('browser.viewFocus', fn),
     onShortcut: (fn: (shortcut: EndpointParams<'browser.shortcut'>) => void) => listenEndpoint('browser.shortcut', fn),
+    findInPage: (args: EndpointParams<'browser.findInPage'>) => sendValidated('browser.findInPage', args),
+    stopFindInPage: (args: EndpointParams<'browser.stopFindInPage'>) => sendValidated('browser.stopFindInPage', args),
+    onFoundInPage: (fn: (result: EndpointParams<'browser.foundInPage'>) => void) => listenEndpoint('browser.foundInPage', fn),
   },
   profilesMain: {
     deletePartition: (profileId: string) => invokeValidated('profiles.deletePartition', profileId),

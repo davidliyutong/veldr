@@ -110,6 +110,22 @@
   flex: none;
   margin-left: auto;
 }
+.browser-slot-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.browser-find-strip {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
 .browser-slot {
   position: relative;
   flex: 1;

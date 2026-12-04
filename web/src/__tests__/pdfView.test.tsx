@@ -10,6 +10,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
+import { isItem, useMenu } from '../contextMenu';
+import { activeFindTarget, resetFindTargets } from '../findTarget';
+import { t } from '../i18n';
 import { PDF_VIEW_CLASS, PDF_VIEW_SCOPE, ROOT_PROPERTIES, ROOT_SET_BY_PDFJS, scopePdfViewerCss } from '../pdf/scope';
 import { createRoot, type Root } from 'react-dom/client';
 
@@ -238,6 +241,66 @@ describe('PdfView', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(v.eventBus.dispatched.find(([n]) => n === 'find')?.[1]).toMatchObject({ query: 'theorem', type: '' });
+  });
+
+  it('registers FindTarget reachable from enclosing pane header and provides right-click menu', async () => {
+    // Wrap host inside a .pane with a .pane-header sibling, mirroring PreviewPane.
+    const pane = document.createElement('div');
+    pane.className = 'pane';
+    pane.setAttribute('data-m', 'local');
+    pane.setAttribute('data-pane', 'preview:pdf1');
+    const header = document.createElement('button');
+    header.className = 'pane-header';
+    header.setAttribute('data-m', 'local');
+    header.setAttribute('data-pane', 'preview:pdf1');
+    pane.append(header, host);
+    document.body.append(pane);
+    try {
+      await show('v1', '2-1');
+      await flush();
+      const v = viewers[0];
+
+      // Focusing the pane header still resolves PdfView's FindTarget.
+      header.focus();
+      const target = activeFindTarget();
+      expect(target).toBeDefined();
+      await act(async () => target!.open('lemma'));
+      expect(v.eventBus.dispatched.find(([n]) => n === 'find')?.[1]).toMatchObject({ query: 'lemma', type: '' });
+
+      await act(async () => target!.next?.());
+      expect(v.eventBus.dispatched.at(-1)).toEqual([
+        'find',
+        expect.objectContaining({ query: 'lemma', type: 'again', findPrevious: false }),
+      ]);
+      await act(async () => target!.previous?.());
+      expect(v.eventBus.dispatched.at(-1)).toEqual([
+        'find',
+        expect.objectContaining({ query: 'lemma', type: 'again', findPrevious: true }),
+      ]);
+
+      // Toggle Match Case forwards caseSensitive: true.
+      const caseBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('find.matchCase')}"]`)!;
+      await act(async () => caseBtn.click());
+      expect(v.eventBus.dispatched.at(-1)).toEqual(['find', expect.objectContaining({ query: 'lemma', caseSensitive: true })]);
+
+      // Right-click on .pdf-body opens context menu with Find and Reset Zoom.
+      const body = host.querySelector<HTMLElement>('.pdf-body')!;
+      v.currentScaleValue = 'page-width';
+      await act(async () => body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 20, clientY: 20 })));
+      const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      expect(items.map((i) => i.label)).toContain(t('preview.pdf.find'));
+      expect(items.map((i) => i.label)).toContain(t('preview.pdf.resetZoom'));
+      await act(async () => items.find((i) => i.label === t('preview.pdf.resetZoom'))!.run!());
+      expect(v.currentScaleValue).toBe('auto');
+
+      await act(async () => target!.close?.());
+      expect(v.eventBus.dispatched.at(-1)?.[0]).toBe('findbarclose');
+    } finally {
+      resetFindTargets();
+      useMenu.setState({ menu: undefined });
+      document.body.append(host);
+      pane.remove();
+    }
   });
 });
 

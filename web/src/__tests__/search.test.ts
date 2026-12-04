@@ -13,6 +13,8 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
 import { t } from '../i18n';
+import { isItem, useMenu } from '../contextMenu';
+import { activeFindTarget, panelFindKey, resetFindTargets } from '../findTarget';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
@@ -162,6 +164,8 @@ describe('the panel', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+    resetFindTargets();
+    useMenu.setState({ menu: undefined });
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -275,5 +279,52 @@ describe('the panel', () => {
         return { values };
       });
     }
+  });
+
+  it('registers FindTarget to focus query input and opens right-click context menu on file and match rows', async () => {
+    const clipboard = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: clipboard }, configurable: true });
+    setSearch({
+      query: 'needle',
+      result: {
+        m: 'a',
+        key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }),
+        data: result,
+      },
+    });
+    await act(async () => root.render(createElement(SearchPanel)));
+
+    // FindTarget focuses and selects query input when focus is inside the search panel.
+    const resultsEl = host.querySelector<HTMLElement>('.search-results')!;
+    resultsEl.focus();
+    const target = activeFindTarget();
+    expect(target?.id).toBe(panelFindKey('search'));
+    await act(async () => target!.open());
+    expect(document.activeElement).toBe(host.querySelector('.search-field input'));
+
+    // Right-click a file row: Open, Copy Path, Add to Exclude (no Copy Line).
+    const fileRow = host.querySelector<HTMLElement>('.search-file')!;
+    await act(async () => fileRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
+    let items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('search.menu.open'), t('search.menu.copyPath'), t('search.menu.exclude')]);
+    await act(async () => items.find((i) => i.label === t('search.menu.copyPath'))!.run!());
+    expect(clipboard).toHaveBeenCalledWith('/home/u/w1/src/a.go');
+
+    // Right-click a match row: Open, Copy Path, Copy Line, Add to Exclude.
+    const matchRow = host.querySelector<HTMLElement>('.search-match')!;
+    await act(async () => matchRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
+    items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([
+      t('search.menu.open'),
+      t('search.menu.copyPath'),
+      t('search.menu.copyLine'),
+      t('search.menu.exclude'),
+    ]);
+    await act(async () => items.find((i) => i.label === t('search.menu.copyLine'))!.run!());
+    expect(clipboard).toHaveBeenLastCalledWith('func Needle() {} // needle');
+
+    await act(async () => items.find((i) => i.label === t('search.menu.exclude'))!.run!());
+    expect(useSearch.getState().exclude).toBe('src/a.go');
+    expect(useSearch.getState().details).toBe(true);
   });
 });

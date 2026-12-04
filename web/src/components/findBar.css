@@ -1,0 +1,36 @@
+/* Reusable PaneFindBar extensions & preview text-match highlights. */
+
+.find-bar.inline {
+  position: static;
+  top: auto;
+  right: auto;
+  max-width: 100%;
+  box-shadow: none;
+}
+
+.find-bar.preview-find-bar {
+  top: calc(var(--h-toolbar) + 6px);
+}
+
+.find-field .icon.find-opt {
+  min-width: calc(var(--ctl-sm) - 2px);
+  height: calc(var(--ctl-sm) - 2px);
+  border-radius: var(--radius-sm);
+}
+
+.find-field .icon.find-opt.on {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.preview-find-mark {
+  background: color-mix(in srgb, var(--warning) 35%, transparent);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0;
+}
+
+.preview-find-mark.current {
+  background: var(--accent);
+  color: var(--on-accent);
+}

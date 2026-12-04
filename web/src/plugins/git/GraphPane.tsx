@@ -15,7 +15,9 @@ import { Picker, type PickerItem } from '../../components/Picker';
 import { useSize } from '../../lib/sizes';
 import { useScrollView } from '../../lib/windowed';
 import { openMenu, type MenuEntry } from '../../contextMenu';
+import { paneFindKey, useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
+import * as L from '../../term/layout';
 import type { PaneViewProps } from '../api';
 import { gitApi, errorText, GitError, type Commit, type Ref, type Stash, type StatusFile } from './api';
 import { appendCommits, layoutGraph, newPaging, type GraphCommit, type Paging } from './graph';
@@ -169,6 +171,8 @@ export function GraphPane({ m, view }: PaneViewProps) {
   // Drawn for a view 600 high until the list is measured.
   const scroll = useScrollView(600, ROW_H, 10);
   const [loadingMore, setLoadingMore] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   // The log follows the refs (HEAD, branches, tags, stashes), not the
   // working tree: the uncommitted row comes from the status.
@@ -261,6 +265,39 @@ export function GraphPane({ m, view }: PaneViewProps) {
   const badges = useMemo(() => badgesOf(data?.refs ?? [], data?.branch, data?.head, remotes), [data, remotes]);
   const hits = useMemo(() => (query ? rows.flatMap((r, i) => (matches(r, query) ? [i] : [])) : []), [rows, query]);
   const [hit, setHit] = useState(0);
+
+  useFindTarget(paneFindKey(m, L.viewKey(view.id)), rootRef, {
+    open(seed?: string) {
+      if (seed) {
+        setQuery(seed);
+        setHit(0);
+      }
+      searchRef.current?.focus({ preventScroll: true });
+      searchRef.current?.select();
+    },
+    next() {
+      if (!query) {
+        searchRef.current?.focus({ preventScroll: true });
+        searchRef.current?.select();
+        return;
+      }
+      if (hits.length) setHit((h) => (h + 1) % hits.length);
+    },
+    previous() {
+      if (!query) {
+        searchRef.current?.focus({ preventScroll: true });
+        searchRef.current?.select();
+        return;
+      }
+      if (hits.length) setHit((h) => (h + hits.length - 1) % hits.length);
+    },
+    close() {
+      if (query) {
+        setQuery('');
+        setHit(0);
+      }
+    },
+  });
 
   // Layout: rows of ROW_H, the selected row's details under it.
   const selIndex = selected ? rows.findIndex((r) => r.hash === selected) : -1;
@@ -447,7 +484,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
   };
 
   return (
-    <div className="git-graph">
+    <div className="git-graph" ref={rootRef}>
       <div className="git-graph-bar">
         <GitBranch className="muted" />
         <Picker
@@ -468,6 +505,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
         <span className="git-search">
           <Search />
           <input
+            ref={searchRef}
             value={query}
             placeholder={t('git.graph.search')}
             aria-label={t('git.graph.search')}

@@ -23,6 +23,7 @@ import { useStore, type SettingsView } from '../state/store';
 import { GuiEnableButton, GuiMachineStatus } from '../gui/GuiMenus';
 import { hasMessage, t } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
+import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { actions } from '../actions';
 import { isMac, useKeys } from '../keybindings';
 import {
@@ -165,10 +166,22 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const keysFile = useKeys((k) => k.file);
   const plugins = usePluginList((s) => s.list);
   const core = useCorePages((s) => s.list);
+  const rootRef = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
 
   // Shown, the tab gives the keyboard to its search.
   useEffect(() => search.current?.focus({ preventScroll: true }), []);
+
+  useFindTarget(SETTINGS_FIND_KEY, rootRef, {
+    open(seed?: string) {
+      if (seed) setQuery(seed);
+      search.current?.focus({ preventScroll: true });
+      search.current?.select();
+    },
+    close() {
+      if (query) setQuery('');
+    },
+  });
 
   // A scope of a machine that is gone (or not listed yet) is the user's.
   const machine = view.machine ? machines.find((m) => m.id === view.machine) : undefined;
@@ -242,7 +255,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const Core = currentPage?.core?.component;
 
   return (
-    <div className="settings-page" aria-label={t('settings.title')}>
+    <div className="settings-page" ref={rootRef} aria-label={t('settings.title')}>
       <div className="settings-head">
         <label className="settings-search">
           <Search />

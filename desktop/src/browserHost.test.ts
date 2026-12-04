@@ -13,7 +13,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
 import { APP_NAME, APP_SLUG } from '../../web/src/brand';
-import type { BrowserNavState, BrowserPopupClosed, BrowserPopupOpen, BrowserShortcutEvent, ViewRect } from '../../web/src/host/contract';
+import {
+  CONTRACT_LIMITS,
+  type BrowserNavState,
+  type BrowserPopupClosed,
+  type BrowserPopupOpen,
+  type BrowserShortcutEvent,
+  type ViewRect,
+} from '../../web/src/host/contract';
 import { channels } from './bridge';
 import {
   BrowserHost,
@@ -74,6 +81,8 @@ class FakeWebContents implements BrowserWebContentsLike {
   goBackCount = 0;
   goForwardCount = 0;
   closeCount = 0;
+  readonly findCalls: Array<{ text: string; options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean } }> = [];
+  readonly stopFindActions: string[] = [];
 
   isDestroyed() {
     return this.destroyed;
@@ -128,6 +137,13 @@ class FakeWebContents implements BrowserWebContentsLike {
   openDevTools(options: { mode: 'detach' }) {
     this.devToolsModes.push(options.mode);
     this.devtoolsOpen = true;
+  }
+  findInPage(text: string, options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean }) {
+    this.findCalls.push({ text, options });
+    return this.findCalls.length;
+  }
+  stopFindInPage(action: 'clearSelection' | 'keepSelection' | 'activateSelection') {
+    this.stopFindActions.push(action);
   }
   setWindowOpenHandler(handler: (details: { url: string; frameName: string; disposition: string }) => WindowOpenHandlerResponse) {
     this.windowOpenHandler = handler;
@@ -907,4 +923,41 @@ test("a Web App view's favicon is offered as the app's icon; other views' are no
   f.createdViews[1]!.webContents.emit('page-favicon-updated', {}, [icon]);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual(offered, [['chat', icon]]);
+});
+
+test('findInPage and stopFindInPage enforce window ownership, validate bounds, and relay found-in-page updates', async () => {
+  const f = await createFixture();
+  f.host.create('main', { viewId: 'v1', url: 'https://example.com/' });
+  f.host.place('main', 'v1', { x: 0, y: 0, width: 600, height: 400 });
+  const wc = f.createdViews[0]!.webContents;
+
+  // Another window cannot search or stop find in a view it does not own.
+  assert.equal(f.host.findInPage('det1', { viewId: 'v1', text: 'hello' }), false);
+  assert.equal(f.host.stopFindInPage('det1', { viewId: 'v1' }), false);
+  assert.equal(wc.findCalls.length, 0);
+
+  // Empty and oversized queries are refused.
+  assert.equal(f.host.findInPage('main', { viewId: 'v1', text: '' }), false);
+  assert.equal(f.host.findInPage('main', { viewId: 'v1', text: 'a'.repeat(CONTRACT_LIMITS.maxFindTextLen + 1) }), false);
+
+  // Valid search calls webContents.findInPage with options.
+  assert.equal(f.host.findInPage('main', { viewId: 'v1', text: 'needle', forward: true, findNext: false, matchCase: true }), true);
+  assert.deepEqual(wc.findCalls, [{ text: 'needle', options: { forward: true, findNext: false, matchCase: true } }]);
+
+  // Chromium found-in-page event is clamped and relayed to the owning window.
+  wc.emit('found-in-page', {}, { activeMatchOrdinal: 2, matches: 5, finalUpdate: true });
+  wc.emit('found-in-page', {}, { activeMatchOrdinal: -3, matches: CONTRACT_LIMITS.maxFindMatches + 99, finalUpdate: false });
+  const foundMsgs = f.windows
+    .get('main')!
+    .sent.filter((m) => m.channel === channels.browserFoundInPage)
+    .map((m) => m.payload);
+  assert.deepEqual(foundMsgs, [
+    { viewId: 'v1', activeMatchOrdinal: 2, matches: 5, finalUpdate: true },
+    { viewId: 'v1', activeMatchOrdinal: 0, matches: CONTRACT_LIMITS.maxFindMatches, finalUpdate: false },
+  ]);
+
+  // Stopping find clears selection by default and honors explicit actions.
+  assert.equal(f.host.stopFindInPage('main', { viewId: 'v1' }), true);
+  assert.equal(f.host.stopFindInPage('main', { viewId: 'v1', action: 'keepSelection' }), true);
+  assert.deepEqual(wc.stopFindActions, ['clearSelection', 'keepSelection']);
 });

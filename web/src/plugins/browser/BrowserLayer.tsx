@@ -6,10 +6,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { CONTRACT_LIMITS, host, hostCaps } from '../../host';
+import { CONTRACT_LIMITS, host, hostCaps, type BrowserFoundInPageEvent } from '../../host';
 import { actions, focusPaneInLayout } from '../../actions';
+import { PaneFindBar } from '../../components/FindBar';
 import { PREVIEW_CYCLE_COMMAND } from '../../components/terminalPreview/cycle';
 import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
+import { paneFindKey, setNativeFindTarget, useFindTarget, withPreferredFindTarget } from '../../findTarget';
+import { t } from '../../i18n';
 import { useKeys, type Binding } from '../../keybindings';
 import { applies, handleForwardedShortcut } from '../../keymap';
 import { gestureOf } from '../../keys';
@@ -76,6 +79,9 @@ const PRIORITY_COMMANDS: readonly string[] = [
   BrowserCommand.Reload,
   BrowserCommand.Open,
   BrowserCommand.Forwards,
+  'find.open',
+  'find.next',
+  'find.previous',
   'app.commandPalette',
   'tab.close',
   'pane.close',
@@ -146,6 +152,9 @@ function destroyNativeFrame(k: string) {
   if (isPopupFrame(k)) b.closePopup(vid);
   else b.destroy(vid);
 }
+
+/** Per-frame subscribers for Electron `browser.foundInPage` updates. */
+const foundListeners = new Map<string, (ev: BrowserFoundInPageEvent) => void>();
 
 /** The browser panes' layer: native WebContentsView coordinator; mounted once per page. */
 export function BrowserLayer() {
@@ -254,21 +263,38 @@ export function BrowserLayer() {
         const k = frameKeyOfNativeViewId(ev.viewId);
         setNativeFocused(k);
         const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
-        if (fr) terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
+        if (fr) {
+          setNativeFindTarget(paneFindKey(fr.m, L.viewKey(fr.id)));
+          terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
+        }
       }),
     );
     offs.push(
       b.onShortcut((ev) => {
         const k = frameKeyOfNativeViewId(ev.viewId);
         const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
-        if (fr) terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
+        if (fr) {
+          const pane = L.viewKey(fr.id);
+          terms.mutate(fr.m, (l) => focusPaneInLayout(l, pane));
+          withPreferredFindTarget(paneFindKey(fr.m, pane), () => handleForwardedShortcut(ev.stroke, 'terminal'));
+          return;
+        }
         handleForwardedShortcut(ev.stroke, 'terminal');
+      }),
+    );
+    offs.push(
+      b.onFoundInPage((ev) => {
+        const k = frameKeyOfNativeViewId(ev.viewId);
+        foundListeners.get(k)?.(ev);
       }),
     );
     if (hostCaps().forwards) {
       offs.push(host().forwards.onChanged(applyRemoteForwardsEvent));
     }
-    const onHostFocus = () => setNativeFocused(undefined);
+    const onHostFocus = () => {
+      setNativeFocused(undefined);
+      setNativeFindTarget(undefined);
+    };
     window.addEventListener('focus', onHostFocus);
     offs.push(() => window.removeEventListener('focus', onHostFocus));
     return () => {
@@ -427,18 +453,138 @@ function useKeepAlive(k: string, page: Page) {
 }
 
 /** The body of a browser pane on screen: the layer places the pane's native
- * WebContentsView over it. */
+ * WebContentsView over it, with an inline top-right <PaneFindBar /> strip when
+ * find-in-page is active so the native view resizes beneath it without occlusion. */
 export function BrowserSlot({ m, id, children }: { m: string; id: string; children?: ReactNode }) {
+  const wrapRef = useRef<HTMLDivElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const k = frameKey(m, id);
+  const viewId = nativeViewId(k);
+  const hasPage = useFrames((s) => !!s.pages[k]);
+  const pageSrc = useFrames((s) => s.pages[k]?.src);
+  const [finding, setFinding] = useState(false);
+  const [query, setQuery] = useState('');
+  const [matchCase, setMatchCase] = useState(false);
+  const [focusSeq, setFocusSeq] = useState(0);
+  const [matches, setMatches] = useState<{ total: number; selected?: number }>({ total: 0 });
+  const findingRef = useRef(false);
+  findingRef.current = finding;
+
   useLayoutEffect(() => showSlot({ m, id }, ref.current!), [m, id]);
-  // The pane may have moved without changing its size.
+  // The pane may have moved or toggled the find strip without changing outer size.
   useLayoutEffect(() => {
     if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
   });
+
+  // Subscribe to Chromium `found-in-page` updates while the find bar is open.
+  useEffect(() => {
+    if (!finding) return;
+    const onResult = (ev: BrowserFoundInPageEvent) => {
+      setMatches({
+        total: ev.matches,
+        selected: ev.matches > 0 && ev.activeMatchOrdinal > 0 ? ev.activeMatchOrdinal - 1 : undefined,
+      });
+    };
+    foundListeners.set(k, onResult);
+    return () => {
+      if (foundListeners.get(k) === onResult) foundListeners.delete(k);
+    };
+  }, [k, finding]);
+
+  // Clear or close find when the page unloads or navigates.
+  useEffect(() => {
+    if (!hasPage && findingRef.current) {
+      setFinding(false);
+      setMatches({ total: 0 });
+      host().browser.stopFindInPage(viewId, 'clearSelection');
+    } else if (findingRef.current) {
+      setMatches({ total: 0 });
+    }
+  }, [hasPage, pageSrc, viewId]);
+
+  // Stop any active find session if the slot unmounts while open.
+  useEffect(() => {
+    return () => {
+      if (findingRef.current) host().browser.stopFindInPage(viewId, 'clearSelection');
+    };
+  }, [viewId]);
+
+  const runFind = (text: string, opts: { forward?: boolean; findNext?: boolean; matchCase?: boolean }) => {
+    if (!text) {
+      host().browser.stopFindInPage(viewId, 'clearSelection');
+      setMatches({ total: 0 });
+      return;
+    }
+    host().browser.findInPage({ viewId, text, ...opts });
+  };
+
+  const openFind = (seed?: string) => {
+    if (!hasPage) return;
+    setFinding(true);
+    setFocusSeq((n) => n + 1);
+    const nextQuery = seed !== undefined && seed !== '' ? seed : query;
+    if (seed !== undefined && seed !== '') setQuery(seed);
+    if (nextQuery) runFind(nextQuery, { forward: true, findNext: false, matchCase });
+  };
+
+  const stepFind = (forward: boolean) => {
+    if (!hasPage) return;
+    if (!finding || !query) {
+      openFind();
+      return;
+    }
+    runFind(query, { forward, findNext: true, matchCase });
+  };
+
+  const closeFind = () => {
+    setFinding(false);
+    setMatches({ total: 0 });
+    host().browser.stopFindInPage(viewId, 'clearSelection');
+    host().browser.focus(viewId);
+  };
+
+  useFindTarget(
+    paneFindKey(m, L.viewKey(id)),
+    wrapRef,
+    {
+      open: openFind,
+      next: () => stepFind(true),
+      previous: () => stepFind(false),
+      close: closeFind,
+    },
+    hasPage,
+  );
+
   return (
-    <div className="browser-slot" ref={ref} data-frame={k}>
-      {children}
+    <div className="browser-slot-wrap" ref={wrapRef}>
+      {finding && hasPage && (
+        <div className="browser-find-strip">
+          <PaneFindBar
+            floating={false}
+            query={query}
+            onQueryChange={(next) => {
+              setQuery(next);
+              runFind(next, { forward: true, findNext: false, matchCase });
+            }}
+            total={matches.total}
+            selected={matches.selected}
+            focusSeq={focusSeq}
+            caseSensitive={matchCase}
+            onToggleCaseSensitive={() => {
+              const next = !matchCase;
+              setMatchCase(next);
+              if (query) runFind(query, { forward: true, findNext: false, matchCase: next });
+            }}
+            label={t('browser.find')}
+            onPrevious={() => stepFind(false)}
+            onNext={() => stepFind(true)}
+            onClose={closeFind}
+          />
+        </div>
+      )}
+      <div className="browser-slot" ref={ref} data-frame={k}>
+        {children}
+      </div>
     </div>
   );
 }

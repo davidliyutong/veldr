@@ -12,7 +12,9 @@ import {
   CaseSensitive,
   ChevronsDownUp,
   ChevronsUpDown,
+  Copy,
   Ellipsis,
+  ExternalLink,
   Eye,
   EyeOff,
   LocateFixed,
@@ -24,6 +26,8 @@ import {
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { current } from '../../actions';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { panelFindKey, useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
 import { useSize } from '../../lib/sizes';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
@@ -67,10 +71,27 @@ export function SearchPanel() {
   const s = useSearch();
   const scoped = s.scope && s.scope.m === m ? s.scope.dir : undefined;
   const dir = scoped ?? followed;
+  const rootRef = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement | null>(null);
   const ROW_HEIGHT = useSize('row');
   const view = useScrollView(0, ROW_HEIGHT);
+
+  useFindTarget(
+    panelFindKey('search'),
+    rootRef,
+    {
+      open(seed?: string) {
+        if (seed) setSearch({ query: seed.replace(/[\r\n]/g, '') });
+        input.current?.focus({ preventScroll: true });
+        input.current?.select();
+      },
+      close() {
+        if (useSearch.getState().query) setSearch({ query: '' });
+      },
+    },
+    !!m,
+  );
 
   // The query field has the keyboard when the panel shows.
   useEffect(() => {
@@ -120,6 +141,34 @@ export function SearchPanel() {
     const path = joinPath(result.dir, row.file.path);
     if (row.kind === 'match') void openMatch(m, path, row.match.line, row.match.col);
     else void openMatch(m, path);
+  };
+
+  const addExclude = (relPath: string) => {
+    const cur = useSearch.getState().exclude;
+    const existing = cur
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (existing.includes(relPath)) {
+      setSearch({ details: true });
+      return;
+    }
+    setSearch({ exclude: [...existing, relPath].join(', '), details: true });
+  };
+
+  const onRowContextMenu = (ev: React.MouseEvent, row: Row) => {
+    if (!result) return;
+    setSearch({ cursor: row.id });
+    const fullPath = joinPath(result.dir, row.file.path);
+    const copy = (value: string) => void navigator.clipboard?.writeText(value).catch(() => {});
+    const entries: MenuEntry[] = [
+      { label: t('search.menu.open'), icon: <ExternalLink />, run: () => open(row) },
+      { label: t('search.menu.copyPath'), icon: <Copy />, run: () => copy(fullPath) },
+      ...(row.kind === 'match' ? [{ label: t('search.menu.copyLine'), icon: <Copy />, run: () => copy(row.match.preview) }] : []),
+      'sep',
+      { label: t('search.menu.exclude'), icon: <EyeOff />, run: () => addExclude(row.file.path) },
+    ];
+    openMenu(ev, entries);
   };
 
   const onListKey = (ev: React.KeyboardEvent) => {
@@ -183,7 +232,7 @@ export function SearchPanel() {
   const matches = result?.matchCount ?? 0;
   const files = result?.files.length ?? 0;
   return (
-    <div className="search-panel">
+    <div className="search-panel" ref={rootRef}>
       <div className="search-toolbar">
         <span className="spacer" />
         {s.busy ? (
@@ -360,6 +409,7 @@ export function SearchPanel() {
               cursor={r.id === s.cursor}
               onToggleFile={toggleFile}
               onOpen={open}
+              onContextMenu={onRowContextMenu}
             />
           ))}
         </div>
@@ -377,6 +427,7 @@ function SearchResultRow({
   cursor,
   onToggleFile,
   onOpen,
+  onContextMenu,
 }: {
   row: Row;
   index: number;
@@ -384,6 +435,7 @@ function SearchResultRow({
   cursor: boolean;
   onToggleFile: (path: string) => void;
   onOpen: (row: Row) => void;
+  onContextMenu: (ev: React.MouseEvent, row: Row) => void;
 }) {
   const style = { top: index * rowHeight, height: rowHeight };
   if (row.kind === 'file') {
@@ -406,6 +458,7 @@ function SearchResultRow({
           setSearch({ cursor: row.id });
           onToggleFile(row.file.path);
         }}
+        onContextMenu={(ev) => onContextMenu(ev, row)}
       />
     );
   }
@@ -423,6 +476,7 @@ function SearchResultRow({
         setSearch({ cursor: row.id });
         onOpen(row);
       }}
+      onContextMenu={(ev) => onContextMenu(ev, row)}
     />
   );
 }

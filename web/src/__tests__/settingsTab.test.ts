@@ -18,6 +18,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import registry from '../../../spec/generated/registry.json';
 import { SettingsPage, formatNumber, machineScoped } from '../components/SettingsPage';
+import { activeFindTarget, SETTINGS_FIND_KEY } from '../findTarget';
 import { registerCorePage } from '../components/settings/pages';
 import { Workspace } from '../components/Workspace';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
@@ -199,6 +200,18 @@ describe('settings page', () => {
     // Escape again closes nothing either: Close Tab does.
     await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
     expect(q('.settings-page')).not.toBeNull();
+  });
+
+  it('registers FindTarget that focuses and selects the settings search input', async () => {
+    await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+    const search = q<HTMLInputElement>('.settings-search input')!;
+    search.blur();
+    expect(document.activeElement).not.toBe(search);
+    const target = activeFindTarget();
+    expect(target?.id).toBe(SETTINGS_FIND_KEY);
+    await act(async () => target!.open('font'));
+    expect(document.activeElement).toBe(search);
+    expect(useStore.getState().settingsTab?.view.query).toBe('font');
   });
 
   it('opens again where it was asked to, or as it was when asked for nothing in particular', async () => {

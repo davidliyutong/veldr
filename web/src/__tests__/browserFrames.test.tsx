@@ -9,7 +9,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import * as L from '../term/layout';
 import { flushNativeViews, resetNativeViews } from '../lib/nativeViews';
+import { resetFindTargets } from '../findTarget';
+import { useKeys, type Binding } from '../keybindings';
+import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { frameKey, nextFrames, useFrames, type Frame, type ShownView } from '../plugins/browser/frames';
+import registry from '../../../spec/generated/registry.json';
+import '../commands';
 import { createFakeDesktopHost, fakeBrowserApi, flush, mountPane, type FakeDesktopHost, type Harness } from './browserHarness';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
@@ -61,6 +66,7 @@ describe('a native browser view lifecycle', () => {
     desktop?.uninstall();
     desktop = undefined;
     resetNativeViews();
+    resetFindTargets();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -124,5 +130,114 @@ describe('a native browser view lifecycle', () => {
     } finally {
       proto.getBoundingClientRect = original;
     }
+  });
+
+  it('opens inline PaneFindBar on forwarded Cmd+F, drives native findInPage/foundInPage, and restores focus on Escape', async () => {
+    fakeBrowserApi();
+    useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
+    const shortcuts = collectBrowserShortcuts(registry.keybindings.mac as Binding[]);
+    expect(shortcuts).toContain('cmd+f');
+    expect(shortcuts).toContain('cmd+g');
+    expect(shortcuts).toContain('cmd+shift+g');
+
+    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
+    await flush();
+
+    // Forward Cmd+F from the native WebContentsView.
+    await act(async () =>
+      desktop!.emitShortcut({
+        viewId: 'a|p1',
+        stroke: 'cmd+f',
+        key: 'f',
+        code: 'KeyF',
+        meta: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+      }),
+    );
+    const bar = document.querySelector<HTMLElement>('.browser-find-strip .find-bar');
+    expect(bar).not.toBeNull();
+    // Inline find bar does not carry [data-float] so it never occludes the WebContentsView.
+    expect(bar!.hasAttribute('data-float')).toBe(false);
+
+    const input = bar!.querySelector<HTMLInputElement>('.find-input')!;
+    expect(document.activeElement).toBe(input);
+
+    // Type query -> triggers host().browser.findInPage.
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      set.call(input, 'hello');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(desktop!.browserFindInPages.at(-1)).toEqual({
+      viewId: 'a|p1',
+      text: 'hello',
+      forward: true,
+      findNext: false,
+      matchCase: false,
+    });
+
+    // Main process emits found-in-page -> match counter updates.
+    await act(async () => desktop!.emitFoundInPage({ viewId: 'a|p1', activeMatchOrdinal: 2, matches: 5, finalUpdate: true }));
+    expect(bar!.querySelector('.find-count')?.textContent).toBe('2 of 5');
+
+    // Step next (Cmd+G forwarded) and previous (Shift+Cmd+G forwarded).
+    await act(async () =>
+      desktop!.emitShortcut({
+        viewId: 'a|p1',
+        stroke: 'cmd+g',
+        key: 'g',
+        code: 'KeyG',
+        meta: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+      }),
+    );
+    expect(desktop!.browserFindInPages.at(-1)).toEqual({
+      viewId: 'a|p1',
+      text: 'hello',
+      forward: true,
+      findNext: true,
+      matchCase: false,
+    });
+
+    await act(async () =>
+      desktop!.emitShortcut({
+        viewId: 'a|p1',
+        stroke: 'cmd+shift+g',
+        key: 'G',
+        code: 'KeyG',
+        meta: true,
+        ctrl: false,
+        alt: false,
+        shift: true,
+      }),
+    );
+    expect(desktop!.browserFindInPages.at(-1)).toEqual({
+      viewId: 'a|p1',
+      text: 'hello',
+      forward: false,
+      findNext: true,
+      matchCase: false,
+    });
+
+    // Toggle Match Case -> re-runs search with matchCase: true.
+    const caseBtn = bar!.querySelector<HTMLButtonElement>('button[aria-pressed]')!;
+    await act(async () => caseBtn.click());
+    expect(desktop!.browserFindInPages.at(-1)).toEqual({
+      viewId: 'a|p1',
+      text: 'hello',
+      forward: true,
+      findNext: false,
+      matchCase: true,
+    });
+
+    // Escape closes the bar, stops findInPage, and refocuses the native view.
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(document.querySelector('.browser-find-strip')).toBeNull();
+    expect(desktop!.browserStopFindInPages.at(-1)).toEqual({ viewId: 'a|p1', action: 'clearSelection' });
+    expect(desktop!.browserFocuses.at(-1)).toBe('a|p1');
   });
 });
