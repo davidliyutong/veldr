@@ -7,7 +7,7 @@
   --usage-antigravity: #5cb85f;
   --usage-kimi: #f0663c;
   --usage-deepseek: #6b84ff;
-  --usage-opencode: var(--ds-chart-purple, #a78bfa);
+  --usage-opencode: var(--ds-chart-purple);
   --usage-gemini: #4285f4;
   --usage-cursor: #38bdf8;
   --usage-copilot: #8b949e;
@@ -32,8 +32,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--ic-sm, 14px);
-  height: var(--ic-sm, 14px);
+  width: var(--ic-sm);
+  height: var(--ic-sm);
   flex: none;
   line-height: 1;
 }
@@ -44,6 +44,6 @@
   display: block;
 }
 .ai-logo.lg {
-  width: var(--ic-md, 16px);
-  height: var(--ic-md, 16px);
+  width: var(--ic-md);
+  height: var(--ic-md);
 }

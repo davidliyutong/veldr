@@ -401,6 +401,8 @@ export const en = {
   'menu.restorePane': 'Restore Pane',
   'menu.machineSettings': 'Machine Settings…',
   'menu.copyTarget': 'Copy SSH Host',
+  'menu.copyPath': 'Copy Path',
+  'menu.copyDirectory': 'Copy Directory',
   'menu.troubleshooting': 'Troubleshooting',
   'menu.disableMachine': 'Disable Machine…',
   'menu.enableMachine': 'Enable Machine',
@@ -442,6 +444,8 @@ export const en = {
   'pane.moveFailed': 'Could not move the pane: {error}',
   'pane.dividerHint': 'Drag to resize · double-click to share equally',
   'pane.more': 'More Pane Actions',
+  'pane.copyPathHint': '{path} · click to copy',
+  'pane.pathCopied': 'Copied {path}',
 
   'editor.menu.goToDefinition': 'Go to Definition',
   'editor.menu.goToReferences': 'Go to References',

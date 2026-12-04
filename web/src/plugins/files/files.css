@@ -36,7 +36,7 @@
   border-color: var(--accent);
 }
 .files-filter-field.error {
-  border-color: var(--danger);
+  border-color: var(--error);
 }
 .files-filter {
   flex: 1 1 auto;

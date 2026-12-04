@@ -39,12 +39,12 @@
      (docs/features/24-design-tokens.md#materials). */
   background: var(--bg);
   color: var(--fg);
-  font-size: var(--fs-xs, 11px);
+  font-size: var(--fs-xs);
   font-weight: 500;
   cursor: ns-resize;
   user-select: none;
   touch-action: none;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 2px 8px var(--shadow);
   transition:
     border-color 0.15s ease,
     opacity 0.16s ease,
@@ -84,7 +84,7 @@
   flex-direction: column;
   background: var(--bg);
   border-bottom: 1px solid var(--line);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 8px 24px var(--shadow);
   overflow: hidden;
 }
 
@@ -101,7 +101,7 @@
   min-height: 32px;
   padding: 4px 10px;
   border-bottom: 1px solid var(--line);
-  background: var(--surface, var(--bg));
+  background: var(--card);
   flex: none;
 }
 
@@ -113,7 +113,7 @@
 }
 
 .tp-bar-title {
-  font-size: var(--fs-sm, 12px);
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--fg);
   white-space: nowrap;
@@ -122,11 +122,11 @@
 }
 
 .tp-bar-badge {
-  font-size: var(--fs-xs, 11px);
+  font-size: var(--fs-xs);
   color: var(--fg-dim);
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--bg-soft, rgba(128, 128, 128, 0.12));
+  background: var(--bg-2);
   white-space: nowrap;
 }
 
@@ -141,7 +141,7 @@
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--line);
-  border-radius: var(--radius, 6px);
+  border-radius: var(--radius);
   overflow: hidden;
 }
 
@@ -149,7 +149,7 @@
   border: none;
   background: transparent;
   color: var(--fg-dim);
-  font-size: var(--fs-xs, 11px);
+  font-size: var(--fs-xs);
   padding: 3px 8px;
   cursor: pointer;
   line-height: 1.2;
@@ -157,12 +157,12 @@
 
 .tp-seg-btn:hover {
   color: var(--fg);
-  background: var(--bg-hover, rgba(128, 128, 128, 0.1));
+  background: var(--bg-2);
 }
 
 .tp-seg-btn[aria-pressed='true'] {
   color: var(--fg);
-  background: var(--bg-active, rgba(128, 128, 128, 0.18));
+  background: var(--bg-3);
   font-weight: 600;
 }
 
@@ -173,10 +173,10 @@
   height: 24px;
   padding: 0 8px;
   border: 1px solid var(--line);
-  border-radius: var(--radius, 6px);
+  border-radius: var(--radius);
   background: transparent;
   color: var(--fg);
-  font-size: var(--fs-xs, 11px);
+  font-size: var(--fs-xs);
   cursor: pointer;
 }
 
@@ -212,13 +212,13 @@
   padding: 20px 24px;
   text-align: center;
   color: var(--fg-dim);
-  font-size: var(--fs-sm, 12px);
+  font-size: var(--fs-sm);
 }
 
 .tp-notice-title {
   color: var(--fg);
   font-weight: 600;
-  font-size: var(--fs-md, 13px);
+  font-size: var(--fs-md);
 }
 
 .tp-notice-body {
@@ -229,7 +229,7 @@
 .tp-notice .lucide {
   width: 22px;
   height: 22px;
-  color: var(--warn, #e5a93c);
+  color: var(--warning);
 }
 
 /* Choosing the session (SessionPicker.tsx): a list in the curtain, never a
@@ -247,7 +247,7 @@
   gap: 10px;
   padding: 16px 20px;
   color: var(--fg-dim);
-  font-size: var(--fs-sm, 12px);
+  font-size: var(--fs-sm);
 }
 
 .tp-picker-head {
@@ -261,7 +261,7 @@
 .tp-picker-head .lucide {
   width: 20px;
   height: 20px;
-  color: var(--warn, #e5a93c);
+  color: var(--warning);
 }
 
 .tp-picker-list {
@@ -286,7 +286,7 @@
   column-gap: 8px;
   padding: 6px 10px;
   border: 1px solid var(--line);
-  border-radius: var(--radius, 6px);
+  border-radius: var(--radius);
   background: transparent;
   color: var(--fg);
   text-align: start;
@@ -315,7 +315,7 @@
 .tp-picker-meta {
   grid-area: meta;
   color: var(--fg-dim);
-  font-size: var(--fs-xs, 11px);
+  font-size: var(--fs-xs);
 }
 
 .tp-picker-row .tp-bar-badge {
@@ -328,7 +328,7 @@
 }
 
 .tp-picker-failure {
-  color: var(--error, #e5534b);
+  color: var(--error);
 }
 
 .tp-picker-actions {
@@ -343,7 +343,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: var(--fs-xs, 11px);
+  font-size: var(--fs-xs);
   color: var(--fg-dim);
   padding: 1px 6px;
   border: 1px solid var(--line);
@@ -360,7 +360,7 @@
 
 /* The pane header's preview button while the session is to be chosen. */
 .agents-preview-toggle[data-needs-choice='true'] {
-  color: var(--warn, #e5a93c);
+  color: var(--warning);
 }
 
 /* The Send to Terminal bar: the chat composer (conversation/Composer.tsx),
@@ -383,14 +383,14 @@
   cursor: ns-resize;
   user-select: none;
   touch-action: none;
-  background: var(--surface, var(--bg));
+  background: var(--card);
 }
 
 .tp-handle-grip {
   width: 40px;
   height: 4px;
   border-radius: 999px;
-  background: var(--line-strong, var(--line));
+  background: var(--line-2);
   transition:
     background-color 0.12s ease,
     width 0.2s var(--tp-ease);
@@ -413,11 +413,11 @@
   gap: 6px;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--warn, #e5a93c);
-  background: color-mix(in srgb, var(--bg) 94%, var(--warn, #e5a93c) 6%);
+  border: 1px solid var(--warning);
+  background: color-mix(in srgb, var(--bg) 94%, var(--warning) 6%);
   color: var(--fg);
-  font-size: var(--fs-xs, 11px);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+  font-size: var(--fs-xs);
+  box-shadow: 0 2px 8px var(--shadow);
 }
 
 @media (prefers-reduced-motion: reduce) {

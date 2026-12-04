@@ -61,7 +61,7 @@
   max-width: 45%;
 }
 .provider-row-note {
-  color: var(--warn, var(--fg-mute));
+  color: var(--warning);
 }
 .provider-row.off .ai-logo,
 .provider-row.off .setting-title {
@@ -102,7 +102,7 @@
   gap: 6px;
 }
 .ai-provider-why {
-  color: var(--warn, var(--fg-dim));
+  color: var(--warning);
 }
 .ai-provider-field {
   display: flex;

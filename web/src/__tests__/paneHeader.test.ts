@@ -248,4 +248,27 @@ describe('PaneHeader', () => {
     expect(host.querySelector('.pane-title')?.textContent).toBe('build');
     expect(buttons()).toHaveLength(0);
   });
+
+  it('copies the full path with a confirmation toast when clicking the pane path subtitle', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    useStore.setState({ toasts: [] });
+    await render();
+    const cwd = host.querySelector<HTMLElement>('.pane-cwd')!;
+    expect(cwd.classList.contains('copyable')).toBe(true);
+    expect(cwd.title).toContain('/home/u/src');
+    await act(async () => cwd.click());
+    expect(writeText).toHaveBeenCalledWith('/home/u/src');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe('Copied /home/u/src');
+
+    // Preview panes copy their full file path while displaying their parent directory.
+    writeText.mockClear();
+    useStore.setState({ toasts: [] });
+    await render('preview:pv1', { preview: { id: 'pv1', path: '/home/u/src/notes.md' } });
+    const prevCwd = host.querySelector<HTMLElement>('.pane-cwd')!;
+    expect(prevCwd.textContent).toBe('~/src');
+    await act(async () => prevCwd.click());
+    expect(writeText).toHaveBeenCalledWith('/home/u/src/notes.md');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe('Copied /home/u/src/notes.md');
+  });
 });

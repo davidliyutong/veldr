@@ -132,11 +132,9 @@
   padding: 10px 14px;
   width: 100%;
   min-height: 100%;
-  font:
-    12px/1.45 'JetBrains Mono',
-    'SF Mono',
-    Menlo,
-    monospace;
+  font-family: var(--mono);
+  font-size: var(--fs-md);
+  line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-all;
   background: var(--bg);
@@ -179,4 +177,16 @@
 }
 .dir-entry .ellipsis {
   flex: 1;
+}
+
+/* Click-to-copy hover pill on the pane header's path subtitle text. */
+.pane-cwd.copyable > bdi {
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  padding: 1px 3px;
+  margin: 0 -3px;
+}
+.pane-cwd.copyable > bdi:hover {
+  background: var(--bg-3);
+  color: var(--fg);
 }

@@ -159,7 +159,7 @@
   margin: 4px 8px;
   padding: 6px 8px;
   border: 1px solid var(--line-2);
-  border-radius: 6px;
+  border-radius: var(--radius);
   color: var(--fg-dim);
 }
 .chat-host-outdated > span {
@@ -421,8 +421,8 @@
 }
 .chat-settings-open > .ai-logo {
   flex: none;
-  width: var(--ic-md, 16px);
-  height: var(--ic-md, 16px);
+  width: var(--ic-md);
+  height: var(--ic-md);
 }
 .chat-settings-row.off .ai-logo,
 .chat-settings-row.off .setting-title {

@@ -1,0 +1,98 @@
+// CSS custom property consistency checker (backend/scripts/css-tokens.ts):
+// comment/string stripping, declaration & var() parsing, allowlist handling,
+// failure reporting, and live verification against the repository's web/src.
+import { afterAll, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { extractDefs, extractRefs, run, scanCssTokens, stripCommentsAndStrings } from './css-tokens.ts';
+
+const dirs: string[] = [];
+afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+function makeFixture(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'css-tokens-'));
+  dirs.push(dir);
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  return dir;
+}
+
+test('stripCommentsAndStrings preserves line numbers and ignores comments/strings', () => {
+  const css = [
+    '/* --fake-def: 1; var(--fake-ref) */',
+    '.a {',
+    '  content: "var(--in-double) \'--also-fake\'";',
+    "  content: 'var(--in-single) \\'escaped\\'';",
+    '  color: var(--real-ref);',
+    '}',
+  ].join('\n');
+  const stripped = stripCommentsAndStrings(css);
+  expect(stripped.split('\n')).toHaveLength(css.split('\n').length);
+  expect([...extractDefs(css)]).toEqual([]);
+  expect(extractRefs(css)).toEqual([{ name: '--real-ref', line: 5, hasFallback: false }]);
+});
+
+test('extractDefs finds standard declarations and @property rules', () => {
+  const css = `
+    :root { --bg: #000; --fg-dim: #aaa; }
+    @property --progress { syntax: '<percentage>'; inherits: false; initial-value: 0%; }
+    .box { --local-pad: 8px; color: var(--bg); }
+  `;
+  expect([...extractDefs(css)].sort()).toEqual(['--bg', '--fg-dim', '--local-pad', '--progress']);
+});
+
+test('extractRefs captures nested var() fallbacks and line numbers', () => {
+  const css = ['.a {', '  color: var(--primary);', '  background: var(--outer, var(--inner, #fff));', '}'].join('\n');
+  expect(extractRefs(css)).toEqual([
+    { name: '--primary', line: 2, hasFallback: false },
+    { name: '--outer', line: 3, hasFallback: true },
+    { name: '--inner', line: 3, hasFallback: true },
+  ]);
+});
+
+test('scanCssTokens resolves cross-file definitions, runtime vars, and monaco vars', () => {
+  const root = makeFixture({
+    'web/src/tokens.css': ':root { --ds-color-background: #0a0a0a; }\n',
+    'web/src/styles/base.css': ':root { --bg: var(--ds-color-background); }\n',
+    'web/src/components/pane.css': [
+      '.pane {',
+      '  background: var(--term-bg, var(--bg));',
+      '  left: var(--split-pos);',
+      '  color: var(--vscode-menu-foreground);',
+      '}',
+    ].join('\n'),
+  });
+  const report = run(root);
+  expect(report.files).toBe(3);
+  expect(report.violations).toEqual([]);
+});
+
+test('scanCssTokens catches undefined custom properties with and without fallbacks', () => {
+  const root = makeFixture({
+    'web/src/styles/base.css': ':root { --error: #f85149; --warning: #cca700; }\n',
+    'web/src/components/bad.css': [
+      '.bad {',
+      '  color: var(--warn, #d29922);',
+      '  border-color: var(--danger);',
+      '  background: var(--error);',
+      '}',
+    ].join('\n'),
+  });
+  const report = scanCssTokens(root);
+  expect(report.violations).toEqual([
+    { file: 'web/src/components/bad.css', line: 2, name: '--warn', hasFallback: true },
+    { file: 'web/src/components/bad.css', line: 3, name: '--danger', hasFallback: false },
+  ]);
+  expect(() => run(root)).toThrow(/web\/src\/components\/bad\.css:2: undefined CSS custom property --warn/);
+});
+
+test('repository web/src stylesheets pass the CSS token check', () => {
+  const repoRoot = join(import.meta.dir, '..', '..');
+  const report = run(repoRoot);
+  expect(report.files).toBeGreaterThan(20);
+  expect(report.violations).toEqual([]);
+});

@@ -13,6 +13,8 @@ import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import * as L from '../term/layout';
 import { fileMenuEntries } from '../plugins/files/ops';
+import { useMenu, isItem } from '../contextMenu';
+import { formatCellCopy, formatRowCsv, formatRowJson } from '../plugins/databases/RowsGrid';
 import { DatabasePane } from '../plugins/databases/DatabasePane';
 import {
   DatabaseError,
@@ -779,5 +781,63 @@ describe('DatabasePane navigation and editing', () => {
     await flush();
     const del = calls.find((c) => c.url.endsWith('/rows/delete'));
     expect(del?.body).toMatchObject({ table: 'users', key: { id: 1 }, original: { id: 1, name: 'Alice' } });
+  });
+
+  it('opens a cell context menu with Copy Cell, Copy Row (JSON) and Copy Row (CSV)', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    useMenu.setState({ menu: undefined });
+    stubHub();
+    await render();
+
+    const cells = host.querySelectorAll<HTMLElement>('.db-grid tbody td.db-td');
+    expect(cells.length).toBeGreaterThanOrEqual(2);
+    // Right-click the "Alice" cell.
+    await act(async () => {
+      cells[1]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+    });
+    const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(entries.map((e) => e.label)).toEqual([
+      t('databases.rows.copyCell'),
+      t('databases.rows.copyRowJson'),
+      t('databases.rows.copyRowCsv'),
+      t('databases.rows.edit'),
+      t('databases.rows.delete'),
+    ]);
+
+    await act(async () => entries[0]!.run!());
+    expect(writeText).toHaveBeenLastCalledWith('Alice');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedCell'));
+
+    await act(async () => entries[1]!.run!());
+    expect(writeText).toHaveBeenLastCalledWith(JSON.stringify({ id: 1, name: 'Alice' }, null, 2));
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedRowJson'));
+
+    await act(async () => entries[2]!.run!());
+    expect(writeText).toHaveBeenLastCalledWith('1,Alice');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedRowCsv'));
+
+    // Pure serialization helpers handle NULL, ObjectId, bytes, JSON objects, and RFC 4180 CSV escaping.
+    const cols = [
+      { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+      { name: 'note', type: 'text', nullable: true, primaryKey: false },
+      { name: 'meta', type: 'jsonb', nullable: true, primaryKey: false },
+      { name: 'raw', type: 'bytea', nullable: true, primaryKey: false },
+      { name: 'oid', type: 'objectid', nullable: true, primaryKey: false },
+    ];
+    const row = {
+      id: 7,
+      note: 'Hello, "world"\nline2',
+      meta: { ok: true },
+      raw: { $type: 'bytes', base64: 'aGVsbG8=' },
+      oid: { $oid: '507f1f77bcf86cd799439011' },
+    };
+    expect(formatCellCopy(null)).toBe(t('databases.rows.null'));
+    expect(formatCellCopy(row.raw)).toBe('aGVsbG8=');
+    expect(formatCellCopy(row.oid)).toBe('507f1f77bcf86cd799439011');
+    expect(formatRowCsv(row, cols)).toBe('7,"Hello, ""world""\nline2","{""ok"":true}",aGVsbG8=,507f1f77bcf86cd799439011');
+    expect(formatRowCsv({ id: 1, note: null, meta: undefined, raw: null, oid: null }, cols)).toBe('1,,,,');
+    expect(JSON.parse(formatRowJson(row, cols))).toEqual(row);
+    useMenu.setState({ menu: undefined });
   });
 });

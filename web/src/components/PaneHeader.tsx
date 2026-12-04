@@ -138,9 +138,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           <span className="pane-title" title={t('code.paneTitle', { machine, folder: leaf.code.folder || '~' })}>
             {title}
           </span>
-          <span className="pane-cwd" title={leaf.code.folder}>
-            <bdi>{shortPath(leaf.code.folder, home)}</bdi>
-          </span>
+          <PanePath path={leaf.code.folder} home={home} />
         </>
       ) : L.isPluginLeaf(leaf) ? (
         <PluginHeading m={m} pane={pane} view={leaf.view} home={home} />
@@ -155,15 +153,46 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           >
             {title}
           </FileTitle>
-          <span className="pane-cwd" title={dirname(leaf.preview.path)}>
-            <bdi>{shortPath(dirname(leaf.preview.path), home)}</bdi>
-          </span>
+          <PanePath path={leaf.preview.path} displayPath={dirname(leaf.preview.path)} home={home} />
         </>
       )}
       <PaneActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} />
     </div>
   );
 });
+
+/** Clickable path subtitle in a pane header: copies the full path to the
+ * clipboard with a confirmation toast while still allowing header drags. */
+function PanePath({ path, displayPath, home }: { path?: string; displayPath?: string; home?: string }) {
+  const down = useRef<{ x: number; y: number } | null>(null);
+  const full = path ?? '';
+  const shown = shortPath(displayPath ?? full, home);
+  return (
+    <span
+      className={full ? 'pane-cwd copyable' : 'pane-cwd'}
+      title={full ? t('pane.copyPathHint', { path: full }) : undefined}
+      data-path={full || undefined}
+      onPointerDown={(e) => {
+        down.current = e.button === 0 ? { x: e.screenX, y: e.screenY } : null;
+      }}
+      onClick={(e) => {
+        const start = down.current;
+        down.current = null;
+        if (!full) return;
+        if (start && Math.hypot(e.screenX - start.x, e.screenY - start.y) >= 6) return;
+        const write = navigator.clipboard?.writeText(full);
+        if (write) {
+          void write.then(
+            () => useStore.getState().toast(t('pane.pathCopied', { path: full })),
+            () => {},
+          );
+        }
+      }}
+    >
+      <bdi>{shown}</bdi>
+    </span>
+  );
+}
 
 /** A terminal's state, title (renamed by a double click), agent and folder. */
 function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; home?: string }) {
@@ -177,9 +206,7 @@ function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; h
       {agent && <AgentIcon kind={agent} className="pane-kind" />}
       <PaneTitle m={m} terminal={terminal} title={terminalTitle(record, terminal)} name={paneName(record)} />
       {agent && <span className="pane-agent">{agent}</span>}
-      <span className="pane-cwd" title={cwd}>
-        <bdi>{shortPath(cwd, home)}</bdi>
-      </span>
+      <PanePath path={cwd} home={home} />
     </>
   );
 }
@@ -234,11 +261,7 @@ function PluginHeading({ m, pane, view, home }: { m: string; pane: string; view:
       <ViewTitle m={m} view={view} className="pane-title" tooltip={(gone) => [d.title, d.path, gone].filter(Boolean).join(' · ')}>
         {d.title}
       </ViewTitle>
-      {d.path && (
-        <span className="pane-cwd" title={d.path}>
-          <bdi>{shortPath(d.path, home)}</bdi>
-        </span>
-      )}
+      {d.path && <PanePath path={d.path} home={home} />}
     </>
   );
 }

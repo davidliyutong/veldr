@@ -233,6 +233,7 @@ describe('menus', () => {
   it('offers the pane commands, which act on that pane', async () => {
     expect(labels(paneMenu('m', 'p1'))).toEqual([
       'Rename Pane',
+      'Copy Directory',
       'Split Right',
       'Split Down',
       'Maximize Pane',
@@ -242,6 +243,13 @@ describe('menus', () => {
       'Open Git Graph',
       'Close Pane',
     ]);
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    useStore.setState({ toasts: [] });
+    find(paneMenu('m', 'p1'), 'Copy Directory').run!();
+    await Promise.resolve();
+    expect(writeText).toHaveBeenCalledWith('/src');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe('Copied /src');
     find(paneMenu('m', 'p1'), 'Maximize Pane').run!();
     expect(labels(paneMenu('m', 'p1'))).toContain('Restore Pane');
     useStore.getState().setZoomed(undefined);

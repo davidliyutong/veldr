@@ -11,7 +11,8 @@
 #   5. README.md and README.zh-CN.md have the same section structure
 #   6. CHANGELOG.md's [Unreleased] is one list without subsections
 #   7. the files generated from spec/tokens.json and the settings
-#      registry are current
+#      registry are current, and every var(--...) in web/src/**/*.css resolves
+#      to a defined CSS custom property or allowlisted runtime property
 #   8. the pinned native submodule releases (vt, encoder, gpupick,
 #      gui-helper in backend/scripts/deps.ts) and the staged vt Wasm,
 #      gpupick libraries and GUI helpers match their recorded SHA-256 digests
@@ -153,6 +154,7 @@ fi
 
 echo "==> design tokens and settings keys"
 bun backend/scripts/tokens.ts --check || fail=1
+bun backend/scripts/css-tokens.ts --check || fail=1
 (cd backend && bun scripts/registry.ts --check) || fail=1
 
 echo "==> Codex's app-server types"

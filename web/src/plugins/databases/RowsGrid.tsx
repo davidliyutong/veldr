@@ -4,11 +4,115 @@
 // whole in their tooltip; a row's edit and delete show over its number.
 // Below it, the status row: which rows of how many, how long they took,
 // and the pages.
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Pencil, Table2, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Braces, ChevronLeft, ChevronRight, Copy, FileSpreadsheet, Pencil, Table2, Trash2 } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { locale, t } from '../../i18n';
-import { formatCellValue, SortDir, type DbColumn, type QueryRowsResult, type RowSort } from './api';
+import { useStore } from '../../state/store';
+import { formatCellValue, isBytesValue, isObjectIdValue, SortDir, type DbColumn, type QueryRowsResult, type RowSort } from './api';
 import { CellKind, cellKind, isNumericType, pageCount, rowRange } from './model';
 import { EmptyState, FailedState, KeyIcon, LoadingState, Spinner, ToolLabel } from './parts';
+
+/** Serializes a single cell value for clipboard copy. */
+export function formatCellCopy(v: unknown): string {
+  if (v === null || v === undefined) return t('databases.rows.null');
+  if (isObjectIdValue(v)) return v.$oid;
+  if (isBytesValue(v)) return v.base64;
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+/** Escapes a single CSV field per RFC 4180. */
+export function escapeCsvCell(raw: string): string {
+  if (/[",\r\n]/.test(raw)) return `"${raw.replace(/"/g, '""')}"`;
+  return raw;
+}
+
+/** Formats a row as pretty-printed JSON ordered by the grid's columns. */
+export function formatRowJson(row: Record<string, unknown>, columns: readonly DbColumn[]): string {
+  const ordered: Record<string, unknown> = {};
+  for (const col of columns) {
+    if (Object.prototype.hasOwnProperty.call(row, col.name)) ordered[col.name] = row[col.name];
+  }
+  for (const k of Object.keys(row)) {
+    if (!Object.prototype.hasOwnProperty.call(ordered, k)) ordered[k] = row[k];
+  }
+  return JSON.stringify(ordered, null, 2);
+}
+
+/** Formats a row as a single RFC 4180 CSV line ordered by the grid's columns. */
+export function formatRowCsv(row: Record<string, unknown>, columns: readonly DbColumn[]): string {
+  return columns
+    .map((col) => {
+      const v = row[col.name];
+      if (v === null || v === undefined) return '';
+      if (isObjectIdValue(v)) return escapeCsvCell(v.$oid);
+      if (isBytesValue(v)) return escapeCsvCell(v.base64);
+      if (typeof v === 'object') return escapeCsvCell(JSON.stringify(v));
+      return escapeCsvCell(String(v));
+    })
+    .join(',');
+}
+
+function copyWithToast(text: string, message: string) {
+  const write = navigator.clipboard?.writeText(text);
+  if (write) {
+    void write.then(
+      () => useStore.getState().toast(message),
+      () => {},
+    );
+  }
+}
+
+/** Builds the right-click context menu for a grid cell or row. */
+export function rowCellMenu(opts: {
+  row: Record<string, unknown>;
+  columns: readonly DbColumn[];
+  hasCell: boolean;
+  cellValue?: unknown;
+  canMutate: boolean;
+  mutating: boolean;
+  onEdit(row: Record<string, unknown>): void;
+  onDelete(row: Record<string, unknown>): void;
+}): MenuEntry[] {
+  const items: MenuEntry[] = [];
+  if (opts.hasCell) {
+    items.push({
+      label: t('databases.rows.copyCell'),
+      icon: <Copy />,
+      run: () => copyWithToast(formatCellCopy(opts.cellValue), t('databases.rows.copiedCell')),
+    });
+  }
+  items.push(
+    {
+      label: t('databases.rows.copyRowJson'),
+      icon: <Braces />,
+      run: () => copyWithToast(formatRowJson(opts.row, opts.columns), t('databases.rows.copiedRowJson')),
+    },
+    {
+      label: t('databases.rows.copyRowCsv'),
+      icon: <FileSpreadsheet />,
+      run: () => copyWithToast(formatRowCsv(opts.row, opts.columns), t('databases.rows.copiedRowCsv')),
+    },
+  );
+  if (opts.canMutate) {
+    items.push(
+      'sep',
+      {
+        label: t('databases.rows.edit'),
+        icon: <Pencil />,
+        run: () => opts.onEdit(opts.row),
+      },
+      {
+        label: t('databases.rows.delete'),
+        icon: <Trash2 />,
+        danger: true,
+        disabled: opts.mutating,
+        run: () => opts.onDelete(opts.row),
+      },
+    );
+  }
+  return items;
+}
 
 /** A count as the user's language writes it. */
 const n = (v: number): string => v.toLocaleString(locale);
@@ -101,7 +205,10 @@ export function RowsGrid({
         <tbody>
           {result.rows.map((row, r) => (
             <tr key={r} onDoubleClick={canMutate ? () => onEdit(row) : undefined}>
-              <td className="db-gutter">
+              <td
+                className="db-gutter"
+                onContextMenu={(e) => openMenu(e, rowCellMenu({ row, columns, hasCell: false, canMutate, mutating, onEdit, onDelete }))}
+              >
                 <span className="db-rownum">{n(first + r)}</span>
                 {canMutate && (
                   <span className="db-row-actions">
@@ -132,14 +239,23 @@ export function RowsGrid({
                 const kind = cellKind(v);
                 const text = formatCellValue(v).text;
                 return (
-                  <td key={col.name} className={`db-td ${kind}${numeric[i]}`}>
+                  <td
+                    key={col.name}
+                    className={`db-td ${kind}${numeric[i]}`}
+                    onContextMenu={(e) =>
+                      openMenu(e, rowCellMenu({ row, columns, hasCell: true, cellValue: v, canMutate, mutating, onEdit, onDelete }))
+                    }
+                  >
                     <div className="db-cell" title={kind === CellKind.Null ? undefined : text}>
                       {text}
                     </div>
                   </td>
                 );
               })}
-              <td className="db-fill" />
+              <td
+                className="db-fill"
+                onContextMenu={(e) => openMenu(e, rowCellMenu({ row, columns, hasCell: false, canMutate, mutating, onEdit, onDelete }))}
+              />
             </tr>
           ))}
         </tbody>

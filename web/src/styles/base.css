@@ -49,6 +49,7 @@
   --ctl: var(--ds-size-control);
   --ctl-sm: var(--ds-size-control-small);
   --ic: var(--ds-size-icon);
+  --ic-md: 1.1538rem;
   --ic-sm: var(--ds-size-icon-small);
   --fs-xs: var(--ds-font-size-xs);
   --fs-sm: var(--ds-font-size-sm);
@@ -61,6 +62,15 @@
   color-scheme: dark;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
   font-size: 13px;
+}
+/* Snap chrome bar heights to whole CSS pixels so scaling the root font size
+   never leaves fractional sub-pixel hairlines beneath headers or toolbars. */
+@supports (height: round(nearest, 1rem, 1px)) {
+  :root {
+    --h-header: round(nearest, var(--ds-size-header), 1px);
+    --h-toolbar: round(nearest, var(--ds-size-toolbar), 1px);
+    --h-status: round(nearest, var(--ds-size-status-bar), 1px);
+  }
 }
 /* The tokens change with the theme; only what is not a token is set here. */
 :root[data-theme='light'] {

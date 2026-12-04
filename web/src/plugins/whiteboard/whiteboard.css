@@ -74,7 +74,7 @@
 }
 
 .whiteboard-status.is-dirty {
-  color: var(--warn, var(--fg-dim));
+  color: var(--warning);
 }
 
 .whiteboard-btn {
@@ -110,7 +110,7 @@
 .whiteboard-btn.is-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--accent-fg, #fff);
+  color: var(--on-accent);
 }
 
 .whiteboard-btn.is-primary:hover:not(:disabled) {
@@ -216,7 +216,7 @@
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--bg);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 8px 24px var(--shadow);
   z-index: 20;
 }
 
@@ -356,7 +356,7 @@
   border: 1px solid var(--accent);
   border-radius: var(--radius);
   background: var(--accent);
-  color: var(--accent-fg, #fff);
+  color: var(--on-accent);
   font-size: var(--fs-md);
   font-weight: 600;
   cursor: pointer;
@@ -418,8 +418,8 @@
 
 .whiteboard-landing-item-icon {
   flex: none;
-  width: var(--ic-sm, 14px);
-  height: var(--ic-sm, 14px);
+  width: var(--ic-sm);
+  height: var(--ic-sm);
   color: var(--fg-dim);
 }
 

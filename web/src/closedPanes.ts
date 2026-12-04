@@ -7,17 +7,23 @@
 // running; tabs or workspaces closed together (a selection of them) come
 // back together. Records live in the page; the terminals' end does not
 // depend on it.
+import { t } from './i18n';
 import { settingValue } from './settings';
+import { useStore } from './state/store';
 import * as L from './term/layout';
 
 let fixedMs: number | undefined;
 
 /** How long a pane closed now can be brought back: the setting layout.undoClose
- * (seconds) when it is closed; records keep the deadline they were given. */
+ * (seconds) when it is closed; records keep the deadline they were given.
+ * Returns 0 when undo-close is disabled (setting <= 0). */
 export function undoMs(): number {
-  if (fixedMs !== undefined) return fixedMs;
-  const s = Number(settingValue('layout.undoClose'));
-  return (Number.isFinite(s) && s > 0 ? s : 5) * 1000;
+  if (fixedMs !== undefined) return Math.max(0, fixedMs);
+  const raw = settingValue('layout.undoClose');
+  if (raw === undefined || raw === null || raw === '') return 5000;
+  const s = Number(raw);
+  if (!Number.isFinite(s)) return 5000;
+  return s <= 0 ? 0 : s * 1000;
 }
 
 export interface ClosedRecord extends L.Closed {
@@ -46,6 +52,51 @@ export interface ClosedWorkspace {
 let records: ClosedRecord[] = [];
 let spaces: ClosedWorkspace[] = [];
 let groups = 0;
+const undoToastIds = new Set<number>();
+
+/** Shows a non-sticky toast with an Undo action when undo-close is enabled
+ * (`ttl > 0`), replacing any earlier undo-close toast managed here. */
+export function notifyUndoClose(message: string, onUndo: () => void, ttl = undoMs()): number | undefined {
+  if (ttl <= 0) return undefined;
+  if (undoToastIds.size > 0) {
+    const stale = new Set(undoToastIds);
+    undoToastIds.clear();
+    useStore.setState((s) => ({ toasts: s.toasts.filter((toast) => !stale.has(toast.id)) }));
+  }
+  const id = useStore.getState().toast(message, { label: t('closed.undo'), run: onUndo, ttl });
+  undoToastIds.add(id);
+  return id;
+}
+
+/** Dismisses active undo-close toast(s) from the store when a close is undone
+ * (for example via keyboard shortcut rather than clicking the toast button). */
+export function dismissUndoToast(all = false): void {
+  const undoLabel = t('closed.undo');
+  const isUndoToast = (toast: { id: number; action?: { label: string } }) =>
+    undoToastIds.has(toast.id) || toast.action?.label === undoLabel;
+  useStore.setState((s) => {
+    if (all) {
+      let changed = false;
+      const next = s.toasts.filter((toast) => {
+        if (isUndoToast(toast)) {
+          undoToastIds.delete(toast.id);
+          changed = true;
+          return false;
+        }
+        return true;
+      });
+      return changed ? { toasts: next } : s;
+    }
+    for (let i = s.toasts.length - 1; i >= 0; i--) {
+      const toast = s.toasts[i]!;
+      if (isUndoToast(toast)) {
+        undoToastIds.delete(toast.id);
+        return { toasts: [...s.toasts.slice(0, i), ...s.toasts.slice(i + 1)] };
+      }
+    }
+    return s;
+  });
+}
 
 /** A group for records of one closing. */
 export const closingGroup = () => ++groups;
@@ -66,8 +117,10 @@ export function rememberClosed(
   const closed = L.tabPanes(tab).filter((k) => keys.includes(k));
   if (!closed.length) return undefined;
   const terminals = L.tabTerminals(tab).filter((k) => keys.includes(k));
-  const record = { m, ws: ws.id, index: at.tab, tab, closed, terminals, deadline: now + undoMs(), group };
-  records = [...records.filter((r) => r.deadline > now), record];
+  const ms = undoMs();
+  const record = { m, ws: ws.id, index: at.tab, tab, closed, terminals, deadline: now + ms, group };
+  records = records.filter((r) => r.deadline > now);
+  if (ms > 0) records = [...records, record];
   return record;
 }
 
@@ -85,7 +138,9 @@ export function rememberWorkspace(
   if (index < 0) return undefined;
   const workspace = layout.workspaces[index];
   const known = layout.workspaces.map((w) => w.id);
-  spaces = [...spaces.filter((r) => r.deadline > now), { m, workspace, index, known, deadline: now + undoMs(), group }];
+  const ms = undoMs();
+  spaces = spaces.filter((r) => r.deadline > now);
+  if (ms > 0) spaces = [...spaces, { m, workspace, index, known, deadline: now + ms, group }];
   return workspace.tabs.flatMap((tab) => rememberClosed(m, layout, L.tabPanes(tab), now, group) ?? []);
 }
 
@@ -99,6 +154,7 @@ export function takeClosed(now = Date.now()): { tabs: ClosedRecord[]; workspaces
   const workspaces = spaces.filter((r) => r.group === last);
   records = records.filter((r) => r.group !== last);
   spaces = spaces.filter((r) => r.group !== last);
+  if (tabs.length || workspaces.length) dismissUndoToast(!hasClosed(now));
   return { tabs, workspaces };
 }
 
@@ -111,5 +167,6 @@ export function hasClosed(now = Date.now()): boolean {
 export function resetClosed(ms?: number) {
   records = [];
   spaces = [];
+  undoToastIds.clear();
   fixedMs = ms;
 }

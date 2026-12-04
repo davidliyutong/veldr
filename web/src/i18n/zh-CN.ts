@@ -392,6 +392,8 @@ export const zhCN: Messages = {
   'menu.restorePane': '还原窗格',
   'menu.machineSettings': '机器设置…',
   'menu.copyTarget': '复制 SSH 主机',
+  'menu.copyPath': '复制路径',
+  'menu.copyDirectory': '复制目录',
   'menu.troubleshooting': '故障排除',
   'menu.disableMachine': '禁用机器…',
   'menu.enableMachine': '启用机器',
@@ -433,6 +435,8 @@ export const zhCN: Messages = {
   'pane.moveFailed': '移动窗格失败：{error}',
   'pane.dividerHint': '拖动可调整大小 · 双击平分',
   'pane.more': '更多窗格操作',
+  'pane.copyPathHint': '{path} · 点击复制',
+  'pane.pathCopied': '已复制 {path}',
 
   'editor.menu.goToDefinition': '转到定义',
   'editor.menu.goToReferences': '转到引用',

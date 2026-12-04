@@ -50,7 +50,7 @@ import {
 import { actions, current, tabName, workspaceTitle } from './actions';
 import { dockCurrentTab, isDetachedWindow, openDetachedTab } from './detachedWindow';
 import { CodeIcon } from './components/icons';
-import { isPluginOn, newTabGroups, paneView } from './plugins/registry';
+import { describeView, isPluginOn, newTabGroups, paneView } from './plugins/registry';
 import { openMenu, type MenuEntry } from './contextMenu';
 import { selectionMenuItems, type SelectionAnchor } from './selectionActions';
 import { downloadDialog } from './dialog';
@@ -159,9 +159,13 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
   const code = isPluginOn('vscode');
   if (leaf && L.isCodeLeaf(leaf)) {
     const machine = s.machines[m]?.label ?? m;
-    if (!code) return [...arrange, 'sep', close];
+    const copyFolder: MenuEntry[] = leaf.code.folder
+      ? [{ label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(leaf.code.folder) }]
+      : [];
+    if (!code) return [...copyFolder, ...(copyFolder.length ? ['sep' as const] : []), ...arrange, 'sep', close];
     return [
       { label: t('code.reload'), icon: <RotateCw />, run: () => actions.reloadCode(m, leaf.code.id) },
+      ...copyFolder,
       'sep',
       ...arrange,
       'sep',
@@ -172,10 +176,15 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
   }
   if (leaf && L.isPluginLeaf(leaf)) {
     const view = leaf.view;
+    const own = viewEntries(m, leaf);
     const toSidebar: MenuEntry[] = panelOfView(view)
       ? [{ label: t('plugins.moveToSidebar'), icon: <PanelRight />, run: () => void moveToSidebar(m, pane, view) }, 'sep']
       : [];
-    return [...viewEntries(m, leaf), ...toSidebar, ...arrange, 'sep', close];
+    const viewPath = describeView(m, view).path;
+    const copyLabel = t('menu.copyPath');
+    const hasCopy = own.some((entry) => entry !== 'sep' && entry.label === copyLabel);
+    const copyItem: MenuEntry[] = viewPath && !hasCopy ? [{ label: copyLabel, icon: <Copy />, run: () => copyPath(viewPath) }, 'sep'] : [];
+    return [...own, ...toSidebar, ...copyItem, ...arrange, 'sep', close];
   }
   if (leaf && L.isPreviewLeaf(leaf)) {
     const path = leaf.preview.path;
@@ -184,6 +193,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
         ? [{ label: t('preview.openInCode'), icon: <CodeIcon />, run: () => void actions.openInCode(m, path, 1, undefined, pane) }]
         : []),
       ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void downloadPath(m, path) }] : []),
+      ...(path ? [{ label: t('menu.copyPath'), icon: <Copy />, run: () => copyPath(path) }] : []),
       'sep',
       ...arrange,
       'sep',
@@ -198,6 +208,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
       icon: <Pencil />,
       run: () => actions.startRename('pane', m, pane),
     },
+    ...(cwd ? [{ label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(cwd) }] : []),
     'sep',
     ...arrange,
     'sep',
@@ -219,6 +230,17 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
 }
 
 const copyText = (text: string) => void navigator.clipboard?.writeText(text).catch(() => {});
+
+const copyPath = (path: string) => {
+  if (!path) return;
+  const write = navigator.clipboard?.writeText(path);
+  if (write) {
+    void write.then(
+      () => useStore.getState().toast(t('pane.pathCopied', { path })),
+      () => {},
+    );
+  }
+};
 
 /** The menu of a pane's text: copy the selection, paste, the actions on
  * the selection (selectionActions.ts: the AI assistant's Explain and
