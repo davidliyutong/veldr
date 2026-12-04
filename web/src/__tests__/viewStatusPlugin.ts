@@ -6,7 +6,7 @@
 import { Files } from 'lucide-react';
 import { createElement } from 'react';
 import type { AgentStatus } from '../lib/machine';
-import type { PluginDef, UnopenedAgent } from '../plugins/api';
+import type { PluginDef, UnopenedAgent, ViewSeenOptions } from '../plugins/api';
 import * as L from '../term/layout';
 
 export const DUMMY = 'dummy';
@@ -17,6 +17,8 @@ const listeners = new Set<() => void>();
 
 /** What the plugin was told was seen: machine and view id. */
 export const seenCalls: string[] = [];
+/** Options passed to each seen() call, aligned with seenCalls. */
+export const seenOpts: Array<ViewSeenOptions | undefined> = [];
 
 /** How many subscriptions to its statuses are taken. */
 export const subscriptions = () => listeners.size;
@@ -38,6 +40,7 @@ export function resetViewStatuses() {
   statuses.clear();
   unopened.clear();
   seenCalls.length = 0;
+  seenOpts.length = 0;
 }
 
 /** A leaf of the plugin's pane. */
@@ -64,8 +67,9 @@ export const dummyPlugin: PluginDef = {
       };
     },
     paneOf: (_m, data) => (typeof data.thing === 'string' ? L.viewKey(data.thing) : undefined),
-    seen: (m, v) => {
+    seen: (m, v, opts) => {
       seenCalls.push(`${m}:${v.id}`);
+      seenOpts.push(opts);
     },
     unopened: (m) => unopened.get(m) ?? [],
   },

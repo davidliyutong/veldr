@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useEffect, useState } from 'react';
-import { Check, CircleAlert, TriangleAlert } from 'lucide-react';
-import { useStore } from './state/store';
+import { Check, CircleAlert, TriangleAlert, X } from 'lucide-react';
+import { useStore, type Toast } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { rememberFollowed } from './state/followed';
 import { paneHandle } from './state/panes';
@@ -319,53 +319,55 @@ export function App() {
         </Suspense>
       )}
       <ContextMenu />
-      <div className="toasts">
-        {toasts
-          .filter((toast) => toast.position !== 'bottom-left')
-          .map((toast) => (
-            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
-              {toast.kind === 'error' && <CircleAlert />}
-              {toast.kind === 'warning' && <TriangleAlert />}
-              <span>{toast.msg}</span>
-              {toast.action && (
-                <button
-                  className="sm"
-                  onClick={() => {
-                    toast.action!.run();
-                    useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== toast.id) }));
-                  }}
-                >
-                  {toast.action.label}
-                </button>
-              )}
-            </div>
-          ))}
-      </div>
-      {toasts.some((toast) => toast.position === 'bottom-left') && (
-        <div className="toasts toasts-left">
-          {toasts
-            .filter((toast) => toast.position === 'bottom-left')
-            .map((toast) => (
-              <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
-                {toast.kind === 'error' && <CircleAlert />}
-                {toast.kind === 'warning' && <TriangleAlert />}
-                <span>{toast.msg}</span>
-                {toast.action && (
-                  <button
-                    className="sm"
-                    onClick={() => {
-                      toast.action!.run();
-                      useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== toast.id) }));
-                    }}
-                  >
-                    {toast.action.label}
-                  </button>
-                )}
-              </div>
-            ))}
-        </div>
-      )}
+      <ToastList toasts={toasts} />
     </div>
+  );
+}
+
+function dismissToast(id: number) {
+  useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }));
+}
+
+function renderToast(toast: Toast) {
+  return (
+    <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
+      {toast.kind === 'error' && <CircleAlert />}
+      {toast.kind === 'warning' && <TriangleAlert />}
+      <span className="toast-msg">{toast.msg}</span>
+      {toast.action && (
+        <button
+          type="button"
+          className="sm"
+          onClick={() => {
+            toast.action!.run();
+            dismissToast(toast.id);
+          }}
+        >
+          {toast.action.label}
+        </button>
+      )}
+      <button
+        type="button"
+        className="icon sm toast-close"
+        aria-label={t('toast.dismiss')}
+        title={t('toast.dismiss')}
+        onClick={() => dismissToast(toast.id)}
+      >
+        <X aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+/** Renders active right and bottom-left toasts, every one with an explicit close button. */
+export function ToastList({ toasts }: { toasts: Toast[] }) {
+  const right = toasts.filter((toast) => toast.position !== 'bottom-left');
+  const left = toasts.filter((toast) => toast.position === 'bottom-left');
+  return (
+    <>
+      <div className="toasts">{right.map(renderToast)}</div>
+      {left.length > 0 && <div className="toasts toasts-left">{left.map(renderToast)}</div>}
+    </>
   );
 }
 

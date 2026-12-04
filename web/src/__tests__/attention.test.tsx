@@ -14,7 +14,10 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } })
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import { allPlugins, definePlugins } from '../plugins/registry';
-import { actions, attentionList, attentionName, attentionTitle } from '../actions';
+import { actions, attentionList, attentionName, attentionTitle, focusAttention } from '../actions';
+import { resetDismissed } from '../dismissedAttention';
+import { useDetachedTabs } from '../detachedWindow';
+import { closeMenu, isItem, useMenu, type MenuItem } from '../contextMenu';
 import { Sidebar } from '../components/Sidebar';
 import { Palette } from '../components/Palette';
 import type { MachineState } from '../lib/machine';
@@ -23,7 +26,7 @@ import { t } from '../i18n';
 import { isMac } from '../keys';
 import { agentKey, followSwipe, useSwipe, workspaceKey } from '../swipe';
 import { FakeHub, settle } from './fakeTerms';
-import { dummyPlugin, resetViewStatuses, setUnopenedAgents, setViewStatus, thing } from './viewStatusPlugin';
+import { dummyPlugin, resetViewStatuses, seenCalls, seenOpts, setUnopenedAgents, setViewStatus, thing } from './viewStatusPlugin';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -32,6 +35,9 @@ let hub: FakeHub;
 
 beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.resolve(new Response('{}', { status: 200 })));
+  resetDismissed();
+  useDetachedTabs.setState({ records: {} });
+  closeMenu(false);
   resetViewStatuses();
   definePlugins([dummyPlugin]);
   useSettings.setState({ values: {} });
@@ -82,6 +88,9 @@ beforeEach(async () => {
   setViewStatus('v3', 'idle');
 });
 afterEach(() => {
+  resetDismissed();
+  useDetachedTabs.setState({ records: {} });
+  closeMenu(false);
   definePlugins(saved);
   useStore.getState().setPalette(undefined);
   vi.unstubAllGlobals();
@@ -233,5 +242,110 @@ describe('views', () => {
     expect(texts.some((x) => x.includes('thing one · api · 2'))).toBe(true);
     expect(texts.some((x) => x.includes('claude · api · 1'))).toBe(true);
     expect(texts.some((x) => x.includes('view:'))).toBe(false);
+  });
+
+  it('dismisses individual Inbox items via × button (including blocked, unopened, and viewOnly) and clears all at once', async () => {
+    const open = vi.fn();
+    const dismiss = vi.fn();
+    useStore.getState().setViewOnly(false);
+    await act(async () => root.render(createElement(Sidebar)));
+    await act(async () => setUnopenedAgents('m', [{ id: 'chat:u1', title: 'Done chat', status: 'done', seq: 10, open, dismiss }]));
+    const rows = () => [...host.querySelectorAll<HTMLElement>('.inbox-item')];
+    expect(rows()).toHaveLength(4);
+    expect(host.querySelector('.inbox-clear')).not.toBeNull();
+
+    // Dismissing unopened done chat calls dismiss() without invoking open() and vanishes immediately.
+    const bgRow = rows().find((r) => r.dataset.pane === 'chat:u1')!;
+    await act(async () => bgRow.querySelector<HTMLButtonElement>('.inbox-dismiss')!.click());
+    expect(open).not.toHaveBeenCalled();
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(rows().some((r) => r.dataset.pane === 'chat:u1')).toBe(false);
+
+    // Dismissing a placed done view forces backend seen without stealing focus, and hides it.
+    const focusBefore = L.selectedTab(hub.layout('m')!)?.focused;
+    const v2Row = rows().find((r) => r.dataset.pane === 'view:v2')!;
+    await act(async () => v2Row.querySelector<HTMLButtonElement>('.inbox-dismiss')!.click());
+    expect(L.selectedTab(hub.layout('m')!)?.focused).toBe(focusBefore);
+    expect(seenCalls).toEqual(['m:v2']);
+    expect(seenOpts).toEqual([{ force: true }]);
+    expect(rows().some((r) => r.dataset.pane === 'view:v2')).toBe(false);
+
+    // A genuinely new seq on the dismissed unopened chat automatically resurfaces it!
+    await act(async () => setUnopenedAgents('m', [{ id: 'chat:u1', title: 'Done chat', status: 'done', seq: 11, open, dismiss }]));
+    expect(rows().some((r) => r.dataset.pane === 'chat:u1')).toBe(true);
+
+    // Even in viewOnly mode, Clear all dismisses all remaining blocked/done items locally without backend calls.
+    seenCalls.length = 0;
+    dismiss.mockClear();
+    await act(async () => useStore.getState().setViewOnly(true));
+    await act(async () => host.querySelector<HTMLButtonElement>('.inbox-clear')!.click());
+    expect(seenCalls).toEqual([]);
+    expect(dismiss).not.toHaveBeenCalled();
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelector('.inbox-clear')).toBeNull();
+    // Working count stays intact after clearing pending items.
+    expect(host.querySelector('.inbox .section-title')?.textContent).toContain(t('sidebar.working', { n: 1 }));
+  });
+
+  it('offers Open/Focus, Dismiss/Mark Read, and Mute Pane in the Inbox row context menu', async () => {
+    const open = vi.fn();
+    useStore.getState().setViewOnly(false);
+    await act(async () => root.render(createElement(Sidebar)));
+    await act(async () => setUnopenedAgents('m', [{ id: 'chat:u1', title: 'Background chat', status: 'blocked', open }]));
+
+    // Placed blocked pane context menu includes Focus Pane, Dismiss, and Mute Pane.
+    const v1Row = host.querySelector<HTMLElement>('.inbox-item[data-pane="view:v1"]')!;
+    await act(async () => {
+      v1Row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+    });
+    const entries = useMenu.getState().menu?.entries ?? [];
+    const labels = entries.filter(isItem).map((e) => e.label);
+    expect(labels).toEqual([t('sidebar.inbox.focus'), t('sidebar.inbox.dismiss'), t('sidebar.inbox.mutePane')]);
+
+    // Invoking Mute Pane mutes the tab and removes v1 from the inbox.
+    const muteItem = entries.find((e): e is MenuItem => isItem(e) && e.label === t('sidebar.inbox.mutePane'))!;
+    await act(async () => muteItem.run!());
+    await act(settle);
+    expect(L.paneMuted(hub.layout('m')!, 'view:v1')).toBe(true);
+    expect(host.querySelector('.inbox-item[data-pane="view:v1"]')).toBeNull();
+
+    // Unopened chat context menu has Open and Dismiss (no Mute Pane).
+    const uRow = host.querySelector<HTMLElement>('.inbox-item[data-pane="chat:u1"]')!;
+    await act(async () => {
+      uRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+    });
+    const uLabels = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
+    expect(uLabels).toEqual([t('sidebar.inbox.open'), t('sidebar.inbox.dismiss')]);
+  });
+
+  it('excludes offline/disabled machines from attentionList and Inbox, and forces viewSeen on focusAttention click', async () => {
+    useStore.getState().setViewOnly(false);
+    await act(async () => root.render(createElement(Sidebar)));
+    expect(host.querySelectorAll('.inbox-item')).toHaveLength(3);
+
+    // Clicking a done view hosted in a detached window still forces viewSeen({ force: true }).
+    useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', initialPane: 'view:v2', panes: ['w', 'view:v2'] } } });
+    const v2Item = attentionList().find((i) => i.terminal === 'view:v2')!;
+    focusAttention(v2Item);
+    expect(seenCalls).toEqual(['m:v2']);
+    expect(seenOpts).toEqual([{ force: true }]);
+
+    // Machine transitions offline (error / disabled) -> items immediately disappear from Inbox & attentionList.
+    await act(async () =>
+      useStore.getState().setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'error' } as unknown as MachineState]),
+    );
+    expect(attentionList()).toEqual([]);
+    expect(host.querySelectorAll('.inbox-item')).toHaveLength(0);
+
+    await act(async () =>
+      useStore.getState().setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'disabled' } as unknown as MachineState]),
+    );
+    expect(attentionList()).toEqual([]);
+
+    // Reconnecting back to ready restores live items cleanly.
+    await act(async () =>
+      useStore.getState().setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]),
+    );
+    expect(host.querySelectorAll('.inbox-item')).toHaveLength(3);
   });
 });

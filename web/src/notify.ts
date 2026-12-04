@@ -16,7 +16,8 @@ import { APP_NAME } from './brand';
 import { getPrefs, usePrefs } from './prefs';
 import { followViewsSeen, paneFocused, terminalOnScreen } from './seen';
 import { mutedAgents, playSound, soundFor } from './sound';
-import { onViewStatus, viewOpenTarget, viewPaneOf, viewStatus, viewUnopened } from './plugins/registry';
+import { onViewStatus, viewFingerprint, viewOpenTarget, viewPaneOf, viewStatus, viewUnopened } from './plugins/registry';
+import { isAttentionDismissed, subscribeDismissed } from './dismissedAttention';
 import { showPanel } from './panelPanes';
 import { host, hostCaps, type NotificationTarget } from './host';
 import { isDetachedWindow } from './detachedWindow';
@@ -380,14 +381,29 @@ export function updateBadge(force = false) {
   let blocked = 0;
   const tm = useTerms.getState().machines;
   for (const id of s.order) {
-    const layout = tm[id]?.layout;
-    for (const r of Object.values(tm[id]?.terminals ?? {})) {
-      if (agentStatus(r) === 'blocked' && !L.unplaced(layout, r.address) && !(layout && L.paneMuted(layout, r.address))) blocked++;
+    if (s.machines[id]?.status !== 'ready') continue;
+    const mt = tm[id];
+    const layout = mt?.layout;
+    if (!mt?.backend || mt.backend.phase === 'ready') {
+      for (const r of Object.values(mt?.terminals ?? {})) {
+        if (
+          agentStatus(r) === 'blocked' &&
+          !L.unplaced(layout, r.address) &&
+          !(layout && L.paneMuted(layout, r.address)) &&
+          !isAttentionDismissed({ m: id, terminal: r.address, record: r, status: 'blocked' })
+        )
+          blocked++;
+      }
     }
     for (const { key, view } of layout ? L.layoutViews(layout) : []) {
-      if (viewStatus(id, view) === 'blocked' && !(layout && L.paneMuted(layout, key))) blocked++;
+      if (viewStatus(id, view) === 'blocked' && !(layout && L.paneMuted(layout, key))) {
+        const fingerprint = viewFingerprint(id, view);
+        if (!isAttentionDismissed({ m: id, terminal: key, view, status: 'blocked', ...(fingerprint ? { fingerprint } : {}) })) blocked++;
+      }
     }
-    for (const item of viewUnopened(id)) if (item.status === 'blocked') blocked++;
+    for (const item of viewUnopened(id)) {
+      if (item.status === 'blocked' && !isAttentionDismissed({ m: id, terminal: item.id, unopened: item, status: 'blocked' })) blocked++;
+    }
   }
   const n = badgeCount(blocked, getPrefs().notifyBadge);
   const title = n ? `(${n}) ${APP_NAME}` : APP_NAME;
@@ -398,6 +414,17 @@ export function updateBadge(force = false) {
   const nav = navigator as BadgeNavigator;
   if (n) nav.setAppBadge?.(n).catch(() => {});
   else nav.clearAppBadge?.().catch(() => {});
+}
+
+type StoreMachines = ReturnType<typeof useStore.getState>['machines'];
+
+function machinesStatusChanged(next: StoreMachines, prev: StoreMachines): boolean {
+  if (next === prev) return false;
+  const ids = new Set([...Object.keys(next), ...Object.keys(prev)]);
+  for (const id of ids) {
+    if (next[id]?.status !== prev[id]?.status) return true;
+  }
+  return false;
 }
 
 type TermsMachines = ReturnType<typeof useTerms.getState>['machines'];
@@ -437,12 +464,16 @@ if (isMainWindowPage()) {
     if (typeof document !== 'undefined' && termsAffectBadge(st.machines, prev.machines)) updateBadge();
   });
   useStore.subscribe((st, prev) => {
-    if (st.order !== prev.order && typeof document !== 'undefined') updateBadge();
+    if ((st.order !== prev.order || machinesStatusChanged(st.machines, prev.machines)) && typeof document !== 'undefined') updateBadge();
   });
+  subscribeDismissed(() => typeof document !== 'undefined' && updateBadge());
 
-  // The plugins' panes change the count as terminals do, and those the user
-  // looks at while done are seen (seen.ts).
+  // The plugins' panes change the count as terminals do.
   onViewStatus(() => typeof document !== 'undefined' && updateBadge());
+}
+// Both main and detached tab windows mark their own visible done plugin views
+// seen (seen.ts skips standalone GUI program windows).
+if (typeof location === 'undefined' || !parseGuiPath(location.pathname)) {
   followViewsSeen();
 }
 

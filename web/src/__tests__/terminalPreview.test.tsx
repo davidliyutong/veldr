@@ -1009,6 +1009,13 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(host.querySelector('.tp-curtain')).toBeNull();
     expect(host.querySelector('[data-blocked-notice="true"]')).not.toBeNull();
     expect(focusMock).toHaveBeenCalled();
+
+    // Clicking the × dismiss button inside .tp-blocked-toast clears the notice locally even while still blocked.
+    const dismissBtn = host.querySelector<HTMLButtonElement>('.tp-blocked-toast .tp-blocked-dismiss')!;
+    expect(dismissBtn).not.toBeNull();
+    await act(async () => dismissBtn.click());
+    expect(host.querySelector('[data-blocked-notice="true"]')).toBeNull();
+    expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]?.mode).toBe(CurtainMode.Cli);
   });
 
   it('enforces strict ambiguity rule: shows explicit hint and NEVER fetches transcript on ambiguous or guessed sessions', async () => {

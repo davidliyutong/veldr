@@ -29,6 +29,7 @@ import {
   takeResume,
 } from '../restore';
 import { agentOf } from '../lib/machine';
+import { clearDismissedForMachine } from '../dismissedAttention';
 
 export interface MachineTerms {
   backend?: BackendState;
@@ -159,6 +160,10 @@ export class TermModel {
         this.resuming.clear();
         this.cancelLoadRetry();
         this.clearAgentGone();
+        for (const m of new Set([...this.subscribed, ...this.store.backends.keys()])) {
+          this.store.forget(m);
+          this.trackPlaces(m);
+        }
         for (const m of [...this.written.keys()]) this.settle(m, false);
       }
       useTerms.setState({ connected: up });
@@ -272,6 +277,7 @@ export class TermModel {
     this.announced.delete(m);
     this.store.forget(m);
     this.trackPlaces(m);
+    clearDismissedForMachine(m);
     this.publish(m);
   }
 

@@ -17,6 +17,7 @@ import type {
   SidebarSectionDef,
   TerminalHeaderProps,
   UnopenedAgent,
+  ViewSeenOptions,
 } from './api';
 
 let plugins: PluginDef[] = [];
@@ -338,11 +339,20 @@ export function viewPaneOf(m: string, data: Record<string, unknown>): string | u
   return undefined;
 }
 
+/** Optional fingerprint of a plugin pane's status (ViewStatusDef.fingerprint),
+ * used to expire client-side dismissal tombstones when a new turn or block arrives. */
+export function viewFingerprint(m: string, view: PluginView): string | undefined {
+  const o = statusOwner(view.plugin);
+  if (!o?.def.fingerprint) return undefined;
+  const fp = guarded(o.p, 'fingerprint', () => o.def.fingerprint!(m, view));
+  return typeof fp === 'string' && fp ? fp : undefined;
+}
+
 /** Tells a pane's plugin that the user saw the pane while its status was
  * done (ViewStatusDef.seen; seen.ts). */
-export function viewSeen(m: string, view: PluginView) {
+export function viewSeen(m: string, view: PluginView, opts?: ViewSeenOptions) {
   const o = statusOwner(view.plugin);
-  if (o?.def.seen) guarded(o.p, 'seen', () => o.def.seen!(m, view));
+  if (o?.def.seen) guarded(o.p, 'seen', () => o.def.seen!(m, view, opts));
 }
 
 /** Conversations/agents on machine m from active plugins that have no open pane. */

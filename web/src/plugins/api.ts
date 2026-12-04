@@ -229,7 +229,17 @@ export interface UnopenedAgent {
   title: string;
   directory?: string;
   status: AgentStatus;
+  /** Latest event sequence number, used to fingerprint attention dismissals. */
+  seq?: number;
   open(): void;
+  /** Marks the unopened agent seen/dismissed directly without opening a pane. */
+  dismiss?(): void;
+}
+
+/** Options passed to `ViewStatusDef.seen` / `viewSeen`. */
+export interface ViewSeenOptions {
+  /** Explicit user click/dismiss: bypass client-side dedup cache and re-send seen. */
+  force?: boolean;
 }
 
 /** Status of a plugin's panes as terminal agents have it, for dots, badges, the attention list and
@@ -238,6 +248,9 @@ export interface ViewStatusDef {
   /** Status of the pane showing `view` on machine m: 'working' | 'blocked' | 'done' | 'idle', or undefined.
    * Pure: reads state only. */
   status(m: string, view: PluginView): AgentStatus | undefined;
+  /** Optional fingerprint string encoding version/seq for attention dismissal tombstones.
+   * Pure: reads state only. */
+  fingerprint?(m: string, view: PluginView): string | undefined;
   /** Whether the pane showing `view` on machine m has an actively working,
    * waiting, or starting task whose mounted render context should be protected
    * across tab/workspace switches. Pure: reads state only. */
@@ -248,7 +261,7 @@ export interface ViewStatusDef {
    * plugin-specific members such as `chat`) points to on machine m, if a pane shows it. */
   paneOf?(m: string, data: Record<string, unknown>): string | undefined;
   /** The user saw the pane (it is visible and focused while the page is visible) and its status was done. */
-  seen?(m: string, view: PluginView): void;
+  seen?(m: string, view: PluginView, opts?: ViewSeenOptions): void;
   /** Conversations/agents on machine m that do not currently have an open pane. */
   unopened?(m: string): UnopenedAgent[];
   /** Opens/focuses a chat target when a notification without an open pane is clicked. */

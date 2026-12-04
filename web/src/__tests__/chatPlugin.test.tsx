@@ -26,7 +26,17 @@ import {
 import { chatMenu, cleanDir, useChatUi } from '../plugins/chat/ops';
 import { STATES_PATH, type ChatState } from '../plugins/chat/protocol';
 import { chatSource, dropSources } from '../plugins/chat/source';
-import { applyMessage, chatGone, liveKey, loadSnapshot, setLive, resetChats, SNAPSHOT_GAP_MS, useChats } from '../plugins/chat/state';
+import {
+  applyMessage,
+  chatGone,
+  liveKey,
+  loadSnapshot,
+  setLive,
+  resetChats,
+  SNAPSHOT_GAP_MS,
+  SNAPSHOT_RETRY_BASE_MS,
+  useChats,
+} from '../plugins/chat/state';
 import { resetSeen, SEEN_RETRY_MAX_MS, SEEN_RETRY_MS, SEEN_TRIES } from '../plugins/chat/status';
 import { definePlugins } from '../plugins/registry';
 import { useSettings } from '../settings';
@@ -335,6 +345,92 @@ describe('the chat panes’ statuses', () => {
     await settle();
     expect(hub.layout('m')!.workspaces[0].tabs).toHaveLength(2);
     expect(chatPlugin.viewStatus!.unopened!('m').map((u) => u.id)).toEqual([`chat:${A}`]);
+  });
+
+  it('bypasses told cache when seen is called with force: true and lets unopened chats dismiss without opening a pane', async () => {
+    applyMessage('m', msg([st(A, { status: 'done', seq: 42 })], 1, true));
+    const seen = chatPlugin.viewStatus!.seen!;
+    expect(chatPlugin.viewStatus!.fingerprint!('m', view(A))).toBe('done:42');
+
+    // First auto-seen caches seq=42 in `told` and flips status to idle.
+    seen('m', view(A));
+    expect(status('m', view(A))).toBe('idle');
+    await settle();
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/seen?chat=${A}&seq=42`]);
+
+    // Watch-stream race replays status='done' at the same seq=42.
+    applyMessage('m', msg([st(A, { status: 'done', seq: 42 })], 2));
+    expect(status('m', view(A))).toBe('done');
+    calls = [];
+
+    // Non-forced auto-seen is deduplicated by `told`.
+    seen('m', view(A));
+    expect(status('m', view(A))).toBe('done');
+    expect(calls).toEqual([]);
+
+    // Explicit user click/dismiss with { force: true } bypasses `told`, clears locally, and re-sends POST seen.
+    seen('m', view(A), { force: true });
+    expect(status('m', view(A))).toBe('idle');
+    await settle();
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/seen?chat=${A}&seq=42`]);
+
+    // Unopened done chat exposes seq and dismiss() which marks it seen directly without opening a pane.
+    applyMessage('m', msg([st(C, { status: 'done', seq: 77 })], 3));
+    const tabsBefore = hub.layout('m')!.workspaces[0].tabs.length;
+    const u = chatPlugin.viewStatus!.unopened!('m').find((x) => x.id === `chat:${C}`)!;
+    expect(u.seq).toBe(77);
+    calls = [];
+    u.dismiss!();
+    await settle();
+    expect(useChats.getState().states.m[C].status).toBe('idle');
+    expect(hub.layout('m')!.workspaces[0].tabs.length).toBe(tabsBefore);
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/seen?chat=${C}&seq=77`]);
+  });
+
+  it('prunes removed machines, clears revs for forgotten machines, and retries failed GET states snapshots', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      // Initial snapshot has machines m and n.
+      answers[`GET ${STATES_PATH}`] = () =>
+        new Response(JSON.stringify({ machines: { m: msg([st(A)], 10, true), n: msg([st(B)], 10, true) } }), { status: 200 });
+      useStore
+        .getState()
+        .setMachines([
+          { id: 'm', label: 'box', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+          { id: 'n', label: 'old', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+        ]);
+      chatPlugin.viewStatus!.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(Object.keys(useChats.getState().states).sort()).toEqual(['m', 'n']);
+
+      // Removing machine n immediately prunes its stale chat states and clears its rev so a future rev=1 works.
+      useStore.getState().setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready' } as unknown as MachineState]);
+      expect(useChats.getState().states.n).toBeUndefined();
+      expect(useChats.getState().full.n).toBeUndefined();
+      // If n later returns with rev=1 (< previous rev=10), it is NOT dropped by a stale rev entry!
+      applyMessage('n', msg([st(C, { status: 'done' })], 1, true));
+      expect(useChats.getState().states.n?.[C]?.status).toBe('done');
+
+      // Reconnect where GET states fails first (503), then succeeds omitting stale n -> retry reconciles n away.
+      let attempt = 0;
+      answers[`GET ${STATES_PATH}`] = () => {
+        attempt++;
+        if (attempt === 1) return new Response('unavailable', { status: 503 });
+        return new Response(JSON.stringify({ machines: { m: msg([st(A)], 2, true) } }), { status: 200 });
+      };
+      useStore.getState().setConnected(false);
+      useStore.getState().setConnected(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempt).toBe(1);
+      expect(useChats.getState().states.n).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_RETRY_BASE_MS + 10);
+      expect(attempt).toBe(2);
+      expect(useChats.getState().states.n).toBeUndefined();
+      expect(Object.keys(useChats.getState().states)).toEqual(['m']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

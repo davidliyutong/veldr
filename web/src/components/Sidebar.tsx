@@ -1,8 +1,20 @@
 import { memo, Suspense, useEffect, useRef, useState } from 'react';
-import { BellOff, ChevronDown, ChevronRight, Ellipsis, FolderPlus, KeyRound, ServerPlus, Settings } from 'lucide-react';
+import {
+  BellOff,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Ellipsis,
+  ExternalLink,
+  FolderPlus,
+  KeyRound,
+  ServerPlus,
+  Settings,
+  X,
+} from 'lucide-react';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import type * as L from '../term/layout';
+import * as L from '../term/layout';
 import { useWorkspacePresets, workspacePresetNames } from '../state/workspacePresets';
 import { conn } from '../lib/conn';
 import {
@@ -10,12 +22,16 @@ import {
   attentionList,
   attentionName,
   attentionTitle,
+  dismissAllAttentionItems,
+  dismissAttention,
   focusAttention,
   paneDirectory,
   terminalPlace,
   workspaceStatus,
   workspaceTitle,
+  type AttentionItem,
 } from '../actions';
+import { useDismissedVersion } from '../dismissedAttention';
 import {
   backendText,
   machineCodeText,
@@ -36,7 +52,7 @@ import { InlineEdit } from './InlineEdit';
 import { DeployProgress } from './DeployProgress';
 import { HubSwitcher } from './hubs/HubSwitcher';
 import { startMachineDrag, startWorkspaceDrag } from '../reorderDrag';
-import { openMenu } from '../contextMenu';
+import { openMenu, type MenuEntry } from '../contextMenu';
 import { machineMenu, machinesMenu, sidebarMenu, workspaceMenu, workspacesMenu } from '../menus';
 import { carriesFiles, dropFolders, folderDropTarget } from '../drop';
 import {
@@ -409,12 +425,43 @@ function onInboxKey(e: React.KeyboardEvent<HTMLElement>) {
   rows[Math.max(0, Math.min(rows.length - 1, to))].focus();
 }
 
+/** Context menu for an Inbox agent notification row: Open/Focus, Dismiss/Mark Read,
+ * and Mute Pane (for placed panes when editable). */
+function inboxItemMenu(item: AttentionItem): MenuEntry[] {
+  const entries: MenuEntry[] = [
+    {
+      label: item.unopened ? t('sidebar.inbox.open') : t('sidebar.inbox.focus'),
+      icon: <ExternalLink />,
+      run: () => focusAttention(item),
+    },
+    {
+      label: item.status === 'done' ? t('sidebar.inbox.markRead') : t('sidebar.inbox.dismiss'),
+      icon: item.status === 'done' ? <Check /> : <X />,
+      run: () => dismissAttention(item),
+    },
+  ];
+  if (!item.unopened && !useStore.getState().viewOnly) {
+    const layout = terms.layout(item.m);
+    const loc = layout ? L.locate(layout, item.terminal) : null;
+    if (layout && loc) {
+      const ws = layout.workspaces[loc.workspace];
+      entries.push('sep', {
+        label: t('sidebar.inbox.mutePane'),
+        icon: <BellOff />,
+        run: () => actions.muteTab(item.m, ws.id, loc.tab, true),
+      });
+    }
+  }
+  return entries;
+}
+
 const Inbox = memo(function Inbox() {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
+  useDismissedVersion();
   // Narrow signature selector so unrelated terminal updates skip re-rendering Inbox.
   useTerms((s) =>
-    attentionList(s.machines, order)
+    attentionList(s.machines, order, machines)
       .map((i) => {
         if (i.status === 'working') return `w:${i.m}:${i.terminal}`;
         if (i.status !== 'blocked' && i.status !== 'done') return '';
@@ -451,12 +498,26 @@ const Inbox = memo(function Inbox() {
         if (row && box.current) rove(box.current, row);
       }}
     >
-      <div className="section-title">
-        {t('sidebar.agents')}
-        <span className="muted">
-          {working > 0 && t('sidebar.working', { n: working })}
-          {items.length > 0 && t('sidebar.pending', { n: items.length })}
+      <div className="section-title inbox-head">
+        <span className="inbox-head-label">
+          {t('sidebar.agents')}
+          <span className="muted">
+            {working > 0 && t('sidebar.working', { n: working })}
+            {items.length > 0 && t('sidebar.pending', { n: items.length })}
+          </span>
         </span>
+        {items.length > 0 && (
+          <button
+            type="button"
+            className="ghost sm inbox-clear"
+            title={t('sidebar.inbox.clearAllTitle')}
+            aria-label={t('sidebar.inbox.clearAll')}
+            onMouseDown={keepFocus}
+            onClick={() => dismissAllAttentionItems(items)}
+          >
+            {t('sidebar.inbox.clearAll')}
+          </button>
+        )}
       </div>
       {items.length === 0 && <div className="muted small pad">{t('sidebar.noPending')}</div>}
       {items.map((item) => {
@@ -469,6 +530,7 @@ const Inbox = memo(function Inbox() {
           ? [machines[m]?.label].filter(Boolean).join(' · ')
           : [terminalPlace(m, terminal), !item.view && attentionTitle(item), machines[m]?.label].filter(Boolean).join(' · ');
         const dir = item.unopened ? item.unopened.directory : paneDirectory(m, item.view ? { view: item.view } : { terminal });
+        const dismissLabel = status === 'done' ? t('sidebar.inbox.markRead') : t('sidebar.inbox.dismiss');
         return (
           <div
             key={`${m} ${terminal}`}
@@ -481,10 +543,18 @@ const Inbox = memo(function Inbox() {
             data-pane={terminal}
             onMouseDown={keepFocus}
             onKeyDown={(e) => {
+              if ((e.target as HTMLElement).closest('button')) return;
+              if (isMenuKey(e)) {
+                e.preventDefault();
+                e.stopPropagation();
+                openRowMenu(e.currentTarget);
+                return;
+              }
               if (e.key !== 'Enter' && e.key !== ' ') return;
               e.preventDefault();
               focusAttention(item);
             }}
+            onContextMenu={(e) => openMenu(e, inboxItemMenu(item))}
             title={[where, shortPath(dir, machines[m]?.info?.home)].filter(Boolean).join('\n')}
             onClick={() => focusAttention(item)}
           >
@@ -495,6 +565,24 @@ const Inbox = memo(function Inbox() {
               </div>
               <div className="muted small ellipsis">{where}</div>
             </div>
+            <button
+              type="button"
+              className="icon sm inbox-dismiss"
+              tabIndex={-1}
+              title={dismissLabel}
+              aria-label={dismissLabel}
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                keepFocus(e);
+              }}
+              onKeyDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                dismissAttention(item);
+              }}
+            >
+              <X aria-hidden />
+            </button>
           </div>
         );
       })}

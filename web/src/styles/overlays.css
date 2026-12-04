@@ -98,12 +98,23 @@
 /* A toast is plain; one that reports a failure or a warning has an icon
    and a bar of its color. */
 .toast {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   background: var(--bg-2);
   border: 1px solid var(--line-2);
-  padding: 8px 12px;
+  padding: 8px 8px 8px 12px;
   border-radius: var(--radius);
   max-width: 420px;
   box-shadow: 0 8px 24px var(--shadow);
+}
+.toast-msg {
+  flex: 1;
+  min-width: 0;
+}
+.toast-close {
+  flex: none;
+  margin: -2px -2px -2px 0;
 }
 .toast > .lucide {
   flex: none;

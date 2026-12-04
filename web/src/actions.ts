@@ -6,7 +6,17 @@
 // they came from (docs/features/05-vscode-panes.md).
 
 import * as L from './term/layout';
-import { describeView, ensurePluginLoaded, isPluginOn, viewStatus, viewUnopened, workspaceCreated } from './plugins/registry';
+import {
+  describeView,
+  ensurePluginLoaded,
+  isPluginOn,
+  viewFingerprint,
+  viewSeen,
+  viewStatus,
+  viewUnopened,
+  workspaceCreated,
+} from './plugins/registry';
+import { dismissAllAttention, dismissAttentionItem, isAttentionDismissed } from './dismissedAttention';
 import {
   confirmDetachedTabs,
   detachedRecordForPane,
@@ -55,7 +65,9 @@ export interface AttentionItem {
   /** The plugin's pane, for one. */
   view?: L.PluginView;
   /** A conversation/agent without an open pane yet. */
-  unopened?: { title: string; directory?: string; open: () => void };
+  unopened?: { title: string; directory?: string; seq?: number; open: () => void; dismiss?: () => void };
+  /** Optional plugin-supplied status fingerprint for dismissal tombstones. */
+  fingerprint?: string;
   status: AgentStatus;
 }
 
@@ -66,43 +78,98 @@ const isAttentionStatus = (s: AgentStatus | undefined): boolean => s === 'blocke
 /** Terminals with an agent (or a status their program reports) that are
  * panes of their machine's layout (L.unplaced), the
  * plugins' panes with a status, and active/attention-needing plugin
- * conversations without an open pane on every machine followed, by how
+ * conversations without an open pane on every ready machine followed, by how
  * much they need the user; terminals before panes, panes before unopened
- * chats within the same status. Muted panes' unread/attention statuses
- * (blocked, done) are omitted. */
-export function attentionList(tm = useTerms.getState().machines, order = useStore.getState().order): AttentionItem[] {
+ * chats within the same status. Offline/removed machines, muted panes'
+ * unread/attention statuses (blocked, done), and client-dismissed items
+ * matching their live fingerprint are omitted. */
+export function attentionList(
+  tm = useTerms.getState().machines,
+  order = useStore.getState().order,
+  machines = useStore.getState().machines,
+): AttentionItem[] {
   const out: AttentionItem[] = [];
-  for (const m of order) {
-    const layout = tm[m]?.layout;
-    for (const r of Object.values(tm[m]?.terminals ?? {})) {
+  const activeOrder = order.filter((m) => machines[m]?.status === 'ready');
+  for (const m of activeOrder) {
+    const mt = tm[m];
+    if (mt?.backend && mt.backend.phase !== 'ready') continue;
+    const layout = mt?.layout;
+    for (const r of Object.values(mt?.terminals ?? {})) {
       const status = agentStatus(r);
       if (!isLive(r) || !status || (!agentOf(r) && status === 'idle')) continue;
       if (L.unplaced(layout, r.address)) continue;
       if (isAttentionStatus(status) && layout && L.paneMuted(layout, r.address)) continue;
-      out.push({ m, terminal: r.address, record: r, status });
+      const item: AttentionItem = { m, terminal: r.address, record: r, status };
+      const dismissed = isAttentionDismissed(item);
+      if (isAttentionStatus(status) && dismissed) continue;
+      out.push(item);
     }
   }
-  for (const m of order) {
+  for (const m of activeOrder) {
     const layout = tm[m]?.layout;
     for (const { key, view } of layout ? L.layoutViews(layout) : []) {
       const status = viewStatus(m, view);
       if (!status) continue;
       if (isAttentionStatus(status) && layout && L.paneMuted(layout, key)) continue;
-      out.push({ m, terminal: key, view, status });
+      const fingerprint = viewFingerprint(m, view);
+      const item: AttentionItem = { m, terminal: key, view, status, ...(fingerprint ? { fingerprint } : {}) };
+      const dismissed = isAttentionDismissed(item);
+      if (isAttentionStatus(status) && dismissed) continue;
+      out.push(item);
     }
   }
-  for (const m of order) {
+  for (const m of activeOrder) {
     for (const u of viewUnopened(m)) {
-      out.push({ m, terminal: u.id, unopened: u, status: u.status });
+      const item: AttentionItem = { m, terminal: u.id, unopened: u, status: u.status };
+      const dismissed = isAttentionDismissed(item);
+      if (isAttentionStatus(u.status) && dismissed) continue;
+      out.push(item);
     }
   }
   return out.sort((a, b) => statusRank[b.status] - statusRank[a.status]);
 }
 
-/** Opens or focuses an item from the attention list. */
+/** Opens or focuses an item from the attention list, explicitly acknowledging
+ * `done` alerts so already-focused panes, detached windows, and watch-stream
+ * races never leave stale items stranded. */
 export function focusAttention(item: AttentionItem) {
-  if (item.unopened) item.unopened.open();
-  else actions.focusPane(item.m, item.terminal);
+  const canWrite = !useStore.getState().viewOnly;
+  if (item.unopened) {
+    item.unopened.open();
+    if (canWrite && item.status === 'done') item.unopened.dismiss?.();
+    return;
+  }
+  actions.focusPane(item.m, item.terminal);
+  if (canWrite && item.view && item.status === 'done') {
+    viewSeen(item.m, item.view, { force: true });
+  }
+}
+
+/** Dismisses a single attention item immediately: triggers backend seen
+ * acknowledgement when possible (without opening unopened chats or stealing
+ * focus) and always records a client-side tombstone so blocked, offline, or
+ * view-only items vanish at once. */
+export function dismissAttention(item: AttentionItem) {
+  const canWrite = !useStore.getState().viewOnly;
+  if (canWrite && item.status === 'done') {
+    if (item.unopened) item.unopened.dismiss?.();
+    else if (item.view) viewSeen(item.m, item.view, { force: true });
+  }
+  dismissAttentionItem(item);
+}
+
+/** Dismisses a batch of attention items (e.g. Inbox "Clear all") in one step. */
+export function dismissAllAttentionItems(items: readonly AttentionItem[]) {
+  if (!items.length) return;
+  const canWrite = !useStore.getState().viewOnly;
+  if (canWrite) {
+    for (const item of items) {
+      if (item.status !== 'done') continue;
+      if (item.unopened) item.unopened.dismiss?.();
+      else if (item.view) viewSeen(item.m, item.view, { force: true });
+    }
+  }
+  dismissAllAttention(items);
 }
 
 /** What an attention item is called first: its agent, else its pane's

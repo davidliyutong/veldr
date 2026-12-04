@@ -30,7 +30,7 @@
 //   dialog. A session matched by a heuristic or chosen by the user shows how
 //   in the header, where a click chooses another; one declined (none of
 //   them) and one not found yet offer the choice in their notices.
-import { AlertTriangle, ChevronDown, MessagesSquare } from 'lucide-react';
+import { AlertTriangle, ChevronDown, MessagesSquare, X } from 'lucide-react';
 import {
   memo,
   useCallback,
@@ -493,9 +493,26 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
       </button>
 
       {!curtainDrawn && blockedAutoHidden && (
-        <div className="tp-blocked-toast" role="status" data-blocked-notice="true">
+        <div className="tp-blocked-toast" role="status" data-blocked-notice="true" data-term-overlay="">
           <AlertTriangle size={12} aria-hidden />
           <span>{t('agents.preview.blockedHidden', { agent: agentTitle })}</span>
+          <button
+            type="button"
+            className="icon sm tp-blocked-dismiss"
+            tabIndex={-1}
+            aria-label={t('toast.dismiss')}
+            title={t('toast.dismiss')}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setBlockedAutoHidden(false);
+            }}
+          >
+            <X size={12} aria-hidden />
+          </button>
         </div>
       )}
 

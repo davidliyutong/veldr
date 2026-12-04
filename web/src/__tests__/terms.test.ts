@@ -11,6 +11,7 @@ import { TermConnection, type Socket } from '../term/connection';
 import { TermModel, useTerms } from '../state/terms';
 import { useStore } from '../state/store';
 import { actions, attentionList } from '../actions';
+import { dismissAttentionItem, isAttentionDismissed, resetDismissed } from '../dismissedAttention';
 import { terminalOnScreen } from '../seen';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
@@ -33,10 +34,15 @@ describe('TermModel', () => {
     model.subscribe('gone');
     await settle();
     expect(Object.keys(useTerms.getState().machines).sort()).toEqual(['gone', 'm']);
+    const goneItem = { m: 'gone', terminal: 't1', status: 'done' as const };
+    dismissAttentionItem(goneItem);
+    expect(isAttentionDismissed(goneItem)).toBe(true);
     model.forget('gone');
     expect(Object.keys(useTerms.getState().machines)).toEqual(['m']);
     expect(model.store.backends.has('gone')).toBe(false);
     expect(model.store.terminals('gone')).toEqual([]);
+    expect(isAttentionDismissed(goneItem)).toBe(false);
+    resetDismissed();
   });
 
   it('reads the layout after the terminals, with a first workspace where none was written, without ended terminals', async () => {
@@ -227,8 +233,10 @@ describe('TermModel', () => {
       expect(docGetCalls(s1, 'm1')).toHaveLength(1);
 
       // Drop connection: dropped() rejects replies before onConnection(false).
-      // Rejection microtask must NOT schedule an offline loadLayout retry timer.
+      // Rejection microtask must NOT schedule an offline loadLayout retry timer,
+      // and stale terminal records are cleared so no disconnected alerts remain.
       s1.onclose!();
+      expect(useTerms.getState().machines.m1?.terminals).toEqual({});
       await Promise.resolve();
       await Promise.resolve();
       // Keep reconnect socket unopened while advancing past retry backoff window.
