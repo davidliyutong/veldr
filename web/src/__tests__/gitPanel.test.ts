@@ -847,19 +847,35 @@ describe('GitPanel', () => {
     useSettings.setState((st) => ({ values: { ...st.values, 'git.confirmSync': { value: false, source: 'global' } } }));
   });
 
-  it('fetches every remote now and then when told to', async () => {
+  it('fetches every remote now and then when told to, pausing while hidden and resuming when visible', async () => {
     await act(async () => root.unmount());
     useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 1, source: 'global' } } }));
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const setVis = (hidden: boolean) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    vi.useFakeTimers();
     try {
       root = createRoot(host);
       await act(async () => root.render(createElement(GitPanel)));
-      await flush();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
       expect(posts).toEqual([]);
-      await act(async () => vi.advanceTimersByTime(60_000));
-      await flush();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
       expect(posts).toEqual([{ action: 'fetch', body: { all: true, prune: true, repo: ROOT } }]);
+
+      // Hide page: pauses autoFetch (and watch timers) cleanly -> zero fetches while hidden.
+      setVis(true);
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000)));
+      expect(posts).toHaveLength(1);
+
+      // Show page: resumes autoFetch cleanly on its 1-minute cadence.
+      setVis(false);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
+      expect(posts).toHaveLength(2);
     } finally {
+      setVis(false);
       vi.useRealTimers();
       useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 0, source: 'global' } } }));
     }

@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom';
 import { Cpu, KeyRound, Terminal } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
+import { useSecondTick } from '../../lib/scheduler';
 import {
   answerRequest,
   dropRequest,
@@ -64,12 +65,8 @@ export function requestText(r: VaultRequest): string {
 /** Seconds left before a request expires (a denial). */
 function useLeft(expires: string): number {
   const end = Date.parse(expires);
-  const [left, setLeft] = useState(() => Math.max(0, Math.round((end - Date.now()) / 1000)));
-  useEffect(() => {
-    const id = setInterval(() => setLeft(Math.max(0, Math.round((end - Date.now()) / 1000))), 1000);
-    return () => clearInterval(id);
-  }, [end]);
-  return left;
+  const now = useSecondTick(Number.isFinite(end));
+  return Number.isFinite(end) ? Math.max(0, Math.round((end - now) / 1000)) : 0;
 }
 
 export function RequestCard({ req }: { req: VaultRequest }) {

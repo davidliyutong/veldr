@@ -14,6 +14,7 @@ import { useStore } from '../../state/store';
 import { setSetting, useSettings } from '../../settings';
 import { t } from '../../i18n';
 import { codeText } from '../../lib/api';
+import { startVisiblePolling, useMinuteClock } from '../../lib/scheduler';
 import { usePluginOn } from '../registry';
 import {
   type Metric,
@@ -71,14 +72,9 @@ import './usage.css';
 const clampShown = (used: number, remaining: boolean) =>
   Math.min(100, Math.max(0, Number.isFinite(used) ? (remaining ? 100 - used : used) : 0));
 
-/** Seconds since the epoch, every 30 s. */
+/** Seconds since the epoch, every 30 s (shared visibility-aware clock). */
 function useNow(): number {
-  const [now, setNow] = useState(() => Date.now() / 1000);
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now() / 1000), 30_000);
-    return () => clearInterval(id);
-  }, []);
-  return now;
+  return useMinuteClock(true, 30_000) / 1000;
 }
 
 /** The services with an account or spend, in the order of PROVIDERS. */
@@ -98,19 +94,11 @@ export function UsagePanel() {
   // forgotten tab does not keep it asking. The cost is read again once it
   // is older than usage.costRefresh, else on demand.
   useEffect(() => {
-    const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
     const look = () => {
-      if (!visible()) return;
       void fetchSnapshot(true);
       if (costStale()) void fetchCost();
     };
-    look();
-    const id = setInterval(look, 60_000);
-    document.addEventListener('visibilitychange', look);
-    return () => {
-      clearInterval(id);
-      document.removeEventListener('visibilitychange', look);
-    };
+    return startVisiblePolling(60_000, look, { maxBackoffMs: 60_000, immediate: true, runOnShow: true });
   }, []);
   // The user's prices and the providers shown change what the logs cost:
   // the report is read again when they change, not at its next refresh.

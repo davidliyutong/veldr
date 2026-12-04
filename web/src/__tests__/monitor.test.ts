@@ -582,6 +582,77 @@ describe('monitor UI components', () => {
     await act(async () => pauseBtn.click());
     expect(procCalls).toBe(1);
   });
+
+  it('dedupes metrics polling across StatusItem + TaskManagerPanel and clears all timers while hidden', async () => {
+    vi.useFakeTimers();
+    let metricsCalls = 0;
+    let procCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.endsWith('/metrics')) {
+          metricsCalls++;
+          return new Response(JSON.stringify(sampleMetrics), { status: 200 });
+        }
+        if (url.endsWith('/processes')) {
+          procCalls++;
+          return new Response(JSON.stringify(sampleProcReply), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const setVis = (hidden: boolean) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    try {
+      // Mount StatusItem + TaskManagerPanel simultaneously for the same machine.
+      await act(async () => {
+        root.render(createElement('div', null, createElement(MonitorStatusItem), createElement(TaskManagerPanel)));
+      });
+      expect(metricsCalls).toBe(1);
+      expect(procCalls).toBe(1);
+
+      // Advance one refresh cycle (2s): only ONE /metrics fetch (shared!) and ONE /processes fetch.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(metricsCalls).toBe(2);
+      expect(procCalls).toBe(2);
+
+      // Hide page: ZERO timers remain and ZERO fetches occur over 30s.
+      await act(async () => {
+        setVis(true);
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(metricsCalls).toBe(2);
+      expect(procCalls).toBe(2);
+
+      // Return to visible: immediate nudge fetches once each and resumes polling.
+      await act(async () => {
+        setVis(false);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(metricsCalls).toBe(3);
+      expect(procCalls).toBe(3);
+
+      // Unmount everything: zero timers left.
+      await act(async () => {
+        root.unmount();
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      root = createRoot(host);
+    } finally {
+      setVis(false);
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('monitor state abort and loading-flag races', () => {

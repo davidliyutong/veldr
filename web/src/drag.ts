@@ -86,7 +86,8 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
   let marker: HTMLDivElement | undefined;
   let target: T | undefined;
   let at = { x: ev.clientX, y: ev.clientY, screenX: ev.screenX, screenY: ev.screenY };
-  let scroller: ReturnType<typeof setInterval> | undefined;
+  let scroller: number | undefined;
+  let scrollList: HTMLElement | undefined;
   const captureEl = ev.currentTarget instanceof Element ? ev.currentTarget : undefined;
   let captured = false;
 
@@ -106,26 +107,36 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
       ghost.classList.toggle('detach', !!g.detach);
     }
   };
-  /** Scrolls the list the pointer is held at the edge of, step by step,
+  const stopScroll = () => {
+    if (scroller !== undefined) {
+      cancelAnimationFrame(scroller);
+      scroller = undefined;
+    }
+    scrollList = undefined;
+  };
+  /** Scrolls the list the pointer is held at the edge of, frame by frame,
    * the marker following what comes into view. */
   const autoScroll = () => {
     const list = [...document.querySelectorAll<HTMLElement>(SCROLLERS)].find((el) => edgeScroll(el.getBoundingClientRect(), at.x, at.y));
     if (!list) {
-      clearInterval(scroller);
-      scroller = undefined;
+      stopScroll();
       return;
     }
-    if (scroller) return;
-    scroller = setInterval(() => {
-      const by = ghost ? edgeScroll(list.getBoundingClientRect(), at.x, at.y) : 0;
-      if (!by) {
-        clearInterval(scroller);
-        scroller = undefined;
+    scrollList = list;
+    if (scroller !== undefined) return;
+    const step = () => {
+      scroller = undefined;
+      const targetList = scrollList;
+      const by = ghost && targetList ? edgeScroll(targetList.getBoundingClientRect(), at.x, at.y) : 0;
+      if (!by || !targetList) {
+        scrollList = undefined;
         return;
       }
-      list.scrollTop += by;
+      targetList.scrollTop += by;
       update();
-    }, 16);
+      if (ghost) scroller = requestAnimationFrame(step);
+    };
+    scroller = requestAnimationFrame(step);
   };
 
   const move = (e: PointerEvent) => {
@@ -155,8 +166,7 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     autoScroll();
   };
   const end = (commit: boolean) => {
-    clearInterval(scroller);
-    scroller = undefined;
+    stopScroll();
     if (captured && captureEl && typeof captureEl.releasePointerCapture === 'function') {
       try {
         captureEl.releasePointerCapture(ev.pointerId);

@@ -19,6 +19,7 @@ import {
 } from '../../host/contract';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { codeText } from '../../lib/api';
+import { useSecondTick } from '../../lib/scheduler';
 import './hubs.css';
 
 /** The two ways to add a hub. */
@@ -100,7 +101,6 @@ export function HubSwitcher() {
   const [hubKey, setHubKey] = useState('');
   const [pairing, setPairing] = useState(false);
   const [progress, setProgress] = useState<HubPairProgress | null>(null);
-  const [now, setNow] = useState(() => Date.now());
   const [pairFeedback, setPairFeedback] = useState<{ kind: 'error' | 'pending' | 'success'; message: string; stderr?: string } | null>(
     null,
   );
@@ -129,14 +129,9 @@ export function HubSwitcher() {
     };
   }, [available, refresh]);
 
-  // The countdown of the administrator's decision.
-  const waitingUntil = progress?.stage === HubPairStage.Waiting ? progress.decideBy : undefined;
-  useEffect(() => {
-    if (waitingUntil === undefined) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [waitingUntil]);
+  // The countdown of the administrator's decision (shared visibility-aware 1s clock).
+  const waitingUntil = pairing && progress?.stage === HubPairStage.Waiting ? progress.decideBy : undefined;
+  const now = useSecondTick(waitingUntil !== undefined);
 
   useEffect(() => {
     if (!open) return;

@@ -798,13 +798,23 @@ describe('a dictation session', () => {
 
   it('pauses itself after a minute without speech (the HUD stays), and a recording past nine minutes goes on in a new one', async () => {
     vi.useFakeTimers();
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval');
     const { off, target } = fakeComposer('chat-3', '');
     offs.push(off);
     await act(async () => {
       await useDictation.getState().start(target);
     });
+    // Uses a single resettable timeout rather than a polling setInterval.
+    expect(intervalSpy).not.toHaveBeenCalled();
+    // Speech segment resets the silence timeout before it expires.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(SILENCE_PAUSE_MS + 5_000);
+      await vi.advanceTimersByTimeAsync(SILENCE_PAUSE_MS - 5_000);
+      speech.recordings.at(-1)!.cb.onSegment?.('still speaking');
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(useDictation.getState().phase).toBe('listening');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SILENCE_PAUSE_MS);
     });
     expect(useDictation.getState()).toMatchObject({ phase: 'paused', autoPaused: true });
     expect(document.querySelector('.ai-dictation')).not.toBeNull();
@@ -822,6 +832,7 @@ describe('a dictation session', () => {
     expect(speech.recordings).toHaveLength(3);
     expect(speech.recordings[1]!.stopped).toBe(true);
     expect(useDictation.getState().phase).toBe('listening');
+    intervalSpy.mockRestore();
   });
 
   it("starting again (push-to-talk, the palette) goes on in the same dictation; another target's button starts a new one", async () => {

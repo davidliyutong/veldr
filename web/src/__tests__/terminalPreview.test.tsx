@@ -1375,6 +1375,55 @@ describe('createTranscriptSource polling, backoff, terminal error stop, and disp
     resolveEarlier({ tails: [{ kind: 'claude', session: S1, first: 0, next: 100, events: [] }] });
     expect(await pending).toBe(false);
   });
+
+  it('aborts and pauses /p/agents/tail long-poll when document is hidden and resumes cleanly from nextCursor when visible', async () => {
+    vi.useFakeTimers();
+    const setVis = (hidden: boolean) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const calls: Array<{ url: string; signal: AbortSignal }> = [];
+    const fetchTail = vi.fn((url: string, signal: AbortSignal) => {
+      calls.push({ url, signal });
+      if (url.includes('~0~b')) {
+        return Promise.resolve({
+          tails: [{ kind: 'claude', session: S1, file: 'f1', first: 0, next: 42, more: false, events: [] }],
+        });
+      }
+      // Long-poll stays pending until aborted.
+      return new Promise<never>((_res, rej) => {
+        signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+
+    const src = createTranscriptSource('m', 'claude', S1, { fetchTail, waitMs: 10_000 });
+    const unsub = src.subscribe(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      // Initial backfill + active live long-poll at cursor 42.
+      expect(calls).toHaveLength(2);
+      expect(calls[1].url).toContain('~42&wait=10000');
+      expect(calls[1].signal.aborted).toBe(false);
+
+      // Hide page: active long-poll aborts immediately, zero new polls while hidden.
+      setVis(true);
+      expect(calls[1].signal.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toHaveLength(2);
+
+      // Return to visible: resumes cleanly from cursor 42 (no backfill repeat).
+      setVis(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(3);
+      expect(calls[2].url).toContain('~42&wait=10000');
+      expect(calls[2].signal.aborted).toBe(false);
+    } finally {
+      setVis(false);
+      unsub();
+      src.dispose();
+    }
+  });
 });
 
 // Node's file system, without its types in the browser project; the tests

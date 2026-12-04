@@ -45,7 +45,7 @@ import {
   type SortDir,
   type SortKey,
 } from './model';
-import { fetchMetrics, fetchProcesses, sendProcessSignal, useMonitor } from './state';
+import { fetchMetrics, fetchProcesses, sendProcessSignal, subscribeMetrics, subscribeProcesses, useMonitor } from './state';
 
 const ROW_HEIGHT = 26;
 
@@ -115,25 +115,14 @@ export function TaskManagerPanel() {
     setSelectedPid(undefined);
   }, [m]);
 
-  // Poll metrics and processes while mounted and unpaused.
+  // Poll metrics and processes while mounted, unpaused, and page visible.
   useEffect(() => {
     if (!m || machine?.status !== 'ready' || paused) return;
-    const ac = new AbortController();
-    const poll = () => {
-      if (ac.signal.aborted || document.hidden) return;
-      void fetchMetrics(m, ac.signal);
-      void fetchProcesses(m, ac.signal);
-    };
-    poll();
-    const timer = setInterval(poll, intervalMs);
-    const onVis = () => {
-      if (!document.hidden) poll();
-    };
-    document.addEventListener('visibilitychange', onVis);
+    const stopMetrics = subscribeMetrics(m, intervalMs);
+    const stopProcesses = subscribeProcesses(m, intervalMs);
     return () => {
-      ac.abort();
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVis);
+      stopMetrics();
+      stopProcesses();
     };
   }, [m, machine?.status, paused, intervalMs]);
 

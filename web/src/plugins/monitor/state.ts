@@ -3,6 +3,7 @@
 // and in-flight request deduplication.
 import { create } from 'zustand';
 import { actions } from '../../actions';
+import { startVisiblePolling } from '../../lib/scheduler';
 import { showPanel } from '../../panelPanes';
 import { PANEL_VIEW } from '../registry';
 import { useStore } from '../../state/store';
@@ -174,6 +175,82 @@ export function fetchProcesses(m: string, signal?: AbortSignal): Promise<void> {
     });
   inflightProcesses.set(m, flight);
   return attachSignal(inflightProcesses, m, flight, signal);
+}
+
+interface MachinePoller {
+  subs: Map<symbol, number>;
+  intervalMs: number;
+  stop?: () => void;
+  ac?: AbortController;
+}
+
+const metricsPollers = new Map<string, MachinePoller>();
+const processPollers = new Map<string, MachinePoller>();
+
+function syncPoller(
+  map: Map<string, MachinePoller>,
+  m: string,
+  entry: MachinePoller,
+  fetcher: (machine: string, signal?: AbortSignal) => Promise<void>,
+  immediate: boolean,
+) {
+  if (entry.subs.size === 0) {
+    entry.stop?.();
+    entry.stop = undefined;
+    entry.ac?.abort();
+    entry.ac = undefined;
+    entry.intervalMs = 0;
+    if (map.get(m) === entry) map.delete(m);
+    return;
+  }
+  const wantMs = Math.min(...entry.subs.values());
+  if (entry.stop && entry.intervalMs === wantMs) return;
+  entry.stop?.();
+  entry.ac ??= new AbortController();
+  const ac = entry.ac;
+  entry.intervalMs = wantMs;
+  entry.stop = startVisiblePolling(wantMs, () => fetcher(m, ac.signal), {
+    maxBackoffMs: wantMs,
+    immediate,
+    runOnShow: true,
+  });
+}
+
+function subscribePoller(
+  map: Map<string, MachinePoller>,
+  m: string,
+  intervalMs: number,
+  fetcher: (machine: string, signal?: AbortSignal) => Promise<void>,
+): () => void {
+  const id = Symbol();
+  let entry = map.get(m);
+  const isNew = !entry;
+  if (!entry) {
+    entry = { subs: new Map(), intervalMs: 0 };
+    map.set(m, entry);
+  }
+  entry.subs.set(id, intervalMs);
+  syncPoller(map, m, entry, fetcher, isNew);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    entry!.subs.delete(id);
+    syncPoller(map, m, entry!, fetcher, false);
+  };
+}
+
+/** Subscribes to visibility-aware live metrics polling for machine m,
+ * sharing one poller across all mounted views (StatusItem, hover card,
+ * TaskManagerPanel) so duplicate polls never run for the same machine. */
+export function subscribeMetrics(m: string, intervalMs: number): () => void {
+  return subscribePoller(metricsPollers, m, intervalMs, fetchMetrics);
+}
+
+/** Subscribes to visibility-aware live process-list polling for machine m,
+ * sharing one poller across all mounted TaskManager views. */
+export function subscribeProcesses(m: string, intervalMs: number): () => void {
+  return subscribePoller(processPollers, m, intervalMs, fetchProcesses);
 }
 
 /** Sends an allowlisted signal to a process and refreshes the process list. */

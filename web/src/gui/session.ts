@@ -18,6 +18,7 @@ import type { GuiWindow } from './state';
 import { FrameStats, type StatsView } from './stats';
 import { videoCodecs, VideoStream, type VideoConfig } from './video';
 import { RETRY_RESET_MS, retryDelay } from '../lib/retry';
+import { isPageVisible } from '../lib/scheduler';
 import { openChannel } from '../lib/transport';
 
 interface Layer {
@@ -73,6 +74,7 @@ export class GuiSession {
   private pending?: { x: number; y: number };
   private cleanup: (() => void)[] = [];
   private stats = new FrameStats(performance.now());
+  private statsTimer?: ReturnType<typeof setInterval>;
   private video?: VideoStream;
   private lastVideoConfig?: VideoConfig;
   private paused = false;
@@ -105,10 +107,10 @@ export class GuiSession {
     });
     this.listen(window, 'resize', () => this.fit());
     if (typeof document !== 'undefined') {
-      const onVisibility = () => this.setPaused(document.hidden);
+      const onVisibility = () => this.setPaused(!isPageVisible());
       document.addEventListener('visibilitychange', onVisibility);
       this.cleanup.push(() => document.removeEventListener('visibilitychange', onVisibility));
-      if (document.hidden) this.paused = true;
+      if (!isPageVisible()) this.paused = true;
     }
     // Closing this browser window closes the program window (the hub waits
     // briefly, so a reload keeps it). A keepalive request survives the page
@@ -117,11 +119,21 @@ export class GuiSession {
       if (input) void fetch(`/m/${encodeURIComponent(m)}/gui/${id}/close`, { method: 'POST', keepalive: true }).catch(() => {});
     });
     if (input) this.bindInput();
-    if (on.stats) {
-      const timer = setInterval(() => on.stats!(this.stats.take(performance.now())), 1000);
-      this.cleanup.push(() => clearInterval(timer));
-    }
+    if (on.stats && !this.paused) this.startStats();
+    this.cleanup.push(() => this.stopStats());
     void this.connect();
+  }
+
+  private startStats() {
+    if (!this.on.stats || this.statsTimer !== undefined || this.disposed || this.paused) return;
+    this.statsTimer = setInterval(() => this.on.stats!(this.stats.take(performance.now())), 1000);
+  }
+
+  private stopStats() {
+    if (this.statsTimer !== undefined) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = undefined;
+    }
   }
 
   /** Pauses or resumes decoding and notifies the hub so machine-side video
@@ -130,11 +142,13 @@ export class GuiSession {
     if (this.disposed || this.paused === paused) return;
     this.paused = paused;
     if (paused) {
+      this.stopStats();
       const old = this.video;
       this.video = undefined;
       this.drawing = this.drawing.then(() => old?.close());
       this.send({ cmd: 'pause' });
     } else {
+      this.startStats();
       if (this.lastVideoConfig && !this.video) {
         this.video = new VideoStream(this.lastVideoConfig, () => this.send({ cmd: 'keyframe' }));
       }

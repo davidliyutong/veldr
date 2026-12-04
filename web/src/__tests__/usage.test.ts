@@ -511,6 +511,7 @@ describe('usage panel and status item', () => {
     const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     try {
       await act(async () => root.render(createElement(UsagePanel)));
+      expect(vi.getTimerCount()).toBe(0);
       await act(async () => {
         vi.advanceTimersByTime(5 * 60_000);
       });

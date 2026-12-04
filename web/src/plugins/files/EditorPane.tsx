@@ -60,7 +60,7 @@ import { CursorStatus } from './CursorStatus';
 import { copyText, keepEditor, loadRevealable, openEditor, reveal, revealEntries } from './ops';
 import { lineChanges, quickDiff, type LineChange } from './quickDiff';
 import { useDecorationVersion } from './decorations';
-import { followFile, isPushed, noteFile } from './gone';
+import { followFile, isPushed, noteFile, onPushChange } from './gone';
 import { startPolling } from './poller';
 import { parentOf } from './tree';
 import {
@@ -1241,17 +1241,30 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   useEffect(() => {
     if (!paneShown || !isTextReady) return;
     let live = true;
+    let stopPoll: (() => void) | undefined;
+    const syncFallback = () => {
+      const pushed = isPushed(m, path);
+      if (pushed && stopPoll) {
+        stopPoll();
+        stopPoll = undefined;
+      } else if (!pushed && !stopPoll && live) {
+        stopPoll = startPolling(CHECK_MS, async () => {
+          if (live && !isPushed(m, path)) await checkDisk();
+        });
+      }
+    };
     const unfollow = followFile(m, path, (s) => {
       const v = version.current;
       const same = v ? s.exists && s.size === v.size && s.mtime === v.mtime : !s.exists;
       if (live && !same) void checkDisk().catch(() => {});
     });
-    const stop = startPolling(CHECK_MS, async () => {
-      if (live && !isPushed(m, path)) await checkDisk();
-    });
+    const unsubPush = onPushChange(syncFallback);
+    syncFallback();
     return () => {
       live = false;
-      stop();
+      unsubPush();
+      stopPoll?.();
+      stopPoll = undefined;
       unfollow();
     };
   }, [paneShown, isTextReady, checkDisk, m, path]);

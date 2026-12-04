@@ -12,6 +12,7 @@
 
 import { useEffect } from 'react';
 import { create } from 'zustand';
+import { isPageVisible, onVisibilityChange } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { directoryOf, type TerminalRecord } from '../../term/protocol';
@@ -413,10 +414,8 @@ export async function changed(m: string, root: string, o: { all?: boolean; index
   return refresh(m, root, { fresh: true, info });
 }
 
-const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
-
 async function poll(m: string, root: string) {
-  if (!visible()) return;
+  if (!isPageVisible()) return;
   const k = repoKey(m, root);
   if (useGit.getState().repos[k]?.busy || track(k).pending > 0) return;
   let w: Watch | undefined;
@@ -464,13 +463,20 @@ interface Watcher {
 }
 const watchers = new Map<string, Watcher>();
 
-/** Plans w's next poll in ms (by default as its pace says). */
+/** Plans w's next poll in ms (by default as its pace says). Clears any
+ * pending timeout when the page is hidden so zero timers wake while hidden. */
 function plan(w: Watcher, ms?: number) {
+  if (!isPageVisible()) {
+    clearTimeout(w.timer);
+    w.timer = undefined;
+    w.at = Infinity;
+    return;
+  }
   const tr = track(repoKey(w.m, w.root));
   if (ms === undefined) {
     ms = active(tr) ? ACTIVE_POLL_MS : POLL_MS;
     // A read due waits only for the pace of slow reads (and the page).
-    if (tr.due && visible()) ms = Math.min(ms, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
+    if (tr.due) ms = Math.min(ms, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
   }
   clearTimeout(w.timer);
   w.at = Date.now() + ms;
@@ -498,8 +504,11 @@ export function nudge(m: string, root: string) {
   const tr = track(k);
   tr.due = true;
   tr.activeAt = Date.now();
+  if (!isPageVisible()) return;
   // A poll running plans the next one when it ends.
-  if (!w.polling && w.at > Date.now() + NUDGE_MS) plan(w, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
+  if (!w.polling && (w.timer === undefined || w.at > Date.now() + NUDGE_MS)) {
+    plan(w, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
+  }
 }
 
 /** Follows a repository while a component shows it. */
@@ -507,12 +516,17 @@ export function watchRepo(m: string, root: string): () => void {
   const k = repoKey(m, root);
   let w = watchers.get(k);
   if (!w) {
-    w = { m, root, count: 0, at: 0, polling: false };
+    w = { m, root, count: 0, at: Infinity, polling: false };
     watchers.set(k, w);
     // Shown just now: looked at.
-    track(k).activeAt = Date.now();
-    plan(w);
-    void refresh(m, root);
+    const tr = track(k);
+    tr.activeAt = Date.now();
+    if (isPageVisible()) {
+      plan(w);
+      void refresh(m, root);
+    } else {
+      tr.due = true;
+    }
   }
   w.count++;
   let done = false;
@@ -533,14 +547,25 @@ export const watching = (m: string, root: string): boolean => watchers.has(repoK
 const within = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : dir + '/');
 
 // The page shown again or focused: every repository followed is looked at
-// (files may have changed in another program meanwhile); keys and the
-// pointer used in the page keep the repositories active.
+// (files may have changed in another program meanwhile); hidden cancels all
+// watch timers until visible again; keys and pointer keep repositories active.
 if (typeof window !== 'undefined') {
-  const back = () => {
-    if (visible()) for (const w of watchers.values()) nudge(w.m, w.root);
+  const onVis = () => {
+    if (isPageVisible()) {
+      for (const w of watchers.values()) nudge(w.m, w.root);
+    } else {
+      for (const w of watchers.values()) {
+        clearTimeout(w.timer);
+        w.timer = undefined;
+        w.at = Infinity;
+      }
+    }
   };
-  document.addEventListener('visibilitychange', back);
-  window.addEventListener('focus', back);
+  const onFocus = () => {
+    if (isPageVisible()) for (const w of watchers.values()) nudge(w.m, w.root);
+  };
+  document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('focus', onFocus);
   const input = () => void (inputAt = Date.now());
   window.addEventListener('keydown', input, { capture: true, passive: true });
   window.addEventListener('pointerdown', input, { capture: true, passive: true });
@@ -703,11 +728,34 @@ export function useReposOf(m: string | undefined, dir: string | undefined): { ro
           if (gone || isAbortError(e)) return;
           repoOfDir.setState((s) => ({ dirs: { ...s.dirs, [k]: noRepo(e) ? { roots: [] } : { error: errorText(e) } } }));
         });
-    const timer = found ? setTimeout(() => void ask(), RETRY_MS) : undefined;
-    if (!found) void ask();
+    if (!found) {
+      void ask();
+      return () => {
+        gone = true;
+        ac.abort();
+      };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      if (gone || timer !== undefined || !isPageVisible()) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!gone && isPageVisible()) void ask();
+      }, RETRY_MS);
+    };
+    const unsubVis = onVisibilityChange((vis) => {
+      if (!vis) {
+        clearTimeout(timer);
+        timer = undefined;
+      } else {
+        arm();
+      }
+    });
+    arm();
     return () => {
       gone = true;
       ac.abort();
+      unsubVis();
       clearTimeout(timer);
     };
   }, [m, dir, k, found]);

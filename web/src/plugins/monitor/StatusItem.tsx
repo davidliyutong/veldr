@@ -11,7 +11,7 @@ import { HOVER_CLOSE_MS, useHoverOpen } from '../../components/useHoverOpen';
 import { t } from '../../i18n';
 import { DashboardCard } from './DashboardCard';
 import { formatPct, metricLevel, peakGpuPct, pointInSafeCorridor, type Point2D } from './model';
-import { fetchMetrics, useMonitor } from './state';
+import { subscribeMetrics, useMonitor } from './state';
 
 const IS_MAC = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
 const CMD_HOVER_OPEN_MS = 80;
@@ -56,22 +56,7 @@ export function MonitorStatusItem() {
   // Poll the active machine while the status bar item or its popup is visible.
   useEffect(() => {
     if (!machineId || machine?.status !== 'ready' || !active) return;
-    const ac = new AbortController();
-    const poll = () => {
-      if (ac.signal.aborted || document.hidden) return;
-      void fetchMetrics(machineId, ac.signal);
-    };
-    poll();
-    const timer = setInterval(poll, intervalMs);
-    const onVis = () => {
-      if (!document.hidden) poll();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      ac.abort();
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVis);
-    };
+    return subscribeMetrics(machineId, intervalMs);
   }, [machineId, machine?.status, active, intervalMs]);
 
   // Keep the upward-floating menu within the viewport's left edge.
@@ -378,17 +363,7 @@ export function MachineHoverMonitor() {
   const shownStatus = useStore((s) => (shownId ? s.machines[shownId]?.status : undefined));
   useEffect(() => {
     if (!shownId || shownStatus !== 'ready') return;
-    const ac = new AbortController();
-    const poll = () => {
-      if (ac.signal.aborted || document.hidden) return;
-      void fetchMetrics(shownId, ac.signal);
-    };
-    poll();
-    const timer = setInterval(poll, intervalMs);
-    return () => {
-      ac.abort();
-      clearInterval(timer);
-    };
+    return subscribeMetrics(shownId, intervalMs);
   }, [shownId, shownStatus, intervalMs]);
 
   // Position flush against the right edge of the hovered machine row (the outer

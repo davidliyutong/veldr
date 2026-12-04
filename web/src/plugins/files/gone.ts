@@ -30,6 +30,7 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import { conn } from '../../lib/conn';
+import { startVisiblePolling } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
 import { filesApi, type Entry } from './api';
 import { startPolling } from './poller';
@@ -85,9 +86,60 @@ interface Followed {
 }
 
 const followed = new Map<string, Followed>();
+const pushListeners = new Set<() => void>();
 let stopPolling: (() => void) | undefined;
+let pollingMs = 0;
 let unwatchStore: (() => void) | undefined;
 let lastSafety = 0;
+
+function notifyPushChange() {
+  for (const fn of [...pushListeners]) fn();
+}
+
+/** Subscribes to changes in whether followed paths are push-watched by the hub. */
+export function onPushChange(fn: () => void): () => void {
+  pushListeners.add(fn);
+  return () => {
+    pushListeners.delete(fn);
+  };
+}
+
+/** Whether any actively followed path is not currently push-watched by the hub. */
+export function hasUnpushed(): boolean {
+  for (const f of followed.values()) if (f.count > 0 && !f.pushed) return true;
+  return false;
+}
+
+/** Keeps the fallback poller matched to what is actually unpushed: 5s while
+ * any followed path lacks a hub watch, 60s safety check when everything is
+ * push-watched, and stopped completely when nothing is followed (or hidden). */
+function syncPolling() {
+  let active = false;
+  let unpushed = false;
+  for (const f of followed.values()) {
+    if (f.count <= 0) continue;
+    active = true;
+    if (!f.pushed) {
+      unpushed = true;
+      break;
+    }
+  }
+  const wantMs = !active ? 0 : unpushed ? GONE_CHECK_MS : SAFETY_CHECK_MS;
+  if (wantMs === pollingMs) return;
+  stopPolling?.();
+  stopPolling = undefined;
+  pollingMs = wantMs;
+  if (!wantMs) return;
+  if (lastSafety === 0) lastSafety = Date.now();
+  stopPolling =
+    wantMs === GONE_CHECK_MS
+      ? startPolling(GONE_CHECK_MS, () => recheckGone(true))
+      : startVisiblePolling(SAFETY_CHECK_MS, () => recheckGone(true), {
+          maxBackoffMs: SAFETY_CHECK_MS,
+          immediate: false,
+          runOnShow: false,
+        });
+}
 
 /** Records whether path is on machine m now. */
 export function noteFile(m: string, path: string, exists: boolean) {
@@ -257,8 +309,14 @@ export function watchMessage(m: string, data: unknown) {
   if (typeof d.path !== 'string') return;
   const f = followed.get(key(m, d.path));
   if (!f || f.count <= 0) return;
-  if (d.t === 'watch') f.pushed = d.state === 'watching';
-  else if (d.t === 'change' && typeof d.exists === 'boolean' && typeof d.size === 'number' && typeof d.mtime === 'number')
+  if (d.t === 'watch') {
+    const next = d.state === 'watching';
+    if (f.pushed !== next) {
+      f.pushed = next;
+      syncPolling();
+      notifyPushChange();
+    }
+  } else if (d.t === 'change' && typeof d.exists === 'boolean' && typeof d.size === 'number' && typeof d.mtime === 'number')
     seen(m, d.path, { exists: d.exists, size: d.size, mtime: d.mtime, ...(typeof d.rev === 'number' ? { rev: d.rev } : {}) }, true);
 }
 
@@ -278,9 +336,9 @@ function syncPush(m: string) {
     // same task (a pane drawn again) keeps its state and its watch.
     for (const [k, f] of followed) if (f.count <= 0 && ids.includes(split(k)[0])) followed.delete(k);
     for (const id of ids) sendSet(id);
+    syncPolling();
     if (!followed.size) {
-      stopPolling?.();
-      stopPolling = undefined;
+      lastSafety = 0;
       unwatchStore?.();
       unwatchStore = undefined;
     }
@@ -320,18 +378,23 @@ export function followFile(m: string, path: string, listener?: (s: FileState) =>
     // Panes come first in what the hub watches.
     if (!wasPushed) syncPush(m);
   }
-  if (!stopPolling) {
-    // Paths are checked when they are followed: all of them again only
-    // after SAFETY_CHECK_MS.
-    lastSafety = Date.now();
-    stopPolling = startPolling(GONE_CHECK_MS, () => recheckGone(true));
-  }
+  syncPolling();
   unwatchStore ??= useStore.subscribe((st, prev) => {
     if (st.connected !== prev.connected) {
       // The hub's watches end with the page's connection: polled meanwhile,
       // asked for again once connected.
-      for (const x of followed.values()) x.pushed = false;
+      let changed = false;
+      for (const x of followed.values()) {
+        if (x.pushed) {
+          x.pushed = false;
+          changed = true;
+        }
+      }
       told.clear();
+      if (changed) {
+        syncPolling();
+        notifyPushChange();
+      }
       if (st.connected) for (const id of new Set([...followed.keys()].map((x) => split(x)[0]))) syncPush(id);
     }
     if (st.machines === prev.machines) return;
@@ -359,6 +422,7 @@ export function followFile(m: string, path: string, listener?: (s: FileState) =>
     if (mine.count > 0) return;
     clearTimeout(mine.goneTimer);
     mine.goneTimer = undefined;
+    syncPolling();
     syncPush(m);
     const { gone } = useGoneFiles.getState();
     if (gone[k]) {

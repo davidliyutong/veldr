@@ -3,6 +3,7 @@
 // Read-only: all mutating ChatSource methods reject with 'view_only'.
 import type { SourceEvent } from '../../conversation/model';
 import type { ChatSource, WindowState } from '../../conversation/source';
+import { isPageVisible, onVisibilityChange } from '../../lib/scheduler';
 
 interface TailWireEvent {
   seq?: number;
@@ -120,9 +121,12 @@ export function createTranscriptSource(m: string, kind: string, session: string,
   const errListeners = new Set<(code: string | undefined) => void>();
 
   let disposed = false;
+  let terminalError = false;
   let pollController: AbortController | null = null;
   let earlierController: AbortController | null = null;
+  let unsubVis: (() => void) | null = null;
   let running = false;
+  let loopGen = 0;
   let initialized = false;
   let fileId: string | undefined;
   let firstCursor = 0;
@@ -223,16 +227,35 @@ export function createTranscriptSource(m: string, kind: string, session: string,
     setWin({ loading: false, hasEarlier, hasLater: false });
   };
 
-  const stopLoop = () => {
+  const pauseLoop = () => {
+    loopGen++;
     running = false;
     pollController?.abort();
     pollController = null;
+  };
+
+  const stopLoop = () => {
+    pauseLoop();
+    unsubVis?.();
+    unsubVis = null;
     earlierController?.abort();
     earlierController = null;
   };
 
+  const ensureVisWatch = () => {
+    if (unsubVis || disposed) return;
+    unsubVis = onVisibilityChange((vis) => {
+      if (!vis) {
+        pauseLoop();
+      } else if (!disposed && !terminalError && listeners.size > 0) {
+        void runLoop();
+      }
+    });
+  };
+
   const runLoop = async () => {
-    if (running || disposed) return;
+    if (running || disposed || terminalError || listeners.size === 0 || !isPageVisible()) return;
+    const gen = ++loopGen;
     running = true;
     let retryMs = RETRY_BASE_MS;
 
@@ -242,51 +265,62 @@ export function createTranscriptSource(m: string, kind: string, session: string,
       await sleepWithAbort(wait, signal);
     };
 
-    while (running && !disposed && listeners.size > 0) {
-      const ac = new AbortController();
-      pollController = ac;
-      try {
-        if (!initialized) {
-          setWin({ loading: true, hasEarlier: false, hasLater: false });
-          const res = await fetchTail(tailUrl(0, true, 0), ac.signal);
-          if (ac.signal.aborted || disposed) break;
+    try {
+      while (gen === loopGen && !disposed && !terminalError && listeners.size > 0 && isPageVisible()) {
+        const ac = new AbortController();
+        pollController = ac;
+        try {
+          if (!initialized) {
+            setWin({ loading: true, hasEarlier: false, hasLater: false });
+            const res = await fetchTail(tailUrl(0, true, 0), ac.signal);
+            if (ac.signal.aborted || gen !== loopGen || disposed) break;
+            const tail = res.tails?.[0];
+            if (!tail) {
+              setWin({ loading: false, hasEarlier, hasLater: false });
+              await backoff(ac.signal);
+              continue;
+            }
+            ingest(tail, 'initial');
+            if (tail.code) {
+              if (TERMINAL_ERROR_CODES.has(tail.code)) {
+                terminalError = true;
+                break;
+              }
+              await backoff(ac.signal);
+              continue;
+            }
+            retryMs = RETRY_BASE_MS;
+            continue;
+          }
+
+          const res = await fetchTail(tailUrl(nextCursor, false, waitMs), ac.signal);
+          if (ac.signal.aborted || gen !== loopGen || disposed) break;
           const tail = res.tails?.[0];
           if (!tail) {
-            setWin({ loading: false, hasEarlier, hasLater: false });
             await backoff(ac.signal);
             continue;
           }
-          ingest(tail, 'initial');
+          ingest(tail, 'live');
           if (tail.code) {
-            if (TERMINAL_ERROR_CODES.has(tail.code)) break;
+            if (TERMINAL_ERROR_CODES.has(tail.code)) {
+              terminalError = true;
+              break;
+            }
             await backoff(ac.signal);
             continue;
           }
           retryMs = RETRY_BASE_MS;
-          continue;
-        }
-
-        const res = await fetchTail(tailUrl(nextCursor, false, waitMs), ac.signal);
-        if (ac.signal.aborted || disposed) break;
-        const tail = res.tails?.[0];
-        if (!tail) {
+        } catch {
+          if (ac.signal.aborted || gen !== loopGen || disposed) break;
+          setWin({ loading: false, hasEarlier, hasLater: false });
           await backoff(ac.signal);
-          continue;
+        } finally {
+          if (pollController === ac) pollController = null;
         }
-        ingest(tail, 'live');
-        if (tail.code) {
-          if (TERMINAL_ERROR_CODES.has(tail.code)) break;
-          await backoff(ac.signal);
-          continue;
-        }
-        retryMs = RETRY_BASE_MS;
-      } catch {
-        if (ac.signal.aborted || disposed) break;
-        setWin({ loading: false, hasEarlier, hasLater: false });
-        await backoff(ac.signal);
       }
+    } finally {
+      if (gen === loopGen) running = false;
     }
-    running = false;
   };
 
   return {
@@ -299,6 +333,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
       listeners.add(fn);
       // Replay already-loaded events to the new subscriber.
       for (const ev of history) fn(ev);
+      ensureVisWatch();
       void runLoop();
       return () => {
         listeners.delete(fn);

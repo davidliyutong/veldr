@@ -7,6 +7,7 @@ import { createPortal } from 'react-dom';
 import { Bell, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
 import { duration } from '../../components/TransferPanel';
 import { hasMessage, t } from '../../i18n';
+import { useSecondTick } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
 import {
   answerApproval,
@@ -22,16 +23,10 @@ import {
 import { BROWSER_ACT, Decision } from './constants';
 import './collab.css';
 
-const secondsLeft = (expiresAt: number): number => Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
-
 /** The seconds until expiresAt, counted down. */
 function useSecondsLeft(expiresAt: number): number {
-  const [left, setLeft] = useState(() => secondsLeft(expiresAt));
-  useEffect(() => {
-    const id = setInterval(() => setLeft(secondsLeft(expiresAt)), 1000);
-    return () => clearInterval(id);
-  }, [expiresAt]);
-  return left;
+  const now = useSecondTick(Number.isFinite(expiresAt));
+  return Number.isFinite(expiresAt) ? Math.max(0, Math.round((expiresAt - now) / 1000)) : 0;
 }
 
 /** Why an agent asks: its reason's text (the reasons the hub gives,

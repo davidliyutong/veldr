@@ -232,7 +232,7 @@ import {
 import { dropEdit } from '../unsaved';
 import { useDownloads } from '../download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
-import { useGoneFiles } from '../plugins/files/gone';
+import { useGoneFiles, watchMessage } from '../plugins/files/gone';
 import { useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';
 import { settle } from './fakeTerms';
@@ -863,6 +863,34 @@ describe('EditorPane', () => {
       await advance(CHECK_MS);
       expect(host.querySelector('.files-conflict')).not.toBeNull();
       expect(editor.model?.getValue()).toBe('typed');
+    });
+
+    it('stops its 5s checkDisk fallback poller when hub watch pushes the file and restarts if push drops', async () => {
+      await act(async () =>
+        root.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:v-push',
+            view: { id: 'v-push', plugin: 'files', kind: 'editor', path: '/home/u/pushed.txt' },
+            focused: false,
+          }),
+        ),
+      );
+      await advance(0);
+      await advance(0);
+      statRequests.length = 0;
+
+      // Activate push watch for the open file: 5s fallback stops immediately.
+      watchMessage('m', { t: 'watch', path: '/home/u/pushed.txt', state: 'watching' });
+      await advance(CHECK_MS * 4);
+      expect(statRequests).toHaveLength(0);
+
+      // Drop push watch: 5s fallback restarts automatically and detects disk edits.
+      watchMessage('m', { t: 'watch', path: '/home/u/pushed.txt', state: 'polling' });
+      file = { text: 'after drop', size: 10, mtime: 9500 };
+      await advance(CHECK_MS);
+      expect(statRequests.length).toBeGreaterThanOrEqual(1);
+      expect(editor.model?.getValue()).toBe('after drop');
     });
   });
 

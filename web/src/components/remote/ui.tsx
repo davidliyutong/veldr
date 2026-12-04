@@ -1,6 +1,7 @@
 // Small pieces the tabs of Settings › Remote Access share.
-import { useEffect, useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { AlertTriangle, Info } from 'lucide-react';
+import { useSecondTick } from '../../lib/scheduler';
 
 /** A note: info is plain, a warning or an error has a bar of its color. */
 export function Callout({ kind, children }: { kind: 'info' | 'warning' | 'error'; children: ReactNode }) {
@@ -12,14 +13,7 @@ export function Callout({ kind, children }: { kind: 'info' | 'warning' | 'error'
   );
 }
 
-/** A clock that ticks every second while on. */
+/** A clock that ticks every second while on (shared visibility-aware timer). */
 export function useNow(on: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!on) return;
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [on]);
-  return now;
+  return useSecondTick(on);
 }

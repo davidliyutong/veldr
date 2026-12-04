@@ -23,7 +23,9 @@ import {
   SAFETY_CHECK_MS,
   SETTLE_MS,
   followFile,
+  hasUnpushed,
   isPushed,
+  onPushChange,
   useGoneFiles,
   watchMessage,
   type FileState,
@@ -185,14 +187,44 @@ describe('polls', () => {
     expect(stats.filter((paths) => paths.includes('/b.png'))).toHaveLength(1);
   });
 
-  it('do not run while the page is hidden', async () => {
+  it('do not run while the page is hidden and clear all polling timers until visible', async () => {
     follow('/a.txt');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
     Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(GONE_CHECK_MS * 4);
     expect(stats).toEqual([]);
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
-    await vi.advanceTimersByTimeAsync(GONE_CHECK_MS);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(0);
     expect(stats).toEqual([['/a.txt']]);
+  });
+
+  it('stops the 5s fallback poller once all followed paths are pushed and notifies push listeners', async () => {
+    const pushEvents: boolean[] = [];
+    const offPush = onPushChange(() => pushEvents.push(hasUnpushed()));
+    try {
+      follow('/p/only.txt');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hasUnpushed()).toBe(true);
+      watching('/p/only.txt');
+      expect(hasUnpushed()).toBe(false);
+      expect(pushEvents).toEqual([false]);
+      stats = [];
+      // No 5s fallback wakeups while everything is push-watched.
+      await vi.advanceTimersByTimeAsync(GONE_CHECK_MS * 5);
+      expect(stats).toEqual([]);
+      // Drop push watch -> 5s fallback resumes automatically.
+      watchMessage('m', { t: 'watch', path: '/p/only.txt', state: 'polling' });
+      expect(hasUnpushed()).toBe(true);
+      expect(pushEvents).toEqual([false, true]);
+      await vi.advanceTimersByTimeAsync(GONE_CHECK_MS);
+      expect(stats).toEqual([['/p/only.txt']]);
+    } finally {
+      offPush();
+    }
   });
 
   it('a change a poll finds is confirmed before listeners hear it', async () => {

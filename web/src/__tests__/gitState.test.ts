@@ -605,4 +605,37 @@ describe('following a repository', () => {
     expect(useGit.getState().repos[repoKey('m', freshRoot)].refs).toBeGreaterThan(0);
     expect(count('repo', freshRoot)).toBeGreaterThan(0);
   });
+
+  it('cancels watch timers completely when document is hidden and resumes with an immediate nudge when visible', async () => {
+    const setVis = (hidden: boolean) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const stop = watchRepo('m', root);
+    try {
+      await advance(0);
+      expect(vi.getTimerCount()).toBe(1);
+      const watchesBefore = count('watch');
+      const statusesBefore = count('status');
+
+      // Hide page -> watch timer cleared immediately, zero wakeups for minutes.
+      setVis(true);
+      expect(vi.getTimerCount()).toBe(0);
+      await advance(5 * 60_000);
+      expect(count('watch')).toBe(watchesBefore);
+      expect(count('status')).toBe(statusesBefore);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Return to visible -> immediately nudges (NUDGE_MS) and resumes watch polling.
+      setVis(false);
+      expect(vi.getTimerCount()).toBe(1);
+      await advance(NUDGE_MS);
+      expect(count('watch')).toBe(watchesBefore + 1);
+      expect(count('status')).toBe(statusesBefore + 1);
+    } finally {
+      setVis(false);
+      stop();
+    }
+  });
 });

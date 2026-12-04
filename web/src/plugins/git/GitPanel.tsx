@@ -37,6 +37,7 @@ import { confirmDialog } from '../../dialog';
 import { isMac } from '../../keys';
 import { t, type MessageKey } from '../../i18n';
 import { setSetting, useSettings } from '../../settings';
+import { startVisiblePolling } from '../../lib/scheduler';
 import { useSize } from '../../lib/sizes';
 import { useScrollView, visibleRange } from '../../lib/windowed';
 import {
@@ -615,20 +616,24 @@ function RepoView({
   };
 
   // Fetches every remote now and then while the panel shows the
-  // repository and the page is visible (git.autoFetch, minutes); quietly:
-  // what fails is seen when the user fetches.
+  // repository and the page is visible (git.autoFetch, minutes); pauses
+  // completely when hidden and resumes cleanly on visible.
   const autoFetch = Number(useSettings((s) => s.values[AUTO_FETCH]?.value) ?? 0);
   const hasRemotes = !!info?.remotes.length;
   useEffect(() => {
     if (!(autoFetch > 0) || viewOnly || !hasRemotes) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'visible' || useGit.getState().repos[repoKey(m, root)]?.busy) return;
-      void gitApi.run(m, root, 'fetch', { all: true, prune: true }).then(
-        () => changed(m, root),
-        () => undefined,
-      );
-    }, autoFetch * 60_000);
-    return () => clearInterval(timer);
+    const intervalMs = autoFetch * 60_000;
+    return startVisiblePolling(
+      intervalMs,
+      () => {
+        if (useGit.getState().repos[repoKey(m, root)]?.busy) return;
+        return gitApi.run(m, root, 'fetch', { all: true, prune: true }).then(
+          () => changed(m, root),
+          () => undefined,
+        );
+      },
+      { maxBackoffMs: intervalMs, immediate: false, runOnShow: false },
+    );
   }, [m, root, autoFetch, viewOnly, hasRemotes]);
 
   const toggleChangesView = () => {

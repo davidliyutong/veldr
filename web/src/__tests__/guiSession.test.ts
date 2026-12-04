@@ -3,7 +3,7 @@
 // A program window viewed while another connection controls the machine's
 // windows (gui/session.ts): its input is not sent until it takes control.
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GuiSession } from '../gui/session';
 
 class FakeWS {
@@ -131,22 +131,40 @@ describe('a viewed program window', () => {
     host.remove();
   });
 
-  it('pauses on visibilitychange hidden and resumes when visible again', async () => {
+  it('pauses on visibilitychange hidden and resumes when visible again, stopping and restarting the 1s stats timer', async () => {
+    vi.useFakeTimers();
     const host = document.createElement('div');
     document.body.appendChild(host);
-    const s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
-    await new Promise((r) => setTimeout(r, 0));
-    const ws = FakeWS.last;
+    const statsCalls: number[] = [];
+    const s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {}, stats: () => statsCalls.push(1) }, true);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const ws = FakeWS.last;
 
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
-    document.dispatchEvent(new Event('visibilitychange'));
-    expect(ws.sent.at(-1)).toEqual({ cmd: 'pause' });
+      // Active: stats timer fires every 1s.
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(statsCalls).toHaveLength(2);
 
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
-    document.dispatchEvent(new Event('visibilitychange'));
-    expect(ws.sent.at(-1)).toEqual({ cmd: 'resume' });
+      // Hidden -> setPaused(true) stops the 1s stats timer (zero timers while paused).
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pause' });
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(statsCalls).toHaveLength(2);
 
-    s.dispose();
+      // Visible -> setPaused(false) restarts the 1s stats timer.
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'resume' });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(statsCalls).toHaveLength(4);
+    } finally {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+      s.dispose();
+      host.remove();
+      vi.useRealTimers();
+    }
   });
 
   it('pipelines video frame decode ahead of canvas draw while preserving ack order', async () => {
