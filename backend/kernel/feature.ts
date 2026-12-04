@@ -42,6 +42,14 @@ export function enableSetting(f: FeatureDef, _c?: Client): string | undefined {
   return f.toggle ?? `plugins.${f.id}.enabled`;
 }
 
+export interface ServiceOptions {
+  /** When true, the kernel runs the service only while the feature is enabled:
+   * it waits without starting when disabled at startup, aborts its child
+   * AbortSignal and awaits clean shutdown when toggled off, and spawns it
+   * again with a fresh AbortController when toggled back on. */
+  whileEnabled?: boolean;
+}
+
 export interface FeatureContext {
   readonly id: string;
   readonly logger: Logger;
@@ -108,9 +116,17 @@ export interface FeatureContext {
    * header); while the feature is off they fail with plugin_disabled. */
   agentStream(op: string, serve: (m: Machine, conn: AgentStream, h: Header) => void): void;
 
-  /** Runs fn while the hub runs, whether the feature is on or off (it
-   * checks enabledFor itself); signal ends it. */
-  service(name: string, fn: (signal: AbortSignal) => Promise<void>): void;
+  /** Runs fn whenever the feature's enable setting transitions between enabled
+   * and disabled (no-op for always-on features). Returns an unsubscribe
+   * function; remaining listeners are cleaned up on hub shutdown. */
+  onEnabledChange(fn: (enabled: boolean) => void): () => void;
+
+  /** Runs fn while the hub runs. By default it runs whether the feature is on
+   * or off (it checks enabledFor itself); with opts.whileEnabled, the kernel
+   * runs fn only while the feature is enabled, aborting its signal and
+   * awaiting clean shutdown on disable and respawning with a fresh signal on
+   * re-enable. */
+  service(name: string, fn: (signal: AbortSignal) => Promise<void>, opts?: ServiceOptions): void;
 
   /** Runs fn when the user removes a machine (whether the feature is on or
    * off), so that an id that comes back later inherits nothing. */

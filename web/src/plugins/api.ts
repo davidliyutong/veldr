@@ -10,6 +10,9 @@ import type { AgentStatus } from '../lib/machine';
 import type { SettingDef, SettingValue } from '../settings';
 import type { NotificationTarget } from '../host';
 import type { PluginView, TerminalLeaf } from '../term/layout';
+import type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier } from './platform';
+
+export type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier };
 
 /** An icon: lucide's, or one drawn the same way (components/icons.tsx). */
 export type IconComponent = ComponentType<{ className?: string }>;
@@ -287,6 +290,22 @@ export interface PluginDef {
   /** The setting that turns it on and off: plugins.<id>.enabled unless
    * it has one of its own; none for parts of the app that are always on. */
   enableSetting?: string | null;
+  /** Declarative lazy activation events (e.g. 'onStartupFinished',
+   * 'onService:git.repo', 'onCommand:...'). */
+  activationEvents?: readonly ActivationEvent[];
+  /** Declared host capabilities exercised by this plugin's activate(ctx). */
+  capabilities?: readonly PluginCapability[];
+  /** Trust boundary for this plugin ('trusted' by default). */
+  trustTier?: PluginTrustTier;
+  /** First-class background overlays and modal portals rendered independently
+   * of the status bar (replaces invisible statusItems components). */
+  overlays?: readonly OverlayDef[];
+  /** Lifecycle hook invoked by PluginHost with a capability-scoped
+   * PluginContext when the plugin activates. */
+  activate?(ctx: PluginContext): void | Promise<void>;
+  /** Optional cleanup hook invoked when the plugin deactivates or is suspended
+   * (in addition to ctx.disposables and ctx.onDeactivate). */
+  deactivate?(): void;
   /** Its settings page. */
   settings?: PluginSettingsDef;
   panels?: PanelDef[];

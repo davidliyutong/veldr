@@ -1,21 +1,25 @@
 // Lazy plugin wrapper: registers a lightweight PluginDef stub synchronously so
 // rail icons, plugin lists, settings navigation and view metadata are available
 // immediately at startup without bundling heavy plugin modules into the main
-// entry chunk. On first UI render, command invocation or hub message, the full
-// plugin module is imported once, replaces the stub in registry.ts, and replays
-// any buffered hub messages in order.
+// entry chunk. On first UI render, command invocation, activation event, or hub
+// message, the full plugin module is imported once, replaces the stub in
+// registry.ts, and replays any buffered hub messages in order.
 import { createElement, lazy, type ComponentType } from 'react';
 import type {
+  ActivationEvent,
   CommandDef,
   IconComponent,
   NewTabGroup,
   NewTabItem,
+  OverlayDef,
   PanelDef,
   PaneViewDef,
   PaneViewProps,
+  PluginCapability,
   PluginDef,
   PluginSettingsLayoutProps,
   PluginSettingsProps,
+  PluginTrustTier,
   SettingControlProps,
   SidebarSectionDef,
   StatusItemDef,
@@ -25,6 +29,7 @@ import { t, type MessageKey } from '../i18n';
 import { DETACHED_ALLOWED_COMMANDS, isDetachedWindow } from '../detachedWindow';
 import { useStore } from '../state/store';
 import type { PluginView } from '../term/layout';
+import { isPluginSuspended, safeInvoke } from './platform';
 import { registerPluginLoader, replacePlugin } from './registry';
 
 const Empty: ComponentType<Record<string, never>> = () => null;
@@ -68,6 +73,10 @@ export interface LazyStatusWidgetStub {
   title: MessageKey;
 }
 
+export interface LazyOverlayStub {
+  id: string;
+}
+
 export interface LazyNewTabStub {
   id: string;
   title: MessageKey;
@@ -82,6 +91,13 @@ export interface LazyPluginStub {
   description?: MessageKey;
   icon: IconComponent;
   enableSetting?: string | null;
+  /** Declarative lazy activation triggers (e.g. 'onStartupFinished',
+   * 'onService:git.repo'). */
+  activationEvents?: readonly ActivationEvent[];
+  /** Declared capabilities for this plugin's PluginContext. */
+  capabilities?: readonly PluginCapability[];
+  /** Trust boundary ('trusted' by default). */
+  trustTier?: PluginTrustTier;
   panels?: readonly LazyPanelStub[];
   sidebar?: readonly LazySidebarStub[];
   paneViews?: Record<string, LazyPaneViewStub>;
@@ -90,10 +106,13 @@ export interface LazyPluginStub {
   /** Toggleable status bar widgets mounted after first paint; rendering one
    * triggers loading the real plugin module. */
   statusWidgets?: readonly LazyStatusWidgetStub[];
+  /** First-class background overlays / modal portals mounted independently of
+   * the status bar; rendering one triggers loading the real plugin module. */
+  overlays?: readonly LazyOverlayStub[];
   /** New-tab menu items advertised synchronously before the plugin loads. */
   newTabItems?: readonly LazyNewTabStub[];
-  /** Whether the plugin mounts non-widget background status items (e.g. modal
-   * portals or approval prompts) that should load after first paint. */
+  /** @deprecated Use `overlays` + `activationEvents: ['onStartupFinished']`
+   * instead. Kept as a backward-compatible alias until all plugins migrate. */
   hasBackgroundStatus?: boolean;
   /** Whether the plugin hooks workspaceCreated (loaded lazily when triggered). */
   hasWorkspaceCreated?: boolean;
@@ -126,7 +145,10 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
         replacePlugin(stub.id, real, def);
         const queued = buffered;
         buffered = [];
-        for (const msg of queued) real.onMessage?.(msg.m, msg.data);
+        for (const msg of queued) {
+          if (isPluginSuspended(stub.id)) break;
+          safeInvoke(stub.id, 'onMessage', () => real.onMessage?.(msg.m, msg.data));
+        }
         return real;
       })
       .catch((err) => {
@@ -158,7 +180,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       return { default: found?.component ?? Empty };
     });
     const Guarded: ComponentType = () => {
-      if (s.visible && !s.visible()) return null;
+      if (s.visible && !safeInvoke(stub.id, `sidebar.${s.id}.visible`, () => s.visible!(), false)) return null;
       return createElement(LazySection);
     };
     return { id: s.id, component: Guarded };
@@ -174,18 +196,58 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
           });
           const viewDef: PaneViewDef = {
             icon: v.icon,
-            ...(v.iconFor ? { iconFor: (m, view) => loaded?.paneViews?.[kind]?.iconFor?.(m, view) ?? v.iconFor!(m, view) } : {}),
-            title: (m, view) => loaded?.paneViews?.[kind]?.title(m, view) ?? v.title(m, view),
-            ...(v.path ? { path: (m, view) => loaded?.paneViews?.[kind]?.path?.(m, view) ?? v.path!(m, view) } : {}),
-            ...(v.directory ? { directory: (m, view) => loaded?.paneViews?.[kind]?.directory?.(m, view) ?? v.directory!(m, view) } : {}),
-            ...(v.preview ? { preview: (m, view) => loaded?.paneViews?.[kind]?.preview?.(m, view) ?? v.preview!(m, view) } : {}),
+            ...(v.iconFor
+              ? {
+                  iconFor: (m, view) =>
+                    safeInvoke(
+                      stub.id,
+                      `paneViews.${kind}.iconFor`,
+                      () => loaded?.paneViews?.[kind]?.iconFor?.(m, view) ?? v.iconFor!(m, view),
+                    ),
+                }
+              : {}),
+            title: (m, view) =>
+              safeInvoke(stub.id, `paneViews.${kind}.title`, () => loaded?.paneViews?.[kind]?.title(m, view) ?? v.title(m, view), stub.id),
+            ...(v.path
+              ? {
+                  path: (m, view) =>
+                    safeInvoke(stub.id, `paneViews.${kind}.path`, () => loaded?.paneViews?.[kind]?.path?.(m, view) ?? v.path!(m, view)),
+                }
+              : {}),
+            ...(v.directory
+              ? {
+                  directory: (m, view) =>
+                    safeInvoke(
+                      stub.id,
+                      `paneViews.${kind}.directory`,
+                      () => loaded?.paneViews?.[kind]?.directory?.(m, view) ?? v.directory!(m, view),
+                    ),
+                }
+              : {}),
+            ...(v.preview
+              ? {
+                  preview: (m, view) =>
+                    safeInvoke(
+                      stub.id,
+                      `paneViews.${kind}.preview`,
+                      () => loaded?.paneViews?.[kind]?.preview?.(m, view) ?? v.preview!(m, view),
+                      false,
+                    ),
+                }
+              : {}),
             ...(v.subscribe ? { subscribe: v.subscribe } : {}),
             ...(v.useTabIndicator ? { useTabIndicator: (m, view) => v.useTabIndicator!(m, view) } : {}),
-            menu: (m, view) => {
-              if (loaded) return loaded.paneViews?.[kind]?.menu?.(m, view) ?? [];
-              void ensure().catch((err) => reportLoadFailure(err, false));
-              return [];
-            },
+            menu: (m, view) =>
+              safeInvoke(
+                stub.id,
+                `paneViews.${kind}.menu`,
+                () => {
+                  if (loaded) return loaded.paneViews?.[kind]?.menu?.(m, view) ?? [];
+                  void ensure().catch((err) => reportLoadFailure(err, false));
+                  return [];
+                },
+                [],
+              ),
             component: LazyPane,
           };
           return [kind, viewDef];
@@ -198,14 +260,21 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
         Object.entries(stub.commands).map(([id, c]) => [
           id,
           {
-            enabled: () => {
-              if (isDetachedWindow() && !DETACHED_ALLOWED_COMMANDS.has(id)) return false;
-              return loaded ? (loaded.commands?.[id]?.enabled?.() ?? true) : (c.enabled?.() ?? true);
-            },
+            enabled: () =>
+              safeInvoke(
+                stub.id,
+                `commands.${id}.enabled`,
+                () => {
+                  if (isDetachedWindow() && !DETACHED_ALLOWED_COMMANDS.has(id)) return false;
+                  return loaded ? (loaded.commands?.[id]?.enabled?.() ?? true) : (c.enabled?.() ?? true);
+                },
+                false,
+              ),
             run() {
+              if (isPluginSuspended(stub.id)) return;
               if (isDetachedWindow() && !DETACHED_ALLOWED_COMMANDS.has(id)) return;
               void ensure().then(
-                (real) => real.commands?.[id]?.run(),
+                (real) => void safeInvoke(stub.id, `commands.${id}.run`, () => real.commands?.[id]?.run()),
                 (err) => reportLoadFailure(err, true),
               );
             },
@@ -249,6 +318,17 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       }
     : undefined;
 
+  const overlays: OverlayDef[] | undefined = stub.overlays?.length
+    ? stub.overlays.map((o) => {
+        const LazyOverlay = lazy(async () => {
+          const real = await ensure();
+          const found = real.overlays?.find((x) => x.id === o.id);
+          return { default: found?.component ?? Empty };
+        });
+        return { id: o.id, component: LazyOverlay };
+      })
+    : undefined;
+
   const statusItems: StatusItemDef[] = [];
   for (const w of stub.statusWidgets ?? []) {
     const LazyWidget = lazy(async () => {
@@ -259,8 +339,8 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     statusItems.push({ id: w.id, title: w.title, component: LazyWidget });
   }
   if (stub.hasBackgroundStatus) {
-    // Triggers loading the plugin when StatusBar mounts so background status
-    // components (approvals, dialogs) activate right after first paint.
+    // Deprecated alias: triggers loading the plugin when StatusBar mounts so
+    // background status components (approvals, dialogs) activate after first paint.
     const BackgroundLoader = lazy(async () => {
       try {
         await ensure();
@@ -274,19 +354,22 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
 
   const newTabItems: ((m: string) => NewTabItem[]) | undefined = stub.newTabItems?.length
     ? (m) => {
-        if (loaded) return loaded.newTabItems?.(m) ?? [];
+        if (loaded) return safeInvoke(stub.id, 'newTabItems', () => loaded!.newTabItems?.(m) ?? [], []);
         return stub.newTabItems!.map((item) => ({
           id: item.id,
           title: item.title,
           icon: item.icon,
           ...(item.group !== undefined ? { group: item.group } : {}),
           run: (machine, ws) => {
+            if (isPluginSuspended(stub.id)) return;
             void ensure().then(
               (real) =>
-                real
-                  .newTabItems?.(machine)
-                  .find((x) => x.id === item.id)
-                  ?.run(machine, ws),
+                void safeInvoke(stub.id, `newTabItems.${item.id}.run`, () =>
+                  real
+                    .newTabItems?.(machine)
+                    .find((x) => x.id === item.id)
+                    ?.run(machine, ws),
+                ),
               (err) => reportLoadFailure(err, true),
             );
           },
@@ -300,6 +383,10 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(stub.description ? { description: stub.description } : {}),
     icon: stub.icon,
     ...(stub.enableSetting !== undefined ? { enableSetting: stub.enableSetting } : {}),
+    ...(stub.activationEvents?.length ? { activationEvents: stub.activationEvents } : {}),
+    ...(stub.capabilities !== undefined ? { capabilities: stub.capabilities } : {}),
+    ...(stub.trustTier !== undefined ? { trustTier: stub.trustTier } : {}),
+    ...(overlays ? { overlays } : {}),
     ...(panels ? { panels } : {}),
     ...(sidebar ? { sidebar } : {}),
     ...(paneViews ? { paneViews } : {}),
@@ -310,12 +397,13 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(stub.hasWorkspaceCreated
       ? {
           workspaceCreated(m: string, ws: string) {
+            if (isPluginSuspended(stub.id)) return;
             if (loaded) {
-              loaded.workspaceCreated?.(m, ws);
+              safeInvoke(stub.id, 'workspaceCreated', () => loaded!.workspaceCreated?.(m, ws));
               return;
             }
             void ensure().then(
-              (real) => real.workspaceCreated?.(m, ws),
+              (real) => void safeInvoke(stub.id, 'workspaceCreated', () => real.workspaceCreated?.(m, ws)),
               (err) => reportLoadFailure(err, false),
             );
           },
@@ -324,19 +412,21 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(stub.onMessage
       ? {
           onMessage(m: string, data: unknown) {
+            if (isPluginSuspended(stub.id)) return;
             if (loaded) {
-              loaded.onMessage?.(m, data);
+              safeInvoke(stub.id, 'onMessage', () => loaded!.onMessage?.(m, data));
               return;
             }
-            stub.onMessage!(m, data);
+            safeInvoke(stub.id, 'onMessage', () => stub.onMessage!(m, data));
             void ensure().catch((err) => reportLoadFailure(err, false));
           },
         }
       : stub.receivesMessages
         ? {
             onMessage(m: string, data: unknown) {
+              if (isPluginSuspended(stub.id)) return;
               if (loaded) {
-                loaded.onMessage?.(m, data);
+                safeInvoke(stub.id, 'onMessage', () => loaded!.onMessage?.(m, data));
                 return;
               }
               if (buffered.length < 64) buffered.push({ m, data });
