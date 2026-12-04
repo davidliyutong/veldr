@@ -306,6 +306,35 @@ describe('watchFiles / watchFile', () => {
       expect(checks).toBe(2);
     }
   });
+
+  test('post-attach settle check catches an immediate write missed during async watcher startup without extra checks when idle', async () => {
+    const dir = temp();
+    const file = join(dir, 'keybindings.json');
+    // Simulate a watcher that attaches cleanly but drops events occurring right after open (like macOS FSEvents startup).
+    hooks.watch = () => {
+      const ee = Object.assign(new EventEmitter(), {
+        close() {},
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      });
+      return ee as unknown as fs.FSWatcher;
+    };
+
+    const ac = new AbortController();
+    let checks = 0;
+    const done = watchFile(ac.signal, file, () => checks++, { debounceMs: 10, fallbackPollMs: 5000 });
+    fs.writeFileSync(file, '[]');
+    await waitUntil(() => checks === 1, 500);
+    // Once settled, no further checks fire while idle.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(checks).toBe(1);
+    ac.abort();
+    await done;
+  });
 });
 
 describe.skipIf(process.platform === 'win32')('unix', () => {

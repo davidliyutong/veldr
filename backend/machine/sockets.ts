@@ -175,6 +175,7 @@ function waitUntilLost(path: string, expectedIno: bigint, signal: AbortSignal, e
     let done = false;
     let unsub: (() => void) | null = null;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (lost: boolean) => {
       if (done) return;
@@ -183,6 +184,10 @@ function waitUntilLost(path: string, expectedIno: bigint, signal: AbortSignal, e
       if (pollTimer !== undefined) {
         clearInterval(pollTimer);
         pollTimer = undefined;
+      }
+      if (settleTimer !== undefined) {
+        clearTimeout(settleTimer);
+        settleTimer = undefined;
       }
       unsub?.();
       unsub = null;
@@ -196,6 +201,10 @@ function waitUntilLost(path: string, expectedIno: bigint, signal: AbortSignal, e
     };
     const startFallback = () => {
       if (done || signal.aborted || pollTimer !== undefined) return;
+      if (settleTimer !== undefined) {
+        clearTimeout(settleTimer);
+        settleTimer = undefined;
+      }
       unsub?.();
       unsub = null;
       pollTimer = setInterval(check, every);
@@ -203,9 +212,18 @@ function waitUntilLost(path: string, expectedIno: bigint, signal: AbortSignal, e
 
     signal.addEventListener('abort', onAbort, { once: true });
     unsub = subscribeDir(dir, base, check, startFallback);
-    // Close any race between listenUnix() returning and the watcher attaching.
+    // Close any race between listenUnix() returning and the watcher attaching
+    // (including async FSEvents stream startup on macOS).
     check();
-    if (!done && unsub === null) startFallback();
+    if (!done && unsub === null) {
+      startFallback();
+    } else if (!done) {
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined;
+        check();
+      }, 80);
+      settleTimer.unref?.();
+    }
   });
 }
 

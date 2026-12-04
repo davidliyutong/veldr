@@ -203,15 +203,24 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
     if (signal.aborted) return resolve();
     const watchers: fs.FSWatcher[] = [];
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
     let settled = false;
     let polling = false;
     let retryWatchOnDir = false;
+    let lastSigs: Sig[] = targets.map(stat);
 
     const clearDebounce = () => {
       if (debounceTimer !== undefined) {
         clearTimeout(debounceTimer);
         debounceTimer = undefined;
+      }
+    };
+
+    const clearSettle = () => {
+      if (settleTimer !== undefined) {
+        clearTimeout(settleTimer);
+        settleTimer = undefined;
       }
     };
 
@@ -225,6 +234,28 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
       }
     };
 
+    const runCheck = () => {
+      if (settled || signal.aborted) return;
+      lastSigs = targets.map(stat);
+      check();
+    };
+
+    // On macOS, fs.watch() starts FSEvents asynchronously on a dispatch queue,
+    // so a write issued immediately after watchFiles() returns can happen
+    // before FSEventStreamStart completes. A single unref'd post-attach stat
+    // check closes that startup race with zero steady-state polling.
+    const armSettle = () => {
+      clearSettle();
+      const settleMs = Math.max(debounceMs, 80);
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined;
+        if (settled || signal.aborted || polling || debounceTimer !== undefined) return;
+        const drifted = targets.some((p, i) => !sameSig(stat(p), lastSigs[i]!));
+        if (drifted) runCheck();
+      }, settleMs);
+      settleTimer.unref?.();
+    };
+
     const cleanup = () => {
       if (settled) return;
       settled = true;
@@ -234,6 +265,7 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
         pollTimer = undefined;
       }
       clearDebounce();
+      clearSettle();
       closeAll(watchers);
       resolve();
     };
@@ -242,12 +274,12 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
       if (settled || signal.aborted || polling) return;
       clearDebounce();
       if (debounceMs === 0) {
-        check();
+        runCheck();
         return;
       }
       debounceTimer = setTimeout(() => {
         debounceTimer = undefined;
-        if (!settled && !signal.aborted) check();
+        if (!settled && !signal.aborted) runCheck();
       }, debounceMs);
     };
 
@@ -292,11 +324,13 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
       polling = true;
       retryWatchOnDir = allowUpgrade;
       clearDebounce();
+      clearSettle();
       closeAll(watchers);
       pollTimer = setInterval(() => {
         if (settled || signal.aborted) return;
-        check();
+        runCheck();
         if (settled || signal.aborted || !retryWatchOnDir) return;
+        lastSigs = targets.map(stat);
         const res = tryAttachWatchers();
         if (res === 'ok') {
           polling = false;
@@ -305,6 +339,7 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
             clearInterval(pollTimer);
             pollTimer = undefined;
           }
+          armSettle();
         } else if (res === 'error') {
           retryWatchOnDir = false;
         }
@@ -313,7 +348,8 @@ export function watchFiles(signal: AbortSignal, paths: readonly string[], check:
 
     signal.addEventListener('abort', cleanup, { once: true });
     const initial = tryAttachWatchers();
-    if (initial !== 'ok') startFallback(initial === 'missing');
+    if (initial === 'ok') armSettle();
+    else startFallback(initial === 'missing');
   });
 }
 

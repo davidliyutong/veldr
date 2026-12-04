@@ -55,6 +55,7 @@ import { useDictation } from '../plugins/ai/dictation';
 import * as dictationTargets from '../plugins/ai/targets';
 import { useGit, useRepoBranch } from '../plugins/git/state';
 import { SearchPanel } from '../plugins/search/SearchPanel';
+import * as searchState from '../plugins/search/state';
 import { setSearch, useSearch } from '../plugins/search/state';
 import { Performance } from '../components/settings/Performance';
 import { useScrollView } from '../lib/windowed';
@@ -432,59 +433,65 @@ describe('P1 stability & high-frequency isolation', () => {
 
 describe('P4 React Compiler pilot (SearchPanel)', () => {
   it('compiles SearchPanel with react/compiler-runtime and skips untouched TreeRow re-renders', async () => {
-    // Confirm Babel React Compiler transformed SearchPanel in this build/test pipeline.
-    expect(SearchPanel.toString()).toMatch(/memo_cache_sentinel|_c\(/);
+    // Prevent mount/option effects from issuing an unmocked live search fetch that clears seeded results under load.
+    const runSpy = vi.spyOn(searchState, 'runSearch').mockResolvedValue(undefined);
+    try {
+      // Confirm Babel React Compiler transformed SearchPanel in this build/test pipeline.
+      expect(SearchPanel.toString()).toMatch(/memo_cache_sentinel|_c\(/);
 
-    const files = ['src/alpha.ts', 'src/beta.ts', 'src/gamma.ts'].map((path) => ({
-      path,
-      matches: [1, 2, 3].map((line) => ({
-        line,
-        col: 1,
-        preview: `match ${path}:${line}`,
-        ranges: [[0, 5]] as Array<[number, number]>,
-      })),
-    }));
-    setSearch({
-      query: 'match',
-      cursor: 'f:src/alpha.ts',
-      result: {
-        m: 'm',
-        key: 'match:/home/u',
-        data: { dir: '/home/u', engine: 'rg', matchCount: 9, truncated: false, files },
-      },
-    });
+      const files = ['src/alpha.ts', 'src/beta.ts', 'src/gamma.ts'].map((path) => ({
+        path,
+        matches: [1, 2, 3].map((line) => ({
+          line,
+          col: 1,
+          preview: `match ${path}:${line}`,
+          ranges: [[0, 5]] as Array<[number, number]>,
+        })),
+      }));
+      setSearch({
+        query: 'match',
+        cursor: 'f:src/alpha.ts',
+        result: {
+          m: 'm',
+          key: 'match:/home/u',
+          data: { dir: '/home/u', engine: 'rg', matchCount: 9, truncated: false, files },
+        },
+      });
 
-    await act(async () => {
-      root.render(createElement(SearchPanel));
-    });
-    expect(host.querySelectorAll('.search-row')).toHaveLength(12);
+      await act(async () => {
+        root.render(createElement(SearchPanel));
+      });
+      expect(host.querySelectorAll('.search-row')).toHaveLength(12);
 
-    // Toggling unrelated toolbar/filter states skips ALL 12 TreeRow re-renders.
-    counters.clear();
-    await act(async () => {
-      setSearch({ details: true });
-      setSearch({ caseSensitive: true });
-      setSearch({ wholeWord: true });
-      setSearch({ regex: true });
-    });
-    const optionRenders = Array.from(counters.entries())
-      .filter(([k]) => k.startsWith('treerow:'))
-      .reduce((sum, [, n]) => sum + n, 0);
-    expect(optionRenders).toBe(0);
+      // Toggling unrelated toolbar/filter states skips ALL 12 TreeRow re-renders.
+      counters.clear();
+      await act(async () => {
+        setSearch({ details: true });
+        setSearch({ caseSensitive: true });
+        setSearch({ wholeWord: true });
+        setSearch({ regex: true });
+      });
+      const optionRenders = Array.from(counters.entries())
+        .filter(([k]) => k.startsWith('treerow:'))
+        .reduce((sum, [, n]) => sum + n, 0);
+      expect(optionRenders).toBe(0);
 
-    // Moving cursor from file 0 to file 1 re-renders ONLY the 2 changed rows;
-    // the other 10 untouched rows have 0 TreeRow renders.
-    counters.clear();
-    await act(async () => {
-      setSearch({ cursor: 'f:src/beta.ts' });
-    });
-    expect(countOf('treerow:src/alpha.ts')).toBe(1);
-    expect(countOf('treerow:src/beta.ts')).toBe(1);
-    expect(countOf('treerow:src/gamma.ts')).toBe(0);
-    const totalCursorRenders = Array.from(counters.entries())
-      .filter(([k]) => k.startsWith('treerow:'))
-      .reduce((sum, [, n]) => sum + n, 0);
-    expect(totalCursorRenders).toBe(2);
+      // Moving cursor from file 0 to file 1 re-renders ONLY the 2 changed rows;
+      // the other 10 untouched rows have 0 TreeRow renders.
+      counters.clear();
+      await act(async () => {
+        setSearch({ cursor: 'f:src/beta.ts' });
+      });
+      expect(countOf('treerow:src/alpha.ts')).toBe(1);
+      expect(countOf('treerow:src/beta.ts')).toBe(1);
+      expect(countOf('treerow:src/gamma.ts')).toBe(0);
+      const totalCursorRenders = Array.from(counters.entries())
+        .filter(([k]) => k.startsWith('treerow:'))
+        .reduce((sum, [, n]) => sum + n, 0);
+      expect(totalCursorRenders).toBe(2);
+    } finally {
+      runSpy.mockRestore();
+    }
   });
 });
 

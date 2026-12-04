@@ -236,10 +236,15 @@ export async function runNode(o: NodeOptions): Promise<void> {
     let recheck = false;
     let buildWatcher: FSWatcher | undefined;
     let retirePoll: ReturnType<typeof setInterval> | undefined;
+    let buildSettle: ReturnType<typeof setTimeout> | undefined;
     stopBuildWatch = () => {
       if (retirePoll !== undefined) {
         clearInterval(retirePoll);
         retirePoll = undefined;
+      }
+      if (buildSettle !== undefined) {
+        clearTimeout(buildSettle);
+        buildSettle = undefined;
       }
       if (buildWatcher) {
         try {
@@ -300,8 +305,14 @@ export async function runNode(o: NodeOptions): Promise<void> {
           if ((process.platform === 'darwin' ? name.toLowerCase() : name) === matchBase) checkBuild();
         });
         buildWatcher.on('error', startBuildFallback);
-        // Close any race where the build vanished before fs.watch attached.
+        // Close any race where the build vanished before fs.watch attached or
+        // during async FSEvents stream startup on macOS.
         checkBuild();
+        buildSettle = setTimeout(() => {
+          buildSettle = undefined;
+          checkBuild();
+        }, 80);
+        buildSettle.unref?.();
       } catch {
         checkBuild();
         startBuildFallback();
