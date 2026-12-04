@@ -15,6 +15,10 @@ export interface SubscriptionStatus {
   available: boolean;
   reason?: 'unsupported_os' | 'isolation_unverified' | 'version_unsupported' | 'cli_missing' | 'sdk_missing' | 'auth_required';
   version?: string;
+  /** Minimum CLI version required by the isolation gate when version_unsupported. */
+  minVersion?: string;
+  /** Structured short technical detail for failures (no prose), e.g. `detected=2.0.9 required>=2.1.0`. */
+  detail?: string;
 }
 
 export interface SubscriptionRunner {

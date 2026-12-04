@@ -45,6 +45,10 @@ export const params = z.object({
   /** A blob's side: worktree, index, head or a revision (raw: not the
    * working tree's, which the file route serves). */
   source: str,
+  /** blob: optional byte cap (clamped to MAX_BLOB); larger blobs fail fast with tooLarge. */
+  maxBytes: int,
+  /** diffStat: read only staged (HEAD vs index) stats, skipping working tree diff. */
+  stagedOnly: flag,
   /** The log's page, branches (all when empty) and remote branches. */
   skip: int,
   limit: int,
@@ -298,8 +302,9 @@ export const gitProtocol = defineProtocol('git', {
   branches: read(list(branch)),
   tags: read(list(tag)),
   stashes: read(list(stash)),
-  /** Lines added and deleted per path, in the working tree and the index. */
-  diffStat: read(z.looseObject({ worktree: counts, staged: counts })),
+  /** Lines added and deleted per path, in the working tree and the index,
+   * with optional lists of paths git reported as binary. */
+  diffStat: read(z.looseObject({ worktree: counts, staged: counts, worktreeBinary: strings, stagedBinary: strings })),
   /** A token that changes with the index, HEAD, refs, configuration or an
    * operation in progress; the panel polls it. */
   watch: read(z.looseObject({ token: z.string(), refs: z.string(), config: z.string() })),

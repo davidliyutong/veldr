@@ -217,17 +217,21 @@ export type Loaded =
   | { kind: 'error'; message: string };
 
 /** A file too large to edit, whose header alone is read (for SQLite's). */
-const tooLarge = async (m: string, path: string): Promise<Loaded> => ({ kind: 'tooLarge', sqlite: await sniffSqliteFile(m, path) });
+const tooLarge = async (m: string, path: string, signal?: AbortSignal): Promise<Loaded> => ({
+  kind: 'tooLarge',
+  sqlite: await sniffSqliteFile(m, path, signal),
+});
 
 /** Reads a file for the editor in a single HTTP request (passing max_size so
  * the hub rejects oversized files with 413 without streaming them, and checking
  * Content-Length as a fallback). Only 404 is missing; any other failure is an
  * error, never an empty new file. */
-export async function loadText(m: string, path: string): Promise<Loaded> {
+export async function loadText(m: string, path: string, signal?: AbortSignal): Promise<Loaded> {
   const url = `${fileUrl(m, path)}&max_size=${MAX_SIZE}`;
-  const r = await fetch(url, { cache: 'no-store' });
+  const r = await fetch(url, signal ? { cache: 'no-store', signal } : { cache: 'no-store' });
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
   if (r.status === 404) return { kind: 'missing' };
-  if (r.status === 413) return tooLarge(m, path);
+  if (r.status === 413) return tooLarge(m, path, signal);
   if (!r.ok) {
     if (plainFailure(r).code === FileCode.IsDir) return { kind: 'isDir' };
     return { kind: 'error', message: readFailure(r) };
@@ -235,10 +239,11 @@ export async function loadText(m: string, path: string): Promise<Loaded> {
   const declared = Number(r.headers.get('Content-Length') ?? 0);
   if (declared > MAX_SIZE) {
     void r.body?.cancel?.().catch(() => {});
-    return tooLarge(m, path);
+    return tooLarge(m, path, signal);
   }
   const version = versionOf(r.headers.get('ETag'));
   const buf = new Uint8Array(await r.arrayBuffer());
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
   if (buf.byteLength > MAX_SIZE) return { kind: 'tooLarge', sqlite: hasSqliteHeader(buf) };
   if (buf.subarray(0, 8000).includes(0)) return { kind: 'binary', sqlite: hasSqliteHeader(buf) };
   let text: string;
@@ -250,6 +255,39 @@ export async function loadText(m: string, path: string): Promise<Loaded> {
   }
   const bom = text.startsWith(BOM);
   return { kind: 'text', text: bom ? text.slice(1) : text, version: { ...(version ?? { size: buf.length, mtime: 0 }), bom } };
+}
+
+/** Ref-counted abort controllers for in-flight cold loads so concurrent panes
+ * opening the same file share one fetch while switching away from the last
+ * consumer aborts stale multi-MiB transfers cleanly. */
+const activeLoads = new Map<string, { ac: AbortController; refs: number }>();
+
+function acquireLoad(m: string, path: string): { promise: Promise<Loaded>; release: () => void } {
+  const k = `${m}\n${path}`;
+  let entry = activeLoads.get(k);
+  if (!entry || entry.ac.signal.aborted) {
+    entry = { ac: new AbortController(), refs: 0 };
+    activeLoads.set(k, entry);
+  }
+  const current = entry;
+  let settled = false;
+  current.refs++;
+  const promise = dedupLoad(m, path, () => loadText(m, path, current.ac.signal)).finally(() => {
+    settled = true;
+    if (activeLoads.get(k) === current) activeLoads.delete(k);
+  });
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    current.refs--;
+    if (!settled && current.refs <= 0 && activeLoads.get(k) === current) {
+      activeLoads.delete(k);
+      dropInflightFile(m, path);
+      current.ac.abort();
+    }
+  };
+  return { promise, release };
 }
 
 /** Tells gone.ts what a load found: a file there, or none (404); a file
@@ -552,6 +590,8 @@ export function dropGoneViewStates(machines = useTerms.getState().machines) {
 }
 
 export function resetViewStates() {
+  for (const entry of activeLoads.values()) entry.ac.abort();
+  activeLoads.clear();
   viewStates.clear();
   mdStates.clear();
   resetFileCache();
@@ -678,15 +718,21 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     [m, path, currentKey],
   );
 
+  const reloadAbort = useRef<AbortController | undefined>(undefined);
+
   /** Loads the file (again). In the background (the file changed on disk
    * while the text had no changes), typing meanwhile wins: the text stays
    * and the bar offers the change. */
   const reload = useCallback(
     async (background = false) => {
+      reloadAbort.current?.abort();
+      const ac = new AbortController();
+      reloadAbort.current = ac;
       const model = background ? ed.current?.editor.getModel() : undefined;
       const at = model?.getVersionId();
-      const r = await loadText(m, path).catch((e): Loaded => ({ kind: 'error', message: errorText(e) }));
-      if (loadKeyRef.current !== currentKey) return r;
+      const r = await loadText(m, path, ac.signal).catch((e): Loaded => ({ kind: 'error', message: errorText(e) }));
+      if (reloadAbort.current === ac) reloadAbort.current = undefined;
+      if (ac.signal.aborted || loadKeyRef.current !== currentKey) return r;
       noteLoaded(m, path, r);
       if (background) {
         if (savingRef.current) return r;
@@ -863,6 +909,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
       }
     };
 
+    let releaseLoad: (() => void) | undefined;
     if (kept) {
       pendingKept.current = kept;
       lastChecked.current = 0;
@@ -880,7 +927,9 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         setStatus({ kind: 'loading' });
         setDirty(false);
         setContent('');
-        void dedupLoad(m, path, () => loadText(m, path))
+        const acquired = acquireLoad(m, path);
+        releaseLoad = acquired.release;
+        void acquired.promise
           .catch((e): Loaded => ({ kind: 'error', message: errorText(e) }))
           .then((first) => {
             if (disposed) return;
@@ -904,6 +953,9 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
 
     return () => {
       disposed = true;
+      releaseLoad?.();
+      reloadAbort.current?.abort();
+      reloadAbort.current = undefined;
       loadKeyRef.current = '';
       savingRef.current = false;
       if (isMarkdown) {

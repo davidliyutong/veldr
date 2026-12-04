@@ -18,6 +18,7 @@ import { useStore } from '../../state/store';
 import { gitApi, type Blob } from '../git/api';
 import { openDiff } from '../git/ops';
 import { requestDiffJump, type GitBatchReviewProps } from '../git/aiHooks';
+import { hasBinaryNul, isDiffSafeText, MAX_DIFF_BYTES } from '../files/quickDiff';
 import {
   aiApi,
   aiErrorText,
@@ -40,6 +41,24 @@ const MAX_BLOB_CONCURRENCY = 4;
 const MAX_CLEAR_CONCURRENCY = 4;
 
 const EMPTY_BLOB: Blob = { exists: false, text: '', size: 0 };
+
+/** Known binary file extensions skipped before downloading blob pairs. */
+export const BINARY_EXT_RE =
+  /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|tar|gz|tgz|bz2|xz|7z|wasm|woff2?|ttf|otf|eot|mp3|wav|ogg|flac|mp4|mov|webm|avi|exe|dll|so|dylib|a|o|obj|class|jar|pyc|onnx|gguf|bin|dat|sqlite|sqlite3|db)$/i;
+
+export function isKnownBinaryPath(path: string, orig?: string): boolean {
+  return BINARY_EXT_RE.test(path) || (orig !== undefined && BINARY_EXT_RE.test(orig));
+}
+
+function classifyBlobPair(l: Blob, r: Blob): { left: string; right: string; binary?: boolean; tooLarge?: boolean } {
+  if (l.binary || r.binary) return { left: '', right: '', binary: true };
+  if (l.tooLarge || r.tooLarge || l.size > MAX_DIFF_BYTES || r.size > MAX_DIFF_BYTES) return { left: '', right: '', tooLarge: true };
+  const left = l.exists ? l.text : '';
+  const right = r.exists ? r.text : '';
+  if (hasBinaryNul(left) || hasBinaryNul(right)) return { left: '', right: '', binary: true };
+  if (!isDiffSafeText(left) || !isDiffSafeText(right)) return { left: '', right: '', tooLarge: true };
+  return { left, right };
+}
 
 interface BatchItemMeta {
   orig?: string;
@@ -74,9 +93,10 @@ export function effectiveBatchMode(props: Pick<GitBatchReviewProps, 'mode' | 're
 /** Loads left & right blobs for one file using the same gitApi.blob contract as DiffPane.loadSides. */
 export async function loadBatchBlobPair(
   props: Pick<GitBatchReviewProps, 'machine' | 'repo' | 'mode' | 'rev' | 'rev2' | 'parent'>,
-  f: Pick<BatchFileEntry, 'path' | 'orig' | 'untracked'>,
+  f: Pick<BatchFileEntry, 'path' | 'orig' | 'untracked' | 'binary'>,
   signal: AbortSignal,
 ): Promise<{ left: string; right: string; binary?: boolean; tooLarge?: boolean }> {
+  if (f.binary || isKnownBinaryPath(f.path, f.orig)) return { left: '', right: '', binary: true };
   const { machine, repo, rev, rev2, parent } = props;
   const mode = effectiveBatchMode(props);
   const leftPath = f.orig ?? f.path;
@@ -86,37 +106,31 @@ export async function loadBatchBlobPair(
       gitApi.blob(machine, repo, leftPath, 'head', undefined, signal),
       gitApi.blob(machine, repo, f.path, 'index', undefined, signal),
     ]);
-    if (l.binary || r.binary) return { left: '', right: '', binary: true };
-    if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-    return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+    return classifyBlobPair(l, r);
   }
   if (mode === 'worktree') {
     const [l0, r] = await Promise.all([
       f.untracked ? Promise.resolve(EMPTY_BLOB) : gitApi.blob(machine, repo, leftPath, 'index', undefined, signal),
       gitApi.blob(machine, repo, f.path, 'worktree', undefined, signal),
     ]);
+    if (r.binary) return { left: '', right: '', binary: true };
+    if (r.tooLarge || r.size > MAX_DIFF_BYTES) return { left: '', right: '', tooLarge: true };
     const l = l0.exists || f.untracked ? l0 : await gitApi.blob(machine, repo, leftPath, 'head', undefined, signal);
-    if (l.binary || r.binary) return { left: '', right: '', binary: true };
-    if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-    return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+    return classifyBlobPair(l, r);
   }
   if (mode === 'compare') {
     const [l, r] = await Promise.all([
       gitApi.blob(machine, repo, leftPath, rev ?? 'head', undefined, signal),
       gitApi.blob(machine, repo, f.path, rev2 ?? 'head', undefined, signal),
     ]);
-    if (l.binary || r.binary) return { left: '', right: '', binary: true };
-    if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-    return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+    return classifyBlobPair(l, r);
   }
   // commit: pass commit rev directly + numeric parent (DiffPane.tsx:81) — never append "^N" to source.
   const [l, r] = await Promise.all([
     gitApi.blob(machine, repo, leftPath, rev ?? 'HEAD', parent ?? 1, signal).catch(() => EMPTY_BLOB),
     gitApi.blob(machine, repo, f.path, rev ?? 'HEAD', undefined, signal),
   ]);
-  if (l.binary || r.binary) return { left: '', right: '', binary: true };
-  if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-  return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+  return classifyBlobPair(l, r);
 }
 
 async function runPool<T, R>(items: readonly T[], limit: number, fn: (item: T, idx: number) => Promise<R>): Promise<R[]> {
@@ -223,7 +237,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
       const prepared = await runPool(targets, MAX_BLOB_CONCURRENCY, async (f): Promise<ReviewFileInput | undefined> => {
         if (ac.signal.aborted) return undefined;
         let out: ReviewFileInput | undefined;
-        if (f.binary) {
+        if (f.binary || isKnownBinaryPath(f.path, f.orig)) {
           out = { path: f.path, mode, rev: props.rev, rev2: props.rev2, binary: true, hunks: [] };
           meta[itemMetaKey(f.path, 'file', '')] = { orig: f.orig, untracked: f.untracked, startLine: 1 };
         } else {

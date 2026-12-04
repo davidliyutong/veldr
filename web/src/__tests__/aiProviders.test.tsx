@@ -275,6 +275,26 @@ describe('providerErrorText', () => {
     expect(providerErrorText(new ProviderError('rate_limited', 'HTTP 429', { id: 'p', status: 429, code: 'rate_limit_error' }))).toBe(
       t('failure.withDetail', { text: `${t('aiProviders.error.rate_limited')} (p)`, detail: 'HTTP 429: rate_limit_error' }),
     );
+    // Structured CLI version detail without HTTP status (e.g. version_unsupported).
+    expect(
+      providerErrorText(
+        new ProviderError(
+          'version_unsupported',
+          'version_unsupported',
+          { id: 'claude', model: 'haiku' },
+          'detected=2.0.50 required>=2.1.0',
+        ),
+      ),
+    ).toBe(
+      t('failure.withDetail', {
+        text: `${t('aiProviders.error.version_unsupported')} (claude · haiku)`,
+        detail: 'detected=2.0.50 required>=2.1.0',
+      }),
+    );
+    // Whitespace-only detail does not mask provider code.
+    expect(
+      providerErrorText(new ProviderError('rate_limited', 'HTTP 429', { id: 'p', status: 429, code: 'rate_limit_error' }, '   ')),
+    ).toBe(t('failure.withDetail', { text: `${t('aiProviders.error.rate_limited')} (p)`, detail: 'HTTP 429: rate_limit_error' }));
   });
 
   it('reads the answer’s provider and detail', async () => {

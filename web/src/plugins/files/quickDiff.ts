@@ -38,14 +38,63 @@ export type LineChange = { kind: 'added' | 'modified'; start: number; end: numbe
 /** The most edits the diff looks for; beyond, the lines between the first
  * and the last difference are one change. */
 export const MAX_EDITS = 2000;
+/** Safety limits so synchronous line diffing never freezes the browser main thread
+ * on binary, huge, or minified files. */
+export const MAX_DIFF_BYTES = 1 << 20;
+export const MAX_DIFF_LINES = 20_000;
+export const MAX_DIFF_LINE_LENGTH = 16_384;
 
 const splitLines = (s: string) => (s === '' ? [] : s.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n'));
 
+/** Whether s contains a NUL byte (binary content indicator). */
+export function hasBinaryNul(s: string): boolean {
+  return s.indexOf('\0') !== -1;
+}
+
+/** Fast zero-allocation guard: returns false for binary content (NUL byte) or
+ * files exceeding the byte, line-count, or single-line-length budgets. */
+export function isDiffSafeText(s: string): boolean {
+  if (s.length > MAX_DIFF_BYTES) return false;
+  let bytes = 0;
+  let lines = s.length > 0 ? 1 : 0;
+  let lineLen = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0) return false;
+    bytes += c <= 0x7f ? 1 : c <= 0x7ff ? 2 : c >= 0xd800 && c <= 0xdfff ? 2 : 3;
+    if (bytes > MAX_DIFF_BYTES) return false;
+    if (c === 10) {
+      lineLen = 0;
+      if (i + 1 < s.length && ++lines > MAX_DIFF_LINES) return false;
+    } else if (c === 13) {
+      lineLen = 0;
+      if (s.charCodeAt(i + 1) === 10) {
+        bytes++;
+        if (bytes > MAX_DIFF_BYTES) return false;
+        i++;
+      }
+      if (i + 1 < s.length && ++lines > MAX_DIFF_LINES) return false;
+    } else if (++lineLen > MAX_DIFF_LINE_LENGTH) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** For each line of b, the index of the equal line of a it is matched with,
- * or -1 (Myers' algorithm); undefined beyond maxD edits. */
+ * or -1 (Myers' algorithm); undefined beyond maxD edits or safety bounds. */
 export function matchLines(a: readonly string[], b: readonly string[], maxD = MAX_EDITS): Int32Array | undefined {
   const n = a.length;
   const m = b.length;
+  if (n > MAX_DIFF_LINES || m > MAX_DIFF_LINES) return undefined;
+  for (let i = 0; i < n; i++) {
+    const l = a[i]!;
+    if (l.length > MAX_DIFF_LINE_LENGTH || l.indexOf('\0') !== -1) return undefined;
+  }
+  for (let i = 0; i < m; i++) {
+    const l = b[i]!;
+    if (l.length > MAX_DIFF_LINE_LENGTH || l.indexOf('\0') !== -1) return undefined;
+  }
   const max = n + m;
   const off = max + 1;
   const v = new Int32Array(2 * max + 3);
@@ -91,6 +140,8 @@ export function matchLines(a: readonly string[], b: readonly string[], maxD = MA
 
 /** The changes of text against base, for the gutter. */
 export function lineChanges(base: string, text: string): LineChange[] {
+  if (base === text) return [];
+  if (!isDiffSafeText(base) || !isDiffSafeText(text)) return [];
   const a = splitLines(base);
   const b = splitLines(text);
   // The common start and end need no search.

@@ -1800,3 +1800,76 @@ describe('eolOf', () => {
     expect(eolOf('a\rb\r')).toBe('\r\n');
   });
 });
+
+describe('loadText & EditorPane fetch abort on rapid file switching', () => {
+  it('passes AbortSignal to fetch and aborts stale in-flight cold loads when switching files rapidly', async () => {
+    const seen: Array<{ path: string; signal?: AbortSignal }> = [];
+    const resolvers = new Map<string, () => void>();
+    vi.stubGlobal('fetch', (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      const path = url.searchParams.get('path') ?? '';
+      seen.push({ path, signal: init?.signal ?? undefined });
+      return new Promise<Response>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        if (init?.signal?.aborted) return onAbort();
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
+        resolvers.set(path, () => {
+          init?.signal?.removeEventListener('abort', onAbort);
+          resolve(new Response(`content of ${path}\n`, { status: 200, headers: { ETag: 'W/"10-100"' } }));
+        });
+      });
+    });
+
+    // 1. Direct loadText respects caller AbortSignal.
+    const directAc = new AbortController();
+    const directP = loadText('m', '/direct.txt', directAc.signal);
+    directAc.abort();
+    await expect(directP).rejects.toThrow(/Aborted/);
+
+    // 2. Rapidly switching EditorPane from /big1.txt to /big2.txt aborts /big1.txt's fetch cleanly.
+    const host2 = document.createElement('div');
+    document.body.append(host2);
+    const root2 = createRoot(host2);
+    try {
+      await act(async () =>
+        root2.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:switch',
+            view: { id: 'switch', plugin: 'files', kind: 'editor', path: '/big1.txt' },
+            focused: true,
+          }),
+        ),
+      );
+      await act(settle);
+      const firstReq = seen.find((s) => s.path === '/big1.txt');
+      expect(firstReq?.signal).toBeDefined();
+      expect(firstReq?.signal?.aborted).toBe(false);
+
+      // Switch to /big2.txt before /big1.txt resolves.
+      await act(async () =>
+        root2.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:switch',
+            view: { id: 'switch', plugin: 'files', kind: 'editor', path: '/big2.txt' },
+            focused: true,
+          }),
+        ),
+      );
+      await act(settle);
+      expect(firstReq?.signal?.aborted).toBe(true);
+
+      const secondReq = seen.find((s) => s.path === '/big2.txt');
+      expect(secondReq?.signal?.aborted).toBe(false);
+      resolvers.get('/big2.txt')?.();
+      await act(settle);
+      await act(settle);
+      expect(editor.model?.getValue()).toBe('content of /big2.txt\n');
+    } finally {
+      await act(async () => root2.unmount());
+      host2.remove();
+      resetViewStates();
+    }
+  });
+});

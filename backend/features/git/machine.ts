@@ -67,7 +67,7 @@ export function gitMachine(o: GitMachineOptions = {}) {
       branches: (r) => branches(r),
       tags: (r) => tags(r),
       stashes: (r) => stashes(r),
-      diffStat: (r) => diffStat(r),
+      diffStat: (r, p) => diffStat(r, p),
       watch: (r) => watch(r.root),
     };
     const actions: Record<string, (p: Params, ctx: ActionContext, s: ActionStream) => unknown> = {

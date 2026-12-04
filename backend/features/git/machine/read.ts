@@ -679,6 +679,7 @@ interface BlobParams {
   path?: string;
   source?: string;
   parent?: number;
+  maxBytes?: number;
 }
 
 const blob = (v: Obj): Obj => omitEmpty<Obj>({ exists: false, text: '', size: 0, ...v }, ['binary', 'tooLarge', 'mtime', 'digest']);
@@ -703,16 +704,22 @@ async function objectName(r: Repo, rel: string, p: BlobParams): Promise<string> 
 /** A file's contents in the working tree, the index or a commit. */
 export async function readBlob(r: Repo, p: BlobParams): Promise<Obj> {
   const rel = cleanPath(p.path ?? '');
+  let limit = MAX_BLOB;
+  if (p.maxBytes !== undefined) {
+    if (!Number.isInteger(p.maxBytes) || p.maxBytes <= 0) throw badParams('maxBytes must be a positive integer');
+    limit = Math.min(p.maxBytes, MAX_BLOB);
+  }
   // A directory (an untracked repository inside this one).
   if (rel.endsWith('/')) return blob({});
-  if (p.source === 'worktree') return await worktreeBlob(r.root, rel);
+  if (p.source === 'worktree') return await worktreeBlob(r.root, rel, limit);
   const obj = await objectName(r, rel, p);
   let res = await r.git({ args: ['cat-file', '-s', obj], ok: [128] });
   if (res.code !== 0) return blob({});
   const size = int(text(res.out).trim());
-  if (size > MAX_BLOB) return blob({ exists: true, tooLarge: true, size });
-  res = await r.git({ args: ['cat-file', 'blob', obj], limit: MAX_BLOB + 1, ok: [128] });
+  if (size > limit) return blob({ exists: true, tooLarge: true, size });
+  res = await r.git({ args: ['cat-file', 'blob', obj], limit: limit + 1, ok: [128] });
   if (res.code !== 0) return blob({});
+  if (res.out.length > limit) return blob({ exists: true, tooLarge: true, size: Math.max(size, res.out.length) });
   return blobOf(res.out, size, 0);
 }
 
@@ -720,8 +727,8 @@ export async function readBlob(r: Repo, p: BlobParams): Promise<Obj> {
  * on the way that is a link must lead into the repository, so a link to
  * "/" does not make the rest of the machine a part of it. The file is
  * opened without following a link put there meanwhile, without blocking on
- * a FIFO, and read up to MAX_BLOB. */
-async function worktreeBlob(top: string, rel: string): Promise<Obj> {
+ * a FIFO, and read up to limit (at most MAX_BLOB). */
+async function worktreeBlob(top: string, rel: string, limit = MAX_BLOB): Promise<Obj> {
   let root: string;
   let dir: string;
   try {
@@ -742,7 +749,9 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
   if (st.isSymbolicLink()) {
     try {
       const target = await readlink(full);
-      return blobOf(Buffer.from(target), Buffer.byteLength(target), millis(st.mtimeMs));
+      const len = Buffer.byteLength(target);
+      if (len > limit) return blob({ exists: true, tooLarge: true, size: len, mtime: millis(st.mtimeMs) });
+      return blobOf(Buffer.from(target), len, millis(st.mtimeMs));
     } catch {
       return blob({});
     }
@@ -760,13 +769,13 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
     const fst = await fh.stat();
     if (!fst.isFile()) return blob({});
     const mtime = millis(fst.mtimeMs);
-    if (fst.size > MAX_BLOB) return blob({ exists: true, tooLarge: true, size: fst.size, mtime });
-    // Up to MAX_BLOB and one byte more: the file may grow while it is read.
+    if (fst.size > limit) return blob({ exists: true, tooLarge: true, size: fst.size, mtime });
+    // Up to limit and one byte more: the file may grow while it is read.
     const parts: Buffer[] = [];
     let n = 0;
     try {
-      for (let k = 1; k > 0 && n <= MAX_BLOB;) {
-        const chunk = Buffer.allocUnsafe(Math.min(256 << 10, MAX_BLOB + 1 - n));
+      for (let k = 1; k > 0 && n <= limit;) {
+        const chunk = Buffer.allocUnsafe(Math.min(256 << 10, limit + 1 - n));
         k = (await fh.read(chunk, 0, chunk.length, null)).bytesRead;
         if (k > 0) parts.push(chunk.subarray(0, k));
         n += k;
@@ -774,7 +783,7 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
     } catch (e) {
       throw new Fail('denied', 403, (e as Error).message);
     }
-    if (n > MAX_BLOB) return blob({ exists: true, tooLarge: true, size: n, mtime });
+    if (n > limit) return blob({ exists: true, tooLarge: true, size: n, mtime });
     return blobOf(Buffer.concat(parts, n), n, mtime);
   } finally {
     await fh.close();
@@ -903,16 +912,29 @@ export async function tags(r: Repo): Promise<Obj[]> {
 }
 
 /** The lines added and deleted per path in the working tree (against the
- * index) and in the index (against HEAD). */
-export async function diffStat(r: Repo): Promise<Obj> {
+ * index, skipped when stagedOnly is set) and in the index (against HEAD),
+ * plus paths git diff --numstat marked binary. */
+export async function diffStat(r: Repo, p: { stagedOnly?: boolean } = {}): Promise<Obj> {
   const side = async (cached: boolean) => {
     const res = await r.git({ args: ['diff', '--no-ext-diff', '--no-textconv', '-z', '--numstat', ...(cached ? ['--cached'] : []), '--'] });
     const m: Record<string, [number, number]> = {};
-    for (const [p, c] of parseNumstat(text(res.out))) m[p] = [c.added, c.deleted];
-    return m;
+    const binary: string[] = [];
+    for (const [path, c] of parseNumstat(text(res.out))) {
+      m[path] = [c.added, c.deleted];
+      if (c.binary) binary.push(path);
+    }
+    return { m, binary };
   };
-  const worktree = await side(false);
-  return { worktree, staged: await side(true) };
+  const worktree = p.stagedOnly ? { m: {}, binary: [] } : await side(false);
+  const staged = await side(true);
+  return {
+    worktree: worktree.m,
+    staged: staged.m,
+    ...(worktree.binary.length > 0 ? { worktreeBinary: worktree.binary } : {}),
+    // Always include stagedBinary (even []) so callers can tell newer nodes
+    // with explicit git binary detection apart from older nodes.
+    stagedBinary: staged.binary,
+  };
 }
 
 // ---- watch ----

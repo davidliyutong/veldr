@@ -792,6 +792,60 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
+  test('deduplicates subscription probe() within GET /status and forwards version_unsupported detail through ProviderFail', async () => {
+    let probeCalls = 0;
+    const subs: SubscriptionRunner = {
+      verified: (kind) => kind === 'claude' || kind === 'codex',
+      probe: async () => {
+        probeCalls++;
+        return [
+          {
+            kind: 'claude',
+            supportedPlatform: true,
+            verified: false,
+            available: false,
+            reason: 'version_unsupported',
+            version: '2.0.50',
+            minVersion: '2.1.0',
+            detail: 'detected=2.0.50 required>=2.1.0',
+          },
+          { kind: 'codex', supportedPlatform: true, verified: true, available: true, version: '0.172.0' },
+        ];
+      },
+      run: async () => ({ text: 'ok', model: 'haiku' }),
+      close: async () => {},
+    };
+    const h = makeAiHub({
+      ai: { subscriptions: subs },
+      settings: {
+        'purpose.ai.commit': 'claude/haiku',
+        'purpose.ai.review': 'claude/haiku',
+        'purpose.ai.explain': 'claude/haiku',
+        'purpose.ai.translate': 'codex/',
+        'purpose.ai.polish': 'codex/',
+      },
+    });
+    try {
+      const stRes = await h.request('GET', '/api/p/ai/status');
+      expect(stRes.status).toBe(200);
+      expect(probeCalls).toBe(1);
+      const stBody = (await stRes.json()) as { tasks: Record<string, { ready: boolean; reason?: string }> };
+      expect(stBody.tasks.explain).toMatchObject({ ready: false, reason: 'version_unsupported' });
+      expect(stBody.tasks.translate).toMatchObject({ ready: true });
+
+      const runRes = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'hello' }) });
+      expect(runRes.status).toBe(503);
+      expect(await runRes.json()).toEqual({
+        error: 'version_unsupported',
+        message: 'version_unsupported',
+        detail: 'detected=2.0.50 required>=2.1.0',
+        provider: { id: 'claude', model: 'haiku' },
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
   test("an agent's models are read by its CLI on the hub's host when chats are off, and kept", async () => {
     let asked = 0;
     const subs: SubscriptionRunner = {

@@ -299,6 +299,33 @@ describe('the reads', () => {
       const ds = await g.call('diffStat', { repo: dir });
       expect(ds.worktree['a.txt']).toEqual([1, 0]);
       expect(ds.staged['a.txt']).toEqual([1, 0]);
+      expect(ds.stagedBinary).toEqual([]);
+
+      // stagedOnly skips working-tree diff while keeping staged counts and binary paths.
+      write(join(dir, 'staged-bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+      sh('add', 'staged-bin');
+      const dsStaged = await g.call('diffStat', { repo: dir, stagedOnly: true });
+      expect(dsStaged.worktree).toEqual({});
+      expect(dsStaged.staged['a.txt']).toEqual([1, 0]);
+      expect(dsStaged.stagedBinary).toContain('staged-bin');
+
+      // blob maxBytes fails fast with tooLarge on both index/head objects and worktree files.
+      expect(await g.call('blob', { repo: dir, source: 'index', path: 'a.txt', maxBytes: 5 })).toMatchObject({
+        exists: true,
+        tooLarge: true,
+        text: '',
+      });
+      expect(await g.call('blob', { repo: dir, source: 'worktree', path: 'a.txt', maxBytes: 5 })).toMatchObject({
+        exists: true,
+        tooLarge: true,
+        text: '',
+      });
+      expect((await g.call('blob', { repo: dir, source: 'index', path: 'a.txt', maxBytes: 1024 })).text).toBe(
+        'one\ntwo\nthree\nfour\nfive\n',
+      );
+      expect(await g.fails('blob', { repo: dir, source: 'index', path: 'a.txt', maxBytes: 0 })).toBe('bad_params');
+      sh('rm', '-qf', '--cached', 'staged-bin');
+
       expect((await g.call('stashes', { repo: dir }))[0]).toMatchObject({ index: 0, base: lg.commits[0].hash });
 
       const w1 = await g.call('watch', { repo: dir });

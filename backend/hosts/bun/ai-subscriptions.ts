@@ -41,7 +41,11 @@ import { readRegular } from '#features/chat/sdkprovision.ts';
  *   5. Zero local conversation content persisted on normal, cancelled, or crashed exit
  *   6. No Vault or project environment injection */
 export const DEFAULT_SUBSCRIPTION_GATE: Readonly<Record<SubscriptionKind, { verified: boolean; minVersion?: string }>> = {
-  claude: { verified: true, minVersion: '2.1.332' },
+  // All isolation flags used by runClaudeOneshot (persistSession: false,
+  // tools: [], settingSources: [], strictMcpConfig: true, disableAllHooks,
+  // permissionMode: 'dontAsk') are supported since Claude Code 2.1.0;
+  // verbatimPrompts is gracefully ignored on pre-2.1.248 CLIs.
+  claude: { verified: true, minVersion: '2.1.0' },
   codex: { verified: true, minVersion: '0.172.0' },
   agy: { verified: false },
   kimi: { verified: false },
@@ -49,6 +53,7 @@ export const DEFAULT_SUBSCRIPTION_GATE: Readonly<Record<SubscriptionKind, { veri
 };
 
 const VERSION_CACHE_MS = 5 * 60_000;
+const VERSION_PROBE_TIMEOUT_MS = 8_000;
 const STALE_SCRATCH_MS = 60 * 60_000;
 const MAX_VERSION_OUTPUT = 4096;
 
@@ -75,8 +80,15 @@ export interface BunSubscriptionOptions {
   resolveBin?: (cmd: string, env: Env) => Promise<string | undefined>;
   /** Override CLI version discovery (tests). */
   probeVersion?: (kind: SubscriptionKind, bin: string, env: Env, signal: AbortSignal) => Promise<string | undefined>;
+  /** Override independent `--version` probe timeout in ms (tests). */
+  versionProbeTimeoutMs?: number;
   /** Override graceful close wait in ms before SIGTERM escalation (tests). */
   closeGraceMs?: number;
+}
+
+/** Structured short technical detail for `version_unsupported` failures (no prose). */
+export function versionDetail(detected: string | undefined, required: string): string {
+  return `detected=${detected ?? 'unknown'} required>=${required}`;
 }
 
 /** Extracts the first semver triplet (X.Y.Z) from CLI --version output. */
@@ -141,18 +153,27 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
   const offline = Boolean(o.offline);
   const registry = o.registry || NPM_REGISTRY;
   const closeGraceMs = o.closeGraceMs ?? 7500;
+  const versionProbeTimeoutMs = o.versionProbeTimeoutMs ?? VERSION_PROBE_TIMEOUT_MS;
   const client = { name: SLUG, version: VERSION };
 
-  const versionCache = new Map<string, { version?: string; at: number }>();
+  // Positive-only cache: never store undefined so transient probe timeouts,
+  // aborts, or non-zero exits cannot poison subsequent checks.
+  const versionCache = new Map<string, { version: string; at: number }>();
   const activeRuns = new Set<Promise<unknown>>();
 
   async function detectVersion(kind: SubscriptionKind, bin: string, env: Env, signal: AbortSignal): Promise<string | undefined> {
     if (o.probeVersion) return o.probeVersion(kind, bin, env, signal);
     const cached = versionCache.get(bin);
     if (cached && Date.now() - cached.at < VERSION_CACHE_MS) return cached.version;
+    if (signal.aborted) return undefined;
+    const probeEnv: Env = {
+      ...env,
+      DISABLE_AUTOUPDATER: '1',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    };
     let p;
     try {
-      p = await procs.spawn([bin, '--version'], { cwd: scratchRoot, env });
+      p = await procs.spawn([bin, '--version'], { cwd: scratchRoot, env: probeEnv });
     } catch {
       return undefined;
     }
@@ -172,22 +193,50 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
         if (total >= MAX_VERSION_OUTPUT) break;
       }
     })().catch(() => {});
-    const timer = setTimeout(() => p.signal('SIGKILL'), 3_000);
+    let timedOut = false;
+    let aborted = false;
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    let readTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      p.signal('SIGKILL');
+    }, versionProbeTimeoutMs);
     timer.unref?.();
-    const onAbort = () => p.signal('SIGKILL');
+    const onAbort = () => {
+      aborted = true;
+      p.signal('SIGKILL');
+    };
     signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
     try {
-      await Promise.race([p.exited, new Promise((r) => setTimeout(r, 3_200))]);
-      await Promise.race([read, new Promise((r) => setTimeout(r, 200))]);
+      await Promise.race([
+        p.exited,
+        new Promise<void>((r) => {
+          exitTimer = setTimeout(r, versionProbeTimeoutMs + 200);
+          exitTimer.unref?.();
+        }),
+      ]);
+      await Promise.race([
+        read,
+        new Promise<void>((r) => {
+          readTimer = setTimeout(r, 200);
+          readTimer.unref?.();
+        }),
+      ]);
     } finally {
       clearTimeout(timer);
+      clearTimeout(exitTimer);
+      clearTimeout(readTimer);
       signal.removeEventListener('abort', onAbort);
       void reader.cancel().catch(() => {});
       await p.stop({ grace: 0, term: 500, drain: 200 }).catch(() => {});
     }
-    const out = Buffer.concat(chunks).toString('utf8') + '\n' + p.stderr();
-    const version = parseCliVersion(out);
-    versionCache.set(bin, { version, at: Date.now() });
+    if (aborted || signal.aborted || timedOut || !p.gone || p.status() !== 'exit status 0') {
+      return undefined;
+    }
+    const stdout = Buffer.concat(chunks).toString('utf8');
+    const version = parseCliVersion(stdout) ?? parseCliVersion(p.stderr());
+    if (version) versionCache.set(bin, { version, at: Date.now() });
     return version;
   }
 
@@ -264,7 +313,9 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
     if (g.minVersion) {
       const version = await detectVersion(kind, argv[0]!, userEnv, signal);
       if (!meetsVersionGate(g, version)) {
-        throw new Fail('version_unsupported', 503, `${kind} CLI version ${version ?? 'unknown'} is older than ${g.minVersion}`);
+        throw new Fail('version_unsupported', 503, `${kind} CLI version ${version ?? 'unknown'} is older than ${g.minVersion}`, {
+          detail: versionDetail(version, g.minVersion),
+        });
       }
     }
     return { userEnv, argv, spec };
@@ -295,10 +346,6 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
       return Promise.all(
         SUBSCRIPTION_KINDS.map(async (kind): Promise<SubscriptionStatus> => {
           const g = gate[kind];
-          const spec = chatSpec(kind);
-          const bin = spec?.argv[0] ? await resolveBin(spec.argv[0], userEnv).catch(() => undefined) : undefined;
-          const version = bin ? await detectVersion(kind, bin, userEnv, signal).catch(() => undefined) : undefined;
-
           if (!g.verified) {
             return {
               kind,
@@ -306,9 +353,10 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
               verified: false,
               available: false,
               reason: 'isolation_unverified',
-              ...(version ? { version } : {}),
             };
           }
+          const spec = chatSpec(kind);
+          const bin = spec?.argv[0] ? await resolveBin(spec.argv[0], userEnv).catch(() => undefined) : undefined;
           if (!bin) {
             return {
               kind,
@@ -318,6 +366,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
               reason: 'cli_missing',
             };
           }
+          const version = await detectVersion(kind, bin, userEnv, signal).catch(() => undefined);
           if (!meetsVersionGate(g, version)) {
             return {
               kind,
@@ -326,6 +375,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
               available: false,
               reason: 'version_unsupported',
               ...(version ? { version } : {}),
+              ...(g.minVersion ? { minVersion: g.minVersion, detail: versionDetail(version, g.minVersion) } : {}),
             };
           }
           if (kind === 'claude' && !sdkCanProvision) {

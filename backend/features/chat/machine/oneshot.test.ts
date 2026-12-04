@@ -599,7 +599,7 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
   });
 
   test('BunSubscriptionRunner enforces default gate, minVersion, offline sdk_missing, and version parsing', async () => {
-    expect(DEFAULT_SUBSCRIPTION_GATE.claude).toEqual({ verified: true, minVersion: '2.1.332' });
+    expect(DEFAULT_SUBSCRIPTION_GATE.claude).toEqual({ verified: true, minVersion: '2.1.0' });
     expect(DEFAULT_SUBSCRIPTION_GATE.codex).toEqual({ verified: true, minVersion: '0.172.0' });
     expect(DEFAULT_SUBSCRIPTION_GATE.agy.verified).toBe(false);
     expect(DEFAULT_SUBSCRIPTION_GATE.kimi.verified).toBe(false);
@@ -620,12 +620,12 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
         logger: discard,
         environ: async () => ({ PATH: '/usr/bin' }),
         resolveBin: async () => '/bin/true',
-        probeVersion: async (kind) => (kind === 'claude' ? '2.1.332' : kind === 'codex' ? '0.172.0' : '1.0.0'),
+        probeVersion: async (kind) => (kind === 'claude' ? '2.1.0' : kind === 'codex' ? '0.172.0' : '1.0.0'),
       })!;
       try {
         const list = await defaultRunner.probe(new AbortController().signal);
         const byKind = Object.fromEntries(list.map((s) => [s.kind, s]));
-        expect(byKind.claude).toMatchObject({ verified: true, available: true, version: '2.1.332' });
+        expect(byKind.claude).toMatchObject({ verified: true, available: true, version: '2.1.0' });
         expect(byKind.codex).toMatchObject({ verified: true, available: true, version: '0.172.0' });
         for (const k of ['agy', 'kimi', 'grok'] as const) {
           expect(byKind[k]).toMatchObject({ verified: false, available: false, reason: 'isolation_unverified' });

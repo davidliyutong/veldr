@@ -1,6 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import type { Machine } from '#kernel/machines/machine.ts';
-import { buildUnifiedDiff, collectRecentSubjects, collectStagedDiff, truncateUtf8 } from './commit.ts';
+import {
+  buildUnifiedDiff,
+  collectRecentSubjects,
+  collectStagedDiff,
+  MAX_BLOB_FOR_DIFF,
+  MAX_DIFF_LINE_LENGTH,
+  MAX_DIFF_LINES,
+  truncateUtf8,
+} from './commit.ts';
 
 describe('buildUnifiedDiff & truncateUtf8', () => {
   test('emits unified hunks with context lines', () => {
@@ -15,6 +23,35 @@ describe('buildUnifiedDiff & truncateUtf8', () => {
 
   test('returns empty string when texts match', () => {
     expect(buildUnifiedDiff('a\nb\n', 'a\nb\n', 'a/x', 'b/x')).toBe('');
+  });
+
+  test('emits accurate hunk offsets across multiple separated hunks in O(N) time and guards minified/huge/binary text', () => {
+    // Multiple separated hunks verify the linear cursor computes exact line offsets.
+    const base = Array.from({ length: 40 }, (_, i) => `L${i + 1}`);
+    const next = [...base];
+    next[2] = 'L3_mod'; // 1-based line 3
+    next.splice(18, 2); // delete lines 19-20 (shifts later newPos by -2)
+    next.splice(30, 0, 'insA', 'insB', 'insC'); // insert 3 lines near end
+    const diff = buildUnifiedDiff(base.join('\n') + '\n', next.join('\n') + '\n', 'a/f.ts', 'b/f.ts');
+    expect(diff).toContain('@@ -1,6 +1,6 @@');
+    expect(diff).toContain('@@ -16,8 +16,6 @@');
+    expect(diff).toContain('-L19');
+    expect(diff).toContain('-L20');
+    expect(diff).toContain('+insA');
+    expect(diff).toContain('+insC');
+
+    // Huge single-line minified text is guarded without running Myers.
+    const minifiedA = 'a'.repeat(MAX_DIFF_LINE_LENGTH + 10);
+    const minifiedB = 'b'.repeat(MAX_DIFF_LINE_LENGTH + 10);
+    expect(buildUnifiedDiff(minifiedA, minifiedB, 'a/bundle.js', 'b/bundle.js')).toContain('diff omitted');
+
+    // Huge line count is guarded without running Myers.
+    const manyA = 'x\n'.repeat(MAX_DIFF_LINES + 5);
+    const manyB = 'y\n'.repeat(MAX_DIFF_LINES + 5);
+    expect(buildUnifiedDiff(manyA, manyB, 'a/huge.txt', 'b/huge.txt')).toContain('diff omitted');
+
+    // NUL byte is guarded as binary.
+    expect(buildUnifiedDiff('abc\0def', 'abc\0xyz', 'a/bin', 'b/bin')).toContain('Binary files');
   });
 
   test('truncateUtf8 never splits multi-byte characters mid-sequence', () => {
@@ -174,6 +211,68 @@ describe('collectStagedDiff', () => {
     const payload = await collectStagedDiff(ctx, {} as Machine, '/repo', new AbortController().signal);
     expect(payload.diff).toContain('Binary file changed (A)');
     expect(payload.diff).toContain('Large file omitted from diff');
+    expect(payload.truncated).toBe(true);
+  });
+
+  test('uses stagedOnly diffStat, passes maxBytes to blob, and skips binary and huge files BEFORE fetching blobs', async () => {
+    const called: Array<{ action: string; params: Record<string, unknown> }> = [];
+    const ctx = {
+      call: async (_m: Machine, _proto: unknown, action: string, params: Record<string, unknown>) => {
+        called.push({ action, params });
+        if (action === 'status') {
+          return {
+            branch: 'main',
+            ahead: 0,
+            behind: 0,
+            files: [
+              { path: 'src/ok.ts', x: 'M', y: '.', kind: 'changed' },
+              { path: 'dist/native-bin', x: 'A', y: '.', kind: 'changed' },
+              { path: 'assets/pic.png', x: 'M', y: '.', kind: 'changed' },
+              { path: 'data/dump.csv', x: 'A', y: '.', kind: 'changed' },
+              { path: 'web/bundle.js', x: 'M', y: '.', kind: 'changed' },
+            ],
+          };
+        }
+        if (action === 'diffStat') {
+          return {
+            worktree: {},
+            staged: {
+              'src/ok.ts': [1, 1],
+              'dist/native-bin': [0, 0],
+              'assets/pic.png': [0, 0],
+              'data/dump.csv': [MAX_DIFF_LINES + 100, 0],
+              'web/bundle.js': [1, 1],
+            },
+            stagedBinary: ['dist/native-bin', 'assets/pic.png'],
+          };
+        }
+        if (action === 'blob') {
+          if (params.path === 'src/ok.ts') {
+            return { exists: true, text: params.source === 'head' ? 'const a = 1;\n' : 'const a = 2;\n', size: 13 };
+          }
+          if (params.path === 'web/bundle.js') {
+            const line = (params.source === 'head' ? 'a' : 'b').repeat(MAX_DIFF_LINE_LENGTH + 5);
+            return { exists: true, text: line, size: line.length };
+          }
+          throw new Error(`should NOT fetch blob for ${String(params.path)}`);
+        }
+        throw new Error(`unexpected ${action}`);
+      },
+    } as never;
+
+    const payload = await collectStagedDiff(ctx, {} as Machine, '/repo', new AbortController().signal);
+    const diffStatCall = called.find((c) => c.action === 'diffStat');
+    expect(diffStatCall?.params).toEqual({ repo: '/repo', stagedOnly: true });
+
+    const blobCalls = called.filter((c) => c.action === 'blob');
+    expect(blobCalls.every((c) => c.params.maxBytes === MAX_BLOB_FOR_DIFF)).toBe(true);
+    expect(blobCalls.map((c) => c.params.path)).toEqual(['src/ok.ts', 'src/ok.ts', 'web/bundle.js', 'web/bundle.js']);
+
+    expect(payload.diff).toContain('+const a = 2;');
+    expect(payload.diff).toContain('diff --git a/dist/native-bin b/dist/native-bin\nBinary file changed (A)');
+    expect(payload.diff).toContain('diff --git a/assets/pic.png b/assets/pic.png\nBinary file changed (M)');
+    expect(payload.diff).toContain('diff --git a/data/dump.csv b/data/dump.csv\nLarge file skipped');
+    expect(payload.diff).toContain('diff --git a/web/bundle.js b/web/bundle.js\nLarge or minified file omitted from diff');
     expect(payload.truncated).toBe(true);
   });
 

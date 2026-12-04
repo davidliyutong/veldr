@@ -101,7 +101,8 @@ export function providerFailureText(e: ApiError, names: (id: string) => string, 
   const known = knownCodeText(e.code, ...namespaces);
   const head = known ?? t('failure.unexpected', { code: e.code });
   const who = [info.id ? names(info.id) : '', info.model].filter(Boolean).join(' · ');
-  const said = [info.status ? `HTTP ${info.status}` : '', e.detail ?? info.code ?? ''].filter(Boolean).join(': ');
+  const detail = e.detail?.trim() || undefined;
+  const said = [info.status ? `HTTP ${info.status}` : '', detail ?? info.code ?? ''].filter(Boolean).join(': ');
   return withDetail(who ? `${head} (${who})` : head, said || (known === undefined ? hubMessage(e) : undefined));
 }
 

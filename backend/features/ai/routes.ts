@@ -203,9 +203,15 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
       throw e;
     };
 
-  const failed = (code: string, status: number, e: { id?: string; type?: Entry['type'] } | undefined, model: string): Resolved => ({
+  const failed = (
+    code: string,
+    status: number,
+    e: { id?: string; type?: Entry['type'] } | undefined,
+    model: string,
+    detail?: string,
+  ): Resolved => ({
     ok: false,
-    fail: new ProviderFail(code, status, { ...(e?.id ? { id: e.id } : {}), ...(model ? { model } : {}) }),
+    fail: new ProviderFail(code, status, { ...(e?.id ? { id: e.id } : {}), ...(model ? { model } : {}) }, detail ? { detail } : {}),
     provider: e?.id ?? '',
     providerType: e?.type,
     model,
@@ -221,7 +227,11 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     return { spec, path: file.path, version: file.version };
   }
 
-  async function resolveText(task: AiTextTask, signal: AbortSignal): Promise<Resolved> {
+  async function resolveText(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>> = subscriptionStatuses,
+  ): Promise<Resolved> {
     const r = await deps.registry.resolve(taskPurpose(task));
     if (!r.ok) {
       const e = r.detail.provider ? deps.registry.get(r.detail.provider) : undefined;
@@ -240,8 +250,15 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     }
     if (e.type === 'agent') {
       const runner = deps.subscriptions;
-      const st = (await subscriptionStatuses(signal)).get(e.kind);
-      if (!runner || !st?.available) return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model);
+      const st = (await getSubs(signal)).get(e.kind);
+      if (!runner || !st?.available) {
+        const detail =
+          st?.detail ??
+          (st?.reason === 'version_unsupported' && st.minVersion
+            ? `detected=${st.version ?? 'unknown'} required>=${st.minVersion}`
+            : undefined);
+        return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model, detail);
+      }
       const info: ProviderInfo = { id: e.id, ...(r.model ? { model: r.model } : {}) };
       return {
         ok: true,
@@ -257,8 +274,12 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
   }
 
   /** The readiness of a task as /status reports it. */
-  async function taskStatus(task: AiTextTask, signal: AbortSignal): Promise<TaskAvailability> {
-    const r = await resolveText(task, signal);
+  async function taskStatus(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
+  ): Promise<TaskAvailability> {
+    const r = await resolveText(task, signal, getSubs);
     if (r.ok)
       return { ready: true, provider: r.exec.provider, providerType: r.exec.providerType, model: r.exec.model, cloud: r.exec.cloud };
     return {
@@ -320,12 +341,16 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
   }
 
   ctx.api.get('/status', async (c) => {
-    const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), 5_000);
+    const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), 10_000);
     try {
       const cache = await deps.store.cacheSummary(deps.now());
       const tasks = {} as Record<AiTaskKind, TaskAvailability>;
+      // Deduplicate subscription probe() within a single /status request even
+      // when multiple tasks use agent providers.
+      let subPromise: Promise<Map<string, SubscriptionStatus>> | undefined;
+      const getSubs = (sig: AbortSignal) => (subPromise ??= subscriptionStatuses(sig));
       for (const task of AI_TEXT_TASKS) {
-        const st = await taskStatus(task, ts.signal);
+        const st = await taskStatus(task, ts.signal, getSubs);
         tasks[task] = task === 'review' && !deps.runReview ? { ...st, ready: false, reason: 'not_implemented' } : st;
       }
       const fim = await resolveComplete();

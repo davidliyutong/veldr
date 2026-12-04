@@ -21,6 +21,7 @@ import { Markdown } from '../../markdown/Markdown';
 import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
 import { consumeDiffJump, useGitAiHooks, type GitDiffReviewContext } from '../git/aiHooks';
+import { hasBinaryNul, isDiffSafeText, MAX_DIFF_BYTES } from '../files/quickDiff';
 import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel, type ReviewItemResult } from './api';
 import { chunkReviewFiles, extractReviewHunks, hunkKey, type ReviewHunk } from './hunks';
 import { useAi } from './state';
@@ -29,6 +30,13 @@ import { cancelDiffReview, diffReview, reviewKey, startReview, updateDiffReview,
 /** A pane's toolbar and overlay: one bus per pane and diff. */
 const fileKey = (c: GitDiffReviewContext) => `${c.pane ?? ''}\0${reviewKey(c)}`;
 
+/** Fast guard before running synchronous extractReviewHunks / matchLines in DiffReview. */
+export function classifyReviewTexts(left: string, right: string): 'ok' | 'binary' | 'tooLarge' {
+  if (hasBinaryNul(left) || hasBinaryNul(right)) return 'binary';
+  if (!isDiffSafeText(left) || !isDiffSafeText(right)) return 'tooLarge';
+  return 'ok';
+}
+
 /** Shared controller map per mounted DiffPane key so toolbar and overlay stay in sync. */
 interface ReviewBus {
   reviewFile: () => void;
@@ -36,6 +44,7 @@ interface ReviewBus {
   /** The file's cached explanations on the hub (what clearFile removes). */
   cacheCount: number;
   hunkCount: number;
+  unavailable?: 'binary' | 'tooLarge';
 }
 
 const buses = new Map<string, ReviewBus>();
@@ -110,9 +119,13 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
   const bus = useBus(fileKey(ctx));
   const busy = useDiffReview(reviewKey(ctx)).fileBusy;
 
-  if (ctx.binary || ctx.tooLarge) {
+  const unavailable = ctx.binary ? 'binary' : ctx.tooLarge ? 'tooLarge' : bus?.unavailable;
+  if (unavailable) {
     return (
-      <span className="muted small ai-diff-unavail" title={t(ctx.binary ? 'ai.review.unavailableBinary' : 'ai.review.unavailableLarge')}>
+      <span
+        className="muted small ai-diff-unavail"
+        title={t(unavailable === 'binary' ? 'ai.review.unavailableBinary' : 'ai.review.unavailableLarge')}
+      >
         {t('ai.review.unavailable')}
       </span>
     );
@@ -480,17 +493,37 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     zoneHeights.current.clear();
   }, [key]);
 
+  // Classify editor texts synchronously before running extractReviewHunks or
+  // fetching cache counts so binary/oversized/minified files never touch Myers
+  // or trigger wasted requests.
+  const textState = useMemo((): { kind: 'ok'; origVal: string; modVal: string } | { kind: 'binary' | 'tooLarge' } | { kind: 'none' } => {
+    if (!ctx.ready || !ctx.editor) return { kind: 'none' };
+    if (ctx.binary) return { kind: 'binary' };
+    if (ctx.tooLarge) return { kind: 'tooLarge' };
+    const origModel = ctx.editor.getOriginalEditor().getModel();
+    const modModel = ctx.editor.getModifiedEditor().getModel();
+    // Fast O(1) length guard before materializing huge Monaco model strings.
+    const origLen = origModel?.getValueLength?.() ?? ctx.leftText.length;
+    const modLen = modModel?.getValueLength?.() ?? ctx.rightText.length;
+    if (origLen > MAX_DIFF_BYTES || modLen > MAX_DIFF_BYTES) return { kind: 'tooLarge' };
+    const origVal = origModel?.getValue() ?? ctx.leftText;
+    const modVal = modModel?.getValue() ?? ctx.rightText;
+    const kind = classifyReviewTexts(origVal, modVal);
+    if (kind !== 'ok') return { kind };
+    return { kind: 'ok', origVal, modVal };
+  }, [ctx.ready, ctx.binary, ctx.tooLarge, ctx.editor, ctx.leftText, ctx.rightText, ctx.diffVersion]);
+
+  const unavailable = textState.kind === 'binary' || textState.kind === 'tooLarge' ? textState.kind : undefined;
+
   // Extract hunks from the editor's two models (what it shows, unsaved edits
   // included) whenever the diff updates: the same algorithm as batch review.
   useEffect(() => {
-    if (!ctx.ready || ctx.binary || ctx.tooLarge || !ctx.editor) {
+    if (textState.kind !== 'ok') {
       setHunks([]);
       return;
     }
     let cancelled = false;
-    const origVal = ctx.editor.getOriginalEditor().getModel()?.getValue() ?? ctx.leftText;
-    const modVal = ctx.editor.getModifiedEditor().getModel()?.getValue() ?? ctx.rightText;
-    void extractReviewHunks({ path: ctx.path, leftText: origVal, rightText: modVal }).then((list) => {
+    void extractReviewHunks({ path: ctx.path, leftText: textState.origVal, rightText: textState.modVal }).then((list) => {
       if (cancelled) return;
       setHunks(list);
       // Drop any cached/expanded entries whose (hunkId, contentHash) no longer matches current snapshot.
@@ -507,7 +540,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     return () => {
       cancelled = true;
     };
-  }, [rkey, ctx.ready, ctx.binary, ctx.tooLarge, ctx.editor, ctx.path, ctx.leftText, ctx.rightText, ctx.diffVersion]);
+  }, [rkey, ctx.path, textState]);
 
   // The hunk set's identity: a diff update that keeps every hunk asks nothing again.
   const hunkSig = useMemo(() => hunks.map((h) => hunkKey(h.hunkId, h.contentHash)).join('\n'), [hunks]);
@@ -582,7 +615,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   // and earlier version), read again when a review wrote some (also one that
   // ended while the pane was not shown).
   useEffect(() => {
-    if (!ctx.ready || ctx.binary || ctx.tooLarge) return;
+    if (!ctx.ready || ctx.binary || ctx.tooLarge || unavailable) return;
     const reqKey = key;
     const ac = new AbortController();
     aiApi
@@ -595,7 +628,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         if (!ac.signal.aborted && keyRef.current === reqKey) setCacheCount(undefined);
       });
     return () => ac.abort();
-  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, ctx.machine, ctx.repo, ctx.path, cacheTick, state.wrote]);
+  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, unavailable, ctx.machine, ctx.repo, ctx.path, cacheTick, state.wrote]);
 
   // Jump to a clicked hunk opened from BatchReview and expand it if cached.
   useEffect(() => {
@@ -703,13 +736,14 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       clearFile,
       cacheCount: shownCacheCount,
       hunkCount: hunks.filter((h) => !h.tooLarge).length,
+      unavailable,
     });
     notifyBuses();
     return () => {
       buses.delete(key);
       notifyBuses();
     };
-  }, [key, reviewFile, clearFile, shownCacheCount, hunks]);
+  }, [key, reviewFile, clearFile, shownCacheCount, hunks, unavailable]);
 
   const triggerHunkAction = useCallback(
     (h: ReviewHunk) => {

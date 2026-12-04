@@ -14,11 +14,14 @@ export const MAX_COMMIT_DIFF_BYTES = COMMIT_DIFF_KIB.default << 10;
 /** A recent commit's subject is cut to this many characters. */
 const MAX_SUBJECT_CHARS = 200;
 export const MAX_BLOB_FOR_DIFF = 256 << 10;
+/** Guardrails so minified or huge line-count files never stall the Hub event loop. */
+export const MAX_DIFF_LINES = 8_000;
+export const MAX_DIFF_LINE_LENGTH = 16_384;
 const MAX_MYERS_EDITS = 1500;
 const CONTEXT_LINES = 3;
 
 const BINARY_EXT_RE =
-  /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|tar|gz|tgz|bz2|xz|7z|wasm|woff2?|ttf|otf|eot|mp3|wav|ogg|flac|mp4|mov|webm|avi|exe|dll|so|dylib|a|o|obj|class|jar|pyc|onnx|gguf|bin|dat|sqlite|db)$/i;
+  /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|tar|gz|tgz|bz2|xz|7z|wasm|woff2?|ttf|otf|eot|mp3|wav|ogg|flac|mp4|mov|webm|avi|exe|dll|so|dylib|a|o|obj|class|jar|pyc|onnx|gguf|bin|dat|sqlite|sqlite3|db)$/i;
 const LOCK_OR_GEN_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|Gemfile\.lock|poetry\.lock|composer\.lock|uv\.lock)$|\.(?:min\.js|min\.css|map)$/i;
 
@@ -36,6 +39,32 @@ interface StagedEntry {
   x: string;
   added?: number;
   deleted?: number;
+  binary: boolean;
+}
+
+/** Fast zero-allocation scan checking NUL bytes, line count, and single-line length
+ * before splitting or running Myers diff. */
+function inspectTextForDiff(s: string): { binary: boolean; lines: number; tooManyLines: boolean; lineTooLong: boolean } {
+  let lines = s.length > 0 ? 1 : 0;
+  let lineLen = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0) return { binary: true, lines, tooManyLines: false, lineTooLong: false };
+    if (c === 10) {
+      lineLen = 0;
+      if (i + 1 < s.length) lines++;
+      if (lines > MAX_DIFF_LINES) return { binary: false, lines, tooManyLines: true, lineTooLong: false };
+    } else if (c === 13) {
+      lineLen = 0;
+      if (s.charCodeAt(i + 1) === 10) i++;
+      if (i + 1 < s.length) lines++;
+      if (lines > MAX_DIFF_LINES) return { binary: false, lines, tooManyLines: true, lineTooLong: false };
+    } else {
+      lineLen++;
+      if (lineLen > MAX_DIFF_LINE_LENGTH) return { binary: false, lines, tooManyLines: false, lineTooLong: true };
+    }
+  }
+  return { binary: false, lines, tooManyLines: false, lineTooLong: false };
 }
 
 function splitLines(s: string): string[] {
@@ -102,6 +131,14 @@ type DiffOp = { kind: 'eq' | 'del' | 'add'; line: string };
 
 /** Builds compact unified diff hunks between before and after. */
 export function buildUnifiedDiff(before: string, after: string, oldLabel: string, newLabel: string): string {
+  if (before === after) return '';
+  const aInfo = inspectTextForDiff(before);
+  const bInfo = inspectTextForDiff(after);
+  if (aInfo.binary || bInfo.binary) return `Binary files ${oldLabel} and ${newLabel} differ`;
+  if (aInfo.tooManyLines || bInfo.tooManyLines || aInfo.lineTooLong || bInfo.lineTooLong) {
+    return `--- ${oldLabel}\n+++ ${newLabel}\n@@ -1,${aInfo.lines} +1,${bInfo.lines} @@\n[diff omitted: large or minified file]`;
+  }
+
   const a = splitLines(before);
   const b = splitLines(after);
   if (a.length === b.length && a.every((l, i) => l === b[i])) return '';
@@ -152,32 +189,41 @@ export function buildUnifiedDiff(before: string, after: string, oldLabel: string
   if (ranges.length === 0) return '';
 
   const lines: string[] = [`--- ${oldLabel}`, `+++ ${newLabel}`];
+  // Single O(N) linear cursor across sorted, non-overlapping hunk ranges.
+  let cursor = 0;
+  let oldPos = 1;
+  let newPos = 1;
   for (const [start, end] of ranges) {
-    let oldPos = 1;
-    let newPos = 1;
-    for (let i = 0; i < start; i++) {
-      if (ops[i]!.kind !== 'add') oldPos++;
-      if (ops[i]!.kind !== 'del') newPos++;
+    while (cursor < start) {
+      const op = ops[cursor++]!;
+      if (op.kind !== 'add') oldPos++;
+      if (op.kind !== 'del') newPos++;
     }
+    const hunkOldPos = oldPos;
+    const hunkNewPos = newPos;
     let oldCount = 0;
     let newCount = 0;
     const body: string[] = [];
-    for (let i = start; i < end; i++) {
-      const op = ops[i]!;
+    while (cursor < end) {
+      const op = ops[cursor++]!;
       if (op.kind === 'eq') {
+        oldPos++;
+        newPos++;
         oldCount++;
         newCount++;
         body.push(' ' + op.line);
       } else if (op.kind === 'del') {
+        oldPos++;
         oldCount++;
         body.push('-' + op.line);
       } else {
+        newPos++;
         newCount++;
         body.push('+' + op.line);
       }
     }
     lines.push(
-      `@@ -${oldCount ? oldPos : Math.max(0, oldPos - 1)},${oldCount} +${newCount ? newPos : Math.max(0, newPos - 1)},${newCount} @@`,
+      `@@ -${oldCount ? hunkOldPos : Math.max(0, hunkOldPos - 1)},${oldCount} +${newCount ? hunkNewPos : Math.max(0, hunkNewPos - 1)},${newCount} @@`,
     );
     lines.push(...body);
   }
@@ -188,11 +234,24 @@ function isStaged(x: string): boolean {
   return x !== '' && x !== '.' && x !== ' ' && x !== '?' && x !== '!' && x !== 'U';
 }
 
+function isKnownBinary(
+  path: string,
+  orig: string | undefined,
+  x: string,
+  added: number | undefined,
+  deleted: number | undefined,
+  stagedBinary: ReadonlySet<string> | undefined,
+): boolean {
+  if (stagedBinary?.has(path)) return true;
+  if (BINARY_EXT_RE.test(path) || (orig !== undefined && BINARY_EXT_RE.test(orig))) return true;
+  // On older nodes without stagedBinary, git diff --numstat reports [0, 0] for binary modifications.
+  if (stagedBinary === undefined && x === 'M' && added === 0 && deleted === 0) return true;
+  return false;
+}
+
 function entryPriority(e: StagedEntry): number {
-  if (BINARY_EXT_RE.test(e.path)) return 3;
+  if (e.binary) return 3;
   if (LOCK_OR_GEN_RE.test(e.path)) return 2;
-  // git diff --numstat reports [0, 0] for binary modifications.
-  if (e.x === 'M' && e.added === 0 && e.deleted === 0) return 3;
   if ((e.added ?? 0) + (e.deleted ?? 0) > 0) return 0;
   return 1;
 }
@@ -210,20 +269,28 @@ export async function collectStagedDiff(
 
   const [st, stat] = await Promise.all([
     ctx.call(m, gitProtocol, 'status', { repo }, { signal }),
-    ctx.call(m, gitProtocol, 'diffStat', { repo }, { signal }).catch(() => ({ worktree: null, staged: null })),
+    ctx.call(m, gitProtocol, 'diffStat', { repo, stagedOnly: true }, { signal }).catch(() => ({
+      worktree: null,
+      staged: null,
+      stagedBinary: undefined as string[] | undefined,
+    })),
   ]);
 
   const stagedCounts = stat.staged ?? {};
+  const stagedBinary = Array.isArray(stat.stagedBinary) ? new Set(stat.stagedBinary) : undefined;
   const entries: StagedEntry[] = [];
   for (const f of st.files ?? []) {
     if (f.kind === 'unmerged' || !isStaged(f.x)) continue;
     const pair = stagedCounts[f.path];
+    const added = pair?.[0];
+    const deleted = pair?.[1];
     entries.push({
       path: f.path,
       orig: f.orig,
       x: f.x,
-      added: pair?.[0],
-      deleted: pair?.[1],
+      added,
+      deleted,
+      binary: isKnownBinary(f.path, f.orig, f.x, added, deleted, stagedBinary),
     });
   }
   if (entries.length === 0) throw new Fail('nothing_staged', 400, 'no staged changes in repository');
@@ -236,7 +303,7 @@ export async function collectStagedDiff(
 
   const statLines = entries.slice(0, inspectCount).map((e) => {
     const label = e.orig ? `${e.orig} -> ${e.path}` : e.path;
-    const delta = e.added !== undefined && e.deleted !== undefined ? ` (+${e.added} -${e.deleted})` : '';
+    const delta = e.binary ? ' (binary)' : e.added !== undefined && e.deleted !== undefined ? ` (+${e.added} -${e.deleted})` : '';
     return `${e.x} ${label}${delta}`;
   });
   if (entries.length > inspectCount) {
@@ -256,30 +323,56 @@ export async function collectStagedDiff(
     signal.throwIfAborted();
     const e = entries[i]!;
     const headPath = e.orig ?? e.path;
-    const emptyBlob: { exists: boolean; binary?: boolean; tooLarge?: boolean; text: string; size: number } = {
-      exists: false,
-      text: '',
-      size: 0,
-    };
-    const [headBlob, indexBlob] = await Promise.all([
-      e.x === 'A' ? Promise.resolve(emptyBlob) : ctx.call(m, gitProtocol, 'blob', { repo, path: headPath, source: 'head' }, { signal }),
-      e.x === 'D' ? Promise.resolve(emptyBlob) : ctx.call(m, gitProtocol, 'blob', { repo, path: e.path, source: 'index' }, { signal }),
-    ]);
-
     let chunk = '';
-    if (headBlob.binary || indexBlob.binary) {
+
+    // Skip known binary files and huge line-delta files BEFORE fetching blobs.
+    if (e.binary) {
       chunk = `diff --git a/${headPath} b/${e.path}\nBinary file changed (${e.x})`;
-    } else if (headBlob.tooLarge || indexBlob.tooLarge || headBlob.size > MAX_BLOB_FOR_DIFF || indexBlob.size > MAX_BLOB_FOR_DIFF) {
-      chunk = `diff --git a/${headPath} b/${e.path}\nLarge file omitted from diff (${headBlob.size} -> ${indexBlob.size} bytes)`;
+    } else if ((e.added ?? 0) + (e.deleted ?? 0) > MAX_DIFF_LINES) {
+      chunk = `diff --git a/${headPath} b/${e.path}\nLarge file skipped (+${e.added ?? 0} -${e.deleted ?? 0} lines)`;
       truncated = true;
     } else {
-      const body = buildUnifiedDiff(
-        headBlob.exists ? headBlob.text : '',
-        indexBlob.exists ? indexBlob.text : '',
-        headBlob.exists ? `a/${headPath}` : '/dev/null',
-        indexBlob.exists ? `b/${e.path}` : '/dev/null',
-      );
-      chunk = body ? `diff --git a/${headPath} b/${e.path}\n${body}` : '';
+      const emptyBlob: { exists: boolean; binary?: boolean; tooLarge?: boolean; text: string; size: number } = {
+        exists: false,
+        text: '',
+        size: 0,
+      };
+      const [headBlob, indexBlob] = await Promise.all([
+        e.x === 'A'
+          ? Promise.resolve(emptyBlob)
+          : ctx.call(m, gitProtocol, 'blob', { repo, path: headPath, source: 'head', maxBytes: MAX_BLOB_FOR_DIFF }, { signal }),
+        e.x === 'D'
+          ? Promise.resolve(emptyBlob)
+          : ctx.call(m, gitProtocol, 'blob', { repo, path: e.path, source: 'index', maxBytes: MAX_BLOB_FOR_DIFF }, { signal }),
+      ]);
+
+      if (headBlob.binary || indexBlob.binary) {
+        chunk = `diff --git a/${headPath} b/${e.path}\nBinary file changed (${e.x})`;
+      } else if (headBlob.tooLarge || indexBlob.tooLarge || headBlob.size > MAX_BLOB_FOR_DIFF || indexBlob.size > MAX_BLOB_FOR_DIFF) {
+        chunk = `diff --git a/${headPath} b/${e.path}\nLarge file omitted from diff (${headBlob.size} -> ${indexBlob.size} bytes)`;
+        truncated = true;
+      } else {
+        const beforeText = headBlob.exists ? headBlob.text : '';
+        const afterText = indexBlob.exists ? indexBlob.text : '';
+        if (beforeText !== afterText) {
+          const beforeInfo = inspectTextForDiff(beforeText);
+          const afterInfo = inspectTextForDiff(afterText);
+          if (beforeInfo.binary || afterInfo.binary) {
+            chunk = `diff --git a/${headPath} b/${e.path}\nBinary file changed (${e.x})`;
+          } else if (beforeInfo.tooManyLines || afterInfo.tooManyLines || beforeInfo.lineTooLong || afterInfo.lineTooLong) {
+            chunk = `diff --git a/${headPath} b/${e.path}\nLarge or minified file omitted from diff (${headBlob.size} -> ${indexBlob.size} bytes)`;
+            truncated = true;
+          } else {
+            const body = buildUnifiedDiff(
+              beforeText,
+              afterText,
+              headBlob.exists ? `a/${headPath}` : '/dev/null',
+              indexBlob.exists ? `b/${e.path}` : '/dev/null',
+            );
+            chunk = body ? `diff --git a/${headPath} b/${e.path}\n${body}` : '';
+          }
+        }
+      }
     }
     if (!chunk) continue;
 

@@ -11,9 +11,10 @@ import { useStore } from '../state/store';
 import { gitApi } from '../plugins/git/api';
 import { definePlugins } from '../plugins/registry';
 import { aiPlugin } from '../plugins/ai';
-import { BatchReviewButton } from '../plugins/ai/BatchReview';
+import { BatchReviewButton, loadBatchBlobPair } from '../plugins/ai/BatchReview';
 import {
   cachedBadge,
+  classifyReviewTexts,
   DiffHunkOverlay,
   DiffToolbarReview,
   relativeAge,
@@ -23,6 +24,7 @@ import {
   ZONE_MIN_PX,
   type ZoneEditor,
 } from '../plugins/ai/DiffReview';
+import { MAX_DIFF_BYTES, MAX_DIFF_LINE_LENGTH } from '../plugins/files/quickDiff';
 import { computeRawLineChanges, extractReviewHunks, hunkKey, type ReviewHunk } from '../plugins/ai/hunks';
 import { aiApi, type ReviewRunResponse } from '../plugins/ai/api';
 import {
@@ -757,5 +759,42 @@ describe('reviews in the background', () => {
     const left = Object.keys(useDiffReviews.getState().diffs);
     expect(left).toHaveLength(MAX_IDLE);
     expect(left).not.toContain('d0');
+  });
+
+  it('skips binary extensions before downloading pairs and guards oversized/minified blobs in BatchReview and DiffReview', async () => {
+    // 1. loadBatchBlobPair skips known binary extensions without calling gitApi.blob.
+    const blobSpy = vi.spyOn(gitApi, 'blob');
+    const ac = new AbortController();
+    const binPair = await loadBatchBlobPair({ machine: 'local', repo: '/repo', mode: 'staged' }, { path: 'assets/logo.png' }, ac.signal);
+    expect(binPair).toEqual({ left: '', right: '', binary: true });
+    expect(blobSpy).not.toHaveBeenCalled();
+
+    // 2. Oversized or minified blobs returned by gitApi.blob are flagged tooLarge before hunk extraction.
+    const minified = 'a'.repeat(MAX_DIFF_LINE_LENGTH + 5);
+    blobSpy.mockResolvedValueOnce({ exists: true, text: '', size: 0 });
+    blobSpy.mockResolvedValueOnce({ exists: true, text: minified, size: minified.length });
+    const minPair = await loadBatchBlobPair({ machine: 'local', repo: '/repo', mode: 'staged' }, { path: 'dist/app.js' }, ac.signal);
+    expect(minPair).toEqual({ left: '', right: '', tooLarge: true });
+
+    blobSpy.mockResolvedValueOnce({ exists: true, text: 'x', size: 1 });
+    blobSpy.mockResolvedValueOnce({ exists: true, text: 'y', size: MAX_DIFF_BYTES + 1 });
+    const bigPair = await loadBatchBlobPair({ machine: 'local', repo: '/repo', mode: 'staged' }, { path: 'big.json' }, ac.signal);
+    expect(bigPair).toEqual({ left: '', right: '', tooLarge: true });
+
+    // 3. DiffHunkOverlay + DiffToolbarReview guard huge/minified/binary models without running extractReviewHunks or API calls.
+    expect(classifyReviewTexts('ok\0bin', 'ok')).toBe('binary');
+    expect(classifyReviewTexts(minified, 'x')).toBe('tooLarge');
+    expect(classifyReviewTexts('a\n', 'b\n')).toBe('ok');
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(filesResponse([]));
+    const hugeTexts = { left: 'a', right: minified };
+    const f = fakeDiffEditor(hugeTexts);
+    const ctx = ctxOf(f, hugeTexts);
+    await act(async () =>
+      root.render(createElement(Fragment, null, createElement(DiffToolbarReview, { ctx }), createElement(DiffHunkOverlay, { ctx }))),
+    );
+    await flush();
+    expect(host.querySelector('.ai-diff-unavail')).toBeTruthy();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
