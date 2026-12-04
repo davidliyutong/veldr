@@ -304,6 +304,49 @@ describe('upload', () => {
       await ro.stop();
     }
   });
+
+  test('rejects bodies over maxUpload with 413 too_large without writing a truncated file', async () => {
+    const into = at('limit-up');
+    const diskInto = diskAt('limit-up');
+    mkdirSync(diskInto);
+    const capped = await filesHub({
+      root: { posix: REMOTE, local: dir },
+      info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
+      maxUpload: 64,
+    });
+    try {
+      const target = `/api/m/local/upload?${query({ name: 'file.bin', dir: into })}`;
+      // Exact limit succeeds with all 64 bytes intact.
+      const okRes = await fetch(`${capped.url}${target}`, { method: 'POST', body: 'a'.repeat(64) });
+      expect(okRes.status).toBe(200);
+      expect(readFileSync(join(diskInto, 'file.bin'), 'utf8')).toBe('a'.repeat(64));
+
+      // Declared Content-Length over limit fails upfront with 413 too_large and writes nothing.
+      const clRes = await fetch(`${capped.url}${target}`, { method: 'POST', body: 'b'.repeat(65) });
+      expect([clRes.status, ((await clRes.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+      expect(readdirSync(diskInto)).toEqual(['file.bin']);
+
+      // Streamed chunked upload (no Content-Length) over limit aborts cleanly with 413
+      // and NEVER silently truncates or leaves temp files behind.
+      const chunked = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(40).fill(0x41));
+          c.enqueue(new Uint8Array(40).fill(0x42));
+          c.close();
+        },
+      });
+      const streamRes = await fetch(`${capped.url}${target}`, {
+        method: 'POST',
+        body: chunked,
+        ...({ duplex: 'half' } as object),
+      });
+      expect([streamRes.status, ((await streamRes.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+      await waitFor('no temp or truncated file left', () => readdirSync(diskInto).length === 1);
+      expect(readdirSync(diskInto)).toEqual(['file.bin']);
+    } finally {
+      await capped.stop();
+    }
+  });
 });
 
 // A download the page gave an id reports its progress and how it ended to

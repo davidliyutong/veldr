@@ -334,6 +334,33 @@ describe('through the machine', () => {
     await waitFor('the upload at the machine', () => calls.some((c) => c.params.path === '/in/cut'));
     cut.s.destroy();
     await waitFor('the machine saw it cut', () => calls.find((c) => c.params.path === '/in/cut')!.cut === true);
+
+    // Chunked streaming upload exceeding maxUpload aborts the stream (never finishes truncated) and returns 413 too_large.
+    const capped = await filesHub({ plugin, maxUpload: 64 });
+    try {
+      const okRes = await fetch(`${capped.url}/api/m/local/p/files/upload?path=/in/exact`, {
+        method: 'POST',
+        body: 'x'.repeat(64),
+      });
+      expect(okRes.status).toBe(200);
+
+      const chunked = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(40).fill(0x7a));
+          c.enqueue(new Uint8Array(40).fill(0x7a));
+          c.close();
+        },
+      });
+      const overRes = await fetch(`${capped.url}/api/m/local/p/files/upload?path=/in/over-stream`, {
+        method: 'POST',
+        body: chunked,
+        ...({ duplex: 'half' } as object),
+      });
+      expect([overRes.status, ((await overRes.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+      await waitFor('the machine saw overflow stream cut', () => calls.find((c) => c.params.path === '/in/over-stream')?.cut === true);
+    } finally {
+      await capped.stop();
+    }
   });
 
   test('a viewer gets changes refused and polls', async () => {

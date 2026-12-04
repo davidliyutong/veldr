@@ -22,8 +22,8 @@ export const MAX_WRITE = 8 << 20;
 export const MAX_STAT = 200;
 /** Bounds the matches returned by one find request. */
 export const MAX_FIND_LIMIT = 500;
-/** Bounds an upload into the explorer (the agent's limit). */
-export const MAX_UPLOAD = 4 * 2 ** 30;
+/** Bounds an upload (64 GiB safety ceiling; hub and agent both enforce it without truncation). */
+export const MAX_UPLOAD = 64 * 2 ** 30;
 
 /** The state of a path the explorer follows; exists is false when it is
  * gone, or with error when its state is not known (busy, timeout, denied,

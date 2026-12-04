@@ -11,6 +11,7 @@ import type { Level } from '#kernel/access/index.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import type { Info } from '#shared/proto/agentproto/index.ts';
 import { fileTransfersFeature, filesFeature } from '../hub.ts';
+import { MAX_UPLOAD } from '../protocol.ts';
 import { Downloads, type DownloadEvent } from '../downloads.ts';
 import { fsAgent, type FsRootMap, type PluginHandler } from './agent.ts';
 
@@ -24,6 +25,8 @@ export interface FilesHubOptions {
   platform?: string;
   /** Switches the explorer on (true). */
   explorer?: boolean;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD). */
+  maxUpload?: number;
 }
 
 export interface FilesHub {
@@ -41,7 +44,10 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
   const dial = agentDialer({ serve: fsAgent(o.plugin, o.root), ...(o.info ? { info: o.info } : {}) });
   const machines = testMachines(o.specs ?? [localSpec()], { dial });
   const tc = testHub({
-    features: [fileTransfersFeature({ downloads }), filesFeature({ platform: o.platform ?? 'linux' })],
+    features: [
+      fileTransfersFeature({ downloads, maxUpload: o.maxUpload }),
+      filesFeature({ platform: o.platform ?? 'linux', maxUpload: o.maxUpload }),
+    ],
     machines,
     level: o.level,
     settings: { 'plugins.files.enabled': o.explorer ?? true },
@@ -52,7 +58,7 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
     hostname: '127.0.0.1',
     idleTimeout: 0,
     // As the host's: past the uploads' limit, which the hub answers itself.
-    maxRequestBodySize: 8 * 2 ** 30,
+    maxRequestBodySize: MAX_UPLOAD * 2,
     // As the Bun host passes them on (hosts/bun/serve.ts).
     fetch: async (req, srv) => {
       const res = await tc.hub.fetch(req, { remote: srv.requestIP(req)?.address, desktop: false });

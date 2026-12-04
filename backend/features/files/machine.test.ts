@@ -34,7 +34,7 @@ import { linkGuard } from '#machine/sys/fs.ts';
 import { machineOf, rig, tempHome, until, type Rig } from '#machine/testing.ts';
 import { MAX_STAT, MAX_WRITE, filesProtocol, type Entry, type Result, type Usage } from './protocol.ts';
 import { filesMachine, type FilesOptions } from './machine.ts';
-import { STAGING_DIR, STAGING_RETENTION_MS, pruneStaged } from './machine/save.ts';
+import { STAGING_DIR, STAGING_RETENTION_MS, UPLOAD_TMP_PREFIX, pruneStaged } from './machine/save.ts';
 
 /** An agent with the files feature on home, a session of the hub's. */
 interface Files {
@@ -711,8 +711,9 @@ describe('saving', () => {
 
 describe('uploads', () => {
   const left = (base: string) => (existsSync(join(base, STAGING_DIR)) ? readdirSync(join(base, STAGING_DIR)) : []);
+  const temps = (dir: string) => readdirSync(dir).filter((n) => n.startsWith(UPLOAD_TMP_PREFIX));
 
-  test('an upload takes a free name, or replaces the file in place as a save does', async () => {
+  test('an upload streams directly into the target directory (no staging copy), claims a free name, or replaces', async () => {
     const f = await files();
     const p = join(f.home, 'a.txt');
     let r = ok(await f.send('upload', { path: p }, 'first'));
@@ -722,15 +723,81 @@ describe('uploads', () => {
     expect([read(p), read(r.paths![0])]).toEqual(['first', 'second']);
     write(join(f.home, '.env'), 'x');
     expect(ok(await f.send('upload', { path: join(f.home, '.env') }, 'y')).paths).toEqual([join(f.home, '.env-1')]);
+
+    // Single-link replace swaps atomically in the target directory while preserving file mode.
+    const single = join(f.home, 'single.txt');
+    write(single, 'old-single');
+    chmodSync(single, 0o640);
+    r = ok(await f.send('upload', { path: single, replace: true }, 'new-single'));
+    expect([r.paths, read(single), statSync(single).mode & 0o777]).toEqual([[realpathSync(single)], 'new-single', 0o640]);
+
+    // Hard-linked replace rewrites in place so inode and hard links stay intact.
     const other = join(f.home, 'other.txt');
     linkSync(p, other);
     const ino = inode(p);
     r = ok(await f.send('upload', { path: p, replace: true }, 'replaced'));
     expect([r.paths, read(p), read(other), inode(p)]).toEqual([[realpathSync(p)], 'replaced', 'replaced', ino]);
+
+    // Replacing a directory fails with bad_params.
     mkdirSync(join(f.home, 'dir'));
     expect((await f.send('upload', { path: join(f.home, 'dir'), replace: true }, 'x')).code).toBe('bad_params');
-    expect(left(f.base)).toEqual([]);
-    expect((statSync(join(f.base, STAGING_DIR)).mode & 0o777).toString(8)).toBe('700');
+
+    // Direct same-filesystem uploads never needed ~/.veldr/staging and left no temp dotfiles.
+    expect(existsSync(join(f.base, STAGING_DIR))).toBe(false);
+    expect(temps(f.home)).toEqual([]);
+  });
+
+  test('new uploads respect umask, read-only files refuse replace, and read-only dirs fall back to 0700 staging', async () => {
+    const f = await files();
+    const oldMask = process.umask(0o027);
+    try {
+      ok(await f.send('upload', { path: join(f.home, 'umask.txt') }, 'hello'));
+    } finally {
+      process.umask(oldMask);
+    }
+    expect(statSync(join(f.home, 'umask.txt')).mode & 0o777).toBe(0o640);
+
+    if (process.geteuid?.() === 0) return;
+
+    // A read-only file cannot be overwritten via replace: true (even in a writable directory).
+    const roFile = join(f.home, 'ro.txt');
+    write(roFile, 'keep');
+    chmodSync(roFile, 0o444);
+    expect((await f.send('upload', { path: roFile, replace: true }, 'overwrite')).code).toBe('denied');
+    expect(read(roFile)).toBe('keep');
+    expect(temps(f.home)).toEqual([]);
+
+    // Replacing a writable file inside a read-only directory falls back to 0700 staging.
+    const roDir = join(f.home, 'rodir');
+    mkdirSync(roDir);
+    const inside = join(roDir, 'edit.txt');
+    write(inside, 'before');
+    chmodSync(roDir, 0o555);
+    try {
+      ok(await f.send('upload', { path: inside, replace: true }, 'after'));
+      expect(read(inside)).toBe('after');
+      expect((statSync(join(f.base, STAGING_DIR)).mode & 0o777).toString(8)).toBe('700');
+      expect(left(f.base)).toEqual([]);
+    } finally {
+      chmodSync(roDir, 0o755);
+    }
+  });
+
+  test('EXDEV falls back to copy without leaving temp files, and maxUpload enforces too_large cleanly', async () => {
+    const exdev = (from: string) => {
+      throw Object.assign(new Error(`EXDEV: rename '${from}'`), { code: 'EXDEV' });
+    };
+    const f = await files({ rename: exdev, maxUpload: 32 });
+    const p = join(f.home, 'cross.txt');
+    const r = ok(await f.send('upload', { path: p }, 'exact-32-bytes-payload-123456789'));
+    expect([r.paths, read(p)]).toEqual([[p], 'exact-32-bytes-payload-123456789']);
+    expect(temps(f.home)).toEqual([]);
+
+    // Over maxUpload rejects with too_large and cleans up its temp file.
+    const over = await f.send('upload', { path: join(f.home, 'too-big.txt') }, 'x'.repeat(33));
+    expect(over.code).toBe('too_large');
+    expect(existsSync(join(f.home, 'too-big.txt'))).toBe(false);
+    expect(temps(f.home)).toEqual([]);
   });
 
   test('an upload cut short leaves nothing, the file there as it was', async () => {
@@ -739,7 +806,7 @@ describe('uploads', () => {
     write(p, 'old');
     for (const replace of [false, true]) {
       await f.send('upload', { path: p, replace }, 'x'.repeat(1000), true);
-      await until(() => left(f.base).length === 0, 'the staged file to go');
+      await until(() => temps(f.home).length === 0 && left(f.base).length === 0, 'the upload temp file to go');
       expect(read(p)).toBe('old');
       expect(existsSync(join(f.home, 'big-1.bin'))).toBe(false);
     }
@@ -747,7 +814,7 @@ describe('uploads', () => {
     expect(ok(await f.send('upload', { path: p }, 'new')).paths).toEqual([join(f.home, 'big-1.bin')]);
   });
 
-  test('a session that ends during an upload is served until the upload removed what it staged', async () => {
+  test('a session that ends during an upload is served until the upload removed its 0600 temp file', async () => {
     const t = tempHome();
     const dirs = dirsOf(join(t.home, '.agent-base'));
     makeDirs(dirs);
@@ -758,15 +825,81 @@ describe('uploads', () => {
       const s = new Session(b, () => b.destroy());
       const { conn } = await open(machineOf(s), filesProtocol, 'upload', { path: join(t.home, 'big.bin') } as never);
       await new ChunkWriter(conn.stream).write(Buffer.from('x'.repeat(1000)));
-      await until(() => left(dirs.base).length === 1, 'the upload to stage its file');
+      await until(() => temps(t.home).length === 1, 'the upload to create its temp file');
+      expect((statSync(join(t.home, temps(t.home)[0]!)).mode & 0o777).toString(8)).toBe('600');
+      expect(existsSync(join(dirs.base, STAGING_DIR))).toBe(false);
       s.close();
       await served;
-      expect(left(dirs.base)).toEqual([]);
+      expect(temps(t.home)).toEqual([]);
       expect(existsSync(join(t.home, 'big.bin'))).toBe(false);
     } finally {
       await agent.close();
       t.remove();
     }
+  });
+
+  test('symlink swapped in for target file or parent dir during replace upload is refused without escape', async () => {
+    const f = await files();
+    const shared = join(f.home, 'shared');
+    const other = join(f.home, 'other');
+    mkdirSync(shared);
+    mkdirSync(other);
+    const secret = join(other, 'target.txt');
+    write(secret, 'secret');
+    const targetPath = join(shared, 'target.txt');
+    write(targetPath, 'original');
+
+    const { uploadFile } = await import('./machine/save.ts');
+    const { ChunkReader } = await import('#shared/proto/agentproto/index.ts');
+    const { Reader } = await import('#shared/lib/streamio.ts');
+    const makeChunks = (data: string, onRead: () => void) => {
+      const [a, b] = duplexPair();
+      const cw = new ChunkWriter(a);
+      void (async () => {
+        await cw.write(Buffer.from(data));
+        onRead();
+        await cw.finish();
+        a.end();
+      })();
+      return new ChunkReader(new Reader(b));
+    };
+
+    // 1. Target file replaced with a symlink mid-upload: refused with conflict, secret untouched.
+    const err1 = await uploadFile({
+      base: f.base,
+      path: targetPath,
+      chunks: makeChunks('attacker', () => {
+        rmSync(targetPath);
+        symlinkSync(secret, targetPath);
+      }),
+      limit: 1024,
+      replace: true,
+    }).then(
+      () => 'ok',
+      (e) => (e instanceof Fail ? e.code : String(e)),
+    );
+    expect(err1).toBe('conflict');
+    expect(read(secret)).toBe('secret');
+    expect(temps(shared)).toEqual([]);
+
+    // 2. Parent directory replaced with a symlink mid-upload: refused with conflict, secret untouched.
+    rmSync(targetPath);
+    write(targetPath, 'original');
+    const err2 = await uploadFile({
+      base: f.base,
+      path: targetPath,
+      chunks: makeChunks('attacker', () => {
+        renameSync(shared, `${shared}.old`);
+        symlinkSync(other, shared);
+      }),
+      limit: 1024,
+      replace: true,
+    }).then(
+      () => 'ok',
+      (e) => (e instanceof Fail ? e.code : String(e)),
+    );
+    expect(err2).toBe('conflict');
+    expect(read(secret)).toBe('secret');
   });
 
   test("old files of broken-off uploads go; recent ones and other directories' files stay", async () => {

@@ -32,10 +32,12 @@ import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
 import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
 import {
+  AUX_CHUNK,
   DEFAULT_MAX_SESSIONS,
   FORWARD_CAPABILITY,
   HublinkCloseReason,
   HublinkServer,
+  MAX_BODY_CHUNK,
   callSocketOwner,
   clientSocketPathForBase,
   openHublinkChannel,
@@ -1169,5 +1171,128 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     }
     expect(sess.mux.stats().openStreams).toBe(0);
     expect(rig.server.openStreamCount).toBe(0);
+  });
+
+  test('sendHublinkRequest slices large string and Uint8Array bodies into <= 64 KiB AUX_CHUNK frames', async () => {
+    const chunkSizes: number[] = [];
+    const rig = makeTestRig({
+      // Deliberately set per-stream recv cap below the 5 MiB request body so an
+      // unchunked body would immediately fail with OVERFLOW.
+      serverOpts: { maxStreamRecvBytes: 1 * 1024 * 1024 },
+      beforeRoutes: (hub) => {
+        hub.http.app.post('/api/test-echo-size', async (c) => {
+          const buf = new Uint8Array(await c.req.arrayBuffer());
+          return c.json({ len: buf.byteLength, first: buf[0], last: buf[buf.byteLength - 1] });
+        });
+      },
+    });
+    const kp = generateX25519KeyPair();
+    rig.devices.register({ pubkey: kp.publicKey, name: 'Big Body Mac', user: 'owner', deviceClass: 'desktop' });
+
+    const [c, s] = memoryTransportPair();
+    const acc = rig.server.acceptTransport(s, { relayed: true });
+    const sess = await openClientSession(c, {
+      hello: clientHello(),
+      staticKeyPair: kp,
+      serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
+    });
+    await acc;
+    cleanups.push(() => sess.close());
+
+    // Spy on openStream to inspect every AUX_CHUNK payload size passed to trySend.
+    const origOpen = sess.openStream.bind(sess);
+    const spySess: HublinkSession = {
+      ...sess,
+      openStream(opts) {
+        const st = origOpen(opts);
+        const origTrySend = st.trySend.bind(st);
+        st.trySend = (msg, sendOpts) => {
+          if (sendOpts?.aux === AUX_CHUNK) chunkSizes.push(msg.byteLength);
+          return origTrySend(msg, sendOpts);
+        };
+        return st;
+      },
+    };
+
+    const host = `${rig.identity.hubId}.hub.veldr.localhost`;
+    // 1. 5 MiB Uint8Array body
+    const binLen = 5 * 1024 * 1024;
+    const bin = new Uint8Array(binLen);
+    bin[0] = 0x5a;
+    bin[binLen - 1] = 0xa5;
+    const resBin = await sendHublinkRequest(spySess, {
+      method: 'POST',
+      url: `https://${host}/api/test-echo-size`,
+      headers: { Host: host },
+      body: bin,
+    });
+    expect(resBin.status).toBe(200);
+    expect(await resBin.json()).toEqual({ len: binLen, first: 0x5a, last: 0xa5 });
+    expect(chunkSizes.length).toBeGreaterThan(70);
+    expect(chunkSizes.every((n) => n > 0 && n <= 64 * 1024 && n <= MAX_BODY_CHUNK)).toBe(true);
+
+    // 2. 5 MiB string body
+    chunkSizes.length = 0;
+    const str = 'A' + 'x'.repeat(binLen - 2) + 'Z';
+    const resStr = await sendHublinkRequest(spySess, {
+      method: 'POST',
+      url: `https://${host}/api/test-echo-size`,
+      headers: { Host: host },
+      body: str,
+    });
+    expect(resStr.status).toBe(200);
+    expect(await resStr.json()).toEqual({ len: binLen, first: 0x41, last: 0x5a });
+    expect(chunkSizes.length).toBeGreaterThan(70);
+    expect(chunkSizes.every((n) => n > 0 && n <= 64 * 1024 && n <= MAX_BODY_CHUNK)).toBe(true);
+  });
+
+  test('channel over default HublinkServer accepts >4 MiB messages (e.g. 7 MiB chat/image WS frame) without OVERFLOW', async () => {
+    const rig = makeTestRig({
+      beforeRoutes: (hub) => {
+        hub.http.app.get('/api/test-big-ws', (c) => {
+          const upgrade = c.env.upgrade;
+          if (!upgrade) return c.text('no upgrade', 400);
+          return upgrade((ch) => ({
+            message(data) {
+              ch.send(String(typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength));
+            },
+          }));
+        });
+      },
+    });
+    const kp = generateX25519KeyPair();
+    rig.devices.register({ pubkey: kp.publicKey, name: 'Chat Mac', user: 'owner', deviceClass: 'desktop' });
+
+    const [c, s] = memoryTransportPair();
+    const acc = rig.server.acceptTransport(s, { relayed: true });
+    const sess = await openClientSession(c, {
+      hello: clientHello(),
+      staticKeyPair: kp,
+      serverStaticPubKey: rig.identity.staticKeyPair.publicKey,
+    });
+    await acc;
+    cleanups.push(() => sess.close());
+
+    const host = `${rig.identity.hubId}.hub.veldr.localhost`;
+    const bigText = 'm'.repeat(7 * 1024 * 1024);
+    const echoedLen = await new Promise<string>((resolve, reject) => {
+      const ch = openHublinkChannel(
+        sess,
+        { url: `https://${host}/api/test-big-ws`, headers: [['Host', host]] },
+        {
+          open() {
+            ch.send(bigText);
+          },
+          message(data) {
+            resolve(String(data));
+            ch.close();
+          },
+          close(code, reason) {
+            reject(new Error(`channel closed early (${code}): ${reason}`));
+          },
+        },
+      );
+    });
+    expect(echoedLen).toBe(String(bigText.length));
   });
 });

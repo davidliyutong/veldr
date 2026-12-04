@@ -31,7 +31,12 @@ import type { Logger } from '#shared/lib/log.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
-import type { MuxStream } from '#shared/proto/hublink/mux.ts';
+import {
+  DEFAULT_MAX_SESSION_REASSEMBLY_BYTES as MUX_DEFAULT_MAX_SESSION_REASSEMBLY_BYTES,
+  DEFAULT_MAX_SESSION_RECV_BYTES as MUX_DEFAULT_MAX_SESSION_RECV_BYTES,
+  DEFAULT_MAX_STREAM_RECV_BYTES as MUX_DEFAULT_MAX_STREAM_RECV_BYTES,
+  type MuxStream,
+} from '#shared/proto/hublink/mux.ts';
 import {
   PAIRING_CODE_CAPABILITY,
   PairingErrorCode,
@@ -82,7 +87,9 @@ export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_MAX_CONCURRENT_REQUESTS = 64;
 export const DEFAULT_MAX_CONCURRENT_CHANNELS = 32;
 export const DEFAULT_MAX_CONCURRENT_FORWARDS = 128;
-export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MAX_STREAM_RECV_BYTES = MUX_DEFAULT_MAX_STREAM_RECV_BYTES;
+export const DEFAULT_MAX_SESSION_RECV_BYTES = MUX_DEFAULT_MAX_SESSION_RECV_BYTES;
+export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = MUX_DEFAULT_MAX_SESSION_REASSEMBLY_BYTES;
 export const DEFAULT_PAIRING_IDLE_MS = 30_000;
 /** Most Noise IK handshakes at once from one network address (a WSS peer's
  * IP): one peer cannot take the network's handshake budget. */
@@ -182,7 +189,11 @@ export interface HublinkServerOptions {
   readonly maxConcurrentChannels?: number;
   /** Maximum concurrent forward streams per session. Default: 128. */
   readonly maxConcurrentForwards?: number;
-  /** Maximum reassembly bytes per session. Default: 16 MiB. */
+  /** Maximum per-stream receive buffer + reassembly bytes. Default: 16 MiB. */
+  readonly maxStreamRecvBytes?: number;
+  /** Maximum session-wide receive buffer + reassembly bytes. Default: 64 MiB. */
+  readonly maxSessionRecvBytes?: number;
+  /** Maximum reassembly bytes per session. Default: 32 MiB. */
   readonly maxSessionReassemblyBytes?: number;
   /** Noise handshake timeout in ms. Default: 15000. */
   readonly handshakeTimeoutMs?: number;
@@ -289,6 +300,8 @@ export class HublinkServer {
   private readonly maxConcurrentRequests: number;
   private readonly maxConcurrentChannels: number;
   private readonly maxConcurrentForwards: number;
+  private readonly maxStreamRecvBytes: number;
+  private readonly maxSessionRecvBytes: number;
   private readonly maxSessionReassemblyBytes: number;
   private readonly pairingIdleMs: number;
   private readonly sessions = new Set<ActiveSession>();
@@ -310,6 +323,8 @@ export class HublinkServer {
     this.maxConcurrentRequests = opts.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS;
     this.maxConcurrentChannels = opts.maxConcurrentChannels ?? DEFAULT_MAX_CONCURRENT_CHANNELS;
     this.maxConcurrentForwards = opts.maxConcurrentForwards ?? DEFAULT_MAX_CONCURRENT_FORWARDS;
+    this.maxStreamRecvBytes = opts.maxStreamRecvBytes ?? DEFAULT_MAX_STREAM_RECV_BYTES;
+    this.maxSessionRecvBytes = opts.maxSessionRecvBytes ?? DEFAULT_MAX_SESSION_RECV_BYTES;
     this.maxSessionReassemblyBytes = opts.maxSessionReassemblyBytes ?? DEFAULT_MAX_SESSION_REASSEMBLY_BYTES;
     this.pairingIdleMs = opts.pairingIdleMs ?? DEFAULT_PAIRING_IDLE_MS;
 
@@ -521,6 +536,8 @@ export class HublinkServer {
         lookupDevice,
         handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
         mux: {
+          maxStreamRecvBytes: this.maxStreamRecvBytes,
+          maxSessionRecvBytes: this.maxSessionRecvBytes,
           maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
           maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
           onStream: (stream) => {

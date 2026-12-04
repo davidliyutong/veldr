@@ -17,7 +17,13 @@ import {
   lanesForKind,
 } from './frame';
 import { createMemoryTransportPair } from './memory';
-import { Multiplexer, type MuxStream } from './mux';
+import {
+  DEFAULT_MAX_SESSION_REASSEMBLY_BYTES,
+  DEFAULT_MAX_SESSION_RECV_BYTES,
+  DEFAULT_MAX_STREAM_RECV_BYTES,
+  Multiplexer,
+  type MuxStream,
+} from './mux';
 
 const seqBytes = (len: number, seed = 1) => Uint8Array.from({ length: len }, (_, i) => (i * 13 + seed) & 0xff);
 
@@ -479,5 +485,80 @@ describe('L1 Multiplexer', () => {
     await new Promise((r) => setTimeout(r, 15));
     expect(clientClosed).toContain('maintenance');
     expect(serverClosed).toContain('maintenance');
+  });
+
+  test('default stream/session caps allow >4 MiB fragmented messages (e.g. 7 MiB chat/image payloads) without OVERFLOW', async () => {
+    expect(DEFAULT_MAX_STREAM_RECV_BYTES).toBe(16 * 1024 * 1024);
+    expect(DEFAULT_MAX_SESSION_REASSEMBLY_BYTES).toBe(32 * 1024 * 1024);
+    expect(DEFAULT_MAX_SESSION_RECV_BYTES).toBe(64 * 1024 * 1024);
+
+    const { client, server } = createMemoryTransportPair();
+    const sMux = new Multiplexer(server, {
+      role: 'responder',
+      onStream(st) {
+        st.onMessage((m) => {
+          void st.send(Buffer.from(String(m.byteLength)), { fin: true });
+        });
+      },
+    });
+    const cMux = new Multiplexer(client, { role: 'initiator' });
+
+    const st = cMux.openStream({ kind: 'channel' });
+    const reply = new Promise<string>((resolve, reject) => {
+      st.onMessage((m) => resolve(Buffer.from(m).toString('utf8')));
+      st.onCancel((code, reason) => reject(new Error(`unexpected cancel (${code}): ${reason}`)));
+    });
+
+    const payload = seqBytes(7 * 1024 * 1024, 3);
+    await st.send(payload, { fin: true });
+    expect(await reply).toBe(String(payload.byteLength));
+    expect(sMux.stats().sessionReassemblyBytes).toBe(0);
+    expect(sMux.stats().sessionRecvBytes).toBe(0);
+
+    cMux.close();
+    sMux.close();
+  });
+
+  test('fragmented message exceeding maxStreamRecvBytes cancels with OVERFLOW instead of deadlocking at cap', async () => {
+    const { client, server } = createMemoryTransportPair();
+    const got: number[] = [];
+    const sMux = new Multiplexer(server, {
+      role: 'responder',
+      maxFrameBytes: 512,
+      initialStreamWindow: 1000,
+      maxStreamRecvBytes: 4000,
+      maxSessionReassemblyBytes: 8000,
+      maxSessionRecvBytes: 16_000,
+      maxMessageBytes: 100_000,
+      onStream(st) {
+        st.onMessage((m) => {
+          got.push(m.byteLength);
+          void st.send(Buffer.from('ok'), { fin: true });
+        });
+      },
+    });
+    const cMux = new Multiplexer(client, { role: 'initiator', maxFrameBytes: 512, initialStreamWindow: 1000 });
+
+    // Exact cap (4000 bytes) succeeds cleanly.
+    const exact = cMux.openStream({ kind: 'channel' });
+    const exactReply = new Promise<string>((resolve, reject) => {
+      exact.onMessage((m) => resolve(Buffer.from(m).toString('utf8')));
+      exact.onCancel((code, reason) => reject(new Error(`cancel (${code}): ${reason}`)));
+    });
+    await exact.send(seqBytes(4000), { fin: true });
+    expect(await exactReply).toBe('ok');
+    expect(got).toEqual([4000]);
+
+    // cap + 1 and cap + 2000 both fail promptly with OVERFLOW instead of stalling.
+    for (const size of [4001, 6000]) {
+      const over = cMux.openStream({ kind: 'channel' });
+      const cancelled = new Promise<number>((resolve) => over.onCancel((code) => resolve(code)));
+      void over.send(seqBytes(size), { fin: true }).catch(() => {});
+      expect(await cancelled).toBe(CancelCode.OVERFLOW);
+    }
+    expect(sMux.stats().sessionReassemblyBytes).toBe(0);
+
+    cMux.close();
+    sMux.close();
   });
 });

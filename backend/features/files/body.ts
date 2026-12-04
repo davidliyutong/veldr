@@ -3,6 +3,7 @@
 // file's bytes, an archive's chunks), read as fast as the client takes it,
 // and a request's body sent to the agent as chunks.
 import { ChunkReader, ChunkWriter, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Fail } from '#kernel/fail.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 
 /** How a body ended: all of it went out, the client went away, or it was
@@ -111,36 +112,50 @@ export function agentBody(conn: AgentStream, src: { length: number } | 'chunked'
 }
 
 /** Sends a body to the agent on conn as ChunkWriter chunks: bytes, or a
- * request's body as it arrives, at most limit bytes of it (what follows is
- * not read). Then the end marker, and returns the line the agent answers
- * with; conn is closed. A body that breaks off (the client went away) is
- * not ended with the marker, so the agent keeps nothing of it: the error is
+ * request's body as it arrives, rejecting with 413 too_large (and tearing down
+ * the stream without an end marker so the agent keeps nothing) if it exceeds
+ * limit bytes. Then writes the end marker and returns the line the agent
+ * answers with; conn is closed. A body that breaks off (the client went away)
+ * is not ended with the marker, so the agent keeps nothing of it: the error is
  * thrown. */
 export async function sendChunks(conn: AgentStream, req: Request | Uint8Array, limit: number): Promise<Reply> {
   const cw = new ChunkWriter(conn.stream);
   const put = (b: Uint8Array) => cw.write(b);
+  let finished = false;
   try {
-    if (req instanceof Uint8Array) await put(req.subarray(0, limit));
-    else if (req.body) {
-      const declared = req.headers.has('Content-Length') ? Number(req.headers.get('Content-Length')) : -1;
+    if (req instanceof Uint8Array) {
+      if (req.byteLength > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
+      if (req.byteLength > 0) await put(req);
+    } else if (req.body) {
+      const cl = req.headers.get('Content-Length');
+      const declared = cl !== null && /^\d+$/.test(cl) ? Number(cl) : -1;
+      if (declared > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
       const r = req.body.getReader();
       let n = 0;
-      for (;;) {
-        const { done, value } = await r.read();
-        if (done) break;
-        const take = Math.min(value.length, limit - n);
-        if (take > 0) await put(value.subarray(0, take));
-        n += take;
-        if (n >= limit) {
-          void r.cancel().catch(() => {});
-          break;
+      try {
+        for (;;) {
+          const { done, value } = await r.read();
+          if (done) break;
+          if (value.byteLength === 0) continue;
+          if (n + value.byteLength > limit) {
+            void r.cancel().catch(() => {});
+            throw new Fail('too_large', 413, `more than ${limit} bytes`);
+          }
+          await put(value);
+          n += value.byteLength;
         }
+      } finally {
+        r.releaseLock();
       }
       // A host that ends the body of a request whose client went away.
-      if (req.signal.aborted || (declared >= 0 && n < Math.min(declared, limit))) throw new Error('unexpected EOF');
+      if (req.signal.aborted || (declared >= 0 && n < declared)) throw new Error('unexpected EOF');
     }
     await cw.finish();
+    finished = true;
     return await readLine<Reply>(conn.reader);
+  } catch (e) {
+    if (!finished) conn.stream.destroy();
+    throw e;
   } finally {
     conn.reader.release();
     closeStream(conn.stream);

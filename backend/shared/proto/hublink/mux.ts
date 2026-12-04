@@ -32,9 +32,9 @@ import {
 import { LANE_CLASSES, isSinglePipe, type LaneClass, type Transport } from './transport';
 
 export const DEFAULT_INITIAL_STREAM_WINDOW = 1 * 1024 * 1024; // 1 MiB
-export const DEFAULT_MAX_STREAM_RECV_BYTES = 4 * 1024 * 1024; // 4 MiB
-export const DEFAULT_MAX_SESSION_RECV_BYTES = 32 * 1024 * 1024; // 32 MiB
-export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const DEFAULT_MAX_STREAM_RECV_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const DEFAULT_MAX_SESSION_RECV_BYTES = 64 * 1024 * 1024; // 64 MiB
+export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const DEFAULT_MAX_PRE_OPEN_CANCELS = 1024;
 export const DEFAULT_MAX_CONCURRENT_STREAMS = 1024;
 export const DEFAULT_MAX_OUT_OF_ORDER_IDS = 65536;
@@ -52,11 +52,11 @@ export interface MuxOptions {
   readonly maxMessageBytes?: number;
   /** Initial per-stream receive flow credit window in bytes (default 1 MiB). */
   readonly initialStreamWindow?: number;
-  /** Maximum per-stream receive buffer + reassembly bytes before overflow (default 4 MiB). */
+  /** Maximum per-stream receive buffer + reassembly bytes before overflow (default 16 MiB). */
   readonly maxStreamRecvBytes?: number;
-  /** Maximum session-wide receive buffer + reassembly bytes before overflow (default 32 MiB). */
+  /** Maximum session-wide receive buffer + reassembly bytes before overflow (default 64 MiB). */
   readonly maxSessionRecvBytes?: number;
-  /** Maximum session-wide partial reassembly bytes across all streams (default 16 MiB). */
+  /** Maximum session-wide partial reassembly bytes across all streams (default 32 MiB). */
   readonly maxSessionReassemblyBytes?: number;
   /** Bounded cap on pre-open cancel table (default 1024). */
   readonly maxPreOpenCancels?: number;
@@ -417,12 +417,18 @@ class MuxStreamImpl implements MuxStream {
         this.mux._addReassemblyBytes(len);
       }
       // If consumer is active & not backpressured, extend credit for a single
-      // message larger than initialStreamWindow (up to stream/reassembly cap)
-      // so legitimate large fragmented messages do not deadlock.
+      // message larger than initialStreamWindow (up to cap + 1) so legitimate
+      // large fragmented messages do not deadlock and messages exceeding the
+      // stream/reassembly cap trip OVERFLOW instead of stalling at exact cap.
       if (!this.paused && this.messageHandler && this.recvQueue.length === 0) {
-        const cap = Math.min(this.mux.maxStreamRecvBytes, this.mux.maxSessionReassemblyBytes, this.mux.maxMessageBytes);
-        if (this.reassemblyBytes < cap) {
-          const desired = this.consumedBytes + BigInt(Math.min(this.reassemblyBytes + this.mux.initialStreamWindow, cap));
+        const cap = Math.min(
+          this.mux.maxStreamRecvBytes,
+          this.mux.maxSessionReassemblyBytes,
+          this.mux.maxSessionRecvBytes,
+          this.mux.maxMessageBytes,
+        );
+        if (this.reassemblyBytes <= cap) {
+          const desired = this.consumedBytes + BigInt(Math.min(this.reassemblyBytes + this.mux.initialStreamWindow, cap + 1));
           this.maybeSendCredit(desired);
         }
       }
@@ -430,16 +436,19 @@ class MuxStreamImpl implements MuxStream {
     }
 
     // Final fragment (or single-frame message).
-    // Check stream cap even when consumer is active (single message > maxStreamRecvBytes?
-    // Wait: a single message <= maxMessageBytes delivered directly to an active unpaused consumer
-    // is still bounded by maxStreamRecvBytes if buffered; if queued or oversized reassembly, overflow).
+    // Multi-frame reassembled messages are bounded by the stream/reassembly caps
+    // even when delivered directly to an active unpaused consumer; any buffered
+    // message is also bounded by maxStreamRecvBytes and maxSessionRecvBytes.
     const willBuffer = this.paused || !this.messageHandler || this.recvQueue.length > 0;
-    if (willBuffer) {
-      const addedRecv = len; // reassemblyBytes is already counted in session totals
-      if (this.recvBuffered + nextMsgBytes > this.mux.maxStreamRecvBytes || this.mux._wouldOverflowSessionRecv(addedRecv)) {
-        this.mux._cancelStream(this, CancelCode.OVERFLOW, 'receive buffer overflow', true);
-        return;
-      }
+    if (
+      (this.reassemblyChunks.length > 0 &&
+        (nextMsgBytes > this.mux.maxStreamRecvBytes ||
+          nextMsgBytes > this.mux.maxSessionReassemblyBytes ||
+          this.mux._wouldOverflowSessionRecv(len))) ||
+      (willBuffer && (this.recvBuffered + nextMsgBytes > this.mux.maxStreamRecvBytes || this.mux._wouldOverflowSessionRecv(len)))
+    ) {
+      this.mux._cancelStream(this, CancelCode.OVERFLOW, 'receive buffer overflow', true);
+      return;
     }
 
     const aux = this.reassemblyChunks.length > 0 ? this.reassemblyAux : frame.aux;

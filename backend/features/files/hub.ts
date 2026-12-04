@@ -128,6 +128,8 @@ export interface FileTransfersOptions {
   now?: () => Date;
   /** The downloads pages follow (a new one by default). */
   downloads?: Downloads;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
+  maxUpload?: number;
 }
 
 export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
@@ -138,6 +140,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
     setup(ctx) {
       const downloads = o.downloads ?? new Downloads();
       const now = o.now ?? (() => new Date());
+      const maxUpload = o.maxUpload ?? MAX_UPLOAD;
 
       // The downloads a page follows; also a viewer's, who may download.
       ctx.pages.onOpen((p) => () => downloads.forget(p));
@@ -247,15 +250,21 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path: target.path });
           throw forbidden();
         }
-        ctx.audit.log(c.var.who, 'file.upload', { machine: m.id, path: target.path, size: contentLength(c.req.raw) });
+        const size = contentLength(c.req.raw);
+        ctx.audit.log(c.var.who, 'file.upload', { machine: m.id, path: target.path, size });
+        if (size > maxUpload) throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
         let rep: Reply;
         try {
           const { conn } = await m.open({ op: Op.FsWrite, ...target }, { signal: c.req.raw.signal });
-          rep = await sendChunks(conn, c.req.raw, MAX_UPLOAD);
+          rep = await sendChunks(conn, c.req.raw, maxUpload);
         } catch (e) {
+          if (e instanceof Fail) throw e;
           throw new Fail('transport', 502, (e as Error).message);
         }
-        if (!rep.ok) throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
+        if (!rep.ok) {
+          if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
+          throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
+        }
         noStore(c);
         return c.json(rep.stat ?? null);
       });
@@ -428,9 +437,13 @@ async function send(
   try {
     rep = await sendChunks(conn, body, limit);
   } catch (e) {
+    if (e instanceof Fail) throw e;
     throw new Fail('transport', 502, (e as Error).message);
   }
-  if (!rep.ok) throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
+  if (!rep.ok) {
+    if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
+    throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
+  }
   const r = result.safeParse(rep.plugin ?? {});
   if (!r.success) throw new Fail('invalid_result', 502, `files.${action}: ${r.error.message}`);
   return r.data;
@@ -439,6 +452,8 @@ async function send(
 export interface FilesOptions {
   /** The platform of the hub's host, whose file manager Reveal opens. */
   platform?: string;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
+  maxUpload?: number;
 }
 
 export const filesFeature = (o: FilesOptions = {}) =>
@@ -448,6 +463,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
     setup(ctx) {
       const api = ctx.machineApi;
       const platform = o.platform ?? process.platform;
+      const maxUpload = o.maxUpload ?? MAX_UPLOAD;
 
       // The paths pages follow (watch.ts): what the machines' nodes tell of
       // them goes to the pages that follow each, checked as a stat of them
@@ -681,9 +697,8 @@ export const filesFeature = (o: FilesOptions = {}) =>
           paths: [p.path],
           settingsPath: ctx.settings.path,
         });
-        if (size > MAX_UPLOAD) throw new Fail('too_large', 413, 'more than 4 GiB');
-        // One byte over the limit reaches the agent, which refuses it.
-        const r = await send(c.var.machine, 'upload', p, c.req.raw, MAX_UPLOAD + 1, c.req.raw.signal);
+        if (size > maxUpload) throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
+        const r = await send(c.var.machine, 'upload', p, c.req.raw, maxUpload, c.req.raw.signal);
         noStore(c);
         return c.json(r);
       });

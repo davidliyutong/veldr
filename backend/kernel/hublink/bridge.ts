@@ -10,7 +10,7 @@
 //       aux = 1 (TEXT):  UTF-8 text WebSocket message
 //       aux = 2 (BYTES): raw Uint8Array WebSocket message
 //       aux = 3 (CHUNK): raw Uint8Array HTTP body chunk (`{ t: 'chunk', data }`)
-import { CancelCode, type StreamKind } from '#shared/proto/hublink/frame.ts';
+import { CancelCode, MAX_FRAME_PAYLOAD, type StreamKind } from '#shared/proto/hublink/frame.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
 import type { HublinkSession } from '#shared/proto/hublink/session.ts';
 import type { Channel, ChannelHandlers, ChannelOpen } from '../channel.ts';
@@ -21,6 +21,8 @@ export const ABNORMAL = 1006;
 export const INTERNAL = 1011;
 export const TOO_BIG = 1009;
 export const MAX_MESSAGE = 64 << 20;
+/** Maximum bytes per HTTP body `AUX_CHUNK` frame (<= 64 KiB, fitting in one L1 DATA frame). */
+export const MAX_BODY_CHUNK = MAX_FRAME_PAYLOAD;
 const CLOSE_WAIT_MS = 5000;
 
 export const AUX_JSON = 0;
@@ -348,15 +350,36 @@ async function pump(body: ReadableStream<Uint8Array>, credit: Credit, send: (chu
       const { done, value } = await reader.read();
       if (done) return true;
       if (value.byteLength === 0) continue;
-      if (!(await credit.take())) {
-        void reader.cancel().catch(() => {});
-        return false;
+      for (let off = 0; off < value.byteLength; off += MAX_BODY_CHUNK) {
+        if (!(await credit.take())) {
+          void reader.cancel().catch(() => {});
+          return false;
+        }
+        const end = Math.min(off + MAX_BODY_CHUNK, value.byteLength);
+        const slice = off === 0 && end === value.byteLength ? value : value.subarray(off, end);
+        send(compact(slice));
       }
-      send(compact(value));
     }
   } finally {
     reader.releaseLock();
   }
+}
+
+/** Pull-based stream over a fixed byte buffer yielding <= MAX_BODY_CHUNK slices on demand. */
+function bytesStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  let off = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(c) {
+      if (off >= bytes.byteLength) {
+        c.close();
+        return;
+      }
+      const end = Math.min(off + MAX_BODY_CHUNK, bytes.byteLength);
+      c.enqueue(bytes.subarray(off, end));
+      off = end;
+      if (off >= bytes.byteLength) c.close();
+    },
+  });
 }
 
 /** Validates a parsed RequestHead from a remote hublink OPEN envelope. */
@@ -663,21 +686,9 @@ export function sendHublinkRequest(
   const headers: [string, string][] = Array.isArray(req.headers) ? req.headers : Object.entries(req.headers ?? {});
   let bodyStream: ReadableStream<Uint8Array> | null = null;
   if (typeof req.body === 'string') {
-    const bytes = new Uint8Array(Buffer.from(req.body, 'utf8'));
-    bodyStream = new ReadableStream({
-      start(c) {
-        c.enqueue(bytes);
-        c.close();
-      },
-    });
+    bodyStream = bytesStream(new Uint8Array(Buffer.from(req.body, 'utf8')));
   } else if (req.body instanceof Uint8Array) {
-    const bytes = req.body;
-    bodyStream = new ReadableStream({
-      start(c) {
-        c.enqueue(bytes);
-        c.close();
-      },
-    });
+    bodyStream = bytesStream(req.body);
   } else if (req.body) {
     bodyStream = req.body;
   }

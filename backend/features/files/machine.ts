@@ -22,14 +22,14 @@ import { Revealer, revealCommand } from './machine/reveal.ts';
 import {
   STAGING_RETENTION_MS,
   bufferSource,
+  checkUploadReplaceTarget,
   copyInto,
-  createFree,
   precondition,
   pruneStaged,
   receiveText,
   saveErr,
-  staged,
   target,
+  uploadFile,
   writeFile,
   type Fill,
 } from './machine/save.ts';
@@ -66,6 +66,8 @@ export interface FilesOptions {
   dataHome?: string;
   /** How long a broken-off upload's staged file is kept. */
   stagingRetentionMs?: number;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
+  maxUpload?: number;
   /** How many files.find walks run at once, each until the calls it
    * started returned, and how long extras wait for a slot. */
   maxFinding?: number;
@@ -154,6 +156,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
     });
     const rename = o.rename ?? renameNoReplace;
     const fill = o.fill ?? copyInto;
+    const maxUpload = o.maxUpload ?? MAX_UPLOAD;
     const findGate = new FindGate(o.maxFinding ?? 4);
     const findWaitMs = o.findSlotWaitMs ?? 3_000;
     const runFind = o.find ?? findFiles;
@@ -382,19 +385,29 @@ export const filesMachine = (o: FilesOptions = {}) =>
 
         upload: async (p, ctx, s) => {
           // A free name (path, else name-1.ext…), or with replace written
-          // there as a save does (force: through a link its target, in
-          // place). Received in full into the agent's private directory
-          // before anything at path changes, so one cut short leaves
-          // nothing there.
+          // there (through a link its target: atomically swapped in place for
+          // single-link files, or rewritten in place for hard-linked /
+          // read-only-dir files). Streamed directly into a 0600 temp file
+          // beside the target so one cut short leaves nothing behind and large
+          // uploads avoid 2x staging copies.
           const g = guardOf(ctx);
           let abs = g.resolve(p.path);
-          if (p.replace) abs = g.resolve(await target(abs));
+          if (p.replace) {
+            abs = g.resolve(await target(abs));
+            await checkUploadReplaceTarget(abs);
+          }
           await s.reply();
           let e: Entry;
           try {
-            e = await staged(ctx.base, new ChunkReader(s.reader), MAX_UPLOAD, (src) =>
-              p.replace ? writeFile(abs, src, { force: true }, fill) : createFree(abs, src, fill),
-            );
+            e = await uploadFile({
+              base: ctx.base,
+              path: abs,
+              chunks: new ChunkReader(s.reader),
+              limit: maxUpload,
+              replace: p.replace,
+              rename,
+              fill,
+            });
           } catch (err) {
             return answer(s, saveErr(err));
           }
