@@ -5,8 +5,6 @@ import type { HostPorts } from './ports';
  * UI code consults hostCaps() to decide which host-backed controls and surfaces
  * to render. */
 export interface HostCaps {
-  /** True when running inside the Electron desktop shell rather than a browser tab. */
-  readonly desktop: boolean;
   /** Active hub mode ('local' integrated hub vs 'remote' hub). */
   readonly mode: HostMode;
   /** True when this window is a detached secondary tab window. */
@@ -39,7 +37,6 @@ export interface HostCaps {
 /** Computes a capability snapshot from a HostPorts implementation. */
 export function capsOf(ports: HostPorts): HostCaps {
   return {
-    desktop: ports.kind === 'desktop',
     mode: ports.mode,
     detached: ports.window.detached,
     menu: ports.menu.available,

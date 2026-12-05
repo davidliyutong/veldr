@@ -106,7 +106,7 @@ export function Performance() {
           )}
         </tbody>
       </table>
-      <p className="setting-desc">{t(processes ? 'perf.note.desktop' : 'perf.note.browser')}</p>
+      <p className="setting-desc">{t(processes ? 'perf.note.desktop' : 'perf.note.window')}</p>
       <h4 className="settings-group">{t('perf.terminals')}</h4>
       <dl className="perf-facts">
         <dt>{t('perf.terminals.shown')}</dt>

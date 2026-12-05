@@ -35,7 +35,7 @@ export function setLocale(setting: string) {
   if (typeof document !== 'undefined') document.documentElement.lang = locale;
 }
 
-/** Async counterpart matching `i18n/browser.ts` for startup bootstrap. */
+/** Async counterpart matching `i18n/renderer.ts` for startup bootstrap. */
 export async function loadLocale(setting: string): Promise<Locale> {
   setLocale(setting);
   return locale;

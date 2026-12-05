@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // The browser plugin's address rules: where a page of a machine's port is
-// framed from (never the UI's own host name), and what the address field
-// takes: never the hub's own address (the UI is on 127.0.0.1:5173 here).
+// loaded from, and what the address field takes: never the app's own
+// address (the UI is at the desktop app's https://<slug>.localhost here).
 
 import { describe, expect, it } from 'vitest';
+import { APP_SLUG } from '../brand';
 import { isLoopbackName, isOwnAddress, safeWebUrl } from '../lib/webUrl';
-import { canFrame, forwardedSrc, hostPort, loopbackSrc, meantUrl, parseAddress } from '../plugins/browser/api';
+import { forwardedSrc, hostPort, loopbackSrc, meantUrl, parseAddress } from '../plugins/browser/api';
 
 describe('the address rule', () => {
   it('puts a forwarded page on localhost at the forward’s local port, over http', () => {
@@ -81,38 +82,23 @@ describe('the address field', () => {
     }
   });
 
-  it('refuses the hub’s own address, under any name of the loopback and either scheme', () => {
+  it('refuses the app’s own address under any scheme and port, and takes every loopback port', () => {
     for (const s of [
-      '5173',
-      'localhost:5173',
-      '127.0.0.1:5173/api/m/x/hc/stop',
-      'http://127.0.0.1:5173/',
-      'http://localhost:5173/x',
-      'https://localhost:5173/',
-      'http://[::1]:5173',
-      '[::1]:5173',
-      '0.0.0.0:5173',
-      'http://127.0.0.2:5173/',
-      'http://127.1:5173/',
-      'http://2130706433:5173/',
-      'http://app.localhost:5173/',
-      'http://[::ffff:127.0.0.1]:5173/',
-      'HTTP://LOCALHOST:5173',
+      `${APP_SLUG}.localhost`,
+      `https://${APP_SLUG}.localhost/api/m/x/hc/stop`,
+      `http://${APP_SLUG}.localhost:5173/`,
+      `https://${APP_SLUG.toUpperCase()}.LOCALHOST./`,
+      `https://h1.hub.${APP_SLUG}.localhost/`,
+      `https://m1.code.h1.${APP_SLUG}.localhost/`,
     ]) {
       expect(parseAddress(s), s).toEqual({ kind: 'refused', own: true });
-      expect(canFrame(s), s).toBe(false);
     }
-    // Another port is another program's, and another host another computer.
-    expect(parseAddress('5174')).toEqual(page('http://localhost:5174/', true, 5174));
-    expect(parseAddress('localhost:517')).toEqual(page('http://localhost:517/', true, 517));
+    // No hub listens on a loopback port: every one is another program's.
+    expect(parseAddress('5173')).toEqual(page('http://localhost:5173/', true, 5173));
+    expect(parseAddress('http://127.0.0.1:7780/')).toEqual(page('http://localhost:7780/', true, 7780));
+    expect(parseAddress('https://localhost/')).toEqual(page('https://localhost/', true, 443));
     expect(parseAddress('http://example.com:5173/')).toEqual(page('http://example.com:5173/', false, 5173));
     expect(parseAddress('http://192.168.1.5:5173/')).toEqual(page('http://192.168.1.5:5173/', false, 5173));
-  });
-
-  it('frames any valid http(s) address in native desktop browser views', () => {
-    expect(canFrame('http://localhost:3000/')).toBe(true);
-    expect(canFrame('https://example.com/')).toBe(true);
-    expect(canFrame('javascript:1')).toBe(false);
   });
 
   it('names a page by its host', () => {
@@ -120,68 +106,45 @@ describe('the address field', () => {
   });
 });
 
-describe('a machine’s own loopback with the hub’s port number', () => {
-  // The page is http://127.0.0.1:5173 here: the hub's address in these tests.
-  it('is no page of this computer, and is one of a remote machine', () => {
-    for (const input of ['5173', 'localhost:5173', 'http://127.0.0.1:5173/x', '0.0.0.0:5173']) {
-      expect(parseAddress(input).kind, input).toBe('refused');
-      expect(parseAddress(input, true), input).toMatchObject({ kind: 'page', loopback: true, port: 5173 });
-    }
-    expect(canFrame('http://localhost:5173/')).toBe(false);
-    expect(canFrame('http://localhost:5173/', true)).toBe(true);
-  });
+describe('the app’s own address', () => {
+  const app = { origin: `https://${APP_SLUG}.localhost`, hostname: `${APP_SLUG}.localhost`, port: '', protocol: 'https:' };
 
-  it('stays refused under the page’s own origin when the page is not on loopback', () => {
-    const own = { origin: 'https://ide.example.com', hostname: 'ide.example.com', port: '', protocol: 'https:' };
-    expect(isOwnAddress(new URL('https://ide.example.com/api/x'), own)).toBe(true);
-    expect(isOwnAddress(new URL('https://ide.example.com./api/x'), own)).toBe(true);
-    expect(isOwnAddress(new URL('http://localhost:443/'), own)).toBe(false);
-  });
-
-  it('normalizes trailing dots and treats 0.0.0.0 and [::] as own loopback addresses on the hub port', () => {
-    for (const host of ['localhost.', 'LOCALHOST..', 'app.localhost.', 'sub.localhost..']) {
-      expect(isLoopbackName(host), host).toBe(true);
-    }
-    const browserHub = { origin: 'http://127.0.0.1:5173', hostname: '127.0.0.1', port: '5173', protocol: 'http:' };
+  it('is the page’s origin, and the app’s host and the names below it under any scheme and port', () => {
     for (const own of [
-      'http://localhost.:5173/',
-      'https://app.localhost.:5173/api/x',
-      'http://0.0.0.0:5173/',
-      'https://0.0.0.0:5173/api/x',
-      'http://[::]:5173/',
-      'https://[::]:5173/',
-      'http://[::ffff:0:0]:5173/',
+      `https://${APP_SLUG}.localhost/`,
+      `http://${APP_SLUG}.localhost/`,
+      `https://${APP_SLUG}.localhost:8443/api/x`,
+      `https://${APP_SLUG}.localhost./`,
+      `http://${APP_SLUG}.localhost.:8443/api/x`,
+      `https://${APP_SLUG.toUpperCase()}.LOCALHOST../`,
+      `https://h1.hub.${APP_SLUG}.localhost/`,
     ]) {
-      expect(isOwnAddress(new URL(own), browserHub, false), own).toBe(true);
+      expect(isOwnAddress(new URL(own), app), own).toBe(true);
+      expect(isOwnAddress(new URL(own), undefined), own).toBe(true);
       expect(safeWebUrl(own), own).toBeUndefined();
-    }
-    for (const other of ['http://0.0.0.0:5174/', 'http://[::]:5174/', 'http://localhost.:5174/']) {
-      expect(isOwnAddress(new URL(other), browserHub, false), other).toBe(false);
-    }
-  });
-
-  it('matches only the desktop app’s intercepted .localhost host, not other loopback port-443 services', () => {
-    const desktop = { origin: 'https://app.localhost', hostname: 'app.localhost', port: '', protocol: 'https:' };
-    for (const own of [
-      'https://app.localhost/',
-      'http://app.localhost/',
-      'https://app.localhost:8443/api/x',
-      'https://app.localhost./',
-      'http://app.localhost.:8443/api/x',
-      'https://APP.LOCALHOST../',
-    ]) {
-      expect(isOwnAddress(new URL(own), desktop, true), own).toBe(true);
     }
     for (const other of [
       'https://localhost/',
-      'https://localhost./',
       'https://127.0.0.1/',
       'http://localhost:443/',
-      'http://localhost:3000/',
+      'http://0.0.0.0:5173/',
+      'http://[::]:5173/',
       'https://other.localhost/',
-      'https://other.localhost./',
+      `https://${APP_SLUG}.localhost.example.com/`,
+      `https://x${APP_SLUG}.localhost/`,
     ]) {
-      expect(isOwnAddress(new URL(other), desktop, true), other).toBe(false);
+      expect(isOwnAddress(new URL(other), app), other).toBe(false);
+    }
+    // A page of another origin (a remote hub's window) has its own too.
+    const remote = { origin: 'https://ide.example.com', hostname: 'ide.example.com', port: '', protocol: 'https:' };
+    expect(isOwnAddress(new URL('https://ide.example.com/api/x'), remote)).toBe(true);
+    expect(isOwnAddress(new URL('https://ide.example.com./api/x'), remote)).toBe(true);
+    expect(isOwnAddress(new URL('http://ide.example.com/api/x'), remote)).toBe(false);
+  });
+
+  it('normalizes trailing dots of loopback names', () => {
+    for (const host of ['localhost.', 'LOCALHOST..', 'app.localhost.', 'sub.localhost..']) {
+      expect(isLoopbackName(host), host).toBe(true);
     }
   });
 });

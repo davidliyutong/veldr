@@ -81,7 +81,7 @@ if (guiPage) {
   initUpdateCheck();
   void settings.then(() => {
     createRoot(document.getElementById('root')!).render(<App />);
-    // Notification permission needs a user gesture (browsers only; Electron uses native notifications).
+    // The page's Notification permission needs a user gesture (windows without the shell's notification port).
     if (!hostCaps().notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });
   // Input tells the hub which page is in use (it plays the sounds), and

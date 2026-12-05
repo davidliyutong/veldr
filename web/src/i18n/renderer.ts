@@ -1,8 +1,8 @@
-// Browser i18n runtime: dynamically imports only the active locale bundle
-// (`en.ts` or `zh-CN.ts`) so the inactive language stays out of the startup
-// bundle and is never parsed. `vite.config.ts` aliases `src/i18n/index.ts` here
-// for browser builds, while desktop/Node and unit tests keep the synchronous
-// `src/i18n/index.ts` entry.
+// The renderer's i18n runtime: dynamically imports only the active locale
+// bundle (`en.ts` or `zh-CN.ts`) so the inactive language stays out of the
+// startup bundle and is never parsed. `vite.config.ts` aliases
+// `src/i18n/index.ts` here for the UI's build, while the desktop shell (Node)
+// and unit tests keep the synchronous `src/i18n/index.ts` entry.
 
 import type { MessageKey, Messages } from './en';
 
@@ -104,7 +104,7 @@ export function loadedLocales(): Locale[] {
 }
 
 /** Resets loaded locale cache (for tests). */
-export function resetBrowserI18nForTests() {
+export function resetRendererI18nForTests() {
   for (const k of Object.keys(dicts) as Locale[]) delete dicts[k];
   inflight.clear();
   locale = detectLocale(null, browserLanguages());

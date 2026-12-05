@@ -203,8 +203,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'vault.guard.label': '名称，如“笔记本电脑”',
   'vault.guard.add': '添加',
   'vault.guard.addWebauthn': '添加生物识别或安全密钥',
-  'vault.guard.ipHost': '浏览器只在用名称打开的页面上提供生物识别。',
-  'vault.guard.useLocalhost': '用 localhost 打开',
   'vault.guard.unavailable': '此浏览器或连接无法使用生物识别（需要 HTTPS 或 localhost）。',
   'vault.guard.desktop': '批准和解锁时使用：{way}',
   'vault.guard.desktopOn': '开启{way}',

@@ -930,8 +930,8 @@ export const en = {
   'perf.process.helper': 'Helper',
   'perf.process.core': 'Server',
   'perf.note.desktop': 'CPU is the share of one processor. Programs in terminals and VS Code are not counted.',
-  'perf.note.browser':
-    'The window’s memory is its scripts’; a browser does not tell a page its CPU or GPU use. Programs in terminals and VS Code are not counted.',
+  'perf.note.window':
+    'The window’s memory is its scripts’; this window does not see the app’s CPU or GPU use. Programs in terminals and VS Code are not counted.',
   'perf.terminals': 'Terminals',
   'perf.terminals.shown': 'Shown',
   'perf.terminals.kept': 'Kept in the background',

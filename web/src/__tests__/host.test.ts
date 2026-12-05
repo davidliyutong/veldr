@@ -18,11 +18,11 @@ import {
   HOST_ENDPOINTS,
   hostCaps,
   hostMode,
-  isDesktopHost,
   setHostForTest,
   SPEECH_WS_PATH,
 } from '../host';
 import type { DesktopShell, OpenedFolders } from '../host/contract';
+import * as transport from '../lib/transport';
 
 function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
   return {
@@ -132,13 +132,11 @@ describe('host adapter layer', () => {
   it('falls back to a minimal desktop host when window.desktopShell is absent in tests', async () => {
     delete g.desktopShell;
     const h = host();
-    expect(h.kind).toBe('desktop');
-    expect(isDesktopHost()).toBe(true);
+    expect(h.mode).toBe('local');
     expect(hostMode()).toBe('local');
 
     const caps = hostCaps();
     expect(caps).toEqual({
-      desktop: true,
       mode: 'local',
       detached: false,
       menu: false,
@@ -255,11 +253,9 @@ describe('host adapter layer', () => {
     });
 
     const h = host();
-    expect(h.kind).toBe('desktop');
-    expect(isDesktopHost()).toBe(true);
+    expect(h.mode).toBe('local');
     expect(hostMode()).toBe('local');
     expect(hostCaps()).toEqual({
-      desktop: true,
       mode: 'local',
       detached: false,
       menu: true,
@@ -354,7 +350,6 @@ describe('host adapter layer', () => {
 
     const h = host();
     const caps = hostCaps();
-    expect(caps.desktop).toBe(true);
     expect(caps.mode).toBe('remote');
     expect(caps.fileDrop).toBe(false);
     expect(caps.folderQueue).toBe(false);
@@ -405,7 +400,6 @@ describe('host adapter layer', () => {
     };
 
     const caps = hostCaps();
-    expect(caps.desktop).toBe(true);
     expect(caps.detached).toBe(true);
     expect(caps.menu).toBe(true);
     expect(caps.closeConfirm).toBe(true);
@@ -429,19 +423,11 @@ describe('host adapter layer', () => {
   });
 
   it('speech port delegates to local built-in hub on desktop', () => {
-    const openedUrls: string[] = [];
-    class FakeWebSocket {
-      constructor(url: string) {
-        openedUrls.push(url);
-      }
-    }
-    vi.stubGlobal('WebSocket', FakeWebSocket);
-
+    const opened = vi.spyOn(transport, 'openChannel').mockImplementation(() => ({}) as WebSocket);
     const desktop = createDesktopHost(fullShell());
     desktop.speech.openSocket();
-
-    expect(openedUrls).toHaveLength(1);
-    expect(openedUrls[0]).toMatch(new RegExp(`${SPEECH_WS_PATH.replaceAll('/', '\\/')}$`));
+    expect(opened).toHaveBeenCalledWith(SPEECH_WS_PATH);
+    opened.mockRestore();
   });
 
   it('supports setHostForTest overrides and contract schema decoding', () => {
@@ -450,7 +436,7 @@ describe('host adapter layer', () => {
     expect(host()).toBe(custom);
     expect(hostCaps().material).toBe(false);
     setHostForTest(undefined);
-    expect(host().kind).toBe('desktop');
+    expect(host().mode).toBe('local');
 
     expect(HOST_ENDPOINT_LIST.length).toBeGreaterThanOrEqual(30);
     expect(endpointPermits(HOST_ENDPOINTS['folderQueue.wanted'], 'main', 'local', 'darwin')).toBe(true);

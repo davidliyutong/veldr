@@ -7,11 +7,10 @@
 // out of the page as downloads.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FakeXhr } from './fakeXhr';
+import { FakeUpload } from './fakeUpload';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), loadMonaco: vi.fn() }));
-vi.stubGlobal('XMLHttpRequest', FakeXhr);
 
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
@@ -38,6 +37,7 @@ const posts: Array<[string, unknown]> = [];
 
 function stubFetch() {
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    if (init?.body instanceof ReadableStream) return FakeUpload.fetch(input, init);
     const url = new URL(input, 'http://x');
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     const action = url.pathname.replace('/api/m/m/p/files/', '');
@@ -61,7 +61,7 @@ function stubFetch() {
 
 /** The uploads sent: path and whether they replace. */
 const uploads = () =>
-  FakeXhr.requests.map((r) => {
+  FakeUpload.requests.map((r) => {
     const q = new URL(r.url, 'http://x').searchParams;
     return [q.get('path'), q.get('replace') === '1'];
   });
@@ -77,8 +77,8 @@ async function answer(how: 'replace' | 'keep' | 'skip' | 'cancel', all = false) 
 }
 
 beforeEach(() => {
-  FakeXhr.reset();
-  FakeXhr.reply = (url) => [200, { paths: [new URL(url, 'http://x').searchParams.get('path')] }];
+  FakeUpload.reset();
+  FakeUpload.reply = (url) => [200, { paths: [new URL(url, 'http://x').searchParams.get('path')] }];
   there = {};
   posts.length = 0;
   stubFetch();
@@ -92,7 +92,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
-  vi.stubGlobal('XMLHttpRequest', FakeXhr);
 });
 
 describe('reading a drop', () => {
@@ -193,7 +192,7 @@ describe('uploading into a folder', () => {
     expect(useDialog.getState().current).toBeUndefined();
 
     // Cancelled at the second name: nothing goes, not even the names free.
-    FakeXhr.reset();
+    FakeUpload.reset();
     const again = uploadInto('m', '/r', [pick('a.txt'), pick('b.txt'), pick('new.txt')]);
     await answer('replace');
     await answer('cancel');
@@ -226,7 +225,7 @@ describe('uploading into a folder', () => {
 
 describe('a folder as one upload', () => {
   it('adds up its files, fails once its files went, and stops when cancelled', async () => {
-    FakeXhr.reply = undefined;
+    FakeUpload.reply = undefined;
     const files = [file('a', 10), file('b', 20), file('c', 30)];
     const sent: number[] = [];
     let fail = 1;
@@ -434,6 +433,7 @@ describe('pasting locally copied files', () => {
     await settle();
 
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (init?.body instanceof ReadableStream) return FakeUpload.fetch(input, init);
       const url = new URL(input, 'http://x');
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       const json = (v: unknown, status = 200) =>
@@ -480,14 +480,14 @@ describe('pasting locally copied files', () => {
       expect(uploads()).toEqual([['/home/u/src/sub/pasted.txt', false]]);
 
       // Focusing a file row pastes into its parent directory (/home/u/src).
-      FakeXhr.reset();
+      FakeUpload.reset();
       await act(async () => host.querySelector<HTMLElement>('.files-row[data-path="/home/u/src/a.txt"]')!.click());
       await act(async () => settle());
       await dispatchPaste(tree, [file('sibling.txt', 4)]);
       expect(uploads()).toEqual([['/home/u/src/sibling.txt', false]]);
 
       // Pasting inside an inline edit input does not trigger file upload.
-      FakeXhr.reset();
+      FakeUpload.reset();
       await act(async () => tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true })));
       const input = host.querySelector<HTMLInputElement>('.files-row input')!;
       const evInput = await dispatchPaste(input, [file('ignored.txt', 4)]);
@@ -502,7 +502,7 @@ describe('pasting locally copied files', () => {
 
       // Earlier in-app copy does not block pasting newly copied OS files via Cmd/Ctrl+V.
       await act(async () => useStore.getState().setViewOnly(false));
-      FakeXhr.reset();
+      FakeUpload.reset();
       useTree.setState({ clipboard: { m: 'm', paths: ['/home/u/src/a.txt'], cut: false } });
       const keyV = new KeyboardEvent('keydown', { key: 'v', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true });
       await act(async () => tree.dispatchEvent(keyV));
@@ -511,7 +511,7 @@ describe('pasting locally copied files', () => {
       expect(uploads()).toEqual([['/home/u/src/os-newer.txt', false]]);
 
       // In-app copy event writes marker so an older OS file copy does not shadow it.
-      FakeXhr.reset();
+      FakeUpload.reset();
       const written: Record<string, string> = {};
       const copyEv = new Event('copy', { bubbles: true, cancelable: true });
       Object.defineProperty(copyEv, 'clipboardData', {

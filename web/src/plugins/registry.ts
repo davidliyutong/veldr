@@ -4,7 +4,7 @@ import { create } from 'zustand';
 import { PluginBoundary, type PluginBoundaryProps } from '../components/PluginBoundary';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
-import { builtinDefaults, setSetting, useSettings, type Client, type Section } from '../settings';
+import { builtinDefaults, setSetting, useSettings, type Section } from '../settings';
 import type { NotificationTarget } from '../host';
 import type { PluginView } from '../term/layout';
 import type {
@@ -108,14 +108,14 @@ export const usePluginList = create<{ list: PluginDef[] }>(() => ({ list: [] }))
 export const allPlugins = (): readonly PluginDef[] => plugins;
 
 /** The setting that turns p on; undefined when it is always on. */
-export function enableSetting(p: PluginDef, _client?: Client): string | undefined {
+export function enableSetting(p: PluginDef): string | undefined {
   if (p.enableSetting === null) return undefined;
   return p.enableSetting ?? `plugins.${p.id}.enabled`;
 }
 
 /** The value of p's switch for every machine without one of its own (the
  * app's value), on when the hub has none; true for plugins always on. */
-export function pluginSwitch(p: PluginDef, values = useSettings.getState().values, _client?: Client): boolean {
+export function pluginSwitch(p: PluginDef, values = useSettings.getState().values): boolean {
   const key = enableSetting(p);
   if (!key) return true;
   const v = values[key]?.value ?? builtinDefaults[key];
@@ -132,7 +132,7 @@ function pluginSwitchOn(p: PluginDef, values = useSettings.getState().values): b
 
 /** Whether p is on: enabled by its switch (or per-machine override) AND not
  * suspended by the error circuit breaker. */
-export function pluginOn(p: PluginDef, values = useSettings.getState().values, _client?: Client): boolean {
+export function pluginOn(p: PluginDef, values = useSettings.getState().values): boolean {
   if (isPluginSuspended(p.id)) return false;
   return pluginSwitchOn(p, values);
 }

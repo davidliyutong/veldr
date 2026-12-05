@@ -751,19 +751,18 @@ function PurposesTab({
   };
   const plugins = usePluginList((s) => s.list);
   const values = useSettings((s) => s.values);
-  const client = useSettings((s) => s.client);
   const asked = useStore((s) => s.settingsTab?.view.row);
   const groups = useMemo(() => {
     const out: { plugin: string; title: string; list: PurposeView[] }[] = [];
     for (const pp of purposes) {
       const def = plugins.find((x) => x.id === pp.plugin);
-      if (def && !pluginSwitch(def, values, client)) continue;
+      if (def && !pluginSwitch(def, values)) continue;
       let g = out.find((x) => x.plugin === pp.plugin);
       if (!g) out.push((g = { plugin: pp.plugin, title: def ? t(def.title) : pp.plugin, list: [] }));
       g.list.push(pp);
     }
     return out;
-  }, [purposes, plugins, values, client]);
+  }, [purposes, plugins, values]);
   const focus = back ?? asked;
   useEffect(() => {
     if (!focus?.startsWith('purpose.')) return;

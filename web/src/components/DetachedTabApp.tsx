@@ -18,7 +18,7 @@ import { quitDialog, useDialog } from '../dialog';
 import { setLeaving, warnOnUnload } from '../unsaved';
 import { closeWindowPane, handleKey, handleEditorKey, leaveWindowPane } from '../keymap';
 import { runMenuCommand } from '../desktop';
-import { host, hostCaps, isDesktopHost } from '../host';
+import { host, hostCaps } from '../host';
 import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
 import { frameKey as browserFrameKey, nativeViewId as browserNativeViewId } from '../plugins/browser/frames';
 import { loadWebApps } from '../plugins/browser/webApps';
@@ -316,18 +316,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     syncRef.current = sync;
     setDockHandler(() => void dockRef.current());
     setDetachedCloseHandler(() => {
-      if (isDesktopHost()) {
-        window.close();
-        return;
-      }
-      void (async () => {
-        if (dockingRef.current || closingTabRef.current) return;
-        if (!(await confirmTabUnsaved())) return;
-        setLeaving(true);
-        await closeOwnedTab();
-        syncRef.current?.notifyClosed();
-        window.close();
-      })();
+      window.close();
     });
 
     const offUnload = warnOnUnload();
@@ -388,11 +377,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       });
     }
 
-    // Browser mode: closing the popup closes the tab unless docking back.
     const onPageHide = () => {
-      if (!isDesktopHost() && !dockingRef.current && !closingTabRef.current) {
-        void closeOwnedTab();
-      }
       if (!dockingRef.current) sync.notifyClosed();
     };
     window.addEventListener('pagehide', onPageHide);

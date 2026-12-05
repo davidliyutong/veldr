@@ -712,7 +712,7 @@ function ListEditor({ d, value, disabled, onChange }: { d: SettingDef; value: st
   );
 }
 
-/** Shows browser Notification permission status and an explicit grant action when needed. */
+/** Shows the page's Notification permission status and an explicit grant action when needed. */
 function NotificationPermissionStatus({ enabled }: { enabled: boolean }) {
   const [, setTick] = useState(0);
   useEffect(() => onPermissionChange(() => setTick((n) => n + 1)), []);

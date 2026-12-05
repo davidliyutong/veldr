@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Web Apps & Browser Identity Pools UI:
 // - App tabs persist IDs ONLY (`app`, `profile?`) and NEVER write `url`/`title` to layout.

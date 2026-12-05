@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "https://app.localhost/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // The browser pane (desktop native WebContentsView):
 // forwards are made before pages load on localhost, failures say what happened
@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
+import { APP_SLUG } from '../brand';
 import { t } from '../i18n';
 import { useFrames } from '../plugins/browser/frames';
 import type { MachineState } from '../lib/machine';
@@ -296,7 +297,11 @@ describe('the address field', () => {
         .getState()
         .setMachines([{ id: 'a', label: 'Mac', kind: 'local', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     });
-    for (const typed of ['https://app.localhost/', 'http://app.localhost/api/m/a/hc/stop', 'https://app.localhost./']) {
+    for (const typed of [
+      `https://${APP_SLUG}.localhost/`,
+      `http://${APP_SLUG}.localhost/api/m/a/hc/stop`,
+      `https://${APP_SLUG}.localhost./`,
+    ]) {
       await typeAddress(h.host, typed);
       expect(h.host.querySelector('.browser-error')?.textContent, typed).toBe(t('browser.refusedOwn'));
       expect(h.view().url, typed).toBe('');
@@ -305,7 +310,7 @@ describe('the address field', () => {
     expect(open).not.toHaveBeenCalled();
     expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
     h.unmount();
-    h = await mountPane({ url: 'https://app.localhost/' });
+    h = await mountPane({ url: `https://${APP_SLUG}.localhost/` });
     await flush();
     expect(text()).toBe(t('browser.refusedOwn'));
     expect(desktop!.browserCreates).toEqual([]);

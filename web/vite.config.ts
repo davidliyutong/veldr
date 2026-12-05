@@ -16,7 +16,8 @@ import {
 } from './src/plugins/whiteboard/excalidrawPatch';
 import { EXCALIDRAW_ZH_CN } from './src/plugins/whiteboard/i18n/excalidraw.zh-CN';
 
-const hub = process.env.VELDR_HUB ?? 'http://127.0.0.1:7780';
+// The dev server serves the desktop app's windows only (make dev-desktop,
+// scripts/dev-desktop.sh): its shell answers the UI's files from it.
 const desktopHmrPort = (() => {
   const raw = process.env.VITE_DESKTOP_HMR_PORT;
   if (!raw || !/^\d+$/.test(raw)) return 0;
@@ -24,33 +25,24 @@ const desktopHmrPort = (() => {
   return n >= 1 && n <= 65535 ? n : 0;
 })();
 
-// index.html title and the PWA manifest come from src/brand.ts.
+// index.html's title comes from src/brand.ts.
 function brand(): Plugin {
-  const manifest = JSON.stringify(
-    {
-      name: APP_NAME,
-      short_name: APP_NAME,
-      start_url: '/',
-      display: 'standalone',
-      display_override: ['window-controls-overlay', 'standalone'],
-      background_color: '#0a0a0a',
-      theme_color: '#0a0a0a',
-      icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' }],
-    },
-    null,
-    2,
-  );
   return {
     name: 'brand',
     transformIndexHtml: (html) => html.replaceAll('%APP_NAME%', APP_NAME),
-    configureServer(server) {
-      server.middlewares.use('/manifest.webmanifest', (_req, res) => {
-        res.setHeader('Content-Type', 'application/manifest+json');
-        res.end(manifest);
-      });
-    },
-    generateBundle() {
-      this.emitFile({ type: 'asset', fileName: 'manifest.webmanifest', source: manifest });
+  };
+}
+
+// No hub serves the UI to browsers: the dev server runs only for the
+// desktop app's windows, on the port make dev-desktop gives it.
+function desktopOnly(): Plugin {
+  return {
+    name: 'desktop-only',
+    apply: 'serve',
+    configureServer() {
+      if (!desktopHmrPort && !process.env.VITEST) {
+        throw new Error('the web UI runs in the desktop app: run make dev-desktop (VITE_DESKTOP_HMR_PORT is unset)');
+      }
     },
   };
 }
@@ -329,18 +321,19 @@ function preloadWasm(): Plugin {
   };
 }
 
-// Browser builds load only the active locale chunk dynamically (src/i18n/browser.ts),
-// while desktop/Node and Vitest keep the synchronous src/i18n/index.ts entry.
+// The UI's build loads only the active locale chunk dynamically
+// (src/i18n/renderer.ts), while the desktop shell (Node) and Vitest keep the
+// synchronous src/i18n/index.ts entry.
 function dynamicLocale(): Plugin {
   const entry = fileURLToPath(new URL('./src/i18n/index.ts', import.meta.url));
-  const browser = fileURLToPath(new URL('./src/i18n/browser.ts', import.meta.url));
+  const renderer = fileURLToPath(new URL('./src/i18n/renderer.ts', import.meta.url));
   return {
     name: 'dynamic-locale',
     enforce: 'pre',
     async resolveId(source, importer, options) {
       if (process.env.VITEST) return null;
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      if (resolved?.id === entry) return browser;
+      if (resolved?.id === entry) return renderer;
       return null;
     },
   };
@@ -348,7 +341,7 @@ function dynamicLocale(): Plugin {
 
 // React Compiler pilot scoped to the Search plugin (auto-memoizes components,
 // handlers, and JSX without manual React.memo / useCallback). Runs in both
-// browser builds and Vitest so render-count tests verify compiled output.
+// the UI's build and Vitest so render-count tests verify compiled output.
 const compilerPreset = reactCompilerPreset();
 const reactCompilerPilot = babel({
   include: /[\\/]src[\\/]plugins[\\/]search[\\/].*\.(?:ts|tsx)$/,
@@ -369,6 +362,7 @@ export default defineConfig({
     react(),
     reactCompilerPilot,
     brand(),
+    desktopOnly(),
     bundledLicenses(),
     excalidrawAssets(),
     excalidrawPatches(),
@@ -385,32 +379,17 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
     chunkSizeWarningLimit: 2000,
-    // Licenses of the bundled dependencies, shipped inside the embedded UI.
+    // Licenses of the bundled dependencies, shipped with the UI in the desktop app.
     license: { fileName: 'licenses.md' },
   },
-  server: desktopHmrPort
-    ? {
-        host: '127.0.0.1',
-        port: desktopHmrPort,
-        strictPort: true,
-        ws: {
-          protocol: 'ws',
-          host: '127.0.0.1',
-          clientPort: desktopHmrPort,
-        },
-      }
-    : {
-        port: 5173,
-        proxy: {
-          '/ws': { target: hub, ws: true },
-          // The terminals' WebSocket (and the ssh login's) under /api.
-          '/api': { target: hub, ws: true },
-          '/m': {
-            target: hub,
-            ws: true,
-            // Pages of GUI windows are the app itself.
-            bypass: (req) => (/^\/m\/[^/]+\/gui\/\d+\/?(\?|$)/.test(req.url ?? '') ? '/index.html' : undefined),
-          },
-        },
-      },
+  server: {
+    host: '127.0.0.1',
+    port: desktopHmrPort,
+    strictPort: true,
+    ws: {
+      protocol: 'ws',
+      host: '127.0.0.1',
+      clientPort: desktopHmrPort,
+    },
+  },
 });

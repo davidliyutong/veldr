@@ -13,7 +13,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { DesktopShell, OpenedFolders } from '../host/contract';
-import { FakeXhr } from './fakeXhr';
+import { FakeUpload } from './fakeUpload';
 import { workspaceTitle } from '../term/layout';
 
 vi.mock('../lib/conn', () => ({
@@ -64,14 +64,14 @@ function dragEvent(type: string, items: DataTransferItem[]) {
 }
 
 /** Upload replies; a directory named /readonly takes no file. */
-vi.stubGlobal('XMLHttpRequest', FakeXhr);
+vi.stubGlobal('fetch', FakeUpload.fetch);
 function answer(url: string): [number, unknown] {
   const q = new URL(url, 'http://hub').searchParams;
   const dir = q.get('dir') ?? '/home/u/uploads';
   if (dir === '/readonly') return [403, { error: 'denied', message: 'agent fs.write: open /readonly/.tmp-1: permission denied' }];
   return [200, { name: q.get('name'), size: 0, path: `${dir}/${q.get('name')}` }];
 }
-const uploads = () => FakeXhr.requests.map((r) => r.url);
+const uploads = () => FakeUpload.requests.map((r) => r.url);
 
 let store: typeof import('../state/store');
 let drop: typeof import('../drop');
@@ -96,8 +96,8 @@ beforeEach(() => {
   hub.machine('local');
   hub.machine('ws2');
   hub.install();
-  FakeXhr.reset();
-  FakeXhr.reply = answer;
+  FakeUpload.reset();
+  FakeUpload.reply = answer;
   store.useStore.setState({
     viewOnly: false,
     toasts: [],

@@ -49,35 +49,23 @@ export function b64urlDecode(s: string): Uint8Array<ArrayBuffer> {
 
 // ---- what this page can do ----
 
-export type WebAuthnState = 'ready' | 'ip-host' | 'untrusted' | 'unavailable';
+export type WebAuthnState = 'ready' | 'untrusted' | 'unavailable';
 
 /** Whether the browser can make WebAuthn assertions on this page. */
 function browserCan(): boolean {
   return window.isSecureContext && typeof PublicKeyCredential !== 'undefined' && !!navigator.credentials;
 }
 
-/** What this page can do with WebAuthn credentials:
- * - 'ip-host': the page is on an IP address (a LAN address, 127.0.0.1),
- *   where the browser refuses them; opened by name (localhost for the same
- *   computer) it may work;
- * - 'unavailable': the browser or the connection has no WebAuthn;
+/** What this page can do with WebAuthn credentials (the page is the
+ * desktop app's, at a `.localhost` name, never an IP address):
+ * - 'unavailable': the page or the connection has no WebAuthn;
  * - 'untrusted': the hub does not vouch for this origin, so a credential
  *   is neither added nor taken here (another program may answer on a
  *   localhost address, and its page would collect the user's touch);
  * - 'ready': credentials can be added and used from this origin. */
 export function webauthnState(guard?: VaultGuard | null): WebAuthnState {
-  const host = location.hostname;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return 'ip-host';
   if (!browserCan()) return 'unavailable';
   return guard?.webauthn ? 'ready' : 'untrusted';
-}
-
-/** This page's address under localhost, when it is on a loopback IP: the
- * same server, a name WebAuthn accepts. Null on any other address. */
-export function localhostUrl(): string | null {
-  const host = location.hostname;
-  if (!/^127(\.\d{1,3}){3}$/.test(host) && host !== '[::1]' && host !== '::1') return null;
-  return `http://localhost${location.port ? ':' + location.port : ''}${location.pathname}${location.search}`;
 }
 
 /** The desktop app's prompt, when this page runs in the app. Read at the

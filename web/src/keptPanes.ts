@@ -8,7 +8,6 @@
 // working/waiting/starting chat panes are protected from idle LRU eviction
 // (up to MAX_PROTECTED_CHAT_PANES) while up to MAX_KEPT_CHAT_PANES idle chat
 // panes also stay mounted hidden.
-import { isDesktopHost } from './host';
 import * as L from './term/layout';
 import { avExt } from './terminal/links';
 
@@ -36,22 +35,12 @@ export interface KeptChatPane {
   leaf: L.PluginLeaf;
 }
 
-/** At most this many hidden file editor/preview panes stay mounted across tab switches (browser). */
-export const MAX_KEPT_FILE_PANES = 8;
-/** Desktop app limit for hidden file editor/preview panes. */
-export const DESKTOP_MAX_KEPT_FILE_PANES = 16;
-/** At most this many idle/stopped hidden chat panes stay mounted across tab switches (browser). */
-export const MAX_KEPT_CHAT_PANES = 10;
-/** Desktop app limit for idle/stopped hidden chat panes. */
-export const DESKTOP_MAX_KEPT_CHAT_PANES = 20;
-/** Safety cap for protected actively working hidden chat panes (browser). */
-export const MAX_PROTECTED_CHAT_PANES = 16;
-/** Desktop app safety cap for protected actively working hidden chat panes. */
-export const DESKTOP_MAX_PROTECTED_CHAT_PANES = 24;
-
-export const keptFilePaneLimit = () => (isDesktopHost() ? DESKTOP_MAX_KEPT_FILE_PANES : MAX_KEPT_FILE_PANES);
-export const keptChatPaneLimit = () => (isDesktopHost() ? DESKTOP_MAX_KEPT_CHAT_PANES : MAX_KEPT_CHAT_PANES);
-export const protectedChatPaneLimit = () => (isDesktopHost() ? DESKTOP_MAX_PROTECTED_CHAT_PANES : MAX_PROTECTED_CHAT_PANES);
+/** At most this many hidden file editor/preview panes stay mounted across tab switches. */
+export const MAX_KEPT_FILE_PANES = 16;
+/** At most this many idle/stopped hidden chat panes stay mounted across tab switches. */
+export const MAX_KEPT_CHAT_PANES = 20;
+/** Safety cap for protected actively working hidden chat panes. */
+export const MAX_PROTECTED_CHAT_PANES = 24;
 
 let recent: KeptPane[] = [];
 let recentFiles: KeptFilePane[] = [];

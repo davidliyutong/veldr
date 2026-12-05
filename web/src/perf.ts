@@ -1,9 +1,8 @@
 // What the app uses now, for the settings' Performance page: the page
 // itself (its script memory, its terminals and what they draw with), the
-// hub's process (GET /api/perf) and, in the desktop app, each of its
-// processes as Electron counts them (the page's, the GPU's, the shell's).
-// A page in a browser cannot know its own share of the processor: there
-// only the hub's is shown.
+// hub's process (GET /api/perf) and each of the app's processes as Electron
+// counts them (the page's, the GPU's, the shell's). A window without the
+// shell's metrics port shows the hub's only.
 import { paneUsage } from './vt/pane';
 import { host, type ProcessUsage } from './host';
 
@@ -85,7 +84,7 @@ export interface Usage {
   hub?: HubUsage;
   /** The hub's share of one processor since the sample before, in percent. */
   hubCpu?: number;
-  /** The desktop app's processes; undefined in a browser. */
+  /** The desktop app's processes; undefined in a window without the metrics port. */
   processes?: ProcessUsage[];
   /** Main-thread long tasks and per-frame timing distribution. */
   render: RenderMetrics;

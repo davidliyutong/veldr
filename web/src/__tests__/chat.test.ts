@@ -33,7 +33,7 @@ const view = (extra: Record<string, unknown>): PluginView => ({ id: 'v1', plugin
 
 describe('the chat plugin', () => {
   it('is on by default, with its settings page, a new-tab item for each agent with chats, a panel and a status item', () => {
-    expect(enableSetting(chatPlugin, 'remote')).toBe('plugins.chat.enabled');
+    expect(enableSetting(chatPlugin)).toBe('plugins.chat.enabled');
     expect(pluginOn(chatPlugin)).toBe(true);
     expect(chatPlugin.settings?.section).toBe('chat');
     expect(chatPlugin.settings?.layout).toBeDefined();

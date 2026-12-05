@@ -123,7 +123,7 @@ The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate
 - **The master key in the system keychain**: any program of the user reads it without a prompt.
 - **Keeping the key while locked, or only the passphrase after every lock**: the key stays readable, or users turn the lock off; unlock entries avoid both.
 - **Unlocking with credentials without PRF**: a proof holds no key, so the hub would have to keep it.
-- **WebAuthn or Electron's Touch ID in the desktop app**: its page is on `127.0.0.1:<port>`, which no credential can be for, and Electron's Touch ID gives no secret to wrap under.
+- **WebAuthn or Electron's Touch ID in the desktop app**: Electron's Touch ID gives no secret to wrap under; the shell's prompt and its own key do.
 - **The desktop prompt's answer or text from the page**: any script would report yes, or show one request and approve another.
 - **Credentials checked by host name and the request's `Origin`**: `localhost` is every port to a browser and a program writes its `Origin`; only the signed origin cannot be forged.
 - **The key in locked memory (memguard, mlock)**: needs a core dump limit that everything the hub starts inherits.

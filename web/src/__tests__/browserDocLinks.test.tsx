@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // A web link clicked in a document of a machine (markdown/MarkdownBody.tsx)
 // opens as one Cmd/Ctrl+clicked in that machine's terminals does

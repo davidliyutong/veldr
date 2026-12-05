@@ -8,6 +8,6 @@ export type VaultVerifyUser = DesktopVerifyUser;
 export interface VaultPort {
   /** Whether the host provides system user verification for the vault. */
   readonly available: boolean;
-  /** The verifier bridge when available, or undefined in browsers / detached windows. */
+  /** The verifier bridge when available, or undefined in detached windows. */
   readonly verifyUser?: VaultVerifyUser;
 }

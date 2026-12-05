@@ -26,8 +26,8 @@ Machine-specific test targets and local paths (such as a physical Linux KVM/GPU 
 Day-to-day development, without touching the state or the terminals of your daily veldr (the dev hub's terminal core is the session `veldr-dev-<host id>`, `<host id>` a hash of the machine id):
 
 ```bash
-make dev-hub         # hub on 127.0.0.1:7790: --instance dev --local-only
-make dev-web         # Vite on http://localhost:5173, proxied to the dev hub (DEV_LISTEN)
+make dev-desktop     # the desktop app on instance dev: the hub from its sources, the UI from Vite with HMR
+make dev-hub         # a headless hub on instance dev (client.sock only, no TCP listener)
 ```
 
 `make dev-hub` fetches this host's herdr-core once into `dist/machines-hc/`, builds this host's executable into `dist/dev/` and stages it in `dist/payload/` (`machine/veldr-<os>-<arch>.gz` with the build's record, as the desktop app carries it), then runs the hub from its sources (`bun backend/hosts/bun/main.ts`, without `--agent-dir`), which reads its payloads there (the VS Code extension too, once `make build` staged it).

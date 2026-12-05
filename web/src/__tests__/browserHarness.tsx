@@ -223,7 +223,6 @@ export function createFakeDesktopHost(): FakeDesktopHost {
 
   fake.ports = {
     ...base,
-    kind: 'desktop',
     mode: 'local',
     browser: {
       available: true,

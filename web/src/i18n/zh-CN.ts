@@ -906,7 +906,7 @@ export const zhCN: Messages = {
   'perf.process.helper': '辅助进程',
   'perf.process.core': '服务器',
   'perf.note.desktop': 'CPU 为占用单个处理器的比例。终端和 VS Code 里运行的程序不计入。',
-  'perf.note.browser': '窗口的内存指其脚本占用；浏览器不向页面提供 CPU 和 GPU 占用。终端和 VS Code 里运行的程序不计入。',
+  'perf.note.window': '窗口的内存指其脚本占用；此窗口看不到应用的 CPU 和 GPU 占用。终端和 VS Code 里运行的程序不计入。',
   'perf.terminals': '终端',
   'perf.terminals.shown': '显示中',
   'perf.terminals.kept': '后台保留',

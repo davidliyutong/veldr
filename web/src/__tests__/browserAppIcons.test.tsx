@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Web Apps' icons and user agents in the UI (docs/features/45-web-apps.md):
 // - an app's icon is its detected one (from the desktop shell), its curated

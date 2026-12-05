@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // The desktop app's native browser view (WebContentsView via host().browser)
 // when its page does not load: a name that did not resolve says so and offers
@@ -7,6 +7,7 @@
 // happened; and no <webview> element is ever mounted.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_SLUG } from '../brand';
 import { act } from 'react';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
@@ -105,7 +106,7 @@ describe('a native desktop browser view whose page does not load', () => {
     fakeBrowserApi();
     h = await mountPane({ url: 'https://a.example/' });
     await flush();
-    await emitNav('https://a.example/', { code: -105, text: 'ERR_NAME_NOT_RESOLVED', url: 'http://localhost:5173/api/x' });
+    await emitNav('https://a.example/', { code: -105, text: 'ERR_NAME_NOT_RESOLVED', url: `https://${APP_SLUG}.localhost/api/x` });
     expect(failed()?.textContent).toBe(t('browser.loadFailed', { error: 'ERR_NAME_NOT_RESOLVED' }));
     expect(failed()?.querySelector('button')).toBeNull();
   });

@@ -1,7 +1,8 @@
 import type { ViewRect, VscodeOpenArgs, VscodeReparentArgs, VscodeViewFocus } from '../contract';
 
-/** Isolated-origin VS Code pane host port (desktop WebContentsView per hub+machine;
- * browser hosts report `available: false` and continue using same-origin iframes). */
+/** Isolated-origin VS Code pane host port (a WebContentsView per hub and
+ * machine; `available: false` in a window without it, which shows no VS
+ * Code pane). */
 export interface VscodeHostPort {
   /** True when VS Code panes run in isolated-origin native WebContentsViews. */
   readonly available: boolean;

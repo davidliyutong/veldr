@@ -389,8 +389,8 @@ export function closeDetachedWindow() {
   detachedCloseHandler?.();
 }
 
-/** Opens a tab in a standalone core-pane-only window (Electron BrowserWindow
- * in the desktop app, or a popup window in browsers). Confirms any unsaved
+/** Opens a tab in a standalone core-pane-only window (an Electron
+ * BrowserWindow of the desktop app). Confirms any unsaved
  * editor edits before detaching so edits are never lost across window
  * transitions, and selects a remaining visible tab in the main window when one
  * exists. */
