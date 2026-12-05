@@ -5,9 +5,10 @@
 // the user's draft. Which provider and model wrote the last message is in
 // the button's tooltip and the card's head.
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Sparkles, Square, X } from 'lucide-react';
+import { Sparkles, Square, X } from 'lucide-react';
 import { locale, t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
+import { CopyButton } from '../../ui/CopyButton';
 import type { GitCommitActionProps } from '../platform';
 import { aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel } from './api';
 import { useAi } from './state';
@@ -27,7 +28,6 @@ export function CommitButton(props: GitCommitActionProps) {
   const [error, setError] = useState<string>();
   const [staleResult, setStaleResult] = useState<string>();
   const [truncated, setTruncated] = useState(false);
-  const [copied, setCopied] = useState(false);
   /** Which provider and model wrote the last message ("OpenAI · gpt-4.1-mini"). */
   const [source, setSource] = useState('');
 
@@ -112,14 +112,6 @@ export function CommitButton(props: GitCommitActionProps) {
     }
   };
 
-  const copyStale = () => {
-    if (!staleResult) return;
-    void navigator.clipboard?.writeText(staleResult).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
-  };
-
   return (
     <>
       <button
@@ -162,9 +154,7 @@ export function CommitButton(props: GitCommitActionProps) {
                 {source}
               </span>
             )}
-            <button type="button" className="btn sm" onClick={copyStale}>
-              {copied ? <Check size={12} /> : <Copy size={12} />} {t(copied ? 'ai.copied' : 'ai.copy')}
-            </button>
+            <CopyButton text={staleResult} withText className="btn" />
             <button
               type="button"
               className="btn sm"

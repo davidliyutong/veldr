@@ -1,9 +1,12 @@
-// The AI assistant's page in Settings (PluginSettingsDef.layout): a read-only
-// summary linking to Settings › AI Providers › Purposes (where task models are
-// chosen) and Local models (where the AI runtime and local models are managed),
-// followed by opt-in agent subscriptions, commit messages, translation's default
-// language, dictation (push-to-talk + statistics + habits), inline completion's
-// tuning and statistics, the cached review explanations, and request usage.
+// The AI assistant's page in Settings (PluginSettingsDef.layout), in three
+// tabs so settings are not buried under numbers:
+//   - Settings: a summary of each task's model linking to Settings › AI
+//     Providers › Purposes (where they are chosen) and Local models, then
+//     opt-in agent subscriptions, commit messages, translation's default
+//     language, dictation (push-to-talk, habits) and inline completion;
+//   - Statistics: one period for all of it, chosen at the top, then
+//     dictation's and completion's numbers and the requests' cost;
+//   - Cache: the cached review explanations.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
@@ -35,6 +38,11 @@ import {
 } from './api';
 import { PushToTalkSetting } from './PushToTalkSetting';
 import { useAi } from './state';
+import { confirmDialog } from '../../dialog';
+import { Segmented, TabPanel, Tabs } from '../../ui';
+import { AGENT_KINDS, oneShotIsolation } from '../../conversation/kinds';
+
+type Tab = 'settings' | 'stats' | 'cache';
 
 const TASKS: readonly AiTaskKind[] = ['commit', 'review', 'explain', 'translate', 'polish', 'complete', 'speech'];
 const RANGES: readonly UsageRange[] = ['7d', '30d', '90d', '365d', 'all'];
@@ -49,6 +57,7 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
   const refreshStatus = useAi((s) => s.refreshStatus);
   const allowOptIn = useSettings((s) => Boolean(s.values['ai.allowOptInSubscriptions']?.value));
   const [range, setRange] = useState<UsageRange>('30d');
+  const [tab, setTab] = useState<Tab>('settings');
   useEffect(() => {
     if (!machine && aiOn) {
       void refreshStatus();
@@ -65,40 +74,89 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
   }
   const group = (g: string) => defs.filter((d) => d.group === g).map((d): SettingDef => ({ ...d, group: undefined }));
   const subRows = group('aiSubscriptions');
+  // The agents whose tasks need the opt-in switch, set on their own pages.
+  const optInAgents = AGENT_KINDS.filter((k) => oneShotIsolation(k.id) === 'opt_in');
+  const tabs: Tab[] = aiOn ? ['settings', 'stats', 'cache'] : ['settings'];
   return (
     <div className="ai-settings">
       {lead}
-      <TaskModelsSummary hasRuntime={aiOn && Boolean(status?.runtime)} />
-      {subRows.length > 0 && (
-        <section className="ai-settings-block">
-          <h4 className="settings-group">{t('settings.group.aiSubscriptions')}</h4>
-          {rows(subRows)}
-        </section>
+      {tabs.length > 1 && (
+        <Tabs<Tab>
+          idBase="ai-settings"
+          tabs={tabs.map((x) => ({ value: x, label: t(`ai.settings.tab.${x}` as MessageKey) }))}
+          value={tab}
+          aria-label={t('ai.title')}
+          onChange={setTab}
+        />
       )}
-      <section className="ai-settings-block">
-        <h4 className="settings-group">{t('settings.group.aiCommit')}</h4>
-        {rows(group('aiCommit'))}
-      </section>
-      <section className="ai-settings-block">
-        <h4 className="settings-group">{t('settings.group.aiTranslate')}</h4>
-        {rows(group('aiTranslate'))}
-      </section>
-      <section className="ai-settings-block">
-        <h4 className="settings-group">{t('settings.group.aiSpeech')}</h4>
-        <PushToTalkSetting viewOnly={viewOnly} />
-        {rows(group('aiSpeech'))}
-        {aiOn && <SpeechStats range={range} />}
-        {aiOn && <DictationHabits viewOnly={viewOnly} />}
-      </section>
-      <section className="ai-settings-block">
-        <h4 className="settings-group">{t('settings.group.aiComplete')}</h4>
-        <p className="setting-desc">{t('ai.complete.tuningDesc')}</p>
-        {rows(group('aiComplete'))}
-        {aiOn && <CompleteStats range={range} />}
-      </section>
-      {aiOn && <ReviewCache viewOnly={viewOnly} />}
-      {aiOn && <Usage range={range} onRange={setRange} />}
-      {footer}
+      {tab === 'stats' && aiOn ? (
+        <TabPanel idBase="ai-settings" value="stats">
+          <div className="ai-stats-range">
+            <span className="muted small">{t('ai.usage.range')}</span>
+            <Segmented<UsageRange>
+              size="sm"
+              options={RANGES.map((r) => ({ value: r, label: t(`ai.usage.range.${r}` as MessageKey) }))}
+              value={range}
+              aria-label={t('ai.usage.range')}
+              onChange={setRange}
+            />
+          </div>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiSpeech')}</h4>
+            <SpeechStats range={range} />
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiComplete')}</h4>
+            <CompleteStats range={range} />
+          </section>
+          <Usage range={range} />
+        </TabPanel>
+      ) : tab === 'cache' && aiOn ? (
+        <TabPanel idBase="ai-settings" value="cache">
+          <ReviewCache viewOnly={viewOnly} />
+        </TabPanel>
+      ) : (
+        <TabPanel idBase="ai-settings" value="settings">
+          <TaskModelsSummary hasRuntime={aiOn && Boolean(status?.runtime)} />
+          {subRows.length > 0 && optInAgents.length > 0 && (
+            <p className="setting-desc">
+              {t('ai.settings.optInMoved')}{' '}
+              {optInAgents.map((k, i) => (
+                <span key={k.id}>
+                  {i > 0 && ', '}
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: `provider:${k.id}` })}
+                  >
+                    {k.title}
+                  </button>
+                </span>
+              ))}
+            </p>
+          )}
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiCommit')}</h4>
+            {rows(group('aiCommit'))}
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiTranslate')}</h4>
+            {rows(group('aiTranslate'))}
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiSpeech')}</h4>
+            <PushToTalkSetting viewOnly={viewOnly} />
+            {rows(group('aiSpeech'))}
+            {aiOn && <DictationHabits viewOnly={viewOnly} />}
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiComplete')}</h4>
+            <p className="setting-desc">{t('ai.complete.tuningDesc')}</p>
+            {rows(group('aiComplete'))}
+          </section>
+          {footer}
+        </TabPanel>
+      )}
     </div>
   );
 }
@@ -327,10 +385,10 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
   const n = data.habits.length;
   return (
     <div className="setting ai-habits">
-      <div className="setting-main">
-        <div className="setting-label">{t('ai.speech.habits.title')}</div>
-        <div className="setting-desc small muted">{t('ai.speech.habits.desc', { n: data.limit, days: data.days })}</div>
+      <div className="setting-head">
+        <span className="setting-title">{t('ai.speech.habits.title')}</span>
       </div>
+      <div className="setting-desc">{t('ai.speech.habits.desc', { n: data.limit, days: data.days })}</div>
       <div className="ai-habits-tools">
         <span className="small muted">{n > 0 ? t('ai.speech.habits.count', { n }) : t('ai.speech.habits.none')}</span>
         {n > 0 && (
@@ -343,7 +401,16 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
             type="button"
             className="ghost sm"
             disabled={busy}
-            onClick={() => {
+            onClick={async () => {
+              if (
+                !(await confirmDialog({
+                  title: t('ai.speech.habits.clearTitle'),
+                  message: t('ai.speech.habits.clearMessage'),
+                  confirm: t('ai.speech.habits.clear'),
+                  danger: true,
+                }))
+              )
+                return;
               setBusy(true);
               setError(undefined);
               void aiApi
@@ -413,6 +480,17 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   }, [cache?.scopes]);
   const clear = async (req: Parameters<typeof aiApi.clearCache>[0]) => {
     if (viewOnly || busy) return;
+    // More than one file's explanations: they are made again, at a cost.
+    if (
+      req.scope !== 'file' &&
+      !(await confirmDialog({
+        title: t('ai.cache.clearTitle'),
+        message: t('ai.cache.clearMessage'),
+        confirm: t('ai.cache.clearConfirm'),
+        danger: true,
+      }))
+    )
+      return;
     setBusy(true);
     setNotice(undefined);
     try {
@@ -535,7 +613,7 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   );
 }
 
-function Usage({ range, onRange }: { range: UsageRange; onRange(r: UsageRange): void }) {
+function Usage({ range }: { range: UsageRange }) {
   const providers = useProviders((s) => s.providers);
   const [usage, setUsage] = useState<AiUsageResponse>();
   useEffect(() => {
@@ -552,23 +630,7 @@ function Usage({ range, onRange }: { range: UsageRange; onRange(r: UsageRange): 
   };
   return (
     <section className="ai-settings-block">
-      <div className="ai-settings-head">
-        <h4 className="settings-group">{t('ai.usage.title')}</h4>
-        <div className="segmented sm" role="radiogroup" aria-label={t('ai.usage.range')}>
-          {RANGES.map((r) => (
-            <button
-              key={r}
-              type="button"
-              role="radio"
-              aria-checked={range === r}
-              className={range === r ? 'on' : ''}
-              onClick={() => onRange(r)}
-            >
-              {t(`ai.usage.range.${r}` as MessageKey)}
-            </button>
-          ))}
-        </div>
-      </div>
+      <h4 className="settings-group">{t('ai.usage.title')}</h4>
       <div className="ai-usage-kpis">
         <Kpi label={t('ai.usage.requests')} value={String(usage?.totals.requests ?? 0)} />
         <Kpi label={t('ai.usage.tokens')} value={formatTokensCount((usage?.totals.inputTokens ?? 0) + (usage?.totals.outputTokens ?? 0))} />

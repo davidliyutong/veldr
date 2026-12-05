@@ -57,6 +57,8 @@ import { markComposerDictationActive, registerComposerDictationTarget, useConver
 import { markTerminalDictationActive, registerTerminalDictationTarget, useTerminalAiHooks } from '../term/aiHooks';
 import { useSettings, builtinDefaults, type SettingDef } from '../settings';
 import { t } from '../i18n';
+import { useDialog } from '../dialog';
+import { AiAgentPanel } from '../plugins/ai/AgentPanel';
 import { useStore } from '../state/store';
 import { useGitAiHooks } from '../plugins/git/aiHooks';
 import { gitApi } from '../plugins/git/api';
@@ -341,14 +343,8 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     expect(host.querySelectorAll('[data-ai-models-summary] .ai-task-row').length).toBe(7);
     expect(host.querySelectorAll('.ai-task-row .picker-button').length).toBe(0);
     expect(host.textContent).not.toContain('Settings › Plugins');
-    // Completion statistics with the hint they suggest (slow, often superseded).
-    expect(host.textContent).toContain('Median latency');
-    expect(host.textContent).toContain('20%');
-    expect(host.textContent).toContain('choose a smaller model');
-    expect(host.textContent).toContain('raise the delay');
-    // Dictation statistics.
-    expect(host.textContent).toContain('2 min');
-    expect(host.textContent).toContain('Inserted into chats 2');
+    // Settings first; numbers and the cache on tabs of their own.
+    expect(host.textContent).not.toContain('Median latency');
     // Dictation habits: how many, each shown on demand, cleared.
     const habitsRow = host.querySelector('.ai-habits')!;
     expect(habitsRow.textContent).toContain('1 kept');
@@ -357,10 +353,32 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     await act(async () => show.click());
     expect(habitsRow.textContent).toContain('Use Bun, not Node.');
     const clearHabits = [...habitsRow.querySelectorAll('button')].find((b) => b.textContent?.includes('Clear'))!;
+    // Clearing asks first.
     await act(async () => clearHabits.click());
+    const req = useDialog.getState().current;
+    expect(req?.kind).toBe('confirm');
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (req?.kind === 'confirm') req.resolve(true);
+    });
     await flush();
     expect(host.querySelector('.ai-habits')!.textContent).toContain('None yet');
+    const tab = (v: string) => host.querySelector<HTMLButtonElement>(`[role=tab][data-value="${v}"]`)!;
+    // Statistics, for the period chosen at their top: completion's with the
+    // hints they suggest (slow, often superseded), dictation's.
+    await act(async () => tab('stats').click());
+    await flush();
+    expect(host.querySelector('.ai-stats-range [role=radio][aria-checked=true]')?.getAttribute('data-value')).toBe('30d');
+    expect(host.textContent).toContain('Median latency');
+    expect(host.textContent).toContain('20%');
+    expect(host.textContent).toContain('choose a smaller model');
+    expect(host.textContent).toContain('raise the delay');
+    expect(host.querySelectorAll('.ai-latency-bar').length).toBe(8);
+    expect(host.textContent).toContain('2 min');
+    expect(host.textContent).toContain('Inserted into chats 2');
     // The cache: machine, repository, then its files, each clearable.
+    await act(async () => tab('cache').click());
+    await flush();
     expect(host.textContent).toContain('Build Box');
     const expand = host.querySelector('.ai-cache-repo button[aria-expanded]') as HTMLButtonElement;
     await act(async () => expand.click());
@@ -1635,7 +1653,43 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'provider:local' });
   });
 
-  it('renders aiSubscriptions setting group, isolation tier badges, and opt_in_required error text in AiSettingsPage', async () => {
+  it('puts the opt-in switch on the opt-in agent’s page, and says how each agent’s tasks run', async () => {
+    const def = {
+      key: 'ai.allowOptInSubscriptions',
+      type: 'bool' as const,
+      default: false,
+      scope: 'app' as const,
+      section: 'ai',
+      order: 15,
+    };
+    useSettings.setState({
+      loaded: true,
+      defs: [def] as never,
+      values: {
+        'plugins.ai.enabled': { value: true, source: 'global' },
+        'ai.allowOptInSubscriptions': { value: false, source: 'default' },
+      },
+    });
+    const agent = (kind: string) =>
+      ({
+        id: kind,
+        type: 'agent',
+        kind,
+        name: '',
+        enabled: true,
+        visibleModels: [],
+        manualModels: [],
+        caps: ['text'],
+        status: { available: true },
+      }) as never;
+    await act(async () => root.render(createElement(AiAgentPanel, { provider: agent('agy'), viewOnly: false })));
+    expect(host.querySelector('[data-agent-ai="opt_in"] [data-key="ai.allowOptInSubscriptions"] [role="switch"]')).not.toBeNull();
+    await act(async () => root.render(createElement(AiAgentPanel, { provider: agent('claude'), viewOnly: false })));
+    expect(host.querySelector('[data-agent-ai="strict"]')?.textContent).toContain(t('ai.isolation.strict'));
+    expect(host.querySelector('[data-key="ai.allowOptInSubscriptions"]')).toBeNull();
+  });
+
+  it('links to the opt-in agent’s page instead of its switch, and shows isolation tier badges and opt_in_required error text', async () => {
     useSettings.setState({
       loaded: true,
       values: {
@@ -1692,7 +1746,15 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
       );
     });
     await flush();
-    expect(host.querySelector('[data-test-rows="ai.allowOptInSubscriptions"]')).toBeTruthy();
+    // The opt-in switch is on the agent's own page: here a link to it.
+    expect(host.querySelector('[data-test-rows="ai.allowOptInSubscriptions"]')).toBeNull();
+    const openSettings = vi.fn();
+    const prev = useStore.getState().openSettings;
+    useStore.setState({ openSettings: openSettings as never });
+    const link = [...host.querySelectorAll<HTMLButtonElement>('button.link')].find((b) => b.textContent === 'Antigravity')!;
+    await act(async () => link.click());
+    expect(openSettings).toHaveBeenCalledWith({ page: 'aiproviders', row: 'provider:agy' });
+    useStore.setState({ openSettings: prev });
     expect(host.querySelector('.ai-isolation-badge[data-isolation="strict"]')?.textContent).toBe(t('ai.isolation.strict'));
     expect(host.querySelector('.ai-isolation-badge[data-isolation="ephemeral_home"]')?.textContent).toBe(t('ai.isolation.ephemeral_home'));
     expect(host.querySelector('.ai-isolation-badge[data-isolation="opt_in"]')?.textContent).toBe(t('ai.isolation.opt_in'));

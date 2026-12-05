@@ -147,6 +147,14 @@
   align-items: center;
   gap: 8px;
 }
+/* Whether models the provider lists later show too. */
+.model-checklist-follow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 0;
+}
 .model-checklist-meta {
   display: flex;
   align-items: center;
@@ -220,6 +228,13 @@
   max-width: 360px;
 }
 .ai-purpose-provider {
-  margin-top: 2px;
   padding: 0;
+}
+/* Whether the purpose's choice can run, and the way to its provider. */
+.ai-purpose-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
 }

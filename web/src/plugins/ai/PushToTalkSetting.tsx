@@ -8,6 +8,7 @@ import { keysOf, resetRules, rulesFor, saveUserRules, useKeys } from '../../keyb
 import { bindingLabel } from '../../keymap';
 import { useStore } from '../../state/store';
 import { Recorder } from '../../components/KeyboardShortcuts';
+import { Segmented } from '../../ui';
 import { PUSH_TO_TALK } from './pushToTalk';
 
 /** The choices offered by name: Option/Alt held, and tapped twice. */
@@ -29,19 +30,6 @@ export function PushToTalkSetting({ viewOnly }: { viewOnly: boolean }) {
     const err = await saveUserRules(next ? rulesFor(user, defaults, PUSH_TO_TALK, next) : resetRules(user, PUSH_TO_TALK));
     if (err) setError(err);
   };
-  const option = (id: string, label: string, run: () => void) => (
-    <button
-      key={id}
-      type="button"
-      role="radio"
-      aria-checked={choice === id}
-      className={choice === id ? 'on' : ''}
-      disabled={viewOnly}
-      onClick={run}
-    >
-      {label}
-    </button>
-  );
 
   return (
     <div className={`setting ${modified ? 'modified' : ''}`} data-key={PUSH_TO_TALK}>
@@ -51,14 +39,20 @@ export function PushToTalkSetting({ viewOnly }: { viewOnly: boolean }) {
       </div>
       <div className="setting-desc">{t('ai.speech.pushToTalk.desc')}</div>
       <div className="setting-control row-gap">
-        <div className="segmented sm" role="radiogroup" aria-label={t('ai.speech.pushToTalk')}>
-          {option(HOLD, bindingLabel(HOLD), () => void save([HOLD]))}
-          {option(TWICE, bindingLabel(TWICE), () => void save([TWICE]))}
-          {option('other', choice === 'other' ? keys.map(bindingLabel).join(', ') : t('ai.speech.pushToTalk.other'), () =>
-            setRecording(true),
-          )}
-          {option('off', t('ai.speech.pushToTalk.off'), () => void save([]))}
-        </div>
+        <Segmented
+          size="sm"
+          options={[
+            { value: HOLD, label: bindingLabel(HOLD) },
+            { value: TWICE, label: bindingLabel(TWICE) },
+            { value: 'other', label: choice === 'other' ? keys.map(bindingLabel).join(', ') : t('ai.speech.pushToTalk.other') },
+            { value: 'off', label: t('ai.speech.pushToTalk.off') },
+          ]}
+          value={choice}
+          disabled={viewOnly}
+          aria-label={t('ai.speech.pushToTalk')}
+          // Another key is recorded, even when one is set already.
+          onChange={(v) => (v === 'other' ? setRecording(true) : void save(v === 'off' ? [] : [v]))}
+        />
         {recording && (
           <Recorder
             gestures

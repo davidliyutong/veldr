@@ -806,6 +806,76 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
+  // The chosen agent's SDK cannot be set up: the task fails with that code,
+  // naming the agent, and runs nowhere else although other agents and an API
+  // entry are there (no fallback to another provider).
+  test('an SDK that cannot be set up fails the task with its code and is not run on another provider', async () => {
+    const runs: string[] = [];
+    let claudeProbe: { available: boolean; reason?: 'sdk_missing' } = { available: true };
+    let failure = new Fail('sdk_missing', 503, 'claude SDK provisioning failed', { detail: 'fetch failed' });
+    const subs: SubscriptionRunner = {
+      verified: (kind) => kind === 'claude' || kind === 'kimi' || kind === 'grok',
+      probe: async () => [
+        { kind: 'claude', supportedPlatform: true, isolation: 'strict', verified: true, ...claudeProbe },
+        { kind: 'kimi', supportedPlatform: true, isolation: 'ephemeral_home', verified: true, available: true },
+        { kind: 'grok', supportedPlatform: true, isolation: 'ephemeral_home', verified: true, available: true },
+      ],
+      run: async (r) => {
+        runs.push(r.kind);
+        if (r.kind === 'claude') throw failure;
+        return { text: `answer from ${r.kind}`, model: r.kind };
+      },
+      close: async () => {},
+    };
+    const fetched: string[] = [];
+    const h = makeAiHub({
+      ai: {
+        subscriptions: subs,
+        fetch: async (url) => {
+          fetched.push(String(url));
+          return new Response('{}', { status: 500 });
+        },
+      },
+      keys: { openai: 'sk-test' },
+      settings: { 'purpose.ai.explain': 'claude/', 'purpose.ai.translate': 'kimi/' },
+    });
+    try {
+      const run = () => h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'x' }) });
+      const missing = await run();
+      expect(missing.status).toBe(503);
+      expect(await missing.json()).toEqual({
+        error: 'sdk_missing',
+        message: 'claude SDK provisioning failed',
+        detail: 'fetch failed',
+        provider: { id: 'claude' },
+      });
+      expect(runs).toEqual(['claude']);
+
+      runs.length = 0;
+      failure = new Fail('sdk_unavailable', 503, 'sdk_unavailable');
+      const unavailable = await run();
+      expect(unavailable.status).toBe(503);
+      expect(await unavailable.json()).toMatchObject({ error: 'sdk_unavailable', provider: { id: 'claude' } });
+      expect(runs).toEqual(['claude']);
+
+      // An agent whose SDK cannot be had is not ready, and nothing stands in.
+      claudeProbe = { available: false, reason: 'sdk_missing' };
+      const st = (await (await h.request('GET', '/api/p/ai/status')).json()) as {
+        tasks: Record<string, { ready: boolean; provider: string; reason?: string }>;
+      };
+      expect(st.tasks.explain).toMatchObject({ ready: false, provider: 'claude', reason: 'sdk_missing' });
+      expect(st.tasks.translate).toMatchObject({ ready: true, provider: 'kimi' });
+      runs.length = 0;
+      const notReady = await run();
+      expect(notReady.status).toBe(503);
+      expect(await notReady.json()).toMatchObject({ error: 'sdk_missing', provider: { id: 'claude' } });
+      expect(runs).toEqual([]);
+      expect(fetched).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
   test('deduplicates subscription probe() within GET /status and forwards version_unsupported detail through ProviderFail', async () => {
     let probeCalls = 0;
     const subs: SubscriptionRunner = {

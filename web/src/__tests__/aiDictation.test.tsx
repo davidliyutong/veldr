@@ -998,7 +998,7 @@ describe('a dictation session', () => {
       await useDictation.getState().start({ kind: 'terminal', id: 'local\0plain', label: 'sh' });
       useDictation.getState().setBuffer('echo one\necho two\r\necho three');
     });
-    expect(document.body.querySelector('.ai-dictation-note')).toBeTruthy();
+    expect(document.body.querySelector('[data-note="plain-paste"]')).toBeTruthy();
     await act(async () => {
       expect(useDictation.getState().insertBuffer()).toBe(true);
     });
@@ -1017,7 +1017,7 @@ describe('a dictation session', () => {
       await useDictation.getState().start({ kind: 'terminal', id: 'local\0bracket', label: 'zsh' });
       useDictation.getState().setBuffer('echo one\necho two');
     });
-    expect(document.body.querySelector('.ai-dictation-note')).toBeNull();
+    expect(document.body.querySelector('[data-note="plain-paste"]')).toBeNull();
     await act(async () => {
       expect(useDictation.getState().insertBuffer()).toBe(true);
     });

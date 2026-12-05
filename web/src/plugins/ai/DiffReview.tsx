@@ -14,7 +14,7 @@
 //   while the pane is not shown and show in any pane of the same diff.
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
+import { Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
 import type * as MonacoNs from 'monaco-editor';
 import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
@@ -25,6 +25,8 @@ import { GitAiHooksService, serviceRegistry, useService, type GitDiffReviewConte
 import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel, type ReviewItemResult } from './api';
 import { chunkReviewFiles, extractReviewHunks, hunkKey, type ReviewHunk } from './hunks';
 import { useAi } from './state';
+import { Badge } from '../../ui/Badge';
+import { CopyButton } from '../../ui/CopyButton';
 import { cancelDiffReview, diffReview, reviewKey, startReview, updateDiffReview, useDiffReview, watchDiffReview } from './diffReviews';
 
 /** A pane's toolbar and overlay: one bus per pane and diff. */
@@ -175,16 +177,14 @@ interface ReviewCardProps {
   hunk: ReviewHunk;
   item: ReviewItemResult;
   viewOnly: boolean;
-  copied: boolean;
   inline: boolean;
   cardRef?: (el: HTMLDivElement | null) => void;
   onJump: () => void;
-  onCopy: () => void;
   onRegenerate: () => void;
   onClose: () => void;
 }
 
-function ReviewCard({ hunk, item, viewOnly, copied, inline, cardRef, onJump, onCopy, onRegenerate, onClose }: ReviewCardProps) {
+function ReviewCard({ hunk, item, viewOnly, inline, cardRef, onJump, onRegenerate, onClose }: ReviewCardProps) {
   const badge = cachedBadge(item);
   return (
     <div
@@ -198,15 +198,13 @@ function ReviewCard({ hunk, item, viewOnly, copied, inline, cardRef, onJump, onC
           @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
         </button>
         {badge && (
-          <span className="ai-badge ok ai-review-cached" title={badge.title}>
+          <Badge tone="success" className="ai-review-cached" title={badge.title}>
             {badge.label}
-          </span>
+          </Badge>
         )}
         <ReviewSource item={item} />
         <span className="spacer" />
-        <button type="button" className="icon" title={t(copied ? 'ai.copied' : 'ai.copy')} aria-label={t('ai.copy')} onClick={onCopy}>
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-        </button>
+        <CopyButton text={item.summary ?? ''} />
         {!viewOnly && (
           <button
             type="button"
@@ -224,7 +222,7 @@ function ReviewCard({ hunk, item, viewOnly, copied, inline, cardRef, onJump, onC
       </div>
       {item.summary && (
         <div className="ai-review-card-body small">
-          <Markdown text={item.summary} variant="compact" className="ai-review-md" />
+          <Markdown text={item.summary} variant="compact" />
         </div>
       )}
     </div>
@@ -467,7 +465,6 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   const lang = locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 
   const [hunks, setHunks] = useState<ReviewHunk[]>([]);
-  const [copiedKey, setCopiedKey] = useState<string>();
   // The hub's cached explanations of this file (undefined: not known), read
   // again after each review and clear (cacheTick).
   const [cacheCount, setCacheCount] = useState<number>();
@@ -493,7 +490,6 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   // previous one goes (its reviews go on, diffReviews.ts).
   useEffect(() => {
     setHunks([]);
-    setCopiedKey(undefined);
     setCacheCount(undefined);
     zoneHeights.current.clear();
   }, [key]);
@@ -931,17 +927,9 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       hunk={hunk}
       item={item}
       viewOnly={viewOnly}
-      copied={copiedKey === hk}
       inline={inlineCard}
       cardRef={inlineCard ? zones?.cardRef(hk) : undefined}
       onJump={() => ctx.editor?.getModifiedEditor().revealLineInCenter(hunk.startLine)}
-      onCopy={() => {
-        if (!item.summary) return;
-        void navigator.clipboard?.writeText(item.summary).then(() => {
-          setCopiedKey(hk);
-          setTimeout(() => setCopiedKey(undefined), 1500);
-        });
-      }}
       onRegenerate={() => void clearHunk(hunk, true)}
       onClose={() =>
         setExpanded((prev) => {

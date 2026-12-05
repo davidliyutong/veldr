@@ -4,8 +4,11 @@
 // where the purpose takes them). Choosing writes provider and model
 // together (purpose.<id> = "<provider>/<model>"), so another provider
 // never keeps the previous one's model. A value no longer offered stays
-// listed, marked, until something else is chosen; a model typed in is
-// used with the provider chosen and added to its models.
+// listed, marked with why (its provider off or gone, its list still
+// loading, the model withdrawn), until something else is chosen. Each
+// provider's group says where it runs and how it is paid for. A model typed
+// in is offered as an explicit item, "Add “x” to <provider> and use it",
+// never added silently.
 
 import { useEffect, useMemo } from 'react';
 import { hasMessage, t, type MessageKey } from '../i18n';
@@ -50,7 +53,9 @@ export function ModelPicker(p: ModelPickerProps) {
   const items = useMemo(() => {
     const out: PickerItem[] = [{ value: '', label: t('aiProviders.picker.off') }];
     for (const e of entries) {
-      const group = nameOf(e);
+      // Where it runs and how it is paid for, beside its name.
+      const where = e.type === 'agent' || e.type === 'local' ? e.type : 'api';
+      const group = `${nameOf(e)} · ${t(`aiProviders.picker.where.${where}` as MessageKey)}`;
       const icon = <ProviderLogo provider={logoOf(e)} />;
       const note = e.status.available ? undefined : t('aiProviders.picker.entryUnavailable', { why: reasonLabel(e.status.reason) });
       if (p.purpose.allowDefault && e.type === 'agent')
@@ -75,10 +80,21 @@ export function ModelPicker(p: ModelPickerProps) {
     if (p.value && !out.some((i) => i.value === p.value)) {
       const v = parsePurpose(p.value);
       const e = v && providers.find((x) => x.id === v.provider);
+      const listKey = e && (e.type === 'agent' && machine ? `${e.id}\n${machine}` : e.id);
+      // Why the value is not among the offered ones.
+      const why = !e
+        ? t('aiProviders.ready.removed')
+        : !e.enabled
+          ? t('aiProviders.ready.providerOff', { provider: nameOf(e) })
+          : !e.caps.includes(p.purpose.needs)
+            ? t('aiProviders.picker.cannot')
+            : listKey && !models[listKey]?.models
+              ? t('aiProviders.picker.loading')
+              : t('aiProviders.picker.unavailable');
       out.splice(1, 0, {
         value: p.value,
         label: v ? `${e ? nameOf(e) : v.provider} · ${v.model || t('aiProviders.picker.default')}` : p.value,
-        description: t('aiProviders.picker.unavailable'),
+        description: why,
       });
     }
     return out;
@@ -98,7 +114,13 @@ export function ModelPicker(p: ModelPickerProps) {
       emptyText={entries.length ? t('aiProviders.picker.noMatch') : t('aiProviders.picker.noProviders')}
       create={
         target && target.type !== 'local'
-          ? (q) => (MODEL_RE.test(q.trim()) ? t('aiProviders.picker.use', { model: q.trim(), provider: nameOf(target) }) : undefined)
+          ? (q) =>
+              MODEL_RE.test(q.trim())
+                ? t(p.canAdd && !target.manualModels.includes(q.trim()) ? 'aiProviders.picker.addUse' : 'aiProviders.picker.use', {
+                    model: q.trim(),
+                    provider: nameOf(target),
+                  })
+                : undefined
           : undefined
       }
       onCreate={(q) => {

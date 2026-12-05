@@ -12,6 +12,13 @@ import './ai.css';
 /** The registry's settings section (backend/features/providers/purpose.ts SECTION). */
 export const AI_SECTION = 'aiproviders';
 
-registerCorePage({ id: AI_PAGE, order: 75, label: () => t('settings.section.aiproviders'), component: AiPage, sections: [AI_SECTION] });
+registerCorePage({
+  id: AI_PAGE,
+  order: 75,
+  domain: 'ai',
+  label: () => t('settings.section.aiproviders'),
+  component: AiPage,
+  sections: [AI_SECTION],
+});
 registerCoreMessages('providers', (_m, data) => providersMessage(data));
 registerCoreControl({ matches: (key) => key.startsWith('purpose.'), component: PurposeControl as never });

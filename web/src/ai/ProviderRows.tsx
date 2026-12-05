@@ -8,15 +8,20 @@ import type { MouseEvent, ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, Plus } from 'lucide-react';
 import { t } from '../i18n';
 import { ProviderLogo } from '../plugins/usage/logos';
+import { Switch } from '../ui';
 
 export interface ProviderRow {
   id: string;
+  /** The heading it is listed under (rows of a group are adjacent). */
+  group?: string;
   /** The mark (usage/logos.tsx ProviderLogo's provider). */
   logo: string;
   name: string;
   summary?: string;
   /** A muted second line (why it cannot be used now). */
   note?: string;
+  /** A state a feature knows of it, beside its name (a badge). */
+  status?: ReactNode;
   on: boolean;
   /** The switch cannot be changed (a flag, a viewer). */
   locked?: boolean;
@@ -46,7 +51,12 @@ export function ProviderRows({
 }) {
   return (
     <div className={`provider-rows ${className}`}>
-      {rows.map((r) => (
+      {rows.map((r, i) => [
+        r.group && r.group !== rows[i - 1]?.group && (
+          <h4 key={`group:${r.group}`} className="settings-group">
+            {r.group}
+          </h4>
+        ),
         <div
           key={r.id}
           className={['setting provider-row', !r.on && 'off', r.modified && 'modified'].filter(Boolean).join(' ')}
@@ -66,25 +76,17 @@ export function ProviderRows({
               <span className="setting-title ellipsis">{r.name}</span>
               {r.note && <span className="provider-row-note muted small ellipsis">{r.note}</span>}
             </span>
+            {r.status}
             {r.summary && <span className="provider-row-summary muted ellipsis">{r.summary}</span>}
           </button>
           {!r.noSwitch && (
-            <button
-              type="button"
-              role="switch"
-              className="switch"
-              aria-checked={r.on}
-              aria-label={toggleLabel(r)}
-              disabled={r.locked || !onToggle}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggle?.(r.id, !r.on);
-              }}
-            />
+            <div onClick={(e) => e.stopPropagation()}>
+              <Switch checked={r.on} aria-label={toggleLabel(r)} disabled={r.locked || !onToggle} onChange={(on) => onToggle?.(r.id, on)} />
+            </div>
           )}
           <ChevronRight className="provider-row-chevron" aria-hidden />
-        </div>
-      ))}
+        </div>,
+      ])}
       {onAdd && (
         <button type="button" className="btn sm provider-rows-add" onClick={onAdd}>
           <Plus aria-hidden /> {addLabel}
@@ -95,11 +97,24 @@ export function ProviderRows({
 }
 
 /** The head of one provider's page: Back, its mark and name, and its actions. */
-export function ProviderPageHead({ logo, name, onBack, actions }: { logo: string; name: string; onBack(): void; actions?: ReactNode }) {
+export function ProviderPageHead({
+  logo,
+  name,
+  onBack,
+  backLabel,
+  actions,
+}: {
+  logo: string;
+  name: string;
+  onBack(): void;
+  /** Where Back goes, when not the list. */
+  backLabel?: string;
+  actions?: ReactNode;
+}) {
   return (
     <>
       <button type="button" className="sm provider-page-back" data-action="back" onClick={onBack}>
-        <ArrowLeft aria-hidden /> {t('aiProviders.back')}
+        <ArrowLeft aria-hidden /> {backLabel ?? t('aiProviders.back')}
       </button>
       <div className="provider-page-head">
         <h4 className="provider-page-title">

@@ -8,10 +8,12 @@
 // (selectionScope.ts): select-all and drags select only the result. Copy,
 // Cancel while it runs, Close (Escape); its foot names the provider (by its
 // name in the registry) and the model that answered.
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Languages, LoaderCircle, Sparkles, X } from 'lucide-react';
+import { Languages, Sparkles, X } from 'lucide-react';
 import { t } from '../../i18n';
+import { CopyButton } from '../../ui/CopyButton';
+import { Spinner } from '../../ui/Spinner';
 import { Markdown } from '../../markdown/Markdown';
 import { useAnchoredFloat, workspaceRect, type FloatSpot } from '../../components/anchoredFloat';
 import { selectScope } from '../../selectionScope';
@@ -25,13 +27,8 @@ export function ResultOverlay() {
   const setTranslateLanguage = useAi((s) => s.setTranslateLanguage);
   const cancelOverlay = useAi((s) => s.cancelOverlay);
   const closeOverlay = useAi((s) => s.closeOverlay);
-  const [copied, setCopied] = useState(false);
   const open = !!overlay?.open;
   const anchor = overlay?.anchor;
-
-  useEffect(() => {
-    setCopied(false);
-  }, [overlay?.result, overlay?.open]);
 
   useEscapeLayer(open, closeOverlay);
 
@@ -46,14 +43,6 @@ export function ResultOverlay() {
   );
 
   if (!overlay?.open || typeof document === 'undefined') return null;
-
-  const copy = () => {
-    if (!overlay.result) return;
-    void navigator.clipboard?.writeText(overlay.result).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
-  };
 
   const title = t(overlay.task === 'explain' ? 'ai.explain.title' : 'ai.translate.title');
   const plain = !resultIsMarkdown(overlay);
@@ -87,11 +76,7 @@ export function ResultOverlay() {
             />
           )}
           <span className="spacer" />
-          {overlay.result && (
-            <button type="button" className="ghost sm" onClick={copy}>
-              {copied ? <Check /> : <Copy />} {t(copied ? 'ai.copied' : 'ai.copy')}
-            </button>
-          )}
+          {overlay.result && <CopyButton text={overlay.result} withText className="ghost" />}
           <button type="button" className="ghost sm icon" title={t('ai.close')} aria-label={t('ai.close')} onClick={closeOverlay}>
             <X />
           </button>
@@ -99,7 +84,7 @@ export function ResultOverlay() {
         <div className="ai-overlay-body" {...selectScope}>
           {overlay.loading && (
             <div className="ai-overlay-status muted">
-              <LoaderCircle className="spin" aria-hidden /> {t('ai.running')}
+              <Spinner /> {t('ai.running')}
             </div>
           )}
           {!overlay.loading && overlay.cancelled && !overlay.result && !overlay.error && (
@@ -109,7 +94,7 @@ export function ResultOverlay() {
             <div className="ai-overlay-error" role="alert">
               {overlay.error}
               {fixedInSettings(overlay.errorCode) && (
-                <button type="button" className="sm ai-overlay-setup" onClick={() => openTaskSettings(overlay.task)}>
+                <button type="button" className="sm" onClick={() => openTaskSettings(overlay.task)}>
                   {t('ai.setup')}
                 </button>
               )}

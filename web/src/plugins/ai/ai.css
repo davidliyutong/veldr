@@ -53,7 +53,7 @@
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-md);
   max-height: 160px;
   overflow: auto;
 }
@@ -157,7 +157,7 @@
 
 .ai-overlay-error {
   color: var(--error);
-  font-size: 12.5px;
+  font-size: var(--fs-md);
   overflow-wrap: anywhere;
 }
 
@@ -181,7 +181,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: var(--fs-md);
   line-height: 1.55;
 }
 
@@ -203,16 +203,6 @@
   gap: 16px;
 }
 
-.ai-privacy-callout {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.ai-privacy-callout p {
-  margin: 4px 0 0;
-}
-
 .ai-settings-block {
   display: flex;
   flex-direction: column;
@@ -226,38 +216,16 @@
   gap: 8px;
   flex-wrap: wrap;
 }
-
-.ai-provider-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 8px;
+/* The heading's own top margin goes to the row, so its button lines up. */
+.ai-settings-head {
+  margin-top: 22px;
 }
-
-.ai-provider-card {
-  padding: 8px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--card);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ai-provider-card.is-ready {
-  border-color: color-mix(in srgb, var(--done) 45%, var(--line-2));
-}
-
-.ai-provider-name {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 500;
+.ai-settings-head > .settings-group {
+  margin: 0;
 }
 
 .ai-badge {
-  font-size: 11px;
+  font-size: var(--fs-sm);
   padding: 1px 6px;
   border-radius: 999px;
   white-space: nowrap;
@@ -302,34 +270,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 13px;
-}
-
-.ai-task-controls {
-  display: grid;
-  grid-template-columns: minmax(160px, 1fr) minmax(180px, 1.3fr);
-  gap: 8px;
-}
-
-.ai-task-controls select,
-.ai-task-controls input {
-  padding: 5px 8px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--field);
-  color: var(--fg);
-  font-size: 12.5px;
-}
-
-.ai-field-error {
-  color: var(--error);
-  font-size: 12px;
-}
-
-.ai-cache-scopes {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  font-size: var(--fs-base);
 }
 
 .ai-cache-machine {
@@ -346,14 +287,6 @@
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.ai-cache-scope-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border-top: 1px solid var(--line);
 }
 
 .ai-usage-kpis {
@@ -373,7 +306,7 @@
 }
 
 .ai-kpi strong {
-  font-size: 16px;
+  font-size: var(--fs-xl);
 }
 
 .ai-usage-table {
@@ -429,7 +362,7 @@
 
 .ai-hunk-glyph::before {
   content: '✦';
-  font-size: 11px;
+  font-size: var(--fs-sm);
   color: var(--accent);
 }
 
@@ -442,7 +375,7 @@
 }
 
 .ai-hunk-chip {
-  font-size: 11px;
+  font-size: var(--fs-sm);
   line-height: 1.2;
   padding: 2px 7px;
   border-radius: 999px;
@@ -499,7 +432,7 @@
   color: var(--ds-color-foreground);
   box-shadow: 0 1px 4px var(--shadow);
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
-  font-size: 12.5px;
+  font-size: var(--fs-md);
   line-height: 1.5;
   letter-spacing: normal;
   white-space: normal;
@@ -554,7 +487,7 @@
 .ai-review-card-body {
   min-width: 0;
   line-height: 1.45;
-  font-size: 12.5px;
+  font-size: var(--fs-md);
 }
 
 /* The batch drawer's "n cached · Clear". */
@@ -589,17 +522,7 @@
   white-space: break-spaces;
 }
 
-/* Local engines & pinned model manager */
-.ai-engine-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  padding: 6px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--card);
-}
-
+/* Local models (LocalModels.tsx) */
 .ai-model-list {
   display: flex;
   flex-direction: column;
@@ -621,12 +544,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-
-.ai-model-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .ai-model-progress-row {
@@ -836,7 +753,7 @@
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
   font: inherit;
-  font-size: 0.85em;
+  font-size: var(--fs-xs);
   line-height: 1.35;
   opacity: 0.75;
 }
@@ -873,4 +790,81 @@
   background: var(--card);
   font-weight: 400;
   vertical-align: middle;
+}
+
+/* ---- Settings › AI Assistant: statistics and review cache ---- */
+/* The period every statistic of the tab counts. */
+.ai-stats-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.ai-stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.ai-stats-hint {
+  color: var(--warning);
+}
+/* What keeps a task from running, under its model. */
+.ai-task-why {
+  color: var(--warning);
+}
+/* The latency buckets as bars: each column as high as its count. */
+.ai-latency {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  align-items: end;
+  gap: 6px;
+  height: 7rem;
+  padding-top: 4px;
+}
+.ai-latency-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: stretch;
+  gap: 4px;
+  height: 100%;
+  min-width: 0;
+}
+.ai-latency-bar {
+  min-height: 2px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: var(--accent);
+}
+.ai-latency-label {
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Cached explanations: machine › repository › file, each with its size and
+   a Clear button at the end of its row. */
+.ai-cache-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ai-cache-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ai-cache-row > .ellipsis {
+  flex: 1;
+  min-width: 0;
+}
+.ai-cache-repo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 12px;
+}
+.ai-cache-file {
+  padding-left: 12px;
 }

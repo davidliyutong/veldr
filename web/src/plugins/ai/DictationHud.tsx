@@ -10,8 +10,9 @@
 // cut short when there is no room, so the buttons below never move.
 import { memo, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, CircleAlert, FileCode, LoaderCircle, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
+import { Check, CircleAlert, FileCode, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
 import { t } from '../../i18n';
+import { Spinner } from '../../ui/Spinner';
 import { useKeys } from '../../keybindings';
 import { keyHint } from '../../keymap';
 import { gestureOf, keyLabel } from '../../keys';
@@ -70,7 +71,7 @@ function StateLabel({ phase, flushing, autoPaused }: { phase: DictationPhase; fl
   if (phase === 'connecting' || flushing)
     return (
       <span className="ai-dictation-state">
-        <LoaderCircle className="spin" aria-hidden />
+        <Spinner />
         {t(phase === 'connecting' ? 'ai.speech.connecting' : 'ai.speech.flushing')}
       </span>
     );
@@ -174,7 +175,11 @@ export function DictationHud() {
             }
           }}
         />
-        {showPlainPasteNote && <div className="muted small ai-dictation-note">{t('ai.speech.plainPasteNote')}</div>}
+        {showPlainPasteNote && (
+          <div className="muted small" data-note="plain-paste">
+            {t('ai.speech.plainPasteNote')}
+          </div>
+        )}
         {error && <div className="ai-overlay-error small">{error}</div>}
       </div>
     ) : (
@@ -200,7 +205,7 @@ export function DictationHud() {
           {phase === 'listening' && <DictationMeter />}
           {(working > 0 || polishing) && (
             <span className="ai-dictation-state small muted">
-              <LoaderCircle className="spin" aria-hidden />
+              <Spinner />
               {t(polishing ? 'ai.speech.polishing' : 'ai.speech.working')}
             </span>
           )}

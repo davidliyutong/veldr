@@ -55,7 +55,7 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
     .click();
   const aiRow = dialog.locator('.plugin-row[data-plugin="ai"]');
   await expect(aiRow).toBeVisible();
-  await aiRow.locator('input[type=checkbox]').click();
+  await aiRow.locator('[role=switch]').click();
 
   // Status route is now live and lists all 7 tasks and the local models.
   await expect.poll(async () => (await instance.fetch('GET', '/api/p/ai/status')).status, { timeout: 10_000 }).toBe(200);
@@ -71,8 +71,8 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   ]);
 
   // The AI assistant's page: read-only summary of all 7 tasks linking to
-  // Settings › AI Providers › Purposes, then translation, dictation, completion
-  // with its statistics, the cache, the usage.
+  // Settings › AI Providers › Purposes, then translation, dictation and
+  // completion; statistics and the review cache on tabs of their own.
   await dialog
     .locator('.settings-nav button')
     .filter({ hasText: /^AI Assistant$/ })
@@ -80,8 +80,10 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   await expect(dialog.locator('[data-ai-models-summary] .ai-task-row')).toHaveCount(7);
   await expect(dialog.locator('.ai-task-row .picker-button')).toHaveCount(0);
   await expect(dialog).toContainText('Inline completion');
-  await expect(dialog).toContainText('Cached review explanations');
   await expect(dialog).not.toContainText('OPENAI_API_KEY');
+  await dialog.locator('[role=tab][data-value="cache"]').click();
+  await expect(dialog).toContainText('Cached review explanations');
+  await dialog.locator('[role=tab][data-value="settings"]').click();
 
   // Following a task summary link opens canonical Settings › AI Providers › Purposes with all 7 task pickers.
   await dialog.locator('[data-ai-models-summary] .ai-task-row button.link').first().click();

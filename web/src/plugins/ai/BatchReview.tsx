@@ -31,6 +31,9 @@ import {
 import { cachedBadge, ReviewSource } from './DiffReview';
 import { chunkReviewFiles, extractReviewHunks, hunkKey } from './hunks';
 import { useAi } from './state';
+import { StatusBadge } from '../../ui/Badge';
+import { ErrorState } from '../../ui/States';
+import type { Status } from '../../ui/status';
 
 export { chunkReviewFiles } from './hunks';
 
@@ -408,11 +411,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           {batch.running && (
             <div className="muted small">{t('ai.review.batchProgress', { done: batch.doneFiles, total: batch.totalFiles })}</div>
           )}
-          {batch.error && (
-            <div className="ai-overlay-error" role="alert">
-              {batch.error}
-            </div>
-          )}
+          {batch.error && <ErrorState onRetry={batch.running ? undefined : () => void runBatch()}>{batch.error}</ErrorState>}
           {!batch.running && !batch.error && batch.items.length === 0 && <div className="muted small">{t('ai.review.batchEmpty')}</div>}
           {batch.items.map((it, idx) => {
             const m = batch.meta[itemMetaKey(it.path, it.hunkId, it.contentHash)];
@@ -424,8 +423,12 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
                   : it.reason
                     ? reviewItemText(it.reason, it.detail)
                     : '';
-            const badgeCls =
-              it.status === 'ok' || it.status === 'cached' || it.status === 'joined' ? 'ok' : it.status === 'error' ? 'err' : 'off';
+            const badgeStatus: Status =
+              it.status === 'ok' || it.status === 'cached' || it.status === 'joined'
+                ? 'ready'
+                : it.status === 'error'
+                  ? 'error'
+                  : 'unavailable';
             const badge = statusBadge(it);
             return (
               <div key={`${it.path}-${it.hunkId}-${idx}`} className="ai-review-card">
@@ -465,13 +468,13 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
                   </button>
                   <span className="spacer" />
                   <ReviewSource item={it} />
-                  <span className={`ai-badge ${badgeCls}`} title={badge.title}>
+                  <StatusBadge status={badgeStatus} title={badge.title}>
                     {badge.label}
-                  </span>
+                  </StatusBadge>
                 </div>
                 {it.summary && (
                   <div className="ai-review-card-body small">
-                    <Markdown text={it.summary} variant="compact" className="ai-review-md" />
+                    <Markdown text={it.summary} variant="compact" />
                   </div>
                 )}
                 {!it.summary && reasonMsg && (

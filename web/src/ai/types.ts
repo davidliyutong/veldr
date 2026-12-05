@@ -3,7 +3,9 @@
 
 export type ProviderType = 'openai' | 'anthropic' | 'gemini' | 'openai-compatible' | 'agent' | 'local';
 export type ApiType = 'openai' | 'anthropic' | 'gemini' | 'openai-compatible';
-export type AgentKind = 'claude' | 'codex' | 'agy' | 'kimi' | 'grok';
+/** A coding agent's kind (conversation/kinds.ts, the registry's agents
+ * with a chat); an agent entry's id is its kind. */
+export type AgentKind = string;
 export type FimStyle = 'completions-suffix' | 'mistral-fim';
 export type Capability = 'text' | 'fim' | 'speech' | `chat:${AgentKind}`;
 

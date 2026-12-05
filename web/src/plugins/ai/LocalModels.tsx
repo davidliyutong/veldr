@@ -10,6 +10,7 @@ import type { ProviderPanelProps } from '../../ai/panels';
 import { usePluginOn } from '../registry';
 import { aiApi, aiErrorText, formatBytes, reasonText, type RuntimeInstallStatus } from './api';
 import { useAi } from './state';
+import './ai.css';
 
 type Engine = { available: boolean; activeBackend?: 'metal' | 'cuda' | 'cpu'; fallback?: boolean; reason?: string };
 
@@ -50,7 +51,7 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
   return (
     <div className="ai-model-card ai-runtime-card" data-ai-runtime="">
       <div className="ai-model-head">
-        <div className="ai-model-name">
+        <div>
           <strong>{t('ai.runtime.title')}</strong>
           <span className="small muted">{meta ? `${t('ai.runtime.desc')} · ${meta}` : t('ai.runtime.desc')}</span>
         </div>
@@ -144,6 +145,9 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
         </p>
       )}
       <div className="ai-model-list">
+        {/* The voice detection model is part of the speech model: the hub
+            installs and removes it with that model, whose row shows the
+            one download's progress. */}
         {(status?.models ?? [])
           .filter((m) => m.role !== 'vad')
           .map((m) => {
@@ -154,7 +158,7 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
             return (
               <div key={m.id} className="ai-model-card" data-model={m.id}>
                 <div className="ai-model-head">
-                  <div className="ai-model-name">
+                  <div>
                     <strong>{m.title}</strong>
                     <span className="small muted">
                       {t(`ai.local.role.${m.role}` as MessageKey)} · {formatBytes(m.sizeBytes)} · {m.license}
