@@ -5,7 +5,7 @@ import { bool, defineModule, enumOf, int } from '#kernel/config/settings/index.t
 const section = 'git';
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 67, plugin: 'git' }],
+  sections: [{ id: section, order: 62, domain: 'plugins', plugin: 'git' }],
   settings: {
     /** What editors and diffs do with a file whose lines end in more than
      * one way (LF and CRLF): keep each line's ending, unify them, or open
@@ -30,6 +30,6 @@ export const settings = defineModule({
     'git.confirmSync': bool({ owner: 'ui', default: false, section, order: 31 }),
     /** The commits a page of the graph pane reads (the machine's pages are
      * at most 1000). */
-    'git.graphPageSize': int({ owner: 'ui', default: 300, min: 50, max: 1000, step: 50, section, order: 40 }),
+    'git.graphPageSize': int({ owner: 'ui', default: 300, min: 50, max: 1000, step: 50, section, order: 40, advanced: true }),
   },
 });

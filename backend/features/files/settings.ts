@@ -13,7 +13,7 @@ const MAX_PATTERN = 200;
 const section = 'files';
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 66, plugin: 'files' }],
+  sections: [{ id: section, order: 61, domain: 'plugins', plugin: 'files' }],
   settings: {
     /** Names starting with a dot are shown, in browsers that did not choose
      * with the panel's eye button. */

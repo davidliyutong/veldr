@@ -22,5 +22,5 @@ export function toggles(features: readonly Switchable[]): Module {
       if (f.toggle === undefined)
         settings[`plugins.${f.id}.enabled`] = bool({ owner: 'backend', default: !f.defaultOff, section: 'plugins', order });
     });
-  return Object.keys(settings).length > 0 ? defineModule({ sections: [{ id: 'plugins', order: 65 }], settings }) : {};
+  return Object.keys(settings).length > 0 ? defineModule({ sections: [{ id: 'plugins', order: 60, domain: 'plugins' }], settings }) : {};
 }

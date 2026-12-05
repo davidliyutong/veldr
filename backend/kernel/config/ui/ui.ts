@@ -76,12 +76,12 @@ function themeColors(theme: 'dark' | 'light', base: number): Record<string, Sett
 /** The user interfaces' sections and settings. */
 export const UI = defineModule({
   sections: [
-    { id: 'appearance', order: 10 },
-    { id: 'layout', order: 20 },
-    { id: 'terminal', order: 30 },
-    { id: 'colors', order: 40 },
-    { id: 'notifications', order: 50 },
-    { id: 'performance', order: 90, advanced: true },
+    { id: 'appearance', order: 10, domain: 'general' },
+    { id: 'layout', order: 20, domain: 'general' },
+    { id: 'terminal', order: 30, domain: 'terminal' },
+    { id: 'colors', order: 40, domain: 'terminal' },
+    { id: 'notifications', order: 50, domain: 'general' },
+    { id: 'performance', order: 90, domain: 'system' },
   ],
   settings: {
     // The terminals a page keeps attached while another tab, workspace or
@@ -100,7 +100,14 @@ export const UI = defineModule({
     // The accent of the chrome (spec/tokens.json themes); the neutrals are
     // the same in every one.
     'appearance.colorTheme': enumOf([firstTheme!, ...otherThemes], { owner: 'ui', default: firstTheme!, section: 'appearance', order: 15 }),
-    'appearance.language': enumOf(['auto', 'en', 'zh-CN'], { owner: 'ui', default: 'auto', section: 'appearance', order: 20 }),
+    // Read once, when the page starts: a change reloads the window.
+    'appearance.language': enumOf(['auto', 'en', 'zh-CN'], {
+      owner: 'ui',
+      default: 'auto',
+      section: 'appearance',
+      order: 20,
+      effect: 'reload',
+    }),
     'appearance.uiFontSize': int({ owner: 'ui', default: 13, min: 11, max: 20, section: 'appearance', order: 30 }),
     'appearance.uiFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 31 }),
     'appearance.uiCjkFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 32 }),
@@ -127,6 +134,8 @@ export const UI = defineModule({
       step: 5,
       section: 'appearance',
       order: 37,
+      // Only a material shows through.
+      requires: [{ key: 'window.material', values: otherMaterials }],
     }),
 
     // How long a close of a pane, tab or workspace can be undone, in
@@ -180,6 +189,8 @@ export const UI = defineModule({
       section: 'terminal',
       group: 'cursor',
       order: 55,
+      // A block has no thickness of its own.
+      requires: [{ key: 'terminal.cursorStyle', values: ['bar', 'underline'] }],
     }),
     'terminal.cursorBlink': bool({ owner: 'ui', default: true, section: 'terminal', group: 'cursor', order: 60 }),
     'terminal.scrollback': int({

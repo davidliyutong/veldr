@@ -11,7 +11,7 @@ export const COLLAB_APPROVAL_TIMEOUT = 'collab.approvalTimeout';
 export const COLLAB_WAIT_TIMEOUT = 'collab.waitTimeout';
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 77, plugin: 'collab' }],
+  sections: [{ id: section, order: 79, domain: 'ai', plugin: 'collab' }],
   settings: {
     [COLLAB_MCP_DEFAULT]: bool({
       owner: 'backend',

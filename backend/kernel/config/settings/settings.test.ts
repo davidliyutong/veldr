@@ -121,6 +121,60 @@ describe('settings', () => {
 
   // Command line, then the machine's own value, then the global value,
   // then the default.
+  // What a setting says of others names settings that exist, with values
+  // they can have; the API lists it as set.
+  test('requirements, vocabularies and inheritance', () => {
+    const base = {
+      'a.on': bool({ owner: 'backend', default: false, section: 's', order: 1 }),
+      'a.mode': enumOf(['x', 'y'], { owner: 'backend', default: 'x', section: 's', order: 2, vocab: 'v', control: 'select' }),
+    };
+    const make = (settings: Record<string, ReturnType<typeof bool> | ReturnType<typeof enumOf>>) =>
+      new Settings('', { modules: [defineModule({ sections: [{ id: 's', order: 1 }], settings: { ...base, ...settings } })] });
+    const ok = make({
+      'a.mode.k': enumOf(['inherit', 'x', 'y'], {
+        owner: 'backend',
+        default: 'inherit',
+        section: 's',
+        order: 3,
+        inheritsFrom: 'a.mode',
+        optionRequires: { y: [{ key: 'a.on', values: [true] }] },
+        entity: { kind: 'agent', id: 'k' },
+        requires: [{ key: 'a.on', values: [true] }],
+        effect: 'newChats',
+        advanced: true,
+      }),
+    });
+    expect(ok.definitions().find((d) => d.key === 'a.mode.k')).toMatchObject({
+      inheritsFrom: 'a.mode',
+      optionRequires: { y: [{ key: 'a.on', values: [true] }] },
+      entity: { kind: 'agent', id: 'k' },
+      requires: [{ key: 'a.on', values: [true] }],
+      effect: 'newChats',
+      advanced: true,
+    });
+    expect(ok.definitions().find((d) => d.key === 'a.mode')).toMatchObject({ vocab: 'v', control: 'select' });
+    expect(Object.keys(ok.definitions().find((d) => d.key === 'a.on')!)).not.toContain('requires');
+    const refused = (settings: Parameters<typeof make>[0], why: RegExp) => expect(() => make(settings)).toThrow(why);
+    refused(
+      { 'b.x': bool({ owner: 'backend', default: false, section: 's', requires: [{ key: 'no.such', values: [true] }] }) },
+      /unknown setting no\.such/,
+    );
+    refused(
+      { 'b.x': bool({ owner: 'backend', default: false, section: 's', requires: [{ key: 'a.mode', values: ['z'] }] }) },
+      /not one of its values/,
+    );
+    refused(
+      { 'b.x': enumOf(['p', 'q'], { owner: 'backend', default: 'p', section: 's', optionRequires: { r: [] } as never }) },
+      /optionRequires names r/,
+    );
+    refused(
+      { 'b.x': enumOf(['inherit', 'z'], { owner: 'backend', default: 'inherit', section: 's', inheritsFrom: 'a.mode' }) },
+      /z is not a value of a\.mode/,
+    );
+    refused({ 'b.x': bool({ owner: 'backend', default: false, section: 's', entity: { kind: 'agent', id: 'k' } }) }, /not about k/);
+    expect(() => enumOf(['x'], { owner: 'backend', default: 'x', section: 's', inheritsFrom: 'a.mode' })).toThrow(/inherit/);
+  });
+
   test('merge order', () => {
     const { s, path } = newStore();
     expect(s.get('a.size')).toBe(13);
@@ -476,6 +530,67 @@ describe('settings', () => {
     expect((readFile(path) as Record<string, unknown>)['[machine:m2]']).toEqual({ 'b.on': false });
   });
 
+  // A number that may not exceed another (a run's timeout, at most the
+  // longest allowed): refused above it, and that one refused below it,
+  // for the global value and each machine it applies to; a reset too.
+  test('a number at most another', () => {
+    const m = defineModule({
+      sections: [{ id: 's', order: 1 }],
+      settings: {
+        'r.max': int({ owner: 'backend', default: 600, min: 5, max: 3600, scope: 'machine', section: 's', order: 1 }),
+        'r.timeout': int({ owner: 'backend', default: 120, min: 5, max: 3600, scope: 'machine', section: 's', order: 2, atMost: 'r.max' }),
+      },
+    });
+    const path = join(tempDir(), 'settings.json');
+    writeFileSync(path, `{"[machine:m1]": {"r.max": 200}}`, { mode: 0o600 });
+    const s = new Settings(path, { modules: [m] });
+    s.load();
+    expect(s.definitions().find((d) => d.key === 'r.timeout')).toMatchObject({ atMost: 'r.max' });
+    const why = (fn: () => void) => failOf(fn).body?.detail;
+    expect(why(() => s.set('r.timeout', '', 700))).toBe('invalid value: r.timeout: must be at most r.max (600)');
+    // m1's own limit is lower: a global value above it is refused too.
+    expect(why(() => s.set('r.timeout', '', 300))).toBe('invalid value: r.timeout: must be at most r.max (200)');
+    s.set('r.timeout', '', 150);
+    expect(why(() => s.set('r.max', '', 100))).toBe('invalid value: r.max: must be at least r.timeout (150)');
+    expect(why(() => s.set('r.max', 'm1', 140))).toBe('invalid value: r.max: must be at least r.timeout (150)');
+    s.set('r.timeout', 'm1', 180);
+    s.set('r.max', '', 1000);
+    s.set('r.timeout', '', 900);
+    // m1's own limit (200) would fall back to 1000: fine; the global limit
+    // back to its default (600) is below the global timeout (900): refused.
+    s.reset('r.max', 'm1');
+    expect(why(() => s.reset('r.max', ''))).toBe('invalid value: r.max: must be at least r.timeout (900)');
+    expect(
+      () =>
+        new Settings('', {
+          modules: [
+            defineModule({
+              sections: [{ id: 's', order: 1 }],
+              settings: { 'r.t': int({ owner: 'backend', default: 1, section: 's', atMost: 'r.none' }) },
+            }),
+          ],
+        }),
+    ).toThrow(/not two number settings/);
+  });
+
+  // An SSH machine whose address changed gets a new id: its own values go
+  // with it rather than staying behind under the old one.
+  test('a machine’s own values move to the machine that replaces it', () => {
+    const { s, path } = newStore(`{"[machine:old]": {"b.on": false, "b.path": "/p"}, "[machine:taken]": {"b.on": true}}`);
+    const changes: string[] = [];
+    s.onChange((cs) => changes.push(...cs.map((c) => `${c.machine}:${c.key}`)));
+    expect(s.moveMachine('old', 'new')).toBe(2);
+    const file = readFile(path) as Record<string, unknown>;
+    expect(file['[machine:old]']).toBeUndefined();
+    expect(file['[machine:new]']).toEqual({ 'b.on': false, 'b.path': '/p' });
+    expect(s.bool('b.on', 'new')).toBe(false);
+    expect(changes.sort()).toEqual(['new:b.on', 'new:b.path', 'old:b.on', 'old:b.path']);
+    // Nothing to move, or a machine with values of its own already: unchanged.
+    expect(s.moveMachine('old', 'other')).toBe(0);
+    expect(s.moveMachine('new', 'taken')).toBe(0);
+    expect((readFile(path) as Record<string, unknown>)['[machine:taken]']).toEqual({ 'b.on': true });
+  });
+
   test('state and definitions as JSON', () => {
     const { s } = newStore(`{"[machine:z]": {"b.on": false}, "[machine:a]": {"b.on": true, "b.path": "/p"}}`);
     expect(JSON.stringify(s.state().values['b.on'])).toBe('{"value":true,"source":"default","machines":{"a":true,"z":false}}');
@@ -503,8 +618,8 @@ describe('settings', () => {
     expect(Object.keys(s.state('backend').values)).toEqual(['a.mode', 'b.on', 'b.path']);
     expect(s.sections('ui').map((sec) => sec.id)).toEqual(['a', 'b']);
     expect(s.sections('backend').map((sec) => sec.id)).toEqual(['a', 'b']);
-    const sec = new Settings('', { modules: [{ sections: [{ id: 'p', order: 66, advanced: false, plugin: 'usage' }] }] }).sections();
-    expect(JSON.stringify(sec)).toBe('[{"id":"p","order":66,"plugin":"usage"}]');
+    const sec = new Settings('', { modules: [{ sections: [{ id: 'p', order: 66, domain: 'ai', plugin: 'usage' }] }] }).sections();
+    expect(JSON.stringify(sec)).toBe('[{"id":"p","order":66,"domain":"ai","plugin":"usage"}]');
   });
 
   test('watch', async () => {

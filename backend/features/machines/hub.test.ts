@@ -171,7 +171,7 @@ describe('machines API', () => {
     // Same target: returns the existing machine without replacing or forgetting.
     let res = await f.rw.request('PUT', '/api/m/gpu/target', { body: '{"target":" u@gpu "}' });
     let st = (await res.json()) as State;
-    expect([res.status, st.id, st.target, f.forgotten.length]).toEqual([200, 'gpu', 'u@gpu', 0]);
+    expect([res.status, st.id, st.target, f.forgotten.length, f.rw.moved.length]).toEqual([200, 'gpu', 'u@gpu', 0, 0]);
 
     // Rename gpu first to verify a custom label is kept, then replace its target.
     await f.rw.request('PUT', '/api/m/gpu/label', { body: '{"label":"My GPU"}' });
@@ -182,6 +182,8 @@ describe('machines API', () => {
     expect(f.machines.get('gpu')).toBeUndefined();
     expect(f.machines.states().map((s) => s.id)).toEqual([LOCAL_ID, st.id, 'extra']);
     expect(f.forgotten).toEqual(['gpu']);
+    // Its own settings follow it to the new id.
+    expect(f.rw.moved).toEqual([['gpu', st.id]]);
     expect(f.stored()).toEqual([{ id: st.id, label: 'My GPU', kind: 'ssh', target: 'u@gpu2', enabled: true }]);
     for (const want of ['"event":"machine.replace"', '"from":"u@gpu"', '"target":"u@gpu2"', `"next":"${st.id}"`])
       expect(f.audited()).toContain(want);

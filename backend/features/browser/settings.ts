@@ -7,7 +7,7 @@ const section = 'browser';
 export const DEFAULT_IDLE = 30;
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 65, plugin: 'browser' }],
+  sections: [{ id: section, order: 64, domain: 'plugins', plugin: 'browser' }],
   settings: {
     /** Where a web link clicked in a terminal or a document opens: loopback
      * (the default) opens a loopback address in a browser pane, a remote

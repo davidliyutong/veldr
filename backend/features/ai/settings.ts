@@ -60,7 +60,7 @@ const own: Record<string, Setting> = {
   'ai.commit.instructions': text({ owner: 'backend', default: '', multiline: true, section, group: 'aiCommit', order: 21 }),
   'ai.commit.language': text({ owner: 'backend', default: '', section, group: 'aiCommit', order: 22, check: validLanguage }),
   'ai.commit.historyCommits': int({ owner: 'backend', default: 0, min: 0, max: MAX_COMMIT_HISTORY, section, group: 'aiCommit', order: 23 }),
-  'ai.commit.maxDiffKiB': int({ owner: 'backend', ...COMMIT_DIFF_KIB, section, group: 'aiCommit', order: 24 }),
+  'ai.commit.maxDiffKiB': int({ owner: 'backend', ...COMMIT_DIFF_KIB, section, group: 'aiCommit', order: 24, advanced: true }),
   'ai.translate.defaultLanguage': text({ owner: 'ui', default: '', section, group: 'aiTranslate', order: 30, check: validLanguage }),
   'ai.speech.autoPolish': bool({ owner: 'ui', default: false, section, group: 'aiSpeech', order: 43 }),
   // Inline completion. The local engine evaluates the whole prompt for
@@ -69,7 +69,16 @@ const own: Record<string, Setting> = {
   // inlineComplete.ts), keeps small models' quality; the most is what the
   // hub takes (8 KiB before the cursor and 4 KiB after, at 4 bytes a
   // token). 64 tokens covers a few lines.
-  'ai.complete.debounceMs': int({ owner: 'ui', default: 300, min: 100, max: 1500, section, group: 'aiComplete', order: 50 }),
+  'ai.complete.debounceMs': int({
+    owner: 'ui',
+    default: 300,
+    min: 100,
+    max: 1500,
+    section,
+    group: 'aiComplete',
+    order: 50,
+    advanced: true,
+  }),
   'ai.complete.contextTokens': int({
     owner: 'ui',
     default: 1024,
@@ -79,6 +88,7 @@ const own: Record<string, Setting> = {
     section,
     group: 'aiComplete',
     order: 51,
+    advanced: true,
   }),
   'ai.complete.maxTokens': int({ owner: 'backend', default: 64, min: 16, max: 256, section, group: 'aiComplete', order: 53 }),
   'ai.complete.multiline': enumOf(COMPLETE_MULTILINE, { owner: 'ui', default: 'auto', section, group: 'aiComplete', order: 54 }),
@@ -109,6 +119,6 @@ export function commitSettings(s: { string(key: never): string; number(key: neve
 }
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 76, plugin: 'ai' }, PURPOSES_SECTION],
+  sections: [{ id: section, order: 76, domain: 'ai', plugin: 'ai' }, PURPOSES_SECTION],
   settings: { ...own, ...purposeSettings(AI_PURPOSES) },
 });

@@ -10,7 +10,7 @@ export const TRANSPORT_MODES = ['auto', 'quic', 'yamux'] as const;
 export type TransportMode = (typeof TRANSPORT_MODES)[number];
 
 export const settings = defineModule({
-  sections: [{ id: 'machines', order: 95, advanced: true }],
+  sections: [{ id: 'machines', order: 95, domain: 'system' }],
   settings: {
     [DOWNLOAD]: bool({
       owner: 'backend',
@@ -28,6 +28,9 @@ export const settings = defineModule({
       section: 'machines',
       scope: 'remote-machine',
       order: 55,
+      // The connection's own: the next one uses it.
+      effect: 'reconnect',
+      advanced: true,
     }),
   },
 });

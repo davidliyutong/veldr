@@ -47,7 +47,7 @@ test('well-formed patterns', () => {
 // Every setting is in the feature's section, which names the feature.
 test('settings section', () => {
   for (const [key, s] of Object.entries(settings.settings ?? {})) expect([key, s.section]).toEqual([key, 'files']);
-  expect(settings.sections).toEqual([{ id: 'files', order: 66, plugin: 'files' }]);
+  expect(settings.sections).toEqual([{ id: 'files', order: 61, domain: 'plugins', plugin: 'files' }]);
 });
 
 test('files.openLinks defaults to editor and accepts vscode', () => {

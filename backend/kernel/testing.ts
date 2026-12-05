@@ -34,9 +34,11 @@ export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 /** Settings whose booleans are the members of values (false when absent);
  * a test changes values to switch features. Only bool is served. */
-export function fakeSettings(values: Record<string, boolean> = {}): Settings {
+export function fakeSettings(values: Record<string, boolean> = {}, moved: [from: string, to: string][] = []): Settings {
   const subs = new Set<(changes: Change[]) => void>();
   return {
+    // A machine's own values given to the machine that replaces it: recorded.
+    moveMachine: (from: string, to: string) => void moved.push([from, to]),
     bool: (key: string) => values[key] ?? false,
     onChange: (fn: (changes: Change[]) => void) => {
       subs.add(fn);
@@ -232,10 +234,16 @@ export interface TestHub {
 /** A hub of features over machines that do not connect (the local
  * machine only by default), with its grants (access), which a test changes
  * while channels are open. */
-export function testHub(o: TestHubOptions): TestHub & { access: Access; setSetting(key: string, value: boolean): void } {
+export function testHub(o: TestHubOptions): TestHub & {
+  access: Access;
+  setSetting(key: string, value: boolean): void;
+  /** The machines whose own settings moved to another id, as [from, to]. */
+  moved: [from: string, to: string][];
+} {
   const audit = memoryAudit();
   const settings = o.settings ?? {};
-  const store = fakeSettings(settings);
+  const moved: [string, string][] = [];
+  const store = fakeSettings(settings, moved);
   const access = new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]);
   const hub = createHub({
     guard: new Guard(o.guard),
@@ -251,6 +259,7 @@ export function testHub(o: TestHubOptions): TestHub & { access: Access; setSetti
     access,
     settings,
     audit,
+    moved,
     setSetting: (key, value) => store.set(key, '', value),
     request(method, path, r = {}) {
       const host = r.host ?? '127.0.0.1:7780';

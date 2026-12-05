@@ -54,7 +54,7 @@ const advertiseRefusal = (list: string[]): string | undefined => {
 const base = { owner: 'backend', admin: true, section } as const;
 
 export const REMOTE = defineModule({
-  sections: [{ id: section, order: 92 }],
+  sections: [{ id: section, order: 80, domain: 'remote' }],
   settings: {
     [RemoteKey.Ssh]: enumOf(SSH_MODES, { ...base, default: SshMode.Auto, order: 10 }),
     [RemoteKey.WssListen]: text({

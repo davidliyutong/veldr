@@ -18,6 +18,17 @@ const extra = {
     settings: {
       'extra.on': bool({ owner: 'backend', default: true, section: 'extra', order: 10, flag: 'extra-on', usage: 'turns it on' }),
       'extra.mode': enumOf(['a', 'b'], { owner: 'ui', default: 'a', section: 'extra', order: 20 }),
+      // A member of a family, in a vocabulary, following the family's default.
+      'extra.mode.claude': enumOf(['inherit', 'a', 'b'], {
+        owner: 'ui',
+        default: 'inherit',
+        section: 'extra',
+        order: 30,
+        vocab: 'extra.mode',
+        inheritsFrom: 'extra.mode',
+        optionRequires: { b: [{ key: 'extra.on', values: [true] }] },
+        entity: { kind: 'agent', id: 'claude' },
+      }),
     },
   }),
 };
@@ -67,6 +78,37 @@ describe('registry', () => {
       expect(keys).toContain(k);
     }
     expect(keys).toEqual([...keys].sort());
+    // A member of a family is named by the family's words with its name; a
+    // vocabulary's options by its words; the option following another
+    // setting by that setting's value.
+    expect(keys).toContain('settings.extra.mode.$agent');
+    expect(keys).toContain('vocab.extra.mode.a');
+    expect(keys).not.toContain('settings.extra.mode.claude');
+    expect(keys.filter((k) => k.includes('inherit'))).toEqual([]);
+  });
+
+  // What the UIs need beyond a default, for a hub of an earlier release.
+  test('setting hints', () => {
+    const doc = JSON.parse(buildRegistry(input)) as { settingHints: Record<string, unknown> };
+    expect(doc.settingHints['extra.mode.claude']).toEqual({
+      entity: { kind: 'agent', id: 'claude' },
+      vocab: 'extra.mode',
+      inheritsFrom: 'extra.mode',
+      optionRequires: { b: [{ key: 'extra.on', values: [true] }] },
+    });
+    expect(doc.settingHints['extra.mode']).toBeUndefined();
+  });
+
+  // Each section's place in the navigation, for a hub of an earlier
+  // release: its domain (a feature's section without one is a plugin's)
+  // and its order there.
+  test('section placement', () => {
+    const doc = JSON.parse(buildRegistry(input)) as { sections: Record<string, { domain: string; order: number }> };
+    expect(doc.sections.extra).toEqual({ domain: 'plugins', order: 80 });
+    expect(doc.sections.colors).toEqual({ domain: 'terminal', order: 40 });
+    expect(doc.sections.layout).toEqual({ domain: 'general', order: 20 });
+    expect(doc.sections.remote).toEqual({ domain: 'remote', order: 80 });
+    expect(Object.keys(doc.sections)).toEqual(Object.keys(doc.sections).sort());
   });
 
   // The tables are written between their markers, list every setting and
@@ -102,6 +144,12 @@ describe('registry', () => {
     expect(reg.settingOwners['extra.mode']).toBe('ui');
     expect(reg.settingOwners['plugins.extra.enabled']).toBe('backend');
     expect(out).not.toContain('STALE-TABLE');
+    // In the navigation's order: the terminal's colors (Terminal) before
+    // the notifications (General & Appearance) though their section's order
+    // is lower, a plugin's section after both.
+    const at = (key: string) => out.indexOf(`| \`${key}\` |`);
+    expect(at('terminal.colorScheme.dark')).toBeGreaterThan(at('notifications.sound'));
+    expect(at('extra.on')).toBeGreaterThan(at('terminal.colorScheme.dark'));
     expect(fillReference(out, input)).toBe(out);
     expect(() => fillReference('no markers', input)).toThrow();
   });

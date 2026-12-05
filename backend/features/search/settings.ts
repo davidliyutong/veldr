@@ -5,7 +5,7 @@ import { bool, defineModule } from '#kernel/config/settings/index.ts';
 const section = 'search';
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 66, plugin: 'search' }],
+  sections: [{ id: section, order: 63, domain: 'plugins', plugin: 'search' }],
   settings: {
     /** Respect ignore files (.gitignore, .ignore, .rgignore) and skip default
      * ignored folders such as node_modules; the panel's button overrides it

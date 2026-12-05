@@ -203,6 +203,9 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
           const { machine: next, replaced } = await saving(() => machines.replaceTarget(m.id, { id, target }));
           if (replaced) {
             c.var.audit.next = next.id;
+            // The machine's own settings follow it to its new id; what
+            // features keep of the old one goes.
+            ctx.settings.moveMachine(m.id, next.id);
             ctx.forget(m.id);
             broadcastList();
           }

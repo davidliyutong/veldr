@@ -6,7 +6,7 @@ import { DEFAULT_IDLE_MINUTES, DEFAULT_MAX_SESSIONS, HARD_MAX_SESSIONS } from '.
 const section = 'databases';
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 77, plugin: 'databases' }],
+  sections: [{ id: section, order: 67, domain: 'plugins', plugin: 'databases' }],
   settings: {
     /** Minutes an inactive database session stays open before being reaped. */
     'databases.sessionIdle': int({

@@ -5,7 +5,7 @@ import { bool, defineModule, int } from '#kernel/config/settings/index.ts';
 const section = 'monitor';
 
 export const settings = defineModule({
-  sections: [{ id: section, order: 68, plugin: 'monitor' }],
+  sections: [{ id: section, order: 69, domain: 'plugins', plugin: 'monitor' }],
   settings: {
     /** How often the dashboard popover and the task manager poll metrics
      * and processes while they are shown, in seconds. */

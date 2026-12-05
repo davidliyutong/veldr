@@ -77,4 +77,26 @@ describe("the composed hub's registry", () => {
     for (const sec of owned) expect(switches.has(sec.plugin!), sec.id).toBe(true);
     expect(owned.find((sec) => sec.id === 'usage')?.plugin).toBe('usage');
   });
+
+  // Every section says where the navigation shows it; the pages people
+  // look for together are in one domain.
+  test('section domains', () => {
+    const s = new Settings('', { modules: input.modules });
+    const domain = Object.fromEntries(s.sections().map((sec) => [sec.id, sec.domain]));
+    for (const [id, d] of Object.entries(domain)) expect(d, id).toBeDefined();
+    expect(domain).toMatchObject({
+      appearance: 'general',
+      layout: 'general',
+      terminal: 'terminal',
+      colors: 'terminal',
+      history: 'terminal',
+      aiproviders: 'ai',
+      chat: 'ai',
+      usage: 'ai',
+      collab: 'ai',
+      remote: 'remote',
+      machines: 'system',
+      deps: 'system',
+    });
+  });
 });
