@@ -5,19 +5,16 @@
 // text diff's comparison, the input as JSON) is made when it is opened, so
 // that a long conversation of closed calls costs little to draw.
 
-import { useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useContext, useMemo, useState, type ReactNode } from 'react';
 import {
   ArrowRightLeft,
   Ban,
-  Check,
   ChevronRight,
   CircleX,
-  Copy,
   FilePenLine,
   FileSymlink,
   FileText,
   Globe,
-  LoaderCircle,
   Search,
   SquareTerminal,
   Trash2,
@@ -28,6 +25,9 @@ import { resolveMarkdownFileHref, type MarkdownFileTarget } from '../markdown/li
 import { Markdown } from '../markdown/Markdown';
 import { findFilePaths, formatPathLocation } from '../terminal/links';
 import { t } from '../i18n';
+import { Spinner } from '../ui/Spinner';
+import { Badge } from '../ui/Badge';
+import { CopyButton } from '../ui/CopyButton';
 import { diffStat, hunks, lineDiff, patchLines, type DiffRow, type LineDiff, type Patch } from './diff';
 import { commandOf, exitCodeOf, formatTokens, inputText, interrupted, jsonText, plainOutput, splitPath, subjectOf } from './format';
 import { asText, isDiffV2, taskMeta, type ToolCallContent, type ToolDiff, type ToolItem, type ToolKind } from './model';
@@ -124,15 +124,12 @@ function counts(changes: readonly Change[], open: boolean): { added: number; rem
 }
 
 export function StatusIcon({ kind, status }: { kind: ToolKind; status: string }) {
-  if (status === 'in_progress') return <LoaderCircle className="conv-kind-icon conv-spin" aria-hidden />;
+  if (status === 'in_progress') return <Spinner className="conv-kind-icon" />;
   if (status === 'failed') return <CircleX className="conv-kind-icon" aria-hidden />;
   if (status === 'cancelled') return <Ban className="conv-kind-icon" aria-hidden />;
   const Icon = KIND_ICONS[kind];
   return <Icon className="conv-kind-icon" aria-hidden />;
 }
-
-/** How long a copy button shows its copied check feedback. */
-const COPIED_MS = 1500;
 
 /** Bounds for linkifying file paths inside tool `<pre>` blocks. */
 const MAX_PRE_LINK_CHARS = 64_000;
@@ -147,49 +144,6 @@ function openFileTarget(openFile: ItemContext['openFile'], target: MarkdownFileT
   const fn = openFile as OpenFileWithCol;
   if (target.col !== undefined) fn(target.path, target.line, target.col);
   else fn(target.path, target.line);
-}
-
-/** Compact icon copy button shared by messages, plans and tool calls, with
- * brief check feedback. Computes text lazily via `getText` so closed tool calls
- * do no formatting work during render. */
-export function CopyActionButton({
-  getText,
-  label,
-  className = 'conv-user-action',
-}: {
-  getText: () => string;
-  label: string;
-  className?: string;
-}) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const id = setTimeout(() => setCopied(false), COPIED_MS);
-    return () => clearTimeout(id);
-  }, [copied]);
-  const copy = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.stopPropagation();
-    const text = getText();
-    if (!text) return;
-    const clip = navigator.clipboard?.writeText;
-    if (!clip) return;
-    void Promise.resolve(clip.call(navigator.clipboard, text)).then(
-      () => setCopied(true),
-      () => {},
-    );
-  };
-  return (
-    <button
-      type="button"
-      className={className}
-      aria-label={label}
-      title={copied ? t('conversation.copied') : label}
-      data-copied={copied ? 'true' : undefined}
-      onClick={copy}
-    >
-      {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-    </button>
-  );
 }
 
 /** Linkifies file paths and compiler/stack-trace locations (`path:line:col`) in
@@ -399,9 +353,7 @@ export function Results({ content, kind, ctx }: { content: readonly ToolCallCont
   const out: ReactNode[] = [];
   if (text.trim()) {
     if (PROSE.has(kind))
-      out.push(
-        <Markdown key="md" text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />,
-      );
+      out.push(<Markdown key="md" text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />);
     else
       out.push(
         <LinkedPre
@@ -464,7 +416,11 @@ function ToolTaskControls({
   if (!isBg && !tm?.lastTool && !durationMs && !tokens && !stoppable) return null;
   return (
     <>
-      {isBg && <span className="conv-badge conv-bg-badge">{t('conversation.task.background')}</span>}
+      {isBg && (
+        <Badge tone="accent" data-badge="background">
+          {t('conversation.task.background')}
+        </Badge>
+      )}
       {status === 'in_progress' && tm?.lastTool && (
         <span className="conv-task-live">{t('conversation.task.runningTool', { tool: tm.lastTool })}</span>
       )}
@@ -621,9 +577,7 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
               <ToolTaskControls toolCallId={rawToolCallId} tm={tm} status={status} label={subject ?? label} agent={ctx.agent} />
             )}
             {meta}
-            {canCopy && (
-              <CopyActionButton getText={getCopyText} label={t('conversation.copyTool')} className="conv-user-action conv-tool-copy" />
-            )}
+            {canCopy && <CopyButton text={getCopyText} label={t('conversation.copyTool')} className="conv-user-action conv-tool-copy" />}
           </span>
         )}
       </div>
@@ -635,7 +589,7 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
               <div className="conv-prompt">{prompt}</div>
             </Section>
           )}
-          {plan && <Markdown text={plan} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />}
+          {plan && <Markdown text={plan} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />}
           {rawInput && (
             <Section title={t('conversation.tool.input')}>
               <pre className="conv-pre">{rawInput}</pre>
@@ -654,7 +608,7 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
             ))}
           {hasSummary && (
             <Section title={t('conversation.tool.result')}>
-              <Markdown text={tm!.summary!} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />
+              <Markdown text={tm!.summary!} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />
             </Section>
           )}
           {hasError && <div className="conv-ask-error">{tm!.error}</div>}

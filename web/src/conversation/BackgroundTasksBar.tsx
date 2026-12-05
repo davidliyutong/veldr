@@ -4,8 +4,9 @@
 // timeline, with jump-to-item navigation and one-click termination.
 
 import { useEffect, useState } from 'react';
-import { Activity, Bot, ChevronRight, Cpu, LoaderCircle, SquareTerminal, Workflow, X } from 'lucide-react';
+import { Activity, Bot, ChevronRight, Cpu, SquareTerminal, Workflow, X } from 'lucide-react';
 import { t } from '../i18n';
+import { Spinner } from '../ui/Spinner';
 import { commandOf, formatTokens, inputText } from './format';
 import { isSubagent, subagentType } from './items';
 import { itemById, taskMeta, toolItemId, type Conversation } from './model';
@@ -142,7 +143,7 @@ export function BackgroundTasksBar({
     <div className="conv-tasks" role="region" aria-label={t('conversation.tasks.label')}>
       <button type="button" className="conv-tasks-head" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <ChevronRight className="conv-chevron" aria-hidden />
-        <LoaderCircle className="conv-tasks-spin conv-spin" aria-hidden />
+        <Spinner className="conv-tasks-spin" />
         <span className="conv-tasks-count">{heading}</span>
         {!open && (
           <span className="conv-tasks-preview ellipsis">

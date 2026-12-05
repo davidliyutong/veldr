@@ -377,7 +377,7 @@ describe('the chat’s options', () => {
     expect(s.setConfig).toHaveBeenCalledWith('mode', 'bypassPermissions');
     await emit(s, info({ config: [{ ...modeConfig, currentValue: 'bypassPermissions' }] }));
     expect(mode.textContent).toBe(names[2]);
-    expect(t('settings.chat.permissionMode.plan')).toBe(names[0]);
+    expect(t('vocab.chat.mode.plan')).toBe(names[0]);
   });
 
   it('are chosen with custom selectors: the model, the effort where there is a choice, the mode in the view’s words', async () => {
@@ -394,10 +394,10 @@ describe('the chat’s options', () => {
     await click(model); // close
     await click(mode);
     expect(menuOptions('mode').map((o) => o.textContent)).toEqual([
-      t('conversation.mode.default'),
-      t('conversation.mode.acceptEdits'),
-      t('conversation.mode.plan'),
-      t('conversation.mode.full'),
+      t('vocab.chat.mode.default'),
+      t('vocab.chat.mode.acceptEdits'),
+      t('vocab.chat.mode.plan'),
+      t('vocab.chat.mode.full'),
       'agent custom',
     ]);
     await click(mode); // close
@@ -555,9 +555,9 @@ describe('the chat’s options', () => {
     };
     await show(s, false, false);
     let { mode, options } = await shown();
-    const fullName = t('conversation.mode.full');
+    const fullName = t('vocab.chat.mode.full');
     expect(options).toEqual([
-      ['default', t('conversation.mode.default'), false],
+      ['default', t('vocab.chat.mode.default'), false],
       ['full', t('conversation.config.fullOff', { name: fullName }), true],
       ['yolo', t('conversation.config.fullOff', { name: 'YOLO' }), true],
     ]);
@@ -572,7 +572,7 @@ describe('the chat’s options', () => {
     await show(s, false, true);
     ({ mode, options } = await shown());
     expect(options).toEqual([
-      ['default', t('conversation.mode.default'), false],
+      ['default', t('vocab.chat.mode.default'), false],
       ['full', fullName, false],
       ['yolo', 'YOLO', false],
     ]);
@@ -1110,7 +1110,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(ring.getAttribute('role')).toBe('meter');
     expect(ring.getAttribute('aria-valuenow')).toBe('30');
     await click(ring);
-    const pop = document.body.querySelector<HTMLElement>('.conv-ctx-popover')!;
+    const pop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
     expect(pop).not.toBeNull();
     expect(pop.querySelector('.conv-ctx-pct')?.textContent).toBe('30%');
     expect(pop.querySelector('.conv-usage-cost')?.textContent).toBe('$0.75');
@@ -1335,9 +1335,9 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
 
       // Attach-file item lives inside the `+` menu and works even when caps.images is false.
       await click(q<HTMLButtonElement>('.conv-plus-btn')!);
-      const pickBtn = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu .conv-attach-file')!;
+      const pickBtn = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu [data-action="attach-files"]')!;
       expect(pickBtn).not.toBeNull();
-      expect(document.body.querySelector('.conv-plus-menu .conv-attach')).toBeNull();
+      expect(document.body.querySelector('.conv-plus-menu [data-action="attach-images"]')).toBeNull();
       await click(pickBtn);
       await until(() => document.body.querySelector('.file-picker-row[data-path="/w/notes.md"]'));
       await click(document.body.querySelector('.file-picker-row[data-path="/w/notes.md"]'));
@@ -1434,8 +1434,8 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       base: { m: 'local', dir: '/home/u/projects/webherdr' },
       branch: 'main',
     });
-    expect(q('.conv-meta-left .conv-project')?.textContent).toBe('webherdr');
-    expect(q('.conv-meta-left .conv-project')?.getAttribute('title')).toContain('/home/u/projects/webherdr');
+    expect(q('.conv-meta-left [data-meta="project"]')?.textContent).toBe('webherdr');
+    expect(q('.conv-meta-left [data-meta="project"]')?.getAttribute('title')).toContain('/home/u/projects/webherdr');
     expect(q('.conv-meta-left .conv-branch')?.textContent).toBe('main');
   });
 
@@ -1446,7 +1446,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       usage: { used: 100_000, size: 200_000 },
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    const btn = q<HTMLButtonElement>('.conv-compact-btn')!;
+    const btn = q<HTMLButtonElement>('[data-compact]')!;
     expect(btn.disabled).toBe(false);
     expect(btn.title).toContain(t('conversation.compact.clickHint'));
 
@@ -1487,7 +1487,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       compactOptions: true,
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    await click(q<HTMLButtonElement>('.conv-compact-btn')!);
+    await click(q<HTMLButtonElement>('[data-compact]')!);
     pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
     expect(pop).not.toBeNull();
     const input = pop.querySelector<HTMLInputElement>('.conv-compact-input')!;
@@ -1512,9 +1512,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     // With compactOptions enabled: hovering and clicking the link expands the options form instead of compacting immediately.
     s.compact.mockClear();
     await act(async () => {
-      q<HTMLButtonElement>('.conv-compact-btn')!.dispatchEvent(
-        new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }),
-      );
+      q<HTMLButtonElement>('[data-compact]')!.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
     });
     pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
     await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
@@ -1530,10 +1528,10 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       activity: 'compacting',
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    expect(q('.conv-compact-btn .conv-spin')).not.toBeNull();
-    await click(q('.conv-compact-btn')!);
-    expect(document.body.querySelector('.conv-ctx-popover')?.textContent).toContain(t('conversation.compact.running'));
-    await click(q('.conv-compact-btn')!);
+    expect(q('[data-compact] .ui-spinner')).not.toBeNull();
+    await click(q('[data-compact]')!);
+    expect(document.body.querySelector('[data-popover="context"]')?.textContent).toContain(t('conversation.compact.running'));
+    await click(q('[data-compact]')!);
 
     // Slash command with instructions forwards them too even when compactOptions is off.
     s.compact.mockClear();
@@ -1551,12 +1549,12 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       usage: { used: 0, size: 1_048_576, stale: true },
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    const staleBtn = q<HTMLButtonElement>('.conv-compact-btn')!;
+    const staleBtn = q<HTMLButtonElement>('[data-compact]')!;
     expect(staleBtn.dataset.stale).toBe('true');
     expect(staleBtn.getAttribute('aria-valuenow')).toBe('0');
     expect(staleBtn.title).toContain(t('conversation.usage.stale'));
     await click(staleBtn);
-    const stalePop = document.body.querySelector<HTMLElement>('.conv-ctx-popover')!;
+    const stalePop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
     expect(stalePop.textContent).toContain('0%');
     expect(stalePop.textContent).toContain(t('conversation.usage.stale'));
   });
@@ -1590,7 +1588,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
         ),
       );
 
-      const ring = q<HTMLButtonElement>('.conv-compact-btn')!;
+      const ring = q<HTMLButtonElement>('[data-compact]')!;
       vi.spyOn(ring, 'getBoundingClientRect').mockReturnValue({
         left: 1160,
         right: 1184,

@@ -46,7 +46,7 @@ export function ChatUsageItem() {
     >
       {Icon && <Icon />}
       {parts.map((p, i) => (
-        <span key={i} className="chat-usage-part">
+        <span key={i} data-usage-part="">
           {p}
         </span>
       ))}

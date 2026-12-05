@@ -6,7 +6,7 @@ import { Markdown } from '../markdown/Markdown';
 import { useConversationAiHooks } from './aiHooks';
 import { blocksText, type ContentBlock, type MessageItem } from './model';
 import { Blocks, errorText, isShortened, Shortened, TimelineActionsContext, type ItemContext } from './parts';
-import { CopyActionButton } from './ToolCall';
+import { CopyButton } from '../ui/CopyButton';
 
 /** A user's prompt longer than this (characters or lines) shows its start
  * until it is opened. */
@@ -176,7 +176,8 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
     <div className="conv-item conv-user" data-item={item.id} data-seq={item.seq}>
       {panel === 'rewind-unsupported' ? (
         <div
-          className="conv-bubble conv-user-edit conv-user-info"
+          className="conv-bubble conv-user-edit"
+          data-edit="info"
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               e.preventDefault();
@@ -187,7 +188,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
           <span className="conv-sr">{t('conversation.you')}: </span>
           {text && (
             <div className="conv-user-text clamped">
-              <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-user-md" />
+              <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-user-md" />
             </div>
           )}
           <div className="conv-edit-warn" role="note">
@@ -213,7 +214,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
           <span className="conv-sr">{t('conversation.you')}: </span>
           {text && (
             <div className="conv-user-text clamped">
-              <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-user-md" />
+              <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-user-md" />
             </div>
           )}
           <div className="conv-edit-warn" role="note">
@@ -232,7 +233,8 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
         </div>
       ) : panel === 'rewind' ? (
         <div
-          className="conv-bubble conv-user-edit conv-user-rewind"
+          className="conv-bubble conv-user-edit"
+          data-edit="rewind"
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               e.preventDefault();
@@ -243,7 +245,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
           <span className="conv-sr">{t('conversation.you')}: </span>
           {text && (
             <div className="conv-user-text clamped">
-              <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-user-md" />
+              <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-user-md" />
             </div>
           )}
           <div className="conv-edit-warn" role="note">
@@ -320,7 +322,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
         <div className="conv-user-wrap">
           {(canRewind || showUnsupportedRewind || canFork || !!text.trim()) && (
             <div className="conv-user-actions" role="toolbar" aria-label={t('conversation.you')}>
-              {text.trim() && <CopyActionButton getText={() => text} label={t('conversation.copyMessage')} />}
+              {text.trim() && <CopyButton text={text} label={t('conversation.copyMessage')} className="conv-user-action" />}
               {text.trim() &&
                 messageActions.map((act) => (
                   <button
@@ -389,7 +391,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
             <span className="conv-sr">{t('conversation.you')}: </span>
             {text && (
               <div className={long && !open ? 'conv-user-text clamped' : 'conv-user-text'}>
-                <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-user-md" />
+                <Markdown text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-user-md" />
               </div>
             )}
             <Blocks blocks={item.content} ctx={ctx} />

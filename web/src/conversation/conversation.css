@@ -450,18 +450,7 @@
   color: var(--fg-mute);
   text-decoration: line-through;
 }
-.conv-spin {
-  animation: conv-spin 1s linear infinite;
-}
-@keyframes conv-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 @media (prefers-reduced-motion: reduce) {
-  .conv-spin {
-    animation: none;
-  }
   .conv-chevron {
     transition: none;
   }
@@ -514,26 +503,6 @@ button.conv-path:hover .conv-path-name {
   color: var(--fg-mute);
   font-size: var(--fs-sm);
 }
-.conv-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  background: var(--bg-1);
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  line-height: 1.3;
-  white-space: nowrap;
-}
-.conv-bg-badge {
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent);
-}
-.conv-model-badge {
-  color: var(--fg-mute);
-}
 .conv-task-live {
   max-width: 12rem;
   overflow: hidden;
@@ -580,7 +549,7 @@ button.conv-path:hover .conv-path-name {
   width: 10px;
   height: 10px;
 }
-.conv-task-stop > svg:not(.conv-spin) {
+.conv-task-stop > svg:not(.spin) {
   fill: currentColor;
 }
 .conv-stat {
@@ -981,7 +950,7 @@ button.conv-path:hover .conv-path-name {
   margin: 0 auto;
   background: var(--bg-1);
   border: 1px solid var(--line-2);
-  border-radius: 14px;
+  border-radius: calc(var(--radius-lg) + var(--radius-sm));
   transition: border-color 0.12s;
 }
 .conv-box:focus-within {
@@ -999,8 +968,8 @@ button.conv-path:hover .conv-path-name {
   box-shadow: inset 3px 0 0 var(--blocked);
 }
 .conv-box > .conv-banner:first-child {
-  border-top-left-radius: 13px;
-  border-top-right-radius: 13px;
+  border-top-left-radius: calc(var(--radius-lg) + var(--radius-sm) - var(--ds-metric-divider));
+  border-top-right-radius: calc(var(--radius-lg) + var(--radius-sm) - var(--ds-metric-divider));
 }
 .conv-banner > span:first-of-type {
   flex: 1;
@@ -1139,7 +1108,7 @@ button.conv-stop > .lucide {
   width: 44px;
   height: 4px;
   overflow: hidden;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--line-2);
 }
 .conv-meter-bar > span {
@@ -1235,20 +1204,6 @@ button.conv-stop > .lucide {
 }
 .conv-ask-badge {
   margin-left: auto;
-  padding: 1px 7px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  white-space: nowrap;
-}
-.conv-ask[data-state='done'] .conv-ask-badge,
-.conv-ask[data-state='stale'] .conv-ask-badge {
-  border-color: var(--line-2);
-  background: transparent;
-  color: var(--fg-mute);
 }
 .conv-ask-from {
   color: var(--fg-mute);
@@ -1475,8 +1430,6 @@ button.conv-stop > .lucide {
 }
 .conv-queued-tag {
   flex: none;
-  color: var(--fg-mute);
-  font-size: var(--fs-xs);
 }
 .conv-box[data-drop] {
   border-color: var(--accent);
@@ -1572,7 +1525,7 @@ button.conv-stop > .lucide {
 .conv-menu-match {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent);
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   padding: 0 1px;
 }
 .conv-menu-hint {

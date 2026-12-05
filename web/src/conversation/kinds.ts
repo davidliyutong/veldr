@@ -1,8 +1,11 @@
 // The kinds of coding agents (backend/shared/agents/kinds.ts), as the hub's registry
 // gives them to the UI (spec/generated/registry.json, key "agents"):
 // how each starts, continues a directory's latest conversation or resumes
-// a session, the AI usage provider of its subscription, the format of its
-// transcripts, and the adapter the chat host runs it through headless.
+// a session, the AI usage provider of its subscription (and whether its
+// rate limits are read), the format of its transcripts, and the adapter
+// the chat host runs it through headless with its permission modes. It is
+// the UI's one list of the agents: the chats', the AI providers' and the
+// usage plugin's lists derive from it.
 // Only a session id that is a lower-case UUID is ever put into a command
 // line.
 import registry from '../../../spec/generated/registry.json';
@@ -30,6 +33,9 @@ export interface AgentKind {
   title: string;
   /** The AI usage plugin's provider of its subscription. */
   usageProvider?: string;
+  /** The AI usage plugin reads its subscription's rate limits (the status
+   * bar's choices); absent when it reads only its spend. */
+  usageLimits?: boolean;
   /** The argv that starts it; none for an agent the UI does not start. */
   start?: string[];
   /** Appended to start to start it with a session id the caller chose
@@ -43,10 +49,19 @@ export interface AgentKind {
   /** The format of its transcripts, which the machines read; none when
    * they are not read. */
   transcript?: string;
-  /** How the chat host runs it headless; none for an agent without chats.
-   * Its command stays on the machine's side. */
-  chat?: { adapter: ChatAdapter };
+  /** How the chat host runs it headless: its adapter, the permission modes
+   * a chat with it can start in and, when the hub's AI assistant runs it
+   * one-shot, the isolation tier of those runs; none for an agent without
+   * chats. Its command stays on the machine's side. */
+  chat?: { adapter: ChatAdapter; modes?: string[]; isolation?: OneShotIsolation };
 }
+
+/** How isolated the hub's AI assistant runs an agent one-shot
+ * (agentkinds.OneShotIsolation): its own flags turn off tools, MCP, hooks
+ * and persistence (strict); a temporary home with a copy of its credentials
+ * (ephemeral_home); or the user's own home and sign-in, run only once the
+ * user opts in (opt_in, Antigravity). */
+export type OneShotIsolation = 'strict' | 'ephemeral_home' | 'opt_in';
 
 /** The chat host's adapters (agentkinds.Adapters): Claude Code's SDK
  * protocol, Codex's app-server, the Agent Client Protocol. */
@@ -76,6 +91,12 @@ export function chatAdapter(id: string | undefined): ChatAdapter | undefined {
 /** The kinds the chat host runs, in the order the UI offers them. */
 export function chatKinds(): AgentKind[] {
   return AGENT_KINDS.filter((k) => chatAdapter(k.id) !== undefined);
+}
+
+/** The isolation tier of the AI assistant's one-shot runs of the agent;
+ * undefined for an agent it does not run. */
+export function oneShotIsolation(id: string | undefined): OneShotIsolation | undefined {
+  return agentKind(id)?.chat?.isolation;
 }
 
 /** The AI usage plugin's provider of the agent's subscription. */

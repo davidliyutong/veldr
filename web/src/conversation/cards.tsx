@@ -17,6 +17,7 @@ import { useContext, useId, useMemo, useRef, useState, type FormEvent, type Keyb
 import { ClipboardList, MessageCircleQuestion, ShieldQuestion } from 'lucide-react';
 import { Markdown } from '../markdown/Markdown';
 import { hasMessage, t } from '../i18n';
+import { Badge } from '../ui/Badge';
 import { commandOf, inputText, jsonText } from './format';
 import {
   asText,
@@ -376,7 +377,7 @@ export function PlanCard({ item, ctx }: { item: PermissionItem; ctx: ItemContext
     >
       {plan.trim() && (
         <div className="conv-ask-plan">
-          <Markdown text={plan} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />
+          <Markdown text={plan} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />
         </div>
       )}
       {a.waiting && (
@@ -464,7 +465,7 @@ function QuestionField({
     <fieldset className="conv-q" disabled={disabled}>
       <legend>
         {q.header && <span className="conv-q-header">{q.header}</span>}
-        <Markdown text={q.question} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-q-text" />
+        <Markdown text={q.question} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-q-text" />
         {q.optional && <span className="conv-q-optional">{t('conversation.question.optional')}</span>}
       </legend>
       {options.length > 0 && (
@@ -481,7 +482,7 @@ function QuestionField({
                   onChange={(e) => pick(o.label, e.target.checked)}
                   onFocus={() => o.preview && onChange({ ...draft, preview: o.label })}
                 />
-                <span className="conv-q-label">{o.label}</span>
+                <span>{o.label}</span>
                 {o.description && <span className="conv-q-desc">{o.description}</span>}
               </label>
             );
@@ -499,7 +500,7 @@ function QuestionField({
                     if (checked) queueMicrotask(() => otherInputRef.current?.focus());
                   }}
                 />
-                <span className="conv-q-label">{t('conversation.question.other')}</span>
+                <span>{t('conversation.question.other')}</span>
               </label>
               <input
                 ref={otherInputRef}
@@ -530,7 +531,7 @@ function QuestionField({
       )}
       {preview && (
         <div className="conv-q-preview">
-          <Markdown text={preview} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />
+          <Markdown text={preview} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />
         </div>
       )}
     </fieldset>
@@ -610,14 +611,14 @@ export function QuestionCard({ item, ctx }: { item: QuestionItem; ctx: ItemConte
       isAsync={item.async}
       badge={
         item.async ? (
-          <span className="conv-ask-badge" title={t('conversation.question.asyncHint')}>
+          <Badge tone={waiting ? 'accent' : 'neutral'} className="conv-ask-badge" title={t('conversation.question.asyncHint')}>
             {t('conversation.question.async')}
-          </span>
+          </Badge>
         ) : undefined
       }
     >
       {waiting ? (
-        <form className="conv-ask-body conv-q-form" onSubmit={submit} onKeyDown={onFormKeyDown}>
+        <form className="conv-ask-body" onSubmit={submit} onKeyDown={onFormKeyDown}>
           {item.questions.map((q) => (
             <QuestionField
               key={q.id}
@@ -644,7 +645,7 @@ export function QuestionCard({ item, ctx }: { item: QuestionItem; ctx: ItemConte
             return (
               <Section key={q.id} title={q.header || q.question}>
                 {q.header && q.header !== q.question && (
-                  <Markdown text={q.question} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-q-text" />
+                  <Markdown text={q.question} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-q-text" />
                 )}
                 {a?.length ? <div className="conv-q-answer">{q.secret ? t('conversation.question.secret') : a.join(', ')}</div> : null}
               </Section>

@@ -75,7 +75,7 @@
   margin: -4px 0 0;
   padding: 0;
   border: none;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: transparent;
   cursor: pointer;
   pointer-events: auto;
@@ -90,7 +90,7 @@
   left: 0;
   width: 7px;
   height: 2px;
-  border-radius: 1px;
+  border-radius: var(--radius-xs);
   background: var(--fg-mute);
   opacity: 0.6;
   transform: translateY(-50%);

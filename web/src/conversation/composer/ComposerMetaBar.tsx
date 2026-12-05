@@ -47,7 +47,7 @@ export function ComposerMetaBar({
     <div className="conv-meta-bar">
       <div className="conv-meta-left">
         {projectName && projectDir && (
-          <span className="conv-meta-item conv-project" title={t('conversation.project.label', { path: projectDir })}>
+          <span className="conv-meta-item" data-meta="project" title={t('conversation.project.label', { path: projectDir })}>
             <Folder aria-hidden />
             <span className="ellipsis">{projectName}</span>
           </span>

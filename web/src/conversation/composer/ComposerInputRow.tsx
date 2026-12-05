@@ -1,7 +1,8 @@
 // Composer input row: Markdown preview, slash-highlight backdrop, textarea, `+` menu, dictation, Stop/Steer/Send actions.
 import type { ClipboardEvent, ComponentType, KeyboardEvent, RefObject } from 'react';
-import { ArrowUp, FastForward, ListPlus, LoaderCircle, Square, Zap } from 'lucide-react';
+import { ArrowUp, FastForward, ListPlus, Square, Zap } from 'lucide-react';
 import { t } from '../../i18n';
+import { Spinner } from '../../ui/Spinner';
 import { Markdown } from '../../markdown/Markdown';
 import { markComposerDictationActive, type ComposerSpeechProps } from '../aiHooks';
 import { IMAGE_TYPES } from '../attach';
@@ -117,7 +118,7 @@ export function ComposerInputRow({
         {preview && (
           <div className="conv-composer-preview" role="region" aria-label={t('conversation.markdown.previewLabel')}>
             {text.trim() ? (
-              <Markdown text={text} variant="compact" base={base} className="conv-md" codeCopy={false} />
+              <Markdown text={text} variant="compact" base={base} codeCopy={false} />
             ) : (
               <span className="conv-composer-preview-empty">{t('conversation.markdown.previewEmpty')}</span>
             )}
@@ -248,7 +249,7 @@ export function ComposerInputRow({
           disabled={!canSend}
           onClick={() => onSend()}
         >
-          {pending ? <LoaderCircle className="conv-spin" aria-hidden /> : queues ? <ListPlus aria-hidden /> : <ArrowUp aria-hidden />}
+          {pending ? <Spinner /> : queues ? <ListPlus aria-hidden /> : <ArrowUp aria-hidden />}
         </button>
       </div>
     </div>

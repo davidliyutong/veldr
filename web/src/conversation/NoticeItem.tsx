@@ -59,7 +59,7 @@ export function Notice({ item, ctx }: { item: NoticeItem; ctx: ItemContext }) {
       break;
     case CHAT_NOTICES.restarted: {
       const mode = str(p.mode);
-      const key = `conversation.mode.${mode ?? ''}`;
+      const key = `vocab.chat.mode.${mode ?? ''}`;
       text = mode ? t('conversation.notice.restartedFor', { mode: hasMessage(key) ? t(key) : mode }) : t('conversation.notice.restarted');
       break;
     }

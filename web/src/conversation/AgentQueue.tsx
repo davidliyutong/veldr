@@ -7,6 +7,7 @@
 import { Clock } from 'lucide-react';
 import { memo } from 'react';
 import { t } from '../i18n';
+import { Badge } from '../ui/Badge';
 import { blocksText, type AgentQueued } from './model';
 import './composer.css';
 
@@ -33,7 +34,7 @@ export const AgentQueue = memo(function AgentQueue({ queue, agent }: { queue: re
               <span className="conv-queued-text">{text}</span>
             </div>
             <div className="conv-queued-aside">
-              <span className="conv-queued-tag">{t('conversation.agentQueue.tag', { agent })}</span>
+              <Badge className="conv-queued-tag">{t('conversation.agentQueue.tag', { agent })}</Badge>
             </div>
           </div>
         ))}

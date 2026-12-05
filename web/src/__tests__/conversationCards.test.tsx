@@ -529,7 +529,7 @@ describe('questions', () => {
     const fu = q('.conv-followup')!;
     expect(fu).not.toBeNull();
     expect(q('.conv-followup-head', fu)?.textContent).toContain(t('conversation.question.followUp'));
-    expect(qa('.conv-followup-options .conv-badge', fu).map((b) => b.textContent)).toEqual(['Quick', 'Full']);
+    expect(qa('.conv-followup-options .ui-badge', fu).map((b) => b.textContent)).toEqual(['Quick', 'Full']);
     await vi.waitFor(async () => {
       await settle();
       expect(q('.conv-followup-item strong', fu)?.textContent).toBe('benchmarks');
@@ -736,11 +736,11 @@ describe('a subagent’s call', () => {
       },
     );
     await show(s);
-    const row = q('.conv-subagent')!;
+    const row = q('[data-subagent]')!;
     expect(q('.conv-tool-label', row)?.textContent).toBe('Explore');
     expect(q('.conv-subagent-desc', row)?.textContent).toBe('Find the tests');
     expect(q('.conv-subagent-count', row)?.textContent).toBe(t('conversation.subagent.steps', { n: 2 }));
-    expect(q('.conv-spin', row)).not.toBeNull();
+    expect(q('.ui-spinner', row)).not.toBeNull();
     // Closed at first: its items are not drawn.
     expect(q('.conv-tool[data-kind="search"]')).toBeNull();
     await click(q('.conv-toggle', row));
@@ -760,7 +760,7 @@ describe('a subagent’s call', () => {
         content: [{ type: 'content', content: { type: 'text', text: 'Three test files.' } }],
       },
     });
-    expect(q('.conv-spin', row)).toBeNull();
+    expect(q('.ui-spinner', row)).toBeNull();
     expect(row.textContent).toContain('Three test files.');
   });
 });

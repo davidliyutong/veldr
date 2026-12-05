@@ -4,7 +4,7 @@
 // machine (a terminal's current directory), else its workspace's, else
 // the machine's home. For each chat kind the machine's chat host can start
 // now, its sessions of that directory, newest first, a page at a time
-// (Show More); a row opens with a click, Enter or its button, and a
+// (Show More); a row opens with a click, Enter or its action, and a
 // session that is already a chat's shows that chat (an archived one is
 // restored; one deleted or removed since the listing, as the page's
 // chats tell, is no chat's any more and opens anew). They are read again
@@ -17,7 +17,7 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { paneDirectory } from '../../actions';
 import { AgentIcon } from '../../components/AgentIcon';
-import { Section, TreeRow } from '../../components/tree';
+import { Section } from '../../components/tree';
 import { relativeTime } from '../../conversation/format';
 import { agentKind } from '../../conversation/kinds';
 import { locale, t } from '../../i18n';
@@ -25,11 +25,11 @@ import { shortPath } from '../../lib/machine';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
+import { ErrorState, List, ListRow, LoadingState } from '../../ui';
 import * as L from '../../term/layout';
 import { CHAT_PROVIDERS, ChatFailure, isChatProviderEnabled, reasonText } from './api';
 import { chatAgents, chatSessions, importSession, MAX_SESSIONS, type PastSession } from './imports';
 import { chatGone, useChats } from './state';
-import './chat.css';
 
 /** Maximum concurrent session-list requests fired at once from the panel. */
 const MAX_SESSION_CONCURRENCY = 3;
@@ -243,6 +243,12 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
     [m, opening, viewOnly],
   );
 
+  // Read again, past the hub's cache.
+  const refresh = () => {
+    forceRefresh.current = true;
+    setVersion((v) => v + 1);
+  };
+
   if (!dir || (kinds && !kinds.length)) return null;
   const shown = (kinds ?? []).filter((k) => lists[k] && (lists[k].sessions.length || lists[k].error || lists[k].next));
   const loading = !kinds || kinds.some((k) => lists[k]?.loading && !lists[k].sessions.length);
@@ -260,10 +266,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
           className="icon sm"
           title={t('chat.sessions.refresh')}
           aria-label={t('chat.sessions.refresh')}
-          onClick={() => {
-            forceRefresh.current = true;
-            setVersion((v) => v + 1);
-          }}
+          onClick={refresh}
         >
           <RefreshCw />
         </button>
@@ -276,53 +279,56 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         const list = lists[kind];
         const title = agentKind(kind)?.title ?? kind;
         return (
-          <div key={kind} className="agent-sessions-kind" role="tree" aria-label={title}>
+          <div key={kind} className="agent-sessions-kind">
             <div className="agent-sessions-kind-title">
               <AgentIcon kind={kind} />
               <span>{title}</span>
             </div>
-            {list.sessions.map((s) => {
-              const label = s.title || t('chat.sessions.untitled', { id: s.sessionId.slice(0, 8) });
-              const when = s.updated ? relativeTime(s.updated / 1000, now, locale) : undefined;
-              const chat = chatOf(s);
-              const archived = archivedChat(chat);
-              const action = archived ? t('chat.restore') : chat ? t('chat.sessions.showChat') : t('chat.sessions.open');
-              const disabled = !!opening || (viewOnly && !chat);
-              const note = archived ? t('chat.sessions.archived') : chat ? t('chat.sessions.inChat') : undefined;
-              return (
-                <TreeRow
-                  key={s.sessionId}
-                  depth={0}
-                  className="agent-session"
-                  data-session={s.sessionId}
-                  icon={archived ? <Archive className="agent-session-icon" /> : <AgentIcon kind={kind} className="agent-session-icon" />}
-                  label={label}
-                  description={[when, note].filter(Boolean).join(' · ') || undefined}
-                  title={[label, s.sessionId, s.updated ? new Date(s.updated).toLocaleString() : ''].filter(Boolean).join('\n')}
-                  dimmed={opening === s.sessionId}
-                  tabIndex={0}
-                  onClick={() => !disabled && void open(kind, s)}
-                  onKeyDown={(e) => {
-                    if (e.key !== 'Enter' || e.target !== e.currentTarget) return;
-                    e.preventDefault();
-                    if (!disabled) void open(kind, s);
-                  }}
-                  actions={
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={action}
-                      aria-label={action}
-                      disabled={disabled}
-                      onClick={() => void open(kind, s)}
-                    >
-                      {archived ? <Archive /> : chat ? <MessagesSquare /> : <MessageSquareShare />}
-                    </button>
-                  }
-                />
-              );
-            })}
-            {list.error && <div className="agent-sessions-note">{t('chat.sessions.failed', { error: list.error })}</div>}
+            <List flush label={title}>
+              {list.sessions.map((s) => {
+                const label = s.title || t('chat.sessions.untitled', { id: s.sessionId.slice(0, 8) });
+                const when = s.updated ? relativeTime(s.updated / 1000, now, locale) : undefined;
+                const chat = chatOf(s);
+                const archived = archivedChat(chat);
+                const action = archived ? t('chat.restore') : chat ? t('chat.sessions.showChat') : t('chat.sessions.open');
+                const disabled = !!opening || (viewOnly && !chat);
+                const note = archived ? t('chat.sessions.archived') : chat ? t('chat.sessions.inChat') : undefined;
+                return (
+                  <ListRow
+                    key={s.sessionId}
+                    data-session={s.sessionId}
+                    data-opening={opening === s.sessionId ? '' : undefined}
+                    hoverActions
+                    icon={archived ? <Archive /> : <AgentIcon kind={kind} />}
+                    title={label}
+                    meta={[when, note].filter(Boolean).join(' · ') || undefined}
+                    onOpen={() => void open(kind, s)}
+                    openProps={{
+                      disabled,
+                      'aria-busy': opening === s.sessionId,
+                      title: [label, s.sessionId, s.updated ? new Date(s.updated).toLocaleString() : ''].filter(Boolean).join('\n'),
+                    }}
+                    actions={
+                      <button
+                        type="button"
+                        className="icon sm"
+                        title={action}
+                        aria-label={action}
+                        disabled={disabled}
+                        onClick={() => void open(kind, s)}
+                      >
+                        {archived ? <Archive /> : chat ? <MessagesSquare /> : <MessageSquareShare />}
+                      </button>
+                    }
+                  />
+                );
+              })}
+            </List>
+            {list.error && (
+              <div className="agent-sessions-error" data-kind={kind}>
+                <ErrorState onRetry={refresh}>{t('chat.sessions.failed', { error: list.error })}</ErrorState>
+              </div>
+            )}
             {list.next && list.sessions.length < MAX_SESSIONS && (
               <button type="button" className="btn sm agent-sessions-more" disabled={list.loading} onClick={() => more(kind)}>
                 {t('chat.sessions.more')}
@@ -332,7 +338,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         );
       })}
       {loading ? (
-        <div className="agent-sessions-note">{t('chat.sessions.loading')}</div>
+        <LoadingState>{t('chat.sessions.loading')}</LoadingState>
       ) : (
         !shown.length && <div className="agent-sessions-note">{t('chat.sessions.none')}</div>
       )}

@@ -202,12 +202,12 @@ describe('BackgroundTasksBar and inline task controls', () => {
 
     // Inline badges, live stats & stop buttons on both timeline rows.
     const shRow = q('.conv-tool[data-item="tool:sh1"]')!;
-    expect(q('.conv-bg-badge', shRow)?.textContent).toBe(t('conversation.task.background'));
+    expect(q('[data-badge="background"]', shRow)?.textContent).toBe(t('conversation.task.background'));
     expect(q('.conv-task-stop', shRow)).not.toBeNull();
 
-    const subRow = q('.conv-subagent[data-item="tool:sub1"]')!;
-    expect(q('.conv-bg-badge', subRow)?.textContent).toBe(t('conversation.task.background'));
-    expect(q('.conv-model-badge', subRow)?.textContent).toBe('haiku');
+    const subRow = q('[data-subagent][data-item="tool:sub1"]')!;
+    expect(q('[data-badge="background"]', subRow)?.textContent).toBe(t('conversation.task.background'));
+    expect(q('[data-badge="model"]', subRow)?.textContent).toBe('haiku');
     expect(q('.conv-task-live', subRow)?.textContent).toBe(t('conversation.task.runningTool', { tool: 'Grep' }));
     expect(subRow.textContent).toContain(t('conversation.subagent.steps', { n: 4 }));
     expect(subRow.textContent).toContain(t('conversation.task.tokens', { tokens: '2.4k' }));
@@ -247,7 +247,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     await click(stopBtn);
     expect(s.stopTask).toHaveBeenCalledWith('task-shell');
     expect(stopBtn.disabled).toBe(true);
-    expect(q('.conv-spin', stopBtn)).not.toBeNull();
+    expect(q('.ui-spinner', stopBtn)).not.toBeNull();
     await act(async () => release());
     await settle();
     expect(stopBtn.disabled).toBe(false);
@@ -305,7 +305,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     await show(s, { kind: 'codex' });
 
     // Codex subagent renders as SubagentView with its agentPath label and Stop button.
-    const sub = q('.conv-subagent[data-item="tool:codex-sub1"]')!;
+    const sub = q('[data-subagent][data-item="tool:codex-sub1"]')!;
     expect(sub).not.toBeNull();
     expect(q('.conv-tool-label', sub)?.textContent).toBe('/root/reviewer');
     expect(q('.conv-task-stop', sub)).not.toBeNull();
@@ -356,10 +356,10 @@ describe('BackgroundTasksBar and inline task controls', () => {
       } as ChatEvent['update'],
     });
     // Opening completed subagent shows fallback task summary when content is empty.
-    await click(q('.conv-subagent[data-item="tool:codex-sub1"] .conv-toggle'));
+    await click(q('[data-subagent][data-item="tool:codex-sub1"] .conv-toggle'));
     await vi.waitFor(async () => {
       await settle();
-      expect(q('.conv-subagent[data-item="tool:codex-sub1"] .conv-subagent-body')?.textContent).toContain('All auth checks passed.');
+      expect(q('[data-subagent][data-item="tool:codex-sub1"] .conv-tool-body')?.textContent).toContain('All auth checks passed.');
     });
   });
 
@@ -438,7 +438,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     );
     await show(s, { kind: 'agy' });
 
-    const active = q('.conv-subagent[data-item="tool:agy-sub1"]')!;
+    const active = q('[data-subagent][data-item="tool:agy-sub1"]')!;
     expect(active).not.toBeNull();
     expect(q('.conv-tool-label', active)?.textContent).toBe('self');
     expect(q('.conv-subagent-desc', active)?.textContent).toBe('Shell Command Runner');
@@ -449,10 +449,10 @@ describe('BackgroundTasksBar and inline task controls', () => {
       expect(q('.conv-subagent-items .conv-tool[data-kind="execute"]', active)).not.toBeNull();
     });
 
-    const legacy = q('.conv-subagent[data-item="tool:agy-legacy"]')!;
+    const legacy = q('[data-subagent][data-item="tool:agy-legacy"]')!;
     expect(legacy).not.toBeNull();
     expect(q('.conv-tool-label', legacy)?.textContent).toBe('research');
     expect(q('.conv-subagent-desc', legacy)?.textContent).toBe('Code Explorer');
-    expect(q('.conv-model-badge', legacy)).toBeNull();
+    expect(q('[data-badge="model"]', legacy)).toBeNull();
   });
 });

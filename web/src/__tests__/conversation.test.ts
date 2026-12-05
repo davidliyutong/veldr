@@ -12,6 +12,7 @@ import {
   chatAdapter,
   chatKinds,
   isSessionId,
+  oneShotIsolation,
   PLACEHOLDER,
   resumeCommand,
   startArgv,
@@ -49,7 +50,8 @@ import {
 import { diffStat, hunks, lineDiff, MAX_DIFF_LINES, patchLines, splitLines } from '../conversation/diff';
 import { commandOf, displayMath, exitCodeOf, formatTokens, plainOutput, spokenText, splitPath, subjectOf } from '../conversation/format';
 import { agentSession } from '../lib/machine';
-import { PROVIDERS } from '../plugins/usage/model';
+import { PROVIDERS, STATUS_BAR_PROVIDERS } from '../plugins/usage/model';
+import { CHAT_PROVIDERS } from '../plugins/chat/api';
 import { APP_SLUG } from '../brand';
 import registry from '../../../spec/generated/registry.json';
 import { en } from '../i18n/en';
@@ -98,6 +100,15 @@ describe('agent kinds', () => {
     expect(usageProvider('claude')).toBe('claude');
     expect(usageProvider('droid')).toBeUndefined();
     for (const k of AGENT_KINDS) if (k.usageProvider) expect(PROVIDERS as readonly string[], k.id).toContain(k.usageProvider);
+    for (const k of AGENT_KINDS) if (k.usageLimits) expect(k.usageProvider, k.id).toBeDefined();
+  });
+
+  // The lists of the features are the kinds': the hub's own derive alike
+  // (backend/features/usage/providers.ts, the chat kinds).
+  it('are every feature’s list of agents', () => {
+    expect(CHAT_PROVIDERS).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok']);
+    expect(PROVIDERS).toEqual(['claude', 'codex', 'antigravity', 'kimi', 'grok', 'deepseek', 'opencode']);
+    expect(STATUS_BAR_PROVIDERS).toEqual(['auto', 'claude', 'codex', 'antigravity', 'kimi', 'grok']);
   });
 
   it('put only a session id that is a UUID into a command', () => {
@@ -148,8 +159,21 @@ describe('agent kinds', () => {
     expect(chatAdapter(undefined)).toBeUndefined();
     for (const k of AGENT_KINDS) {
       if (k.chat) expect(CHAT_ADAPTERS as readonly string[], k.id).toContain(k.chat.adapter);
-      expect(Object.keys(k.chat ?? {}), k.id).toEqual(k.chat ? ['adapter'] : []);
+      expect(Object.keys(k.chat ?? {}), k.id).toEqual(k.chat ? ['adapter', 'modes', ...(k.chat.isolation ? ['isolation'] : [])] : []);
+      // The permission modes its chats can start in, the default first.
+      if (k.chat) expect(k.chat.modes?.[0], k.id).toBe('default');
     }
+    expect(agentKind('kimi')?.chat?.modes).toEqual(['default', 'plan', 'full']);
+    expect(agentKind('grok')?.chat?.modes).toEqual(['default', 'acceptEdits', 'full']);
+    // The AI assistant's one-shot tiers: Antigravity is the opt-in one.
+    expect(Object.fromEntries(chatKinds().map((k) => [k.id, oneShotIsolation(k.id)]))).toEqual({
+      claude: 'strict',
+      codex: 'strict',
+      agy: 'opt_in',
+      kimi: 'ephemeral_home',
+      grok: 'ephemeral_home',
+    });
+    expect(oneShotIsolation('opencode')).toBeUndefined();
   });
 });
 

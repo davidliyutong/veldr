@@ -35,7 +35,7 @@ test('a Codex chat streams answers and asks before it runs a command, its thread
   const pane = await newCodexChat(app);
   await send(pane, 'hello there');
   await expect(log(pane)).toContainText('Echo #1: hello there');
-  await expect(pane.locator('.chat-title')).toHaveText('hello there');
+  await expect(pane.locator('[data-chat-title]')).toHaveText('hello there');
 
   // Allowed once: the command writes the file.
   await send(pane, 'permission allowed.txt');

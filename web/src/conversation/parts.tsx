@@ -4,7 +4,8 @@
 // strings (asText): the blocks come from a machine.
 
 import { createContext, useState } from 'react';
-import { FileText, ImageIcon, LoaderCircle, Square } from 'lucide-react';
+import { FileText, ImageIcon, Square } from 'lucide-react';
+import { Spinner } from '../ui/Spinner';
 import { hasMessage, t, type MessageKey } from '../i18n';
 import type { MarkdownBase } from '../markdown/links';
 import { asText, ownMeta, type ContentBlock } from './model';
@@ -313,7 +314,7 @@ export function TaskStopButton({
       disabled={stopping}
       onClick={stop}
     >
-      {stopping ? <LoaderCircle className="conv-spin" aria-hidden /> : <Square aria-hidden />}
+      {stopping ? <Spinner /> : <Square aria-hidden />}
       <span>{stopping ? t('conversation.task.stopping') : t('conversation.task.stop')}</span>
     </button>
   );

@@ -7,7 +7,7 @@
 // deleting a chat), and the status bar's chat.usage.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, Fragment } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
@@ -16,6 +16,7 @@ vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 import { actions } from '../actions';
 import { CHAT_NOTICES } from '../conversation/model';
 import { chatPlugin } from '../plugins/chat';
+import { ChatsActions } from '../plugins/chat/ChatsActions';
 import { ChatsPanel, panelOrder } from '../plugins/chat/ChatsPanel';
 import { ChatUsageItem } from '../plugins/chat/UsageItem';
 import type { ChatState } from '../plugins/chat/protocol';
@@ -166,10 +167,10 @@ describe('the chat pane', () => {
     expect(qa('.pane-header .dot')).toHaveLength(1);
     expect(qa('.pane-header .pane-kind')).toHaveLength(1);
     expect(q('.pane-header .chat-agent')!.textContent).toBe('Claude Code');
-    expect(q('.pane-header .chat-title')!.textContent).toBe('Fix the build');
-    expect(q('.pane-header .chat-cwd')!.textContent).toBe('~/proj');
+    expect(q('.pane-header [data-chat-title]')!.textContent).toBe('Fix the build');
+    expect(q('.pane-header [data-chat-cwd]')!.textContent).toBe('~/proj');
     expect(q('.pane-header .chat-state')!.textContent).toBe(t('chat.state.idle'));
-    expect(q('.pane-header .chat-action-fork')).not.toBeNull();
+    expect(q('.pane-header [data-chat-action="fork"]')).not.toBeNull();
     expect(q('.pane-header .pane-actions')).not.toBeNull();
     await vi.waitFor(async () => {
       await tick();
@@ -213,7 +214,7 @@ describe('the chat pane', () => {
   it('renames the chat in place', async () => {
     chats.chat(A, { kind: 'claude', title: 'Old', state: 'idle' });
     await pane(view(A));
-    await act(async () => q('.chat-title')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    await act(async () => q('[data-chat-title]')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
     const input = q<HTMLInputElement>('.chat-title-edit')!;
     expect(input.value).toBe('Old');
     input.value = 'New name';
@@ -251,11 +252,11 @@ describe('the chat pane', () => {
     await act(async () => hub.model.mutate('m', (l) => L.selectTab(l, 'w1w1w1w1', 1)));
     await vi.waitFor(async () => {
       await tick();
-      expect(q('.pane-header .chat-title')?.textContent).toBe('Renamed');
+      expect(q('.pane-header [data-chat-title]')?.textContent).toBe('Renamed');
     });
     await act(async () => chats.event(B, { seq: 2, t: 'info', chat: { id: B, kind: 'claude', title: 'From the header', state: 'idle' } }));
     await tick();
-    expect(q('.pane-header .chat-title')!.textContent).toBe('From the header');
+    expect(q('.pane-header [data-chat-title]')!.textContent).toBe('From the header');
     expect(label()).toBe('From the header');
   });
 
@@ -314,7 +315,7 @@ describe('the chat pane', () => {
       usage: { used: 50_000, size: 200_000 },
     });
     await pane(view(A));
-    const ring = () => q<HTMLButtonElement>('.conv-compact-btn')!;
+    const ring = () => q<HTMLButtonElement>('[data-compact]')!;
     await vi.waitFor(() => expect(ring()).toBeTruthy());
 
     // Default (chat.compactOptions off): clicking ring pins details + link; clicking link sends compact directly.
@@ -365,12 +366,12 @@ describe('the chat pane', () => {
     useStore.getState().setViewOnly(true);
     chats.chat(A, { kind: 'claude', title: 'T', state: 'idle' });
     await pane(view(A));
-    await act(async () => q('.chat-title')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    await act(async () => q('[data-chat-title]')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
     expect(q('.chat-title-edit')).toBeNull();
     expect(q('.chat-action-rewind')).toBeNull();
-    expect(q('.chat-action-fork')).toBeNull();
-    expect(q('.chat-action-switch')).toBeNull();
-    expect(q('.chat-action-export')).not.toBeNull();
+    expect(q('[data-chat-action="fork"]')).toBeNull();
+    expect(q('[data-chat-action="switch"]')).toBeNull();
+    expect(q('[data-chat-action="export"]')).not.toBeNull();
     await vi.waitFor(() => expect(q<HTMLTextAreaElement>('textarea')?.disabled).toBe(true));
   });
 
@@ -378,10 +379,10 @@ describe('the chat pane', () => {
     chats.chat(A, { kind: 'claude', title: 'Busy', state: 'working' });
     await pane(view(A));
     expect(q<HTMLButtonElement>('.chat-action-rewind')?.disabled).toBe(true);
-    expect(q<HTMLButtonElement>('.chat-action-fork')?.disabled).toBe(true);
-    expect(q<HTMLButtonElement>('.chat-action-switch')?.disabled).toBe(true);
+    expect(q<HTMLButtonElement>('[data-chat-action="fork"]')?.disabled).toBe(true);
+    expect(q<HTMLButtonElement>('[data-chat-action="switch"]')?.disabled).toBe(true);
     // Export stays enabled even while working.
-    expect(q<HTMLButtonElement>('.chat-action-export')?.disabled).toBe(false);
+    expect(q<HTMLButtonElement>('[data-chat-action="export"]')?.disabled).toBe(false);
   });
 
   it('forks, switches agent, and exports Markdown from the header actions', async () => {
@@ -451,14 +452,14 @@ describe('the chat pane', () => {
         if (firstTurn && isItem(firstTurn)) firstTurn.run?.();
       });
       await tick();
-      expect(q('.conv-user-rewind')).not.toBeNull();
+      expect(q('[data-edit="rewind"]')).not.toBeNull();
 
-      await act(async () => q<HTMLButtonElement>('.chat-action-fork')!.click());
+      await act(async () => q<HTMLButtonElement>('[data-chat-action="fork"]')!.click());
       await tick();
       expect(calls.some((c) => c.method === 'POST' && c.url === '/api/m/m/p/chat/fork')).toBe(true);
       expect(useChats.getState().states.m?.[E]?.title).toBe('Forked');
 
-      await act(async () => q<HTMLButtonElement>('.chat-action-switch')!.click());
+      await act(async () => q<HTMLButtonElement>('[data-chat-action="switch"]')!.click());
       const switchEntries = useMenu.getState().menu?.entries ?? [];
       expect(switchEntries.some((e) => isItem(e) && e.label === t('chat.handoff.budget') && !!e.submenu?.length)).toBe(true);
       const codexItem = switchEntries.find((e) => isItem(e) && e.label === 'Codex');
@@ -471,7 +472,7 @@ describe('the chat pane', () => {
       expect(useChats.getState().states.m?.[F]?.kind).toBe('codex');
 
       // Export opens dropdown with Markdown, Raw JSON, and Digest Budget submenu.
-      await act(async () => q<HTMLButtonElement>('.chat-action-export')!.click());
+      await act(async () => q<HTMLButtonElement>('[data-chat-action="export"]')!.click());
       const exportEntries = useMenu.getState().menu?.entries ?? [];
       const mdItem = exportEntries.find((e) => isItem(e) && e.label === t('chat.export.markdown'));
       const jsonItem = exportEntries.find((e) => isItem(e) && e.label === t('chat.export.json'));
@@ -514,7 +515,7 @@ describe('the chat pane', () => {
         [t('chat.rewindUnsupported', { agent: 'Antigravity' }), true],
       ]);
 
-      const agyFork = q<HTMLButtonElement>('.chat-action-fork')!;
+      const agyFork = q<HTMLButtonElement>('[data-chat-action="fork"]')!;
       expect(agyFork.dataset.lossy).toBe('true');
       calls = [];
       await act(async () => agyFork.click());
@@ -641,9 +642,9 @@ describe('the chat pane', () => {
       await pane(v);
       await vi.waitFor(async () => {
         await tick();
-        expect(qa('.conv-agent a.md-file-link')).toHaveLength(2);
+        expect(qa('.conv-agent a[data-file-path]')).toHaveLength(2);
       });
-      const [homeLink, relLink] = qa('.conv-agent a.md-file-link');
+      const [homeLink, relLink] = qa('.conv-agent a[data-file-path]');
       await act(async () => void homeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
       expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/notes.md', { line: 12, col: 4, from: L.viewKey(v.id) });
 
@@ -708,7 +709,9 @@ describe('the chat pane', () => {
 });
 
 describe('the Chats panel', () => {
-  const rows = () => qa('.chat-row-title').map((e) => e.textContent);
+  // The panel with its header's actions (PanelDef.actions), as the sidebar draws them.
+  const panel = () => createElement(Fragment, null, createElement(ChatsActions), createElement(ChatsPanel));
+  const rows = () => qa('[data-chat] .ui-row-title .ellipsis').map((e) => e.textContent);
 
   it('lists the chats that need the user first, then those working, then the latest', async () => {
     applyStates(
@@ -729,15 +732,15 @@ describe('the Chats panel', () => {
       'new closed',
       'old idle',
     ]);
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(rows()).toEqual(['blocked', 'done', 'working', 'new closed', 'old idle']);
-    expect(qa('.chat-row-state').map((e) => e.textContent)).toEqual([t('chat.state.waiting'), t('chat.state.closed')]);
+    expect(qa('[data-chat] .ui-badge').map((e) => e.textContent)).toEqual([t('chat.state.waiting'), t('chat.state.closed')]);
   });
 
   it('shows a chat: its pane, else a new tab of it', async () => {
     applyStates('m', [st(A, { title: 'no pane', kind: 'codex' }), st(B, { title: 'in a pane' })], true);
-    await act(async () => root.render(createElement(ChatsPanel)));
-    const row = (title: string) => qa('.chat-row-main').find((e) => e.textContent?.includes(title))!;
+    await act(async () => root.render(panel()));
+    const row = (title: string) => qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes(title))!;
     await act(async () => row('in a pane').click());
     await tick();
     const ws = () => hub.layout('m')!.workspaces[0];
@@ -752,13 +755,13 @@ describe('the Chats panel', () => {
   it('closes, archives and restores chats with a bottom-left toast, not on a read-only page', async () => {
     useStore.setState({ toasts: [] });
     applyStates('m', [st(A, { title: 'one' }), st(B, { title: 'two', state: 'closed' })], true);
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(qa(`[aria-label="${t('chat.closeNamed', { title: 'two' })}"]`)).toHaveLength(0);
-    // The closed status label lives inside .chat-row-main while actions are a flex sibling (no overlap).
-    const closedRow = qa('.chat-row').find((r) => r.textContent?.includes('two'))!;
-    expect(closedRow.querySelector('.chat-row-main .chat-row-state')?.textContent).toBe(t('chat.state.closed'));
-    expect(closedRow.querySelector('.chat-row-main .chat-row-actions')).toBeNull();
-    expect(closedRow.querySelector(':scope > .chat-row-actions')).not.toBeNull();
+    // The closed status label lives inside the row's open button while actions are a flex sibling (no overlap).
+    const closedRow = qa('[data-chat]').find((r) => r.textContent?.includes('two'))!;
+    expect(closedRow.querySelector('.ui-row-main .ui-badge')?.textContent).toBe(t('chat.state.closed'));
+    expect(closedRow.querySelector('.ui-row-main .ui-row-actions')).toBeNull();
+    expect(closedRow.querySelector(':scope > .ui-row-actions')).not.toBeNull();
     await act(async () => q<HTMLButtonElement>(`[aria-label="${t('chat.closeNamed', { title: 'one' })}"]`)!.click());
     await tick();
     expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/close?chat=${A}`]);
@@ -788,12 +791,13 @@ describe('the Chats panel', () => {
     expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toContain(`/api/m/m/p/chat/unarchive?chat=${B}`);
     expect(q('.chat-archived')).toBeNull();
     expect(rows()).toEqual(['one', 'two']);
-    // Management button opens Agent Chats settings page
+    // The settings button opens the chats' page in the shown machine's scope,
+    // where its chat host and trusted folders are.
     await act(async () => q<HTMLButtonElement>(`[aria-label="${t('chat.manage.open')}"]`)!.click());
-    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'chat' }, active: true });
+    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'chat', machine: 'm' }, active: true });
     useStore.getState().openSettings(false);
     await act(async () => useStore.getState().setViewOnly(true));
-    expect(qa('.chat-row-actions')).toHaveLength(0);
+    expect(qa('[data-chat] .ui-row-actions')).toHaveLength(0);
     expect(q(`[aria-label="${t('chat.new')}"]`)).toBeNull();
   });
 
@@ -815,7 +819,7 @@ describe('the Chats panel', () => {
     applyStates('m', [st(A, { title: 'one', status: 'working', state: 'working' })], true);
     useChats.setState({ hosts: { m: { version, outdated: true } } });
     watchHosts();
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(q('.chat-host-outdated span')!.textContent).toBe(t('chat.host.outdatedBanner', { version }));
     const restart = q<HTMLButtonElement>('.chat-host-outdated button')!;
     expect(restart.textContent).toBe(t('chat.host.restart'));
@@ -845,7 +849,7 @@ describe('the Chats panel', () => {
 
   it('says when the machine is not connected or has no chats', async () => {
     useChats.setState({ full: { m: true }, states: { m: {} } });
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(host.textContent).toContain(t('chat.panel.none'));
     await act(async () =>
       useStore.getState().setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'connecting' } as unknown as MachineState]),
@@ -872,7 +876,7 @@ describe('the status bar’s chat usage', () => {
     await act(async () => hub.model.mutate('m', (l) => L.selectTab(l, 'w1w1w1w1', 1)));
     await tick();
     const item = q('.chat-usage-item')!;
-    expect(Array.from(item.querySelectorAll('.chat-usage-part')).map((e) => e.textContent)).toEqual([
+    expect(Array.from(item.querySelectorAll('[data-usage-part]')).map((e) => e.textContent)).toEqual([
       '$0.50',
       t('chat.usage.context', { pct: 37 }),
     ]);

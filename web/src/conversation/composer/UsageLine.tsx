@@ -1,10 +1,10 @@
 // Circular SVG context-window usage ring with corridor-protected hover/click popover and manual compaction.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { LoaderCircle } from 'lucide-react';
 import { useDismiss } from '../../components/useDismiss';
 import { HOVER_CLOSE_MS } from '../../components/useHoverOpen';
 import { locale, t } from '../../i18n';
+import { Spinner } from '../../ui/Spinner';
 import { contextPercent, formatCost, formatTokens } from '../format';
 import type { Usage } from '../model';
 import { placeConfigMenu, type ConfigMenuPlace } from './ModeControls';
@@ -318,7 +318,8 @@ export function UsageLine({
       <button
         ref={triggerRef}
         type="button"
-        className={interactive ? 'conv-ctx-ring-btn conv-compact-btn' : 'conv-ctx-ring-btn'}
+        className="conv-ctx-ring-btn"
+        data-compact={interactive ? '' : undefined}
         role={n !== undefined ? 'meter' : undefined}
         aria-label={t('conversation.contextUsed')}
         aria-valuemin={n !== undefined ? 0 : undefined}
@@ -345,7 +346,7 @@ export function UsageLine({
         }}
       >
         {compacting ? (
-          <LoaderCircle className="conv-spin conv-ring-spin" aria-hidden />
+          <Spinner className="conv-ring-spin" />
         ) : (
           <svg className="conv-ring-svg" viewBox="0 0 18 18" aria-hidden="true">
             <circle className="conv-ring-track" cx="9" cy="9" r={RING_RADIUS} />
@@ -364,7 +365,8 @@ export function UsageLine({
         createPortal(
           <div
             ref={popRef}
-            className="conv-compact-popover conv-ctx-popover"
+            className="conv-compact-popover"
+            data-popover="context"
             data-float=""
             role="dialog"
             data-placement={place?.placement}
@@ -429,7 +431,7 @@ export function UsageLine({
               <div className="conv-ctx-compact">
                 {compacting ? (
                   <div className="conv-ctx-note">
-                    <LoaderCircle className="conv-spin" aria-hidden />
+                    <Spinner />
                     <span>{t('conversation.compact.running')}</span>
                   </div>
                 ) : !compactReady ? (

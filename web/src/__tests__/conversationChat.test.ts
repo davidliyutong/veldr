@@ -999,7 +999,7 @@ describe('the chat host’s names and limits', () => {
     ]);
     expect(MODES).toEqual(protocol.MODES);
     for (const m of MODES) {
-      expect(hasMessage(`conversation.mode.${m}`), m).toBe(true);
+      expect(hasMessage(`vocab.chat.mode.${m}`), m).toBe(true);
       if (m !== 'plan') expect(hasMessage(`conversation.plan.approve.${m}`), m).toBe(true);
     }
     for (const code of ['busy', 'not_found', 'sleeping', 'handed_off', 'too_large', 'forbidden', 'offline', 'in_terminal', 'auth_required'])

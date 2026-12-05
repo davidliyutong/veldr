@@ -329,7 +329,7 @@ function ModelEffortMenu({
           <div
             ref={menuRef}
             id={popupId}
-            className="conv-select-menu conv-me-menu"
+            className="conv-select-menu"
             data-float=""
             role="listbox"
             tabIndex={-1}
@@ -417,7 +417,7 @@ function ModelEffortMenu({
           <div
             ref={subRef}
             id={subId}
-            className="conv-select-menu conv-me-effort-sub"
+            className="conv-select-menu"
             data-float=""
             role="listbox"
             tabIndex={-1}

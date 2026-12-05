@@ -8,7 +8,6 @@ export const en = {
   ...timelineEn,
   ...composerEn,
   'conversation.copy': 'Copy',
-  'conversation.copied': 'Copied',
   'conversation.copyMessage': 'Copy message',
   'conversation.copyPlan': 'Copy plan',
   'conversation.copyTool': 'Copy tool content',

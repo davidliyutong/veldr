@@ -70,82 +70,15 @@
   min-height: 0;
   overflow: auto;
 }
-.chat-panel-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 12px;
-}
-.chat-panel-title {
-  font-weight: 600;
-  font-size: var(--fs-md);
-}
-.chat-panel-empty {
-  padding: 8px 12px;
-}
 .chat-rows {
-  display: flex;
-  flex-direction: column;
   flex: none;
 }
-.chat-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-.chat-row:hover,
-.chat-row:focus-within {
-  background: var(--bg-3);
-}
-.chat-row-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  min-width: 0;
-  height: auto;
-  padding: 5px 12px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--fg);
-  text-align: left;
-}
-.chat-row-main:hover {
-  background: transparent;
-}
-.chat-row-text {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-}
-.chat-row-meta {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
+/* The agent's mark in a row's meta line, on the text's line. */
 .chat-row-icon {
-  flex: none;
   width: var(--ic-sm);
   height: var(--ic-sm);
-}
-.chat-row-state {
-  flex: none;
-}
-.chat-row-actions {
-  display: none;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  padding-right: 4px;
-}
-.chat-row:hover .chat-row-actions,
-.chat-row:focus-within .chat-row-actions {
-  display: inline-flex;
+  margin-right: 4px;
+  vertical-align: -0.2em;
 }
 .chat-more {
   align-self: flex-start;
@@ -183,7 +116,7 @@
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
-.chat-archived .chat-row-title {
+.chat-archived .ui-row-title {
   color: var(--fg-dim);
 }
 
@@ -210,15 +143,15 @@
   color: var(--error);
 }
 
-/* The chat panel's earlier sessions (Sessions.tsx): a section whose rows
- * (components/tree TreeRow) follow each other in the flow instead of being
- * placed by number, grouped by the agent that kept them. */
-.agent-sessions .tree-row {
-  position: relative;
+/* The chat panel's earlier sessions (Sessions.tsx): a section of rows
+ * (ui ListRow), grouped by the agent that kept them. */
+.agent-sessions .ui-row-icon > svg {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
 }
-.agent-sessions .tree-row:focus-visible {
-  outline: 1px solid var(--focus-ring);
-  outline-offset: -1px;
+/* A session being opened. */
+.agent-sessions [data-opening] {
+  opacity: 0.6;
 }
 .agent-sessions-dir {
   padding: 2px 12px 4px;
@@ -239,11 +172,8 @@
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
-.agent-session-icon {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--fg-dim);
+.agent-sessions-error {
+  padding: 0 4px;
 }
 .agent-sessions-note {
   padding: 4px 12px;
@@ -254,40 +184,10 @@
   margin: 2px 12px 4px;
 }
 
-/* ---- settings management/debug panel (SettingsExtra.tsx) ---- */
-.chat-manage {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.chat-manage-refresh {
-  margin-left: auto;
-}
-.chat-trusted-machine {
-  margin-left: auto;
-  min-width: 8rem;
-  height: var(--ctl-sm);
-  min-height: var(--ctl-sm);
-  font-size: var(--fs-sm);
-}
-.chat-trusted-machine + .chat-manage-refresh {
-  margin-left: 4px;
-}
-.chat-manage-hosts,
-.chat-trusted-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+/* ---- Settings › Chats: hosts and trusted folders (SettingsExtra.tsx) ---- */
+.chat-manage .ui-card + .ui-card,
+.chat-manage .ui-card + .chat-idle-hosts {
   margin-top: 8px;
-}
-.chat-host-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg-1);
 }
 .chat-host-head {
   display: flex;
@@ -304,26 +204,6 @@
 .chat-host-name {
   font-weight: 600;
 }
-.chat-host-badge {
-  flex: none;
-  padding: 1px 7px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  font-size: var(--fs-xs);
-  color: var(--fg-dim);
-}
-.chat-host-badge.st-running {
-  color: var(--done);
-  border-color: color-mix(in srgb, var(--done) 40%, transparent);
-}
-.chat-host-badge.st-error {
-  color: var(--error);
-  border-color: color-mix(in srgb, var(--error) 40%, transparent);
-}
-.chat-host-badge.st-offline {
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
-}
 .chat-host-stop {
   margin-left: auto;
   display: inline-flex;
@@ -333,230 +213,23 @@
 .chat-host-stats {
   font-variant-numeric: tabular-nums;
 }
-.chat-host-sessions {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 2px;
-  padding-top: 6px;
-  border-top: 1px solid var(--line);
+.chat-idle-hosts > summary {
+  cursor: pointer;
+  padding: 4px 0;
 }
-.chat-host-session,
-.chat-trusted-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--card);
-}
-.chat-host-session-icon,
-.chat-trusted-icon {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--fg-dim);
-}
-.chat-host-session-info,
-.chat-trusted-info {
-  flex: 1;
-  min-width: 0;
-}
-.chat-host-session-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-.chat-trusted-row button {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.chat-idle-hosts > .ui-list {
+  margin-top: 4px;
 }
 
-/* ---- Settings > Agent Chats > Providers & Model List (SettingsPage.tsx) ---- */
-.chat-settings-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: calc(100% + 24px);
-  min-height: 0;
-  padding: 8px 12px;
-  line-height: inherit;
-  text-align: left;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-}
-.chat-settings-row:hover {
-  background: var(--bg-2);
-}
-.chat-settings-open {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.chat-settings-open:hover {
-  background: transparent;
-}
-.chat-settings-row.modified::before {
-  top: 8px;
-  bottom: 8px;
-}
-.chat-settings-row .setting-title {
-  flex: 1;
-  min-width: 0;
-}
-.chat-settings-open > .ai-logo {
-  flex: none;
-  width: var(--ic-md);
-  height: var(--ic-md);
-}
-.chat-settings-row.off .ai-logo,
-.chat-settings-row.off .setting-title {
-  opacity: 0.6;
-}
-.chat-settings-row > .lucide {
-  flex: none;
-  color: var(--fg-mute);
-}
-.chat-provider-switch-row .setting-head {
-  justify-content: space-between;
-}
-.chat-models-bulk {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: auto;
-}
-.chat-settings-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-bottom: 12px;
-}
-.chat-settings-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 8px;
-  font-size: var(--fs-lg);
-  font-weight: 600;
-  color: var(--fg);
-}
-.chat-settings-title > .ai-logo {
-  flex: none;
-  width: 20px;
-  height: 20px;
-}
-.chat-models-section {
+/* ---- an agent's page in Settings › AI: its chats (AgentPanel.tsx) ---- */
+.chat-agent-state {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-.chat-settings-machine {
-  margin-left: auto;
-  min-width: 8rem;
-  height: var(--ctl-sm);
-  min-height: var(--ctl-sm);
-  font-size: var(--fs-sm);
-}
-.chat-models-refresh {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.chat-settings-machine + .chat-models-refresh {
-  margin-left: 4px;
-}
-.chat-models-refresh .spin {
-  animation: chat-spin 0.9s linear infinite;
-}
-@keyframes chat-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .chat-models-refresh .spin {
-    animation: none;
-  }
-}
-.chat-models-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  font-variant-numeric: tabular-nums;
-}
-.chat-models-filter {
-  max-width: 280px;
-}
-.chat-models-list {
-  display: flex;
-  flex-direction: column;
-  max-height: 360px;
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--card);
-}
-.chat-model-row {
-  display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 7px 10px;
-  cursor: pointer;
+  gap: 4px;
+  margin: 4px 0 8px;
 }
-.chat-model-row + .chat-model-row {
-  border-top: 1px solid var(--line);
-}
-.chat-model-row:hover {
-  background: var(--bg-2);
-}
-.chat-model-row.unchecked .chat-model-info {
-  opacity: 0.65;
-}
-.chat-model-row > input[type='checkbox'] {
-  flex: none;
-  margin-top: 2px;
-}
-.chat-model-info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
-}
-.chat-model-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-}
-.chat-model-name {
-  font-weight: 500;
-  color: var(--fg);
-}
-.chat-model-id {
-  font-family: var(--mono);
-  font-size: var(--fs-xs);
-  color: var(--fg-dim);
-}
-.chat-model-desc {
-  line-height: 1.35;
+.chat-agent-why {
+  margin: 0;
+  padding-left: 18px;
 }

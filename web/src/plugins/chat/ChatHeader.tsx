@@ -30,12 +30,28 @@ import { CHAT_STATES } from './protocol';
 import { chatUserTurns } from './source';
 import { chatGone, chatTitle, liveKey, useChats } from './state';
 import { chatRef, keptTitle } from './view';
+import { StatusBadge } from '../../ui/Badge';
+import type { Status } from '../../ui/status';
 
 /** The words of a chat's state; handed off and offline are the pane's own. */
 export function stateLabel(state: string | undefined, o: { handedOff?: boolean; offline?: boolean } = {}): string | undefined {
   if (o.offline) return t('chat.state.offline');
   if (o.handedOff && state !== 'working' && state !== 'waiting') return t('chat.state.handedOff');
   return state && (CHAT_STATES as readonly string[]).includes(state) ? t(`chat.state.${state}` as MessageKey) : undefined;
+}
+
+/** What a chat's state means to the user (ui/status.ts): working is busy,
+ * waiting asks for the user, failed failed; asleep, closed, deleted or in a
+ * terminal is as the user left it. */
+export function stateStatus(state: string | undefined, o: { handedOff?: boolean; offline?: boolean; gone?: boolean } = {}): Status {
+  if (o.gone) return 'off';
+  if (o.offline) return 'offline';
+  if (o.handedOff && state !== 'working' && state !== 'waiting') return 'off';
+  if (state === 'starting' || state === 'working') return 'busy';
+  if (state === 'waiting') return 'attention';
+  if (state === 'failed') return 'error';
+  if (state === 'idle') return 'ready';
+  return 'stopped';
 }
 
 /** The agent's kind of a chat pane: the leaf's, else the chat's state's,
@@ -178,7 +194,8 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
         <InlineEdit value={title} className="pane-title-edit chat-title-edit" onDone={doneRenaming} />
       ) : (
         <span
-          className={`pane-title chat-title ${canEdit ? 'editable' : ''} ${gone ? 'is-gone' : ''}`}
+          className={`pane-title ${canEdit ? 'editable' : ''} ${gone ? 'is-gone' : ''}`}
+          data-chat-title=""
           tabIndex={canEdit ? -1 : undefined}
           title={
             canEdit ? t('chat.renameHint', { title: title || agent }) : [title || agent, gone && t('chat.gone')].filter(Boolean).join(' · ')
@@ -189,7 +206,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
         </span>
       )}
       {cwd && (
-        <span className="pane-cwd chat-cwd" title={cwd}>
+        <span className="pane-cwd" data-chat-cwd="" title={cwd}>
           <bdi>{shortPath(cwd, home)}</bdi>
         </span>
       )}
@@ -199,7 +216,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
           role="status"
           title={state === 'sleeping' && !gone && !offline ? t('chat.sleepingHint', { agent }) : undefined}
         >
-          {label}
+          <StatusBadge status={stateStatus(state, { handedOff: live?.info?.handedOff, offline, gone })}>{label}</StatusBadge>
         </span>
       )}
       {(canEdit || canExport) && (
@@ -223,7 +240,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
               </button>
               <button
                 type="button"
-                className="chat-action-fork"
+                data-chat-action="fork"
                 data-lossy={lossyFork || undefined}
                 title={lossyFork ? t('chat.forkLossyHint', { agent }) : t('chat.forkHint')}
                 aria-label={t('chat.fork')}
@@ -234,7 +251,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
               </button>
               <button
                 type="button"
-                className="chat-action-switch"
+                data-chat-action="switch"
                 title={t('chat.switchAgentHint')}
                 aria-label={t('chat.switchAgent')}
                 disabled={working}
@@ -245,7 +262,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
               {canOpenCli && (
                 <button
                   type="button"
-                  className="chat-action-terminal"
+                  data-chat-action="terminal"
                   title={t('chat.continueInTerminal')}
                   aria-label={t('chat.continueInTerminal')}
                   disabled={working}
@@ -259,7 +276,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
           {canExport && (
             <button
               type="button"
-              className="chat-action-export"
+              data-chat-action="export"
               title={t('chat.exportHint')}
               aria-label={t('chat.export')}
               aria-haspopup="menu"

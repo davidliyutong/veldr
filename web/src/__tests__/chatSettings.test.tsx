@@ -45,10 +45,12 @@ const DEFS: SettingDef[] = [
     default: 'inherit',
     scope: 'machine',
     section: 'chat',
-    group: 'chatModels',
+    group: 'chatAgents',
     order: 80,
+    inheritsFrom: 'chat.permissionMode',
+    entity: { kind: 'agent', id: 'claude' },
   },
-  { key: 'chat.lastModel.claude', type: 'string', default: '', scope: 'app', section: 'chat', group: 'chatModels', order: 120 },
+  { key: 'chat.lastModel.claude', type: 'string', default: '', scope: 'app', section: 'chat', group: 'chatAgents', order: 120 },
 ];
 
 const agent = (kind: string, o: Partial<ProviderView> = {}): ProviderView => ({
@@ -95,8 +97,8 @@ afterEach(async () => {
 });
 
 describe('ChatSettingsPage', () => {
-  it("shows the chat settings, each agent's permission mode under its own heading, and where agents and models are set", async () => {
-    await act(async () =>
+  const render = (machine?: string) =>
+    act(async () =>
       root.render(
         createElement(ChatSettingsPage, {
           viewOnly: false,
@@ -105,17 +107,33 @@ describe('ChatSettingsPage', () => {
           lead: createElement('div', { 'data-lead': '1' }),
           footer: createElement('div', { 'data-footer': '1' }),
           visit: 0,
+          machine,
         }),
       ),
     );
+
+  it('shows the chat settings, then each agent as one row leading to its page', async () => {
+    await render();
     await act(settle);
     const rows = Array.from(host.querySelectorAll('[data-rows]')).map((e) => e.getAttribute('data-rows'));
-    expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes', 'chat.permissionMode.claude']);
-    expect(host.textContent).toContain(t('chat.settings.modesTitle'));
-    const open = Array.from(host.querySelectorAll('button')).find((b) => b.textContent === t('chat.settings.registryOpen'))!;
-    await act(async () => open.click());
-    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'purpose.chat.claude' });
+    // The plugin's own settings; the model chosen last is no setting to edit,
+    // and an agent's own are on its page.
+    expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes']);
+    const claude = host.querySelector<HTMLElement>('[data-chat-agents] [data-agent="claude"]')!;
+    expect(claude.querySelector('.ui-badge')?.textContent).toBe(t('chat.agent.offered'));
+    expect(claude.textContent).toContain(t('settings.followValue', { value: t('vocab.chat.mode.default') }));
+    expect(host.querySelectorAll('[data-chat-agents] [data-agent]').length).toBeGreaterThan(1);
+    await act(async () => claude.querySelector<HTMLButtonElement>('button')!.click());
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'provider:claude' });
     expect(host.querySelector('[data-footer]')).toBeTruthy();
+  });
+
+  it("lists the agents' modes as rows in a machine's scope, which can have its own", async () => {
+    await render('m1');
+    await act(settle);
+    const rows = Array.from(host.querySelectorAll('[data-rows]')).map((e) => e.getAttribute('data-rows'));
+    expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes,chat.permissionMode.claude']);
+    expect(host.querySelector('[data-chat-agents]')).toBeNull();
   });
 });
 

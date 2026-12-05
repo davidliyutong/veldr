@@ -26,7 +26,6 @@ import { agentName, brandKindIcon, forkChat, openChat, useChatUi } from './ops';
 import { useChatSource } from './source';
 import { chatGone, chatTitle, follow, liveKey, useChats } from './state';
 import { chatRef } from './view';
-import './chat.css';
 
 export { stateLabel, useChatKind };
 
@@ -139,7 +138,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     if (Object.keys(patch).length) terms.mutate(m, (l) => L.setViewFields(l, pane, patch));
   }, [m, pane, title, kind, view.title, view.agent, viewOnly, gone]);
 
-  const agentIcon = useMemo(() => (kind ? createElement(brandKindIcon(kind), { className: 'conv-agent-logo' }) : undefined), [kind]);
+  const agentIcon = useMemo(() => (kind ? createElement(brandKindIcon(kind)) : undefined), [kind]);
 
   const modelPicker = useMemo<ModelPickerConfig | undefined>(() => {
     if (!kind) return undefined;

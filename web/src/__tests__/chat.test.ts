@@ -77,7 +77,8 @@ describe('the chat plugin', () => {
       expect(defaults[`purpose.chat.${k}`]).toBe(`${k}/`);
       expect(defaults[`chat.lastModel.${k}`]).toBe('');
     }
-    for (const mode of P.MODES) expect(registry.i18n).toContain(`settings.chat.permissionMode.${mode}`);
+    // The modes' words are one vocabulary, shared with the chat's own menu.
+    for (const mode of P.MODES) expect(registry.i18n).toContain(`vocab.chat.mode.${mode}`);
     definePlugins([chatPlugin]);
     vi.stubGlobal(
       'fetch',

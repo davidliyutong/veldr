@@ -294,7 +294,7 @@ describe('the conversation view’s messages', () => {
       update({ sessionUpdate: 'agent_thought_chunk', content: text('Let me see') }),
     );
     await show(s);
-    const [hidden, shown] = qa('.conv-thought');
+    const [hidden, shown] = qa('[data-thought]');
     expect(hidden.querySelector('button')).toBeNull();
     expect(hidden.textContent).toContain(t('conversation.thought'));
     const btn = shown.querySelector('button')!;
@@ -314,7 +314,7 @@ describe('the conversation view’s messages', () => {
       update({ sessionUpdate: 'agent_thought_chunk', content: text(''), ...estimate('many') }),
     );
     await show(s);
-    expect(qa('.conv-thought .conv-tool-label').map((l) => l.textContent)).toEqual([
+    expect(qa('[data-thought] .conv-tool-label').map((l) => l.textContent)).toEqual([
       t('conversation.thoughtTokens', { tokens: '1.23k' }),
       t('conversation.thought'),
       t('conversation.thought'),
@@ -369,7 +369,7 @@ describe('the conversation view’s messages', () => {
       t('conversation.notice.importedLossy'),
       t('conversation.notice.imported'),
       '/compact',
-      t('conversation.notice.restartedFor', { mode: t('conversation.mode.full') }),
+      t('conversation.notice.restartedFor', { mode: t('vocab.chat.mode.full') }),
       t('conversation.notice.restartedFor', { mode: 'yolo' }),
       t('conversation.notice.handedOff'),
       t('conversation.notice.forked'),
@@ -454,7 +454,7 @@ describe('the conversation view’s tool calls', () => {
       const status = TOOL_STATUSES[i % TOOL_STATUSES.length];
       expect(r.dataset.status).toBe(status);
       expect(r.querySelector('.conv-sr')?.textContent).toContain(t(`conversation.toolStatus.${status}`));
-      expect(!!r.querySelector('.conv-spin')).toBe(status === 'in_progress');
+      expect(!!r.querySelector('.ui-spinner')).toBe(status === 'in_progress');
     });
   });
 
@@ -866,7 +866,7 @@ describe('the conversation view’s composer', () => {
     // No size: tokens; rate-limit windows are rendered in the status bar by the AI Usage plugin, not here (#1).
     expect(q('[role="meter"]')).toBeNull();
     await click(q('.conv-ctx-ring-btn')!);
-    const pop = document.body.querySelector<HTMLElement>('.conv-ctx-popover')!;
+    const pop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
     expect(pop.querySelector('.conv-usage-tokens')?.textContent).toBe(t('conversation.usage.tokens', { n: '1k' }));
     expect(pop.querySelector('.conv-usage-cost')?.textContent).toBe('$1.50');
     expect(pop.querySelector('.conv-usage-limit')).toBeNull();
@@ -1608,7 +1608,7 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     await show(nativeSrc, { kind: 'claude' });
 
     await click(q<HTMLButtonElement>(`button[aria-label="${t('conversation.user.rewind')}"]`));
-    expect(q('.conv-user-rewind')).not.toBeNull();
+    expect(q('[data-edit="rewind"]')).not.toBeNull();
     await click(q('.conv-edit-actions .primary'));
     await settle();
     expect(nativeRewind).toHaveBeenCalledWith(turn.seq, {});
@@ -1636,10 +1636,10 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     expect(unsupBtn).not.toBeNull();
     expect(unsupBtn.classList.contains('is-unsupported')).toBe(true);
     await click(unsupBtn);
-    expect(q('.conv-user-info')?.textContent).toContain(t('conversation.rewind.unsupported', { agent: 'Antigravity' }));
+    expect(q('[data-edit="info"]')?.textContent).toContain(t('conversation.rewind.unsupported', { agent: 'Antigravity' }));
     expect(agyRewind).not.toHaveBeenCalled();
-    await click(q('.conv-user-info .conv-edit-actions button'));
-    expect(q('.conv-user-info')).toBeNull();
+    await click(q('[data-edit="info"] .conv-edit-actions button'));
+    expect(q('[data-edit="info"]')).toBeNull();
 
     // Clicking Fork on a lossy turn opens inline confirmation rather than forking immediately.
     const forkBtn = q<HTMLButtonElement>(`button[aria-label="${t('conversation.user.forkHere')}"]`)!;

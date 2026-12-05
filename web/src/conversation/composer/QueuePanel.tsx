@@ -1,6 +1,7 @@
 // Queued messages list rendered above the composer box with steer, edit, withdraw, and clear-all actions.
 import { ArrowUp, Clock, FileText, Image as ImageIcon, Pencil, X, Zap } from 'lucide-react';
 import { t } from '../../i18n';
+import { Badge } from '../../ui/Badge';
 import { blocksText, type QueuedMessage } from '../model';
 import { baseNameOf } from './drafts';
 
@@ -68,9 +69,13 @@ export function QueuePanel({
               )}
             </div>
             <div className="conv-queued-aside">
-              <span className="conv-queued-tag" data-steering={isSteering || steered || undefined}>
+              <Badge
+                tone={isSteering || steered ? 'accent' : 'neutral'}
+                className="conv-queued-tag"
+                data-steering={isSteering || steered ? '' : undefined}
+              >
                 {steered ? t('conversation.queued.steered') : isSteering ? t('conversation.queued.steering') : t('conversation.queued.tag')}
-              </span>
+              </Badge>
               {(canCancelQueued || canSteerQueued) && (
                 <div className="conv-queued-actions">
                   {canSteerQueued && !steered && (

@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 //
-// The Agent Chats management/debug panel (plugins/chat/SettingsExtra.tsx):
-// headless chat hosts overview across machines (sessions, stop host,
-// stop session, open chat) and persisted trusted folders list (surviving
-// refresh via POST fallback, machine switching, per-folder revoke, read-only).
+// The chat plugin's section of its Settings page (plugins/chat/SettingsExtra.tsx):
+// in the user's scope the machines whose chat host runs, with their sessions
+// (open, stop, stop the host after a confirmation when chats run), the
+// others folded into one line; in a machine's scope that machine's host and
+// its trusted folders (surviving refresh via POST fallback, revoked one by
+// one, read-only pages starting nothing).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -18,6 +20,7 @@ import type { ChatHostOverview } from '../plugins/chat/protocol';
 import { ChatSettingsExtra } from '../plugins/chat/SettingsExtra';
 import { resetChats } from '../plugins/chat/state';
 import { definePlugins } from '../plugins/registry';
+import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
@@ -87,19 +90,40 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const renderPanel = async (viewOnly = false) => {
-  await act(async () => root.render(createElement(ChatSettingsExtra, { viewOnly })));
+const renderPanel = async (viewOnly = false, machine?: string) => {
+  await act(async () => root.render(createElement(ChatSettingsExtra, { viewOnly, machine })));
   await act(async () => void (await settle()));
 };
 
-describe('ChatSettingsExtra (debug/management panel)', () => {
-  it('shows headless chat hosts and sessions, and allows opening/stopping sessions and stopping hosts', async () => {
+/** Answers the confirmation shown (confirmDialog). */
+const answer = async (ok: boolean) => {
+  const req = useDialog.getState().current;
+  expect(req?.kind).toBe('confirm');
+  await act(async () => {
+    useDialog.setState({ current: undefined });
+    if (req?.kind === 'confirm') req.resolve(ok);
+  });
+  await act(settle);
+};
+
+const hostOf = (machine: string, over: Partial<ChatHostOverview> = {}): ChatHostOverview => ({
+  machine,
+  label: machine === 'm1' ? 'box-1' : 'box-2',
+  machineStatus: 'ready',
+  running: false,
+  status: 'stopped',
+  totalChats: 0,
+  sessions: [],
+  ...over,
+});
+
+const trustedRows = () => qa('[data-chat-trusted] [data-cwd]').map((r) => r.dataset.cwd);
+
+describe('the chat section of Settings', () => {
+  it('shows running hosts with their sessions, folds the others, stops sessions and hosts', async () => {
     let hostsPayload: { hosts: ChatHostOverview[] } = {
       hosts: [
-        {
-          machine: 'm1',
-          label: 'box-1',
-          machineStatus: 'ready',
+        hostOf('m1', {
           running: true,
           status: 'running',
           pid: 4321,
@@ -135,64 +159,62 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
               bytes: 512,
             },
           ],
-        },
-        {
-          machine: 'm2',
-          label: 'box-2',
-          machineStatus: 'ready',
-          running: false,
-          status: 'stopped',
-          totalChats: 0,
-          sessions: [],
-        },
+        }),
+        hostOf('m2'),
       ],
     };
     answers['GET /api/p/chat/hosts'] = () => new Response(JSON.stringify(hostsPayload), { status: 200 });
-    answers['GET /api/m/m1/p/chat/trusted'] = () => new Response(JSON.stringify({ trusted: [] }), { status: 200 });
 
     await renderPanel();
 
-    const cards = qa('.chat-host-card');
-    expect(cards).toHaveLength(2);
+    // The running host is a card; the stopped one is folded with its state.
+    const cards = qa('[data-chat-hosts] .ui-card');
+    expect(cards.map((c) => c.dataset.host)).toEqual(['m1']);
     expect(cards[0].textContent).toContain('box-1');
-    expect(cards[0].textContent).toContain(t('chat.manage.hostStatus.running'));
+    expect(cards[0].querySelector('.ui-badge')?.className).toContain('tone-success');
     expect(cards[0].textContent).toContain('PID 4321');
-    expect(cards[1].textContent).toContain(t('chat.manage.hostStatus.stopped'));
+    const idle = q('.chat-idle-hosts [data-host="m2"]')!;
+    expect(idle.textContent).toContain(t('chat.manage.hostStatus.stopped'));
+    expect(idle.querySelector('.ui-badge')?.className).toContain('tone-neutral');
+    expect(idle.textContent).not.toContain(t('chat.manage.totalChats', { n: 0 }));
 
-    const sessions = qa('.chat-host-session');
+    const sessions = qa('[data-host="m1"] [data-chat]');
     expect(sessions).toHaveLength(2);
     expect(sessions[0].textContent).toContain('Refactor auth');
     expect(sessions[0].textContent).toContain('PID 9901');
     expect(sessions[0].textContent).toContain(t('chat.manage.stopSession'));
     expect(sessions[1].textContent).not.toContain(t('chat.manage.stopSession'));
 
-    // Stop session
-    await act(async () => sessions[0].querySelector<HTMLButtonElement>('button:not(.icon)')!.click());
+    // Stop a session.
+    await act(async () => sessions[0].querySelector<HTMLButtonElement>('button.danger')!.click());
     await act(settle);
     expect(calls.some((c) => c.method === 'POST' && c.url === `/api/m/m1/p/chat/close?chat=${A}`)).toBe(true);
 
-    // Busy host stop shows error
+    // Stopping a host with a running chat asks first; cancelling stops nothing.
+    await act(async () => q<HTMLButtonElement>('.chat-host-stop')!.click());
+    await answer(false);
+    expect(calls.some((c) => c.url.endsWith('/host/stop'))).toBe(false);
+
+    // A refused stop says why.
     answers['POST /api/m/m1/p/chat/host/stop'] = () => new Response(JSON.stringify({ error: 'busy' }), { status: 409 });
     await act(async () => q<HTMLButtonElement>('.chat-host-stop')!.click());
-    await act(settle);
-    expect(q('[data-chat-hosts] .error')?.textContent).toContain(t('chat.reason.busy'));
+    await answer(true);
+    expect(q('[data-chat-hosts] .ui-error')?.textContent).toContain(t('chat.reason.busy'));
 
-    // Successful host stop refreshes overview
+    // A stopped host joins the folded ones.
     answers['POST /api/m/m1/p/chat/host/stop'] = () => {
-      hostsPayload = {
-        hosts: [{ ...hostsPayload.hosts[0], running: false, status: 'stopped', liveAgents: 0, sessions: [] }, hostsPayload.hosts[1]],
-      };
+      hostsPayload = { hosts: [hostOf('m1'), hostsPayload.hosts[1]] };
       return new Response('{}', { status: 200 });
     };
     await act(async () => q<HTMLButtonElement>('.chat-host-stop')!.click());
-    await act(settle);
-    expect(q('.chat-host-card[data-host="m1"]')?.dataset.status).toBe('stopped');
+    await answer(true);
+    expect(qa('[data-chat-hosts] .ui-card')).toHaveLength(0);
+    expect(q('.chat-idle-hosts [data-host="m1"]')?.dataset.status).toBe('stopped');
 
-    // Open chat closes settings and opens a chat tab
+    // Refresh says how it went; open a chat from a running host.
     hostsPayload = {
       hosts: [
-        {
-          ...hostsPayload.hosts[0],
+        hostOf('m1', {
           running: true,
           status: 'running',
           sessions: [
@@ -208,11 +230,12 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
               bytes: 1024,
             },
           ],
-        },
+        }),
       ],
     };
-    await act(async () => q<HTMLButtonElement>('[data-chat-hosts] .chat-manage-refresh')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-chat-hosts] .ui-refresh button')!.click());
     await act(settle);
+    expect(q('[data-chat-hosts] .ui-refresh-status')?.textContent).toBe(t('ui.updatedAgo', { when: t('ui.justNow') }));
     await act(async () => q<HTMLButtonElement>(`[aria-label="${t('chat.manage.openChat')}"]`)!.click());
     await act(settle);
     expect(useStore.getState().settingsTab?.active).toBe(false);
@@ -221,9 +244,17 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
     expect((ws.tabs[1].root as L.PluginLeaf).view).toMatchObject({ plugin: 'chat', kind: 'chat', chat: A, agent: 'claude' });
   });
 
-  it('lists persisted trusted folders across refresh (falling back to POST) and revokes trust per folder', async () => {
+  it("manages trusted folders on a machine's page, not in the user's", async () => {
     answers['GET /api/p/chat/hosts'] = () => new Response(JSON.stringify({ hosts: [] }), { status: 200 });
-    // Host not running after refresh: GET returns 409 not_running, POST starts host and returns persisted list.
+    await renderPanel();
+    expect(q('[data-chat-trusted]')).toBeNull();
+    await act(async () => q<HTMLButtonElement>('.chat-manage button:not(.icon)')!.click());
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ machine: 'm1', page: 'chat' });
+  });
+
+  it('lists persisted trusted folders across refresh (falling back to POST) and revokes trust per folder', async () => {
+    answers['GET /api/p/chat/hosts'] = () => new Response(JSON.stringify({ hosts: [hostOf('m1')] }), { status: 200 });
+    // Host not running: GET returns 409 not_running, POST starts the host and returns the persisted list.
     answers['GET /api/m/m1/p/chat/trusted'] = () => new Response(JSON.stringify({ error: 'not_running' }), { status: 409 });
     let folders = [
       { cwd: '/srv/project-a', at: '2026-11-22T09:00:00Z' },
@@ -235,42 +266,33 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
       return new Response('{}', { status: 200 });
     };
 
-    await renderPanel();
+    await renderPanel(false, 'm1');
 
+    // This machine's host only, said not running rather than counted.
+    expect(q('[data-chat-hosts] [data-host="m1"]')?.textContent).toContain(t('chat.manage.hostNotStarted'));
     expect(calls.map((c) => `${c.method} ${new URL(c.url, 'http://x').pathname}`)).toContain('POST /api/m/m1/p/chat/trusted');
-    const rows = qa('.chat-trusted-row');
-    expect(rows).toHaveLength(2);
-    expect(rows.map((r) => r.dataset.cwd)).toEqual(['/srv/project-a', '/srv/project-b']);
+    expect(trustedRows()).toEqual(['/srv/project-a', '/srv/project-b']);
 
-    // Revoke trust on project-a
-    await act(async () => rows[0].querySelector<HTMLButtonElement>('button')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-cwd="/srv/project-a"] button')!.click());
     await act(settle);
     expect(calls.some((c) => c.method === 'POST' && c.url === `/api/m/m1/p/chat/untrust?cwd=${encodeURIComponent('/srv/project-a')}`)).toBe(
       true,
     );
-    expect(qa('.chat-trusted-row').map((r) => r.dataset.cwd)).toEqual(['/srv/project-b']);
+    expect(trustedRows()).toEqual(['/srv/project-b']);
 
-    // Switch machine
+    // Another machine's page shows its own.
     answers['GET /api/m/m2/p/chat/trusted'] = () =>
       new Response(JSON.stringify({ trusted: [{ cwd: '/opt/other', at: '2026-11-22T10:00:00Z' }] }), { status: 200 });
-    const select = q<HTMLSelectElement>('.chat-trusted-machine')!;
-    await act(async () => {
-      select.value = 'm2';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await act(settle);
-    expect(qa('.chat-trusted-row').map((r) => r.dataset.cwd)).toEqual(['/opt/other']);
+    await renderPanel(false, 'm2');
+    expect(trustedRows()).toEqual(['/opt/other']);
   });
 
-  it('does not start host or show mutating controls when view only', async () => {
+  it('does not start a host or show mutating controls when view only', async () => {
     answers['GET /api/p/chat/hosts'] = () =>
       new Response(
         JSON.stringify({
           hosts: [
-            {
-              machine: 'm1',
-              label: 'box-1',
-              machineStatus: 'ready',
+            hostOf('m1', {
               running: true,
               status: 'running',
               totalChats: 1,
@@ -287,7 +309,7 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
                   bytes: 10,
                 },
               ],
-            },
+            }),
           ],
         }),
         { status: 200 },
@@ -295,14 +317,15 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
     answers['GET /api/m/m1/p/chat/trusted'] = () => new Response(JSON.stringify({ error: 'not_running' }), { status: 409 });
 
     await renderPanel(true);
-
     expect(q('.chat-host-stop')).toBeNull();
-    expect(qa('.chat-host-session button').map((b) => b.getAttribute('aria-label'))).toEqual([t('chat.manage.openChat')]);
+    expect(qa('[data-chat] button').map((b) => b.getAttribute('aria-label'))).toEqual([t('chat.manage.openChat')]);
+
+    await renderPanel(true, 'm1');
     expect(calls.some((c) => c.method === 'POST')).toBe(false);
     expect(q('[data-chat-trusted]')?.textContent).toContain(t('chat.manage.hostNotRunning'));
   });
 
-  it('clears previous machine rows while loading and ignores out-of-order trusted folder responses', async () => {
+  it("clears another machine's rows while loading and ignores answers that come too late", async () => {
     answers['GET /api/p/chat/hosts'] = () => new Response(JSON.stringify({ hosts: [] }), { status: 200 });
 
     let resolveM1: ((r: Response) => void) | undefined;
@@ -322,44 +345,31 @@ describe('ChatSettingsExtra (debug/management panel)', () => {
         resolveM2 = resolve;
       });
 
-    await renderPanel();
-    expect(qa('.chat-trusted-row').map((r) => r.dataset.cwd)).toEqual(['/srv/m1-initial']);
+    await renderPanel(false, 'm1');
+    expect(trustedRows()).toEqual(['/srv/m1-initial']);
 
-    // Switching to m2 immediately clears m1's rows while m2 is still pending.
-    const select = q<HTMLSelectElement>('.chat-trusted-machine')!;
-    await act(async () => {
-      select.value = 'm2';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(qa('.chat-trusted-row')).toEqual([]);
+    // Another machine: m1's rows go while m2's are still coming.
+    await renderPanel(false, 'm2');
+    expect(trustedRows()).toEqual([]);
+    expect(q('[data-chat-trusted] .ui-loading')).not.toBeNull();
 
-    // Resolve m2, switch back to m1 (kept pending), then switch to m2 again and let m1 resolve late.
     await act(async () => {
       resolveM2!(new Response(JSON.stringify({ trusted: [{ cwd: '/opt/m2-active', at: '2026-11-22T10:00:00Z' }] }), { status: 200 }));
     });
     await act(settle);
-    expect(qa('.chat-trusted-row').map((r) => r.dataset.cwd)).toEqual(['/opt/m2-active']);
+    expect(trustedRows()).toEqual(['/opt/m2-active']);
 
-    await act(async () => {
-      select.value = 'm1';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(qa('.chat-trusted-row')).toEqual([]);
-
+    // Back to m1 (kept pending), then m2 again; m1's late answer does not land.
+    await renderPanel(false, 'm1');
+    expect(trustedRows()).toEqual([]);
     answers['GET /api/m/m2/p/chat/trusted'] = () =>
       new Response(JSON.stringify({ trusted: [{ cwd: '/opt/m2-fresh', at: '2026-11-22T11:00:00Z' }] }), { status: 200 });
-    await act(async () => {
-      select.value = 'm2';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await act(settle);
-    expect(qa('.chat-trusted-row').map((r) => r.dataset.cwd)).toEqual(['/opt/m2-fresh']);
-
-    // Stale m1 response resolving out of order must not overwrite m2's list.
+    await renderPanel(false, 'm2');
+    expect(trustedRows()).toEqual(['/opt/m2-fresh']);
     await act(async () => {
       resolveM1!(new Response(JSON.stringify({ trusted: [{ cwd: '/srv/m1-stale', at: '2026-11-22T12:00:00Z' }] }), { status: 200 }));
     });
     await act(settle);
-    expect(qa('.chat-trusted-row').map((r) => r.dataset.cwd)).toEqual(['/opt/m2-fresh']);
+    expect(trustedRows()).toEqual(['/opt/m2-fresh']);
   });
 });

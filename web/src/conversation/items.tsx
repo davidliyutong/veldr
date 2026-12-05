@@ -11,6 +11,8 @@
 import { memo, useContext, useMemo, useState } from 'react';
 import { Bot, Brain, ChevronRight, Circle, CircleCheck, CircleDot, Languages, ListTodo, MessageCircleQuestion } from 'lucide-react';
 import { t } from '../i18n';
+import { Badge } from '../ui/Badge';
+import { CopyButton } from '../ui/CopyButton';
 import type { MarkdownBase } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
 import { StreamMarkdown as SharedStreamMarkdown } from '../markdown/StreamMarkdown';
@@ -29,7 +31,7 @@ import {
 } from './model';
 import { Notice } from './NoticeItem';
 import { Blocks, formatDuration, isShortened, Shortened, TaskStopButton, TimelineActionsContext, type ItemContext } from './parts';
-import { CopyActionButton, Results, Section, StatusIcon, ToolCallView } from './ToolCall';
+import { Results, Section, StatusIcon, ToolCallView } from './ToolCall';
 import { UserMessage } from './UserMessage';
 
 /** Markdown that is still arriving: its blocks apart, so that an increment
@@ -46,7 +48,7 @@ export function StreamMarkdown({
   live?: boolean;
   base?: MarkdownBase;
   onOpenPath?: (path: string, line?: number, col?: number) => void;
-  className: string;
+  className?: string;
 }) {
   return (
     <SharedStreamMarkdown
@@ -77,13 +79,11 @@ function FollowUpQuestions({ itemId, questions, ctx }: { itemId: string; questio
       <ul className="conv-followup-list">
         {questions.map((q, i) => (
           <li key={i} className="conv-followup-item">
-            <Markdown text={q.title} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-q-text" />
+            <Markdown text={q.title} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-q-text" />
             {q.options && q.options.length > 0 && (
               <div className="conv-followup-options">
                 {q.options.map((opt, j) => (
-                  <span key={j} className="conv-badge">
-                    {opt}
-                  </span>
+                  <Badge key={j}>{opt}</Badge>
                 ))}
               </div>
             )}
@@ -100,7 +100,7 @@ function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
   return (
     <div className="conv-item conv-agent" data-item={item.id} aria-busy={item.live || undefined}>
       <span className="conv-sr">{ctx.agent}: </span>
-      {text.trim() && <StreamMarkdown text={text} live={item.live} base={ctx.base} onOpenPath={ctx.openFile} className="conv-md" />}
+      {text.trim() && <StreamMarkdown text={text} live={item.live} base={ctx.base} onOpenPath={ctx.openFile} />}
       <Blocks blocks={item.content} ctx={ctx} />
       {item.followUpQuestions && item.followUpQuestions.length > 0 && (
         <FollowUpQuestions itemId={item.id} questions={item.followUpQuestions} ctx={ctx} />
@@ -108,7 +108,7 @@ function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
       {item.content.some(isShortened) && <Shortened />}
       {!item.live && text.trim() && (
         <div className="conv-agent-actions" role="toolbar" aria-label={ctx.agent}>
-          <CopyActionButton getText={() => text} label={t('conversation.copyMessage')} />
+          <CopyButton text={text} label={t('conversation.copyMessage')} className="conv-user-action" />
           {messageActions.map((act) => (
             <button
               key={act.id}
@@ -144,7 +144,7 @@ function Thought({ item, ctx }: { item: ThoughtItem; ctx: ItemContext }) {
     </>
   );
   return (
-    <div className="conv-item conv-quiet conv-thought" data-item={item.id}>
+    <div className="conv-item conv-quiet" data-item={item.id} data-thought="">
       <div className="conv-row">
         {text ? (
           <button type="button" className="conv-toggle" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
@@ -156,7 +156,7 @@ function Thought({ item, ctx }: { item: ThoughtItem; ctx: ItemContext }) {
       </div>
       {open && text && (
         <div className="conv-tool-body">
-          <StreamMarkdown text={text} live={item.live} base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-thought-text" />
+          <StreamMarkdown text={text} live={item.live} base={ctx.base} onOpenPath={ctx.openFile} className="conv-thought-text" />
         </div>
       )}
     </div>
@@ -179,11 +179,7 @@ function Plan({ item }: { item: PlanItem }) {
         <span>{t('conversation.plan')}</span>
         <span className="conv-plan-count">{t('conversation.planProgress', { done, total: item.entries.length })}</span>
         {item.entries.length > 0 && (
-          <CopyActionButton
-            getText={() => planMarkdown(item)}
-            label={t('conversation.copyPlan')}
-            className="conv-user-action conv-plan-copy"
-          />
+          <CopyButton text={() => planMarkdown(item)} label={t('conversation.copyPlan')} className="conv-user-action conv-plan-copy" />
         )}
       </div>
       <ol>
@@ -255,8 +251,16 @@ function SubagentTaskMeta({
 
   return (
     <span className="conv-meta">
-      {isBg && <span className="conv-badge conv-bg-badge">{t('conversation.task.background')}</span>}
-      {model && <span className="conv-badge conv-model-badge mono">{model}</span>}
+      {isBg && (
+        <Badge tone="accent" data-badge="background">
+          {t('conversation.task.background')}
+        </Badge>
+      )}
+      {model && (
+        <Badge className="mono" data-badge="model">
+          {model}
+        </Badge>
+      )}
       {status === 'in_progress' && tm?.lastTool && (
         <span className="conv-task-live">{t('conversation.task.runningTool', { tool: tm.lastTool })}</span>
       )}
@@ -289,7 +293,8 @@ function SubagentView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
   const rowLabel = type ?? t('conversation.subagent.label');
   return (
     <div
-      className="conv-item conv-quiet conv-tool conv-subagent"
+      className="conv-item conv-quiet conv-tool"
+      data-subagent=""
       data-item={item.id}
       data-kind={item.toolKind ?? 'think'}
       data-status={status}
@@ -312,7 +317,7 @@ function SubagentView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
         <SubagentTaskMeta item={item} status={status} steps={items.length} label={description ?? rowLabel} agent={ctx.agent} />
       </div>
       {open && (
-        <div className="conv-tool-body conv-subagent-body">
+        <div className="conv-tool-body">
           {prompt && (
             <Section title={t('conversation.tool.task')}>
               <div className="conv-prompt">{prompt}</div>
@@ -334,7 +339,7 @@ function SubagentView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
           )}
           {results.length === 0 && tm?.summary && (
             <Section title={t('conversation.tool.result')}>
-              <Markdown text={tm.summary} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />
+              <Markdown text={tm.summary} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />
             </Section>
           )}
           {tm?.error && <div className="conv-ask-error">{tm.error}</div>}

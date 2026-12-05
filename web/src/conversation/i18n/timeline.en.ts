@@ -55,7 +55,7 @@ export const timelineEn = {
   'conversation.ask.viewOnly': 'Waiting for an answer; this window is view only.',
   // A plan's approval.
   'conversation.plan.heading': '{agent} has a plan',
-  'conversation.plan.approve.default': 'Approve, then ask before edits',
+  'conversation.plan.approve.default': 'Approve, then ask before changes',
   'conversation.plan.approve.acceptEdits': 'Approve, then edit without asking',
   'conversation.plan.approve.full': 'Approve with full access',
   'conversation.plan.keepPlanning': 'Keep planning',

@@ -10,6 +10,7 @@
 // protocol's shapes (protocol.ts), and lists are cut to their bounds.
 import { useProviders } from '../../ai/providers';
 import { parsePurpose } from '../../ai/types';
+import { chatKinds } from '../../conversation/kinds';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { answer, ApiError, ClientCode, failureOf, jsonInit, makeErrorText } from '../../lib/api';
 import { builtinDefaults, useSettings } from '../../settings';
@@ -61,8 +62,9 @@ export const MAX_AGENTS = 64;
 export const MAX_CHATS = 2000;
 export const MAX_SESSION_PAGE = 200;
 export const MAX_MODELS = 256;
-/** Chat agent kinds that have per-provider visible model settings, in UI order. */
-export const CHAT_PROVIDERS = ['claude', 'codex', 'agy', 'kimi', 'grok'] as const;
+/** The agent kinds with chats (the registry's kinds with a chat adapter),
+ * each with its own settings, in UI order. */
+export const CHAT_PROVIDERS: readonly string[] = chatKinds().map((k) => k.id);
 /** The most characters of a title, and of a path, kept; the longest
  * session id taken. */
 const MAX_TITLE = 500;

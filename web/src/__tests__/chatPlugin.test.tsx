@@ -5,9 +5,14 @@
 // panes' agent statuses (viewStatus: status, paneOf, seen), the new-tab
 // items (the agents a machine can start; a new chat in the focused
 // terminal's directory, in the setting's permission mode) and the command
-// chat.new, the pane's menu (rename, close, delete), and read-only.
+// chat.new, the pane's menu (rename, close, delete), read-only, and the
+// status an agent's row among the AI providers gets (no connected machine
+// has it).
 
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { useProviders } from '../ai/providers';
+import type { ProviderView } from '../ai/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
@@ -26,6 +31,7 @@ import {
 import { chatMenu, cleanDir, useChatUi } from '../plugins/chat/ops';
 import { STATES_PATH, type ChatState } from '../plugins/chat/protocol';
 import { chatSource, dropSources } from '../plugins/chat/source';
+import { agentReach, ChatAgentReach } from '../plugins/chat/AgentReach';
 import {
   applyMessage,
   chatGone,
@@ -921,5 +927,50 @@ describe('a chat pane’s menu', () => {
     expect(pane.directory!('m', view(B))).toBe('/x/y');
     expect(pane.title('m', view(B, { agent: 'nobody' }))).toBe('Fix it');
     expect(pane.title('m', view(A, { agent: 'nobody' }))).toBe(t('chat.pane'));
+  });
+});
+
+describe('an agent’s row among the AI providers', () => {
+  const claude: ProviderView = {
+    id: 'claude',
+    type: 'agent',
+    kind: 'claude',
+    name: '',
+    enabled: true,
+    visibleModels: [],
+    manualModels: [],
+    caps: ['chat:claude'],
+    status: { available: true },
+  };
+  const said = (kind: string, available: boolean) => ({ list: [{ kind, available }], at: Date.now() });
+
+  it('knows an agent on no ready machine that answered, and nothing while none answered', () => {
+    expect(agentReach('claude', ['m'], {})).toBe('unknown');
+    expect(agentReach('claude', ['m'], { m: said('claude', false) })).toBe('none');
+    expect(agentReach('claude', ['m', 'n'], { m: said('claude', false), n: said('claude', true) })).toBe('some');
+    // A machine that is not connected is not asked.
+    expect(agentReach('claude', ['m'], { m: said('claude', false), n: said('claude', true) })).toBe('none');
+    expect(agentReach('claude', [], { m: said('claude', false) })).toBe('unknown');
+  });
+
+  it('says so in a neutral badge, only with the plugin on', async () => {
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    const render = () => act(async () => root.render(createElement(ChatAgentReach, { provider: claude, viewOnly: false })));
+    await render();
+    expect(host.innerHTML).toBe('');
+    useChats.setState({ agents: { m: said('claude', false) } });
+    await render();
+    const badge = host.querySelector('[data-agent-reach=claude]');
+    expect(badge?.getAttribute('data-status')).toBe('unavailable');
+    expect(badge?.textContent).toBe(t('chat.agent.nowhere'));
+    useChats.setState({ agents: { m: said('claude', true) } });
+    await render();
+    expect(host.innerHTML).toBe('');
+    useChats.setState({ agents: { m: said('claude', false) } });
+    useSettings.setState({ values: { 'plugins.chat.enabled': { value: false, source: 'global' } } });
+    await render();
+    expect(host.innerHTML).toBe('');
+    await act(async () => root.unmount());
   });
 });

@@ -78,7 +78,7 @@ function parsePositiveInt(raw: string | null): number | undefined {
 }
 
 function fallbackItemText(itemEl: HTMLElement): string {
-  const mdEl = itemEl.querySelector<HTMLElement>('.conv-md, .conv-user-text, .conv-thought-text');
+  const mdEl = itemEl.querySelector<HTMLElement>('.markdown, .conv-user-text, .conv-thought-text');
   if (mdEl) return (mdEl.textContent ?? '').trim();
   const clone = itemEl.cloneNode(true) as HTMLElement;
   clone.querySelectorAll('.conv-sr, .conv-agent-actions, .conv-user-actions').forEach((n) => n.remove());

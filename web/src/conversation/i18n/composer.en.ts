@@ -136,11 +136,6 @@ export const composerEn = {
   'conversation.config.fullOff': '{name} (off on this machine)',
   'conversation.config.fullOffHint': 'Full access is turned off for this machine’s chats: the setting “Allow full access” turns it on.',
   'conversation.config.fullViewOnly': '{name} (not from a view-only window)',
-  'conversation.mode.default': 'Ask before edits',
-  'conversation.mode.acceptEdits': 'Edit without asking',
-  'conversation.mode.plan': 'Plan mode',
-  'conversation.mode.auto': 'Auto mode',
-  'conversation.mode.full': 'Full access',
   'conversation.project.label': 'Project: {path}',
   'conversation.branch.label': 'Git branch: {branch}',
   // The usage line & manual compaction.

@@ -8,7 +8,8 @@ import { formatBytes } from '../attach';
 import { MAX_IMAGE } from '../model';
 import type { ConfigOption, ConfigValue } from '../../plugins/chat/protocol';
 
-/** A mode's name in the view's words when it is one of the host's. */
+/** A mode's name in the UI's one vocabulary of permission modes (the
+ * settings use the same words) when it is one of the host's. */
 export function modeName(v: ConfigValue): string {
   switch (v.value) {
     case 'default':
@@ -16,14 +17,14 @@ export function modeName(v: ConfigValue): string {
     case 'plan':
     case 'auto':
     case 'full':
-      return t(`conversation.mode.${v.value}`);
+      return t(`vocab.chat.mode.${v.value}`);
     case 'accept-edits':
     case 'accept_edits':
-      return t('conversation.mode.acceptEdits');
+      return t('vocab.chat.mode.acceptEdits');
     case 'bypassPermissions':
     case 'full-access':
     case 'full_access':
-      return t('conversation.mode.full');
+      return t('vocab.chat.mode.full');
     default:
       return v.name;
   }
@@ -453,7 +454,8 @@ export function PlusMenu({
               <button
                 type="button"
                 role="menuitem"
-                className="conv-plus-item conv-attach-file"
+                className="conv-plus-item"
+                data-action="attach-files"
                 title={t('conversation.attach.pickFilesHint')}
                 onClick={() => {
                   close(false);
@@ -468,7 +470,8 @@ export function PlusMenu({
               <button
                 type="button"
                 role="menuitem"
-                className="conv-plus-item conv-attach"
+                className="conv-plus-item"
+                data-action="attach-images"
                 title={t('conversation.attach.pickHint', { max: formatBytes(MAX_IMAGE) })}
                 onClick={() => {
                   close(false);
