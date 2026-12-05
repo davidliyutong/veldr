@@ -31,6 +31,7 @@ pub const In = enum(u8) {
     clipboard_set = 11, // nonzero seq u32, len u32, UTF-8 bytes
     clipboard_request = 12, // nonzero seq u32
     keysym_map = 13, // keycode u8, keysym u32
+    video_open = 14, // stream u32, w u16, h u16, nkinds u8, kinds[2]
 };
 
 /// The helper's messages.
@@ -42,10 +43,11 @@ pub const Out = enum(u8) {
     layer_gone = 5, // id u32, owner u32
     damage = 6, // n u16, n × (drawable u32, x i32, y i32, w i32, h i32)
     cursor = 7, // xhot u16, yhot u16, PNG
-    frame = 8, // FrameHead, then name, codec (u8 n, bytes each) and coded w, h (u16) when started, error (u16 n, bytes), data
+    frame = 8, // FrameHead, error (u16 n, bytes), data
     batch_done = 9, // nothing
     clipboard = 10, // seq u32 (0 for unsolicited changes), owner u32, len u32, UTF-8 bytes
     keymap_reset = 11, // nFree u8, keycodes
+    video_ready = 12, // stream u32, ok u8, name (u8 n, bytes), coded w u16, coded h u16, error (u16 n, bytes)
 };
 
 pub const Enc = struct {
@@ -74,18 +76,29 @@ pub const Job = struct {
     w: u16,
     h: u16,
     seq: u32,
-    /// Enc.jpeg, Enc.png, or Enc.video for a frame of stream.
+    /// Enc.jpeg, Enc.png, or Enc.video for a frame of stream (opened by
+    /// video_open).
     enc: u8,
     stream: u32,
     key: bool,
-    /// The kinds a new stream may be of, in order (none: the stream runs).
+};
+
+/// The bytes of a job: window, drawable, x, y, w, h, seq, enc, stream, key.
+pub const job_len = 4 + 4 + 2 + 2 + 2 + 2 + 4 + 1 + 4 + 1;
+
+/// A stream to start: its encoder for a w×h window, making the first of
+/// kinds it can. The helper answers video_ready once the encoder said
+/// whether it runs; frames of the stream are asked for after that.
+pub const VideoOpen = struct {
+    stream: u32,
+    w: u16,
+    h: u16,
     kinds: [2]Kind,
     nkinds: u8,
 };
 
-/// The bytes of a job: window, drawable, x, y, w, h, seq, enc, stream, key,
-/// nkinds, kinds[2].
-pub const job_len = 4 + 4 + 2 + 2 + 2 + 2 + 4 + 1 + 4 + 1 + 1 + 2;
+/// Encoders take at least this a side.
+pub const min_video_side = 16;
 
 pub const Error = error{BadMessage};
 
@@ -108,6 +121,7 @@ pub const Msg = union(In) {
     clipboard_set: struct { seq: u32, text: []const u8 },
     clipboard_request: u32,
     keysym_map: struct { keycode: u8, keysym: u32 },
+    video_open: VideoOpen,
 };
 
 fn want(p: []const u8, n: usize) Error!void {
@@ -193,15 +207,24 @@ pub fn parse(t: u8, p: []const u8) Error!Msg {
             if (p[0] < 8 or !textKeysym(keysym)) return error.BadMessage;
             return .{ .keysym_map = .{ .keycode = p[0], .keysym = keysym } };
         },
+        .video_open => {
+            try want(p, 11);
+            var o: VideoOpen = .{ .stream = rd(u32, p, 0), .w = rd(u16, p, 4), .h = rd(u16, p, 6), .nkinds = p[8], .kinds = undefined };
+            if (o.stream == 0 or o.nkinds == 0 or o.nkinds > 2) return error.BadMessage;
+            if (o.w < min_video_side or o.h < min_video_side or o.w > max_video_side or o.h > max_video_side) return error.BadMessage;
+            var k: usize = 0;
+            while (k < o.nkinds) : (k += 1) o.kinds[k] = std.enums.fromInt(Kind, p[9 + k]) orelse return error.BadMessage;
+            return .{ .video_open = o };
+        },
     }
 }
 
 /// Job i of a capture's jobs, checked: a rectangle of at most max_side a
-/// side within the coordinates X has, a known encoding, kinds only for a
+/// side within the coordinates X has, a known encoding, a stream only for a
 /// video frame.
 pub fn job(jobs: []const u8, i: usize) Error!Job {
     const b = jobs[i * job_len ..][0..job_len];
-    var j: Job = .{
+    const j: Job = .{
         .window = rd(u32, b, 0),
         .drawable = rd(u32, b, 4),
         .x = rd(i16, b, 8),
@@ -212,18 +235,12 @@ pub fn job(jobs: []const u8, i: usize) Error!Job {
         .enc = b[20],
         .stream = rd(u32, b, 21),
         .key = b[25] == 1,
-        .nkinds = b[26],
-        .kinds = undefined,
     };
     if (b[25] > 1 or j.w == 0 or j.h == 0 or j.w > max_side or j.h > max_side or j.x < 0 or j.y < 0) return error.BadMessage;
     if (@as(i32, j.x) + j.w > 32767 or @as(i32, j.y) + j.h > 32767) return error.BadMessage;
     switch (j.enc) {
-        Enc.jpeg, Enc.png => if (j.nkinds != 0 or j.stream != 0 or j.key) return error.BadMessage,
-        Enc.video => {
-            if (j.stream == 0 or j.nkinds > 2 or j.x != 0 or j.y != 0 or j.w > max_video_side or j.h > max_video_side) return error.BadMessage;
-            var k: usize = 0;
-            while (k < j.nkinds) : (k += 1) j.kinds[k] = std.enums.fromInt(Kind, b[27 + k]) orelse return error.BadMessage;
-        },
+        Enc.jpeg, Enc.png => if (j.stream != 0 or j.key) return error.BadMessage,
+        Enc.video => if (j.stream == 0 or j.x != 0 or j.y != 0 or j.w > max_video_side or j.h > max_video_side) return error.BadMessage,
         else => return error.BadMessage,
     }
     return j;
@@ -326,9 +343,6 @@ fn jobBytes(j: Job) [job_len]u8 {
     b[20] = j.enc;
     std.mem.writeInt(u32, b[21..25], j.stream, .little);
     b[25] = @intFromBool(j.key);
-    b[26] = j.nkinds;
-    var k: usize = 0;
-    while (k < j.nkinds) : (k += 1) b[27 + k] = @backingInt(j.kinds[k]);
     return b;
 }
 
@@ -374,7 +388,7 @@ test "messages of the wrong length or kind are refused" {
 }
 
 test "capture jobs are checked" {
-    const good: Job = .{ .window = 5, .drawable = 5, .x = 0, .y = 0, .w = 100, .h = 50, .seq = 1, .enc = Enc.jpeg, .stream = 0, .key = false, .kinds = undefined, .nkinds = 0 };
+    const good: Job = .{ .window = 5, .drawable = 5, .x = 0, .y = 0, .w = 100, .h = 50, .seq = 1, .enc = Enc.jpeg, .stream = 0, .key = false };
     var msg: [2 + job_len]u8 = undefined;
     std.mem.writeInt(u16, msg[0..2], 1, .little);
     msg[2..].* = jobBytes(good);
@@ -400,7 +414,7 @@ test "capture jobs are checked" {
     msg[2..].* = jobBytes(bad);
     try testing.expectError(error.BadMessage, parse(@backingInt(In.capture), &msg));
     bad = good;
-    bad.nkinds = 1; // kinds on a picture
+    bad.stream = 1; // a stream on a picture
     msg[2..].* = jobBytes(bad);
     try testing.expectError(error.BadMessage, parse(@backingInt(In.capture), &msg));
     bad = good;
@@ -410,16 +424,41 @@ test "capture jobs are checked" {
     var vid = good;
     vid.enc = Enc.video;
     vid.stream = 3;
-    vid.nkinds = 2;
-    vid.kinds = .{ .avc1, .vp8 };
+    vid.key = true;
     msg[2..].* = jobBytes(vid);
     const v = try job((try parse(@backingInt(In.capture), &msg)).capture, 0);
-    try testing.expectEqual(Kind.vp8, v.kinds[1]);
-    msg[2 + 28] = 9; // an unknown kind
-    try testing.expectError(error.BadMessage, parse(@backingInt(In.capture), &msg));
+    try testing.expectEqual(@as(u32, 3), v.stream);
+    try testing.expect(v.key);
     // The count must match the bytes.
     std.mem.writeInt(u16, msg[0..2], 2, .little);
     try testing.expectError(error.BadMessage, parse(@backingInt(In.capture), &msg));
+}
+
+test "a stream to open is checked" {
+    const open = @backingInt(In.video_open);
+    // stream 7, 640×360, kinds avc1, vp8
+    var p = [_]u8{ 7, 0, 0, 0, 0x80, 2, 0x68, 1, 2, 1, 2 };
+    const o = (try parse(open, &p)).video_open;
+    try testing.expectEqual(@as(u32, 7), o.stream);
+    try testing.expectEqual(@as(u16, 640), o.w);
+    try testing.expectEqual(Kind.vp8, o.kinds[1]);
+    p[8] = 0; // no kind
+    try testing.expectError(error.BadMessage, parse(open, &p));
+    p[8] = 3; // too many
+    try testing.expectError(error.BadMessage, parse(open, &p));
+    p[8] = 1;
+    p[9] = 9; // an unknown kind
+    try testing.expectError(error.BadMessage, parse(open, &p));
+    p[9] = 1;
+    p[4] = 8;
+    p[5] = 0; // 8 wide
+    try testing.expectError(error.BadMessage, parse(open, &p));
+    p[5] = 0x20; // 8200 wide
+    try testing.expectError(error.BadMessage, parse(open, &p));
+    p[5] = 2;
+    @memset(p[0..4], 0); // stream 0
+    try testing.expectError(error.BadMessage, parse(open, &p));
+    try testing.expectError(error.BadMessage, parse(open, p[0..10]));
 }
 
 test "reader frames messages and refuses huge ones" {

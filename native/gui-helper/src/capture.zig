@@ -6,7 +6,8 @@
 //! same time (JPEG in row groups, PNG, video frames through the window's
 //! encoder). The frames go to the node in the jobs' order as each is
 //! ready; all are waited for before the next batch, since captures may lie
-//! in the segment the next one reuses.
+//! in the segment the next one reuses. Encoders are started apart from
+//! batches (open): a batch never waits for one to start.
 const std = @import("std");
 const sys = @import("sys.zig");
 const x11 = @import("x11.zig");
@@ -40,9 +41,8 @@ const Item = struct {
     scans: []std.ArrayList(u8) = &.{},
     left: std.atomic.Value(u32) = .init(0),
     start_us: std.atomic.Value(i64) = .init(0),
-    /// Video: the stream's encoder (one started for this frame: started).
+    /// Video: the stream's encoder.
     vid: ?*video.Encoder = null,
-    started: bool = false,
     err: [512]u8 = undefined,
     err_len: usize = 0,
     done: std.atomic.Value(bool) = .init(false),
@@ -66,6 +66,10 @@ pub const Capture = struct {
     efd: sys.fd_t,
     encoder: ?[:0]u8 = null,
     streams: std.AutoHashMapUnmanaged(u32, *video.Encoder) = .empty,
+    /// Encoders starting (video_open), and the descriptor their waiters
+    /// write to once they know.
+    opening: std.ArrayList(*video.Encoder) = .empty,
+    open_efd: sys.fd_t,
 
     items: []Item = &.{},
     tasks: std.ArrayList(Task) = .empty,
@@ -83,6 +87,7 @@ pub const Capture = struct {
             .quant = jpeg.quantTables(jpeg_quality),
             .cpus = cpuCount(),
             .efd = try sys.eventfd(sys.O_CLOEXEC | sys.O_NONBLOCK),
+            .open_efd = try sys.eventfd(sys.O_CLOEXEC | sys.O_NONBLOCK),
         };
     }
 
@@ -91,15 +96,76 @@ pub const Capture = struct {
         c.encoder = try c.gpa.dupeSentinel(u8, path, 0);
     }
 
+    /// Ends a stream; one still starting ends once its encoder answered.
     pub fn closeStream(c: *Capture, stream: u32) void {
-        if (c.streams.fetchRemove(stream)) |kv| retire(c.gpa, kv.value);
+        if (c.streams.fetchRemove(stream)) |kv| return retire(c.gpa, kv.value);
+        for (c.opening.items) |e| {
+            if (e.stream == stream) e.abandoned = true;
+        }
+    }
+
+    /// Starts the encoder of a stream (on this thread, which outlives it);
+    /// its first answer is waited for on a thread of its own, and
+    /// video_ready says how it went (reportOpened). Batches go on
+    /// meanwhile.
+    pub fn open(c: *Capture, o: proto.VideoOpen) !void {
+        const bin = c.encoder orelse return c.ready(o.stream, null, "no encoder");
+        const e = video.spawn(c.gpa, bin, c.envp, o.w, o.h, o.kinds[0..o.nkinds]) catch |err| {
+            var b: [64]u8 = undefined;
+            return c.ready(o.stream, null, std.fmt.bufPrint(&b, "encoder: {s}", .{@errorName(err)}) catch "encoder did not start");
+        };
+        e.stream = o.stream;
+        c.opening.append(c.gpa, e) catch |err| {
+            retire(c.gpa, e);
+            return err;
+        };
+        video.startWaiter(e, c.open_efd);
+    }
+
+    /// Answers video_open for each encoder that said whether it runs.
+    pub fn reportOpened(c: *Capture) !void {
+        var buf: [8]u8 = undefined;
+        _ = sys.read(c.open_efd, &buf) catch {};
+        var i: usize = 0;
+        while (i < c.opening.items.len) {
+            const e = c.opening.items[i];
+            const st = e.state.load(.acquire);
+            if (st == video.Encoder.starting) {
+                i += 1;
+                continue;
+            }
+            _ = c.opening.swapRemove(i);
+            if (e.abandoned) {
+                retire(c.gpa, e);
+            } else if (st == video.Encoder.ready) {
+                try c.streams.put(c.gpa, e.stream, e);
+                try c.ready(e.stream, e, "");
+            } else {
+                try c.ready(e.stream, null, e.why());
+                retire(c.gpa, e);
+            }
+        }
+    }
+
+    fn ready(c: *Capture, stream: u32, e: ?*video.Encoder, err: []const u8) !void {
+        const out = c.wm.out;
+        const at = try out.begin(.video_ready);
+        try out.int(u32, stream);
+        try out.int(u8, @intFromBool(e != null));
+        try out.str(u8, if (e) |x| x.name() else "");
+        try out.int(u16, if (e) |x| x.cw else 0);
+        try out.int(u16, if (e) |x| x.ch else 0);
+        try out.str(u16, err);
+        out.finish(at);
     }
 
     /// Ends every stream and the segment (the window manager is ending).
+    /// Encoders still starting are killed; their waiters end with them.
     pub fn deinit(c: *Capture) void {
         var it = c.streams.valueIterator();
         while (it.next()) |e| video.close(c.gpa, e.*);
         c.streams.deinit(c.gpa);
+        for (c.opening.items) |e| sys.kill(-e.pid, sys.SIGKILL) catch {};
         if (c.seg) |s| c.freeSeg(s);
     }
 
@@ -173,7 +239,7 @@ pub const Capture = struct {
         c.busy = true;
         c.written = 0;
         try c.grab(need);
-        try c.startEncoders();
+        c.findEncoders();
         try c.dispatch();
     }
 
@@ -239,26 +305,13 @@ pub const Capture = struct {
         }
     }
 
-    /// Starts the encoders of the video frames that begin a stream (on
-    /// this thread, which outlives them; their first answer is waited for
-    /// by a worker), and finds the running ones.
-    fn startEncoders(c: *Capture) !void {
+    /// Finds the encoder of each video frame: its stream's, started by
+    /// open and ready.
+    fn findEncoders(c: *Capture) void {
         for (c.items) |*it| {
             if (it.job.enc != proto.Enc.video or it.pix == null) continue;
-            if (it.job.nkinds == 0) {
-                it.vid = c.streams.get(it.job.stream);
-                if (it.vid == null) it.setErr("no encoder runs for the stream", .{});
-                continue;
-            }
-            const bin = c.encoder orelse {
-                it.setErr("no encoder", .{});
-                continue;
-            };
-            it.vid = video.spawn(c.gpa, bin, c.envp, it.job.w, it.job.h, it.job.kinds[0..it.job.nkinds]) catch |e| {
-                it.setErr("encoder: {s}", .{@errorName(e)});
-                continue;
-            };
-            it.started = true;
+            it.vid = c.streams.get(it.job.stream);
+            if (it.vid == null) it.setErr("no encoder runs for the stream", .{});
         }
     }
 
@@ -344,20 +397,7 @@ pub const Capture = struct {
             },
             else => {
                 const e = it.vid.?;
-                if (!e.ready) {
-                    const why = video.waitReady(e, &it.err);
-                    if (why) |msg| {
-                        if (msg.len > 0) {
-                            it.err_len = msg.len;
-                            return c.finish(it);
-                        }
-                    } else |_| {
-                        it.setErr("encoder did not start", .{});
-                        return c.finish(it);
-                    }
-                }
-                const key = j.key or it.started;
-                if (video.encode(e, pix, key, &it.data, c.gpa)) |is_key| {
+                if (video.encode(e, pix, j.key, &it.data, c.gpa)) |is_key| {
                     it.enc = if (is_key) proto.Enc.video_key else proto.Enc.video;
                 } else |err| {
                     var tmp: [256]u8 = undefined;
@@ -397,13 +437,8 @@ pub const Capture = struct {
     }
 
     fn frame(c: *Capture, out: *proto.Writer, it: *Item) !void {
+        _ = c;
         const j = it.job;
-        if (it.started) {
-            if (it.enc != proto.Enc.none) {
-                // The node decides whether the stream goes on (video_close).
-                try c.streams.put(c.gpa, j.stream, it.vid.?);
-            } else retire(c.gpa, it.vid.?);
-        }
         const at = try out.begin(.frame);
         try out.int(u32, j.window);
         try out.int(u32, j.drawable);
@@ -416,16 +451,6 @@ pub const Capture = struct {
         try out.int(u32, it.capture_us);
         try out.int(u32, it.encode_us);
         try out.int(u32, j.stream);
-        const started = it.started and it.enc != proto.Enc.none;
-        try out.int(u8, @intFromBool(started));
-        if (started) {
-            const e = it.vid.?;
-            var cb: [32]u8 = undefined;
-            try out.str(u8, e.name());
-            try out.str(u8, e.codec(it.data.items, &cb));
-            try out.int(u16, e.cw);
-            try out.int(u16, e.ch);
-        }
         try out.str(u16, it.err[0..it.err_len]);
         if (it.enc != proto.Enc.none) try out.bytes(it.data.items);
         out.finish(at);

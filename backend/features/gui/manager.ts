@@ -210,6 +210,10 @@ export class Manager {
         return this.fail(d, sess, e);
       }
     }
+    // The video encoder (its upload, and the probe of what it makes) is
+    // put on the machine while the hub attaches: windows go as pictures
+    // until it is there.
+    if (this.video(m.id)) void this.prepareVideo(d);
     let attached: Awaited<ReturnType<DisplayAgent['attach']>>;
     try {
       attached = await this.agent.attach(m, this.life.signal);
@@ -233,10 +237,9 @@ export class Manager {
     d.router.attached();
     this.setPhase(d, Phase.Ready);
     void this.read(d, sess, stream);
-    // Once the display is ready: its keeper, the video encoder when video
-    // is on for the machine, the GPU selection library when it is on.
+    // Once the display is ready: its keeper, and the GPU selection library
+    // when it is on.
     void this.keep(d);
-    if (this.video(m.id)) void this.prepareVideo(d);
     if (this.pick(m.id)) void this.preparePick(d);
   }
 

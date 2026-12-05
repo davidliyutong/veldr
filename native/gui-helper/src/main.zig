@@ -151,6 +151,7 @@ fn windowManager(a: Args, envp: [*:null]const ?[*:0]const u8) !void {
             .{ .fd = 0, .events = if (stdin_open) sys.POLL.IN else 0, .revents = 0 },
             .{ .fd = 1, .events = if (out.pending() > 0) sys.POLL.OUT else 0, .revents = 0 },
             .{ .fd = cap.efd, .events = sys.POLL.IN, .revents = 0 },
+            .{ .fd = cap.open_efd, .events = sys.POLL.IN, .revents = 0 },
         };
         // Events can follow a reply in the same socket read. Queue them
         // before polling, even when the socket itself has no bytes left.
@@ -169,6 +170,7 @@ fn windowManager(a: Args, envp: [*:null]const ?[*:0]const u8) !void {
                 try cap.start(queued.items);
             }
         }
+        if (fds[4].revents != 0) try cap.reportOpened();
         if (fds[1].revents != 0) {
             try wm.handleEvents();
             in.compact();
@@ -194,6 +196,7 @@ fn windowManager(a: Args, envp: [*:null]const ?[*:0]const u8) !void {
                         } else try cap.start(jobs);
                     },
                     .video_close => |s| cap.closeStream(s),
+                    .video_open => |o| try cap.open(o),
                     .encoder => |p| try cap.setEncoder(p),
                     else => try wm.input(msg),
                 }

@@ -25,7 +25,7 @@ import { posix } from 'node:path';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { Display, FIRST_DISPLAY, VERSION_RETENTION_MS, rootOnly } from './display.ts';
 import { gpuNode, nvidiaGPUs, type GPUPaths } from './gpu.ts';
-import { HelperFile, JOB_LEN, STAGING_RETENTION_MS, decode, encodeJobs, helperRoot, Out, pruneHelpers } from './helper.ts';
+import { HelperFile, In, JOB_LEN, STAGING_RETENTION_MS, decode, encodeJobs, helperRoot, Out, pruneHelpers, videoOpen } from './helper.ts';
 
 const linux = process.platform === 'linux';
 const temps: string[] = [];
@@ -385,16 +385,35 @@ describe('the GUI helper', () => {
   test('jobs as the helper reads them', () => {
     const b = encodeJobs([
       { window: 0x01020304, drawable: 5, x: -1, y: 2, w: 640, h: 480, seq: 9, enc: 1 },
-      { window: 7, drawable: 7, x: 0, y: 0, w: 64, h: 64, seq: 10, enc: 3, stream: 3, key: true, kinds: ['avc1', 'vp8'] },
+      { window: 7, drawable: 7, x: 0, y: 0, w: 64, h: 64, seq: 10, enc: 3, stream: 3, key: true },
     ]);
     expect(b.length).toBe(2 + 2 * JOB_LEN);
     expect(b.readUInt16LE(0)).toBe(2);
     expect([...b.subarray(2, 2 + JOB_LEN)]).toEqual([
-      4, 3, 2, 1, 5, 0, 0, 0, 0xff, 0xff, 2, 0, 128, 2, 224, 1, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+      4, 3, 2, 1, 5, 0, 0, 0, 0xff, 0xff, 2, 0, 128, 2, 224, 1, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0,
     ]);
     const v = b.subarray(2 + JOB_LEN);
-    expect([v[20], v.readUInt32LE(21), v[25], v[26], v[27], v[28]]).toEqual([3, 3, 1, 2, 1, 2]);
+    expect([v[20], v.readUInt32LE(21), v[25]]).toEqual([3, 3, 1]);
     expect(() => encodeJobs([])).toThrow();
+    // A stream's encoder starts apart (proto.zig video_open).
+    const o = videoOpen(7, 640, 360, ['avc1', 'vp8', 'nope']);
+    expect([o.readUInt32LE(0), o[4]]).toEqual([12, In.VideoOpen]);
+    expect([...o.subarray(5)]).toEqual([7, 0, 0, 0, 0x80, 2, 0x68, 1, 2, 1, 2]);
+    expect(() => videoOpen(7, 640, 360, ['nope'])).toThrow();
+  });
+
+  test('a stream that started, or not', () => {
+    const name = Buffer.from('h264_nvenc');
+    const err = Buffer.from('');
+    const b = Buffer.alloc(4 + 1 + 1 + name.length + 4 + 2 + err.length);
+    b.writeUInt32LE(7, 0);
+    b[4] = 1;
+    b[5] = name.length;
+    name.copy(b, 6);
+    b.writeUInt16LE(640, 6 + name.length);
+    b.writeUInt16LE(368, 8 + name.length);
+    expect(decode(Out.VideoReady, b)).toEqual({ t: Out.VideoReady, stream: 7, ok: true, name: 'h264_nvenc', w: 640, h: 368, error: '' });
+    expect(() => decode(Out.VideoReady, b.subarray(0, 8))).toThrow('short');
   });
 
   test('its messages are read whole or refused', () => {
