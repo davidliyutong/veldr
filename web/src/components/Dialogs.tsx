@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { File, Folder, X } from 'lucide-react';
+import { File, Folder } from 'lucide-react';
 import { closeDialog, useDialog, type DialogRequest, type FolderProblem, type NewWorkspace, type UnsavedAnswer } from '../dialog';
 import { startDownload } from '../download';
 import { FileIcon } from '../fileIcons';
@@ -13,7 +13,7 @@ import { match } from '../lib/match';
 import { rangeOf } from './tree/selection';
 import { Highlight } from './Highlight';
 import { Picker, type PickerItem } from './Picker';
-import { useClosable } from '../dialogClose';
+import { Dialog as Frame } from '../ui/Dialog';
 import { PathBar, folderKey, useFolder } from './PathBar';
 import { FolderCheckNote, PathInput, problemOf, resolveFolder, typedFolder, useFolderCheck } from './PathInput';
 
@@ -33,32 +33,6 @@ export function Dialogs() {
   if (req.kind === 'unsaved') return <UnsavedDialog req={req} />;
   if (req.kind === 'saveAs') return <SaveAsDialog req={req} />;
   return <WorkspaceDialog req={req} />;
-}
-
-function Frame({ title, onCancel, children }: { title: string; onCancel(): void; children: React.ReactNode }) {
-  useClosable(onCancel);
-  return (
-    <div className="modal-backdrop" data-float="" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <div
-        className="modal dialog"
-        role="dialog"
-        aria-label={title}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape') onCancel();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{title}</span>
-          <span className="spacer" />
-          <button className="icon" title={t('dialog.cancel')} onClick={onCancel}>
-            <X />
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
 }
 
 function ConfirmDialog({ req }: { req: Extract<DialogRequest, { kind: 'confirm' }> }) {
@@ -120,13 +94,13 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
           {req.files.map((f, i) => (
             <li key={i} className="unsaved-file">
               <FileIcon name={f.name} kind="file" />
-              <span className="unsaved-name ellipsis" title={f.name}>
+              <span className="ellipsis" title={f.name}>
                 {f.name}
               </span>
               <span className="unsaved-place muted ellipsis" title={f.place}>
                 {f.place}
               </span>
-              <button className="unsaved-show" data-show={i} onClick={() => done({ show: i })}>
+              <button data-show={i} onClick={() => done({ show: i })}>
                 {t('unsaved.show')}
               </button>
             </li>
@@ -550,7 +524,7 @@ function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }>
 
   return (
     <Frame title={t('saveAs.title', { machine })} onCancel={() => done(undefined)}>
-      <div className="dialog-body form save-as-body">
+      <div className="dialog-body form" data-form="save-as">
         <label>
           <span>{t('saveAs.name')}</span>
           <input

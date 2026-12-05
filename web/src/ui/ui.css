@@ -1,0 +1,478 @@
+/* The UI kit's styles (web/src/ui): one look for each control and state,
+   shared by the core and every plugin. Global, imported right after
+   controls.css, so a component's look never depends on which chunk loaded
+   first (docs/features/52-ui-components.md). */
+
+/* A busy icon: an icon (or the kit's Spinner) that turns while work runs. */
+.spin {
+  animation: ui-spin 1s linear infinite;
+}
+@keyframes ui-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}
+
+/* ---- buttons ---- */
+/* A destructive action that is not the place's primary one: red text, a
+   red tint under the pointer. (The primary one is button.primary.danger.) */
+button.danger:not(.primary):not(:disabled),
+.btn.danger:not(.primary) {
+  color: var(--error);
+}
+button.danger:not(.primary):hover:not(:disabled),
+.btn.danger:not(.primary):hover {
+  background: color-mix(in srgb, var(--error) 12%, var(--bg-3));
+}
+button.icon.danger:not(.primary):not(:hover) {
+  color: var(--fg-dim);
+}
+button.icon.danger:not(.primary):hover:not(:disabled) {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+}
+
+/* ---- choices ---- */
+/* A value that follows another scope's (a machine following the user's
+   settings): quieter, so picking it visibly makes it this scope's own. */
+.segmented.inherited button.on {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.picker-button.inherited {
+  color: var(--fg-dim);
+  border-style: dashed;
+}
+.segmented.tabs .tab-badge {
+  margin-left: 6px;
+  font-size: var(--fs-xs);
+  color: inherit;
+  opacity: 0.8;
+}
+.tab-panel {
+  min-width: 0;
+}
+
+/* ---- badges and dots: one shape, the tone from ui/status.ts ---- */
+.ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 1.45em;
+  padding: 0 0.55em;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+.ui-badge > .lucide {
+  width: 1.1em;
+  height: 1.1em;
+}
+.ui-badge.tone-accent {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--accent-soft);
+}
+.ui-badge.tone-success {
+  color: var(--done);
+  border-color: color-mix(in srgb, var(--done) 40%, transparent);
+}
+.ui-badge.tone-warning {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+}
+.ui-badge.tone-danger {
+  color: var(--error);
+  border-color: color-mix(in srgb, var(--error) 45%, transparent);
+}
+.ui-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fg-mute);
+}
+.ui-dot.tone-accent {
+  background: var(--accent);
+}
+.ui-dot.tone-success {
+  background: var(--done);
+}
+.ui-dot.tone-warning {
+  background: var(--warning);
+}
+.ui-dot.tone-danger {
+  background: var(--error);
+}
+
+/* ---- layout ---- */
+.ui-section {
+  margin: 20px 0 8px;
+}
+.ui-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--ctl);
+}
+.ui-section-title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.ui-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.ui-section-desc {
+  margin: 2px 0 8px;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+.ui-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  min-width: 0;
+}
+.ui-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ui-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: var(--h-row);
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+.ui-row-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--fg-dim);
+}
+.ui-row-icon > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ui-row-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+.ui-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 500;
+}
+.ui-row-meta {
+  display: block;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.ui-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+/* A row that opens what it stands for: its icon, title and meta are one
+   button, the row's frame its look. */
+.ui-row.openable {
+  padding: 0 6px 0 0;
+}
+.ui-row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  min-height: calc(var(--h-row) - 2px);
+  padding: 6px 0 6px 10px;
+  border: none;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+.ui-row-main:hover:not(:disabled) {
+  background: transparent;
+}
+.ui-row.openable:hover {
+  background: var(--bg-3);
+}
+.ui-row.selected {
+  background: var(--accent-soft);
+}
+.ui-row-title > .ellipsis {
+  min-width: 0;
+}
+/* Actions under the pointer and on keyboard focus; always on touch. */
+.ui-row.hover-actions .ui-row-actions {
+  opacity: 0;
+}
+.ui-row.hover-actions:hover .ui-row-actions,
+.ui-row.hover-actions:focus-within .ui-row-actions {
+  opacity: 1;
+}
+@media (hover: none) {
+  .ui-row.hover-actions .ui-row-actions {
+    opacity: 1;
+  }
+}
+/* A panel's list: rows without frames, the pointer's row tinted. */
+.ui-list.flush {
+  gap: 0;
+}
+.ui-list.flush > .ui-row {
+  border-color: transparent;
+  background: transparent;
+}
+.ui-list.flush > .ui-row.openable:hover {
+  background: var(--bg-3);
+}
+.ui-list.flush > .ui-row.selected {
+  background: var(--accent-soft);
+}
+
+/* ---- states ---- */
+.ui-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.ui-spinner {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ui-error {
+  align-items: center;
+}
+.ui-error-body {
+  flex: 1;
+  min-width: 0;
+}
+.ui-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ui-refresh-status:empty {
+  display: none;
+}
+/* A copy button with its name (CopyButton withText). */
+.ui-copy-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---- controls moved here from settings.css and controls.css ---- */
+.setting-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  max-width: 46rem;
+  cursor: pointer;
+}
+.setting-check input {
+  margin: 0.18rem 0 0;
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+  flex: none;
+}
+button.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 2px;
+}
+button.link:hover {
+  text-decoration-color: currentColor;
+}
+button.disclosure {
+  margin-top: 8px;
+  text-decoration: none;
+  color: var(--fg-dim);
+}
+button.disclosure:hover {
+  color: var(--fg);
+}
+.segmented {
+  display: inline-flex;
+  flex-shrink: 0;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.segmented button {
+  white-space: nowrap;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg-dim);
+  padding: 0 12px;
+  min-height: var(--ctl);
+}
+.segmented button + button {
+  border-left: 1px solid var(--line-2);
+}
+.segmented button.on {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.segmented.sm button {
+  min-height: var(--ctl-sm);
+  line-height: calc(var(--ctl-sm) - 2px);
+  padding: 0 8px;
+  font-size: var(--fs-sm);
+}
+.segmented button:hover:not(.on):not(:disabled) {
+  background: var(--bg-3);
+  color: var(--fg);
+}
+.stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.stepper .icon {
+  border: 1px solid var(--line-2);
+  min-width: 1.85rem;
+}
+/* Over .settings-input's width (settings.css, which loads after the kit). */
+.stepper > .stepper-value {
+  width: 6.5em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.stepper-range {
+  margin-left: 6px;
+}
+/* A list of strings: a searchable list of the offered values (or a field
+   adding one), the values as chips. */
+.list-editor {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 46rem;
+}
+.list-editor > .picker-button {
+  min-width: 14rem;
+}
+.list-items {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.list-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  min-height: var(--ctl-sm);
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--card);
+}
+.list-chip .icon {
+  min-width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  margin-right: -8px;
+}
+.list-add {
+  display: inline-flex;
+  gap: 6px;
+}
+.list-add .settings-input {
+  width: 12rem;
+}
+button.danger-text:not(:disabled) {
+  color: var(--error);
+}
+/* An on/off switch, for a setting of a form. */
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 2.15rem;
+  height: 1.2rem;
+  border-radius: 999px;
+  background: var(--line-2);
+  border: none;
+  padding: 0;
+  min-height: 0;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: calc(1.2rem - 4px);
+  height: calc(1.2rem - 4px);
+  border-radius: 50%;
+  background: var(--fg);
+  transition: transform 0.12s;
+}
+.switch[aria-checked='true'] {
+  background: var(--accent);
+}
+.switch[aria-checked='true']::after {
+  background: var(--on-accent);
+  transform: translateX(calc(2.15rem - 1.2rem));
+}
+.switch:hover {
+  background: color-mix(in srgb, var(--fg) 30%, var(--line-2));
+}
+.switch[aria-checked='true']:hover {
+  background: var(--accent);
+  filter: brightness(1.08);
+}

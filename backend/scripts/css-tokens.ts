@@ -1,6 +1,10 @@
 // Checks that every CSS custom property referenced via var(--name) under
 // web/src/**/*.css is defined in tokens.css, base.css, any scanned stylesheet,
-// or the explicit allowlist of runtime JS-injected / third-party properties.
+// or the explicit allowlist of runtime JS-injected / third-party properties;
+// and that font sizes and corner radii come from the design tokens
+// (docs/features/24-design-tokens.md): outside the token files a
+// `font-size` or `border-*radius` names its lengths through var(), apart
+// from keywords, the shapes of a circle and a pill, and LITERAL_ALLOWLIST.
 //
 //   bun backend/scripts/css-tokens.ts --check
 //   bun backend/scripts/css-tokens.ts --check --root <repo-root>
@@ -35,6 +39,83 @@ export const EXTERNAL_PREFIXES: readonly string[] = ['--vscode-'];
 /** Per-file scoped allowlist (empty — all stylesheets use canonical design tokens). */
 export const FILE_ALLOWLIST: Readonly<Record<string, ReadonlySet<string>>> = {};
 
+/** The stylesheets that define the tokens, where literal values belong. */
+export const TOKEN_FILES: ReadonlySet<string> = new Set(['web/src/tokens.css', 'web/src/styles/base.css']);
+
+/** The properties whose lengths come from the tokens: the type scale and
+ * the radii. */
+export const TOKEN_PROPERTY = /^(font-size|border(-[a-z]+)*-radius)$/;
+
+/** Values that are no size of their own: keywords, and a radius that makes
+ * a circle or a pill whatever the element's size. */
+const NOT_A_SIZE = /^(inherit|initial|unset|revert|revert-layer|smaller|larger|0|50%|999px)$/;
+
+/** Literal values a file may use, and why. */
+export const LITERAL_ALLOWLIST: Readonly<Record<string, { property: RegExp; value: RegExp; why: string }>> = {
+  'web/src/markdown/markdown.css': {
+    property: /^font-size$/,
+    value: /^\d*\.?\d+em$/,
+    why: "a document's type scale (headings, code, notes), relative to the text it is set in: a chat's, a preview's",
+  },
+  'web/src/conversation/conversation.css': {
+    property: /^font-size$/,
+    value: /^0\.95em$/,
+    why: 'a monospace run (a path, a command) inside text of any size, a little smaller to match its height',
+  },
+};
+
+export interface CssLiteralViolation {
+  file: string;
+  line: number;
+  property: string;
+  value: string;
+}
+
+/** A value without its var() references (nested ones included). */
+function withoutVars(value: string): string {
+  let out = '';
+  let i = 0;
+  while (i < value.length) {
+    if (value.startsWith('var(', i)) {
+      let depth = 0;
+      for (; i < value.length; i++) {
+        if (value[i] === '(') depth++;
+        else if (value[i] === ')' && --depth === 0) break;
+      }
+      i++;
+      continue;
+    }
+    out += value[i];
+    i++;
+  }
+  return out;
+}
+
+/** Whether a value of a token property is a literal size: a length (or a
+ * percentage) outside var(). calc() of tokens with plain numbers is not. */
+export function isLiteralSize(value: string): boolean {
+  const v = value.replace(/!important\s*$/, '').trim();
+  if (NOT_A_SIZE.test(v)) return false;
+  return /(^|[^\w.-])(\d*\.?\d+)(px|r?em|pt|pc|%|vh|vw|vmin|vmax|ch|ex|cm|mm|in|q)\b/i.test(withoutVars(v));
+}
+
+/** Declarations of token properties whose values are literal sizes. */
+export function extractLiterals(css: string, relFile: string): CssLiteralViolation[] {
+  if (TOKEN_FILES.has(relFile)) return [];
+  const allowed = LITERAL_ALLOWLIST[relFile];
+  const out: CssLiteralViolation[] = [];
+  const cleaned = stripCommentsAndStrings(css);
+  for (const m of cleaned.matchAll(/(?:^|[{;])\s*([a-z-]+)\s*:\s*([^;{}]*)/g)) {
+    const property = m[1]!;
+    const value = m[2]!.trim();
+    if (!TOKEN_PROPERTY.test(property) || !isLiteralSize(value)) continue;
+    if (allowed?.property.test(property) && allowed.value.test(value)) continue;
+    const at = m.index! + m[0].indexOf(property);
+    out.push({ file: relFile, line: cleaned.slice(0, at).split('\n').length, property, value });
+  }
+  return out;
+}
+
 export interface CssTokenRef {
   name: string;
   line: number;
@@ -52,6 +133,7 @@ export interface CssTokenReport {
   files: number;
   definitions: Set<string>;
   violations: CssTokenViolation[];
+  literals: CssLiteralViolation[];
 }
 
 /** Replaces CSS block comments and quoted string contents with spaces while
@@ -163,24 +245,35 @@ export function scanCssTokens(root: string, cssRoot = CSS_ROOT): CssTokenReport 
   }
 
   const violations: CssTokenViolation[] = [];
+  const literals: CssLiteralViolation[] = [];
   for (const { rel, text } of contents) {
     for (const ref of extractRefs(text)) {
       if (!isAllowedVar(ref.name, rel, definitions)) {
         violations.push({ file: rel, line: ref.line, name: ref.name, hasFallback: ref.hasFallback });
       }
     }
+    literals.push(...extractLiterals(text, rel));
   }
 
-  return { files: files.length, definitions, violations };
+  return { files: files.length, definitions, violations, literals };
 }
 
-/** Checks CSS custom property references under root; throws with all violations if any are undefined. */
+/** Checks CSS custom property references and token properties under root;
+ * throws with all violations if any. */
 export function run(root: string): CssTokenReport {
   const report = scanCssTokens(root);
+  const problems: string[] = [];
   if (report.violations.length > 0) {
     const lines = report.violations.map((v) => `  ${v.file}:${v.line}: undefined CSS custom property ${v.name}`);
-    throw new Error(`found ${report.violations.length} undefined CSS custom property reference(s):\n${lines.join('\n')}`);
+    problems.push(`found ${report.violations.length} undefined CSS custom property reference(s):\n${lines.join('\n')}`);
   }
+  if (report.literals.length > 0) {
+    const lines = report.literals.map(
+      (v) => `  ${v.file}:${v.line}: literal ${v.property}: ${v.value} (use a token: var(--fs-*), var(--radius*))`,
+    );
+    problems.push(`found ${report.literals.length} literal font size(s) or radius(es):\n${lines.join('\n')}`);
+  }
+  if (problems.length) throw new Error(problems.join('\n'));
   return report;
 }
 

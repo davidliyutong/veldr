@@ -1,0 +1,277 @@
+// @vitest-environment jsdom
+//
+// The UI kit (web/src/ui): each control's roles and states, the one
+// mapping from a state to its tone, and actions that say how they went.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement, type ReactElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+import { t } from '../i18n';
+import {
+  CopyButton,
+  Dialog,
+  List,
+  ListRow,
+  PanelActions,
+  PanelActionsSlot,
+  RefreshButton,
+  Segmented,
+  StatusBadge,
+  Switch,
+  Tabs,
+  ago,
+  isProblem,
+  toneOf,
+  useAsyncAction,
+} from '../ui';
+import { PanelPaneBody, PanelPaneHeader } from '../plugins/panelHeader';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+const render = (el: ReactElement) => act(() => root.render(el));
+const q = (sel: string) => host.querySelector<HTMLElement>(sel)!;
+
+describe('the UI kit', () => {
+  it('switches with role switch and aria-checked', () => {
+    let on = false;
+    const draw = () => render(createElement(Switch, { checked: on, onChange: (v: boolean) => ((on = v), draw()), 'aria-label': 'x' }));
+    draw();
+    expect(q('[role=switch]').getAttribute('aria-checked')).toBe('false');
+    act(() => q('[role=switch]').click());
+    expect(on).toBe(true);
+    expect(q('[role=switch]').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('picks one value of a few as a radio group, quieter when inherited', () => {
+    const picked: string[] = [];
+    render(
+      createElement(Segmented<'a' | 'b'>, {
+        options: [
+          { value: 'a', label: 'A' },
+          { value: 'b', label: 'B' },
+        ],
+        value: 'a',
+        inherited: true,
+        onChange: (v) => picked.push(v),
+      }),
+    );
+    expect(q('[role=radiogroup]').classList.contains('inherited')).toBe(true);
+    expect(q('[data-value=a]').getAttribute('aria-checked')).toBe('true');
+    act(() => q('[data-value=b]').click());
+    expect(picked).toEqual(['b']);
+  });
+
+  it('ties tabs to their panels and moves with the arrow keys', () => {
+    let tab: 'one' | 'two' = 'one';
+    const draw = () =>
+      render(
+        createElement(Tabs<'one' | 'two'>, {
+          idBase: 'kit',
+          tabs: [
+            { value: 'one' as const, label: 'One' },
+            { value: 'two' as const, label: 'Two', badge: 3 },
+          ],
+          value: tab,
+          onChange: (v) => ((tab = v), draw()),
+        }),
+      );
+    draw();
+    expect(q('[role=tab][data-value=one]').getAttribute('aria-controls')).toBe('kit-panel-one');
+    expect(q('[role=tab][data-value=two] .tab-badge').textContent).toBe('3');
+    act(() => q('[role=tab][data-value=one]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+    expect(tab).toBe('two');
+    expect(q('[role=tab][data-value=two]').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('gives every state one tone: expected absences are neutral, only failures and requests are problems', () => {
+    expect(toneOf('offline')).toBe('neutral');
+    expect(toneOf('unavailable')).toBe('neutral');
+    expect(toneOf('stopped')).toBe('neutral');
+    expect(toneOf('running')).toBe('success');
+    expect(toneOf('attention')).toBe('warning');
+    expect(toneOf('error')).toBe('danger');
+    expect(['offline', 'unavailable', 'stopped', 'running'].some((s) => isProblem(s as never))).toBe(false);
+    expect(isProblem('error') && isProblem('attention')).toBe(true);
+    render(createElement(StatusBadge, { status: 'offline', children: 'Offline' }));
+    expect(q('.ui-badge').className).toContain('tone-neutral');
+  });
+
+  it('says how a refresh went: busy, then updated or why it failed', async () => {
+    let finish!: () => void;
+    let fail = false;
+    function Harness() {
+      const [run, state] = useAsyncAction(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            finish = () => (fail ? reject(new Error('no route')) : resolve());
+          }),
+        (e) => (e as Error).message,
+      );
+      return createElement(RefreshButton, { state, onRefresh: () => void run() });
+    }
+    render(createElement(Harness));
+    const button = () => q('.ui-refresh button') as HTMLButtonElement;
+    const status = () => q('.ui-refresh-status').textContent;
+    act(() => button().click());
+    expect(button().disabled).toBe(true);
+    expect(q('.ui-refresh svg').classList.contains('spin')).toBe(true);
+    expect(status()).toBe(t('ui.refreshing'));
+    await act(async () => finish());
+    expect(button().disabled).toBe(false);
+    expect(status()).toBe(t('ui.updatedAgo', { when: t('ui.justNow') }));
+    fail = true;
+    act(() => button().click());
+    await act(async () => finish());
+    expect(q('.ui-refresh-status').classList.contains('error')).toBe(true);
+    expect(status()).toBe('no route');
+  });
+
+  it('tells times relative to now', () => {
+    const now = Date.parse('2026-01-01T00:00:00Z');
+    expect(ago(now - 2000, now)).toBe(t('ui.justNow'));
+    expect(ago(now - 3 * 60_000, now)).toMatch(/3/);
+  });
+
+  it('opens a row with one button beside its actions, the actions on hover when asked', () => {
+    const opened: string[] = [];
+    render(
+      createElement(List, {
+        label: 'rows',
+        flush: true,
+        children: [
+          createElement(ListRow, {
+            key: 'one',
+            title: 'One',
+            meta: 'meta',
+            'data-row': 'one',
+            onOpen: () => opened.push('one'),
+            openProps: { title: 'Open one', 'data-open': '' },
+            hoverActions: true,
+            actions: createElement('button', { type: 'button', 'aria-label': 'Delete one' }),
+          }),
+          createElement(ListRow, { key: 'two', title: 'Two', editor: createElement('input', { 'aria-label': 'Rename two' }) }),
+        ],
+      }),
+    );
+    expect(q('[role=list]').classList.contains('flush')).toBe(true);
+    const row = q('[data-row=one]');
+    expect(row.getAttribute('role')).toBe('listitem');
+    expect(row.classList.contains('hover-actions')).toBe(true);
+    // The open button holds no other button.
+    const open = q('[data-open]');
+    expect(open.tagName).toBe('BUTTON');
+    expect(open.getAttribute('title')).toBe('Open one');
+    expect(open.querySelector('button')).toBeNull();
+    act(() => open.click());
+    expect(opened).toEqual(['one']);
+    expect(row.querySelector('.ui-row-actions [aria-label="Delete one"]')).not.toBeNull();
+    // An editor takes the place of the title.
+    expect(host.querySelector('[aria-label="Rename two"]')).not.toBeNull();
+    expect(host.textContent).not.toContain('Two');
+  });
+
+  it('copies a text and says so for a moment', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    render(createElement(CopyButton, { text: () => 'secret', label: 'Copy key', withText: true, 'data-action': 'copy-key' }));
+    const button = q('[data-action=copy-key]');
+    expect(button.getAttribute('aria-label')).toBe('Copy key');
+    expect(button.textContent).toBe('Copy key');
+    await act(async () => button.click());
+    expect(writeText).toHaveBeenCalledWith('secret');
+    expect(button.textContent).toBe(t('ui.copied'));
+  });
+
+  it('draws a dialog over the window that cancels on Escape and submits as a form', () => {
+    let cancelled = 0;
+    let submitted = 0;
+    render(
+      createElement(Dialog, {
+        title: 'Edit',
+        onCancel: () => cancelled++,
+        onSubmit: () => submitted++,
+        'data-edit': '',
+        children: [
+          createElement('input', { key: 'name', 'aria-label': 'Name' }),
+          createElement('button', { key: 'save', type: 'submit' }, 'Save'),
+        ],
+      }),
+    );
+    // A portal to the body, not inside the host.
+    expect(host.querySelector('[role=dialog]')).toBeNull();
+    const dialog = document.querySelector<HTMLElement>('[role=dialog][data-edit]')!;
+    expect(dialog.tagName).toBe('FORM');
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    act(() => dialog.querySelector<HTMLButtonElement>('button[type=submit]')!.click());
+    expect(submitted).toBe(1);
+    act(() => {
+      dialog.querySelector('input')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(cancelled).toBe(1);
+    // A press on the backdrop cancels; one on the dialog does not.
+    act(() => {
+      dialog.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(cancelled).toBe(1);
+    act(() => {
+      document.querySelector('.modal-backdrop')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(cancelled).toBe(2);
+  });
+
+  it("puts a panel's body actions in its header, in the sidebar and in its pane", () => {
+    const slot = document.createElement('span');
+    host.appendChild(slot);
+    render(
+      createElement(
+        PanelActionsSlot.Provider,
+        { value: slot },
+        createElement(
+          'div',
+          { className: 'body' },
+          createElement(PanelActions, null, createElement('button', { 'aria-label': 'Refresh' })),
+        ),
+      ),
+    );
+    expect(slot.querySelector('[aria-label=Refresh]')).not.toBeNull();
+    expect(q('.body').querySelector('button')).toBeNull();
+    // As a pane: the header registers its slot, the body puts its actions there.
+    const Icon = () => createElement('svg');
+    const Declared = () => createElement('button', { 'aria-label': 'New' });
+    render(
+      createElement(
+        'div',
+        null,
+        createElement(
+          'div',
+          { className: 'pane-header' },
+          createElement(PanelPaneHeader, { pane: 'view:1', icon: Icon, title: 'Files', actions: Declared }),
+        ),
+        createElement(
+          PanelPaneBody,
+          { pane: 'view:1', id: 'files' },
+          createElement(PanelActions, null, createElement('button', { 'aria-label': 'Collapse' })),
+        ),
+      ),
+    );
+    const head = q('.pane-header');
+    expect(head.querySelector('.pane-title')!.textContent).toBe('Files');
+    expect([...head.querySelectorAll('.panel-actions button')].map((b) => b.getAttribute('aria-label'))).toEqual(['New', 'Collapse']);
+    expect(q('.panel-pane[data-panel=files]').querySelector('button')).toBeNull();
+  });
+});

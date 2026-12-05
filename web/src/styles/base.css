@@ -35,6 +35,8 @@
   --shadow: rgba(0, 0, 0, 0.5);
   --checker-a: #171717;
   --checker-b: #101010;
+  /* A mark's corners: a bar, a match, a drop line. */
+  --radius-xs: var(--ds-metric-radius-tiny);
   --radius-sm: var(--ds-metric-radius-small);
   --radius: var(--ds-metric-radius);
   --radius-lg: var(--ds-metric-radius-large);

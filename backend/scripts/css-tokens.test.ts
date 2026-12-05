@@ -5,7 +5,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { extractDefs, extractRefs, run, scanCssTokens, stripCommentsAndStrings } from './css-tokens.ts';
+import { extractDefs, extractLiterals, extractRefs, isLiteralSize, run, scanCssTokens, stripCommentsAndStrings } from './css-tokens.ts';
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -88,6 +88,46 @@ test('scanCssTokens catches undefined custom properties with and without fallbac
     { file: 'web/src/components/bad.css', line: 3, name: '--danger', hasFallback: false },
   ]);
   expect(() => run(root)).toThrow(/web\/src\/components\/bad\.css:2: undefined CSS custom property --warn/);
+});
+
+test('isLiteralSize tells literal lengths from tokens, keywords and shapes', () => {
+  for (const v of ['12.5px', '9px', '0.85em', '1rem', '0 2px 2px 0', 'calc(var(--fs-sm) + 1px)', '3px !important'])
+    expect(isLiteralSize(v)).toBe(true);
+  for (const v of [
+    'var(--fs-sm)',
+    'calc(var(--fs-xl) * 1.25)',
+    'var(--radius, 6px)',
+    '0 var(--radius-xs) var(--radius-xs) 0',
+    'inherit',
+    '0',
+    '50%',
+    '999px',
+    'var(--fs-md) !important',
+  ])
+    expect(isLiteralSize(v)).toBe(false);
+});
+
+test('extractLiterals reports font sizes and radii outside the token files, with lines', () => {
+  const css = [
+    '.a {',
+    '  font-size: 12.5px;',
+    '  border-top-left-radius: 3px;',
+    '  padding: 3px;',
+    '}',
+    '.b { border-radius: var(--radius); }',
+  ].join('\n');
+  expect(extractLiterals(css, 'web/src/plugins/x/x.css')).toEqual([
+    { file: 'web/src/plugins/x/x.css', line: 2, property: 'font-size', value: '12.5px' },
+    { file: 'web/src/plugins/x/x.css', line: 3, property: 'border-top-left-radius', value: '3px' },
+  ]);
+  expect(extractLiterals(':root { font-size: 13px; }', 'web/src/styles/base.css')).toEqual([]);
+  expect(extractLiterals('h1 { font-size: 1.85em; }', 'web/src/markdown/markdown.css')).toEqual([]);
+  expect(extractLiterals('h1 { border-radius: 0.2em; }', 'web/src/markdown/markdown.css')).toHaveLength(1);
+});
+
+test('run fails on a literal font size', () => {
+  const root = makeFixture({ 'web/src/components/odd.css': '.odd {\n  font-size: 9px;\n}\n' });
+  expect(() => run(root)).toThrow(/web\/src\/components\/odd\.css:2: literal font-size: 9px/);
 });
 
 test('repository web/src stylesheets pass the CSS token check', () => {

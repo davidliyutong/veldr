@@ -4,6 +4,7 @@
    narrow.css), so a new part goes where its rules belong in that order. */
 @import './styles/base.css';
 @import './styles/controls.css';
+@import './ui/ui.css';
 @import './styles/app.css';
 @import './styles/rightbar.css';
 @import './styles/sidebar.css';

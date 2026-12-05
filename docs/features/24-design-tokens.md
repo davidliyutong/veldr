@@ -13,7 +13,7 @@ Goals: one file of colors, themes, materials, sizes and terminal palettes, read 
 - `spec/tokens.json` holds each color's light and dark value, grouped by purpose, the color themes and the window materials (the first of each the default), the terminals' default palettes and the sizes.
 - `backend/scripts/tokens.ts` (`make tokens`) writes the checked-in `web/src/tokens.css`: `--ds-*` properties per theme (`data-theme`) and color theme (`data-accent`), sizes in `rem`. `--check`, run by `scripts/check.sh`, fails on a stale file.
 - The hub reads `tokens.json` itself (`backend/kernel/config/ui/tokens.ts`): palettes as defaults of `terminal.colors.*`, theme ids as the values of `appearance.colorTheme`, material ids as the values of `window.material`.
-- `web/src/styles/base.css` defines the chrome's short variables from the tokens. The accent marks only focus, selection, a place's one primary button, badges and an agent waiting for the user; the active tab adds an outline, so it stands out by more than color (WCAG 1.4.11).
+- `web/src/styles/base.css` defines the chrome's short variables from the tokens: among them the type scale (`--fs-xs` to `--fs-display`) and the radii (`--radius-xs` for a mark such as a bar or a match, `--radius-sm`, `--radius`, `--radius-lg`), which every font size and radius of the other stylesheets names; `backend/scripts/css-tokens.ts --check` fails on a literal one ([52](52-ui-components.md#sizes-come-from-the-tokens)). The accent marks only focus, selection, a place's one primary button, badges and an agent waiting for the user; the active tab adds an outline, so it stands out by more than color (WCAG 1.4.11).
 
 ### Materials
 

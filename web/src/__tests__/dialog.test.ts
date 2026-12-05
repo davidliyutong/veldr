@@ -45,9 +45,11 @@ describe('dialogs', () => {
   });
 
   it('shows a confirmation checkbox and resolves with its state', async () => {
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
+    const holder = document.createElement('div');
+    document.body.append(holder);
+    const root = createRoot(holder);
+    // Dialogs lie over the window: a portal to the body.
+    const host = document.body;
     await act(async () => root.render(createElement(Dialogs)));
     const ask = () => confirmCheckDialog({ title: 'T', message: 'M', confirm: 'Go', check: 'Also stop', checked: true });
 
@@ -76,7 +78,7 @@ describe('dialogs', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
     expect(await plain).toBe(true);
     await act(async () => root.unmount());
-    host.remove();
+    holder.remove();
   });
 });
 
@@ -114,11 +116,12 @@ describe('workspace dialog', () => {
           : { ok: true, json: async () => ({ dir: { name: 'x', path: r, is_dir: true, size: 0, mode: 0, mtime: 0 }, entries: [] }) };
       }),
     );
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
+    const holder = document.createElement('div');
+    document.body.append(holder);
+    const root = createRoot(holder);
     await act(async () => root.render(createElement(Dialogs)));
-    return { host, root };
+    // Dialogs lie over the window: a portal to the body.
+    return { host: document.body, root };
   };
   const type = async (host: HTMLElement, value: string) => {
     const input = host.querySelector<HTMLInputElement>('.dialog-body input')!;
@@ -210,15 +213,16 @@ describe('save as dialog', () => {
             };
       }),
     );
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
+    const holder = document.createElement('div');
+    document.body.append(holder);
+    const root = createRoot(holder);
     await act(async () => root.render(createElement(Dialogs)));
-    return { host, root };
+    // Dialogs lie over the window: a portal to the body.
+    return { host: document.body, root };
   };
   const settle = () => act(async () => void (await vi.advanceTimersByTimeAsync(300)));
   const click = (el: Element | null) => act(async () => (el as HTMLElement).click());
-  const nameField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.save-as-body > label input')!;
+  const nameField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('[data-form="save-as"] > label input')!;
   const folderField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.path-input-field')!;
   const rows = (host: HTMLElement) => [...host.querySelectorAll('.save-as-row')].map((r) => r.textContent);
   const shown = (host: HTMLElement) => [...host.querySelectorAll('.path-bar-crumb')].at(-1)?.getAttribute('title');
