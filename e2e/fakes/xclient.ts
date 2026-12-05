@@ -6,7 +6,12 @@
 // (key <keycode> lock while the Lock modifier is on), delete. With
 // --clipboard-ime it also copies, pastes and prints Unicode keysyms. With
 // -anim it is 640×360 and repaints itself in another color 60
-// times a second (a window that keeps changing, sent as video).
+// times a second (a window that keeps changing, sent as video). For the
+// latency tests (backend/features/gui/latency.test.ts): --size WxH sets the
+// window's size, --texture draws moving cells of many colors (pictures of
+// realistic size) instead of bands, and --burst MS animates only for MS
+// after each key press (printing "burst"), so that a window goes idle and
+// is interacted with again.
 //
 // A minimal X11 client of its own, speaking the core protocol over the
 // display's socket: connection setup with the MIT-MAGIC-COOKIE-1 of the
@@ -19,8 +24,16 @@ import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { connect, type Socket } from 'node:net';
 
-const anim = process.argv.slice(2).some((a) => a === '-anim' || a === '--anim');
-const clipboardIme = process.argv.includes('--clipboard-ime');
+const argv = process.argv.slice(2);
+const flag = (name: string) => {
+  const i = argv.indexOf(name);
+  return i >= 0 ? (argv[i + 1] ?? '') : undefined;
+};
+const burstMs = Number(flag('--burst') ?? 0);
+const anim = burstMs > 0 || argv.some((a) => a === '-anim' || a === '--anim');
+const clipboardIme = argv.includes('--clipboard-ime');
+const texture = argv.includes('--texture');
+const size = /^(\d+)x(\d+)$/.exec(flag('--size') ?? '');
 
 function die(msg: string): never {
   process.stderr.write(msg + '\n');
@@ -367,7 +380,7 @@ async function main(): Promise<void> {
   await x.setup(d.screen, cookie(d));
 
   const win = x.newID();
-  const [w, h] = anim ? [640, 360] : [320, 200];
+  const [w, h] = size ? [Number(size[1]), Number(size[2])] : anim ? [640, 360] : [320, 200];
   // CreateWindow: InputOutput, the back pixel red, and the events wanted
   // (ButtonPress, KeyPress, StructureNotify).
   {
@@ -396,24 +409,79 @@ async function main(): Promise<void> {
   x.changeProperty(win, protocols, XA_ATOM, 32, u32s(del));
   x.request(8 /* MapWindow */, 0, u32s(win));
 
+  // Until when a --burst window animates (Infinity: always).
+  let animUntil = burstMs > 0 ? 0 : Infinity;
+  let wake: (() => void) | undefined;
   if (anim) {
     const gc = x.newID();
     x.request(55 /* CreateGC */, 0, u32s(gc, win, 0));
+    // --texture: a pixmap twice the window's size of 8-pixel cells of many
+    // colors, copied at a moving offset (the server does the work).
+    let pix = 0;
+    if (texture) {
+      pix = x.newID();
+      const [pw, ph] = [w * 2, h * 2];
+      const pb = Buffer.alloc(12);
+      pb.writeUInt32LE(pix, 0);
+      pb.writeUInt32LE(win, 4);
+      pb.writeUInt16LE(pw, 8);
+      pb.writeUInt16LE(ph, 10);
+      x.request(53 /* CreatePixmap */, x.rootDepth, pb);
+      const rows = Math.max(1, Math.floor(200_000 / (pw * 4)));
+      for (let y0 = 0; y0 < ph; y0 += rows) {
+        const n = Math.min(rows, ph - y0);
+        const img = Buffer.alloc(pw * n * 4);
+        for (let y = 0; y < n; y++)
+          for (let cx = 0; cx < pw; cx += 8) {
+            // A color per cell, the same for its rows.
+            const color = (Math.imul(((y0 + y) >> 3) * 4096 + (cx >> 3), 2654435761) >>> 8) & 0xffffff;
+            for (let px = cx; px < Math.min(cx + 8, pw); px++) img.writeUInt32LE(color, (y * pw + px) * 4);
+          }
+        const body = Buffer.alloc(20 + img.length);
+        body.writeUInt32LE(pix, 0);
+        body.writeUInt32LE(gc, 4);
+        body.writeUInt16LE(pw, 8);
+        body.writeUInt16LE(n, 10);
+        body.writeInt16LE(0, 12);
+        body.writeInt16LE(y0, 14);
+        body[16] = 0; // left pad
+        body[17] = x.rootDepth;
+        img.copy(body, 20);
+        x.request(72 /* PutImage */, 2 /* ZPixmap */, body);
+      }
+      await x.sync();
+    }
     void (async () => {
       try {
         for (let i = 0; ; i = (i + 1) >>> 0) {
-          // A gradient of bands that moves: every frame changes all of it.
-          for (let b = 0; b < 16; b++) {
-            const color = ((((i * 8 + b * 16) >>> 0) % 256) << 16) | ((b * 16) << 8) | (255 - (((i * 4) >>> 0) % 256));
-            x.request(56 /* ChangeGC */, 0, u32s(gc, 0x4 /* Foreground */, color));
-            const r = Buffer.alloc(16);
-            r.writeUInt32LE(win, 0);
-            r.writeUInt32LE(gc, 4);
-            r.writeInt16LE(Math.floor((b * w) / 16), 8);
-            r.writeInt16LE(0, 10);
-            r.writeUInt16LE(Math.floor(w / 16), 12);
-            r.writeUInt16LE(h, 14);
-            x.request(70 /* PolyFillRectangle */, 0, r);
+          while (performance.now() >= animUntil) await new Promise<void>((r) => (wake = r));
+          if (pix) {
+            // CopyArea from the pixmap at an offset that moves diagonally.
+            const c = Buffer.alloc(24);
+            c.writeUInt32LE(pix, 0);
+            c.writeUInt32LE(win, 4);
+            c.writeUInt32LE(gc, 8);
+            c.writeInt16LE((i * 3) % w, 12);
+            c.writeInt16LE((i * 2) % h, 14);
+            c.writeInt16LE(0, 16);
+            c.writeInt16LE(0, 18);
+            c.writeUInt16LE(w, 20);
+            c.writeUInt16LE(h, 22);
+            x.request(62 /* CopyArea */, 0, c);
+          } else {
+            // A gradient of bands that moves: every frame changes all of it.
+            for (let b = 0; b < 16; b++) {
+              const color = ((((i * 8 + b * 16) >>> 0) % 256) << 16) | ((b * 16) << 8) | (255 - (((i * 4) >>> 0) % 256));
+              x.request(56 /* ChangeGC */, 0, u32s(gc, 0x4 /* Foreground */, color));
+              const r = Buffer.alloc(16);
+              r.writeUInt32LE(win, 0);
+              r.writeUInt32LE(gc, 4);
+              r.writeInt16LE(Math.floor((b * w) / 16), 8);
+              r.writeInt16LE(0, 10);
+              r.writeUInt16LE(Math.floor(w / 16), 12);
+              r.writeUInt16LE(h, 14);
+              x.request(70 /* PolyFillRectangle */, 0, r);
+            }
           }
           await x.sync();
           await new Promise((r) => setTimeout(r, 16));
@@ -437,6 +505,12 @@ async function main(): Promise<void> {
         break;
       case 2: // KeyPress
         out(`key ${e[1]}${e.readUInt16LE(28) & LOCK_MASK ? ' lock' : ''}`);
+        if (burstMs > 0) {
+          animUntil = performance.now() + burstMs;
+          out('burst');
+          wake?.();
+          wake = undefined;
+        }
         break;
       case 33: // ClientMessage
         if (e.readUInt32LE(12) === del) {
