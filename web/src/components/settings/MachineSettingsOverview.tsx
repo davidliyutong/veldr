@@ -20,6 +20,7 @@ import { useStore } from '../../state/store';
 import { hostDetail, loadHosts, matchHosts, type SSHHost } from '../AddMachineDialog';
 import { DeployProgress } from '../DeployProgress';
 import { stopEscape } from './helpers';
+import { MachinesLinks } from './MachinesArea';
 
 export interface MachineSettingsOverviewProps {
   m: MachineState;
@@ -112,6 +113,7 @@ export function MachineSettingsOverview({ m, viewOnly, onReplaced }: MachineSett
   return (
     <section className="settings-section">
       <h2 className="settings-page-title">{m.label}</h2>
+      <MachinesLinks here="one" machine={m.id} />
       <div className="setting">
         <div className="setting-head">
           <span className="setting-title">{t('settings.machine.name')}</span>

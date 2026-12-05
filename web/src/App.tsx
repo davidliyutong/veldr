@@ -28,6 +28,7 @@ import {
 import { applySettings, loadSettings, useSettings } from './settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from './access';
 import './components/remote/remoteRegister';
+import './components/settings/MachineDiff';
 import { RemoteDisconnectBanner } from './components/hubs';
 import { hostCaps } from './host';
 import { openChannel } from './lib/transport';
