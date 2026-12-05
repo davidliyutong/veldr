@@ -1,6 +1,6 @@
 // Dependency Doctor: read-only status matrix across all managed external
-// dependencies, Hub provider capabilities, fallback readiness, and connected
-// machines' cached CLI/SDK states.
+// dependencies, Hub provider capabilities, and connected machines' cached
+// CLI/SDK states.
 //
 // CRITICAL INVARIANT (macOS Lazy Keychain):
 //   buildDependencyDoctor MUST NEVER read macOS Keychain, MUST NEVER spawn
@@ -9,13 +9,13 @@
 import { createHash } from 'node:crypto';
 import type { ManagedDepId, ManifestCacheState } from '#shared/artifacts/index.ts';
 import { AI_RUNTIME } from '#shared/ai-runtime/manifest.ts';
+import { oneShots } from '#shared/agents/kinds.ts';
 import { shownURL } from '#shared/lib/urls.ts';
 import type { State as MachineState } from '#kernel/machines/spec.ts';
 import { MODEL_CATALOG, RUNTIME_ABI_VERSION } from '#features/ai/models/catalog.ts';
 import { CLAUDE_SDK } from '#features/chat/claudesdk.ts';
 import { DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION } from '#features/vscode/artifacts.ts';
 import type { DepOverrideRecord } from './overrides.ts';
-import type { FallbackResolution } from './fallback.ts';
 import type { DepsChannel } from './settings.ts';
 
 export type PinSource = 'compiled' | 'manifest' | 'override';
@@ -84,29 +84,23 @@ export interface DependencyDoctorReport {
     readonly keyId: string | null;
     readonly active: boolean;
   };
-  readonly fallback: {
-    readonly enabled: boolean;
-    readonly preferred: string;
-    readonly available: boolean;
-    readonly recommended: string | null;
-    readonly candidates: readonly string[];
-    readonly outcome: string;
-  };
   readonly dependencies: readonly ManagedDepDoctorItem[];
   readonly hubProviders: readonly HubProviderDoctorItem[];
   readonly machines: readonly MachineDepDoctorItem[];
 }
 
-/** Compiled baseline minimum CLI versions for subscription isolation gates
- * (Node-clean mirror of DEFAULT_SUBSCRIPTION_GATE in hosts/bun/ai-subscriptions.ts). */
+/** Compiled baseline minimum CLI versions for subscription isolation gates:
+ * each kind's oneShot (shared/agents/kinds.ts), as DEFAULT_SUBSCRIPTION_GATE
+ * in hosts/bun/ai-subscriptions.ts reads it; an opt_in tier is not verified. */
 export const COMPILED_SUBSCRIPTION_GATES: Readonly<Record<string, { readonly minVersion?: string; readonly verified?: boolean }>> =
-  Object.freeze({
-    claude: Object.freeze({ minVersion: '2.1.0', verified: true }),
-    codex: Object.freeze({ minVersion: '0.172.0', verified: true }),
-    kimi: Object.freeze({ verified: true }),
-    grok: Object.freeze({ verified: true }),
-    agy: Object.freeze({ verified: false }),
-  });
+  Object.freeze(
+    Object.fromEntries(
+      oneShots().map(([kind, o]) => [
+        kind,
+        Object.freeze({ ...(o.minVersion ? { minVersion: o.minVersion } : {}), verified: o.isolation !== 'opt_in' }),
+      ]),
+    ),
+  );
 
 /** Summarizes a subscription gate table into a concise version label (e.g. `claude>=2.1.0, codex>=0.172.0`). */
 export function summarizeSubscriptionGates(
@@ -136,8 +130,6 @@ export interface BuildDoctorInput {
   readonly manifestCache: ManifestCacheState;
   readonly manifestActive: boolean;
   readonly overrides: Readonly<Partial<Record<ManagedDepId, DepOverrideRecord>>>;
-  readonly fallback: FallbackResolution;
-  readonly preferredFallback: string;
   readonly hubProviders: readonly HubProviderDoctorItem[];
   readonly machines: readonly MachineState[];
   readonly machineSdkStatus?: (machineId: string) => CachedMachineSdkStatus;
@@ -277,14 +269,6 @@ export function buildDependencyDoctor(input: BuildDoctorInput): DependencyDoctor
       checkedAt: input.manifestCache.checkedAt ?? null,
       keyId: input.manifestCache.keyId ?? null,
       active: input.manifestActive,
-    },
-    fallback: {
-      enabled: input.fallback.autoFallbackEnabled,
-      preferred: input.preferredFallback,
-      available: input.fallback.fallbackAvailable,
-      recommended: input.fallback.recommended?.id ?? null,
-      candidates: input.fallback.candidates.map((c) => c.id),
-      outcome: input.fallback.outcome,
     },
     dependencies,
     hubProviders: input.hubProviders,

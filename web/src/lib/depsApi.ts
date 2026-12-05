@@ -50,14 +50,6 @@ export interface DepsStatusResponse {
     'ai-runtime': { version: string; source: PinSource };
     'model-catalog': { version: string; sha256: string; source: PinSource };
   };
-  fallback: {
-    enabled: boolean;
-    preferred: string;
-    available: boolean;
-    recommended: string | null;
-    candidates: string[];
-    outcome: string;
-  };
 }
 
 export interface DepsDiffEntry {
@@ -165,14 +157,6 @@ export interface DependencyDoctorReport {
     checkedAt: string | null;
     keyId: string | null;
     active: boolean;
-  };
-  fallback: {
-    enabled: boolean;
-    preferred: string;
-    available: boolean;
-    recommended: string | null;
-    candidates: string[];
-    outcome: string;
   };
   dependencies: ManagedDepDoctorItem[];
   hubProviders: HubProviderDoctorItem[];

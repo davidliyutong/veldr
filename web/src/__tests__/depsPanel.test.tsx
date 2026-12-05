@@ -39,14 +39,6 @@ function makeStatus(overrides: Partial<DepsStatusResponse> = {}): DepsStatusResp
       'ai-runtime': { version: '0.1.0', source: 'compiled' },
       'model-catalog': { version: 'abi-1-deadbeef', sha256: 'b'.repeat(64), source: 'compiled' },
     },
-    fallback: {
-      enabled: true,
-      preferred: '',
-      available: true,
-      recommended: 'sub_kimi',
-      candidates: ['sub_kimi', 'sub_grok', 'local'],
-      outcome: 'priority_selected',
-    },
     ...overrides,
   };
 }
@@ -66,14 +58,6 @@ function makeDoctor(overrides: Partial<DependencyDoctorReport> = {}): Dependency
       checkedAt: '2026-12-05T00:00:00Z',
       keyId: 'release-2026-v1',
       active: true,
-    },
-    fallback: {
-      enabled: true,
-      preferred: '',
-      available: true,
-      recommended: 'sub_kimi',
-      candidates: ['sub_kimi', 'sub_grok', 'local'],
-      outcome: 'priority_selected',
     },
     dependencies: [
       {
@@ -211,20 +195,124 @@ describe('DependenciesPanel', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders channel summary, managed dependencies table, fallback policy, and Dependency Doctor matrix', async () => {
+  it('renders channel summary, managed dependencies table, and Dependency Doctor matrix (no fallback)', async () => {
     await act(async () => root.render(createElement(DependenciesPanel)));
     await flush();
 
     expect(host.querySelector('[data-deps-manifest-seq]')?.textContent).toBe('#12');
     expect(host.querySelector('[data-dep-row="claude-agent-sdk"]')?.textContent).toContain('0.3.330');
     expect(host.querySelector('[data-dep-row="code-server"]')?.textContent).toContain('4.144.0');
-    expect(host.querySelector('[data-deps-fallback-recommended]')?.textContent).toBe('sub_kimi');
+    expect(host.querySelector('[data-deps-fallback-section]')).toBeNull();
     expect(host.querySelector('[data-doctor-machine="local"]')?.textContent).toContain('This computer');
     expect(host.querySelector('[data-doctor-machine="local"]')?.textContent).toContain('0.3.330');
-    expect(host.querySelector('[data-deps-doctor-providers]')?.textContent).toContain('sub_agy (opt_in)');
+    // Providers by name with their isolation in words, never their ids.
+    const providers = host.querySelector('[data-deps-doctor-providers]')?.textContent ?? '';
+    expect(providers).toContain('Antigravity');
+    expect(providers).toContain('Opt-in');
+    expect(providers).not.toContain('sub_agy');
+    expect(providers).not.toContain('opt_in');
+    // The machine's connection in words.
+    expect(host.querySelector('[data-doctor-machine="local"] [data-doctor-connection]')?.textContent).toBe('Online');
   });
 
-  it('runs Check for updates, opens Override form with security warning, saves override, and rolls back', async () => {
+  it('says times as how long ago, the exact time in a tooltip, never raw', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-05T03:00:00Z') });
+    try {
+      currentDoctor = makeDoctor({
+        dependencies: [
+          {
+            id: 'code-server',
+            compiledVersion: '4.144.0',
+            manifestVersion: null,
+            overrideVersion: '4.150.0',
+            effectiveVersion: '4.150.0',
+            source: 'override',
+            status: 'overridden',
+            override: { pinnedAt: '2026-12-05T01:00:00Z', pinnedBy: 'admin', reason: 'hotfix', hasPrevious: false },
+          },
+        ],
+      });
+      await act(async () => root.render(createElement(DependenciesPanel)));
+      await flush();
+
+      const checked = host.querySelector('[data-deps-last-checked] time') as HTMLTimeElement;
+      expect(checked.textContent).toBe('3 hours ago');
+      expect(checked.dateTime).toBe('2026-12-05T00:00:00Z');
+      expect(checked.title).not.toBe('');
+      const pinned = host.querySelector('[data-dep-row="code-server"] [data-dep-pinned]')?.textContent ?? '';
+      expect(pinned).toBe('Pinned by admin 2 hours ago · hotfix');
+      expect(host.textContent).not.toContain('2026-12-05T');
+      expect(host.textContent).not.toContain('T00:00:00');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('translates statuses and failure codes, saying codes it does not know generically', async () => {
+    currentDoctor = makeDoctor({
+      dependencies: [
+        {
+          id: 'claude-agent-sdk',
+          compiledVersion: '0.3.322',
+          manifestVersion: '0.3.330',
+          overrideVersion: null,
+          effectiveVersion: '0.3.322',
+          source: 'compiled',
+          status: 'update_available',
+        },
+        {
+          id: 'code-server',
+          compiledVersion: '4.144.0',
+          manifestVersion: null,
+          overrideVersion: null,
+          effectiveVersion: '4.144.0',
+          source: 'compiled',
+          // A state a newer hub may send.
+          status: 'quarantined' as never,
+        },
+      ],
+      machines: [
+        {
+          id: 'm1',
+          label: 'Build box',
+          status: 'auth_required',
+          sdk: { state: 'failed', errorCode: 'sdk_unavailable', checkedAt: '2026-12-05T00:00:00Z' },
+          clis: [
+            { kind: 'claude', available: false },
+            { kind: 'codex', available: true, version: '0.172.0' },
+          ],
+        },
+        {
+          id: 'm2',
+          label: 'Lab',
+          status: 'hibernating',
+          sdk: { state: 'failed', errorCode: 'weird_new_code' },
+          clis: [],
+        },
+      ],
+    });
+    await act(async () => root.render(createElement(DependenciesPanel)));
+    await flush();
+
+    expect(host.querySelector('[data-dep-row="claude-agent-sdk"] [data-dep-status]')?.textContent).toBe('Update available');
+    expect(host.querySelector('[data-dep-row="code-server"] [data-dep-status]')?.textContent).toBe('Unknown state');
+    expect(host.querySelector('[data-dep-row="code-server"]')?.textContent).not.toContain('quarantined');
+
+    const m1 = host.querySelector('[data-doctor-machine="m1"]')!;
+    expect(m1.querySelector('[data-doctor-connection]')?.textContent).toBe('Sign-in required');
+    const sdkError = m1.querySelector('[data-doctor-sdk-error]') as HTMLElement;
+    expect(sdkError.textContent).toBe('The agent’s SDK could not be installed on the machine.');
+    expect(sdkError.title).toContain('sdk_unavailable');
+    expect(m1.querySelector('[data-doctor-clis]')?.textContent).toBe('Claude Code (missing), Codex 0.172.0');
+
+    const m2 = host.querySelector('[data-doctor-machine="m2"]')!;
+    expect(m2.querySelector('[data-doctor-connection]')?.textContent).toBe('Unknown');
+    expect(m2.querySelector('[data-doctor-sdk-error]')?.textContent).toBe('The SDK could not be prepared on this machine.');
+    expect(m2.textContent).not.toContain('weird_new_code');
+    expect(m2.textContent).not.toContain('hibernating');
+  });
+
+  it('runs Check for updates, overrides a version in a dialog, and rolls back', async () => {
     await act(async () => root.render(createElement(DependenciesPanel)));
     await flush();
 
@@ -235,14 +323,19 @@ describe('DependenciesPanel', () => {
     await flush();
     expect(calls.some((c) => c.method === 'POST' && c.url === '/api/p/deps/check')).toBe(true);
     expect(host.querySelector('[data-deps-check-result]')?.textContent).toContain('#13');
+    expect(host.querySelector('[data-deps-check-result]')?.textContent).toContain('(Stable)');
     expect(host.querySelector('[data-deps-manifest-seq]')?.textContent).toBe('#13');
 
-    // 2. Open inline Override form for code-server
+    // 2. Override code-server in a dialog, not in the table's cell
     const overrideBtn = host.querySelector('[data-dep-override-btn="code-server"]') as HTMLButtonElement;
     await act(async () => overrideBtn.click());
-    const form = host.querySelector('[data-dep-override-form="code-server"]') as HTMLFormElement;
+    const form = document.querySelector('[role="dialog"]') as HTMLFormElement;
     expect(form).not.toBeNull();
+    expect(form.getAttribute('aria-label')).toBe('Override VS Code (code-server)');
+    expect(form.getAttribute('data-dep-override-form')).toBe('code-server');
+    expect(host.querySelector('[data-dep-override-form]')).toBeNull();
     expect(form.querySelector('[data-dep-override-warning]')?.textContent).toContain('Manual overrides supersede');
+    expect((form.querySelector('input[name="version"]') as HTMLInputElement).value).toBe('4.144.0');
 
     // Update version input via native value setter for React controlled input
     const versionInput = form.querySelector('input[name="version"]') as HTMLInputElement;
@@ -258,7 +351,9 @@ describe('DependenciesPanel', () => {
 
     const putCall = calls.find((c) => c.method === 'PUT' && c.url === '/api/p/deps/override');
     expect(putCall?.body).toMatchObject({ id: 'code-server', version: '4.155.0' });
-    expect(host.querySelector('[data-dep-row="code-server"] [data-dep-status="overridden"]')).not.toBeNull();
+    // Saved: the dialog closes and the row shows the override.
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(host.querySelector('[data-dep-row="code-server"] [data-dep-status="overridden"]')?.textContent).toBe('Overridden');
 
     // 3. Rollback override
     const rollbackBtn = host.querySelector('[data-dep-rollback-btn="code-server"]') as HTMLButtonElement;
@@ -267,6 +362,38 @@ describe('DependenciesPanel', () => {
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/deps/override/code-server')).toBe(true);
     expect(host.querySelector('[data-dep-rollback-btn="code-server"]')).toBeNull();
+  });
+
+  it('cancels the override dialog without a request, and keeps it open with the error when saving fails', async () => {
+    await act(async () => root.render(createElement(DependenciesPanel)));
+    await flush();
+
+    const open = async () => {
+      await act(async () => (host.querySelector('[data-dep-override-btn="code-server"]') as HTMLButtonElement).click());
+      return document.querySelector('[role="dialog"]') as HTMLFormElement;
+    };
+    // Cancel closes it.
+    let dialog = await open();
+    await act(async () => (dialog.querySelector('[data-dep-override-cancel]') as HTMLButtonElement).click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    // So does Escape.
+    dialog = await open();
+    await act(async () => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(calls.some((c) => c.method === 'PUT')).toBe(false);
+
+    // A refused override keeps the dialog, with the reason in words.
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      calls.push({ method: init?.method ?? 'GET', url });
+      return new Response(JSON.stringify({ error: 'offline', message: 'hub is offline' }), { status: 400 });
+    });
+    dialog = await open();
+    await act(async () => {
+      dialog.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.querySelector('[data-dep-override-error]')?.textContent).toBe(depsEn['deps.error.offline']);
   });
 
   it('disables mutating controls in viewOnly / non-admin mode and on air-gapped pinned channel', async () => {
@@ -293,7 +420,7 @@ describe('DependenciesPanel', () => {
     await flush();
     const overrideBtn = host.querySelector('[data-dep-override-btn="claude-agent-sdk"]') as HTMLButtonElement;
     await act(async () => overrideBtn.click());
-    for (const el of host.querySelectorAll('[style]')) {
+    for (const el of document.body.querySelectorAll('[style]')) {
       const styleAttr = el.getAttribute('style') ?? '';
       expect(styleAttr).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
       expect(styleAttr).not.toMatch(/\brgba?\s*\(/i);

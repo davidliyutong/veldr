@@ -1,12 +1,11 @@
 // English strings for managed external dependency update channels, manual
-// pin overrides, offline ACP fallback, and Dependency Doctor.
+// pin overrides, and Dependency Doctor.
 // Exported standalone so it merges cleanly into web/src/i18n/en.ts.
 
 export const depsEn = {
   // Settings section, groups, and individual settings (backend/features/deps/settings.ts).
   'settings.section.deps': 'Dependencies',
   'settings.group.depsChannel': 'Update Channel',
-  'settings.group.depsFallback': 'Offline Fallback',
   'settings.deps.channel': 'Update channel',
   'settings.deps.channel.desc':
     'Controls how managed external dependency pins are resolved. Pinned keeps compiled digests with zero outbound network checks.',
@@ -19,12 +18,6 @@ export const depsEn = {
   'settings.deps.autoCheck': 'Automatic daily update check',
   'settings.deps.autoCheck.desc':
     'Periodically verify signed manifests in the background. Only active when update channel is Stable or Beta.',
-  'settings.deps.fallbackToAcp': 'Automatic offline fallback',
-  'settings.deps.fallbackToAcp.desc':
-    'Automatically route AI tasks to an available verified ACP, API, or local provider when a managed SDK cannot be provisioned offline.',
-  'settings.deps.fallbackProvider': 'Preferred fallback provider',
-  'settings.deps.fallbackProvider.desc':
-    'Optional provider ID to try first during offline fallback (for example sub_codex, sub_kimi, sub_grok, or local). Leave blank for automatic priority.',
 
   // DependenciesPanel UI strings.
   'deps.channel.title': 'Update Channel & Signed Manifest',
@@ -40,15 +33,15 @@ export const depsEn = {
   'deps.channel.autoCheckOff': 'Auto-check: off',
   'deps.channel.checkButton': 'Check for updates',
   'deps.channel.checking': 'Checking…',
-  'deps.channel.refreshButton': 'Refresh',
   'deps.channel.upToDate': 'Verified manifest #{seq} ({channel}) is up to date.',
   'deps.channel.updated': 'Verified manifest #{seq} ({channel}) updated {count} dependency pin(s).',
+  'deps.channel.name.pinned': 'Pinned',
+  'deps.channel.name.stable': 'Stable',
+  'deps.channel.name.beta': 'Beta',
+  'deps.channel.name.other': 'Other channel',
 
   'deps.table.title': 'Managed Dependencies',
   'deps.table.dep': 'Dependency',
-  'deps.table.compiled': 'Compiled Pin',
-  'deps.table.manifest': 'Manifest',
-  'deps.table.override': 'Override',
   'deps.table.active': 'Active',
   'deps.table.status': 'Status',
   'deps.table.actions': 'Actions',
@@ -58,17 +51,22 @@ export const depsEn = {
   'deps.dep.code-server': 'VS Code (code-server)',
   'deps.dep.ai-runtime': 'Local AI Runtime',
   'deps.dep.model-catalog': 'Local Model Catalog',
+  'deps.dep.other': 'Other dependency',
 
   'deps.source.compiled': 'Compiled',
   'deps.source.manifest': 'Manifest',
   'deps.source.override': 'Override',
+  'deps.source.other': 'Other source',
 
   'deps.status.ok': 'OK',
   'deps.status.update_available': 'Update available',
   'deps.status.overridden': 'Overridden',
   'deps.status.degraded': 'Degraded',
+  'deps.status.other': 'Unknown state',
 
   'deps.override.button': 'Override…',
+  'deps.override.title': 'Override {dep}',
+  'deps.override.inUse': 'In use: {version} ({source})',
   'deps.override.rollback': 'Rollback',
   'deps.override.rollingBack': 'Rolling back…',
   'deps.override.warning':
@@ -84,18 +82,8 @@ export const depsEn = {
   'deps.override.save': 'Save override',
   'deps.override.saving': 'Saving…',
   'deps.override.cancel': 'Cancel',
-  'deps.override.pinnedMeta': 'Pinned by {by} at {at}',
+  'deps.override.pinnedMeta': 'Pinned by {by} {when}',
   'deps.override.adminRequired': 'Administrator access is required to check for updates or change dependency pins.',
-
-  'deps.fallback.title': 'Offline & Network-Failure Fallback',
-  'deps.fallback.policy': 'Auto-fallback',
-  'deps.fallback.enabled': 'Enabled',
-  'deps.fallback.disabled': 'Disabled (recommendation only)',
-  'deps.fallback.preferred': 'Preferred provider',
-  'deps.fallback.auto': 'Automatic priority',
-  'deps.fallback.recommended': 'Recommended fallback',
-  'deps.fallback.candidates': 'Available candidates',
-  'deps.fallback.none': 'None',
 
   'deps.doctor.title': 'Dependency Doctor',
   'deps.doctor.note': 'Read-only diagnostics from cached Hub and machine state. Never reads macOS Keychain or spawns external CLIs.',
@@ -109,11 +97,30 @@ export const depsEn = {
   'deps.doctor.sdk.ready': 'Ready',
   'deps.doctor.sdk.failed': 'Failed',
   'deps.doctor.sdk.unknown': 'Not probed',
+  'deps.doctor.sdk.errorOther': 'The SDK could not be prepared on this machine.',
+  'deps.doctor.errorCode': 'Error code: {code}',
+  'deps.doctor.checkedAt': 'Checked {when}',
+  'deps.doctor.connection.other': 'Unknown',
+  'deps.doctor.cliVersion': '{name} {version}',
+  'deps.doctor.cliMissing': '{name} (missing)',
+  'deps.doctor.provider.local': 'Local AI runtime',
+  'deps.doctor.provider.withIsolation': '{name} · {isolation}',
+  'deps.doctor.provider.available': 'Available',
+  'deps.doctor.provider.unavailable': 'Unavailable',
+  'deps.doctor.isolation.strict': 'Built-in sandbox',
+  'deps.doctor.isolation.ephemeral_home': 'Temporary home',
+  'deps.doctor.isolation.opt_in': 'Opt-in shared sign-in',
+  'deps.doctor.isolation.other': 'Other isolation',
   'deps.doctor.hubProviders': 'Hub Providers',
   'deps.doctor.loading': 'Loading dependency diagnostics…',
 
   'deps.error.channel_pinned': 'Update channel is set to Pinned. Switch to Stable/Beta or configure a custom HTTPS manifest mirror first.',
   'deps.error.manifest_untrusted': 'Manifest signature did not match any compiled-in release signing key.',
+  'deps.error.manifest_bad_signature': 'The manifest’s signature could not be read.',
+  'deps.error.manifest_too_large': 'The manifest is too large.',
+  'deps.error.manifest_invalid_json': 'The manifest is not valid JSON.',
+  'deps.error.manifest_invalid_schema': 'The manifest does not have the expected fields.',
+  'deps.error.manifest_channel_mismatch': 'The manifest belongs to another update channel.',
   'deps.error.manifest_downgrade': 'Manifest sequence number is older than the last verified manifest (downgrade refused).',
   'deps.error.manifest_expired': 'The signed manifest has expired.',
   'deps.error.manifest_redirect_refused': 'Manifest mirror returned a redirect, which is refused for security.',

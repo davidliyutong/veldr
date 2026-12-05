@@ -1,13 +1,19 @@
 // Standalone settings panel for managed external dependency update channels,
-// manual version overrides with rollback, offline ACP fallback policy, and
-// Dependency Doctor diagnostics (/api/p/deps/*).
+// manual version overrides with rollback, and Dependency Doctor diagnostics
+// (/api/p/deps/*). An override is set in a dialog (ui/Dialog) opened from
+// its dependency's row; statuses, sources, failure codes and the machines'
+// states are said in words (a code a newer hub sends that this UI does not
+// know is said generically, the code only in its tooltip), and times as how
+// long ago, the exact time in their tooltip.
 //
 // Uses canonical CSS design tokens only (zero hardcoded hex/rgb colors) and
 // resolves labels via hasMessage(k) ? t(k) : depsEn[k] so it works both before
 // and after depsEn/depsZhCN are spread into web/src/i18n/{en,zh-CN}.ts.
-import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal } from 'lucide-react';
-import { ApiError, errorText } from '../../lib/api';
+import { providerName, useProviders } from '../../ai/providers';
+import { agentKind } from '../../conversation/kinds';
+import { ApiError, errorText, knownCodeText } from '../../lib/api';
 import {
   checkDepsUpdates,
   getDepsDoctor,
@@ -20,12 +26,16 @@ import {
   type DepsCheckResponse,
   type DepsOverrideRequest,
   type DepsStatusResponse,
+  type HubProviderDoctorItem,
+  type MachineDepDoctorItem,
   type ManagedDepDoctorItem,
   type ManagedDepId,
   type PinSource,
 } from '../../lib/depsApi';
-import { hasMessage, t } from '../../i18n';
+import { hasMessage, locale, t } from '../../i18n';
+import { ago, Dialog, StatusBadge, type Status } from '../../ui';
 import { depsEn, type DepsMessageKey } from '../../i18n/deps.en';
+import { registerPageItems } from './pages';
 
 export interface DependenciesPanelProps {
   /** Read-only viewer mode (disables mutating controls). */
@@ -43,6 +53,13 @@ function dt(key: DepsMessageKey, vars?: Record<string, string | number>): string
   return s;
 }
 
+/** A word of a vocabulary the hub sends, or the vocabulary's generic word
+ * for a value this UI does not know (a newer hub's). */
+function word(prefix: string, value: string, fallback: DepsMessageKey): string {
+  const k = `${prefix}.${value}` as DepsMessageKey;
+  return k in depsEn ? dt(k) : dt(fallback);
+}
+
 function depsErrorText(e: unknown): string {
   if (e instanceof ApiError) {
     const k = `deps.error.${e.code}` as DepsMessageKey;
@@ -51,11 +68,9 @@ function depsErrorText(e: unknown): string {
   return errorText(e);
 }
 
-const CHANNEL_LABEL_KEY: Record<DepsChannel, DepsMessageKey> = {
-  pinned: 'settings.deps.channel.pinned',
-  stable: 'settings.deps.channel.stable',
-  beta: 'settings.deps.channel.beta',
-};
+/** What a failure code of the hub (a machine's SDK, a provider's) means, in
+ * words: its own text, else a generic one. */
+const codeWords = (code: string, fallback: DepsMessageKey): string => knownCodeText(code) ?? dt(fallback);
 
 const DEP_LABEL_KEY: Record<ManagedDepId, DepsMessageKey> = {
   'claude-agent-sdk': 'deps.dep.claude-agent-sdk',
@@ -65,38 +80,99 @@ const DEP_LABEL_KEY: Record<ManagedDepId, DepsMessageKey> = {
   'model-catalog': 'deps.dep.model-catalog',
 };
 
-const SOURCE_LABEL_KEY: Record<PinSource, DepsMessageKey> = {
-  compiled: 'deps.source.compiled',
-  manifest: 'deps.source.manifest',
-  override: 'deps.source.override',
-};
+const depLabel = (id: ManagedDepId): string => (DEP_LABEL_KEY[id] ? dt(DEP_LABEL_KEY[id]) : dt('deps.dep.other'));
+const channelName = (c: DepsChannel | string): string => word('deps.channel.name', c, 'deps.channel.name.other');
+const sourceLabel = (s: PinSource): string => word('deps.source', s, 'deps.source.other');
+const statusLabel = (s: DepHealthStatus): string => word('deps.status', s, 'deps.status.other');
 
-const STATUS_LABEL_KEY: Record<DepHealthStatus, DepsMessageKey> = {
-  ok: 'deps.status.ok',
-  update_available: 'deps.status.update_available',
-  overridden: 'deps.status.overridden',
-  degraded: 'deps.status.degraded',
-};
+/** What a dependency's state means to the user (ui/status.ts): a newer
+ * version is news, a version pinned by hand asks to be remembered, a
+ * degraded one failed. */
+function depStatus(status: DepHealthStatus): Status {
+  switch (status) {
+    case 'ok':
+      return 'ready';
+    case 'update_available':
+      return 'busy';
+    case 'overridden':
+      return 'attention';
+    case 'degraded':
+      return 'error';
+    default:
+      return 'unavailable';
+  }
+}
 
-const SDK_STATE_KEY: Record<'ready' | 'failed' | 'unknown', DepsMessageKey> = {
-  ready: 'deps.doctor.sdk.ready',
-  failed: 'deps.doctor.sdk.failed',
-  unknown: 'deps.doctor.sdk.unknown',
-};
+/** A machine's connection as the user reads it. */
+function machineStatus(status: string): Status {
+  switch (status) {
+    case 'ready':
+      return 'running';
+    case 'connecting':
+      return 'busy';
+    case 'auth_required':
+      return 'attention';
+    case 'error':
+      return 'error';
+    case 'disabled':
+      return 'off';
+    default:
+      return 'unavailable';
+  }
+}
 
-function statusBadgeStyle(status: DepHealthStatus): CSSProperties {
-  const colorVar =
-    status === 'ok'
-      ? 'var(--done)'
-      : status === 'update_available'
-        ? 'var(--accent)'
-        : status === 'overridden'
-          ? 'var(--warning)'
-          : 'var(--error)';
-  return {
-    borderColor: colorVar,
-    color: colorVar,
-  };
+/** A machine's connection in words (the machines list's), or a generic one. */
+function connectionLabel(status: string): string {
+  const k = `machine.${status}`;
+  return hasMessage(k) ? t(k) : dt('deps.doctor.connection.other');
+}
+
+const SDK_STATUS: Record<MachineDepDoctorItem['sdk']['state'], Status> = { ready: 'ready', failed: 'error', unknown: 'unavailable' };
+
+/** A provider of the hub as the user reads it: off when turned off, asking
+ * for a sign-in, else unavailable. */
+function providerStatus(p: HubProviderDoctorItem): Status {
+  if (p.available) return 'ready';
+  if (!p.enabled || p.reason === 'provider_disabled') return 'off';
+  return p.reason === 'auth_required' ? 'attention' : 'unavailable';
+}
+
+/** A time (ISO) as how long ago it was, the exact time in its tooltip;
+ * nothing for a time that cannot be read. */
+function When({ iso, words }: { iso: string; words?: (when: string) => string }) {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return null;
+  const when = ago(ms);
+  return (
+    <time dateTime={iso} title={new Date(ms).toLocaleString(locale)}>
+      {words ? words(when) : when}
+    </time>
+  );
+}
+
+/** The versions the built-in pin, the manifest and an override name, beside
+ * the one in use, when they differ from it. */
+function OtherVersions({ dep }: { dep: ManagedDepDoctorItem }) {
+  const others = (
+    [
+      ['compiled', dep.compiledVersion],
+      ['manifest', dep.manifestVersion],
+      ['override', dep.overrideVersion],
+    ] as const
+  ).filter(([source, v]) => v && source !== dep.source && v !== dep.effectiveVersion);
+  if (!others.length) return null;
+  return <div className="muted small">{others.map(([source, v]) => `${sourceLabel(source)} ${v}`).join(' · ')}</div>;
+}
+
+/** A hub provider's name for people: an agent's title, a registry entry's
+ * name (as the AI providers' page has them), never its id when either is
+ * known. */
+function providerLabel(p: HubProviderDoctorItem, names: ReadonlyMap<string, string>): string {
+  if (p.type === 'agent' && p.id.startsWith('sub_')) {
+    const kind = p.id.slice(4);
+    return agentKind(kind)?.title ?? kind;
+  }
+  return names.get(p.id) ?? (p.type === 'local' ? dt('deps.doctor.provider.local') : p.id);
 }
 
 const panelWrapStyle: CSSProperties = {
@@ -152,39 +228,6 @@ const tdStyle: CSSProperties = {
   verticalAlign: 'top',
 };
 
-const formBoxStyle: CSSProperties = {
-  marginTop: '6px',
-  padding: '10px 12px',
-  border: '1px solid var(--line-2)',
-  borderRadius: 'var(--radius)',
-  background: 'var(--bg-2)',
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '8px',
-};
-
-const formGridStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fit, minmax(14rem, 1fr))',
-  gap: '8px',
-};
-
-const fieldLabelStyle: CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '4px',
-  fontSize: 'var(--fs-sm)',
-  color: 'var(--fg-dim)',
-};
-
-const checkLabelStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: '6px',
-  fontSize: 'var(--fs-sm)',
-  color: 'var(--fg)',
-};
-
 interface OverrideFormState {
   version: string;
   integrity: string;
@@ -207,17 +250,207 @@ const EMPTY_FORM: OverrideFormState = {
   confirmUnverifiedPin: false,
 };
 
+/** The request an override form makes for its dependency: the fields that
+ * dependency takes. */
+function overrideRequest(dep: ManagedDepId, form: OverrideFormState): DepsOverrideRequest {
+  const payload: DepsOverrideRequest = {
+    id: dep,
+    ...(form.version.trim() ? { version: form.version.trim() } : {}),
+    ...(form.reason.trim() ? { reason: form.reason.trim() } : {}),
+  };
+  if (dep === 'claude-agent-sdk') {
+    if (form.resolveFromRegistry) {
+      payload.resolveFromRegistry = true;
+      payload.confirmUnverifiedPin = form.confirmUnverifiedPin;
+    } else {
+      if (form.integrity.trim()) payload.integrity = form.integrity.trim();
+      if (form.entrySha256.trim()) payload.entrySha256 = form.entrySha256.trim();
+    }
+  } else if (dep === 'subscription-gates') {
+    if (form.minVersion.trim()) payload.minVersion = form.minVersion.trim();
+  } else if (form.sha256.trim()) {
+    payload.sha256 = form.sha256.trim();
+  }
+  return payload;
+}
+
+/** Pins a dependency to a version by hand: what it takes, in a dialog. */
+function OverrideDialog({
+  dep,
+  offline,
+  onCancel,
+  onSaved,
+}: {
+  dep: ManagedDepDoctorItem;
+  offline: boolean;
+  onCancel(): void;
+  onSaved(status: DepsStatusResponse): void;
+}) {
+  const [form, setForm] = useState<OverrideFormState>({ ...EMPTY_FORM, version: dep.overrideVersion ?? dep.effectiveVersion });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const set = (patch: Partial<OverrideFormState>) => setForm((prev) => ({ ...prev, ...patch }));
+
+  const onSubmit = async () => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await setDepOverride(overrideRequest(dep.id, form));
+      onSaved(res.status);
+    } catch (err) {
+      setError(depsErrorText(err));
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog
+      title={dt('deps.override.title', { dep: depLabel(dep.id) })}
+      onCancel={onCancel}
+      onSubmit={() => void onSubmit()}
+      data-dep-override-form={dep.id}
+    >
+      <div className="dialog-body form">
+        <div className="muted small">{dt('deps.override.inUse', { version: dep.effectiveVersion, source: sourceLabel(dep.source) })}</div>
+        <div className="callout warning" role="note" data-dep-override-warning>
+          <AlertTriangle />
+          <span>{dt('deps.override.warning')}</span>
+        </div>
+        <label>
+          <span>{dt('deps.override.version')}</span>
+          <input
+            className="mono"
+            name="version"
+            autoFocus
+            spellCheck={false}
+            value={form.version}
+            onChange={(ev) => set({ version: ev.target.value })}
+            required={dep.id !== 'subscription-gates'}
+          />
+        </label>
+
+        {dep.id === 'claude-agent-sdk' && !form.resolveFromRegistry && (
+          <>
+            <label>
+              <span>{dt('deps.override.integrity')}</span>
+              <input
+                className="mono"
+                name="integrity"
+                spellCheck={false}
+                value={form.integrity}
+                onChange={(ev) => set({ integrity: ev.target.value })}
+                required
+              />
+            </label>
+            <label>
+              <span>{dt('deps.override.entrySha256')}</span>
+              <input
+                className="mono"
+                name="entrySha256"
+                spellCheck={false}
+                value={form.entrySha256}
+                onChange={(ev) => set({ entrySha256: ev.target.value })}
+                required
+              />
+            </label>
+          </>
+        )}
+
+        {dep.id === 'subscription-gates' && (
+          <label>
+            <span>{dt('deps.override.minVersion')}</span>
+            <input
+              className="mono"
+              name="minVersion"
+              spellCheck={false}
+              value={form.minVersion}
+              onChange={(ev) => set({ minVersion: ev.target.value })}
+              required
+            />
+          </label>
+        )}
+
+        {dep.id !== 'claude-agent-sdk' && dep.id !== 'subscription-gates' && (
+          <label>
+            <span>{dt('deps.override.sha256')}</span>
+            <input
+              className="mono"
+              name="sha256"
+              spellCheck={false}
+              value={form.sha256}
+              onChange={(ev) => set({ sha256: ev.target.value })}
+            />
+          </label>
+        )}
+
+        <label>
+          <span>{dt('deps.override.reason')}</span>
+          <input name="reason" value={form.reason} onChange={(ev) => set({ reason: ev.target.value })} />
+        </label>
+
+        {dep.id === 'claude-agent-sdk' && !offline && (
+          <>
+            <label className="row dialog-check">
+              <input
+                type="checkbox"
+                name="resolveFromRegistry"
+                checked={form.resolveFromRegistry}
+                onChange={(ev) =>
+                  set({
+                    resolveFromRegistry: ev.target.checked,
+                    confirmUnverifiedPin: ev.target.checked ? form.confirmUnverifiedPin : false,
+                  })
+                }
+              />
+              <span>{dt('deps.override.resolveFromRegistry')}</span>
+            </label>
+            {form.resolveFromRegistry && (
+              <label className="row dialog-check">
+                <input
+                  type="checkbox"
+                  name="confirmUnverifiedPin"
+                  checked={form.confirmUnverifiedPin}
+                  onChange={(ev) => set({ confirmUnverifiedPin: ev.target.checked })}
+                />
+                <span>{dt('deps.override.confirmUnverified')}</span>
+              </label>
+            )}
+          </>
+        )}
+
+        {error && (
+          <div className="callout error" role="alert" data-dep-override-error>
+            <AlertTriangle />
+            <span>{error}</span>
+          </div>
+        )}
+      </div>
+      <div className="dialog-actions">
+        <button type="button" data-dep-override-cancel onClick={onCancel}>
+          {dt('deps.override.cancel')}
+        </button>
+        <button type="submit" className="primary" disabled={saving} data-dep-override-save={dep.id}>
+          {saving ? dt('deps.override.saving') : dt('deps.override.save')}
+        </button>
+      </div>
+    </Dialog>
+  );
+}
+
 export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: DependenciesPanelProps) {
   const [status, setStatus] = useState<DepsStatusResponse | null>(null);
   const [doctor, setDoctor] = useState<DependencyDoctorReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [checking, setChecking] = useState(false);
-  const [savingId, setSavingId] = useState<ManagedDepId | null>(null);
   const [rollingBackId, setRollingBackId] = useState<ManagedDepId | null>(null);
-  const [editingId, setEditingId] = useState<ManagedDepId | null>(null);
-  const [form, setForm] = useState<OverrideFormState>(EMPTY_FORM);
+  const [editing, setEditing] = useState<ManagedDepDoctorItem | null>(null);
   const [checkResult, setCheckResult] = useState<DepsCheckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The registry's entries name the hub's providers (read, not loaded, here:
+  // the AI providers' page and the model pickers load them).
+  const providers = useProviders((s) => s.providers);
+  const providerNames = new Map(providers.map((p) => [p.id, providerName(p, (kind) => agentKind(kind)?.title)]));
 
   const canMutate = !viewOnly && isAdmin;
 
@@ -260,54 +493,16 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
     }
   }, [canMutate, checking]);
 
-  const openOverrideForm = useCallback((dep: ManagedDepDoctorItem) => {
-    setEditingId((cur) => (cur === dep.id ? null : dep.id));
-    setForm({
-      ...EMPTY_FORM,
-      version: dep.overrideVersion ?? dep.effectiveVersion,
-    });
+  const onSaved = useCallback(async (st: DepsStatusResponse) => {
+    setStatus(st);
+    setEditing(null);
     setError(null);
+    try {
+      setDoctor(await getDepsDoctor());
+    } catch (e) {
+      setError(depsErrorText(e));
+    }
   }, []);
-
-  const onSubmitOverride = useCallback(
-    async (e: FormEvent, depId: ManagedDepId) => {
-      e.preventDefault();
-      if (!canMutate || savingId) return;
-      setSavingId(depId);
-      setError(null);
-      try {
-        const payload: DepsOverrideRequest = {
-          id: depId,
-          ...(form.version.trim() ? { version: form.version.trim() } : {}),
-          ...(form.reason.trim() ? { reason: form.reason.trim() } : {}),
-        };
-        if (depId === 'claude-agent-sdk') {
-          if (form.resolveFromRegistry) {
-            payload.resolveFromRegistry = true;
-            payload.confirmUnverifiedPin = form.confirmUnverifiedPin;
-          } else {
-            if (form.integrity.trim()) payload.integrity = form.integrity.trim();
-            if (form.entrySha256.trim()) payload.entrySha256 = form.entrySha256.trim();
-          }
-        } else if (depId === 'subscription-gates') {
-          if (form.minVersion.trim()) payload.minVersion = form.minVersion.trim();
-        } else {
-          if (form.sha256.trim()) payload.sha256 = form.sha256.trim();
-        }
-        const res = await setDepOverride(payload);
-        setStatus(res.status);
-        setEditingId(null);
-        setForm(EMPTY_FORM);
-        const doc = await getDepsDoctor();
-        setDoctor(doc);
-      } catch (err) {
-        setError(depsErrorText(err));
-      } finally {
-        setSavingId(null);
-      }
-    },
-    [canMutate, form, savingId],
-  );
 
   const onRollback = useCallback(
     async (depId: ManagedDepId) => {
@@ -317,7 +512,6 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
       try {
         const res = await rollbackDepOverride(depId);
         setStatus(res.status);
-        if (editingId === depId) setEditingId(null);
         const doc = await getDepsDoctor();
         setDoctor(doc);
       } catch (err) {
@@ -326,7 +520,7 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
         setRollingBackId(null);
       }
     },
-    [canMutate, editingId, rollingBackId],
+    [canMutate, rollingBackId],
   );
 
   if (loading) {
@@ -360,10 +554,10 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
           <CheckCircle2 style={{ color: 'var(--done)' }} />
           <span>
             {checkResult.changed.length === 0
-              ? dt('deps.channel.upToDate', { seq: checkResult.seq, channel: checkResult.channel })
+              ? dt('deps.channel.upToDate', { seq: checkResult.seq, channel: channelName(checkResult.channel) })
               : dt('deps.channel.updated', {
                   seq: checkResult.seq,
-                  channel: checkResult.channel,
+                  channel: channelName(checkResult.channel),
                   count: checkResult.changed.length,
                 })}
           </span>
@@ -380,9 +574,6 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
             <button type="button" className="sm" disabled={checkDisabled} data-deps-check-btn onClick={() => void onCheckUpdates()}>
               <RefreshCw /> {checking ? dt('deps.channel.checking') : dt('deps.channel.checkButton')}
             </button>
-            <button type="button" className="ghost sm" data-deps-refresh-btn onClick={() => void loadAll()}>
-              {dt('deps.channel.refreshButton')}
-            </button>
           </div>
         </div>
 
@@ -391,7 +582,7 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
             <dl className="perf-facts">
               <dt>{dt('deps.channel.current')}</dt>
               <dd data-deps-channel-value>
-                <span className="tag">{dt(CHANNEL_LABEL_KEY[status.channel])}</span>{' '}
+                <span className="tag">{channelName(status.channel)}</span>{' '}
                 <span className="muted small">{status.autoCheck ? dt('deps.channel.autoCheckOn') : dt('deps.channel.autoCheckOff')}</span>
               </dd>
               <dt>{dt('deps.channel.manifestSeq')}</dt>
@@ -399,7 +590,7 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
                 {status.manifestSeq > 0 ? `#${status.manifestSeq}` : '–'}
               </dd>
               <dt>{dt('deps.channel.lastChecked')}</dt>
-              <dd className="mono">{status.lastCheckedAt ?? dt('deps.channel.neverChecked')}</dd>
+              <dd data-deps-last-checked>{status.lastCheckedAt ? <When iso={status.lastCheckedAt} /> : dt('deps.channel.neverChecked')}</dd>
               {status.manifestUrl && (
                 <>
                   <dt>{dt('deps.channel.mirror')}</dt>
@@ -423,7 +614,7 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
         )}
       </section>
 
-      {/* 2. Managed Dependencies Table + Inline Override Form + Rollback */}
+      {/* 2. Managed Dependencies: the version in use, its state, and an override (in a dialog) or its rollback. */}
       <section style={cardStyle} data-deps-table-section>
         <h4 className="settings-group" style={{ margin: 0 }}>
           {dt('deps.table.title')}
@@ -433,15 +624,6 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
             <tr>
               <th scope="col" style={thStyle}>
                 {dt('deps.table.dep')}
-              </th>
-              <th scope="col" style={thStyle}>
-                {dt('deps.table.compiled')}
-              </th>
-              <th scope="col" style={thStyle}>
-                {dt('deps.table.manifest')}
-              </th>
-              <th scope="col" style={thStyle}>
-                {dt('deps.table.override')}
               </th>
               <th scope="col" style={thStyle}>
                 {dt('deps.table.active')}
@@ -456,168 +638,44 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
           </thead>
           <tbody>
             {(doctor?.dependencies ?? []).map((dep) => {
-              const isEditing = editingId === dep.id;
               const isRollingBack = rollingBackId === dep.id;
-              const isSaving = savingId === dep.id;
+              const pinned = dep.override;
               return (
                 <tr key={dep.id} data-dep-row={dep.id}>
                   <td style={tdStyle}>
-                    <div>{dt(DEP_LABEL_KEY[dep.id])}</div>
-                    {dep.override && (
-                      <div className="muted small">
-                        {dt('deps.override.pinnedMeta', { by: dep.override.pinnedBy, at: dep.override.pinnedAt })}
-                        {dep.override.reason ? ` · ${dep.override.reason}` : ''}
+                    <div>{depLabel(dep.id)}</div>
+                    {pinned && (
+                      <div className="muted small" data-dep-pinned>
+                        <When iso={pinned.pinnedAt} words={(when) => dt('deps.override.pinnedMeta', { by: pinned.pinnedBy, when })} />
+                        {pinned.reason ? ` · ${pinned.reason}` : ''}
                       </div>
                     )}
-                    {isEditing && (
-                      <form style={formBoxStyle} data-dep-override-form={dep.id} onSubmit={(ev) => void onSubmitOverride(ev, dep.id)}>
-                        <div className="callout warning" role="note" data-dep-override-warning>
-                          <AlertTriangle />
-                          <span>{dt('deps.override.warning')}</span>
-                        </div>
-                        <div style={formGridStyle}>
-                          <label style={fieldLabelStyle}>
-                            <span>{dt('deps.override.version')}</span>
-                            <input
-                              className="input mono"
-                              name="version"
-                              value={form.version}
-                              onChange={(ev) => setForm((prev) => ({ ...prev, version: ev.target.value }))}
-                              required={dep.id !== 'subscription-gates'}
-                            />
-                          </label>
-
-                          {dep.id === 'claude-agent-sdk' && !form.resolveFromRegistry && (
-                            <>
-                              <label style={fieldLabelStyle}>
-                                <span>{dt('deps.override.integrity')}</span>
-                                <input
-                                  className="input mono"
-                                  name="integrity"
-                                  value={form.integrity}
-                                  onChange={(ev) => setForm((prev) => ({ ...prev, integrity: ev.target.value }))}
-                                  required
-                                />
-                              </label>
-                              <label style={fieldLabelStyle}>
-                                <span>{dt('deps.override.entrySha256')}</span>
-                                <input
-                                  className="input mono"
-                                  name="entrySha256"
-                                  value={form.entrySha256}
-                                  onChange={(ev) => setForm((prev) => ({ ...prev, entrySha256: ev.target.value }))}
-                                  required
-                                />
-                              </label>
-                            </>
-                          )}
-
-                          {dep.id === 'subscription-gates' && (
-                            <label style={fieldLabelStyle}>
-                              <span>{dt('deps.override.minVersion')}</span>
-                              <input
-                                className="input mono"
-                                name="minVersion"
-                                value={form.minVersion}
-                                onChange={(ev) => setForm((prev) => ({ ...prev, minVersion: ev.target.value }))}
-                                required
-                              />
-                            </label>
-                          )}
-
-                          {dep.id !== 'claude-agent-sdk' && dep.id !== 'subscription-gates' && (
-                            <label style={fieldLabelStyle}>
-                              <span>{dt('deps.override.sha256')}</span>
-                              <input
-                                className="input mono"
-                                name="sha256"
-                                value={form.sha256}
-                                onChange={(ev) => setForm((prev) => ({ ...prev, sha256: ev.target.value }))}
-                              />
-                            </label>
-                          )}
-
-                          <label style={fieldLabelStyle}>
-                            <span>{dt('deps.override.reason')}</span>
-                            <input
-                              className="input"
-                              name="reason"
-                              value={form.reason}
-                              onChange={(ev) => setForm((prev) => ({ ...prev, reason: ev.target.value }))}
-                            />
-                          </label>
-                        </div>
-
-                        {dep.id === 'claude-agent-sdk' && !status?.offline && (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                            <label style={checkLabelStyle}>
-                              <input
-                                type="checkbox"
-                                checked={form.resolveFromRegistry}
-                                onChange={(ev) =>
-                                  setForm((prev) => ({
-                                    ...prev,
-                                    resolveFromRegistry: ev.target.checked,
-                                    confirmUnverifiedPin: ev.target.checked ? prev.confirmUnverifiedPin : false,
-                                  }))
-                                }
-                              />
-                              <span>{dt('deps.override.resolveFromRegistry')}</span>
-                            </label>
-                            {form.resolveFromRegistry && (
-                              <label style={checkLabelStyle}>
-                                <input
-                                  type="checkbox"
-                                  checked={form.confirmUnverifiedPin}
-                                  onChange={(ev) => setForm((prev) => ({ ...prev, confirmUnverifiedPin: ev.target.checked }))}
-                                />
-                                <span>{dt('deps.override.confirmUnverified')}</span>
-                              </label>
-                            )}
-                          </div>
-                        )}
-
-                        <div style={actionsRowStyle}>
-                          <button type="submit" className="sm" disabled={isSaving} data-dep-override-save={dep.id}>
-                            {isSaving ? dt('deps.override.saving') : dt('deps.override.save')}
-                          </button>
-                          <button type="button" className="ghost sm" onClick={() => setEditingId(null)}>
-                            {dt('deps.override.cancel')}
-                          </button>
-                        </div>
-                      </form>
-                    )}
-                  </td>
-                  <td style={tdStyle} className="mono">
-                    {dep.compiledVersion}
-                  </td>
-                  <td style={tdStyle} className="mono">
-                    {dep.manifestVersion ?? '–'}
-                  </td>
-                  <td style={tdStyle} className="mono">
-                    {dep.overrideVersion ?? '–'}
                   </td>
                   <td style={tdStyle}>
-                    <span className="mono">{dep.effectiveVersion}</span>{' '}
-                    <span className="muted small">({dt(SOURCE_LABEL_KEY[dep.source])})</span>
+                    <span className="mono">{dep.effectiveVersion}</span> <span className="muted small">({sourceLabel(dep.source)})</span>
+                    {/* Where else a version comes from, when it is another one. */}
+                    <OtherVersions dep={dep} />
                   </td>
                   <td style={tdStyle}>
-                    <span className="tag" style={statusBadgeStyle(dep.status)} data-dep-status={dep.status}>
-                      {dt(STATUS_LABEL_KEY[dep.status])}
+                    <span data-dep-status={dep.status}>
+                      <StatusBadge status={depStatus(dep.status)}>{statusLabel(dep.status)}</StatusBadge>
                     </span>
                   </td>
                   <td style={tdStyle}>
-                    <div style={actionsRowStyle}>
+                    <div style={{ ...actionsRowStyle, whiteSpace: 'nowrap' }}>
                       <button
                         type="button"
                         className="ghost sm"
                         disabled={!canMutate}
                         data-dep-override-btn={dep.id}
-                        onClick={() => openOverrideForm(dep)}
+                        onClick={() => {
+                          setError(null);
+                          setEditing(dep);
+                        }}
                       >
                         <SlidersHorizontal /> {dt('deps.override.button')}
                       </button>
-                      {dep.override && (
+                      {pinned && (
                         <button
                           type="button"
                           className="ghost sm"
@@ -637,30 +695,16 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
         </table>
       </section>
 
-      {/* 3. Offline / Network-Failure Fallback Policy */}
-      {status && (
-        <section style={cardStyle} data-deps-fallback-section>
-          <h4 className="settings-group" style={{ margin: 0 }}>
-            {dt('deps.fallback.title')}
-          </h4>
-          <dl className="perf-facts">
-            <dt>{dt('deps.fallback.policy')}</dt>
-            <dd data-deps-fallback-enabled>{status.fallback.enabled ? dt('deps.fallback.enabled') : dt('deps.fallback.disabled')}</dd>
-            <dt>{dt('deps.fallback.preferred')}</dt>
-            <dd className="mono">{status.fallback.preferred || dt('deps.fallback.auto')}</dd>
-            <dt>{dt('deps.fallback.recommended')}</dt>
-            <dd className="mono" data-deps-fallback-recommended>
-              {status.fallback.recommended ?? dt('deps.fallback.none')}
-            </dd>
-            <dt>{dt('deps.fallback.candidates')}</dt>
-            <dd className="mono">
-              {status.fallback.candidates.length > 0 ? status.fallback.candidates.join(', ') : dt('deps.fallback.none')}
-            </dd>
-          </dl>
-        </section>
+      {editing && canMutate && (
+        <OverrideDialog
+          dep={editing}
+          offline={Boolean(status?.offline)}
+          onCancel={() => setEditing(null)}
+          onSaved={(st) => void onSaved(st)}
+        />
       )}
 
-      {/* 4. Dependency Doctor Matrix (Hub Providers & Machines) */}
+      {/* 3. Dependency Doctor Matrix (Hub Providers & Machines) */}
       {doctor && (
         <section style={cardStyle} data-deps-doctor-section>
           <h4 className="settings-group" style={{ margin: 0 }}>
@@ -673,16 +717,24 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
           {doctor.hubProviders.length > 0 && (
             <div style={actionsRowStyle} data-deps-doctor-providers>
               <span className="muted small">{dt('deps.doctor.hubProviders')}:</span>
-              {doctor.hubProviders.map((p) => (
-                <span
-                  key={p.id}
-                  className="tag mono"
-                  style={{ borderColor: p.available ? 'var(--done)' : 'var(--line-2)', color: p.available ? 'var(--fg)' : 'var(--fg-dim)' }}
-                >
-                  {p.id}
-                  {p.isolation ? ` (${p.isolation})` : ''}
-                </span>
-              ))}
+              {doctor.hubProviders.map((p) => {
+                const isolation = p.isolation ? word('deps.doctor.isolation', p.isolation, 'deps.doctor.isolation.other') : undefined;
+                const label = isolation
+                  ? dt('deps.doctor.provider.withIsolation', { name: providerLabel(p, providerNames), isolation })
+                  : undefined;
+                return (
+                  <span key={p.id} data-doctor-provider={p.id}>
+                    <StatusBadge
+                      status={providerStatus(p)}
+                      title={
+                        p.available ? dt('deps.doctor.provider.available') : codeWords(p.reason ?? '', 'deps.doctor.provider.unavailable')
+                      }
+                    >
+                      {label ?? providerLabel(p, providerNames)}
+                    </StatusBadge>
+                  </span>
+                );
+              })}
             </div>
           )}
 
@@ -713,29 +765,37 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
                 {doctor.machines.map((m) => (
                   <tr key={m.id} data-doctor-machine={m.id}>
                     <td style={tdStyle}>{m.label}</td>
-                    <td style={tdStyle} className="mono">
-                      {m.status}
+                    <td style={tdStyle} data-doctor-connection={m.status}>
+                      <StatusBadge status={machineStatus(m.status)}>{connectionLabel(m.status)}</StatusBadge>
                     </td>
                     <td style={tdStyle} className="mono">
                       {m.platform ?? '–'}
                     </td>
-                    <td style={tdStyle}>
-                      <span
-                        className="tag"
-                        style={{
-                          borderColor:
-                            m.sdk.state === 'ready' ? 'var(--done)' : m.sdk.state === 'failed' ? 'var(--error)' : 'var(--line-2)',
-                          color: m.sdk.state === 'ready' ? 'var(--done)' : m.sdk.state === 'failed' ? 'var(--error)' : 'var(--fg-dim)',
-                        }}
-                      >
-                        {dt(SDK_STATE_KEY[m.sdk.state])}
+                    <td style={tdStyle} data-doctor-sdk={m.sdk.state}>
+                      <StatusBadge status={SDK_STATUS[m.sdk.state] ?? 'unavailable'}>
+                        {word('deps.doctor.sdk', m.sdk.state, 'deps.doctor.sdk.unknown')}
                         {m.sdk.version ? ` ${m.sdk.version}` : ''}
-                      </span>
-                      {m.sdk.errorCode && <span className="muted small mono"> ({m.sdk.errorCode})</span>}
+                      </StatusBadge>
+                      {m.sdk.errorCode && (
+                        <div className="muted small" data-doctor-sdk-error title={dt('deps.doctor.errorCode', { code: m.sdk.errorCode })}>
+                          {codeWords(m.sdk.errorCode, 'deps.doctor.sdk.errorOther')}
+                        </div>
+                      )}
+                      {m.sdk.checkedAt && (
+                        <div className="muted small">
+                          <When iso={m.sdk.checkedAt} words={(when) => dt('deps.doctor.checkedAt', { when })} />
+                        </div>
+                      )}
                     </td>
-                    <td style={tdStyle} className="mono small">
+                    <td style={tdStyle} className="small" data-doctor-clis>
                       {m.clis.length > 0
-                        ? m.clis.map((c) => `${c.kind}${c.version ? `@${c.version}` : c.available ? '' : ' (missing)'}`).join(', ')
+                        ? m.clis
+                            .map((c) => {
+                              const name = agentKind(c.kind)?.title ?? c.kind;
+                              if (c.version) return dt('deps.doctor.cliVersion', { name, version: c.version });
+                              return c.available ? name : dt('deps.doctor.cliMissing', { name });
+                            })
+                            .join(', ')
                         : '–'}
                     </td>
                   </tr>
@@ -748,3 +808,10 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
     </div>
   );
 }
+
+// What the panel shows on the Dependencies page, for the settings' search.
+registerPageItems('deps', [
+  { label: 'deps.channel.title', keywords: ['manifest', 'mirror'] },
+  { label: 'deps.table.title', keywords: ['pin', 'rollback', 'override'] },
+  { label: 'deps.doctor.title', keywords: ['doctor'] },
+]);

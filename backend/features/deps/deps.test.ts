@@ -20,7 +20,7 @@ import { checkGuarded, localSpec, memoryAudit, running, testMachines, type TestH
 import { machineOf, rig } from '#machine/testing.ts';
 import { aiFeature } from '#features/ai/hub.ts';
 import type { CatalogModel } from '#features/ai/models/catalog.ts';
-import type { SubscriptionRunner, SubscriptionStatus } from '#features/ai/providers/subscription.ts';
+import type { SubscriptionRunner } from '#features/ai/providers/subscription.ts';
 import { AI_PURPOSES } from '#features/ai/settings.ts';
 import { MemoryAiStore } from '#features/ai/store.ts';
 import { CLAUDE_SDK, sdkDir, type NpmTarball } from '#features/chat/claudesdk.ts';
@@ -29,7 +29,6 @@ import { fakeRegistry, fakeSdk } from '#features/chat/machine/sdktesting.ts';
 import { SdkProvision } from '#features/chat/sdkprovision.ts';
 import { providersFeature } from '#features/providers/hub.ts';
 import { MemoryModelCache } from '#features/providers/modelcache.ts';
-import { resolveFallback, type FallbackProviderCandidate } from './fallback.ts';
 import { manifestUrlRefusal } from './fetch.ts';
 import { depsFeature, type DepsOptions } from './hub.ts';
 import { DepsKey } from './settings.ts';
@@ -110,7 +109,6 @@ function makeDepsHub(
         store: new MemoryAiStore(),
         registry: providers.registry,
         subscriptions: o.withAi.subscriptions,
-        fallbackPolicy: () => deps.fallbackPolicy(),
         llamaBin: o.withAi.llamaBin,
         llamaArgs: o.withAi.llamaArgs,
         modelsDir: o.withAi.modelsDir,
@@ -202,14 +200,13 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       autoCheck: boolean;
       manifestSeq: number;
       effective: { 'claude-agent-sdk': { version: string; source: string } };
-      fallback: { enabled: boolean };
     };
     expect(st.channel).toBe('pinned');
     expect(st.autoCheck).toBe(false);
     expect(st.manifestSeq).toBe(0);
     expect(st.effective['claude-agent-sdk'].version).toBe(CLAUDE_SDK.version);
     expect(st.effective['claude-agent-sdk'].source).toBe('compiled');
-    expect(st.fallback.enabled).toBe(true);
+    expect(st).not.toHaveProperty('fallback');
 
     // POST /check refused on pinned channel without explicit URL
     const checkRes = await req('/api/p/deps/check', { method: 'POST' });
@@ -534,6 +531,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     expect(doc.machines[0]?.sdk.state).toBe('ready');
     expect(doc.machines[0]?.clis[0]).toEqual({ kind: 'claude', available: true, version: '2.1.5' });
     expect(doc.hubProviders.some((p) => p.id === 'sub_agy' && p.isolation === 'opt_in')).toBe(true);
+    expect(doc).not.toHaveProperty('fallback');
   });
 
   test('offline mode refuses /check and resolveFromRegistry', async () => {
@@ -559,139 +557,29 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     expect(((await r2.json()) as { error: string }).error).toBe('offline');
   });
 
-  test('resolveFallback picks preferred provider, else deterministic priority, and respects allowFallback=false', () => {
-    const providers: FallbackProviderCandidate[] = [
-      { id: 'sub_agy', kind: 'subscription', available: true, verified: true, isolation: 'opt_in' },
-      { id: 'local', kind: 'local', available: true, verified: true, model: 'qwen2.5-1.5b-instruct' },
-      { id: 'sub_grok', kind: 'subscription', available: true, verified: true, isolation: 'ephemeral_home' },
-      { id: 'sub_kimi', kind: 'subscription', available: true, verified: true, isolation: 'ephemeral_home' },
-      { id: 'sub_claude', kind: 'subscription', available: false, verified: true, isolation: 'strict' },
-    ];
-
-    // Default priority excludes claude and picks sub_kimi over sub_grok > local > sub_agy
-    const r1 = resolveFallback({
-      reason: 'sdk_unavailable',
-      availableProviders: providers,
-      allowFallback: true,
-      exclude: ['claude'],
-    });
-    expect(r1.fallbackAvailable).toBe(true);
-    expect(r1.recommended?.id).toBe('sub_kimi');
-    expect(r1.outcome).toBe('priority_selected');
-    expect(r1.candidates.map((c) => c.id)).toEqual(['sub_kimi', 'sub_grok', 'local', 'sub_agy']);
-
-    // Preferred provider overrides default priority when available & verified
-    const r2 = resolveFallback({
-      reason: 'sdk_unavailable',
-      preferred: 'local',
-      availableProviders: providers,
-      allowFallback: true,
-      exclude: ['claude'],
-    });
-    expect(r2.recommended?.id).toBe('local');
-    expect(r2.outcome).toBe('preferred_selected');
-
-    // allowFallback=false still recommends best candidate with outcome=fallback_disabled
-    const r3 = resolveFallback({
-      reason: 'sdk_missing',
-      availableProviders: providers,
-      allowFallback: false,
-      exclude: ['claude'],
-    });
-    expect(r3.fallbackAvailable).toBe(true);
-    expect(r3.autoFallbackEnabled).toBe(false);
-    expect(r3.recommended?.id).toBe('sub_kimi');
-    expect(r3.outcome).toBe('fallback_disabled');
-
-    // Unverified opt-in agy is never selected
-    const r4 = resolveFallback({
-      reason: 'sdk_missing',
-      availableProviders: [{ id: 'sub_agy', kind: 'subscription', available: true, verified: false, isolation: 'opt_in' }],
-      allowFallback: true,
-      exclude: ['claude'],
-    });
-    expect(r4.fallbackAvailable).toBe(false);
-    expect(r4.recommended).toBeNull();
-    expect(r4.outcome).toBe('no_candidate');
-  });
-
-  test('ai/hub.ts automatically falls back to ACP when claude fails with sdk_missing / sdk_unavailable, and respects deps.fallbackToAcp=false', async () => {
+  test("with the AI assistant beside it, an SDK failure stays the chosen agent's failure and is not run elsewhere", async () => {
     const runs: string[] = [];
-    let claudeProbedAvailable = false;
-
     const stubSubs: SubscriptionRunner = {
-      verified: (k) => k === 'claude' || k === 'kimi' || k === 'grok',
-      isolation: (k) => (k === 'claude' ? 'strict' : 'ephemeral_home'),
-      async probe(): Promise<SubscriptionStatus[]> {
-        return [
-          {
-            kind: 'claude',
-            supportedPlatform: true,
-            isolation: 'strict',
-            verified: true,
-            available: claudeProbedAvailable,
-            ...(claudeProbedAvailable ? {} : { reason: 'sdk_missing' }),
-          },
-          { kind: 'codex', supportedPlatform: true, isolation: 'strict', verified: true, available: false, reason: 'cli_missing' },
-          { kind: 'kimi', supportedPlatform: true, isolation: 'ephemeral_home', verified: true, available: true },
-          { kind: 'grok', supportedPlatform: true, isolation: 'ephemeral_home', verified: true, available: true },
-          { kind: 'agy', supportedPlatform: true, isolation: 'opt_in', verified: false, available: false, reason: 'opt_in_required' },
-        ];
-      },
+      verified: (k) => k === 'claude' || k === 'kimi',
+      probe: async () => [
+        { kind: 'claude', supportedPlatform: true, isolation: 'strict', verified: true, available: true },
+        { kind: 'kimi', supportedPlatform: true, isolation: 'ephemeral_home', verified: true, available: true },
+      ],
       async run(r) {
         runs.push(r.kind);
-        if (r.kind === 'claude') {
-          throw new Fail(claudeProbedAvailable ? 'sdk_unavailable' : 'sdk_missing', 503, 'offline SDK failure');
-        }
-        return { text: `answer from ${r.kind}`, model: `${r.kind}-default` };
+        if (r.kind === 'claude') throw new Fail('sdk_missing', 503, 'claude SDK provisioning failed');
+        return { text: `answer from ${r.kind}`, model: r.kind };
       },
-      async close() {},
+      close: async () => {},
     };
-
-    const { req, settingsStore } = makeDepsHub({
-      withAi: { subscriptions: stubSubs },
-      settings: {
-        'purpose.ai.explain': 'claude/',
-        [DepsKey.FallbackToAcp]: true,
-      },
-    });
-
-    // 1. Offline probe failure (sdk_missing): auto-falls back to sub_kimi (priority over grok)
-    const run1 = await req('/api/p/ai/run', {
+    const { req } = makeDepsHub({ withAi: { subscriptions: stubSubs }, settings: { 'purpose.ai.explain': 'claude/' } });
+    const res = await req('/api/p/ai/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ task: 'explain', text: 'const x = 1;' }),
     });
-    expect(run1.status).toBe(200);
-    expect(((await run1.json()) as { text: string }).text).toBe('answer from kimi');
-    expect(runs).toEqual(['claude', 'kimi']);
-
-    // 2. Runtime network failure (sdk_unavailable) with preferred fallbackProvider='sub_grok'
-    runs.length = 0;
-    claudeProbedAvailable = true;
-    settingsStore.set(DepsKey.FallbackProvider, '', 'sub_grok');
-    const run2 = await req('/api/p/ai/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ task: 'explain', text: 'const y = 2;' }),
-    });
-    expect(run2.status).toBe(200);
-    expect(((await run2.json()) as { text: string }).text).toBe('answer from grok');
-    expect(runs).toEqual(['claude', 'grok']);
-
-    // 3. When deps.fallbackToAcp=false, no auto-fallback; returns 503 with structured recommendation in detail
-    runs.length = 0;
-    settingsStore.set(DepsKey.FallbackToAcp, '', false);
-    const run3 = await req('/api/p/ai/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ task: 'explain', text: 'const z = 3;' }),
-    });
-    expect(run3.status).toBe(503);
-    const err3 = (await run3.json()) as { error: string; detail?: string };
-    expect(err3.error).toBe('sdk_unavailable');
-    expect(err3.detail).toContain('fallback=sub_grok');
-    expect(err3.detail).toContain('outcome=fallback_disabled');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'sdk_missing', provider: { id: 'claude' } });
     expect(runs).toEqual(['claude']);
   });
 

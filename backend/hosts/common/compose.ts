@@ -109,7 +109,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   // features that serve or use its entries set up after it).
   const providers = providersFeature({ purposes: [...CHAT_PURPOSES, ...AI_PURPOSES] });
   let chat!: ReturnType<typeof chatFeature>;
-  // Managed external dependency channels, manual pin overrides, offline ACP fallback & doctor.
+  // Managed external dependency channels, manual pin overrides & doctor.
   const deps = depsFeature({
     offline: o.chatSdk?.offline ?? o.ai?.offline ?? (o.codeServer as { offline?: boolean } | undefined)?.offline,
     npmRegistry: o.chatSdk?.registry,
@@ -152,7 +152,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     agentsFeature(),
     chat,
     historyFeature(),
-    aiFeature({ ...o.ai, registry: providers.registry, fallbackPolicy: () => deps.fallbackPolicy() }),
+    aiFeature({ ...o.ai, registry: providers.registry }),
     whiteboardFeature(),
     databasesFeature(),
     collab,

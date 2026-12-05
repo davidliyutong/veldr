@@ -1,6 +1,5 @@
 // Managed external dependency update channels, manual version overrides with
-// atomic rollback, offline ACP fallback policy, and Dependency Doctor
-// (/api/p/deps/*).
+// atomic rollback, and Dependency Doctor (/api/p/deps/*).
 //
 // Security & Air-Gap invariants:
 //   - Zero TOFU: signed manifests are verified against compiled-in Ed25519
@@ -35,7 +34,6 @@ import { Fail } from '#kernel/fail.ts';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
 import { jsonBody, readBody } from '#kernel/http/app.ts';
 import type { Registry } from '#features/providers/registry.ts';
-import { isApiEntry } from '#features/providers/types.ts';
 import { CLAUDE_SDK, type NpmTarball } from '#features/chat/claudesdk.ts';
 import { DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION, PINNED as CODE_SERVER_PINNED } from '#features/vscode/artifacts.ts';
 import {
@@ -49,18 +47,12 @@ import {
   type HubProviderDoctorItem,
   type PinSource,
 } from './doctor.ts';
-import { resolveFallback, type FallbackProviderCandidate, type FallbackResolution } from './fallback.ts';
 import { defaultChannelManifestUrl, fetchSignedManifestPair, resolveClaudeSdkFromRegistry, type FetchLike } from './fetch.ts';
 import { OverridesStore, isManagedDepId, type DepOverrideRecord, type RollbackResult, type SetOverrideInput } from './overrides.ts';
 import { DEPS_CHANNELS, DepsKey, settings, type DepsChannel } from './settings.ts';
 
 /** Daily opt-in manifest auto-check cadence (24 hours). */
 export const DEFAULT_AUTO_CHECK_MS = 24 * 60 * 60 * 1000;
-
-export interface FallbackPolicy {
-  readonly allowFallback: boolean;
-  readonly preferred: string;
-}
 
 export interface EffectiveCodeServerPin {
   readonly version: string;
@@ -118,14 +110,6 @@ export interface DepsStatusResponse {
       readonly source: PinSource;
     };
   };
-  readonly fallback: {
-    readonly enabled: boolean;
-    readonly preferred: string;
-    readonly available: boolean;
-    readonly recommended: string | null;
-    readonly candidates: readonly string[];
-    readonly outcome: string;
-  };
 }
 
 export interface DepsDiffEntry {
@@ -155,16 +139,12 @@ export interface DepsOptions {
   readonly offline?: boolean;
   /** Custom npm registry URL (--npm-registry) for confirmed manual SDK resolution. */
   readonly npmRegistry?: string;
-  /** AI provider registry accessor (read-only status & fallback discovery). */
+  /** AI provider registry accessor (read-only provider status for Dependency Doctor). */
   readonly registry?: () => Registry;
   /** Read-only cached machine SDK status (from chatFeature / SdkProvision). */
   readonly machineSdkStatus?: (machineId: string) => CachedMachineSdkStatus;
   /** Optional read-only cached machine CLI status (must NEVER spawn CLIs or read Keychain). */
   readonly machineCliStatus?: (machineId: string) => readonly CachedMachineCliStatus[];
-  /** Optional read-only cached hub subscription provider states (must NEVER spawn agy or read Keychain). */
-  readonly cachedSubscriptions?: () => readonly FallbackProviderCandidate[];
-  /** Optional read-only local text engine availability. */
-  readonly localTextStatus?: () => { readonly available: boolean; readonly model?: string; readonly reason?: string };
   /** Override compiled Ed25519 signing public keys (tests). */
   readonly pubkeys?: readonly ManifestPublicKey[];
   /** Override fetch for outbound manifest & npm registry calls (tests). */
@@ -188,14 +168,6 @@ export interface DepsFeature extends FeatureDef {
   effectiveAiRuntime(): EffectiveAiRuntimePin;
   /** Effective model catalog version pin (override -> verified manifest -> compiled defaults). */
   effectiveModelCatalog(): EffectiveModelCatalogPin;
-  /** Current offline/network-failure ACP fallback settings policy. */
-  fallbackPolicy(): FallbackPolicy;
-  /** Resolves the deterministic fallback recommendation given candidate providers. */
-  resolveFallbackFor(input: {
-    readonly reason: string;
-    readonly availableProviders?: readonly FallbackProviderCandidate[];
-    readonly exclude?: readonly string[];
-  }): FallbackResolution;
   /** Current summary status (same payload as GET /api/p/deps/status). */
   status(): DepsStatusResponse;
   /** Full read-only Dependency Doctor report (same payload as GET /api/p/deps/doctor). */
@@ -289,23 +261,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     } catch {
       return false;
     }
-  }
-
-  function fallbackPolicy(): FallbackPolicy {
-    if (!ctxRef) return { allowFallback: true, preferred: '' };
-    let allowFallback = true;
-    let preferred = '';
-    try {
-      allowFallback = ctxRef.settings.bool(DepsKey.FallbackToAcp as never);
-    } catch {
-      allowFallback = true;
-    }
-    try {
-      preferred = ctxRef.settings.string(DepsKey.FallbackProvider as never).trim();
-    } catch {
-      preferred = '';
-    }
-    return { allowFallback, preferred };
   }
 
   function activeManifest(): DepsManifestV1 | undefined {
@@ -439,75 +394,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     return { version: compiled.version, sha256: compiled.sha256, source: 'compiled' };
   }
 
-  /** Collects read-only fallback candidates without spawning any subprocesses or reading Keychain. */
-  function readOnlyFallbackCandidates(): FallbackProviderCandidate[] {
-    const out: FallbackProviderCandidate[] = [];
-    const seen = new Set<string>();
-
-    if (o.cachedSubscriptions) {
-      for (const s of o.cachedSubscriptions()) {
-        seen.add(s.id);
-        out.push(s);
-      }
-    }
-
-    let reg: Registry | undefined;
-    try {
-      reg = o.registry?.();
-    } catch {
-      reg = undefined;
-    }
-
-    if (reg) {
-      for (const e of reg.entries()) {
-        const st = reg.status(e);
-        if (e.type === 'agent') {
-          const id = `sub_${e.kind}`;
-          if (seen.has(id)) continue;
-          const caps = reg.caps(e);
-          const isolation = reg.isolation(e);
-          const verified = caps.includes('text');
-          seen.add(id);
-          out.push({
-            id,
-            kind: 'subscription',
-            available: e.enabled && st.available && verified,
-            verified,
-            ...(isolation ? { isolation } : {}),
-            ...(!st.available && st.reason ? { unavailableReason: st.reason } : {}),
-          });
-        } else if (isApiEntry(e)) {
-          if (seen.has(e.id)) continue;
-          seen.add(e.id);
-          const model = e.visibleModels[0] ?? e.manualModels[0];
-          out.push({
-            id: e.id,
-            kind: 'api',
-            available: e.enabled && st.available,
-            verified: true,
-            ...(model ? { model } : {}),
-            ...(!st.available && st.reason ? { unavailableReason: st.reason } : {}),
-          });
-        } else if (e.type === 'local') {
-          if (seen.has('local')) continue;
-          seen.add('local');
-          const localInfo = o.localTextStatus?.();
-          const avail = localInfo ? e.enabled && localInfo.available : e.enabled && st.available;
-          out.push({
-            id: 'local',
-            kind: 'local',
-            available: avail,
-            verified: true,
-            ...(localInfo?.model ? { model: localInfo.model } : {}),
-            ...(!avail && (localInfo?.reason ?? st.reason) ? { unavailableReason: localInfo?.reason ?? st.reason } : {}),
-          });
-        }
-      }
-    }
-
-    return out;
-  }
-
   /** Collects read-only Hub provider status items for Dependency Doctor (zero subprocesses, zero Keychain). */
   function readOnlyHubProviders(): HubProviderDoctorItem[] {
     let reg: Registry | undefined;
@@ -531,21 +417,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     });
   }
 
-  function resolveFallbackFor(input: {
-    readonly reason: string;
-    readonly availableProviders?: readonly FallbackProviderCandidate[];
-    readonly exclude?: readonly string[];
-  }): FallbackResolution {
-    const policy = fallbackPolicy();
-    return resolveFallback({
-      reason: input.reason,
-      preferred: policy.preferred,
-      availableProviders: input.availableProviders ?? readOnlyFallbackCandidates(),
-      allowFallback: policy.allowFallback,
-      exclude: input.exclude ?? ['claude', 'sub_claude'],
-    });
-  }
-
   function buildStatus(): DepsStatusResponse {
     const ch = readChannel();
     const manifestUrl = readManifestUrl();
@@ -556,8 +427,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     const cs = effectiveCodeServer();
     const rt = effectiveAiRuntime();
     const mc = effectiveModelCatalog();
-    const policy = fallbackPolicy();
-    const fb = resolveFallbackFor({ reason: 'sdk_unavailable' });
 
     return {
       channel: ch,
@@ -598,14 +467,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
           source: mc.source,
         },
       },
-      fallback: {
-        enabled: policy.allowFallback,
-        preferred: policy.preferred,
-        available: fb.fallbackAvailable,
-        recommended: fb.recommended?.id ?? null,
-        candidates: fb.candidates.map((c) => c.id),
-        outcome: fb.outcome,
-      },
     };
   }
 
@@ -614,8 +475,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     const manifestUrl = readManifestUrl();
     const cache = store?.readManifestCache() ?? { version: 1 as const, lastSeq: 0 };
     const active = Boolean(activeManifest());
-    const policy = fallbackPolicy();
-    const fb = resolveFallbackFor({ reason: 'sdk_unavailable' });
 
     return buildDependencyDoctor({
       now: now(),
@@ -626,8 +485,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
       manifestCache: cache,
       manifestActive: active,
       overrides: overrides?.all() ?? {},
-      fallback: fb,
-      preferredFallback: policy.preferred,
       hubProviders: readOnlyHubProviders(),
       machines: ctxRef?.machines.states() ?? [],
       machineSdkStatus: o.machineSdkStatus,
@@ -745,7 +602,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
       store = new ArtifactStore({ rootDir: cacheDir, logger: ctx.logger, now });
       overrides = new OverridesStore({ path: overridesFile, logger: ctx.logger, now });
 
-      // GET /api/p/deps/status — summary of channel, verified manifest, active overrides, effective pins, fallback policy.
+      // GET /api/p/deps/status — summary of channel, verified manifest, active overrides, effective pins.
       ctx.api.get('/status', (c) => {
         c.header('Cache-Control', 'no-store');
         return c.json(buildStatus());
@@ -920,8 +777,6 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     effectiveCodeServer,
     effectiveAiRuntime,
     effectiveModelCatalog,
-    fallbackPolicy,
-    resolveFallbackFor,
     status: buildStatus,
     doctor: buildDoctor,
     onChange(fn: () => void): () => void {
