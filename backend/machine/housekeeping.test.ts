@@ -57,16 +57,20 @@ describe('housekeeping', () => {
   });
 });
 
-test("another host's terminal core state goes after 30 days unused; this host's is touched", async () => {
+test("another host's terminal core state goes with its directory, after 180 days unused; this host's is touched", async () => {
   const base = join(h.home, '.tc');
   mkdirSync(base, { recursive: true });
   for (const f of ['termcore-me.db', 'termcore-me.db-wal', 'termcore-old.db', 'termcore-old.db-shm', 'termcore-new.db'])
     writeFileSync(join(base, f), '');
-  for (const f of ['termcore-me.db', 'termcore-old.db', 'termcore-old.db-shm']) age(join(base, f), 40 * DAY);
+  for (const f of ['termcore-me.db', 'termcore-old.db', 'termcore-old.db-shm']) age(join(base, f), 200 * DAY);
+  writeFileSync(join(base, 'termcore-idle.db'), '');
+  age(join(base, 'termcore-idle.db'), 40 * DAY);
   await pruneTermcoreDBs(base, 'me', new Date(), discard);
   expect(existsSync(join(base, 'termcore-old.db'))).toBe(false);
   expect(existsSync(join(base, 'termcore-old.db-shm'))).toBe(false);
   expect(existsSync(join(base, 'termcore-new.db'))).toBe(true);
+  // 40 days: its host's pty-holders may still run.
+  expect(existsSync(join(base, 'termcore-idle.db'))).toBe(true);
   expect(Date.now() - statSync(join(base, 'termcore-me.db')).mtimeMs).toBeLessThan(DAY);
 });
 

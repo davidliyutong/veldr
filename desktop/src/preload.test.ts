@@ -96,17 +96,18 @@ test("integrated title bar is macOS's: reports geometry and boolean full-screen 
   sent.length = 0;
 });
 
-test("Full Disk Access is macOS's: three requests on their own channels, carrying nothing from the page", () => {
+test("Full Disk Access is macOS's: three requests on their own channels, carrying from the page only which core's program to show", () => {
   const privacy = desktopShellFor('darwin').privacy!;
   assert.deepEqual(Object.keys(privacy).sort(), ['openFullDiskAccess', 'relaunch', 'revealTerminalCore']);
   sent.length = 0;
   const anything = privacy as unknown as Record<string, (arg: unknown) => void>;
   anything.openFullDiskAccess('https://example.com');
   anything.revealTerminalCore('/etc/passwd');
+  anything.revealTerminalCore('internal');
   anything.relaunch('--inspect');
   assert.deepEqual(sent, [
     { channel: channels.openFullDiskAccess, value: undefined },
-    { channel: channels.revealTerminalCore, value: undefined },
+    { channel: channels.revealTerminalCore, value: 'internal' },
     { channel: channels.relaunch, value: undefined },
   ]);
   sent.length = 0;

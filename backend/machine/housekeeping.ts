@@ -61,11 +61,13 @@ async function entries(dir: string): Promise<string[]> {
 }
 
 /** Entries of another host's directory kept as long as the directory. */
-const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', 'pty-holder', `${SLUG}-quic`]);
+const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', 'pty-holder', `${SLUG}-quic`, `${SLUG}-quic-hub`]);
 
 /** The node's own terminal core's state (termcore/store.ts): one database
  * per host id beside the hosts' directories; another host's goes once it
- * has not been used for HOST_RETENTION_MS. */
+ * has not been used for HOST_EXE_RETENTION_MS, as that host's directory:
+ * its pty-holders may run on without a node, and a database gone would
+ * leave them nameless (a hidden terminal among them). */
 const TERMCORE_DB = /^termcore-(.+)\.db(-wal|-shm)?$/;
 
 export async function pruneTermcoreDBs(base: string, mine: string, now: Date, logger: Logger): Promise<void> {
@@ -79,7 +81,7 @@ export async function pruneTermcoreDBs(base: string, mine: string, now: Date, lo
     }
     try {
       const st = await fsp.lstat(p);
-      if (!st.isFile() || now.getTime() - st.mtimeMs < HOST_RETENTION_MS) continue;
+      if (!st.isFile() || now.getTime() - st.mtimeMs < HOST_EXE_RETENTION_MS) continue;
       await fsp.rm(p, { force: true });
     } catch (e) {
       logger(`prune ${name}: ${(e as Error).message}`);

@@ -4,6 +4,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
+import { nativeDevDir } from '#shared/lib/nativedev.ts';
 import { nativeDevFile } from '#shared/lib/nativefile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { RtcHelperManager, type RtcSessionOptions, type RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
@@ -27,13 +28,15 @@ import {
  * 1. Injected `rtcBin` option
  * 2. `${ENV_PREFIX}RTC_BIN` environment variable
  * 3. Sibling of the hub executable
- * 4. `dist/native/rtc-<os>-<arch>[.exe]` (native/build.sh) relative to cwd (or its parent)
+ * 4. `dist/native/rtc-<os>-<arch>[.exe]` (native/build.sh) of the repository, in a run from the
+ *    sources only (nativeDevDir): never a directory of the working directory's
  */
 export function resolveRtcBinary(opts: {
   readonly rtcBin?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly execPath?: string;
-  readonly cwd?: string;
+  /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
+  readonly devDir?: string | null;
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
   readonly exists?: (path: string) => boolean;
@@ -55,12 +58,10 @@ export function resolveRtcBinary(opts: {
   }
 
   const dev = nativeDevFile('rtc', platform, opts.arch ?? process.arch);
-  if (!dev) return undefined;
-  const cwd = opts.cwd ?? process.cwd();
-  for (const candidate of [join(cwd, 'dist', 'native', dev), join(cwd, '..', 'dist', 'native', dev)]) {
-    if (exists(candidate)) return candidate;
-  }
-  return undefined;
+  const devDir = opts.devDir === undefined ? nativeDevDir() : opts.devDir;
+  if (!dev || !devDir) return undefined;
+  const candidate = join(devDir, dev);
+  return exists(candidate) ? candidate : undefined;
 }
 
 export interface CloudRtcBridgeDeps {
@@ -73,7 +74,8 @@ export interface CloudRtcBridgeDeps {
   readonly rtcBin?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly execPath?: string;
-  readonly cwd?: string;
+  /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
+  readonly devDir?: string | null;
   readonly platform?: NodeJS.Platform;
   readonly rtcHelper?: CloudRtcHelper;
   readonly isClosed: () => boolean;
@@ -344,7 +346,7 @@ export class CloudRtcBridge {
       rtcBin: this.d.rtcBin,
       env: this.d.env ?? process.env,
       execPath: this.d.execPath ?? process.execPath,
-      cwd: this.d.cwd ?? process.cwd(),
+      devDir: this.d.devDir,
       platform: this.d.platform ?? process.platform,
     });
   }

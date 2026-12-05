@@ -200,7 +200,7 @@ describe('host adapter layer', () => {
       h.haptics.tick();
       h.folderQueue.onOpenFolders(() => {})();
       h.fullDiskAccess.openFullDiskAccess();
-      h.fullDiskAccess.revealTerminalCore();
+      h.fullDiskAccess.revealTerminalCore('internal');
       h.fullDiskAccess.relaunch();
       h.browser.place('v1', null);
       h.browser.goBack('v1');
@@ -299,7 +299,7 @@ describe('host adapter layer', () => {
     h.closeConfirm.answerClose('asking');
     h.haptics.tick();
     h.fullDiskAccess.openFullDiskAccess();
-    h.fullDiskAccess.revealTerminalCore();
+    h.fullDiskAccess.revealTerminalCore('internal');
     h.fullDiskAccess.relaunch();
     expect(h.fileDrop.pathForFile(new File(['x'], 'doc.md'))).toBe('/disk/doc.md');
     expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(true);
@@ -367,7 +367,7 @@ describe('host adapter layer', () => {
 
     expect(h.fileDrop.pathForFile(new File(['a'], 'a.txt'))).toBe('');
     h.fullDiskAccess.openFullDiskAccess();
-    h.fullDiskAccess.revealTerminalCore();
+    h.fullDiskAccess.revealTerminalCore('internal');
     h.fullDiskAccess.relaunch();
     expect(fdaSpy).not.toHaveBeenCalled();
   });

@@ -125,6 +125,26 @@ describe.skipIf(process.platform === 'win32')('pty-holder', () => {
     expect(st.ring_end_seq).toBeGreaterThanOrEqual(seqs[seqs.length - 1]!);
   });
 
+  test('an argument that reads like --detach (a relative cwd) reaches the detached holder; --detach twice is refused', async () => {
+    const dir = posix.join(tmpDir, `cwd-${++seqCounter}`);
+    await mkdir(posix.join(dir, '--detach'), { recursive: true });
+    const sockPath = nextSock('cwd');
+    const out = execFileSync(binPath, ['--detach', '--sock', sockPath, '--cwd', '--detach', '--', '/bin/sh', '-c', 'pwd; sleep 30'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    activeHolders.push({ sockPath, holderPid: (JSON.parse(out) as { holder_pid: number }).holder_pid });
+    const client = await attachPtyHolder(sockPath, { timeoutMs: 2000 });
+    activeHolders[activeHolders.length - 1].client = client;
+    let text = '';
+    client.onData((d) => (text += Buffer.from(d).toString('utf8')));
+    for (const until = Date.now() + 5000; !text.includes('/--detach') && Date.now() < until;) await new Promise((r) => setTimeout(r, 20));
+    expect(text).toContain(`${dir.split('/').pop()}/--detach`);
+    expect(() =>
+      execFileSync(binPath, ['--detach', '--detach', '--sock', nextSock('twice'), '--', '/bin/true'], { stdio: 'pipe' }),
+    ).toThrow();
+  });
+
   test('resizes PTY to 120x40 and stty size reports 40 120', async () => {
     const { client } = await trackSpawn('resize', {
       argv: ['/bin/sh'],

@@ -141,7 +141,8 @@ export interface HubCloudConnectorOptions {
   readonly onStateChange: () => void;
   readonly platform?: NodeJS.Platform;
   readonly execPath?: string;
-  readonly cwd?: string;
+  /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
+  readonly devDir?: string | null;
   readonly env?: NodeJS.ProcessEnv;
   readonly fetch?: CloudFetch;
   readonly createWebSocket?: CloudWebSocketFactory;

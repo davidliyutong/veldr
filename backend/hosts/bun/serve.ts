@@ -13,7 +13,6 @@
 // `wss: {url, spkiPin}` with the WSS endpoint) on stdout after binding
 // `client.sock` and stops when stdin closes. The desktop app's built-in hub
 // runs via `<slug> desktop` (desktop.ts) instead.
-import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { env as brandEnv, HUB_BIN, NAME, SLUG, validInstance } from '#shared/lib/brand.ts';
@@ -263,16 +262,16 @@ export async function serve(argv: string[]): Promise<void> {
   process.exit(0);
 }
 
-/** The QUIC helper this executable carries, installed at <hostDir>/<slug>-quic;
- * undefined in a run from the sources or a build without one (the hub then
- * looks beside its executable and in dist/native). */
+/** The QUIC helper this executable carries, installed at
+ * <hostDir>/<slug>-quic-hub (a name of the hub's own: the node's copy at
+ * <slug>-quic may be another build's) and checked by its SHA-256; undefined
+ * in a run from the sources or a build without one (the hub then looks
+ * beside its executable, and in dist/native from the sources). */
 async function carriedQuicBin(hostDir: string, logger: Logger): Promise<string | undefined> {
   try {
-    await installCarriedQuic(hostDir);
+    return (await installCarriedQuic(resolve(hostDir, `${SLUG}-quic-hub`))) ?? undefined;
   } catch (e) {
     logger(`quic: ${(e as Error).message}`);
     return undefined;
   }
-  const bin = resolve(hostDir, `${SLUG}-quic`);
-  return existsSync(bin) ? bin : undefined;
 }

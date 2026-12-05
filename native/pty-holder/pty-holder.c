@@ -1409,6 +1409,10 @@ typedef struct {
     size_t ring_bytes;
     uint32_t exit_grace_ms;
     bool detach;
+    /* argv's index of the --detach option (0 when absent): the one argument
+     * spawn_disclaimed leaves out, never an option's value that reads the
+     * same. */
+    int detach_arg;
     /* Internal: the detached holder's readiness pipe, when a launcher
      * started it as a process of its own (macOS, spawn_disclaimed). */
     int ready_fd;
@@ -1457,7 +1461,12 @@ static int parse_args(int argc, char **argv, Options *opts) {
             return 1;
         }
         if (strcmp(arg, "--detach") == 0) {
+            if (opts->detach) {
+                fprintf(stderr, "pty-holder: --detach given twice\n");
+                return -1;
+            }
             opts->detach = true;
+            opts->detach_arg = i;
             i++;
             continue;
         }
@@ -1537,6 +1546,10 @@ static int parse_args(int argc, char **argv, Options *opts) {
         return -1;
     }
 
+    if (opts->detach && opts->ready_fd >= 0) {
+        fprintf(stderr, "pty-holder: --ready-fd is internal\n");
+        return -1;
+    }
     if (!opts->sock_path || opts->sock_path[0] == '\0') {
         fprintf(stderr, "pty-holder: --sock is required\n");
         print_usage(stderr);
@@ -1689,12 +1702,13 @@ fail:
 #  define SPAWNED_READY_FD 3
 
 /* Starts this executable again as the detached holder, with argv but
- * --ready-fd instead of --detach, disclaiming responsibility: macOS then
+ * --ready-fd instead of the --detach option at argv[detach_arg],
+ * disclaiming responsibility: macOS then
  * makes the holder its own responsible process, so the privacy grants a
  * terminal's programs get are those of this executable's fixed path (the
  * user grants Full Disk Access to it once), not of whatever started the
  * node. -1 when that cannot be done (an older macOS): the caller forks. */
-static pid_t spawn_disclaimed(int argc, char **argv, int ready_wfd) {
+static pid_t spawn_disclaimed(int argc, char **argv, int detach_arg, int ready_wfd) {
     typedef int (*disclaim_fn)(posix_spawnattr_t *, int);
     disclaim_fn disclaim = (disclaim_fn)dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
     if (!disclaim) return -1;
@@ -1710,10 +1724,8 @@ static pid_t spawn_disclaimed(int argc, char **argv, int ready_wfd) {
     args[n++] = exe;
     args[n++] = "--ready-fd";
     args[n++] = fdarg;
-    bool in_child_argv = false;
     for (int i = 1; i < argc; i++) {
-        if (!in_child_argv && strcmp(argv[i], "--") == 0) in_child_argv = true;
-        if (!in_child_argv && strcmp(argv[i], "--detach") == 0) continue;
+        if (i == detach_arg) continue;
         args[n++] = argv[i];
     }
     args[n] = NULL;
@@ -1769,7 +1781,7 @@ int main(int argc, char **argv) {
         /* Above any fd spawn_disclaimed moves it to. */
         int w = fcntl(ready_pipe[1], F_DUPFD_CLOEXEC, 10);
         if (w >= 0) {
-            pid = spawn_disclaimed(argc, argv, w);
+            pid = spawn_disclaimed(argc, argv, opts.detach_arg, w);
             close(w);
         }
         if (pid > 0) {

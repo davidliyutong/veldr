@@ -5,6 +5,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nativeDevDir } from '#shared/lib/nativedev.ts';
+import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
@@ -432,7 +434,7 @@ describe('resolveRtcBinary', () => {
       resolveRtcBinary({
         env: {},
         execPath: '/opt/app/veldr',
-        cwd: '/work',
+        devDir: '/repo/dist/native',
         platform: 'linux',
         exists: (p) => p === `/opt/app/${binName}`,
       }),
@@ -441,13 +443,23 @@ describe('resolveRtcBinary', () => {
       resolveRtcBinary({
         env: {},
         execPath: '/usr/bin/bun',
-        cwd: '/repo',
+        devDir: '/repo/dist/native',
         platform: 'linux',
         arch: 'arm64',
         exists: (p) => p === '/repo/dist/native/rtc-linux-arm64',
       }),
     ).toBe('/repo/dist/native/rtc-linux-arm64');
-    expect(resolveRtcBinary({ env: {}, execPath: '/usr/bin/bun', cwd: '/repo', platform: 'linux', exists: () => false })).toBeUndefined();
+    expect(
+      resolveRtcBinary({ env: {}, execPath: '/usr/bin/bun', devDir: '/repo/dist/native', platform: 'linux', exists: () => false }),
+    ).toBeUndefined();
+    // A compiled hub (no dist/native of its own) runs nothing it finds
+    // under its working directory: only the repository's, from the sources.
+    const planted = (p: string) => p.endsWith('/dist/native/rtc-linux-amd64');
+    expect(
+      resolveRtcBinary({ env: {}, execPath: '/usr/bin/veldr', devDir: null, platform: 'linux', arch: 'x64', exists: planted }),
+    ).toBeUndefined();
+    expect(nativeDevDir(true)).toBeUndefined();
+    expect(nativeDevDir(false)).toBe(join(REPO_ROOT, 'dist', 'native'));
   });
 });
 

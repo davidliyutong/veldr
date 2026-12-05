@@ -171,8 +171,8 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       openFullDiskAccess() {
         if (isLocal()) shell.privacy?.openFullDiskAccess();
       },
-      revealTerminalCore() {
-        if (isLocal()) shell.privacy?.revealTerminalCore();
+      revealTerminalCore(kind) {
+        if (isLocal()) shell.privacy?.revealTerminalCore(kind);
       },
       relaunch() {
         if (isLocal()) shell.privacy?.relaunch();

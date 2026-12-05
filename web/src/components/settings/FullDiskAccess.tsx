@@ -66,6 +66,8 @@ function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: FullD
   // The program macOS grants the terminals' access to (the hub names its
   // path); before the hub answered, the built-in core's.
   const program = state?.hc ? state.hc.slice(state.hc.lastIndexOf('/') + 1) : 'pty-holder';
+  // A node of an earlier release names herdr-core's path and no kind.
+  const kind = state?.kind ?? (state?.hc ? 'herdr-core' : 'internal');
   const terminalsDenied = state?.terminals === 'denied';
   const filesDenied = state?.files === 'denied';
   const restart = async () => {
@@ -91,7 +93,9 @@ function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: FullD
         {!granted && <div className="setting-desc">{t('fda.howTo', { app: APP_NAME, program })}</div>}
         <div className="setting-control row-gap">
           <button onClick={() => privacy.openFullDiskAccess()}>{t('fda.open')}</button>
-          {state?.terminals !== 'granted' && <button onClick={() => privacy.revealTerminalCore()}>{t('fda.reveal', { program })}</button>}
+          {state?.terminals !== 'granted' && (
+            <button onClick={() => privacy.revealTerminalCore(kind)}>{t('fda.reveal', { program })}</button>
+          )}
         </div>
         {(terminalsDenied || filesDenied) && (
           <div className="fda-after">

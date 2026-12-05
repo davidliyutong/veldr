@@ -37,6 +37,17 @@ const NONCE_RE = /^[A-Za-z0-9_-]{20,128}$/;
 const RELAY_RE = /^[A-Za-z0-9_-]+$/;
 const ENTRY_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 
+/** Which terminal core's program to show: the hub's report of the
+ * machine's (PrivacyState.kind). */
+export type TerminalCoreKind = 'internal' | 'herdr-core';
+
+const coreKindSchema: Schema<TerminalCoreKind> = {
+  description: 'terminal core kind',
+  decode(raw) {
+    return raw === 'internal' || raw === 'herdr-core' ? ok(raw) : fail('invalid terminal core kind');
+  },
+};
+
 const nonceSchema: Schema<string> = {
   description: 'vault proof nonce',
   limits: { minLen: CONTRACT_LIMITS.minNonceLen, maxLen: CONTRACT_LIMITS.maxNonceLen },
@@ -119,7 +130,7 @@ export const AUTH_ENDPOINTS = {
     windows: MAIN_ONLY,
     modes: LOCAL_ONLY,
     platforms: MAC_ONLY,
-    params: voidSchema,
+    params: coreKindSchema,
   },
   'fullDiskAccess.relaunch': {
     name: 'fullDiskAccess.relaunch',

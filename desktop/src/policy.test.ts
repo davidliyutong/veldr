@@ -497,7 +497,7 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   for (const [ch, args] of [
     [channels.foldersWanted, [true]],
     [channels.openFullDiskAccess, []],
-    [channels.revealTerminalCore, []],
+    [channels.revealTerminalCore, ['internal']],
     [channels.relaunch, []],
   ] as const) {
     assert.deepEqual(validateIpcCall(ch, 'send', remote.mainEvent, [...args], remote.policy), { ok: false, code: 'mode_not_allowed' }, ch);

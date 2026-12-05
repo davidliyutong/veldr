@@ -293,7 +293,7 @@ export function desktopShellFor(
     ...(permits('fullDiskAccess.open') && {
       privacy: {
         openFullDiskAccess: () => ipcRenderer.send(HOST_ENDPOINTS['fullDiskAccess.open'].channel),
-        revealTerminalCore: () => ipcRenderer.send(HOST_ENDPOINTS['fullDiskAccess.revealTerminalCore'].channel),
+        revealTerminalCore: (kind) => sendValidated('fullDiskAccess.revealTerminalCore', kind),
         relaunch: () => ipcRenderer.send(HOST_ENDPOINTS['fullDiskAccess.relaunch'].channel),
       },
     }),

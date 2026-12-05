@@ -29,8 +29,8 @@ function isRegularFile(path: string): boolean {
 /** Resolves the node-side QUIC transport helper executable in priority order:
  * 1. Explicit `opts.quicBin`
  * 2. `${ENV_PREFIX}QUIC_BIN` environment variable
- * 3. `<hostDir>/<slug>-quic`, which installCarriedQuic puts there (falling
- *    back to `<hostDir>/quic`)
+ * 3. `<hostDir>/<slug>-quic`, which installCarriedQuic puts there (a run
+ *    from the sources, which carries none, takes it as it is)
  */
 export function resolveNodeQuicBinary(opts: {
   readonly quicBin?: string;
@@ -43,18 +43,22 @@ export function resolveNodeQuicBinary(opts: {
   if (explicit) return exists(explicit) ? explicit : undefined;
   const fromEnv = (opts.env ?? process.env)[brandEnv('QUIC_BIN')]?.trim();
   if (fromEnv) return exists(fromEnv) ? fromEnv : undefined;
-  for (const candidate of [posix.join(opts.hostDir, `${SLUG}-quic`), posix.join(opts.hostDir, 'quic')]) {
-    if (exists(candidate)) return candidate;
-  }
-  return undefined;
+  const installed = posix.join(opts.hostDir, `${SLUG}-quic`);
+  return exists(installed) ? installed : undefined;
 }
 
-/** Puts the QUIC helper this build carries (quic.gz, native/quic) at
- * <hostDir>/<slug>-quic, checked by its SHA-256, unless it is there; a
- * helper that runs keeps the file it started from. */
-export async function installCarriedQuic(hostDir: string, carried?: Carried | null): Promise<void> {
+/** Puts the QUIC helper this build carries (quic.gz, native/quic) at path,
+ * checked by its SHA-256, unless it is there, and hashes the file again:
+ * its path once it is the carried helper; null for a build that carries
+ * none (a run from the sources); an error otherwise. A helper that runs
+ * keeps the file it started from. */
+export async function installCarriedQuic(path: string, carried?: Carried | null): Promise<string | null> {
   const c = carried === undefined ? await carriedFile('quic.gz') : carried;
-  if (c) await new ExecutableFile(posix.join(hostDir, `${SLUG}-quic`)).ensure(c);
+  if (!c) return null;
+  const f = new ExecutableFile(path);
+  await f.ensure(c);
+  if ((await f.digest(true)) !== c.digest) throw new Error(`${path} is not the helper this build carries`);
+  return path;
 }
 
 function clampAcceptTimeout(ms?: number): number {
@@ -115,8 +119,17 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
     return;
   }
 
-  await installCarriedQuic(opts.hostDir).catch((e) => opts.logger(`quic: install: ${(e as Error).message}`));
-  const bin = resolveNodeQuicBinary({ quicBin: opts.quicBin, hostDir: opts.hostDir });
+  // An explicit helper (tests, <ENV_PREFIX>QUIC_BIN) as it is; else the one
+  // this build carries, verified just now, never a file it did not check.
+  let bin: string | undefined;
+  if (opts.quicBin?.trim() || process.env[brandEnv('QUIC_BIN')]?.trim())
+    bin = resolveNodeQuicBinary({ quicBin: opts.quicBin, hostDir: opts.hostDir });
+  else
+    try {
+      bin = (await installCarriedQuic(posix.join(opts.hostDir, `${SLUG}-quic`))) ?? resolveNodeQuicBinary({ hostDir: opts.hostDir });
+    } catch (e) {
+      opts.logger(`quic: install: ${(e as Error).message}`);
+    }
   if (!bin) {
     await writeLine(conn.stream, {
       ok: false,

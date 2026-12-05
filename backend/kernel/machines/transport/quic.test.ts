@@ -121,6 +121,18 @@ describe('resolveQuicHost & formatHostPort', () => {
       }),
     ).toBe('/opt/env/quic');
     expect(resolveHubQuicBinary({ env: {}, execPath: '/opt/hub/bin', platform: 'linux', exists })).toBe(`/opt/hub/${SLUG}-quic`);
+    // dist/native only from the sources: a compiled hub (devDir null) runs
+    // nothing it finds there, nor under its working directory.
+    const dev = (p: string) => p === '/repo/dist/native/quic-linux-amd64';
+    expect(
+      resolveHubQuicBinary({ env: {}, execPath: '/usr/bin/bun', platform: 'linux', arch: 'x64', devDir: '/repo/dist/native', exists: dev }),
+    ).toBe('/repo/dist/native/quic-linux-amd64');
+    expect(
+      resolveHubQuicBinary({ env: {}, execPath: '/usr/bin/veldr', platform: 'linux', arch: 'x64', devDir: null, exists: () => true }),
+    ).toBe(`/usr/bin/${SLUG}-quic`);
+    expect(
+      resolveHubQuicBinary({ env: {}, execPath: '/usr/bin/veldr', platform: 'linux', arch: 'x64', devDir: null, exists: dev }),
+    ).toBeUndefined();
 
     expect(
       resolveNodeQuicBinary({
@@ -137,7 +149,11 @@ describe('resolveQuicHost & formatHostPort', () => {
         exists,
       }),
     ).toBe('/opt/env/quic');
-    expect(resolveNodeQuicBinary({ hostDir: '/host/dir', env: {}, exists })).toBe('/host/dir/quic');
+    // The installed helper, under its name only (no other name is run).
+    expect(resolveNodeQuicBinary({ hostDir: '/host/dir', env: {}, exists })).toBeUndefined();
+    expect(resolveNodeQuicBinary({ hostDir: '/host/dir', env: {}, exists: (p) => p === `/host/dir/${SLUG}-quic` })).toBe(
+      `/host/dir/${SLUG}-quic`,
+    );
   });
 });
 

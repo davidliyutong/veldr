@@ -9,6 +9,7 @@ import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { nativeDevDir } from '#shared/lib/nativedev.ts';
 import { nativeDevFile } from '#shared/lib/nativefile.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
@@ -34,14 +35,16 @@ function isRegularFile(path: string): boolean {
  * 1. Explicit `opts.quicBin`
  * 2. `${ENV_PREFIX}QUIC_BIN` environment variable
  * 3. Sibling of the hub executable
- * 4. `dist/native/quic-<os>-<arch>[.exe]` (native/build.sh) relative to cwd (or its parent)
+ * 4. `dist/native/quic-<os>-<arch>[.exe]` (native/build.sh) of the repository, in a run from the
+ *    sources only (nativeDevDir): never a directory of the working directory's
  */
 export function resolveHubQuicBinary(
   opts: {
     readonly quicBin?: string;
     readonly env?: NodeJS.ProcessEnv;
     readonly execPath?: string;
-    readonly cwd?: string;
+    /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
+    readonly devDir?: string | null;
     readonly platform?: NodeJS.Platform;
     readonly arch?: string;
     readonly exists?: (path: string) => boolean;
@@ -64,12 +67,10 @@ export function resolveHubQuicBinary(
   }
 
   const dev = nativeDevFile('quic', platform, opts.arch ?? process.arch);
-  if (!dev) return undefined;
-  const cwd = opts.cwd ?? process.cwd();
-  for (const candidate of [join(cwd, 'dist', 'native', dev), join(cwd, '..', 'dist', 'native', dev)]) {
-    if (exists(candidate)) return candidate;
-  }
-  return undefined;
+  const devDir = opts.devDir === undefined ? nativeDevDir() : opts.devDir;
+  if (!dev || !devDir) return undefined;
+  const candidate = join(devDir, dev);
+  return exists(candidate) ? candidate : undefined;
 }
 
 /** Formats a host (IPv4, IPv6, or hostname) and UDP port into a Go net.JoinHostPort address. */

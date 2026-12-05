@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import * as hostid from '#shared/host/hostid.ts';
-import type { Dirs } from '#shared/host/hostdirs.ts';
+import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import type { CoreChoice, CoreKind, HCStatus } from '#shared/proto/agentproto/index.ts';
 import { coreKindOf, probe, type Hello } from '#shared/proto/hc/index.ts';
 import type { Carried } from './exefile.ts';
@@ -79,6 +79,7 @@ export class TerminalCore {
       carry: o.carryPtyHolder,
       holderBin: o.ptyHolderBin,
       env: o.env,
+      answering: async () => (await this.hello()) !== null,
     });
   }
 
@@ -164,6 +165,9 @@ export class TerminalCore {
    * own is started first when pty-holders are alive without it, so that
    * they end too. */
   async stop(signal?: AbortSignal): Promise<boolean> {
+    // Acts on what the run directory holds: only the user's own (a command
+    // line's stop has not been through a node's checks).
+    makeRun(this.dirs.run);
     if (!this.internal.running) {
       const now = await this.running(signal);
       if (now === 'herdr-core') {

@@ -122,7 +122,7 @@ export class HubCloudConnector implements HubCloudActions {
       rtcBin: opts.rtcBin,
       env: opts.env,
       execPath: opts.execPath,
-      cwd: opts.cwd,
+      devDir: opts.devDir,
       platform: opts.platform,
       rtcHelper: opts.rtcHelper,
       isClosed: () => this.closed,

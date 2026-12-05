@@ -7,12 +7,12 @@
 // keeps one server per instance and host: a node that hands over to a newer
 // one detaches first, and the newer one waits for the lock.
 import { closeSync, constants, openSync } from 'node:fs';
-import { lstat, readdir, stat } from 'node:fs/promises';
+import { lstat, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { env as brandEnv } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import type { Dirs } from '#shared/host/hostdirs.ts';
+import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { HCCode } from '#shared/proto/agentproto/index.ts';
 import { carriedFile, ExecutableFile, type Carried } from '../exefile.ts';
 import { tryLock, unlock } from '../sys/fs.ts';
@@ -21,6 +21,9 @@ import { InternalCoreServer } from './server.ts';
 export const PTY_HOLDER_BIN = 'pty-holder';
 /** How long a start waits for another server of the instance to let go. */
 const LOCK_WAIT_MS = 15_000;
+/** A machine.exec's pty-holder socket older than this is a leftover (an
+ * exec runs a minute at most). */
+const STALE_EXEC_MS = 10 * 60_000;
 
 export interface InternalCoreOptions {
   dirs: Dirs;
@@ -32,6 +35,8 @@ export interface InternalCoreOptions {
   /** A pty-holder to run instead of the installed one (tests, runs from
    * the sources): <ENV_PREFIX>PTY_HOLDER_BIN. */
   holderBin?: string;
+  /** Whether a terminal core answers on the socket (TerminalCore.hello). */
+  answering?: () => Promise<boolean>;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -66,15 +71,20 @@ export class InternalCore {
   }
 
   /** The pty-holder to run: the explicit one, else the installed one,
-   * brought to the carried build first; null without any. */
+   * brought to the carried build and hashed again (refused when it is not
+   * that build); in a run from the sources, which carries none, the
+   * installed one as it is; null without any. */
   async binary(): Promise<string | null> {
     if (this.explicitBin) {
       const st = await stat(this.explicitBin).catch(() => null);
       return st?.isFile() && (st.mode & 0o100) !== 0 ? this.explicitBin : null;
     }
     const carried = await this.embedded();
-    if (carried) await this.holder.ensure(carried);
-    return (await this.holder.digest()) ? this.holder.path : null;
+    if (!carried) return (await this.holder.digest()) ? this.holder.path : null;
+    await this.holder.ensure(carried);
+    if ((await this.holder.digest(true)) !== carried.digest)
+      throw new Fail(HCCode.BadDigest, 409, `${this.holder.path} is not the pty-holder this build carries`);
+    return this.holder.path;
   }
 
   /** Whether it can start without installing anything the build lacks. */
@@ -104,23 +114,46 @@ export class InternalCore {
    * (idempotent while it runs). */
   async start(): Promise<void> {
     if (this.running) return;
-    const bin = await this.binary();
-    if (!bin) throw new Fail(HCCode.NotInstalled, 400, 'pty-holder is not installed');
+    // The run directory is the user's alone (a node checked it; a command
+    // line's stop may not have), then the lock: the pty-holder is replaced
+    // only by the node that will run it, never under another's terminals.
+    makeRun(this.o.dirs.run);
     await this.lock();
-    const server = new InternalCoreServer({
-      dirs: this.o.dirs,
-      session: this.o.session,
-      ptyHolderBin: bin,
-      socketPath: this.o.socket,
-      logger: this.o.logger,
-    });
     try {
+      const bin = await this.binary();
+      if (!bin) throw new Fail(HCCode.NotInstalled, 400, 'pty-holder is not installed');
+      // A core that started meanwhile (a herdr-core) is adopted, not replaced.
+      if (await this.o.answering?.()) throw new Fail(HCCode.StartFailed, 409, 'another terminal core answers on its socket');
+      await this.pruneExec();
+      const server = new InternalCoreServer({
+        dirs: this.o.dirs,
+        session: this.o.session,
+        ptyHolderBin: bin,
+        socketPath: this.o.socket,
+        logger: this.o.logger,
+      });
       await server.start();
+      this.server = server;
     } catch (e) {
       this.release();
       throw e;
     }
-    this.server = server;
+  }
+
+  /** Removes machine.exec pty-holder sockets older than STALE_EXEC_MS. */
+  private async pruneExec(): Promise<void> {
+    const dir = join(this.o.dirs.run, 'pty-exec');
+    let names: string[];
+    try {
+      names = await readdir(dir);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      const p = join(dir, n);
+      const st = await lstat(p).catch(() => null);
+      if (st?.isSocket() && Date.now() - st.mtimeMs > STALE_EXEC_MS) await rm(p, { force: true });
+    }
   }
 
   /** Restarts the server; the terminals keep running and are adopted again. */

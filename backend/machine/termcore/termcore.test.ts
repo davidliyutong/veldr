@@ -1,12 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { connect } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Conn, HCError, probe, type Hello, type Notification, type Terminal } from '#shared/proto/hc/index.ts';
 import { WINDOW } from '#shared/proto/hc/wire.ts';
@@ -15,6 +16,7 @@ import { TerminalCore } from '../core.ts';
 import { serveHC } from '../coreop.ts';
 import { FakeCore } from '../testdata/fakehc.ts';
 import { EventBus } from './events.ts';
+import { execInHolder } from './holder.ts';
 import { InternalCoreServer } from './server.ts';
 import { VtTracker } from './vt.ts';
 
@@ -573,6 +575,51 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
       'the shell to end',
     );
   }, 40_000);
+
+  test("7. a run directory that is a link or not the user's: no core starts or stops in it", async () => {
+    const dirs = nextDirs('ln');
+    const real = posix.join(tmpRoot, `elsewhere${caseSeq}`);
+    mkdirSync(real, { mode: 0o700 });
+    rmSync(dirs.run, { recursive: true, force: true });
+    symlinkSync(real, dirs.run);
+    const tc = new TerminalCore('test', dirs, { ptyHolderBin: holderBin });
+    cleanupTcs.push(tc);
+    await expect(tc.internal.start()).rejects.toThrow(/is not a directory/);
+    await expect(tc.stop()).rejects.toThrow(/is not a directory/);
+    expect(readdirSync(real)).toEqual([]);
+  });
+
+  extended(
+    '8. machine.exec past its limit: timed out, its program and pty-holder gone, nothing left in pty-exec',
+    async () => {
+      const dirs = nextDirs('ex');
+      const execDir = posix.join(dirs.run, 'pty-exec');
+      const marker = posix.join(dirs.home, 'exec-pid');
+      const t0 = Date.now();
+      const r = await execInHolder(holderBin, ['/bin/sh', '-c', `echo $$ > ${marker}; exec sleep 30`], {
+        cwd: dirs.home,
+        execDir,
+        timeoutSec: 1,
+      });
+      expect(r.timed_out).toBe(true);
+      expect(Date.now() - t0).toBeLessThan(10_000);
+      const pid = Number(readFileSync(marker, 'utf8').trim());
+      await waitFor(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        },
+        5000,
+        'the program to end',
+      );
+      expect(readdirSync(execDir)).toEqual([]);
+    },
+    20_000,
+  );
 
   test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
     const vt = new VtTracker(40, 5);

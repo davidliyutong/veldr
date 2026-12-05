@@ -42,7 +42,7 @@ const mac: DesktopShell = {
   ...base,
   privacy: {
     openFullDiskAccess: () => asked.push('open'),
-    revealTerminalCore: () => asked.push('reveal'),
+    revealTerminalCore: (kind) => asked.push(`reveal ${kind}`),
     relaunch: () => asked.push('relaunch'),
   },
 };
@@ -74,7 +74,7 @@ let privacy: PrivacyState;
 beforeEach(async () => {
   asked.length = 0;
   requests = [];
-  privacy = { files: 'granted', terminals: 'denied', hc: '/Users/u/.veldr-desktop/hc/herdr-core' };
+  privacy = { files: 'granted', terminals: 'denied', hc: '/Users/u/.veldr-desktop/hc/herdr-core', kind: 'herdr-core' };
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     requests.push({ method: init?.method ?? 'GET', url: String(url) });
     if (String(url) === '/api/m/local/privacy') return new Response(JSON.stringify(privacy), { status: 200 });
@@ -167,7 +167,7 @@ describe('Full Disk Access in the settings', () => {
 
   it("names the built-in terminal service's pty-holder when terminals run in it", async () => {
     bridge.shell = mac;
-    privacy = { ...privacy, hc: '/Users/u/.veldr-desktop/hosts/mac-1/pty-holder', kind: 'internal' } as typeof privacy;
+    privacy = { ...privacy, hc: '/Users/u/.veldr-desktop/hosts/mac-1/pty-holder', kind: 'internal' };
     await open({ page: 'terminal' });
     expect(qa('.fda-access code').map((c) => c.textContent)).toEqual(['pty-holder', 'veldr']);
     expect(button('Show pty-holder in Finder')).toBeDefined();
@@ -178,7 +178,7 @@ describe('Full Disk Access in the settings', () => {
     await open({ page: 'terminal' });
     await act(async () => button('Open System Settings…')!.click());
     await act(async () => button('Show herdr-core in Finder')!.click());
-    expect(asked).toEqual(['open', 'reveal']);
+    expect(asked).toEqual(['open', 'reveal herdr-core']);
   });
 
   it('reads the state again when the window comes back, and says what to restart while one lacks it', async () => {

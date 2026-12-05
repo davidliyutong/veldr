@@ -233,7 +233,7 @@ describe('overrides and Switch now', () => {
     stops.push(running(t.hub));
     await waitFor('the display', () => t.mgr().states()[0]?.phase === 'ready');
     const post = async (path: string, body?: string) => {
-      const res = await t.request('POST', `/api/m/m1/gui/${path}`, { origin: 'http://127.0.0.1:7780', body });
+      const res = await t.request('POST', `/api/m/m1/gui/${path}`, { origin: TEST_ORIGIN, body });
       return [res.status, (await res.json()) as Record<string, unknown>] as const;
     };
     const [status, st] = await post('override', '{"noGPU":true,"blockedGPUs":["GPU-aaaaaaaa"]}');
@@ -251,8 +251,8 @@ describe('overrides and Switch now', () => {
     expect(await post('restart')).toEqual([409, expect.objectContaining({ error: 'not_ready' })]);
 
     const viewer = guiHub({ level: 'view', machines: testMachines([sshSpec('m1')]) });
-    const res = await viewer.request('POST', '/api/m/m1/gui/override', { origin: 'http://127.0.0.1:7780', body: '{"paused":true}' });
-    expect(res.status).toBe(403);
+    const res = await viewer.request('POST', '/api/m/m1/gui/override', { origin: TEST_ORIGIN, body: '{"paused":true}' });
+    expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
   });
 });
 

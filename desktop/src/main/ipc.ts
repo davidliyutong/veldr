@@ -106,12 +106,12 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
     {
       platform: state.platform,
       // Looked up at each request: the agent installs it after the app started.
-      get executable() {
-        return terminalCoreExecutable(
+      executable: (kind) =>
+        terminalCoreExecutable(
           userHome(process.env, app.getPath('home'), state.platform),
           typeof state.instance === 'string' ? nodeInstance(state.instance) : '',
-        );
-      },
+          kind,
+        ),
       bundle: app.isPackaged ? bundleOf(process.execPath) : '',
       pid: process.pid,
       dev: state.dev,
@@ -127,7 +127,7 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
     },
   );
   ipc.on('fullDiskAccess.open', () => privacy.openFullDiskAccess());
-  ipc.on('fullDiskAccess.revealTerminalCore', () => privacy.revealTerminalCore());
+  ipc.on('fullDiskAccess.revealTerminalCore', (_ctx, kind) => privacy.revealTerminalCore(kind));
   ipc.on('fullDiskAccess.relaunch', () => privacy.relaunch());
 
   // macOS: a tick of the trackpad for each step of a swipe through the

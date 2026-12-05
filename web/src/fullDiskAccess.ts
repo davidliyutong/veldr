@@ -19,7 +19,9 @@ export type Access = 'granted' | 'denied' | 'unknown';
 export interface PrivacyState {
   files: Access;
   terminals: Access;
+  /** The terminals' program (the terminal core's): its path and kind. */
   hc: string;
+  kind?: 'internal' | 'herdr-core';
 }
 
 /** The settings row's id, which Open Full Disk Access Settings… shows. */
@@ -46,7 +48,12 @@ export async function fetchPrivacy(m: string): Promise<PrivacyState> {
     const res = await fetch(`/api/m/${encodeURIComponent(m)}/privacy`);
     if (res.ok) {
       const body = (await res.json()) as Partial<PrivacyState>;
-      return { files: access(body.files), terminals: access(body.terminals), hc: typeof body.hc === 'string' ? body.hc : '' };
+      return {
+        files: access(body.files),
+        terminals: access(body.terminals),
+        hc: typeof body.hc === 'string' ? body.hc : '',
+        ...(body.kind === 'internal' || body.kind === 'herdr-core' ? { kind: body.kind } : {}),
+      };
     }
   } catch {
     /* unknown */
