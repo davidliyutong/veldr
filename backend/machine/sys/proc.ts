@@ -47,7 +47,7 @@ export function socketPair(): [number, number] {
 }
 
 /** The offsets of struct kinfo_proc (macOS, 64-bit) that parentOf reads. */
-const KINFO = { size: 648, pid: 40, comm: 243, commLen: 17, ppid: 560, pgid: 564 };
+const KINFO = { size: 648, pid: 40, comm: 243, commLen: 17, ppid: 560, pgid: 564, tpgid: 576 };
 
 /** pid's kinfo_proc (sysctl kern.proc.pid), null when the process is gone. */
 function kinfo(pid: number): Buffer | null {
@@ -162,12 +162,11 @@ export function openFiles(pid: number, max: number): string[] | null {
   return out;
 }
 
-/** The environment pid was started with (macOS: sysctl kern.procargs2,
- * the user's own processes only), within max bytes; null when it cannot be
- * read. The buffer holds argc, the executable's path, argv and then the
- * environment, each NUL-terminated. */
-export function environOf(pid: number, max: number): Map<string, string> | null {
-  if (!darwin) throw new Error(`no kern.procargs2 on ${process.platform}`);
+/** What pid was started with (sysctl kern.procargs2, the user's own
+ * processes only), within max bytes: its arguments and its environment;
+ * null when they cannot be read. The buffer holds argc, the executable's
+ * path, argv and then the environment, each NUL-terminated. */
+function procargs(pid: number, max: number): { argv: string[]; env: Map<string, string> } | null {
   // CTL_KERN, KERN_PROCARGS2, pid
   const mib = Buffer.alloc(12);
   mib.writeInt32LE(1, 0);
@@ -194,13 +193,44 @@ export function environOf(pid: number, max: number): Map<string, string> | null 
   // The executable's path, then the NULs that pad it.
   if (next() === null) return null;
   while (i < b.length && b[i] === 0) i++;
-  for (let a = 0; a < argc; a++) if (next() === null) return null;
+  const argv: string[] = [];
+  for (let a = 0; a < argc; a++) {
+    const v = next();
+    if (v === null) return null;
+    argv.push(v);
+  }
   const env = new Map<string, string>();
   for (let s = next(); s !== null && s !== ''; s = next()) {
     const eq = s.indexOf('=');
     if (eq > 0) env.set(s.slice(0, eq), s.slice(eq + 1));
   }
-  return env;
+  return { argv, env };
+}
+
+/** The environment pid was started with (macOS), within max bytes; null
+ * when it cannot be read. */
+export function environOf(pid: number, max: number): Map<string, string> | null {
+  if (!darwin) throw new Error(`no kern.procargs2 on ${process.platform}`);
+  return procargs(pid, max)?.env ?? null;
+}
+
+/** The foreground process group of pid's controlling terminal (macOS:
+ * kinfo_proc's e_tpgid; Linux reads /proc/<pid>/stat itself); null when pid
+ * is gone or has no terminal. */
+export function tpgidOf(pid: number): number | null {
+  if (!darwin) throw new Error(`no kinfo_proc on ${process.platform}`);
+  const k = kinfo(pid);
+  if (!k) return null;
+  const v = k.readInt32LE(KINFO.tpgid);
+  return v > 0 ? v : null;
+}
+
+/** The arguments pid was started with (macOS; Linux reads
+ * /proc/<pid>/cmdline itself), within max bytes; null when they cannot be
+ * read. */
+export function argvOf(pid: number, max = 64 << 10): string[] | null {
+  if (!darwin) throw new Error(`no kern.procargs2 on ${process.platform}`);
+  return procargs(pid, max)?.argv ?? null;
 }
 
 /** pid's process group on macOS (kinfo_proc's e_pgid), null when gone. */

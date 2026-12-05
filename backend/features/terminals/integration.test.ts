@@ -1,10 +1,11 @@
-// From a client of /api/v1/term to programs in a real herdr-core
-// (HC_TEST_BIN), through the local machine's node of the machine build
-// (AGENT_TEST_BIN, else built here with backend/scripts/build.ts): the hub
-// installs the executable on the machine, starts the terminal core and the client runs
-// shells in it. Everything runs in a temporary home under the instance
-// ts-term, whose node and terminal core are stopped at the end; skipped
-// without HC_TEST_BIN.
+// From a client of /api/v1/term to programs in a real terminal core, through
+// the local machine's node of the machine build (AGENT_TEST_BIN, else built
+// here with backend/scripts/build.ts): herdr-core (HC_TEST_BIN), which the
+// hub installs on the machine, or with IT_CORE=internal the node's own core,
+// whose pty-holder the build carries from dist/native. The hub starts the
+// terminal core and the client runs shells in it. Everything runs in a
+// temporary home under the instance ts-term, whose node and terminal core
+// are stopped at the end; skipped without HC_TEST_BIN (or dist/native).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -29,10 +30,14 @@ import { FrameKind } from './messages.ts';
 import { errKind, TestClient } from './testing.ts';
 
 const HC = process.env.HC_TEST_BIN || Bun.which('hc') || '';
+// Which core the machine runs: herdr-core (uploaded by the hub), or the
+// node's own (IT_CORE=internal: the build carries dist/native's pty-holder).
+const CORE = process.env.IT_CORE === 'internal' ? 'internal' : 'herdr-core';
+const NATIVE = join(REPO_ROOT, 'dist', 'native');
 const INSTANCE = 'ts-term';
 const M = 'local';
 
-describe.skipIf(!HC)('a real herdr-core', () => {
+describe.skipIf(CORE === 'herdr-core' ? !HC : !existsSync(join(NATIVE, 'SHA256SUMS')))(`a real terminal core (${CORE})`, () => {
   let home = '';
   let agentBin = '';
   const saved: Record<string, string | undefined> = {};
@@ -56,9 +61,18 @@ describe.skipIf(!HC)('a real herdr-core', () => {
     const key = machineKey({ os, arch });
     agentBin = process.env.AGENT_TEST_BIN ?? join(home, bareName(key));
     if (!process.env.AGENT_TEST_BIN)
-      execFileSync(process.execPath, [join(REPO_ROOT, 'backend', 'scripts', 'build.ts'), '--out', agentBin, '--version', 'test-term'], {
-        stdio: 'inherit',
-      });
+      execFileSync(
+        process.execPath,
+        [
+          join(REPO_ROOT, 'backend', 'scripts', 'build.ts'),
+          '--out',
+          agentBin,
+          '--version',
+          'test-term',
+          ...(CORE === 'internal' ? ['--native', NATIVE] : []),
+        ],
+        { stdio: 'inherit' },
+      );
     // The node and the terminal core it starts live in the temporary home.
     for (const [k, v] of Object.entries({
       HOME: home,
@@ -73,8 +87,8 @@ describe.skipIf(!HC)('a real herdr-core', () => {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    const exe = readFileSync(HC);
-    const hc = { gz: gzipSync(exe), digest: createHash('sha256').update(exe).digest('hex') };
+    const exe = CORE === 'herdr-core' ? readFileSync(HC) : null;
+    const hc = exe ? { gz: gzipSync(exe), digest: createHash('sha256').update(exe).digest('hex') } : null;
     // The executable as the hub's own: uploaded, checked by its digest.
     const bin = readFileSync(agentBin);
     const digest = createHash('sha256').update(bin).digest('hex');
@@ -90,7 +104,7 @@ describe.skipIf(!HC)('a real herdr-core', () => {
       }),
     });
     feature = terminalsFeature({
-      hc: async () => hc,
+      ...(hc ? { hc: async () => hc } : {}),
       workspaceEnv: async (_m, ws) => workspaceEnvHook?.(ws),
     });
     tc = testHub({ features: [feature], machines, settings: { 'terminal.sshEnv': true, 'plugins.agents.enabled': true } });
@@ -150,39 +164,46 @@ describe.skipIf(!HC)('a real herdr-core', () => {
     expect((await loadCache(join(home, dataDir(INSTANCE)))).files.has(path)).toBe(true);
   }, 30_000);
 
-  test('concurrent ensures share a single terminal core upload and start', async () => {
-    const exe = readFileSync(HC);
-    const artifact = { gz: gzipSync(exe), digest: createHash('sha256').update(exe).digest('hex') };
-    const m = machines.get(M)!;
-    let waiting = 0;
-    const ready = Promise.withResolvers<void>();
-    const hc = async () => {
-      if (++waiting === 2) ready.resolve();
-      await ready.promise;
-      return artifact;
-    };
-    const signal = AbortSignal.timeout(30_000);
-    const request = () =>
-      ensure(
-        m,
-        { restart: false, stopped: () => false, id: M, signal, timeoutMs: 30_000 },
-        {
-          audit: tc.audit.audit,
-          logger: discard,
-          hc,
-        },
-      );
-    expect(await Promise.all([request(), request()])).toEqual(['', '']);
-    const events = tc.audit.records().map((x) => x.event);
-    expect(events.filter((x) => x === 'term.install')).toHaveLength(1);
-    expect(events.filter((x) => x === 'term.start')).toHaveLength(1);
-  }, 35_000);
+  // herdr-core's: the node's own core has nothing to upload.
+  (CORE === 'herdr-core' ? test : test.skip)(
+    'concurrent ensures share a single terminal core upload and start',
+    async () => {
+      const exe = readFileSync(HC);
+      const artifact = { gz: gzipSync(exe), digest: createHash('sha256').update(exe).digest('hex') };
+      const m = machines.get(M)!;
+      let waiting = 0;
+      const ready = Promise.withResolvers<void>();
+      const hc = async () => {
+        if (++waiting === 2) ready.resolve();
+        await ready.promise;
+        return artifact;
+      };
+      const signal = AbortSignal.timeout(30_000);
+      const request = () =>
+        ensure(
+          m,
+          { restart: false, stopped: () => false, id: M, signal, timeoutMs: 30_000 },
+          {
+            audit: tc.audit.audit,
+            logger: discard,
+            hc,
+          },
+        );
+      expect(await Promise.all([request(), request()])).toEqual(['', '']);
+      const events = tc.audit.records().map((x) => x.event);
+      expect(events.filter((x) => x === 'term.install')).toHaveLength(1);
+      expect(events.filter((x) => x === 'term.start')).toHaveLength(1);
+    },
+    35_000,
+  );
 
   test('a shell, typed into and read, watched, killed', async () => {
     const c = await client();
     await c.ready(M);
     const events = tc.audit.records().map((x) => x.event);
-    expect(events).toContain('term.install');
+    // herdr-core is uploaded; the node's own core's pty-holder comes with the build.
+    if (CORE === 'herdr-core') expect(events).toContain('term.install');
+    expect(machines.get(M)!.state().hc?.kind).toBe(CORE);
     expect(events).toContain('term.start');
     const addr = await run(c, 1, { argv: ['/bin/sh'], cwd: '/', size: { cols: 80, rows: 24 } });
     c.send({ t: 'attach', rid: 2, m: M, terminal: addr, cols: 100, rows: 30 });
@@ -431,20 +452,38 @@ while :; do sleep 1; done
       const initialPid = Number(initRe.exec(out)![1]);
       expect(initialPid).toBeGreaterThan(1);
 
-      // `execve` replaced `term-env` in place: herdr-core's tracked PID is the shell itself.
+      // `execve` replaced `term-env` in place: the core's tracked PID is the shell itself.
       const gotRec = (await c.call(3, 'terminal.get', { terminal: addr }, M)).result as { pid?: number; argv?: string[] };
       expect(gotRec.pid).toBe(initialPid);
       expect(gotRec.argv).toEqual(['/bin/sh']);
 
-      // Locate herdr-core's persisted terminals.json and verify it wrote CLIENT_PUBLIC,
-      // while neither SECRET_NAME nor SECRET_VAL exists anywhere in the temporary home!
+      // Locate the core's persisted terminals (herdr-core's terminals.json, the
+      // node's own core's database) and verify they hold CLIENT_PUBLIC, while
+      // neither SECRET_NAME nor SECRET_VAL exists anywhere in the temporary home!
       const hcRep = await machines.get(M)!.request({ op: Op.HC, action: 'status' });
       const session = hcRep.hc!.session;
       const hcSocket = hcRep.hc!.socket;
-      const terminalsJsonPath = join(home, '.local', 'state', 'herdr-core', session, 'terminals.json');
+      const findFile = (dir: string, re: RegExp): string => {
+        for (const name of readdirSync(dir)) {
+          const full = join(dir, name);
+          const st = lstatSync(full);
+          if (st.isFile() && re.test(name)) return full;
+          if (st.isDirectory()) {
+            const f = findFile(full, re);
+            if (f) return f;
+          }
+        }
+        return '';
+      };
+      const terminalsJsonPath =
+        CORE === 'herdr-core'
+          ? join(home, '.local', 'state', 'herdr-core', session, 'terminals.json')
+          : findFile(home, /^termcore-.*\.db-wal$/) || findFile(home, /^termcore-.*\.db$/);
       expect(existsSync(terminalsJsonPath)).toBe(true);
-      const rawTerminalsJson = readFileSync(terminalsJsonPath, 'utf8');
-      expect(rawTerminalsJson).toContain(PUBLIC_VAL);
+      const rawTerminalsJson = readFileSync(terminalsJsonPath, 'latin1');
+      // herdr-core keeps the environment to restart the program with; the
+      // node's own core keeps none.
+      if (CORE === 'herdr-core') expect(rawTerminalsJson).toContain(PUBLIC_VAL);
       expect(rawTerminalsJson).not.toContain(SECRET_VAL);
       expect(rawTerminalsJson).not.toContain(SECRET_NAME);
       expect(scanTreeFor(home, agentBin, [SECRET_VAL, SECRET_NAME])).toEqual([]);
@@ -459,6 +498,17 @@ while :; do sleep 1; done
       expect(replay.status).toBe(126);
       expect(replay.stdout).toBe('');
       expect(replay.stderr).not.toContain(SECRET_VAL);
+
+      if (CORE === 'internal') {
+        // The node's own core does not restart a program that ended; a
+        // restart of the core adopts the pty-holder and writes nothing new.
+        workspaceEnvHook = undefined;
+        expect((await tc.request('POST', `/api/m/${M}/hc/restart`)).status).toBe(200);
+        while ((await c.until('backend', 15_000)).state !== 'ready');
+        expect(scanTreeFor(home, agentBin, [SECRET_VAL, SECRET_NAME])).toEqual([]);
+        await c.call(10, 'terminal.kill', { terminal: addr }, M);
+        return;
+      }
 
       // Lock/unlink the vault preset, then crash the shell (SIGKILL) so herdr-core's
       // `keep: true` recovery spawns a replacement shell from `restart_env`.

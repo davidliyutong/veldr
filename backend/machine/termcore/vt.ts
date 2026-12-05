@@ -6,7 +6,7 @@
 import { readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { Foreground, Status } from '#shared/proto/hc/types.ts';
-import { parentOf, pgidOf, processGroup } from '../sys/proc.ts';
+import { argvOf, parentOf, tpgidOf } from '../sys/proc.ts';
 
 const MAX_SCROLLBACK_LINES = 2000;
 const MAX_SCROLLBACK_BYTES = 512 * 1024;
@@ -579,20 +579,17 @@ export function resolveForeground(
       return { pid: fgPid, name: info.name, argv, cwd };
     }
     if (process.platform === 'darwin') {
+      // The leader of the terminal's foreground process group, as herdr-core
+      // reports it: a shell's job, else the program the terminal runs (not
+      // a short-lived child of it, such as a script's sleep).
       const root = parentOf(rootPid);
       if (!root) return null;
-      let fgPid = rootPid;
-      let fgName = root.name;
-      const pgid = pgidOf(rootPid);
-      if (pgid !== null && pgid > 0) {
-        const child = processGroup(pgid, 64)?.find((p) => p.ppid === rootPid && p.pid !== rootPid);
-        const ci = child ? parentOf(child.pid) : null;
-        if (child && ci) {
-          fgPid = child.pid;
-          fgName = ci.name;
-        }
-      }
-      const argv = fgPid === rootPid && fallbackArgv?.length ? [...fallbackArgv] : [fgName || basename(fallbackArgv?.[0] ?? '')];
+      const tpgid = tpgidOf(rootPid);
+      const leader = tpgid !== null ? parentOf(tpgid) : null;
+      const fgPid = tpgid !== null && leader ? tpgid : rootPid;
+      const fgName = (fgPid === rootPid ? root : leader!).name;
+      const argv =
+        argvOf(fgPid) ?? (fgPid === rootPid && fallbackArgv?.length ? [...fallbackArgv] : [fgName || basename(fallbackArgv?.[0] ?? '')]);
       return { pid: fgPid, name: fgName, argv, cwd: fallbackCwd };
     }
   } catch {

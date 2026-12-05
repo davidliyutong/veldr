@@ -796,6 +796,7 @@ Build scripts and tests:
 | `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` | `scripts/desktop.sh` on macOS | Notarize with this Apple ID. |
 | `ELECTRON_SKIP_BINARY_DOWNLOAD` | `make deps` | `1` skips Electron's binary (enough for checks and tests). |
 | `HC_TEST_BIN` | `make it` | herdr-core for integration tests (default: auto-fetched pinned binary in `dist/it/`, or `hc` on `PATH` when `IT_SKIP_FETCH=1`). |
+| `IT_CORE` | `bun test features/terminals/integration.test.ts` | `internal` runs it against the node's own core (the executable built with `dist/native`), else herdr-core (`HC_TEST_BIN`); `make it` runs both. |
 | `IT_SKIP_FETCH`, `IT_NO_DOCKER`, `IT_WITH_VSCODE` | `make it` | `1` disables auto-fetching herdr-core; disables the macOS/Xvfb-less Docker GUI fallback (`scripts/gui-it.sh`); or seeds and runs the real code-server integration test. |
 | `E2E_ARGS`, `E2E_DIR`, `SKIP_BUILD`, `SKIP_WEB` | `make e2e` | Playwright arguments; where the hub and fake agents under test are (default `dist/e2e`); `1` reuses an earlier build. |
 | `E2E_REQUIRE_DOCKER`, `E2E_ELECTRON_NO_SANDBOX` | `make e2e` | `1` fails instead of skipping SSH machine tests without Docker (CI); forces `--no-sandbox` for Electron on Linux (auto-detected in containers and restricted AppArmor userns). |

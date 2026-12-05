@@ -536,6 +536,23 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
         conn.close();
       }
     }
+    // A restart keeps the kind and the terminals, also with a client
+    // connected (the hub's), which it disconnects.
+    const held = await dialCore(next.socket);
+    const restarted = await callServeHC(next, { op: Op.HC, action: 'ensure', restart: true, core: 'herdr-core' });
+    expect([restarted.ok, restarted.error, restarted.hc?.kind, restarted.hc_action]).toEqual([true, undefined, 'internal', 'restart']);
+    held.conn.close();
+    const again = await callServeHC(next, { op: Op.HC, action: 'restart' });
+    expect([again.ok, again.error, again.hc?.kind]).toEqual([true, undefined, 'internal']);
+    {
+      const { conn } = await dialCore(next.socket);
+      try {
+        const list = await conn.call<{ terminals: Terminal[] }>('terminal.list');
+        expect(list.terminals.some((t) => t.pid === shellPid && t.state === 'live')).toBe(true);
+      } finally {
+        conn.close();
+      }
+    }
     // One server per instance: a second one waits for the lock in vain.
     await expect(tc.internal.start()).rejects.toThrow(/still runs its terminal core/);
 

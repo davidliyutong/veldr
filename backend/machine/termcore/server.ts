@@ -168,11 +168,9 @@ export class InternalCoreServer {
     this.fgTimer = undefined;
     const srv = this.server;
     this.server = null;
-    if (srv) {
-      await new Promise<void>((r) => srv.close(() => r()));
-      if (this.sockIno !== 0n && inode(this.socketPath) === this.sockIno) rmSync(this.socketPath, { force: true });
-      this.sockIno = 0n;
-    }
+    // No new connections; the server's close completes only once the
+    // connections it accepted ended, so they are ended first.
+    const closed = srv ? new Promise<void>((r) => srv.close(() => r())) : Promise.resolve();
 
     const stopExit: Exit = { reason: 'server_stop', exit_code: null, signal: null };
     for (const cli of [...this.clients]) {
@@ -182,6 +180,11 @@ export class InternalCoreServer {
     }
     this.clients.clear();
     this.bus.closeAll();
+    await closed;
+    if (srv) {
+      if (this.sockIno !== 0n && inode(this.socketPath) === this.sockIno) rmSync(this.socketPath, { force: true });
+      this.sockIno = 0n;
+    }
 
     if (killTerminals) {
       const live: PtyHolderClient[] = [];

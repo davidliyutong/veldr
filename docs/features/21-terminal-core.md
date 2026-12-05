@@ -81,4 +81,4 @@ Whoever reaches the core's socket or a pty-holder's gets the user's shell: the s
 - `backend/scripts/fetch-hc.test.ts`, `backend/scripts/native.test.ts`, `backend/kernel/payloads.test.ts`: archives, the native matrix and recorded digests; `backend/shared/proto/hc/hc.test.ts`: the client against a scripted core.
 - `backend/machine/agent.test.ts`, `hidden.test.ts`, `housekeeping.test.ts`: install and digest checks, hidden helpers, retention, the privacy status.
 - `backend/features/terminals/terminals.test.ts`: the hub's state with the kind of core; `web/src/__tests__/machineCore.test.tsx`, `fullDiskAccess.test.ts`: what the UI shows.
-- `make it`: `backend/machine/integration.test.ts`, `backend/features/terminals/integration.test.ts` against a real herdr-core.
+- `make it`: `backend/features/terminals/integration.test.ts` against the node's own core (`IT_CORE=internal`, the build carrying `dist/native`'s pty-holder) and against a real herdr-core; `backend/machine/integration.test.ts` against herdr-core.
