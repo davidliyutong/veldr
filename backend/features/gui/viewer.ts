@@ -16,8 +16,8 @@ interface SentFrame {
 export class Viewer {
   readonly send: ViewerSend;
   /** The video streams the browser decodes ("avc1", "vp8"); none means
-   * pictures only. */
-  readonly codecs: readonly string[];
+   * pictures only (also once its decoder failed: command pictures). */
+  codecs: readonly string[];
 
   /** Frames sent and not acknowledged, and their size. */
   sent: SentFrame[] = [];

@@ -24,6 +24,11 @@ export interface DisplayAgent {
 
 /** What ends a request: signal, and the longest its reply may take (the
  * session's default without). */
+/** The attach stream carries frames: on a link of large bandwidth-delay
+ * product a stream window of the session's default (1 MiB) would bound
+ * them before the flow does. */
+export const ATTACH_WINDOW = 8 << 20;
+
 export interface Bounds {
   signal: AbortSignal;
   timeoutMs?: number;
@@ -59,6 +64,7 @@ export const machineAgent: DisplayAgent = {
   async attach(m, signal) {
     const { conn, reply } = await m.open(header('attach'), { signal });
     try {
+      conn.stream.growWindow?.(ATTACH_WINDOW);
       return { status: statusOf(reply), conn };
     } catch (e) {
       conn.reader.release();

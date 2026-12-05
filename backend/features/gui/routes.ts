@@ -53,6 +53,7 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
       (ch) => {
         const out = new Outbox(ch, {
           maxMessages: limits.viewerMessages,
+          maxEvents: limits.viewerEvents,
           maxBuffered: limits.viewerBuffered,
           writeMs: timing.viewerWriteMs,
           now: o.now,

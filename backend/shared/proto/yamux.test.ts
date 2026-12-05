@@ -186,6 +186,24 @@ describe('TypeScript to TypeScript', () => {
     client.close();
   }, 10_000);
 
+  // A stream of bulk data (program windows' frames) lets its peer send
+  // more than the session's window before it reads.
+  test('a stream grows its window for its peer', async () => {
+    const [client, server] = await pair();
+    const s = await client.open();
+    s.on('error', () => {});
+    s.write(Buffer.from('hi'));
+    const accepted = await server.accept();
+    accepted.on('error', () => {});
+    (accepted as Stream).growWindow(8 << 20);
+    const sent = await new Promise<boolean>((resolve) => {
+      const t = setTimeout(() => resolve(false), 3000);
+      s.write(Buffer.alloc(3 << 20, 1), () => (clearTimeout(t), resolve(true)));
+    });
+    expect(sent).toBe(true);
+    client.close();
+  }, 10_000);
+
   // Some 150 MiB of patterns made and digested byte by byte.
   extended(
     'echo, half-close, source',

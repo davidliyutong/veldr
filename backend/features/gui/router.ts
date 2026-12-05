@@ -162,8 +162,8 @@ export class Router {
         targets = this.allViewers();
         break;
       case 'video':
-        // A new stream, which starts with a key frame, or (no codec) the
-        // end of the window's stream.
+        // A stream, announced with each of its key frames, or (no codec)
+        // the end of the window's stream.
         if (ev.video && this.windows.has(ev.video.window)) {
           if (!ev.video.codec) this.video.delete(ev.video.window);
           else this.video.set(ev.video.window, Buffer.from(payload).toString('utf8'));
@@ -352,13 +352,26 @@ export class Router {
         if (v.needKey && this.video.has(id)) this.askKey(id, v, now);
         return;
       }
-      case 'keyframe':
-        // The browser could not decode the stream.
-        if (this.video.has(id)) {
-          v.needKey = true;
-          this.askKey(id, v, now);
-        }
+      case 'keyframe': {
+        // The browser could not decode the stream, or got a frame of a
+        // stream it was not told of: it is told again, and decodes from
+        // the next key frame (which announces the stream too).
+        const stream = this.video.get(id);
+        if (stream) v.send(stream);
+        v.needKey = true;
+        this.askKey(id, v, now);
         return;
+      }
+      case 'pictures': {
+        // The browser cannot decode video (its decoder does not configure
+        // or keeps failing): the window goes as pictures to its viewers.
+        if (!v.codecs.length) return;
+        v.codecs = [];
+        const old = this.codecs.get(id) ?? '';
+        const codecs = this.updateCodecs(id);
+        if (codecs.join(',') !== old && !v.paused) this.d.send({ cmd: 'codecs', id, codecs });
+        return;
+      }
       case 'refresh':
         if (now - v.refreshed >= this.d.timing.refreshEveryMs) {
           v.refreshed = now;
